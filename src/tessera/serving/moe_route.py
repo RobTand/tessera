@@ -25,6 +25,7 @@ from ..metadata import FP8_T2
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .glm53_shared_fold import native_call
+from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      moe_census_symbol_base as census_symbol_base,
@@ -820,9 +821,10 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
 
     groups = declared["groups"]
 
-    class TesseraMoEMethod(FusedMoEMethodBase):
+    class TesseraMoEMethod(RdnaRoutingMethod, FusedMoEMethodBase):
         def __init__(self, moe):
             super().__init__(moe)
+            self._routing_model = routing_model_config()
             self._mode = mode if research_selected is None else 'research_selected'
             self._research_phase = 'new'
             self._packed = self._native = self._rank_local_intake = self._expert_inverse = None
@@ -836,10 +838,6 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 _require_eager_selected_context(get_current_vllm_config(), prefix)
                 self._require_research_parallel_contract()
             self._tp_rank = int(moe.moe_parallel_config.tp_rank)
-
-        @property
-        def is_monolithic(self):
-            return False
 
         @property
         def topk_indices_dtype(self):
@@ -979,14 +977,16 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             else:
                 self._native = prepared.adapter()
                 self._packed = prepared.native_owner()
-            self._expert_inverse = torch.tensor(inverse_expert_ids(declared['expert_ids']),
-                                                dtype=torch.int32, device=self._packed.device)
+            inverse = inverse_expert_ids(declared['expert_ids'])
+            self._expert_inverse = torch.tensor(inverse, dtype=torch.int32, device=self._packed.device)
+            self._identity_inverse = inverse == list(range(len(inverse)))
             del layer.w13_wire, layer.w2_wire
             layer.tessera_w13_wire_len = layer.tessera_w2_wire_len = None
             self._w13_len = self._w2_len = self._wire_ids = None
             layer.tessera_decoder = self._native.launch_pair[1]
             layer.tessera_backend = 'native'
             self._research_phase = 'ready'
+            self._bind_routing(layer, self._native)
 
         def get_fused_moe_quant_config(self, layer):
             return None
@@ -1015,14 +1015,11 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 raise ValueError(f"{prefix}: native routing needs integer IDs and floating weights")
             if any(t.device != self._packed.device for t in (x, topk_ids, topk_weights)):
                 raise ValueError(f"{prefix}: routing and packed classes must share one device")
-            if research_selected is not None:
-                self._require_research_parallel_contract()
-                if self.moe.moe_parallel_config.tp_rank != self._tp_rank:
-                    raise ValueError(f"{prefix}: research rank changed after construction")
-            limit = self._require_native_contract(layer)
+            limit = self._forward_limit(layer)
             if x.shape[0] == 0:
                 return x.new_empty((0, int(declared['hidden_size'])))
-            stored_ids = storage_expert_ids(self._expert_inverse, topk_ids)
+            stored_ids = (topk_ids if isinstance(self._native, ResidentRdnaMoE) and self._identity_inverse
+                          else storage_expert_ids(self._expert_inverse, topk_ids))
             with torch.profiler.record_function(_profiler_label(self._native)):
                 out = native_call(
                     self._native, x.contiguous(), stored_ids, topk_weights,
@@ -1033,11 +1030,23 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             return out
 
         def apply_monolithic(self, layer, x, router_logits, input_ids=None):
-            raise ValueError(f"{prefix}: routed classes require external top-k routing")
+            options = self._require_routing(layer)
+            limit = self._forward_limit(layer)
+            inverse = None if self._identity_inverse else self._expert_inverse
+            with torch.profiler.record_function(_profiler_label(self._native)):
+                out = self._native.apply_monolithic(x, router_logits, swiglu_limit=limit,
+                                                    expert_inverse=inverse, trusted_inverse=inverse is not None, **options)
+            if x.shape[0]:
+                self._record(layer, x)
+            return out
 
-        def _require_native_contract(self, layer):
+        def _forward_limit(self, layer):
             from ..native_window_moe import checked_swiglu_limit
 
+            if research_selected is not None:
+                self._require_research_parallel_contract()
+                if self.moe.moe_parallel_config.tp_rank != self._tp_rank:
+                    raise ValueError(f"{prefix}: research rank changed after construction")
             activation = getattr(layer, 'activation', 'silu')
             if str(getattr(activation, 'value', activation)).lower() != 'silu':
                 raise ValueError(f"{prefix}: routed classes serve silu only")

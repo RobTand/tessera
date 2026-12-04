@@ -23,6 +23,7 @@ from typing import Mapping
 
 import torch
 
+from .rdna_routing import RdnaRoutingMethod, routing_model_config
 from .padding_mask import local_t2_rows, runtime_padding_mask
 from .short_conv_profile import install_short_conv_profile_output
 from ..errors import GrammarError
@@ -212,12 +213,13 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
     hidden = int(declared["hidden_size"])
     full_intermediate = int(declared["intermediate_size"])
 
-    class TesseraNvFp4MoEMethod(FusedMoEMethodBase):
+    class TesseraNvFp4MoEMethod(RdnaRoutingMethod, FusedMoEMethodBase):
         """NVFP4 W4A4 routed experts, decoded from Tessera E2M1x2 wires."""
 
         def __init__(self, moe) -> None:
             super().__init__(moe)
-            self._local_t2_rows = two_term and local_t2_rows(moe)
+            self._routing_model = routing_model_config()
+            self._local_rows = local_t2_rows(moe)
             parallel = moe.moe_parallel_config
             if not moe.is_act_and_mul:
                 raise ValueError(
@@ -238,15 +240,6 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 raise ValueError(f"tessera target {prefix!r}: invalid tensor-parallel "
                                  f"rank {self._tp_rank} of {self._tp_size}")
             require_full_activation_k(prefix, operator, self._tp_size > 1)
-            # NO stock modular kernel and NO stock experts class: the native
-            # grouped calls are this route's whole computation.  The runtime's
-            # ``is_monolithic`` delegates to ``experts_cls`` whenever one is
-            # present and ``moe_kernel`` is None
-            # (fused_moe_method_base.py:137-143), so a selected stock backend
-            # with a monolithic class would send this method to the obsolete
-            # ``apply_monolithic`` path and assert a kernel that never exists
-            # here.  Both are pinned to None instead of inherited from a
-            # selection whose kernel this route never runs.
             self.moe_kernel = None
             self.moe_quant_config = None
             self._intake = None
@@ -256,22 +249,6 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
 
         @property
         def supports_eplb(self) -> bool:
-            return False
-
-        # -- the native modular protocol, stated explicitly -----------------
-        # (The runtime dispatches on exactly these; see
-        # ``FusedMoERunner._apply_quant_method``: ``is_monolithic`` False
-        # means ``forward_modular``, which is the only path this route has.)
-        @property
-        def is_monolithic(self) -> bool:
-            """The native lane is modular; no stock class may answer this.
-
-            Overridden so the answer can never come from an
-            ``experts_cls`` this route does not own: the base property
-            returns ``self.experts_cls.is_monolithic()`` when a class is
-            present, and the native grouped calls have no stock kernel to be
-            monolithic about.
-            """
             return False
 
         @property
@@ -550,7 +527,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             layer.tessera_backend, layer.tessera_decoder = layer.tessera_routed_fused.launch_pair
             if two_term:
                 install_short_conv_profile_output()
-
+            self._bind_routing(layer, layer.tessera_routed_fused)
 
         def get_fused_moe_quant_config(self, layer):
             """The native lane's quant config: alphas only, no stock tensors.
@@ -580,7 +557,6 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
         def apply(self, layer, x, topk_weights, topk_ids, shared_experts,
                   shared_experts_input):
             """Native routed output; the runner alone evaluates shared experts."""
-            assert not self.is_monolithic
             if layer.expert_map is not None:
                 raise ValueError(
                     f"tessera target {prefix!r}: expert parallelism carries an expert "
@@ -594,7 +570,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 raise ValueError(
                     f"tessera target {prefix!r}: routing must be [tokens, {top_k}], "
                     f"got {tuple(topk_ids.shape)}")
-            padding = runtime_padding_mask(x.shape[0], x.device, local_rows=self._local_t2_rows)
+            padding = runtime_padding_mask(x.shape[0], x.device, local_rows=two_term and self._local_rows)
             if padding is not None:
                 pad = padding[:, None]
                 x = x.masked_fill(pad, 0)
@@ -606,6 +582,18 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 swiglu_limit=getattr(layer, "swiglu_limit", None))
             self._record(layer, x)
             return out
+
+        def apply_monolithic(self, layer, x, router_logits, input_ids=None):
+            options = self._require_routing(layer)
+            owner = layer.tessera_routed_fused
+            owner.check_inputs(x, router_logits)
+            padding = runtime_padding_mask(x.shape[0], x.device, local_rows=self._local_rows) if x.shape[0] else None
+            if padding is not None:
+                pad = padding[:, None]
+                x, router_logits = x.masked_fill(pad, 0), router_logits.masked_fill(pad, 0)
+            out = owner.apply_monolithic(x, router_logits, swiglu_limit=getattr(layer, "swiglu_limit", None), **options)
+            self._record(layer, x)
+            return out if padding is None else out.masked_fill(pad, 0)
 
 
         def _record(self, layer, x) -> None:

@@ -2168,6 +2168,7 @@ ts_py_library(
         ":serving/fp8_route",
         ":serving/glm53_shared_fold",
         ":serving/native_window",
+        ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/rdna_window_dispatch",
         ":serving/residency",
@@ -2283,6 +2284,7 @@ ts_py_library(
         ":serving/native_ops",
         ":serving/padding_mask",
         ":serving/rdna_a4_dispatch",
+        ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
         ":serving/scheme",
@@ -2376,12 +2378,12 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":moe_activation",
         ":rdna_fragment_wire_a4",
         ":rdna_quant",
         ":rdna_regdirect_a4",
         ":rdna_regdirect_launch",
         ":serving/__init__",
+        ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
     ],
@@ -2398,6 +2400,18 @@ ts_py_library(
         ":serving/rdna_a4_dispatch",
         ":serving/rdna_target",
         ":serving/rdna_window_dispatch",
+    ],
+)
+
+ts_py_library(
+    name = "serving/rdna_routing",
+    srcs = [
+        "serving/rdna_routing.py",
+    ],
+    deps = [
+        ":__init__",
+        ":moe_activation",
+        ":routed_class_dispatch",
     ],
 )
 
@@ -2426,13 +2440,13 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
-        ":moe_activation",
         ":rdna_fragment_wire",
         ":rdna_quant",
         ":rdna_regdirect",
         ":rdna_regdirect_bf16",
         ":rdna_regdirect_launch",
         ":serving/__init__",
+        ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
     ],

@@ -1336,6 +1336,12 @@ Stream capture and eager routes of at most 16 use the average count and check th
 `routed_class_dispatch.rdna_topk_route` (`topk_route` on each binding) starts from router logits [T, E] (FP32, BF16 or FP16): sigmoid or softmax FP32 scores, an optional FP32 selection-only bias, `top_k <= 16` successive maxima (a number beats NaN, a larger score wins, then the lower expert; +0 equals -0), the chosen scores summed in rank order for renormalization, then `routed_scaling_factor`.
 On ROCm, `topk_route_pack_kernel` does the selection and the same `route_pack_waves` sort in one launch while the tables fit the 64 KiB workgroup LDS (`topk_route_waves`: `4 * W * (E + 1) + 6 * routes` bytes, one wave per token up to 32; E=32 top_k=4 fits up to 2,725 tokens). Larger tables run `topk_select_kernel` and `route_pack_kernel` with the same picks, so both paths write the same bytes, and `_rdna_topk_route_planes` is the torch reference in the same FP32 order.
 Its IDs lie in `[0, E)` by construction, so it issues no `_assert_async` unless an `expert_inverse` that the caller did not validate at load (`trusted_inverse=False`) could map one out of range. Parity with vLLM's Inductor `grouped_topk` (softmax sum order, the renormalization sum order, tie and NaN order) is a design choice that no served measurement has attested yet.
+After weight loading, the vLLM BF16, FP8 T1/T2 and W4A4 RDNA owners accept router logits directly for local sigmoid or softmax top-k.
+This includes a single expert group, live FP32 selection bias and optional renormalization. Only grouped and biased routers apply the layer's scale in pinned vLLM.
+The method requires a supported routing method, at most 16 picks and at most 16,383 experts.
+EP, EPLB, LoRA, custom routing, input weighting and enabled or unknown routed-expert capture keep vLLM's modular route.
+The monolithic op uses the same projections and route telemetry. It passes a validated storage permutation to the route pack only when the permutation changes IDs.
+The runner owns shared experts and TP reduction. W4A4 clears padded input, logits and output rows.
 These policies can select different tile widths and slice counts while preserving bitwise-identical FP32 summation order.
 Gate/up and down reuse these prefixes.
 When all routes fit one M tile (`routes <= bm`), the host plans for one live expert; for `routes > bm`, the host plans on the upper tile bound.

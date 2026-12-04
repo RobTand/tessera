@@ -335,7 +335,10 @@ def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
     monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **k: platform)
     flags.reset_for_tests(glm53_shared_fold.FLAG)
     monkeypatch.delenv(glm53_shared_fold.FLAG, raising=False)
-    assert build().is_monolithic is False
+    method = build()
+    assert method.is_monolithic is False
+    with pytest.raises(ValueError, match="external top-k"):
+        method.apply_monolithic(layer, None, None)
     kwargs = {}
     if field == "streamed":
         mode = field
