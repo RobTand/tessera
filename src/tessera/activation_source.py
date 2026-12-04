@@ -632,8 +632,17 @@ class ActivationSource:
                 f"artifact, so the export refuses instead"
             )
         seal = self._seal()
-        H = self.hessians[key]
-        self._require_sealed_unit(seal, key, H)
+        from .hessian_capture import REFERENCE_OWNER_TYPES
+
+        if (isinstance(self.hessians, REFERENCE_OWNER_TYPES)
+                and getattr(self, "_seal_memo", None) is not None):
+            # ``_read_and_verify`` returns a fresh private clone and the sha256
+            # it just verified from disk; the tensor has never been exposed to
+            # external code, so ``_require_sealed_unit`` need not re-hash it.
+            H, verified_sha256 = self.hessians._read_and_verify(key)
+        else:
+            H, verified_sha256 = self.hessians[key], None
+        self._require_sealed_unit(seal, key, H, _verified_sha256=verified_sha256)
         H = H.to(device=device, dtype=torch.float32)
         if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] != in_features:
             raise GrammarError(
@@ -978,7 +987,9 @@ class ActivationSource:
                 f"config stamped with it would not describe this mapping; build "
                 f"a fresh ActivationSource over the mapping as it now is")
 
-    def _require_sealed_unit(self, seal: _CaptureSeal, key: str, H) -> None:
+    def _require_sealed_unit(
+        self, seal: _CaptureSeal, key: str, H, *, _verified_sha256: "str | None" = None
+    ) -> None:
         """Refuse to hand the encoder an H the published seal does not cover.
 
         One unit's content digest per unit consumed -- the same
@@ -1003,7 +1014,7 @@ class ActivationSource:
                 f"taken, so bytes shaped by it would ship under a seal that "
                 f"never covered it. Build a fresh ActivationSource over the "
                 f"mapping as it now is")
-        actual = self._unit_digest(key, H)
+        actual = _verified_sha256 if _verified_sha256 is not None else self._unit_digest(key, H)
         if actual != expected:
             raise GrammarError(
                 f"{key!r}: the Hessian about to shape this unit digests to "

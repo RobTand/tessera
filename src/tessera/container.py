@@ -155,7 +155,9 @@ def serialize(manifest: Manifest, plane_region: bytes) -> bytes:
         side_bytes=HEADER_BYTES + len(manifest_bytes),
         physical_bytes=len(plane_region),
     )
-    verify_plane_region(manifest, full, plane_region)
+    # The digest just computed IS the one ``verify_plane_region`` would
+    # compute over these same immutable bytes: reuse it, never re-hash.
+    _verify_plane_region(manifest, full, plane_region, digest)
     header = _HEADER.pack(
         MAGIC,
         SCHEMA_MAJOR,
@@ -220,6 +222,18 @@ def verify_plane_region(
     whole-artifact digest compares against it without hashing the region a
     second time (tessera#503).
     """
+    return _verify_plane_region(manifest, terminal, plane_region, None)
+
+
+def _verify_plane_region(
+    manifest: Manifest,
+    terminal: TerminalRecord,
+    plane_region: bytes,
+    digest: "bytes | None",
+) -> bytes:
+    """``verify_plane_region``'s body.  ``digest`` is the region's sha256 when
+    the caller computed it over these same bytes in the same call
+    (``serialize``); ``None`` hashes here, which is what every reader does."""
     region = memoryview(plane_region)
     order = {kind: index for index, kind in enumerate(manifest.plane_order)}
     failure: dict = {}
@@ -281,10 +295,11 @@ def verify_plane_region(
     worker = None
     payload_ok = False
     try:
-        if len(plane_region) >= _PARALLEL_DIGEST_MIN_BYTES:
+        if digest is None and len(plane_region) >= _PARALLEL_DIGEST_MIN_BYTES:
             worker = threading.Thread(target=_verify_planes, daemon=True)
             worker.start()
-        digest = hashlib.sha256(region).digest()
+        if digest is None:
+            digest = hashlib.sha256(region).digest()
         payload_ok = digest == terminal.payload_digest
     finally:
         # Unconditional: a failure in the caller's own hash (MemoryError, an

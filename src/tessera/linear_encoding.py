@@ -1,10 +1,13 @@
 """Encode linear weights with an explicit encoder identity policy."""
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
+import os
+from concurrent.futures import ThreadPoolExecutor
 import threading
 from typing import Mapping, NamedTuple, Sequence
 
@@ -22,7 +25,7 @@ from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA,
                            _resolve_recipe, rung_ceiling, tcq_cap_q256)
 from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
 from .trellis import ConvCode
-from .unit_codec import read_unit_artifact, serialize_unit
+from .unit_codec import _frame_and_parse, _read_container_artifact, prepare_unit
 
 
 DEFAULT_CODE = ConvCode(memory=6)
@@ -246,6 +249,62 @@ SHARED_PER_UNIT_SETTINGS = frozenset(
     {"ldl_block", "refit_reach_floor", "refit_gauss_seidel"})
 
 
+#: Most framing threads a batch uses: hashing and packing stop scaling well
+#: before the batch does.
+_FRAMING_WORKERS = 4
+
+
+def _pipeline(prepare, finish, items):
+    """Prepare ``items`` on the caller, run ``finish`` on a bounded pool, and
+    yield ``(item, result)`` in item order.
+
+    At most ``workers`` prepared items are in flight at once, where
+    ``workers = min(len(os.sched_getaffinity(0)), len(items), _FRAMING_WORKERS)``.
+    One worker or fewer runs inline.  A ``prepare`` failure is queued at its own
+    item's slot rather than raised ahead of an earlier item that has not yet
+    finished or been verified by the caller, so the first failing item in order
+    always wins.
+    """
+    items = list(items)
+    workers = min(len(os.sched_getaffinity(0)), len(items), _FRAMING_WORKERS)
+    if workers <= 1:
+        for item in items:
+            yield item, finish(prepare(item))
+        return
+    pool = ThreadPoolExecutor(workers)
+    pending: deque = deque()
+    it = iter(items)
+    stopped = False
+
+    def fill():
+        nonlocal stopped
+        while not stopped and len(pending) < workers:
+            try:
+                item = next(it)
+            except StopIteration:
+                stopped = True
+                return
+            try:
+                prepared = prepare(item)
+            except BaseException as exc:
+                pending.append((item, None, exc))
+                stopped = True
+                return
+            pending.append((item, pool.submit(finish, prepared), None))
+
+    try:
+        fill()
+        while pending:
+            item, future, prep_exc = pending.popleft()
+            if prep_exc is not None:
+                raise prep_exc
+            result = future.result()
+            yield item, result
+            fill()
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def encode_linears_planes(
     weights: "Sequence[torch.Tensor]",
     *,
@@ -366,10 +425,12 @@ def encode_linears_planes(
     # thread, rather than leaving ``build_unit_artifact`` to trigger it from
     # wherever the last unit happens to finish.  The fixture encodes are torch
     # work, the graph-capture contract forbids surprise device work from a
-    # worker thread while a capture may be running, and this call is memoised
-    # so every unit after the first pays nothing.  Inside the fixture build
-    # itself it answers ``None`` and does no work.
-    stamp()
+    # worker thread while a capture may be running, ``fixture_build.building()``
+    # is thread-local, and this call is memoised so every unit in the batch
+    # carries the same value without calling ``stamp`` from framing workers.
+    # Inside the fixture build itself it answers ``None`` and does no work.
+    fixture_id = stamp()
+    batch_stamp = lambda: fixture_id  # noqa: E731
     rows, columns = weights[0].shape
     for name, weight in zip(names, weights):
         if weight.shape[0] % grid.arity:
@@ -402,19 +463,31 @@ def encode_linears_planes(
         refit_lut_exact=refit_lut_exact,
         refit_coupled_landing=refit_coupled_landing,
     )
+    # Packing reads the tensors, so it runs here, on the thread that owns them.
+    # Framing, hashing and the byte parse are bytes alone and run on a bounded
+    # sliding-window pool sized by the CPUs this process may run on; the decode
+    # and the comparison read tensors again and come back here.  Results and
+    # preparation errors surface strictly in unit order, so the first failing
+    # unit wins across prepare, frame, parse and verify alike.
+    #
+    # ``q256`` is the rung's PER-POSITION rate (the R-number in a rung name, and
+    # what ``artifact_bpp`` prices).  ``build_unit_artifact`` declares the
+    # per-CODE rate, and a code spans ``arity`` positions.  Passing the
+    # per-position number straight through produces a legal artifact whose
+    # manifest states half the rate it carries -- silent, and exactly the
+    # confusion ``build_unit_artifact``'s own comment flags.
+    def prepare_one(entry):
+        name, _weight, unit = entry
+        return prepare_unit(unit, name, forests, q256 * grid.arity, code, stamp=batch_stamp)
+
+    def finish_one(frame):
+        return _frame_and_parse(frame, verify)
+
     out = []
-    for name, weight, unit in zip(names, weights, units):
-        # ``q256`` here is the rung's PER-POSITION rate (the R-number in a rung
-        # name, and what ``artifact_bpp`` prices).  ``build_unit_artifact`` declares
-        # the per-CODE rate, and a code spans ``arity`` positions.  Passing the
-        # per-position number straight through produces a legal artifact whose
-        # manifest states half the rate it carries -- silent, and exactly the
-        # confusion ``build_unit_artifact``'s own comment flags.
-        _, region, blob = serialize_unit(
-            unit, name, forests, q256 * grid.arity, code, stamp=stamp
-        )
+    for (name, weight, unit), (region, blob, parsed) in _pipeline(
+            prepare_one, finish_one, zip(names, weights, units)):
         if verify:
-            recovered = read_unit_artifact(blob, device=weight.device)
+            recovered = _read_container_artifact(parsed, device=weight.device)
             reference = reconstruct_unit(unit, forests, code)
             if not torch.equal(recovered, reference):
                 raise GrammarError(
