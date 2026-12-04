@@ -23,7 +23,7 @@ RDNA_PRICING_PLATFORMS: frozenset[str] = frozenset({"gfx1151", "gfx1201"})
 #: Restated from ``metadata.NVFP4_T2`` for the same zero-dependency leaf boundary.
 _NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
 
-_RDNA_FAMILIES = ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4")
+_WINDOW_FAMILIES = ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4")
 
 
 def is_rdna_pricing_backend(backend: object) -> bool:
@@ -124,7 +124,7 @@ def rdna_regdirect_stack_bytes(
     ``rdna_fragment_wire_a4.resident_bytes`` (``TESSERA_NVFP4``) byte-for-byte.
     """
     require_rdna_pricing_backend(backend)
-    if family not in _RDNA_FAMILIES:
+    if family not in _WINDOW_FAMILIES:
         raise ValueError(f"no RDNA register-direct accounting for family {family!r}")
     if projection_group not in ("down", "gate_up"):
         raise ValueError(f"RDNA projection_group must be 'down' or 'gate_up', got {projection_group!r}")
@@ -156,6 +156,24 @@ def rdna_regdirect_stack_bytes(
             + table_elem * te * pt * (1 << wb) + 4 * e * p * n)
 
 
+def rdna_roles_eligible(native_roles) -> bool:
+    """Return True iff every dense role satisfies RDNA Wave32 register-direct layout."""
+    if not native_roles:
+        return False
+    for role in native_roles:
+        try:
+            count = _exact_int(role["rows"], "rows")
+            width = _exact_int(role["cols"], "cols")
+            bits = _exact_int(role["window_bits"], "window_bits")
+            rates = role["rates"]
+            if count <= 0 or width <= 0 or len(rates) != width or bits != NATIVE_WINDOW_BITS:
+                return False
+            rdna_group_rates(rates)
+        except (KeyError, TypeError, ValueError):
+            return False
+    return True
+
+
 def rdna_dense_resident_bytes(
     family: str,
     rows: int,
@@ -173,7 +191,7 @@ def rdna_dense_resident_bytes(
     ``trellis_input_global_scale`` after reading ``input_global`` into a float.
     """
     require_rdna_pricing_backend(backend)
-    if family not in _RDNA_FAMILIES:
+    if family not in _WINDOW_FAMILIES:
         raise ValueError(f"no RDNA resident-mode accounting for family {family!r}")
     if family == "TESSERA_NVFP4" and activation_contract == _NVFP4_T2:
         raise ValueError(f"RDNA W4A4 does not support two-term activation contract {_NVFP4_T2!r}")
@@ -227,7 +245,7 @@ def rdna_routed_stack_resident_bytes(
     for ``TESSERA_BF16``/``TESSERA_FP8`` and ``0`` for ``TESSERA_NVFP4``.
     """
     require_rdna_pricing_backend(backend)
-    if family not in _RDNA_FAMILIES:
+    if family not in _WINDOW_FAMILIES:
         raise ValueError(f"no RDNA routed accounting for family {family!r}")
     if family == "TESSERA_NVFP4" and activation_contract == _NVFP4_T2:
         raise ValueError(f"RDNA W4A4 does not support two-term activation contract {_NVFP4_T2!r}")
@@ -316,7 +334,7 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
                                       *, window_bits: int, tile_rows: int, backend: str = "cuda") -> int:
     """Price packed words, weight scales, init and has_init for one rank-local projection."""
     require_resident_pricing_backend(backend)
-    if family not in _RDNA_FAMILIES:
+    if family not in _WINDOW_FAMILIES:
         raise ValueError(f"no native routed accounting for family {family!r}")
     rows, cols, tile = int(rows), int(cols), int(tile_rows)
     rates = tuple(int(rate) for rate in rates)

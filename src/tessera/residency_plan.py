@@ -186,6 +186,9 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
             if dtype != expected_dtype:
                 _refuse("invalid_storage", field + ".table_dtype",
                         f"{field}.table_dtype must be {expected_dtype!r} for RDNA {storage['family']}")
+            # For projection_group='gate_up', global_shape[-2] is the per-projection
+            # row count (inter), not vLLM's stacked 2*inter; the accountant prices
+            # both gate and up projections (P=2) from [E, inter, hidden].
             group = storage.get("projection_group", "down")
             if group not in ("down", "gate_up"):
                 _refuse("invalid_storage", field + ".projection_group",

@@ -87,9 +87,11 @@ def test_routed_fp8_t2_export_admission(monkeypatch):
         export.project_expert_plan(shapes, config, {stack: choice})
 
 
-def test_rdna_routed_pricing_and_portable_export_admission():
+def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
     from tessera.resident_pricing import RDNA_PRICING_PLATFORMS, rdna_regdirect_stack_bytes
+    from tessera.routed_fused import ENV_E4M3_MMA
 
+    monkeypatch.delenv(ENV_E4M3_MMA, raising=False)
     stack = "model.layers.0.mlp.experts"
     # 64x64 is valid on RDNA (not a multiple of SM121's 128-row tile) and divisible for TP2.
     shapes = {f"{stack}.{e}.{role}.weight": (64, 64)
@@ -170,6 +172,23 @@ def test_rdna_routed_pricing_and_portable_export_admission():
                 "TESSERA_FP8", 2, layouts, expert_classes=classes, native_library="e4m3mma",
                 backend=bad,
             )
+
+    # Unsupported gfx target_platform refuses fail-closed instead of silently pricing as CUDA.
+    for bad_target in ("gfx1100", "gfx942"):
+        with pytest.raises(SystemExit, match=rf"target-platform {bad_target!r}"):
+            export._pricing_backend(bad_target)
+    assert export._pricing_backend(None) == "cuda"
+    assert export._pricing_backend("sm_121") == "cuda"
+    for platform in sorted(RDNA_PRICING_PLATFORMS):
+        assert export._pricing_backend(platform) == platform
+        # Contract-unbacked families on RDNA refuse without allow_unserveable, and record override with it.
+        export._check_target_platform_backing(platform, "TESSERA_BF16", stack, allow_unserveable=False)
+        for unbacked in ("TESSERA_FP8", "TESSERA_NVFP4"):
+            with pytest.raises(SystemExit, match=rf"{platform}.*does not back"):
+                export._check_target_platform_backing(platform, unbacked, stack, allow_unserveable=False)
+            ov = []
+            export._check_target_platform_backing(platform, unbacked, stack, allow_unserveable=True, overrides=ov)
+            assert len(ov) == 1 and ov[0]["target"] == stack
 
 
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])

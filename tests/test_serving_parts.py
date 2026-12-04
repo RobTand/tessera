@@ -969,3 +969,16 @@ def test_rdna_dense_resident_pricing_per_platform():
             parts.dense_resident_bytes_resident_mode(
                 "TESSERA_FP8", 64, 32, native_roles=[role_w], backend=bad,
             )
+
+    # dense_static_scale_bytes is 0 on RDNA (nvfp4_route deletes trellis_input_global_scale)
+    # and 4 per static NVFP4 dense module on CUDA — shared by export_serving and merge_serving_parts.
+    modules = {
+        "m0": {"family": "TESSERA_NVFP4", "activation_contract": "e2m1_group16_ue4m3_static"},
+        "m1": {"family": "TESSERA_BF16"},
+        "moe": {"family": "TESSERA_NVFP4", "structure": "routed_moe"},
+    }
+    assert parts.dense_static_scale_bytes(modules, backend="cuda") == 4
+    for platform in sorted(parts.RDNA_PRICING_PLATFORMS):
+        assert parts.dense_static_scale_bytes(modules, backend=platform) == 0
+    with pytest.raises(ValueError, match="backend 'gfx1100'"):
+        parts.dense_static_scale_bytes(modules, backend="gfx1100")

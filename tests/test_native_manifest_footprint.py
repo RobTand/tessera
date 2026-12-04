@@ -71,3 +71,36 @@ def test_manifest_counts_native_e2m1_window_roles_and_shared_activation_scale(mo
     assert priced == actual
     assert roles[0].ratio.item() == 0.5
     assert roles[1].ratio.item() == 2.0
+
+
+@pytest.mark.parametrize('family', ['TESSERA_BF16', 'TESSERA_FP8'])
+def test_rdna_dense_one_term_triton_fallback_prices_actual_prepared_bundle(family):
+    """Fractional rungs change rate inside K=16 groups and serve on LANE_TRITON on RDNA."""
+    from tessera.serving_parts import RDNA_PRICING_PLATFORMS
+
+    value_family = family == 'TESSERA_BF16'
+    rows, bits = 64, 14
+    rates = (3, 4) * 16  # 3.5 bpp Bresenham schedule: fails RDNA K=16 group-constant rule -> LANE_TRITON
+    rep = pack_bitstream(torch.zeros((rows, len(rates)), dtype=torch.int64), rates)
+    unit = kg.WindowGemvUnit(
+        rep=rep, table=torch.zeros(1 << bits, dtype=torch.bfloat16),
+        scale=torch.ones(rows, dtype=torch.float32), window_bits=bits, plan=kg.Plan(),
+        codes_of_state=None if value_family else torch.zeros(1 << bits, dtype=torch.uint8),
+        native=None if value_family else torch.zeros(256, dtype=torch.uint8),
+        family='value' if value_family else 'e4m3')
+    frozen = prepare_window_gemm(unit, quantizer=None)
+    prepared = PreparedDenseNativeModule(
+        [SimpleNamespace(name='q', rows=rows, bundle=frozen)], rows=rows,
+        columns=len(rates), device=torch.device('cpu'), family=unit.family)
+    route_scale = prepared.row_scale()
+    actual = prepared.packed_bytes() + route_scale.numel() * route_scale.element_size()
+    role = {'rows': rows, 'cols': len(rates), 'rates': rates, 'window_bits': bits, 'tile_rows': TILE_ROWS}
+    for platform in sorted(RDNA_PRICING_PLATFORMS):
+        assert dense_resident_bytes_resident_mode(family, rows, len(rates), native_roles=[role], backend=platform) == actual
+    # Two-term dense FP8 has no Triton fallback on RDNA and still refuses fractional rates.
+    if family == 'TESSERA_FP8':
+        with pytest.raises(ValueError, match='group|tile_rows'):
+            dense_resident_bytes_resident_mode(
+                family, rows, len(rates), native_roles=[role],
+                backend='gfx1201', activation_contract='e4m3_per_row_unfloored_t2',
+            )

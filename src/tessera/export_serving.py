@@ -199,11 +199,11 @@ from tessera.stock import (  # noqa: E402
     share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
-    BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode, export_identity,
-    checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
+    BODY_LAYER, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
+    export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
-    partition_owner, per_rank_fit_items, rdna_group_rates, rdna_routed_stack_resident_bytes, require_json,
-    require_resident_pricing_backend, routed_fused_unit_bytes,
+    partition_owner, per_rank_fit_items, rdna_group_rates, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
+    require_json, require_resident_pricing_backend, routed_fused_unit_bytes,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     vocab_parallel_rows, wire_input_scale_key, write_serving_manifest)
@@ -1651,7 +1651,34 @@ def _routed_unit_bytes(family, layout, activation_contract=None, *, backend: str
 
 
 def _pricing_backend(target_platform: str | None) -> str:
-    return target_platform if is_rdna_pricing_backend(target_platform) else "cuda"
+    if target_platform is None or (type(target_platform) is str and target_platform.startswith("sm_")):
+        return "cuda"
+    if is_rdna_pricing_backend(target_platform):
+        return target_platform
+    supported = ", ".join(sorted(RDNA_PRICING_PLATFORMS))
+    raise SystemExit(
+        f"--target-platform {target_platform!r} has no resident byte pricing "
+        f"(supported: sm_* for CUDA, or {supported} for RDNA)"
+    )
+
+
+def _check_target_platform_backing(target_platform: str | None, family: str, target: str, *,
+                                   allow_unserveable: bool, overrides: list | None = None) -> None:
+    """Refuse exporting a family that --target-platform marks unbacked in runtime_contract.json."""
+    if not is_rdna_pricing_backend(target_platform):
+        return
+    from tessera.serving.backend import platform_backs
+
+    payload = {"TESSERA_BF16": "TESSERA_BF16_K1", "TESSERA_FP8": "TESSERA_E4M3_K1",
+               "TESSERA_NVFP4": "TESSERA_E2M1_K2"}.get(family)
+    if payload is None or platform_backs(payload, target_platform):
+        return
+    refusal = (f"{target}: platform {target_platform!r} does not back {payload} in "
+               "runtime_contract.json; refusing export (use --allow-unserveable for a screening export)")
+    if not allow_unserveable:
+        raise SystemExit(refusal)
+    if overrides is not None:
+        overrides.append({"target": target, "structure": "platform_backing", "refusal": refusal})
 
 
 def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
@@ -1757,19 +1784,19 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
             for group, projections in MOE_GROUP_PROJECTIONS.items():
                 geometry = record["groups"][group]
                 for projection, rung in zip(projections, descriptor["q256"][group]):
-                    rates = bresenham_rate_schedule(root_from_q256(rung), geometry["columns"], cap=8)
-                    layout = {"group": group, "projection": projection, "rows": geometry["rows_each"],
-                              "cols": geometry["columns"], "rates": rates}
                     for tp_size in sorted({1, fit_tp_size}):
                         for rank in range(tp_size):
                             why = None
                             try:
+                                rates = bresenham_rate_schedule(root_from_q256(rung), geometry["columns"], cap=8)
+                                layout = {"group": group, "projection": projection, "rows": geometry["rows_each"],
+                                          "cols": geometry["columns"], "rates": rates}
                                 cut = routed_unit_rank_cut(layout, tp_size, rank)
                                 if record["family"] == NVFP4 and cut["rows"] % 2:
                                     why = f"RDNA W4A4 requires even rows, got {cut['rows']}"
                                 else:
                                     rdna_group_rates(cut["rates"])
-                            except (SystemExit, ValueError) as exc:
+                            except (SystemExit, ValueError, GrammarError) as exc:
                                 why = str(exc)
                             if why is None:
                                 continue
@@ -2852,6 +2879,11 @@ def _main(resources):
     check_recipe(default_grid, args.q256,
                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
     check_lanes(required_lanes, default_grid, args.q256)
+    _pricing_backend(args.target_platform)
+    _check_target_platform_backing(
+        args.target_platform, family_for(default_grid), "default",
+        allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+    )
     source_argument = args.src
     source_snapshot = None
     if not args.partition and (dense_phase or args.cached_units or args.cached_expert_units):
@@ -2951,6 +2983,10 @@ def _main(resources):
                              research_records=research_gate_records)
                 check_lanes(required_lanes, g, int(spec["q256"]), where=name,
                             structure=structure)
+                _check_target_platform_backing(
+                    args.target_platform, family_for(g), name,
+                    allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+                )
                 overrides[name] = (g, int(spec["q256"]))
                 if "source_layout" in spec:
                     source_layout_overrides[name] = spec["source_layout"]
@@ -3681,6 +3717,10 @@ def _main(resources):
     module_replay_groups: dict[str, list[dict]] = {}
     if args.shared_candidate_pricing and args.partition:
         raise SystemExit("--shared-candidate-pricing requires a whole artifact, not a serving part")
+    if args.shared_candidate_pricing and is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
+        raise SystemExit(
+            f"--shared-candidate-pricing is CUDA-only and cannot be combined with --target-platform {args.target_platform!r}"
+        )
     twin_modules: dict[str, list[str]] = {NVFP4: [], FP8: [], BF16: []}
     twin_records: dict[str, dict] = {}
     # No seed: every ignored module is named from the tensor that was passed
@@ -4046,18 +4086,32 @@ def _main(resources):
             native_roles = None
             if family != NVFP4:
                 from tessera.window_geometry import TILE_ROWS
-                role_tile = RDNA_TILE_ROWS if is_rdna_pricing_backend(pricing_backend) else TILE_ROWS
-                native_roles = [{"rows": role_rows, "cols": cols, "rates": unit.rates,
-                                 "window_bits": unit.window_bits, "tile_rows": role_tile}
-                                for _name, role_rows, _blob, unit, _forests in roles]
+                raw_roles = [{"rows": role_rows, "cols": cols, "rates": unit.rates,
+                              "window_bits": unit.window_bits}
+                             for _name, role_rows, _blob, unit, _forests in roles]
+                use_rdna_tile = (is_rdna_pricing_backend(pricing_backend)
+                                 and (operator == FP8_T2 or rdna_roles_eligible(raw_roles)))
+                role_tile = RDNA_TILE_ROWS if use_rdna_tile else TILE_ROWS
+                native_roles = [{**role, "tile_rows": role_tile} for role in raw_roles]
+            try:
+                if family == NVFP4:
+                    if module in dense_input_scales:
+                        a_scale = dense_input_scales[module]
+                        shard_payload[wire_input_scale_key(module + ".wire_bytes")] = torch.tensor([a_scale], dtype=torch.float32)
+                        record["input_global_scale"] = a_scale
+                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
+                        family, rows_total, cols, native_roles=native_a4_roles,
+                        backend=pricing_backend, activation_contract=operator)
+                elif family == BF16:
+                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
+                        family, rows_total, cols, native_roles=native_roles, backend=pricing_backend)
+                else:
+                    record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
+                        family, rows_total, cols, native_roles=native_roles,
+                        backend=pricing_backend, activation_contract=operator)
+            except ValueError as exc:
+                raise SystemExit(f"{module}: cannot price native retained planes from its wire ({exc})") from exc
             if family == NVFP4:
-                if module in dense_input_scales:
-                    a_scale = dense_input_scales[module]
-                    shard_payload[wire_input_scale_key(module + ".wire_bytes")] = torch.tensor([a_scale], dtype=torch.float32)
-                    record["input_global_scale"] = a_scale
-                record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                    family, rows_total, cols, native_roles=native_a4_roles,
-                    backend=pricing_backend, activation_contract=operator)
                 if twin is not None:
                     moved, divisor = share_global({module_of(m): stock_tensors[m] for m in members})
                     for m in members:
@@ -4072,17 +4126,12 @@ def _main(resources):
                             [a_scale], dtype=torch.float32)
                     record["twin_shared_divisor"] = divisor
             elif family == BF16:
-                record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                    family, rows_total, cols, native_roles=native_roles, backend=pricing_backend)
                 if twin is not None:
                     for m in members:
                         # One tensor, under the ORIGINAL name: the twin is an
                         # ordinary BF16 checkpoint, not a compressed one.
                         twin_payload[m] = stock_tensors[m]["weight"][:plan[m][2]].cpu().contiguous()
             else:
-                record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                    family, rows_total, cols, native_roles=native_roles,
-                    backend=pricing_backend, activation_contract=operator)
                 if twin is not None:
                     for m in members:
                         for key, value in stock_tensors[m].items():
@@ -4183,10 +4232,13 @@ def _main(resources):
         # class counters are the only stack-wide persistent tensors. E2M1 adds
         # per-part offsets and its native launch tables once per stack.
         pricing_backend = _pricing_backend(args.target_platform)
-        routed_units_bytes, routed_stack_bytes = routed_stack_resident_bytes(
-            spec["family"], spec["experts"], routed_layouts[stack],
-            expert_classes=spec["expert_classes"], native_library=spec["native_library"],
-            activation_contract=spec["activation_contract"], backend=pricing_backend)
+        try:
+            routed_units_bytes, routed_stack_bytes = routed_stack_resident_bytes(
+                spec["family"], spec["experts"], routed_layouts[stack],
+                expert_classes=spec["expert_classes"], native_library=spec["native_library"],
+                activation_contract=spec["activation_contract"], backend=pricing_backend)
+        except ValueError as exc:
+            raise SystemExit(f"{stack}: cannot price native retained planes from its wire ({exc})") from exc
         if is_rdna_pricing_backend(pricing_backend):
             stack_record["resident_bytes_resident_mode"] = routed_units_bytes + routed_stack_bytes
         else:
@@ -4321,8 +4373,7 @@ def _main(resources):
         mtp_duplicate_bytes=(mtp_draft_embed_head_duplicate_bytes(vocab_tensors.values(), fit_tp)
                              if mtp_layers > 0 else 0),
         mtp_layers=mtp_layers,
-        dense_static_scale_bytes=(0 if is_rdna_pricing_backend(pricing_backend)
-                                  else dense_static_scale_bytes(module_records)),
+        dense_static_scale_bytes=dense_static_scale_bytes(module_records, backend=pricing_backend),
         embedding_bytes_by_rank=(module_records[module_of(EMBEDDING_WEIGHT)]["resident_bytes_by_rank"]
                                  if embedding is not None else ()))
     params = totals["quantized_params"]

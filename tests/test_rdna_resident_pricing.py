@@ -47,22 +47,31 @@ def _channel_unit(rows: int, cols: int, *, family: str, rates, window_bits: int 
     size = 1 << window_bits
     scale = (0.1 + 0.05 * torch.rand(rows, generator=gen, dtype=torch.float32)).contiguous()
     init = torch.randint(0, size, (cols,), generator=gen, dtype=torch.int32)
+    if device.type != "cpu":
+        rep = rep.to(device)
+        scale = scale.to(device)
+        init = init.to(device)
     if family == "value":
         table = (torch.randn(size, generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16).contiguous()
-        unit = kg.WindowGemvUnit(
+        if device.type != "cpu":
+            table = table.to(device)
+        return kg.WindowGemvUnit(
             rep=rep, table=table, scale=scale, window_bits=window_bits, plan=kg.Plan(),
             family="value", initial_state=init, row_offset=0,
         )
-    else:
-        codes_of_state = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8)
-        native = torch.arange(256, dtype=torch.uint8)
-        unit = kg.WindowGemvUnit(
-            rep=rep, table=torch.zeros(size, dtype=torch.bfloat16), scale=scale,
-            window_bits=window_bits, plan=kg.Plan(),
-            codes_of_state=codes_of_state, native=native,
-            family="e4m3", initial_state=init, row_offset=0,
-        )
-    return unit.to(device) if device.type != "cpu" else unit
+    codes_of_state = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8)
+    native = torch.arange(256, dtype=torch.uint8)
+    table = torch.zeros(size, dtype=torch.bfloat16)
+    if device.type != "cpu":
+        codes_of_state = codes_of_state.to(device)
+        native = native.to(device)
+        table = table.to(device)
+    return kg.WindowGemvUnit(
+        rep=rep, table=table, scale=scale,
+        window_bits=window_bits, plan=kg.Plan(),
+        codes_of_state=codes_of_state, native=native,
+        family="e4m3", initial_state=init, row_offset=0,
+    )
 
 
 def _lut_unit(rows: int, cols: int, *, rates, window_bits: int = NATIVE_WINDOW_BITS,
@@ -231,21 +240,28 @@ def test_rdna_hip_sources_avoid_templated_const_data_ptr():
     """PyTorch 2.11 ROCm headers declare ``TensorBase::const_data_ptr<T>`` with an
     ``enable_if_t`` default template parameter that Clang ``hipcc`` mangles
     differently from GCC-built ``libtorch_cpu.so``, causing undefined-symbol
-    failures at ``.so`` load. Keep RDNA HIP sources on ``mutable_data_ptr<T>``
-    or untyped ``const_data_ptr()``.
+    failures at ``.so`` load. Keep RDNA HIP sources and headers on
+    ``mutable_data_ptr<T>`` or untyped ``const_data_ptr()``.
     """
+    import ast
+    import inspect
     from pathlib import Path
     import re
+    from tessera import rdna_quant
 
     csrc = Path(__file__).resolve().parents[1] / "src" / "tessera" / "serving" / "csrc"
+    # Derive the complete RDNA .cu/.cuh set from the modules that load them (Rule 3).
+    names: set[str] = set(rdna_quant._RDNA_PREFIX_BY_ENTRY) | set(rdna_quant._QUANT_SOURCES) | {"rdna_wmma.cuh"}
+    for mod in (rdna_regdirect, rdna_regdirect_bf16, rdna_regdirect_a4):
+        tree = ast.parse(inspect.getsource(mod._extension))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith((".cu", ".cuh")):
+                names.add(node.value)
+    assert len(names) >= 9, f"expected all RDNA .cu/.cuh sources, got {sorted(names)}"
+
     pattern = re.compile(r"\bconst_data_ptr\s*<")
     hits = []
-    for name in (
-        "rdna_quant.cu",
-        "rdna_regdirect.cu",
-        "rdna_regdirect_bf16.cu",
-        "rdna_regdirect_a4.cu",
-    ):
+    for name in sorted(names):
         text = (csrc / name).read_text()
         for lineno, line in enumerate(text.splitlines(), 1):
             if pattern.search(line):
