@@ -356,8 +356,13 @@ def test_refuses_glm_draft_head_outside_selected_layers(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
-def test_partition_refuses_source_scale_mapped_to_selected_head(tmp_path, monkeypatch):
-    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, config(64, 256))
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.mark.parametrize(("rename", "add_scale"), [(False, True), (True, False), (True, True)],
+                         ids=["source-scale", "target-alias", "target-alias-and-scale"])
+def test_partition_refuses_aliases_of_selected_head(tmp_path, monkeypatch, merge, rename, add_scale):
+    source = config(64, 256)
+    source["architectures"] = [QWEN4]
+    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, source)
     donor = tmp_path / "scales.safetensors"
     save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(donor))
     out = run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
@@ -365,20 +370,61 @@ def test_partition_refuses_source_scale_mapped_to_selected_head(tmp_path, monkey
                      "--partition-runtime-image", "test/image@sha256:" + "a" * 64, grid="BF16")
     validate_serving_part(out, src, partition=(0, 1))
 
-    stale = "lm_head.trellis_input_global_scale"
-    for directory in (src, out):
-        shard = directory / "model.safetensors"
-        save_file({**load_file(str(shard)), stale: torch.tensor([3.0])}, str(shard))
-    index_path = out / "model.safetensors.index.json"
-    index = json.loads(index_path.read_text())
-    index["weight_map"][stale] = shard.name
-    index_path.write_text(json.dumps(index))
+    canonical = RUNTIME_HEAD.removesuffix(".weight")
+    shard = out / "model.safetensors"
+    tensors = load_file(str(shard))
     manifest_path = out / "tessera_serving_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     part = manifest["export_partition"]
-    part["source_tensors"].append(stale)
-    part["identity"]["source"] = source_part_identity(src)
+    if rename:
+        manifest["modules"]["lm_head"] = manifest["modules"].pop(canonical)
+        cfg_path = out / "tessera_part_config.json"
+        cfg = json.loads(cfg_path.read_text())
+        group, = cfg["quantization_config"]["config_groups"].values()
+        group["targets"] = ["lm_head"]
+        cfg_path.write_text(json.dumps(cfg))
+        tensors = {name.replace(canonical + ".", "lm_head.", 1): value for name, value in tensors.items()}
+    if add_scale:
+        stale = (canonical if rename else "lm_head") + ".trellis_input_global_scale"
+        source_shard = src / shard.name
+        tensors[stale] = torch.tensor([3.0])
+        save_file({**load_file(str(source_shard)), stale: tensors[stale]}, str(source_shard))
+        part["source_tensors"].append(stale)
+        part["identity"]["source"] = source_part_identity(src)
+    save_file(tensors, str(shard))
+    index_path = out / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"] = dict.fromkeys(tensors, shard.name)
+    index_path.write_text(json.dumps(index))
     part["output_sha256"][shard.name] = sha256_file(shard)
     manifest_path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError, match=stale):
-        validate_serving_part(out, src, partition=(0, 1))
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match="canonical.*language_model.lm_head" if rename else stale):
+        if merge:
+            merge_serving_parts([out], merged, src)
+        else:
+            validate_serving_part(out, src, partition=(0, 1))
+    assert not merged.exists()
+
+
+@pytest.mark.parametrize("count", [1, 2], ids=["within-part", "across-parts"])
+def test_part_output_rejects_two_keys_for_one_runtime_parameter(tmp_path, monkeypatch, count):
+    source = config(64, 16)
+    source["architectures"] = [QWEN4]
+    parameter = "layers.1.mlp.down_proj.bias"
+    src = _write(tmp_path, {HEAD: torch.ones(64, 16, dtype=torch.bfloat16),
+                            "model.language_model." + parameter: torch.zeros(64),
+                            "language_model.model." + parameter: torch.ones(64)}, source)
+    parts = [run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", "--partition", f"{rank}/{count}",
+                        "--partition-runtime-image", "test/image@sha256:" + "a" * 64,
+                        out=tmp_path / f"part{rank}") for rank in range(count)]
+    merged = tmp_path / "merged"
+    if count == 2:
+        for rank, part in enumerate(parts):
+            validate_serving_part(part, src, partition=(rank, count))
+    with pytest.raises(ValueError, match=r"both map to .*language_model.model.layers.1.mlp.down_proj.bias"):
+        if count == 1:
+            validate_serving_part(parts[0], src, partition=(0, 1))
+        else:
+            merge_serving_parts(parts, merged, src)
+    assert not merged.exists()
