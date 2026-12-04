@@ -60,6 +60,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..arithmetic_models import GFX_ARCH_RE as _GFX_TOKEN, cuda_capability_token
 from ..e4m3_operands import E4M3_MMA_MIN_CAPABILITY, E4M3_MMA_MIN_SM, platform_uses_fp16_e4m3_operands
 
 __all__ = [
@@ -93,12 +94,6 @@ PLATFORM_TOKEN_ENV = "TESSERA_PLATFORM_TOKEN"
 #: spelling (``gfx1201:xnack-``) is a DEVICE NAME, not a token; it is stripped
 #: by :func:`gcn_arch_token` before it is ever used as a key.
 _TOKEN = re.compile(r"\A(?:sm_[0-9]+|gfx[0-9a-f]+)\Z")
-
-#: The AMD half of the same vocabulary.  ``gcn_arch_token`` matches against
-#: this and not against ``_TOKEN``: an ``sm_`` spelling arriving where a
-#: ``gcnArchName`` was expected is a caller that read the wrong property, and
-#: passing it through would mint a platform key for the wrong vendor.
-_GFX_TOKEN = re.compile(r"\Agfx[0-9a-f]+\Z")
 
 _ROCM_HOME_ENV = ("ROCM_HOME", "ROCM_PATH")
 _ROCM_DEFAULT = "/opt/rocm"
@@ -143,7 +138,7 @@ def capability_token(capability) -> str:
     ``(12, 0)`` and would mint ``sm_120``, a real NVIDIA platform.
     """
     major, minor = capability
-    return f"sm_{int(major)}{int(minor)}"
+    return cuda_capability_token(int(major), int(minor))
 
 
 def uses_fp16_e4m3_operands(device) -> bool:

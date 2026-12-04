@@ -216,6 +216,21 @@ def inspect(arch, notes, disassembly):
     return result
 
 
+def source_paths(root: Path | None = None) -> tuple[Path, ...]:
+    """Return the exact RDNA kernel and probe source files hashed into receipts."""
+    base = Path(__file__).resolve().parents[2] if root is None else Path(root)
+    return (
+        base / "tests/csrc/test_rdna_wmma_arith.hip",
+        base / "src/tessera/serving/csrc/rdna_quant.cuh",
+        base / "src/tessera/serving/csrc/rdna_wmma.cuh",
+    )
+
+
+def source_sha256(root: Path | None = None) -> dict[str, str]:
+    """Compute current SHA-256 digests for the RDNA kernel and probe sources."""
+    return {p.name: sha256(p.read_bytes()).hexdigest() for p in source_paths(root)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
@@ -226,7 +241,6 @@ def main():
     parser.add_argument("--json-out", type=Path, required=True)
     args = parser.parse_args()
     args.arch = args.target or args.arch
-    here = Path(__file__).resolve().parent
     hipcc = shutil.which("hipcc")
     if not hipcc:
         parser.error("hipcc is required on PATH")
@@ -238,8 +252,7 @@ def main():
             parser.error(f"{tool} is required with hipcc")
         return prog
 
-    sources = (here / "test_rdna_wmma_arith.hip", here.parents[1] / "src/tessera/serving/csrc/rdna_quant.cuh",
-               here.parents[1] / "src/tessera/serving/csrc/rdna_wmma.cuh")
+    sources = source_paths()
     common = [hipcc, f"--offload-arch={args.arch}", "-std=c++17", "-O2", "-fno-fast-math",
               "-I" + str(sources[1].parent), sources[0]]
     include = args.torch_include
@@ -253,7 +266,7 @@ def main():
         isa = subprocess.check_output([llvm("llvm-objdump"), "-d", f"--mcpu={args.arch}", obj], text=True)
         version = subprocess.check_output([hipcc, "--version"], text=True).splitlines()
         receipt = dict(schema=SCHEMA, arch=args.arch, mode="compile-only",
-                       source_sha256={p.name: sha256(p.read_bytes()).hexdigest() for p in sources},
+                       source_sha256=source_sha256(),
                        quant_input_types=["c10::BFloat16", "c10::Half"] if include else ["hip_bfloat16", "_Float16"],
                        compiler="\n".join(line for line in version if "version" in line.lower()),
                        code_object_sha256=sha256(obj.read_bytes()).hexdigest(), kernels=inspect(args.arch, notes, isa))

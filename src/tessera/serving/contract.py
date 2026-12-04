@@ -131,8 +131,11 @@ from ..metadata import (
 
 from ..arithmetic_models import (
     ARITHMETIC_MODELS,
+    GFX_ARCH_RE,
     NVIDIA_SM121_MXF4NVF4,
+    RDNA_WMMA_RECEIPT_SCHEMA,
     arithmetic_models_for,
+    cuda_capability_token,
     require_silicon_arithmetic_receipt,
 )
 from .activation_attestation import validate_activation_quantizers
@@ -409,20 +412,22 @@ def _validate_platform_entries(block: Mapping[str, Any],
                       optional=_PLATFORM_OPTIONAL_KEYS | {"activation_contracts", "arithmetic_identities"})
         if backend == "cuda":
             capability = entry[arch_key]
-            if (not isinstance(capability, list) or len(capability) != 2
-                    or any(not _is_int(v) or v < 0 for v in capability)):
+            if not isinstance(capability, list) or len(capability) != 2:
                 raise ValueError(f"{where}.compute_capability must be [major, minor], "
                                  f"got {capability!r}")
-            expected_key = f"sm_{capability[0]}{capability[1]}"
+            try:
+                expected_key = cuda_capability_token(capability[0], capability[1])
+            except ValueError as exc:
+                raise ValueError(f"{where}.compute_capability: {exc}") from exc
             if key != expected_key:
                 raise ValueError(
                     f"{where}.compute_capability {capability!r} names platform {expected_key!r}, "
                     f"not {key!r}")
         else:
             arch = entry[arch_key]
-            if not isinstance(arch, str) or not arch or ":" in arch:
+            if not isinstance(arch, str) or ":" in arch or not GFX_ARCH_RE.fullmatch(arch):
                 raise ValueError(
-                    f"{where}.gcn_arch must be a bare architecture name, got {arch!r}. "
+                    f"{where}.gcn_arch must be a bare architecture name (gfx<hex>), got {arch!r}. "
                     "The feature suffixes torch reports (gfx1201:xnack-) are a build "
                     "target's decoration, not a second platform.")
             if key != arch:
@@ -3682,7 +3687,8 @@ def classify_construction(entry: Mapping[str, Any], checkpoint_module: str) -> t
 
 
 def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
-                              summaries=None) -> None:
+                              summaries=None,
+                              expected_rdna_source_sha256: Mapping[str, str] | None = None) -> None:
     """Check summary and silicon arithmetic receipt files in a source tree."""
     root = Path(root)
     referenced_silicon = {
@@ -3693,8 +3699,12 @@ def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
     for path in _NUMERICS_ROOT.rglob("*.json") if summaries is None else summaries:
         if Path(path).resolve() in referenced_silicon:
             continue
-        if any(r["verdict"] != "PASS" for r in json.loads(path.read_bytes())["records"]):
-            raise ValueError(f"{path}: non-PASS unit")
+        parsed = json.loads(path.read_bytes())
+        if not isinstance(parsed, Mapping) or not isinstance(parsed.get("records"), list):
+            raise ValueError(f"{path}: arithmetic summary must carry a 'records' list")
+        for row in parsed["records"]:
+            if not isinstance(row, Mapping) or row.get("verdict") != "PASS":
+                raise ValueError(f"{path}: non-PASS unit")
     rule_sha256 = hashlib.sha256(Path(rule_path).read_bytes()).hexdigest()
     for cell in contract["lane_eligibility"]["cells"]:
         evidence = cell_evidence(cell).get("arithmetic")
@@ -3706,7 +3716,20 @@ def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
             sr_raw = (root / sr["receipt"]).read_bytes()
             if hashlib.sha256(sr_raw).hexdigest() != sr["sha256"]:
                 raise ValueError(f"{at}: silicon_receipt sha256 differs")
-            require_silicon_arithmetic_receipt(json.loads(sr_raw), identity=sr["arithmetic_identity"])
+            model = ARITHMETIC_MODELS.get(sr["arithmetic_identity"])
+            source_digests = None
+            if model is not None and model.receipt_schema == RDNA_WMMA_RECEIPT_SCHEMA:
+                if expected_rdna_source_sha256 is None:
+                    raise ValueError(
+                        f"{at}: RDNA silicon_receipt requires expected_rdna_source_sha256 "
+                        "bound to the in-tree RDNA kernel sources"
+                    )
+                source_digests = expected_rdna_source_sha256
+            require_silicon_arithmetic_receipt(
+                json.loads(sr_raw),
+                identity=sr["arithmetic_identity"],
+                expected_source_sha256=source_digests,
+            )
         raw = (root / evidence["receipt"]).read_bytes()
         if hashlib.sha256(raw).hexdigest() != evidence["sha256"]:
             raise ValueError(f"{at}: sha256 differs")
