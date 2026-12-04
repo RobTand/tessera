@@ -273,10 +273,18 @@ def test_cli_fingerprints_inputs_and_preserves_existing_receipts(tmp_path, refus
     assert out.read_bytes() == before
 
 
-@pytest.mark.parametrize("change", [
-    None, "shard", "manifest", "missing", "empty", "nested", "shard_directory", "symlink", "redirect",
+@pytest.mark.parametrize(("change", "manifest_override", "lane_flags"), [
+    *((change, None, []) for change in (
+        None, "shard", "manifest", "missing", "empty", "nested", "shard_directory",
+        "symlink", "redirect", "current_swap", "extra_shard", "extra_shard_drift")),
+    ("invalid_manifest", b"{}", []),
+    ("invalid_manifest", b"{}", ["--no-manifest-lanes"]),
+    ("invalid_manifest", b"{", []),
+    ("invalid_manifest", b"{", ["--no-manifest-lanes"]),
+    ("invalid_manifest", b'{"modules":{"m":{"roles":[{"tensor":"w","wire_bytes":0,"rows":1,"cols":1}]}}}', []),
 ])
-def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
+def test_census_seals_checkpoint_at_engine_load(
+        tmp_path, monkeypatch, change, manifest_override, lane_flags):
     from types import SimpleNamespace
 
     from tessera.serving.runtime_image import container_env, resolve
@@ -292,7 +300,10 @@ def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
     shard = "poids-é.safetensors"
     fixtures = {
         "config.json": b"{}\n",
-        "tessera_serving_manifest.json": b'{ "requires_lanes": [] }\n',
+        "tessera_serving_manifest.json": manifest_override or json.dumps({
+            "requires_lanes": [],
+            "modules": {"m": {"roles": [{"tensor": "w", "wire_bytes": 1, "rows": 1, "cols": 1}]}},
+        }).encode(),
         "tokenizer/vocab.json": b"{}",
         "quant_config.json": '{"provenance":{"artifact_inventory":"remove","label":"é"}}'.encode(),
         "book.pqcb": b"codebook",
@@ -316,11 +327,38 @@ def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
     if change == "missing":
         (model / "tessera_serving_manifest.json").unlink()
 
+    requested_model = model
+    current = tmp_path / "current"
+    extra = ".shipcard.extra.safetensors"
+    if change == "current_swap":
+        from shutil import copytree
+
+        checkpoint_a = tmp_path / "a"
+        checkpoint_b = tmp_path / "b"
+        checkpoint_a.mkdir()
+        model.rename(checkpoint_a / "model")
+        copytree(checkpoint_a, checkpoint_b)
+        (checkpoint_b / "model" / shard).write_bytes(b"wrong!!!")
+        current.symlink_to(checkpoint_a, target_is_directory=True)
+        requested_model = current / "model"
+    if change in {"extra_shard", "extra_shard_drift"}:
+        (model / extra).write_bytes(b"extra")
+
     calls = []
+    load_paths = []
 
     class Engine:
         def __init__(self, *, model, **_kwargs):
-            assert Path(model) == tmp_path / "model"
+            load_path = Path(model)
+            load_paths.append(load_path)
+            if change == "current_swap":
+                current.unlink()
+                current.symlink_to(checkpoint_b, target_is_directory=True)
+                try:
+                    assert (load_path / shard).read_bytes() == b"weight-A"
+                finally:
+                    current.unlink()
+                    current.symlink_to(checkpoint_a, target_is_directory=True)
             calls.append("load")
 
         def get_tokenizer(self):
@@ -334,6 +372,8 @@ def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
             if params.max_tokens == 8:
                 if change == "shard":
                     (model / shard).write_bytes(b"weight-B")
+                if change == "extra_shard_drift":
+                    (model / extra).write_bytes(b"drift")
                 if change == "manifest":
                     replacement = model / "replacement.json"
                     replacement.write_bytes(fixtures["tessera_serving_manifest.json"])
@@ -357,17 +397,26 @@ def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
         "present": True, "local_id": "sha256:" + "a" * 64, "repo_digests": [IMAGE]}))
     monkeypatch.setattr(sys, "argv", ["tessera_route_census.py"])
     monkeypatch.setattr(census, "parse_args", lambda: parse(
-        [str(model), str(output), "--runtime-image", IMAGE], env=env))
+        [str(requested_model), str(output), "--runtime-image", IMAGE, *lane_flags], env=env))
 
-    if change:
+    if change not in {None, "current_swap", "extra_shard"}:
         with pytest.raises((ValueError, OSError), match={
             "shard": "changed", "manifest": "changed", "missing": "tessera_serving_manifest",
             "empty": "safetensors", "nested": "nested", "symlink": "regular file",
             "redirect": "VLLM_MODEL_REDIRECT_PATH", "shard_directory": "other.safetensors",
+            "invalid_manifest": "tessera_serving_manifest", "extra_shard_drift": "changed",
         }[change]):
             census.main()
         assert not output.exists()
-        assert calls == (["load", 1, 8] if change in {"shard", "manifest"} else [])
+        assert calls == (["load", 1, 8] if change in {"shard", "manifest", "extra_shard_drift"} else [])
+        assert all(not path.exists() for path in load_paths)
+        return
+
+    if change == "current_swap":
+        assert census.main() == 1
+        assert json.loads(output.read_text())["checkpoint"] == str(requested_model)
+        assert calls == ["load", 1, 8]
+        assert all(not path.exists() for path in load_paths)
         return
 
     def entry(raw):
@@ -375,7 +424,7 @@ def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
 
     model_sha = sha(canonical({
         "config_sha": sha(fixtures["config.json"]),
-        "weights": {shard: 8},
+        "weights": {shard: 8, **({extra: 5} if change == "extra_shard" else {})},
         "quant_config_sha": sha(b'{"provenance":{"label":"\\u00e9"}}'),
         "codebooks": {"book.pqcb": entry(fixtures["book.pqcb"])},
         "auxiliary_files": {name: entry(fixtures[name]) for name in
@@ -388,14 +437,18 @@ def test_census_seals_checkpoint_at_engine_load(tmp_path, monkeypatch, change):
         receipt = json.loads(output.read_text())
         assert receipt["schema"] == "tessera.serving.route_census/2"
         identity = receipt["checkpoint_identity"]
+        shards = {shard: entry(weights)}
+        if change == "extra_shard":
+            shards[extra] = entry(b"extra")
         assert identity == {
             "model_sha": model_sha,
             "weight_content_sha256": sha(canonical({
                 "schema": "prismaquant.weight_content_manifest/1", "algorithm": "sha256",
-                "files": {shard: entry(weights)},
+                "files": shards,
             }, ascii=False)),
             "tessera_serving_manifest_sha256": sha(fixtures["tessera_serving_manifest.json"]),
         }
         identities.append(identity["weight_content_sha256"])
     assert identities[0] != identities[1]
     assert calls == ["load", 1, 8, "load", 1, 8]
+    assert all(not path.exists() for path in load_paths)

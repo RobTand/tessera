@@ -129,8 +129,6 @@ import sys
 import time
 from types import SimpleNamespace
 
-from tessera.checkpoint_identity import CHECKPOINT_SIDECAR_NAMES
-
 
 #: The regimes this tool can actually drive, in the contract's vocabulary: one
 #: many-row forward and one one-row forward.  It is a statement about this
@@ -1851,6 +1849,14 @@ def main() -> int:
         if os.environ.get(name):
             raise ValueError(f"checkpoint load override is forbidden: {name}")
 
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    with open_census_checkpoint(args.model) as checkpoint:
+        return _run_census(args, checkpoint)
+
+
+def _run_census(args, checkpoint):
+    load_path, config_raw, manifest, sidecars, verify_checkpoint = checkpoint
     # The census function must run in the process that holds the model.
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
@@ -1860,9 +1866,6 @@ def main() -> int:
 
     import tessera
     import tessera.serving as serving
-    from tessera.checkpoint_identity import (
-        checkpoint_sidecar_bytes, checkpoint_sidecar_digests, seal_census_checkpoint,
-    )
     from tessera.serving import bf16_route, fp8_route, moe_route, nvfp4_route
     from tessera.serving.census import rank_census_record
     from tessera.serving.contract import (
@@ -1977,13 +1980,8 @@ def main() -> int:
     # types the census command.
     required_lanes = list(args.require_lane or ())
     manifest_lanes = []
-    sidecar_bytes = checkpoint_sidecar_bytes(args.model)
-    sidecars = checkpoint_sidecar_digests(sidecar_bytes)
-    config_raw, manifest_raw = (sidecar_bytes[name] for name in CHECKPOINT_SIDECAR_NAMES)
-    if manifest_raw is None:
-        raise ValueError("checkpoint is missing tessera_serving_manifest.json")
     if not args.no_manifest_lanes:
-        manifest_lanes = list(json.loads(manifest_raw).get("requires_lanes") or ())
+        manifest_lanes = list(manifest.get("requires_lanes") or ())
     for lane in manifest_lanes:
         if lane not in required_lanes:
             required_lanes.append(lane)
@@ -2026,8 +2024,7 @@ def main() -> int:
     # topology these kwargs are ``tensor_parallel_size=1`` and nothing else --
     # the engine's own default -- so a command line written before the topology
     # group existed builds the same engine it always did.
-    verify_checkpoint = seal_census_checkpoint(args.model, sidecars)
-    llm = LLM(model=args.model, enforce_eager=not args.compiled, max_model_len=args.max_model_len,
+    llm = LLM(model=str(load_path), enforce_eager=not args.compiled, max_model_len=args.max_model_len,
               seed=0, **memory_budget_kwargs(args), **scheduler_kwargs(args),
               **compilation_kwargs(args), **engine_backend_kwargs(args), **engine_scope_kwargs(args),
               **topology_kwargs(args),
