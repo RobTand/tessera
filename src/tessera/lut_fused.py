@@ -8,7 +8,9 @@ lowers the running cost by more than one float32 ulp.
 definition.  Written as torch ops it is a clone, an entry write, six kernels
 and a host sync per trial, so one fit is thousands of launches and hundreds of
 syncs (tessera#486: once the trellis was fused, 47 % of an E2M1_K2 encode's
-host samples waited on that sync).
+host samples waited on that sync).  The greedy elimination before the passes
+runs in one launch with no explicit host read (``eliminate_fused``, whose
+docstring states its own contract).
 
 This module runs the same passes with one host sync a pass:
 
@@ -75,8 +77,8 @@ import torch
 from ._encode_tables import E4M3_NORMAL_BYTES, _lut_cost
 from .window_viterbi import _FUSED_UNAVAILABLE_REASON, _build_mul, fused_available
 
-__all__ = ["STATS", "SumPlan", "fused_available", "lut_swap_refusal", "position_costs",
-           "sum_plan", "swap_passes_fused"]
+__all__ = ["STATS", "SumPlan", "eliminate_fused", "fused_available", "lut_eliminate_refusal",
+           "lut_swap_refusal", "position_costs", "sum_plan", "swap_passes_fused"]
 
 #: The torch releases whose CUDA float32 ``sum`` order this module reproduces,
 #: each held to ``torch.sum`` bitwise by
@@ -269,6 +271,7 @@ class _Kernels:
     blocks: object
     stage: object
     accept: object
+    eliminate: object
 
 
 def _build() -> _Kernels:
@@ -440,8 +443,107 @@ def _build() -> _Kernels:
             tl.store(vals + k, tl.load(grid + bb), mask=free)
             k = tl.where(free, k + 1, k)
 
+    @triton.jit
+    def _pick(vec, idx, k):
+        """Element ``k`` of a register vector."""
+        return tl.sum(tl.where(idx == k, vec, 0), axis=0)
+
+    @triton.jit
+    def _segment_loss(ss, ws, a, b, t_l, t_k, t_r, has_l, has_r, BLOCK: tl.constexpr):
+        """``sum w * (alt * alt - here * here)`` over sorted targets ``[a, b)`` of entry ``k``.
+
+        ``alt`` is the nearer of the entry's live neighbours, ``inf`` for a missing
+        one: the reference's per-element term, every multiply ``_mul``.
+        """
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        for start in range(a, b, BLOCK):
+            e = start + tl.arange(0, BLOCK)
+            ok = e < b
+            s = tl.load(ss + e, mask=ok, other=0.0)
+            w = tl.load(ws + e, mask=ok, other=0.0)
+            here = tl.abs(s - t_k)
+            alt = tl.minimum(tl.where(has_l, tl.abs(s - t_l), float("inf")),
+                             tl.where(has_r, tl.abs(s - t_r), float("inf")))
+            d = _mul(w, _mul(alt, alt) - _mul(here, here))
+            acc += tl.where(ok, d, 0.0)
+        return tl.sum(acc, axis=0)
+
+    @triton.jit
+    def _first_nearer(ss, lo, hi, t_a, t_b):
+        """First position in ``[lo, hi)`` whose target is nearer ``t_b`` than ``t_a``.
+
+        Ties go to ``t_a``, the lower entry, as ``argmin`` gives them.  ``hi``
+        when there is none.  Thirty-two halvings cover any ``n`` below 2^30.
+        """
+        for _ in range(0, 32):
+            act = lo < hi
+            mid = (lo + hi) // 2
+            v = tl.load(ss + mid, mask=act, other=0.0)
+            nearer = tl.abs(v - t_a) > tl.abs(v - t_b)
+            hi = tl.where(act & nearer, mid, hi)
+            lo = tl.where(act & (nearer == 0), mid + 1, lo)
+        return lo
+
+    @triton.jit(do_not_specialize=["n", "bracket", "rounds"])
+    def _eliminate(ss, ws, tab, kept, n, bracket, rounds,
+                   VEC: tl.constexpr, BLOCK: tl.constexpr):
+        """Every elimination round in one program; writes the survivors' indices to ``kept``.
+
+        Entry ``k`` owns the sorted targets ``[bnd[k], bnd[next live])``.  A
+        round drops the live entry of least loss (the first NaN, else the
+        first minimum: ``argmin``), splits its targets between its two live
+        neighbours at the first one nearer the right, and re-sums those two
+        neighbours' losses from their targets.  Every other entry's targets
+        and neighbours are unchanged, so its loss is too.
+        """
+        idx = tl.arange(0, VEC)
+        alive = idx < bracket
+        t = tl.load(tab + idx, mask=alive, other=0.0)
+        t_prev = tl.load(tab + idx - 1, mask=alive & (idx > 0), other=0.0)
+        bnd = _first_nearer(ss, tl.zeros([VEC], tl.int32), tl.zeros([VEC], tl.int32) + n,
+                            t_prev, t)
+        bnd = tl.where(idx == 0, 0, bnd)
+        loss = tl.full([VEC], float("inf"), tl.float32)
+        for k in range(0, bracket):
+            a = _pick(bnd, idx, k)
+            b = tl.where(k + 1 < bracket, _pick(bnd, idx, k + 1), n)
+            val = _segment_loss(ss, ws, a, b, tl.load(tab + tl.maximum(k - 1, 0)),
+                                tl.load(tab + k), tl.load(tab + tl.minimum(k + 1, bracket - 1)),
+                                k > 0, k + 1 < bracket, BLOCK)
+            loss = tl.where(idx == k, val, loss)
+        for _ in range(0, rounds):
+            nan = alive & (loss != loss)
+            least = tl.min(tl.where(alive, loss, float("inf")), axis=0)
+            pick = tl.where(tl.max(nan.to(tl.int32), axis=0) > 0, nan, alive & (loss == least))
+            drop = tl.min(tl.where(pick, idx, VEC), axis=0)
+            left = tl.max(tl.where(alive & (idx < drop), idx, -1), axis=0)
+            right = tl.min(tl.where(alive & (idx > drop), idx, VEC), axis=0)
+            has_l, has_r = left >= 0, right < VEC
+            lc, rc = tl.maximum(left, 0), tl.minimum(right, bracket - 1)
+            alive = alive & (idx != drop)
+            loss = tl.where(idx == drop, float("inf"), loss)
+            t_l, t_r = tl.load(tab + lc), tl.load(tab + rc)
+            a = _pick(bnd, idx, drop)
+            end = tl.where(has_r, _pick(bnd, idx, rc), n)
+            split = tl.where(has_l, _first_nearer(ss, a, end, t_l, t_r), a)
+            bnd = tl.where((idx == right) & has_r, split, bnd)
+            far_l = tl.max(tl.where(alive & (idx < left), idx, -1), axis=0)
+            far_r = tl.min(tl.where(alive & (idx > right), idx, VEC), axis=0)
+            a_l = _pick(bnd, idx, lc)
+            val = _segment_loss(ss, ws, a_l, tl.where(has_l, tl.where(has_r, split, n), a_l),
+                                tl.load(tab + tl.maximum(far_l, 0)), t_l, t_r,
+                                far_l >= 0, has_r, BLOCK)
+            loss = tl.where((idx == left) & has_l, val, loss)
+            b_r = tl.where(far_r < VEC, _pick(bnd, idx, tl.minimum(far_r, VEC - 1)), n)
+            val = _segment_loss(ss, ws, split, tl.where(has_r, b_r, split), t_l, t_r,
+                                tl.load(tab + tl.minimum(far_r, bracket - 1)),
+                                has_l, far_r < VEC, BLOCK)
+            loss = tl.where((idx == right) & has_r, val, loss)
+        pos = tl.cumsum(alive.to(tl.int32), axis=0) - 1
+        tl.store(kept + pos, idx.to(tl.int64), mask=alive)
+
     return _Kernels(suffix=_suffix, prefix=_prefix, blocks=_blocks, stage=_stage,
-                    accept=_accept)
+                    accept=_accept, eliminate=_eliminate)
 
 
 @functools.lru_cache(maxsize=1)
@@ -501,6 +603,81 @@ def position_costs(targets: torch.Tensor, weights: torch.Tensor, table: torch.Te
            if plan.blocks > 1 else cost)
     _launch_costs(kernels, plan, s, w, dist, vals, cost, blk, trials, _resolve_tile())
     return cost
+
+
+#: ``_eliminate``'s register width: the most bracket entries one program holds.
+#: The bracket is at most the 119 normal E4M3 values.
+_ELIMINATE_VEC = 128
+#: Sorted targets per ``_eliminate`` load.
+_ELIMINATE_BLOCK = 1024
+
+
+def lut_eliminate_refusal(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor,
+                          entries: int) -> "str | None":
+    """Why ``eliminate_fused`` cannot take this elimination, or ``None`` when it can.
+
+    ``targets`` and ``weights`` are the live ``[n]`` and ``table`` the ascending
+    bracket, as ``_fit_lut`` holds them.  ``_fit_lut`` has already found them
+    finite and inside the grid, which needs a device read this does not make.
+    """
+    if not targets.is_cuda:
+        return f"targets are on {targets.device}"
+    if not fused_available():
+        return _FUSED_UNAVAILABLE_REASON
+    for name, tensor in (("targets", targets), ("weights", weights), ("table", table)):
+        if tensor.device != targets.device:
+            return f"{name} are on {tensor.device}, targets on {targets.device}"
+        if tensor.dtype != torch.float32:
+            return f"{name} are {tensor.dtype}; the fused loss is float32"
+    if targets.dim() != 1 or weights.shape != targets.shape or table.dim() != 1:
+        return (f"targets {tuple(targets.shape)}, weights {tuple(weights.shape)} and table "
+                f"{tuple(table.shape)} are not one [n], one [n] and one [bracket]")
+    if not 1 <= entries <= table.numel() <= _ELIMINATE_VEC:
+        return (f"{entries} entries from a {table.numel()}-entry bracket: one program "
+                f"holds 1 to {_ELIMINATE_VEC}")
+    if targets.numel() >= 1 << 30:
+        return f"{targets.numel()} targets: the bisection covers fewer than 2^30"
+    return None
+
+
+def eliminate_fused(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor,
+                    entries: int) -> torch.Tensor:
+    """The fused CUDA path behind ``encode._lut_eliminate``: one launch for every round.
+
+    Same arguments and return as ``encode._lut_eliminate_reference`` -- the
+    ascending ``int64`` indices of the ``entries`` bracket values it keeps --
+    with no explicit host read (the sort's own stream behaviour is torch's,
+    and no count of it has been taken).  ``lut_eliminate_refusal`` must have
+    admitted the call, and the targets must be finite and no farther from zero
+    than the grid's top value, which ``_fit_lut`` reads with its bracket.
+
+    **Identity.**  The targets are sorted once (stably), so each entry's
+    targets are one run of the sorted array: a sorted table and a rounding
+    that is monotone make ``argmin |s - t|`` monotone in ``s``, ties to the
+    lower entry.  That holds while two adjacent entries' distances cannot
+    round equal, which a distance more than about 2^19 times an entry could
+    make them; within the grid's top value of zero it is under 2^16 times.  Every per-target term is the reference's float -- ``here``,
+    ``alt = min(left, right)`` and ``w * (alt * alt - here * here)``, each
+    multiply ``_mul`` under ``enable_fp_fusion=False`` -- and the drop is the
+    reference's ``argmin``: the first NaN, else the first least loss.  The
+    per-entry sum is the one place the order differs, and the reference has no
+    order to keep: its ``index_add_`` is atomic on CUDA (torch 2.13
+    ``Indexing.cu``: ``index_add_cuda_impl`` passes ``ReduceAdd``, which is
+    ``fastAtomicAdd``), so two removals whose losses agree to rounding are
+    already a race there.  Here the order is
+    fixed by the sorted run alone, so the same targets give the same table.
+    """
+    kernels = _kernels()
+    bracket = table.numel()
+    order = torch.sort(targets, stable=True)
+    ss = order.values.contiguous()
+    ws = weights.index_select(0, order.indices).contiguous()
+    kept = torch.empty(entries, dtype=torch.long, device=targets.device)
+    kernels.eliminate[(1,)](
+        ss, ws, table.contiguous().resolve_neg(), kept, ss.numel(), bracket, bracket - entries,
+        VEC=_ELIMINATE_VEC, BLOCK=_ELIMINATE_BLOCK, num_warps=4, enable_fp_fusion=False,
+    )
+    return kept
 
 
 def _fall_back(nonfinite: bool, plan: SumPlan) -> None:

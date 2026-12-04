@@ -1609,12 +1609,19 @@ def _fit_lut(
             grid_values[:entries],
         )
     live = weights > 0
-    # The live targets' range and the grid values below and up to it, read
-    # from the device together.
+    # The live targets' range, the grid values below and up to it, and whether
+    # the fused elimination may take the fit, read from the device together.
+    # It may when every live target and weight is finite and no live target
+    # is farther from zero than the grid's top value: then a target's
+    # distance to an entry is under 2^16 times any entry, far inside the 2^19
+    # at which float32 could round its distances to two adjacent E4M3
+    # entries equal, so ``argmin |s - t|`` is monotone in ``s``.
     lo = torch.where(live, targets, float("inf")).amin()
     hi = torch.where(live, targets, float("-inf")).amax()
-    count, below, upto = torch.stack([
+    count, below, upto, ordered = torch.stack([
         live.sum(), (grid_values < lo).sum(), (grid_values <= hi).sum(),
+        ((~live | (targets.isfinite() & weights.isfinite())).all()
+         & (hi <= grid_values[-1]) & (lo >= -grid_values[-1])).long(),
     ]).tolist()
     if not count:
         # Nothing to fit: a unit of all-zero halves.  Any table decodes it.
@@ -1643,7 +1650,7 @@ def _fit_lut(
     candidate_bytes = torch.arange(first + FIRST, last + FIRST, dtype=torch.long, device=device)
     table = grid_values[first:last]
 
-    kept = _lut_eliminate(s, w, table, entries)
+    kept = _lut_eliminate(s, w, table, entries, bool(ordered))
     table, candidate_bytes = table[kept], candidate_bytes[kept]
     table, candidate_bytes = _lut_swap_passes(s, w, table, candidate_bytes, grid_values,
                                               first, last, swaps)
@@ -1651,8 +1658,18 @@ def _fit_lut(
     return candidate_bytes[order].to(torch.uint8), table[order]
 
 
-def _lut_eliminate(s, w, table, entries):
-    """``_fit_lut``'s greedy backward elimination: the indices of ``table`` it keeps."""
+def _lut_eliminate(s, w, table, entries, ordered):
+    """``_fit_lut``'s greedy backward elimination: the indices of ``table`` it keeps.
+
+    On CUDA one fused launch runs every round (``lut_fused.eliminate_fused``)
+    wherever it is admitted; ``ordered`` is ``_fit_lut``'s finding that the
+    inputs are finite and inside the grid, which the kernel's runs assume.
+    """
+    if ordered and s.is_cuda:
+        from .lut_fused import eliminate_fused, lut_eliminate_refusal
+
+        if lut_eliminate_refusal(s, w, table, entries) is None:
+            return eliminate_fused(s, w, table, entries)
     return _lut_eliminate_reference(s, w, table, entries)
 
 
