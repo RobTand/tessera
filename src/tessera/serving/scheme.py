@@ -61,10 +61,11 @@ covers it (principle 14); absence resolves ``unattested``.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 from ..errors import GrammarError
-from ..grammar import require_column_groups
+from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
     ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
@@ -873,6 +874,85 @@ def require_head_scheme(scheme: Mapping, target: str, *, families=HEAD_FAMILIES)
     padding = scheme.get("padding_rows", 0)
     if type(padding) is not int or padding != 0:
         raise ValueError(f"tessera target {target!r}: LM head padding_rows must be 0, got {padding!r}")
+
+
+def require_head_geometry(scheme: Mapping, prefix: str, layer, *, families=HEAD_FAMILIES) -> None:
+    """Refuse a head this route cannot serve."""
+    require_head_scheme(scheme, prefix, families=families)
+    try:
+        org = int(layer.org_vocab_size)
+        padded = int(layer.num_embeddings_padded)
+        total = int(layer.num_embeddings)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"tessera target {prefix!r}: the LM head layer {type(layer).__name__} carries no "
+            "vocabulary geometry (org_vocab_size, num_embeddings_padded, num_embeddings) "
+            "before its quant method is chosen, so its padding cannot be checked.") from exc
+    rows = int(scheme.get("rows", -1))
+    if total != org or padded != org or rows != org:
+        raise ValueError(
+            f"tessera target {prefix!r}: the checkpoint declares a {rows}-row head, and vLLM "
+            f"builds it with org_vocab_size={org}, num_embeddings={total} and "
+            f"num_embeddings_padded={padded}. A Tessera head is served only unpadded and "
+            "without added vocabulary: the padded rows would have to be on the wire, and "
+            "nothing writes them.")
+
+
+def require_head_source_shape(name, shape, config) -> None:
+    if len(shape) != 2:
+        raise ValueError(f"{name}: expected a rank-2 weight, got shape {shape}")
+    text = config.get("text_config", config)
+    expected = (text.get("vocab_size"), text.get("hidden_size"))
+    if shape != expected or any(type(size) is not int or size <= 0 for size in expected):
+        raise ValueError(f"{name}: shape {shape} requires (vocab_size, hidden_size) to match, got {expected}")
+
+
+def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, span, window_bits,
+                           fit_tp_size, target_platform, runtime_image, required_lanes) -> None:
+    """Apply the same rule to a planned head and to a parsed head wire."""
+    from ..manifest import body_rate_cap
+    from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract, cell_activation_contract,
+                           cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs)
+
+    rows, columns = source_shape
+    if type(fit_tp_size) is not int or fit_tp_size < 1:
+        raise ValueError(f"{prefix}: --fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
+    local_rows = vocab_parallel_rows(rows, fit_tp_size)
+    require_head_geometry(
+        scheme, prefix, SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
+                                       num_embeddings_padded=local_rows * fit_tp_size),
+    )
+    if (scheme["source_rows"], scheme["columns"]) != source_shape:
+        raise ValueError(f"{prefix}: wire source_rows and columns must match the source shape {source_shape}, "
+                         f"got {(scheme['source_rows'], scheme['columns'])}")
+    family = scheme["family"]
+    reason = (e2m1_shape_reason(local_rows, columns) if family == TESSERA_NVFP4
+              else mainloop_column_reason(family, columns))
+    if reason is not None:
+        raise ValueError(f"{prefix}: {reason}")
+    q256, operator = scheme["q256"], scheme["activation_contract"]
+    contract = cached_serving_contract()
+    refuse_unserveable_wire(grid.name, q256, body.name, plane.name,
+                            family=family, span=span, target=prefix, contract=contract)
+    for lane in required_lanes or ():
+        refuse_unreachable_lane(lane, grid=grid.name, q256=q256, rate_cap=body_rate_cap(body, grid),
+                                body=body.name, plane=plane.name,
+                                window_bits=window_bits, target=prefix)
+    payload = PAYLOAD_FAMILY_BY_ROUTE[family]
+    entry = format_entry(payload, contract)
+    platform_supported = target_platform is None or platform_backs(payload, target_platform, contract)
+    if platform_supported and any(
+        cell_activation_contract(cell) == operator
+        and (target_platform is None
+             or (cell["platform"] == target_platform and cell_covers_rung(cell, q256, entry)))
+        and cell_matches_runtime_image(cell, runtime_image, allow_portable=True)
+        for cell in attested_cells(payload, STRUCTURE_DENSE, contract)
+    ):
+        return
+    scope = f" on {target_platform}" if target_platform is not None else ""
+    raise ValueError(f"{prefix}: no qualified dense cell{scope} in runtime_contract.json admits "
+                     f"activation_contract {operator!r} for {payload} at q256={q256} "
+                     f"with --partition-runtime-image={runtime_image!r}")
 
 
 def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False) -> dict:

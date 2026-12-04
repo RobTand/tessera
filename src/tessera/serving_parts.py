@@ -799,7 +799,7 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     index = read_serving_manifest(path / "model.safetensors.index.json")
     config = read_serving_manifest(path / "tessera_part_config.json")
     source_config = read_serving_manifest(source / "config.json")
-    _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, sha256_file,
+    _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, sha256_file,
                          qconfig=config["quantization_config"])
     source_config.pop("quantization_config", None)
     if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
@@ -847,15 +847,18 @@ def _prove_head_input_scale(shard, key, declared):
         raise ValueError(f"{key}: manifest input_global_scale={declared!r} must equal stored F32 scale {stored!r}")
 
 
-def _prove_head_container(shard, scheme, module, target):
+def _prove_head_container(shard, scheme, module, target, source_shard, source_name, source_config, identity):
     from safetensors import SafetensorError, safe_open
 
     if __package__:
         from .errors import TesseraError
-        from .serving.scheme import parse_compact_blob_for_scheme
+        from .serving.scheme import parse_compact_blob_for_scheme, require_head_admission, require_head_source_shape
     else:
         TesseraError = import_module(".errors", _namespace).TesseraError
-        parse_compact_blob_for_scheme = import_module(".serving.scheme", _namespace).parse_compact_blob_for_scheme
+        rules = import_module(".serving.scheme", _namespace)
+        parse_compact_blob_for_scheme = rules.parse_compact_blob_for_scheme
+        require_head_admission = rules.require_head_admission
+        require_head_source_shape = rules.require_head_source_shape
     key = f"{target}.wire_bytes"
     try:
         with safe_open(str(shard), framework="pt") as handle:
@@ -883,9 +886,25 @@ def _prove_head_container(shard, scheme, module, target):
             actual = record.get(field)
             if type(actual) is not type(value) or actual != value:
                 raise ValueError(f"{target}: manifest {scope} {field}={actual!r} disagrees with the head wire ({value!r})")
+    try:
+        with safe_open(str(source_shard), framework="np") as handle:
+            source_shape = tuple(handle.get_slice(source_name).get_shape())
+    except SafetensorError as exc:
+        raise ValueError(f"{source_name}: {exc}") from exc
+    require_head_source_shape(source_name, source_shape, source_config)
+    options = identity["options"]
+    require_head_admission(
+        {**scheme, "rows": meta.rows, "columns": meta.columns, "source_rows": roles[0]["source_rows"],
+         "padding_rows": roles[0]["padding_rows"],
+         "activation_contract": module_activation_contract(scheme["family"], scheme, target)},
+        target, meta.grid, source_shape, body=meta.body, plane=meta.manifest.scale_plane.kind,
+        span=meta.span, window_bits=meta.manifest.window_bits, fit_tp_size=options.get("fit_tp_size"),
+        target_platform=options.get("target_platform"), runtime_image=identity.get("runtime_image"),
+        required_lanes=options.get("require_lane"),
+    )
 
 
-def _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, hash_file, *, qconfig):
+def _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, hash_file, *, qconfig):
     """The single-part ownership and written-payload proof used by assembly."""
     _require_part_carriers(part, manifest)
     owned = set(part["source_tensors"])
@@ -924,10 +943,11 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: output shard coverage disagrees with directory")
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
-    for target in heads:
+    for target, source_name in heads.items():
         wire = f"{target}.wire_bytes"
         module = modules[target]
-        _prove_head_container(path / local_map[wire], schemes[target], module, target)
+        _prove_head_container(path / local_map[wire], schemes[target], module, target,
+                              source / whole["tensors"][source_name], source_name, source_config, part["identity"])
         if "input_global_scale" in module:
             key = wire_input_scale_key(wire)
             _prove_head_input_scale(path / local_map[key], key, module["input_global_scale"])
@@ -1041,7 +1061,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         for rank, path, part, manifest, config, index in loaded:
             qconfig = config["quantization_config"]
             owned, local_map, payloads = _prove_part_contents(
-                rank, count, path, part, manifest, index, whole, source_config, hashed.sha256, qconfig=qconfig)
+                rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, qconfig=qconfig)
             if covered & owned:
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)

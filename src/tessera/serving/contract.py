@@ -3605,17 +3605,36 @@ def _mapped_parameters(entry, keys):
         yield key, mapped
 
 
-def mapped_head_owner(entry, key, offered):
+def is_lm_head_weight(key):
+    return key.rsplit(".", 2)[-2:] == ["lm_head", "weight"]
+
+
+def mapped_head_owner(entry, key, offered, *, required=False):
+    required = required and is_lm_head_weight(key)
     if offered and key.endswith(".weight"):
-        owner, _, field = vllm_module_name(entry, key).rpartition(".")
-        if field == "weight" and owner in offered:
-            return owner
+        try:
+            owner, _, field = vllm_module_name(entry, key).rpartition(".")
+        except ValueError:
+            if required:
+                raise
+        else:
+            if field == "weight" and owner in offered:
+                return owner
+    if required:
+        architecture = (entry or {}).get("architecture")
+        raise ValueError(f"{key}: no offered ParallelLMHead matches this key for architecture {architecture!r}")
     return None
 
 
-def require_head_source_names(entry, keys, owners, text) -> None:
-    """Reserve each selected head's runtime parameters for the exporter."""
+def require_head_source_names(entry, keys, owners, config) -> None:
+    """Require an untied source and reserve the selected head's runtime parameters."""
     sources = {owner: source for source, owner in owners.items()}
+    if len(sources) != len(owners):
+        raise ValueError(f"multiple plan keys target the same output head: {owners}")
+    text = config.get("text_config", config)
+    ties = [block["tie_word_embeddings"] for block in (config, text) if "tie_word_embeddings" in block]
+    if not ties or any(tie is not False for tie in ties):
+        raise ValueError(f"{sorted(owners)}: tie_word_embeddings must be explicitly false for independent head selection")
     if entry["architecture"] == "Glm5NextForConditionalGeneration":
         layers = int(text.get("num_nextn_predict_layers") or 0)
         if layers > 0:
@@ -3632,19 +3651,20 @@ def require_head_source_names(entry, keys, owners, text) -> None:
 
 
 def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None,
-                               plan=None, schemes=None) -> tuple[str, ...]:
-    """Bind part targets and wires to runtime owners and return the selected heads."""
+                               plan=None, schemes=None) -> dict[str, str]:
+    """Bind runtime owners and return each selected head's exact source key."""
     entry = construction_entry(config.get("architectures"))
     offered = offered_head_owners(entry)
     owners = {}
     for name, module in (modules or {}).items():
         roles = require_manifest_roles(module, name)
-        if entry is None:
-            continue
-        target = vllm_module_name(entry, name)
+        target = vllm_module_name(entry, name) if entry is not None else None
         structure = module.get("structure")
         for role in roles:
             source = manifest_role_source(structure, role)
+            if entry is None:
+                mapped_head_owner(entry, source, offered, required=True)
+                continue
             if structure == "routed_moe":
                 wire = role["tensor"].removesuffix(".weight") + ".wire"
                 owner = _mapped_part_stack(entry, source)
@@ -3654,8 +3674,8 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                 fused = fused_module(source, entry["architecture"], config=config, tensor_names=source_keys)
                 owner = vllm_module_name(entry, fused[0] + ".weight" if fused else source).rpartition(".")[0]
                 wire_owner = vllm_module_name(entry, wire).rpartition(".")[0]
-                if owner in offered:
-                    if mapped_head_owner(entry, source, offered) != owner:
+                if owner in offered or is_lm_head_weight(source):
+                    if mapped_head_owner(entry, source, offered, required=True) != owner:
                         raise ValueError(f"{source}: the LM head source must map to {owner}.weight")
                     if name != owner:
                         raise ValueError(f"{source}: manifest target {name!r} requires canonical LM head owner {owner!r}")
@@ -3682,15 +3702,15 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                 raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
                                  f"{target!r} and wire {wire!r} maps to owner {wire_owner!r}")
     if entry is None:
-        return ()
+        return {}
     if owners:
-        require_head_source_names(entry, source_keys, owners, config.get("text_config", config))
+        require_head_source_names(entry, source_keys, owners, config)
     seen = {}
     for key, mapped in _mapped_parameters(entry, output_keys):
         if mapped in seen:
             raise ValueError(f"{seen[mapped]} and {key} both map to runtime parameter {mapped}")
         seen[mapped] = key
-    return tuple(owners.values())
+    return {owner: source for source, owner in owners.items()}
 
 
 def _mapped_part_stack(entry, key):
