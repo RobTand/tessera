@@ -240,6 +240,37 @@ int main() {
         }
     }
 
+    // Operand decode: each FP16 pair equals the canonical E2M1 conversion.
+    {
+        using tessera::rdna::e2m1_to_fp16_bits;
+        auto fp16 = [](uint32_t a, uint32_t b) { return e2m1_to_fp16_bits(a & 15) | uint32_t(e2m1_to_fp16_bits(b & 15)) << 16; };
+        auto bytes4 = [](uint32_t v) { return v | (v ^ 0x5a) << 8 | ((v + 17) & 0xff) << 16 | (~v & 0xff) << 24; };
+        int64_t mismatches = 0;
+        for (uint32_t a = 0; a < 256; ++a) for (uint32_t b = 0; b < 256; ++b) {
+            for (uint32_t junk : {0u, 0xffu, 0xa5u})
+                mismatches += e2m1_pair_fp16_bits(junk | a << 8 | junk << 16 | b << 24) != fp16(a, b);
+            const uint32_t mine = bytes4(a), peer = bytes4(b) ^ 0x3c3c3c3c;
+            for (int odd = 0; odd < 2; ++odd) {
+                const int shift = odd ? 0 : 4;
+                const uint32_t low = odd ? peer : mine, high = odd ? mine : peer;
+                const auto got = weight_fp16_pairs(odd ? peer : mine, odd ? mine : peer, odd);
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t src = j < 2 ? low : high, k = 2 * (j & 1);
+                    mismatches += got.word[j] != fp16(src >> (8 * k + shift), src >> (8 * k + 8 + shift));
+                }
+            }
+            const uint64_t packed = uint64_t(bytes4(a)) | uint64_t(bytes4(b) ^ 0x96969696) << 32;
+            for (int half = 0; half < 2; ++half) {
+                const auto got = activation_fp16_pairs(packed, half);
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t byte = uint32_t(packed >> (8 * (4 * (j >> 1) + 2 * half + (j & 1))));
+                    mismatches += got.word[j] != fp16(byte, byte >> 4);
+                }
+            }
+        }
+        check_eq("a4_operand_decode.mismatches", mismatches, 0);
+    }
+
     // Routed routes > bm upper-bound planning and live device collapse (L-3 host oracle).
     {
         auto routed_gt = launch_shape(1024, 21, 4, 2, 128, 16, false, 32, 12, 2, false, occ(4, 12, 2));
