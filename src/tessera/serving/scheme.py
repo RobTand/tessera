@@ -71,6 +71,7 @@ from ..metadata import (
     ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
 )
+from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
     DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -940,8 +941,10 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
                                 window_bits=window_bits, target=prefix)
     payload = PAYLOAD_FAMILY_BY_ROUTE[family]
     entry = format_entry(payload, contract)
-    platform_supported = target_platform is None or platform_backs(payload, target_platform, contract)
-    if platform_supported and any(
+    if (isinstance(target_platform, str) and target_platform in RDNA_REGDIRECT_PLATFORMS
+            and not platform_backs(payload, target_platform, contract)):
+        raise ValueError(f"{prefix}: platform {target_platform!r} does not back {payload} in runtime_contract.json")
+    if any(
         cell_activation_contract(cell) == operator
         and (target_platform is None
              or (cell["platform"] == target_platform and cell_covers_rung(cell, q256, entry)))

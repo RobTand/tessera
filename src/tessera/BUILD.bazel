@@ -2458,6 +2458,7 @@ ts_py_library(
         ":grammar",
         ":manifest",
         ":metadata",
+        ":rdna_regdirect_launch",
         ":serving/__init__",
         ":serving/contract",
         ":serving/dispatch_spec",
