@@ -114,7 +114,7 @@ def score(args, llm, model, sampling, runtime, snapshot):
     ids, gate, teacher, records = kl.load_corpus(args.teacher_manifest, args.gate_ids, args.gate_ids_sha256)
     limit = len(ids) if args.max_windows is None else args.max_windows
     kl.require(0 < limit <= len(ids), "max_windows outside gate corpus")
-    files, shards, metadata = snapshot
+    files, shards, metadata, _ = snapshot
     manifest = metadata["tessera_serving_manifest.json"]
     kl.require(metadata["config.json"]["vocab_size"] == teacher["vocab_size"], "checkpoint and teacher vocab_size differ")
     checkpoint = {"dir": str(args.checkpoint), "config_sha256": files["config.json"],

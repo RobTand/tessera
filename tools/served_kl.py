@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import statistics
@@ -13,7 +14,7 @@ import numpy as np
 from safetensors.torch import load
 import torch
 
-from tessera.checkpoint_identity import sha256_file, source_inventory, unique_json_pairs
+from tessera.checkpoint_identity import SourceSnapshot, sha256_file, source_inventory, unique_json_pairs
 
 
 def require(condition, field):
@@ -26,15 +27,31 @@ def json_identity(path):
     return json.loads(data, object_pairs_hook=unique_json_pairs), hashlib.sha256(data).hexdigest()
 
 
+def _file_fingerprint(path: Path):
+    with path.open("rb") as handle:
+        status = os.fstat(handle.fileno())
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
+def _require_snapshot_stable(watch: SourceSnapshot):
+    try:
+        watch.require_unchanged()
+    except ValueError as exc:
+        changed = Path(str(exc).removeprefix("source changed during export: ")).name
+        raise ValueError(f"checkpoint changed across model load: {changed}") from exc
+
+
 def checkpoint_snapshot(checkpoint):
     """Read the metadata and hash the exact files it selects."""
     index = checkpoint / "model.safetensors.index.json"
     files = {}
     metadata = {}
     try:
+        watch = SourceSnapshot(checkpoint, _file_fingerprint)
         for path in (checkpoint / "config.json", checkpoint / "tessera_serving_manifest.json", index):
             if path == index and not path.exists():
                 continue
+            watch.watch(path)
             try:
                 metadata[path.name], files[path.name] = json_identity(path)
             except ValueError as exc:
@@ -45,26 +62,31 @@ def checkpoint_snapshot(checkpoint):
             names = mapping.values()
             require(all(isinstance(n, str) and Path(n).name == n and n.endswith(".safetensors")
                         for n in names), "invalid checkpoint weight shard names")
-            inventory = source_inventory(checkpoint)
-            require(set(inventory.values()) == set(names), "invalid checkpoint weight map")
+            inventory = source_inventory(checkpoint, snapshot=watch)
+            require(inventory == mapping, "invalid checkpoint weight map")
         else:
-            inventory = source_inventory(checkpoint)
+            inventory = source_inventory(checkpoint, snapshot=watch)
             require(not index.exists(), "checkpoint changed across model load: model.safetensors.index.json")
             names = inventory.values()
         shards = {name: sha256_file(checkpoint / name) for name in sorted(set(names))}
+        if index.name not in metadata:
+            require(not index.exists(), "checkpoint changed across model load: model.safetensors.index.json")
+        _require_snapshot_stable(watch)
     except FileNotFoundError as exc:
         raise ValueError(f"missing checkpoint file: {Path(exc.filename).name}") from exc
-    return files, shards, metadata
+    return files, shards, metadata, watch
 
 
 def verify_checkpoint(before, after):
-    files, shards, _ = before
-    current_files, current_shards, _ = after
+    files, shards, _, before_watch = before
+    current_files, current_shards, _, after_watch = after
     require(shards.keys() == current_shards.keys(), "checkpoint changed across model load: weight shard list")
     for name in files.keys() | current_files.keys():
         require(files.get(name) == current_files.get(name), f"checkpoint changed across model load: {name}")
     for name, digest in shards.items():
         require(digest == current_shards[name], f"checkpoint changed across model load: {name}")
+    _require_snapshot_stable(before_watch)
+    _require_snapshot_stable(after_watch)
 
 
 def logprob_atol(dtype, vocab, logp=0.0):

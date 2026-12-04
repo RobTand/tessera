@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 from types import SimpleNamespace
@@ -198,6 +199,21 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
             path.write_bytes(path.read_bytes() + b" ")
         if fault == "add extra shard":
             save_file({"1": torch.tensor([1])}, checkpoint / "extra.safetensors")
+        if fault == "restore shard replace":
+            path = checkpoint / shards[0]
+            original = path.read_bytes()
+            staged = tmp_path / "staged.safetensors"
+            save_file({"0": torch.tensor([2])}, staged)
+            os.replace(staged, path)
+            staged.write_bytes(original)
+            os.replace(staged, path)
+        if fault == "restore shard in place":
+            path = checkpoint / shards[0]
+            original = path.read_bytes()
+            before_stat = path.stat()
+            save_file({"0": torch.tensor([2])}, path)
+            path.write_bytes(original)
+            os.utime(path, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns + 1))
         if fault == "replace shard":
             (checkpoint / shards[0]).rename(checkpoint / "new.safetensors")
             (checkpoint / "model.safetensors.index.json").write_text(json.dumps({
@@ -308,6 +324,8 @@ def test_all_windows(tmp_path):
     ("overwritten platform", "route platform for linear: gfx1151, expected gfx1201"),
     ("mutate extra.safetensors", "checkpoint changed across model load: extra.safetensors"),
     ("add extra shard", "checkpoint changed across model load: weight shard list"),
+    ("restore shard replace", "checkpoint changed across model load: checkpoint"),
+    ("restore shard in place", "checkpoint changed across model load: model.safetensors"),
     ("partial dtype", "teacher manifest: partial model metadata"),
     ("partial bfloat16", "teacher manifest: partial model metadata"),
     ("partial model", "teacher manifest: partial model metadata"),
@@ -339,4 +357,45 @@ def test_window_limit(tmp_path, limit):
 def test_explicit_refusals(tmp_path, fault, message):
     with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
         run_window(tmp_path, fault, explicit=True)
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_index_added_during_shard_hash(tmp_path, monkeypatch):
+    from tools import served_kl as kl
+
+    real_sha = kl.sha256_file
+    calls = 0
+
+    def race_sha(path):
+        nonlocal calls
+        if path.name == "model.safetensors":
+            calls += 1
+            if calls == 2:
+                (path.parent / "model.safetensors.index.json").write_text(json.dumps({
+                    "weight_map": {"0": "model.safetensors"}}))
+        return real_sha(path)
+
+    monkeypatch.setattr(kl, "sha256_file", race_sha)
+    with pytest.raises(ValueError, match=r"^checkpoint changed across model load: model\.safetensors\.index\.json$"):
+        run_window(tmp_path)
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_index_map_swapped_between_hash_and_inventory(tmp_path, monkeypatch):
+    from tools import served_kl as kl
+
+    real_inventory = kl.source_inventory
+    real_json_identity = kl.json_identity
+
+    def race_json_identity(path):
+        data, sha = real_json_identity(path)
+        if path.name == "model.safetensors.index.json":
+            # Stamped map names tensor "wrong" while shard holds tensor "0".
+            data = {"weight_map": {"wrong": "a.safetensors", "1": "b.safetensors"}}
+        return data, sha
+
+    monkeypatch.setattr(kl, "json_identity", race_json_identity)
+    monkeypatch.setattr(kl, "source_inventory", real_inventory)
+    with pytest.raises(ValueError, match="^invalid checkpoint weight map$"):
+        run_window(tmp_path, explicit=True)
     assert not (tmp_path / "out.json").exists()
