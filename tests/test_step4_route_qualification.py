@@ -295,17 +295,19 @@ def test_a_refusal_record_is_never_a_price():
 
 def test_triton_operand_precision_follows_trace_platform():
     routes = good_trace(identity=True)
+    expected = {family: members for family, members in EXPECTED.items() if family != "TESSERA_NVFP4"}
+    routes["entries"] = [row for row in routes["entries"] if row["policy"].split(":")[0] in expected]
     routes["platform"] = "sm_86"
     with pytest.raises(QualificationRefused, match="native_window_gemm"):
-        qualify_dispatch(routes, mode="resident", expected_modules=EXPECTED)
+        qualify_dispatch(routes, mode="resident", expected_modules=expected)
     for row in routes["entries"]:
         if row["decoder"] == "native_window_gemm":
             row["decoder"] = "native_window_gemm_f16"
-    result = qualify_dispatch(routes, mode="resident", expected_modules=EXPECTED)
+    result = qualify_dispatch(routes, mode="resident", expected_modules=expected)
     assert result["TESSERA_FP8"]["observed"]["decoder"] == "native_window_gemm_f16"
     routes["platform"] = "sm_121"
     with pytest.raises(QualificationRefused, match="native_window_gemm_f16"):
-        qualify_dispatch(routes, mode="resident", expected_modules=EXPECTED)
+        qualify_dispatch(routes, mode="resident", expected_modules=expected)
 
 
 @pytest.mark.parametrize("platform,mma", [
@@ -351,3 +353,27 @@ def test_regdirect_t2_trace_platform(platform):
     else:
         with pytest.raises(QualificationRefused, match=decoder):
             qualify_dispatch(routes, mode="resident", expected_modules=expected)
+
+
+@pytest.mark.parametrize("platform", ["sm_80", "sm_86", "sm_89", "sm_120", "sm_121", "gfx1201", None, ""])
+def test_window_nvfp4_platform_trace(platform):
+    from tessera.serving import dispatch_spec as spec
+
+    family = spec.TESSERA_NVFP4
+    members = {"count": 1, "names": ["layer"]}
+    current = spec.ROUTE_LAUNCHES[family]
+    for row in (*current, *spec.HISTORICAL_QUALIFIED_LAUNCHES.get(family, ())):
+        symbol, decoder = row["symbol"], row["decoder"]
+        t2 = (symbol, decoder) in (spec.DENSE_WINDOW_NVFP4_T2, spec.ROUTED_WINDOW_NVFP4_T2)
+        allowed = not platform or platform == "sm_121" or (not t2 and platform == "sm_120")
+        for structure in row["structures"]:
+            kind = "dense" if structure == spec.STRUCTURE_DENSE else "moe"
+            expected = {family: {**members, "kinds": {kind: members}}}
+            record = entry(family, symbol=symbol, decoder=decoder, names=["layer"])
+            routes = dict(trace(dict(record, kind=kind)), platform=platform)
+            if allowed and row in current:
+                result = qualify_dispatch(routes, mode="resident", expected_modules=expected)
+                assert result[family]["kinds"][kind]["observed"]["decoder"] == decoder
+            else:
+                with pytest.raises(QualificationRefused, match=decoder):
+                    qualify_dispatch(routes, mode="resident", expected_modules=expected)

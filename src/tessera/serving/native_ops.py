@@ -165,12 +165,13 @@ def require_native_fp8_quant(context: str) -> None:
 
 
 def require_window_nvfp4_t2_device(device, target: str) -> None:
+    from ..e4m3_operands import NVFP4_T2_PLATFORM
     from ..metadata import NVFP4_T2
     from .backend import probed_platform_token
 
     platform = probed_platform_token(device) if device.type == "cuda" else device.type
-    if platform != "sm_121":
-        raise ValueError(f"{target}: {NVFP4_T2} requires CUDA sm_121, got {platform}")
+    if platform != NVFP4_T2_PLATFORM:
+        raise ValueError(f"{target}: {NVFP4_T2} requires CUDA {NVFP4_T2_PLATFORM}, got {platform}")
 
 
 def require_native_fp4_quant(context: str) -> None:

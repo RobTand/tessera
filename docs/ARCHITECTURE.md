@@ -9706,6 +9706,7 @@ The following are rules rather than measured values:
   It also removes Triton E4M3 launches whose decoder stamp the operand predicate does not select for the stated platform.
   It excludes fused `e4m3mma` launches below `sm_89`.
   It excludes `native_routed_regdirect_e4m3_t2` on every stated platform except `sm_121`.
+  It excludes WINDOW NVFP4 T2 launches outside `sm_121` and E2M1 T1 launches outside `sm_120` and `sm_121`.
   These filters also apply when the contract does not name the platform.
   Missing or mismatched runtime context prevents attestation. The gate refuses a covered launch disagreement.
   The route census writes that context with the block. Compiled dense agreement remains unsupported

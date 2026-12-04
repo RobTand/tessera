@@ -1522,11 +1522,12 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
     record["activation_contract"] = module_activation_contract(family, selection, stack)
     record["native_library"] = None
     if family != NVFP4:
+        from tessera.regdirect_launch import REGDIRECT_T2_PLATFORM
         from tessera.routed_fused import library_for, regdirect_library_for
 
         try:
             if record["activation_contract"] == FP8_T2:
-                record["native_library"] = regdirect_library_for(target_platform or "sm_121", stack)
+                record["native_library"] = regdirect_library_for(target_platform or REGDIRECT_T2_PLATFORM, stack)
             else:
                 record["native_library"] = library_for("value" if family == BF16 else "e4m3", token=target_platform)
         except (ValueError, GrammarError) as exc:

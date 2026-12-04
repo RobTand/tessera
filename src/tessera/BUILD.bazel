@@ -527,6 +527,7 @@ ts_py_library(
         ":metadata",
         ":moe_execution",
         ":producer_authority",
+        ":regdirect_launch",
         ":resident_pricing",
         ":routed_fused",
         ":serving/__init__",
@@ -1378,6 +1379,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":errors",
         ":expert_classes",
         ":grammar",
@@ -2099,6 +2101,7 @@ ts_py_library(
         ":moe_execution",
         ":moe_layout",
         ":native_window_moe",
+        ":regdirect_launch",
         ":regdirect_op",
         ":routed_fused",
         ":serving/__init__",
@@ -2165,6 +2168,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e4m3_operands",
         ":metadata",
         ":serving/__init__",
         ":serving/backend",

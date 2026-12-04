@@ -145,7 +145,7 @@ LIBRARIES = {
     "e4m3": (MODULE_NAME_E4M3, "e4m3", False),
     "e4m3mma": (MODULE_NAME_E4M3MMA, "e4m3", True),
 }
-from .serving.backend import E4M3_MMA_MIN_SM, platform_uses_fp16_e4m3_operands
+from .e4m3_operands import E2M1_MMA_PLATFORMS, E4M3_MMA_MIN_SM, platform_uses_fp16_e4m3_operands
 
 #: Automatic selection uses native E4M3 MMA from sm_89 and FP16 MMA on Ampere.
 #: Offline plans use --target-platform when supplied. Without a target, auto prices native E4M3 MMA.
@@ -563,12 +563,10 @@ def _cflags(token: str, fp8: bool, mma8: bool = False, fp4: bool = False) -> lis
     flags do not move."""
     from .serving.backend import offload_flags
 
-    if token.startswith("sm_"):
-        arch = int(token[3:])
-        if fp4 and arch not in (120, 121):
-            raise ValueError(f"E2M1 block-scaled mma.sync requires sm_120a or sm_121a, got {token}")
-        if mma8 and platform_uses_fp16_e4m3_operands(token):
-            raise ValueError(f"E4M3 MMA requires sm_{E4M3_MMA_MIN_SM} or later, got {token}")
+    if fp4 and token not in E2M1_MMA_PLATFORMS:
+        raise ValueError(f"E2M1 block-scaled mma.sync requires sm_120a or sm_121a, got {token}")
+    if mma8 and platform_uses_fp16_e4m3_operands(token):
+        raise ValueError(f"E4M3 MMA requires sm_{E4M3_MMA_MIN_SM} or later, got {token}")
     return ["-O3", "-lineinfo", "-std=c++17",
             f"-DTESSERA_ROUTED_FUSED_FP8={1 if fp8 else 0}",
             f"-DTESSERA_ROUTED_FUSED_MMA8={1 if mma8 else 0}",

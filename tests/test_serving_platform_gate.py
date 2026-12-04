@@ -570,3 +570,43 @@ def test_regdirect_t2_platform(platform, monkeypatch):
     else:
         with pytest.raises(ValueError, match=f"^layer: {FP8_T2} requires NVIDIA sm_121, got {platform}$"):
             routed_fused.regdirect_library_for(platform, "layer")
+
+
+@pytest.mark.parametrize("platform", ["sm_80", "sm_86", "sm_89", "sm_120", "sm_121", "gfx1201", None, ""])
+def test_window_nvfp4_platform(platform, monkeypatch):
+    from tessera.e4m3_operands import decoder_matches_platform
+    from tessera.metadata import NVFP4_T2
+    from tessera.routed_fused import _cflags
+    from tessera.serving import dispatch_spec as spec
+    from tessera.serving.native_ops import require_window_nvfp4_t2_device
+
+    family = spec.TESSERA_NVFP4
+    current = spec.ROUTE_LAUNCHES[family]
+    historical = spec.HISTORICAL_QUALIFIED_LAUNCHES.get(family, ())
+    for row in (*current, *historical):
+        pair = row["symbol"], row["decoder"]
+        assert ("e2m1" in pair[1].split("_")) == (row["lane"] == "tessera_routed_fused_e2m1")
+        t2 = pair in (spec.DENSE_WINDOW_NVFP4_T2, spec.ROUTED_WINDOW_NVFP4_T2)
+        allowed = not platform or platform == "sm_121" or (not t2 and platform == "sm_120")
+        assert decoder_matches_platform(pair[1], platform) == allowed
+        options = census_module.platform_expectation("TESSERA_E2M1_K2", platform, {"decode": {pair}})
+        assert (pair in options["decode"]) == allowed
+        for structure in row["structures"]:
+            scope = dict(structure=structure, platform=platform)
+            launches = spec.route_launches(family, include_experimental=True, **scope)
+            assert (row in launches) == (allowed and row in current)
+            qualified = spec.qualification_launch_pairs(family, **scope)
+            assert (pair in qualified) == (allowed and pair not in spec.EXPERIMENTAL_LAUNCHES)
+
+    if platform in ("sm_120", "sm_121"):
+        assert f"arch=compute_{platform[3:]}a,code={platform}a" in _cflags(platform, fp8=False, fp4=True)
+    else:
+        with pytest.raises(ValueError, match=f"^E2M1 block-scaled mma.sync requires sm_120a or sm_121a, got {platform}$"):
+            _cflags(platform, fp8=False, fp4=True)
+    device = types.SimpleNamespace(type="cuda")
+    monkeypatch.setattr(backend_module, "probed_platform_token", lambda device: platform)
+    if platform == "sm_121":
+        require_window_nvfp4_t2_device(device, "layer")
+    else:
+        with pytest.raises(ValueError, match=f"^layer: {NVFP4_T2} requires CUDA sm_121, got {platform}$"):
+            require_window_nvfp4_t2_device(device, "layer")
