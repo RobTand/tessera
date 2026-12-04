@@ -4154,15 +4154,13 @@ def _main(resources):
                 key = r["tensor"] if whole else f"{r['tensor']}[{r['row_offset']}:{r['row_offset'] + source_count}]"
                 units[key] = r
             del pending_modules[module]
-        save_serving_shard(shard_payload, args.out / shard)
-        for key in shard_payload:
-            new_weight_map[key] = shard
-        print(f"wrote {shard}: {len(shard_payload)} tensors", flush=True)
-        if twin is not None:
-            save_serving_shard(twin_payload, twin / shard)
-            for key in twin_payload:
-                twin_weight_map[key] = shard
-            print(f"wrote twin {shard}: {len(twin_payload)} tensors", flush=True)
+        for folder, payload, weight_map in ((args.out, shard_payload, new_weight_map),
+                                            (twin, twin_payload, twin_weight_map)):
+            if folder is not None and payload:
+                save_serving_shard(payload, folder / shard)
+                weight_map.update(dict.fromkeys(payload, shard))
+                prefix = "twin " if folder == twin else ""
+                print(f"wrote {prefix}{shard}: {len(payload)} tensors", flush=True)
         if verified is not None:
             verified.discard(shard)
     if intake is not None:
@@ -4313,8 +4311,9 @@ def _main(resources):
     tessera_fp4_predicate = vllm_fp4_predicate(
         written_quantization.get("quant_method"), written_quantization.get("format", ""))
     config_name = "tessera_part_config.json" if args.partition else "config.json"
+    output_shards = sorted(set(new_weight_map.values()))
+    size = sum((args.out / s).stat().st_size for s in output_shards)
     if sharded_source or args.partition:
-        size = sum((args.out / s).stat().st_size for s in shards)
         (args.out / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": size}, "weight_map": new_weight_map}, indent=2))
     aux_patterns = () if args.partition else ("*.json", "*.txt", "*.jinja", "*.model")
@@ -4334,8 +4333,7 @@ def _main(resources):
         source_snapshot.require_unchanged()
     (args.out / config_name).write_text(json.dumps(config, indent=2))
 
-    totals = summarize_modules(module_records, passthrough_bytes,
-                               sum((args.out / s).stat().st_size for s in shards))
+    totals = summarize_modules(module_records, passthrough_bytes, size)
     # THE PER-RANK FIT BLOCK (tessera#624, #645): what one rank retains of
     # the routed stacks at ``--fit-tp-size`` -- each unit's rank-local cut,
     # so the per-expert tables and bookkeeping a cut does not shrink are
@@ -4506,7 +4504,7 @@ def _main(resources):
             module_records, module_replay_groups)
     if partition_record is not None:
         partition_record["output_sha256"] = {
-            shard: sha256_file(args.out / shard) for shard in sorted(shards)}
+            shard: sha256_file(args.out / shard) for shard in output_shards}
         if cached_units is not None:
             # Beside ``identity``, not inside it: the merge compares identity,
             # and parts whose H identity was established two ways carry the
@@ -4565,10 +4563,10 @@ def _main(resources):
         else:
             twin_config.pop("quantization_config", None)
         (twin / "config.json").write_text(json.dumps(twin_config, indent=2))
+        twin_size = sum((twin / s).stat().st_size for s in set(twin_weight_map.values()))
         if sharded_source:
-            size = sum((twin / s).stat().st_size for s in shards)
             (twin / "model.safetensors.index.json").write_text(
-                json.dumps({"metadata": {"total_size": size}, "weight_map": twin_weight_map}, indent=2))
+                json.dumps({"metadata": {"total_size": twin_size}, "weight_map": twin_weight_map}, indent=2))
         twin_resident = sum(r["resident_bytes"] for r in twin_records.values())
         write_serving_manifest(twin / "tessera_stock_twin_manifest.json", {
             "source": str(source_argument), "git": tessera_commit, "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -4591,7 +4589,7 @@ def _main(resources):
             "totals": {"quantized_params": params, "modules": len(twin_records),
                        "resident_bytes": twin_resident,
                        "resident_bpp": float(Fraction(twin_resident * 8, params)) if params else None,
-                       "checkpoint_bytes": sum((twin / s).stat().st_size for s in shards)},
+                       "checkpoint_bytes": twin_size},
             "modules": twin_records,
         })
     print(json.dumps(totals, indent=2))
