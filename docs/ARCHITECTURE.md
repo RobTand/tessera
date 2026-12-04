@@ -6840,7 +6840,8 @@ The batch driver gives each concurrent rate a separate error flag.
 The caller's stream waits for each rate and combines its flag with the batch flag.
 The encoder checks the batch flag when it reads the first unit's reconstruction SSE, before it returns any codes.
 If a refit refuses the pass first, the encoder checks the flag before it reports the error.
-`columns_of` uploads the indices through pinned memory.
+`columns_of` uploads the indices through pinned memory. Columns that form one
+run, as at every uniform-rate rung, are a `slice` instead: no index tensor, gather or scatter.
 Block launches queue behind each other, and the host runs ahead until the pass's refit reads its floats.
 `tests/test_encode_host_sync_contract.py` pins zero waits without SSE, one wait with SSE, and equal LDLQ sync counts at two and eight blocks.
 `tests/test_window_viterbi_cpu.py` checks the reference path on `meta` tensors.

@@ -3202,17 +3202,21 @@ def _encode_unit_steps(
     # device-to-host sync -- one per LDLQ block per rate per pass, which on
     # the campaign's shapes was several hundred a unit (tessera#385).  The
     # indices are exactly what ``nonzero`` returned: ascending, one per
-    # column whose rate is ``present`` inside the half-open range.
+    # column whose rate is ``present`` inside the half-open range.  Columns
+    # that are one run -- every column of a uniform-rate schedule -- are a
+    # ``slice``: the same columns, read and written as a view, with no index
+    # gather and no index scatter.
     column_index: dict = {}
 
-    def columns_of(lo: int, hi: int, present: int) -> torch.Tensor:
+    def columns_of(lo: int, hi: int, present: int) -> "slice | torch.Tensor":
         key = (lo, hi, present)
         found = column_index.get(key)
         if found is None:
-            picked = torch.tensor(
-                [i for i in range(lo, hi) if rates[i] == present],
-                dtype=torch.long,
-            )
+            listed = [i for i in range(lo, hi) if rates[i] == present]
+            if listed == list(range(listed[0], listed[-1] + 1)):
+                column_index[key] = slice(listed[0], listed[-1] + 1)
+                return column_index[key]
+            picked = torch.tensor(listed, dtype=torch.long)
             if device.type == "cuda":
                 # Through pinned memory, so the upload is enqueued and the
                 # host moves on.  A pageable host tensor copied to the device
@@ -3260,11 +3264,8 @@ def _encode_unit_steps(
             # gathers now all precede the Viterbi calls and the scatters all
             # follow them; every tensor holds the values the one-rate-at-a-time
             # loop gave it.
-            present_cols = []
-            for present in sorted(set(rates)):
-                which = columns_of(lo, hi, present)
-                if which.numel():
-                    present_cols.append((present, which))
+            present_cols = [(present, columns_of(lo, hi, present))
+                            for present in sorted(set(rates[lo:hi]))]
             if not present_cols:
                 return
             states = yield tuple(
@@ -3280,13 +3281,11 @@ def _encode_unit_steps(
                 body_bits[:, which] = (state & ((1 << present) - 1)).to(body_dtype)
                 codes[:, which] = window_index[state]
             return
-        for present in sorted(set(rates)):
+        for present in sorted(set(rates[lo:hi])):
             picked = forests[present]
             depth = picked.cap - present
             level = depth if completion is None else min(completion, depth)
             which = columns_of(lo, hi, present)
-            if which.numel() == 0:
-                continue
             sub = targets[:, which].contiguous()
             sub_w = None if weights is None else weights[:, which].contiguous()
             a, b = yield _TrellisCall(
