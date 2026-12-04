@@ -50,6 +50,8 @@ def test_plugin_wrapper_launches_vllm_with_checkpoint_binding_when_configured(tm
         "docker": r'''
 import json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
+with pathlib.Path(os.environ["LAUNCH"]).with_suffix(".events").open("a") as stream:
+    print(args[0], file=stream)
 if args[:2] == ["image", "inspect"]:
     print("sha256:" + "0" * 64 + "\t" + json.dumps([os.environ["IMAGE"]]))
 elif args[0] == "run":
@@ -104,3 +106,7 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
     assert argv[argv.index("--served-model-name") + 1] == "kl-target"
     if with_prismaquant:
         assert f"{pq}:/work/prismaquant:ro" in json.loads((tmp_path / "launch.json").read_text())
+        events = (tmp_path / "launch.events").read_text().splitlines()
+        shutdown = events[events.index("run") + 1:]
+        assert "stop" in shutdown
+        assert shutdown.index("stop") < shutdown.index("rm")
