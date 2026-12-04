@@ -40,7 +40,7 @@ from __future__ import annotations
 
 from typing import Mapping
 
-from .head_geometry import HEAD_FAMILIES, require_head_geometry
+from .scheme import HEAD_FAMILIES, require_head_geometry
 
 
 def _refuse_tie(prefix: str):
