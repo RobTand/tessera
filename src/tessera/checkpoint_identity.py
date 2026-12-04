@@ -14,7 +14,7 @@ import re
 import stat
 import struct
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
@@ -449,6 +449,8 @@ _MODEL_EXCLUDED = {"shipcard.json", "quant_config.json", "serve_manifest.json",
 _CENSUS_EVIDENCE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tmp[^/]*)?")
 _WEIGHT_MANIFEST = "weight_content_manifest.json"
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_CENSUS_LOAD_LOCATION = "Set TESSERA_CENSUS_LOAD_VIEW_DIR to a protected writable directory on the same mount, or use a read-only mount."
 
 
 def checkpoint_sidecar_bytes(checkpoint):
@@ -477,10 +479,31 @@ def _file_stamp(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
 
+def _require_protected_path_chain(path, *, as_parent=False):
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"load path must be absolute and use real directories: {path}. {_CENSUS_LOAD_LOCATION}")
+    trusted = {0, os.geteuid()}
+    sticky_parent = False
+    for component in (*reversed(path.parents), path):
+        info = component.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"load path must use real directories at {component}. {_CENSUS_LOAD_LOCATION}")
+        if os.statvfs(component).f_flag & os.ST_RDONLY:
+            sticky_parent = False
+            continue
+        shared = bool(info.st_mode & 0o022)
+        if (sticky_parent and info.st_uid not in trusted) or (
+            (component != path or as_parent)
+            and (info.st_uid not in trusted or (shared and not info.st_mode & stat.S_ISVTX))
+        ):
+            raise ValueError(f"load path permits an unsafe rename at {component}. {_CENSUS_LOAD_LOCATION}")
+        sticky_parent = shared
+    return info
+
+
 def _checkpoint_scan(root, *, hash_files=False, stage=None):
     """Enumerate the load files under a caller-supplied checkpoint directory."""
     stamps, files, metadata = {}, {}, {}
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
     def visit(fd, prefix):
         stamps[prefix] = _file_stamp(os.fstat(fd))
@@ -496,7 +519,7 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None):
             if stat.S_ISDIR(st.st_mode) and not top_level_file:
                 if stage is not None:
                     (stage / rel).mkdir()
-                child = os.open(name, dir_flags, dir_fd=fd)
+                child = os.open(name, _DIRECTORY_FLAGS, dir_fd=fd)
                 try:
                     visit(child, rel + "/")
                 finally:
@@ -517,7 +540,9 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None):
                     try:
                         os.link(name, stage / rel, src_dir_fd=fd, follow_symlinks=False)
                     except OSError as exc:
-                        raise ValueError(f"cannot hardlink checkpoint file {rel} into load view: {exc}") from exc
+                        raise ValueError(
+                            f"cannot hardlink checkpoint file {rel} into load view: {exc}. {_CENSUS_LOAD_LOCATION}"
+                        ) from exc
                     if (_file_stamp((stage / rel).lstat()) != stamp
                             or _file_stamp(os.fstat(fh.fileno())) != stamp):
                         raise ValueError(f"checkpoint file changed while staging: {rel}")
@@ -536,7 +561,7 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None):
                         raise ValueError(f"checkpoint file changed while hashing: {rel}")
                 files[rel] = {"bytes": st.st_size, "sha256": digest.hexdigest()}
 
-    fd = os.open(root, dir_flags)
+    fd = os.dup(root) if isinstance(root, int) else os.open(root, _DIRECTORY_FLAGS)
     try:
         visit(fd, "")
     finally:
@@ -627,30 +652,51 @@ def parse_census_manifest(raw):
 
 @contextmanager
 def open_census_checkpoint(model):
-    """Stage the checkpoint once and keep the verified load path through collection."""
+    """Keep the verified checkpoint load path through collection."""
     source = Path(model).resolve(strict=True)
-    try:
-        temporary = TemporaryDirectory(prefix=".tessera-census-", dir=source.parent)
-    except OSError as exc:
-        raise ValueError(f"cannot create checkpoint load view beside {source}: {exc}") from exc
-    with temporary as directory:
-        view = Path(directory)
-        pinned, _, _ = _checkpoint_scan(source, stage=view)
-        source_stamps, _, _ = _checkpoint_scan(source)
-        _require_same_checkpoint(pinned, source_stamps)
-        view_stamps, _, _ = _checkpoint_scan(view)
-        _require_same_checkpoint(
-            {name: stamp for name, stamp in source_stamps.items() if name and not name.endswith("/")},
-            {name: stamp for name, stamp in view_stamps.items() if name and not name.endswith("/")})
+    with ExitStack() as stack:
+        source_fd = os.open(source, _DIRECTORY_FLAGS)
+        stack.callback(os.close, source_fd)
+        read_only = bool(os.fstatvfs(source_fd).f_flag & os.ST_RDONLY)
+        view = source
+        if not read_only:
+            parent = Path(os.environ.get("TESSERA_CENSUS_LOAD_VIEW_DIR")
+                          or os.environ.get("PQ_LOAD_VIEW_DIR") or source.parent).absolute()
+            try:
+                parent_stat = _require_protected_path_chain(parent, as_parent=True)
+                if parent.is_relative_to(source) or parent_stat.st_dev != os.fstat(source_fd).st_dev:
+                    raise ValueError(f"load view parent must be outside the checkpoint and on the same device. {_CENSUS_LOAD_LOCATION}")
+                view = Path(stack.enter_context(TemporaryDirectory(prefix=".tessera-census-", dir=parent)))
+            except OSError as exc:
+                raise ValueError(f"cannot create checkpoint load view under {parent}: {exc}. {_CENSUS_LOAD_LOCATION}") from exc
+
+        def check_load_path():
+            _require_protected_path_chain(view, as_parent=True)
+            if read_only and not os.fstatvfs(source_fd).f_flag & os.ST_RDONLY:
+                raise ValueError(f"checkpoint mount became writable: {source}")
+
+        check_load_path()
+        source_stamps, _, _ = _checkpoint_scan(source_fd, stage=None if read_only else view)
+        _require_same_checkpoint(source_stamps, _checkpoint_scan(source)[0])
+        view_stamps = source_stamps
+        if not read_only:
+            view_stamps, _, _ = _checkpoint_scan(view)
+            _require_same_checkpoint(
+                {name: stamp for name, stamp in source_stamps.items() if name and not name.endswith("/")},
+                {name: stamp for name, stamp in view_stamps.items() if name and not name.endswith("/")})
         sidecar_bytes = checkpoint_sidecar_bytes(view)
         config_raw, manifest_raw = (sidecar_bytes[name] for name in CHECKPOINT_SIDECAR_NAMES)
         manifest = parse_census_manifest(manifest_raw)
         sidecars = checkpoint_sidecar_digests(sidecar_bytes)
         verify_view = _seal_census_checkpoint(view, sidecars, view_stamps)
+        check_load_path()
 
         def verify():
+            check_load_path()
             identity = verify_view()
-            _require_same_checkpoint(source_stamps, _checkpoint_scan(source)[0])
+            if not read_only:
+                _require_same_checkpoint(source_stamps, _checkpoint_scan(source)[0])
+            check_load_path()
             return identity
 
         yield view, config_raw, manifest, sidecars, verify

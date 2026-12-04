@@ -467,6 +467,44 @@ def census_model(tmp_path):
     return model
 
 
+def test_census_loads_read_only_checkpoint_in_place(census_model, monkeypatch):
+    from types import SimpleNamespace
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    monkeypatch.setattr(os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY))
+    with open_census_checkpoint(census_model) as (view, _, _, _, verify):
+        assert view == census_model
+        assert verify()["model_sha"]
+
+
+@pytest.mark.parametrize("after_load", [False, True])
+def test_census_refuses_mutable_load_path_ancestor(census_model, after_load):
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    parent = census_model.parent
+    with pytest.raises(ValueError, match="unsafe rename"):
+        if not after_load:
+            parent.chmod(0o775)
+        with open_census_checkpoint(census_model) as (_, _, _, _, verify):
+            if after_load:
+                parent.chmod(0o775)
+            verify()
+
+
+def test_census_override_uses_external_protected_parent(census_model, tmp_path, monkeypatch):
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    census_model.parent.chmod(0o775)
+    monkeypatch.setenv("TESSERA_CENSUS_LOAD_VIEW_DIR", str(stage))
+    monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(census_model))
+    with open_census_checkpoint(census_model) as (view, _, _, _, verify):
+        assert view.parent == stage
+        assert view.stat().st_mode & 0o777 == 0o700
+        assert verify()["model_sha"]
+
+
 def test_overlapping_censuses_keep_checkpoint_identity(census_model):
     from tessera.checkpoint_identity import open_census_checkpoint
 
