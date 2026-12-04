@@ -11770,7 +11770,10 @@ the base. A staged source has no cross-package production ancestor in the base.
 Promotion starts at an added edge from a base production caller in another package.
 It can continue through staged sources. Tessera excludes experiment callers.
 One same-package base peer must cover all existing test consumers. Every test
-that gains the source must already reach one of its entry callers in the base.
+that gains the source must already reach an entry caller through base imports
+or launched programs. Both graph engines measure `data_only_reach` as a sparse
+subset of each test's full reach. The gate excludes those files at the entry
+caller check. Test selection, fanout, reach budgets and peer coverage use full reach.
 The gate exempts that fanout and reach growth and reports the promoted sources.
 
 The initial PR runner and each selected shard use one Bazel command

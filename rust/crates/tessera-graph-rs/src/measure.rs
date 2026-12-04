@@ -16,14 +16,27 @@ pub fn measure_tree(evidence: &Evidence, graph: &Graph) -> Result<Value> {
         .iter()
         .filter(|m| !is_test_side(m))
         .collect();
-    let closures: BTreeMap<&String, Set> = graph
+    let closures: BTreeMap<_, (Set, BTreeSet<_>)> = graph
         .tests
         .par_iter()
-        .map(|t| (t, graph.closure(t)))
+        .map(|test| {
+            let (mut modules, data) = graph.closure_parts(test);
+            let data_only = data
+                .difference(&modules)
+                .filter(|file| sources.contains(file))
+                .cloned()
+                .collect();
+            modules.extend(data);
+            (test, (modules, data_only))
+        })
+        .collect();
+    let data_only_reach: BTreeMap<_, _> = closures
+        .iter()
+        .filter_map(|(test, (_, data_only))| (!data_only.is_empty()).then_some((*test, data_only)))
         .collect();
     let reach: BTreeMap<&String, Vec<&String>> = closures
         .iter()
-        .map(|(test, files)| {
+        .map(|(test, (files, _))| {
             let mut kept: Vec<&String> = files.iter().filter(|f| sources.contains(f)).collect();
             kept.sort();
             (*test, kept)
@@ -118,13 +131,14 @@ pub fn measure_tree(evidence: &Evidence, graph: &Graph) -> Result<Value> {
         .collect();
     conftest.sort();
     let mut selectors: BTreeMap<&String, BTreeSet<&String>> = BTreeMap::new();
-    for (test, files) in &closures {
+    for (test, (files, _)) in &closures {
         for file in files {
             selectors.entry(file).or_default().insert(test);
         }
     }
     let mut figures = Map::new();
     figures.insert("reach".into(), json!(reach));
+    figures.insert("data_only_reach".into(), json!(data_only_reach));
     figures.insert(
         "test_packages".into(),
         Value::Object(

@@ -217,22 +217,21 @@ impl<'e> Graph<'e> {
         }
     }
 
-    /// Every repository file the test target holds.
-    pub fn closure(&self, test: &str) -> Set {
+    /// Transitive modules and direct file inputs of a test.
+    pub fn closure_parts(&self, test: &str) -> (Set, Set) {
         let mut modules = self.reach(test);
         modules.extend(self.reach(CONFTEST));
         let (launched, script_files) = self.launches(test);
         for program in &launched {
             modules.extend(self.reach(program));
         }
-        let mut files: Set = modules.clone();
+        let mut files = self.test_data(test);
         files.extend(SHARED_FILES.iter().map(|s| s.to_string()));
         files.extend(script_files);
         for module in &modules {
             files.extend(self.data.get(module).into_iter().flatten().cloned());
         }
-        files.extend(self.test_data(test));
-        files
+        (modules, files)
     }
 }
 

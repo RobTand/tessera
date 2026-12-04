@@ -56,25 +56,32 @@ core = _core()
 
 
 def inputs(built: graph.Graph):
-    """(tests, edges, loc, closures) in the core's input contract."""
+    """Reach, edges, lines, closures and data-only reach for the core."""
     sources = {module for module in built.evidence.modules if not evidence.is_test_side(module)}
-    closures = {test: built.closure(test) for test in built.tests}
+    closures, data_only_reach = {}, {}
+    for test in built.tests:
+        modules, data = built.closure_parts(test)
+        closures[test] = modules | data
+        if only := (data & sources) - modules:
+            data_only_reach[test] = sorted(only)
     tests = {test: closures[test] & sources for test in built.tests}
     edges = {(source, target) for source, targets in built.edges.items() for target in targets}
     # Every test loads tests/conftest.py, so a blame path may run through it.
     edges |= {(test, graph.CONFTEST) for test in built.tests}
     loc = {module: (built.evidence.root / module).read_bytes().count(b'\n') for module in sources}
-    return tests, edges, loc, closures
+    return tests, edges, loc, closures, data_only_reach
 
 
 def measure_tree(root: Path, files=None) -> dict:
     """The core's measurement of a tree, with Tessera's packages and edge groups."""
     rust = graph_rs.configured()
     if rust is not None:
-        return graph_rs.measure(rust, root, evidence.repository_files(root) if files is None else files)
+        return graph_rs.measure(rust, root, evidence.repository_files(root) if files is None else files,
+                                core.validate_data_only_reach)
     built = graph.Graph(evidence.Evidence(root, files))
-    tests, edges, loc, closures = inputs(built)
-    figures = core.measure(tests, edges, loc, test_packages=dict.fromkeys(tests, TEST_PACKAGE))
+    tests, edges, loc, closures, data_only_reach = inputs(built)
+    figures = core.measure(tests, edges, loc, test_packages=dict.fromkeys(tests, TEST_PACKAGE),
+                           data_only_reach=data_only_reach)
     figures['edge_groups']['conftest_source'] = sorted(
         f'{graph.CONFTEST} -> {module}' for module in built.reach(graph.CONFTEST)
         if not evidence.is_test_side(module))

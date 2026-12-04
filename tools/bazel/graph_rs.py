@@ -41,7 +41,7 @@ def _mapping(check):
     return lambda value: type(value) is dict and all(check(item) for item in value.values())
 
 
-# measure_tree's figures: each key and the check of its value, nested fields included.
+# Checks for the independent figures. The core checks data_only_reach against reach.
 FIGURES = {
     'reach': _mapping(_texts), 'test_packages': _mapping(lambda value: type(value) is str),
     'base_package_max_reach': lambda value: value is None, 'edge_diff': lambda value: value is None,
@@ -92,11 +92,15 @@ def generate(selected, root, files, keys, refusal):
     return outputs
 
 
-def measure(selected, root, files):
+def measure(selected, root, files, validate_data_only_reach):
     """graph_impact_tessera.measure_tree in Rust."""
     figures = run(selected, 'measure', root, files).get('result')
-    if type(figures) is not dict or set(figures) != set(FIGURES) or not all(
+    if type(figures) is not dict or figures.keys() - {'data_only_reach'} != FIGURES.keys() or not all(
             check(figures[key]) for key, check in FIGURES.items()):
         raise GraphRsError(f'{BINARY}: tessera-graph-rs measure answered other figures than '
                            'graph_impact_tessera measures')
+    try:
+        validate_data_only_reach(figures)
+    except ValueError as error:
+        raise GraphRsError(f'{BINARY}: {error}') from error
     return figures
