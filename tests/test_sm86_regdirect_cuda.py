@@ -127,7 +127,7 @@ def test_device_routes_replay_fewer_splits(monkeypatch):
     assert seen == sorted(set(seen), reverse=True) and seen[-1] > 1
 
 
-@pytest.mark.parametrize("m", [1, 4, 8, 64, 512, 2048])
+@pytest.mark.parametrize("m", [1, 4, 8, 64, 512, 1000, 2048])
 @pytest.mark.parametrize("experts,top_k", [(32, 4), (128, 8), (512, 8)])
 def test_cuda_routes_match_cpu_routes(m, experts, top_k):
     from tessera import sm86_regdirect as rd
