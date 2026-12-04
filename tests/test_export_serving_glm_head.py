@@ -335,6 +335,16 @@ def test_refuses_source_scale_mapped_to_selected_t4_head(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
+def test_refuses_t4_head_with_unaligned_rank_rows(tmp_path, monkeypatch):
+    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, config(64, 256))
+    donor = tmp_path / "scales.safetensors"
+    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(donor))
+    with pytest.raises(SystemExit, match="16 rows.*positive multiple of 32"):
+        run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
+                   "--layers", "0", "--input-scales", str(donor), "--fit-tp-size", "4", grid="BF16")
+    assert not (tmp_path / "out").exists()
+
+
 def test_partition_refuses_source_scale_mapped_to_selected_head(tmp_path, monkeypatch):
     src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, config(64, 256))
     donor = tmp_path / "scales.safetensors"
