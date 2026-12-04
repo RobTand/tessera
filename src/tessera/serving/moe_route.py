@@ -260,6 +260,13 @@ def _require_expert_groups(blobs, declared, target):
                 f"{experts} experts; every expert must have its own row of projection containers")
 
 
+def routed_group_record(declared, hidden, local_intermediate):
+    """Record the rank's projection shapes and the loader's declared member order."""
+    return {name: {"rows": rows, "columns": columns, "experts": declared["experts"],
+                   "members": [role for role, _ in declared["groups"][name]["roles"]]}
+            for name, rows, columns in (("w13", 2 * local_intermediate, hidden), ("w2", hidden, local_intermediate))}
+
+
 def _packed_group_shard_plan(declared, group, target, tp_rank, tp_size):
     from .sharding import plan_shard
 
@@ -894,6 +901,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             layer.tessera_structure = declared["structure"]
             layer.tessera_activation_contract = declared["activation_contract"]
             layer.tessera_rows, layer.tessera_columns = 2 * n_cols, int(hidden_size)
+            layer.tessera_routed_groups = routed_group_record(declared, int(hidden_size), n_cols)
             self._research_phase = 'loading'
 
         def _load_wire(self, param, loaded_weight, weight_name, shard_id, expert_id,

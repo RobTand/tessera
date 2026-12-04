@@ -359,3 +359,18 @@ def test_routed_fp8_t2_admission(stub_runtime, monkeypatch, field, reason):
             build(**kwargs)
     finally:
         flags.reset_for_tests(glm53_shared_fold.FLAG)
+
+
+@pytest.mark.parametrize("family,grid", [("TESSERA_FP8", "E4M3"), ("TESSERA_BF16", "BF16")])
+@pytest.mark.parametrize("degree,rank", [(1, 0), (2, 0), (2, 1)])
+def test_builder_records_rank_local_projection_groups(stub_runtime, family, grid, degree, rank):
+    scheme = dict(_stack_scheme(EXPERTS, HIDDEN, INTER, 1024, 4096, 4096), family=family, grid=grid)
+    layer = _layer()
+    parallel = layer.moe_config.moe_parallel_config
+    parallel.tp_size, parallel.tp_rank = degree, rank
+    method = moe_route.build_tessera_moe_method(scheme, "m", "resident", layer)
+    local = INTER // degree
+    method.create_weights(layer, EXPERTS, HIDDEN, local, torch.bfloat16)
+    assert layer.tessera_routed_groups == {
+        "w13": {"rows": 2 * local, "columns": HIDDEN, "experts": EXPERTS, "members": ["gate_proj", "up_proj"]},
+        "w2": {"rows": HIDDEN, "columns": local, "experts": EXPERTS, "members": ["down_proj"]}}

@@ -273,12 +273,7 @@ def test_every_family_holding_qualifies_and_says_what_it_does_not_claim():
                       "decoder": "native_fused_window_dense_e4m3mma"},
                      # contract v56: the decode-once prefill lane
                      {"symbol": "tessera.serving.e4m3_prefill.prefill_apply",
-                      "decoder": "native_window_decode_once_e4m3"},
-                     # experimental dense two-term FP8 fused-window launches
-                     {"symbol": "tessera::fused_window_dense_t2",
-                      "decoder": "native_fused_window_dense_t2"},
-                     {"symbol": "tessera::fused_window_dense_t2",
-                      "decoder": "native_fused_window_dense_e4m3mma_t2"}],
+                      "decoder": "native_window_decode_once_e4m3"}],
         "modules": 2, "names_checked": True}
     assert fp8["observed"]["symbol"] == WINDOW_GEMM_SYMBOL
     assert fp8["observed"]["decoder"] == NATIVE_WINDOW_GEMM_DECODER
@@ -328,6 +323,8 @@ def test_fused_e4m3_trace_platform(platform, mma):
             members = {"count": 1, "names": ["layer"]}
             expected = {family: {**members, "kinds": {kind: members}}}
             record = entry(family, symbol=row["symbol"], decoder=row["decoder"], names=["layer"])
+            if row["decoder"].endswith("_t2"):
+                members["activation_contract"] = record["contract"] = "e4m3_per_row_unfloored_t2"
             routes = dict(trace(dict(record, kind=kind)), platform=platform)
             if row in current and (mma or not uses_mma):
                 result = qualify_dispatch(routes, mode="resident", expected_modules=expected)
@@ -346,6 +343,7 @@ def test_regdirect_t2_trace_platform(platform):
     expected = {family: {**members, "kinds": {"moe": members}}}
     symbol, decoder = REGDIRECT_T2_PAIR
     record = entry(family, symbol=symbol, decoder=decoder, names=["layer"])
+    members["activation_contract"] = record["contract"] = "e4m3_per_row_unfloored_t2"
     routes = dict(trace(dict(record, kind="moe")), platform=platform)
     if platform in ("sm_121", None, ""):
         result = qualify_dispatch(routes, mode="resident", expected_modules=expected)
@@ -365,15 +363,17 @@ def test_window_nvfp4_platform_trace(platform):
     current = spec.ROUTE_LAUNCHES[family]
     for row in (*current, *spec.HISTORICAL_QUALIFIED_LAUNCHES.get(family, ())):
         symbol, decoder = row["symbol"], row["decoder"]
+        t2 = (symbol, decoder) in (spec.DENSE_WINDOW_NVFP4_T2, spec.ROUTED_WINDOW_NVFP4_T2)
         if is_rdna_regdirect_decoder(decoder):
             allowed = not platform or platform in RDNA_REGDIRECT_PLATFORMS
         else:
-            t2 = (symbol, decoder) in (spec.DENSE_WINDOW_NVFP4_T2, spec.ROUTED_WINDOW_NVFP4_T2)
             allowed = not platform or platform == "sm_121" or (not t2 and platform == "sm_120")
         for structure in row["structures"]:
             kind = "dense" if structure == spec.STRUCTURE_DENSE else "moe"
             expected = {family: {**members, "kinds": {kind: members}}}
             record = entry(family, symbol=symbol, decoder=decoder, names=["layer"])
+            members["activation_contract"] = record["contract"] = (
+                "e2m1_group16_ue4m3_dynamic_t2" if t2 else NVFP4_ACTIVATION_CONTRACT)
             routes = dict(trace(dict(record, kind=kind)), platform=platform)
             if allowed and row in current:
                 result = qualify_dispatch(routes, mode="resident", expected_modules=expected)
@@ -381,3 +381,68 @@ def test_window_nvfp4_platform_trace(platform):
             else:
                 with pytest.raises(QualificationRefused, match=decoder):
                     qualify_dispatch(routes, mode="resident", expected_modules=expected)
+
+
+@pytest.mark.parametrize("family,contract,dense,routed", [
+    ("TESSERA_FP8", "e4m3_per_row_unfloored_t2",
+     ("tessera::fused_window_dense_t2", "native_fused_window_dense_t2"),
+     ("tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2")),
+    ("TESSERA_NVFP4", "e2m1_group16_ue4m3_dynamic_t2",
+     ("tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2"),
+     ("tessera::routed_fused_window_e2m1_t2", "native_routed_fused_window_e2m1_t2")),
+])
+def test_declared_contract_partitions_manifest_dispatch(family, contract, dense, routed):
+    expected = {family: {"count": 3, "names": ["legacy", "linear", "stack"], "kinds": {
+        "dense": {"count": 2, "names": ["legacy", "linear"], "module_contracts": {"linear": contract}},
+        "moe": {"count": 1, "names": ["stack"], "activation_contract": contract}}}}
+    rows = [entry(family, names=["legacy"])]
+    for name, kind, (symbol, decoder) in (("linear", "dense", dense), ("stack", "moe", routed)):
+        rows.append(dict(entry(family, names=[name], symbol=symbol, decoder=decoder), contract=contract, kind=kind))
+    routes = trace(*rows, identity=True)
+    claims = qualify_dispatch(routes, mode="resident", expected_modules=expected)[family]["kinds"]
+    assert claims["dense"]["contracts"][contract]["observed"]["module_names"] == ["linear"]
+    assert claims["moe"]["observed"]["module_names"] == ["stack"]
+    for field in ("symbol", "decoder"):
+        rows[1][field] = rows[0][field]
+    with pytest.raises(QualificationRefused, match=rows[0]["decoder"]):
+        qualify_dispatch(routes, mode="resident", expected_modules=expected)
+
+
+def test_route_launches_match_each_explicit_activation_contract(monkeypatch):
+    from tessera.serving import dispatch_spec as spec
+
+    for family, rows in spec.ROUTE_LAUNCHES.items():
+        contracts = spec.ROUTES[family]["activation_contracts"]
+        for row in rows:
+            assert row["activation_contract"] and row["activation_contract"] in contracts
+        for structure in spec.STRUCTURES:
+            for contract in (*contracts, "unknown"):
+                expected = tuple(row for row in rows if structure in row["structures"]
+                                 and row["activation_contract"] == contract)
+                assert spec.route_launches(family, structure=structure, activation_contract=contract,
+                                           include_experimental=True) == expected
+
+        with monkeypatch.context() as patch:
+            missing = dict(rows[0])
+            del missing["activation_contract"]
+            patch.setitem(spec.ROUTE_LAUNCHES, family, (missing,))
+            with pytest.raises(KeyError, match="activation_contract"):
+                spec.route_launches(family, activation_contract=contracts[0])
+
+
+@pytest.mark.parametrize("names,overrides,reason", [
+    (["a"], {"a": "unknown"}, "invalid activation contract"),
+    (["a"], {"b": FP8_ACTIVATION_CONTRACT}, "invalid contract roster"),
+    (["a", "a"], {"a": FP8_ACTIVATION_CONTRACT}, "invalid contract roster"),
+])
+def test_invalid_module_contracts_are_refused(names, overrides, reason):
+    members = {"count": len(names), "names": names, "module_contracts": overrides}
+    with pytest.raises(QualificationRefused, match=reason):
+        qualify_dispatch(trace(), mode="resident", expected_modules={"TESSERA_FP8": members})
+
+
+def test_legacy_dense_count_accepts_decimal_strings():
+    members = {family: dict(value, count=str(value["count"])) for family, value in EXPECTED.items()}
+    claims = qualify_dispatch(good_trace(), mode="resident", expected_modules=members)
+    assert {family: claim["expected"]["modules"] for family, claim in claims.items()} == {
+        "TESSERA_FP8": 2, "TESSERA_BF16": 1, "TESSERA_NVFP4": 1}

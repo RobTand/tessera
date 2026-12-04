@@ -29,7 +29,7 @@ from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .scheme import MODE_RESIDENT, MODES
 from .residency import layer_resident_tensors
-from .moe_route import SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_plan
+from .moe_route import SHARD_TO_GROUP, _bind_module_prefix, _packed_group_shard_plan, routed_group_record
 from .scheme import (GROUP_SIZE, MOE_GROUPS, ROUTES, ROUTED_FUSED_WINDOW_E2M1_SYMBOL,
                      STRUCTURE_ROUTED_MOE, TESSERA_NVFP4, expert_role_declarations,
                      launch_pairs, moe_census_symbol_base as census_symbol_base,
@@ -369,6 +369,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             layer.tessera_activation_contract = operator
             layer.tessera_rows = n_rows
             layer.tessera_columns = hidden
+            layer.tessera_routed_groups = routed_group_record(declared, hidden, local)
 
         def intake_axes(self) -> dict:
             """The actual e2m1 axes while loading; empty after native ownership."""

@@ -250,6 +250,16 @@ def test_family_modules_reads_every_family_the_manifest_assigns(tmp_path):
         "TESSERA_NVFP4": {"count": 1, "names": ["model.layers.0.mlp.gate_up_proj"]}}
 
 
+def test_family_modules_preserves_declared_contracts(tmp_path):
+    contract = "e4m3_per_row_unfloored_t2"
+    modules = {"linear": {"family": "TESSERA_FP8", "activation_contract": contract},
+               "legacy": {"family": "TESSERA_FP8"}}
+    (tmp_path / "tessera_serving_manifest.json").write_text(json.dumps({"modules": modules}))
+    group = _launcher().family_modules(tmp_path)["TESSERA_FP8"]
+    assert group["module_contracts"] == {"linear": contract}
+    assert group["names"] == ["legacy", "linear"]
+
+
 def test_family_modules_refuses_a_module_without_a_family(tmp_path):
     (tmp_path / "tessera_serving_manifest.json").write_text(
         json.dumps({"modules": {"model.layers.0.mlp.down_proj": {}}}))

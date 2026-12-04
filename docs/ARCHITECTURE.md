@@ -7438,6 +7438,8 @@ The prior 192 mode-0 graph claims remain withdrawn.
 New graph receipts compare independent eager snapshots.
 GPU-exclusive timing rows do not establish quiet-host or measurement-class qualification.
 
+Each current launch row declares its activation contract. Step 4 compares each module group with the launches for its declared activation contract. Older manifests use the family default.
+
 The step-4 preflight builds the required E2M1 extension and checks its ABI before it starts an engine.
 It records the actual library path and SHA256.
 The dispatch qualifier admits the native WINDOW dense and routed entry points, not the retired TCQ pairs.
@@ -9097,6 +9099,9 @@ wire per declared expert and role under its canonical or runtime shard name,
 and refuses a repeated tensor name across shards before aggregating their
 headers. It recomputes each group's maximum wire length from those headers. A missing
 projection cannot pass merely because another wire has the declared stride.
+
+Routed layers record the rank-local rows, columns, expert count, and ordered projection names for both w13 and w2.
+The route census checks these fields against each checkpoint group at the observed tensor-parallel size.
 
 The route census emits `tessera.serving.route_census/2` with its measured
 `runtime={image,execution_mode}`. Its `tessera.cell-launch-agreement.by-structure/1`
