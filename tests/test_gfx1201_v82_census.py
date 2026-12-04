@@ -55,6 +55,10 @@ def test_every_gfx1201_cell_is_scoped_by_a_census_and_every_scope_mints_cells(co
 @pytest.mark.parametrize("path", RECEIPTS)
 def test_census_is_served_on_gfx1201_and_agrees_with_its_cells(path, contract):
     receipt = json.loads((ROOT / path).read_text())
+    _check_receipt(path, receipt, contract)
+
+
+def _check_receipt(path, receipt, contract):
     config_raw = (ROOT / CONFIGS[path]).read_bytes()
     assert hashlib.sha256(config_raw).hexdigest() == receipt["checkpoint_sidecars"]["config.json"]
     rows = [row for row in ROWS if row["receipt"] == path]
@@ -77,15 +81,38 @@ def test_census_is_served_on_gfx1201_and_agrees_with_its_cells(path, contract):
         # Every declared module was recorded in this phase, so agreement below covers them all.
         assert phase["modules"] == len(receipt["records"][name]) == len(receipt["declared_name_mapping"])
     groups = json.loads(config_raw)["quantization_config"]["config_groups"]
-    rungs = {receipt["declared_name_mapping"].get(t, t): TOOL.declared_rung(g["scheme"])
-             for g in groups.values() for t in g["targets"]}
+    mapping = receipt["declared_name_mapping"]
+    schemes = {target: group["scheme"] for group in groups.values() for target in group["targets"]}
+    assert mapping.keys() == schemes.keys()
+    owners = {module + (".routed_experts" if schemes[target]["structure"] == "routed_moe" else ""): module
+              for target, module in mapping.items()}
+    for phase in CENSUS_PHASE_REGIMES:
+        assert receipt["record_owner"][phase] == owners, f"{phase} owner membership"
+        assert receipt["records"][phase].keys() == owners.keys()
+    rungs = {mapping[target]: TOOL.declared_rung(scheme) for target, scheme in schemes.items()}
     assert set(rungs.values()) == {r for row in rows for r in row["rungs_q256"]}
-    block, problems = TOOL.all_structure_agreement(
-        receipt["records"], cells=contract["lane_eligibility"]["cells"],
+    lookup = dict(cells=contract["lane_eligibility"]["cells"],
         phase_regimes=CENSUS_PHASE_REGIMES, platform="gfx1201", declared_rungs=rungs,
         record_owners=receipt["record_owner"], families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
-        runtime_image=image, execution_mode="eager")
+        execution_mode="eager")
+    block, problems = TOOL.all_structure_agreement(receipt["records"], runtime_image=image, **lookup)
     assert problems == [] and block["agrees"] is True
+    for structure, count in (("dense", 16), ("routed_moe", 22)):
+        for phase, regime in CENSUS_PHASE_REGIMES.items():
+            (cell_id,) = [c["id"] for c in scoped if (c["structure"], c["regime"]) == (structure, regime)]
+            coverage = block["structures"][structure]["phases"][phase]
+            assert coverage["modules"] == coverage["covered_by_cell"] == count
+            assert coverage["unattested"] == 0 and coverage["cells"] == {cell_id: count}
+
+    other = image.split("@")[0] + "@sha256:" + "a" * 64
+    version = "legacy-toolchain/" + receipt["versions"]["vllm"] + "/" + receipt["versions"]["torch"]
+    for build in (None, version):
+        absent, problems = TOOL.all_structure_agreement(receipt["records"], runtime_image=other,
+                                                       kernel_build=build, **lookup)
+        assert not problems and absent["agrees"] is None
+        for structure in absent["structures"].values():
+            for phase in structure["phases"].values():
+                assert phase["unattested"] == phase["modules"] and phase["cells"] == {}
 
 
 def test_a_census_on_gfx1201_does_not_qualify_the_pairs_on_gfx1151(contract):
@@ -106,3 +133,31 @@ def test_a_census_on_gfx1201_does_not_qualify_the_pairs_on_gfx1151(contract):
     payload["lane_eligibility"]["cells"].append(twin)
     with pytest.raises(ValueError, match=r"executes is .*rdna_regdirect_dense_bf16.* qualification records admit \[\]"):
         validate_serving_contract(payload)
+
+def test_missing_routed_owners_fails_qualification(contract):
+    path = "experiments/results/lfm25_gfx1201_fp8_t2_r1024_eager_census.json"
+    receipt = json.loads((ROOT / path).read_text())
+    _check_receipt(path, receipt, contract)
+    for phase, records in receipt["records"].items():
+        for name, record in records.items():
+            if record["kind"] == "moe":
+                del receipt["record_owner"][phase][name]
+    with pytest.raises(AssertionError, match="owner"):
+        _check_receipt(path, receipt, contract)
+
+
+def test_gfx1201_cells_require_the_measured_manifest(contract):
+    from tessera.serving.contract import cell_kernel_build, cell_matches_runtime
+
+    cells = [cell for cell in contract["lane_eligibility"]["cells"] if cell["platform"] == "gfx1201"]
+    image = ROWS[0]["image"]
+    other = image.split("@")[0] + "@sha256:" + "a" * 64
+    version = "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+    for manifest, build, count in ((image, None, 16), (other, None, 0), (other, version, 0)):
+        assert sum(cell_matches_runtime(cell, image=manifest, execution_mode="eager", kernel_build=build,
+                                        activation_contract=cell_activation_contract(cell)) for cell in cells) == count
+    for cell in cells:
+        key = cell_kernel_build(cell)
+        assert key == "legacy:" + cell["id"]
+        assert not cell_matches_runtime(cell, image=other, execution_mode="eager", kernel_build=key,
+                                        activation_contract=cell_activation_contract(cell))

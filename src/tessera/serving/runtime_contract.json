@@ -4260,8 +4260,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_BF16_K1",
@@ -4322,8 +4321,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_BF16_K1",
@@ -4384,8 +4382,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_BF16_K1",
@@ -4446,8 +4443,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_BF16_K1",
@@ -4508,8 +4504,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E4M3_K1",
@@ -4570,8 +4565,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E4M3_K1",
@@ -4632,8 +4626,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E4M3_K1",
@@ -4694,8 +4687,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E4M3_K1",
@@ -4756,8 +4748,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E4M3_K1",
@@ -4818,8 +4809,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E4M3_K1",
@@ -4880,8 +4870,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E4M3_K1",
@@ -4942,8 +4931,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E4M3_K1",
@@ -5004,8 +4992,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E2M1_K2",
@@ -5066,8 +5053,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E2M1_K2",
@@ -5128,8 +5114,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E2M1_K2",
@@ -5190,8 +5175,7 @@
       "eager"
      ],
      "vllm": "0.30.0.dev0",
-     "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-     "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
+     "torch": "2.11.0+rocm7.2.4.git5fbd98f3"
     },
     "platform": "gfx1201",
     "family": "TESSERA_E2M1_K2",

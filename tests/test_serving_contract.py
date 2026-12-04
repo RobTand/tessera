@@ -59,6 +59,8 @@ def _dense_runtime_image() -> str:
 
 def _resolved(laws: dict[str, object]) -> dict[str, object]:
     runtime = laws["runtime"]
+    if runtime is GFX1201_RUNTIME:
+        return laws
     if runtime["image"] is _DENSE_IMAGE_FROM_RECEIPT:
         laws = {**laws, "runtime": {**runtime, "image": _dense_runtime_image()}}
     runtime = laws["runtime"]
@@ -287,8 +289,7 @@ for _family, _contract, _rung in (("TESSERA_E4M3_K1", "fp8_per_token_dynamic", 1
 GFX1201_RUNTIME = {
     "image": ("192.168.1.107:5000/prismaquant/vllm-rocm@sha256:"
               "0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"),
-    "execution_modes": ["eager"], "vllm": "0.30.0.dev0", "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
-    "kernel_build": "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"}
+    "execution_modes": ["eager"], "vllm": "0.30.0.dev0", "torch": "2.11.0+rocm7.2.4.git5fbd98f3"}
 for _family, _contract, _rung, _table, _identity, _suffix, _decoders in (
     ("TESSERA_BF16_K1", "bf16_unquantized", 1024, [4], "gfx1201.wmma.rne.v1:bf16", "", "bf16"),
     ("TESSERA_E4M3_K1", "fp8_per_token_dynamic", 1024, [4], "gfx1201.wmma.rne.v1:fp8_fp8", "", "e4m3"),
