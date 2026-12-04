@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import _rdna_route_checks
 from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
 
 torch = pytest.importorskip("torch")
@@ -355,6 +356,43 @@ def test_route_eager_and_capture_widths(monkeypatch, capture, peak, prefixes, pa
     assert routing.offsets.tolist() == ([0] * 8 if capture else list(range(0, 8 * peak, peak))) + [8 * peak]
     assert rd._routed_bm(routing, 1, paired=True) == paired_down
     assert rd._routed_bm(routing, 2, paired=True) == paired_gate
+
+
+def test_route_builds_tables_with_one_native_pack_on_rocm(monkeypatch):
+    from tessera import rdna_regdirect as rd
+
+    _rdna_route_checks.native_pack_wiring(rd, monkeypatch, {8, 16})
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+def test_route_pack_matches_torch_tables():
+    from tessera import rdna_regdirect as rd
+
+    _rdna_route_checks.matches_torch_tables(rd)
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+@pytest.mark.parametrize("routes", [12, 64])
+def test_route_pack_graph_replays_new_ids(routes):
+    from tessera import rdna_regdirect as rd
+    from tessera.routed_class_dispatch import _rdna_route_planes
+
+    if rd.rdna_quant.probed_platform_token(0, torch) not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+    ids = torch.zeros((routes // 4, 4), dtype=torch.int64, device="cuda")
+    weights = torch.linspace(-2., 2., routes, device="cuda", dtype=torch.bfloat16).reshape_as(ids)
+    rd.route(ids, weights, 32)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        index = rd.route(ids, weights, 32)
+    for current in (torch.arange(routes) % 32, torch.full((routes,), 31), torch.arange(routes).flip(0) % 5):
+        ids.copy_(current.reshape_as(ids))
+        graph.replay()
+        want = _rdna_route_planes(ids, weights, 32)
+        assert torch.equal(index.offsets, want[0]) and torch.equal(index.flat_sorted, want[1])
+        assert torch.equal(index.rw_sorted, want[2])
+        assert all(torch.equal(index.superblocks(bm), want[3][r]) for r, bm in enumerate((8, 16, 32, 64))
+                   if bm in index.prefixes)
 
 
 @pytest.mark.parametrize("field", ["x", "a_scale", "w_scale", "routed", "shared"])

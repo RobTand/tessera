@@ -207,37 +207,13 @@ def _extension(x):
 
 
 def route(expert_ids, routing_weights, experts):
-    """Choose tile widths from the largest live expert once per routing table."""
-    from dataclasses import replace
-    import torch
-    from .routed_class_dispatch import _item_off, _routing_tables
+    """Sort routes once and choose tile widths from the largest live expert."""
+    from .routed_class_dispatch import rdna_route
 
     experts = _count(experts, "experts")
     if experts < 1:
         raise GrammarError("RDNA experts must be positive")
-    # Count invalid IDs in a sentinel bin so out-of-range indices never reach
-    # counts.scatter_add_ in routed_class_dispatch._routing_tables (which would abort the GPU context).
-    # CPU and eager CUDA (>16 routes) raise a named GrammarError; captured and short CUDA
-    # routes check the sentinel with _assert_async.
-    safe = expert_ids
-    if safe.dtype in (torch.int32, torch.int64):
-        safe = safe.masked_fill((safe < 0) | (safe >= experts), experts)
-    index = _routing_tables(safe, routing_weights, experts + 1, expert_ids.device, ())
-    offsets = index.offsets[:-1]
-    counts = offsets.diff()
-    valid = offsets[-1] == index.routes
-    msg = f"RDNA expert_ids must satisfy 0 <= expert_ids < {experts}"
-    if expert_ids.is_cuda and (index.routes <= 16 or torch.cuda.is_current_stream_capturing()):
-        torch._assert_async(valid, msg)
-        # A captured launch must keep the same kernel when later batches change their IDs.
-        peak = (index.routes + experts - 1) // experts
-    else:
-        peak = int(torch.where(valid, counts.max(), -1).item())
-        if peak < 0:
-            raise GrammarError(msg)
-    prefixes = {bm: _item_off(counts, bm) for bm in (8, 16, 32, 64)
-                if (peak <= 8 if bm == 8 else bm == 16 or peak > bm // 2)}
-    return replace(index, offsets=offsets, prefixes=prefixes)
+    return rdna_route(expert_ids, routing_weights, experts, (8, 16, 32, 64), _extension)
 
 
 def _weights(wire, tables):
