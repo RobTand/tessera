@@ -116,6 +116,19 @@ def test_route_count_bounds():
     assert rd.routes(torch.tensor([[last]]), last + 1, device="cpu")._items.tolist() == [[last, 0, 1]]
 
 
+def test_route_expert_count_uses_index_protocol():
+    from tessera import sm86_regdirect as rd
+
+    class ExpertCount:
+        def __index__(self):
+            return 3
+
+    routing = rd.routes(torch.tensor([[2, 1], [2, 1]]), ExpertCount(), device="cpu", paired=True)
+    assert routing.experts == 3
+    assert routing._sorted.tolist() == [1, 3, 0, 2]
+    assert routing._items.tolist() == [[1, 0, 2], [2, 2, 4]]
+
+
 def test_dense_down_full_wave_geometry():
     from tessera import sm86_regdirect as rd
 
