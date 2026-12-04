@@ -60,9 +60,38 @@ The census tool attests eager execution only. A HIP-graph serve replays decode b
 
 ## Arithmetic numerics
 
-The original producer estimated Split-K and omitted an independent E2M1 token-sum check. Corrected arithmetic evidence awaits a live rerun (#2435).
+The RX 9070 XT passed all 60 arithmetic cases in the pinned ROCm 7.2.4 image.
+The `tessera.numerics_summary.v2` receipt records 32 passes across 16 cells and zero withdrawn rungs.
+The independent CPU E2M1 quantizer matched the packed codes and scale bytes in all six input checks and all three fused checks.
+All three routed down-projection sums fell within the propagated end-to-end FP64 intervals.
 
-`docs/measurements/numerics/gfx1201_v82_summary.json` (`tessera.numerics_summary.v1`, sha256 `6a3d19ef5c6709338d56fbf397f3a6377d031652ec81aa35387dd135fd0c27c9`): 32/32 records PASS over 16 cells, 0 rungs withdrawn. Raw receipt `experiments/results/lfm25_gfx1201_v82_numerics_raw_receipt.json` (sha256 `48097472bd7646c07f54d901f338e727adba375478147ff80f720ba14ebb7c6f`); tool commit `1978473236de183482ade468b6afede98cad941f`. The pass rule is `docs/measurements/numerics/pass-rule.md`; the silicon receipt is `docs/measurements/numerics/gfx1201_wmma_arith_receipt.json`.
+The native C++ planner returned the following values across measured configurations.
+The raw receipt gives each launch's exact settings.
+
+| Operator | Projection | `k_split` | `superblock_width` |
+|---|---|---|---|
+| BF16 | `dense` | 4 | n/a |
+| BF16 | `gate_up` | 1 | 16, 32 |
+| BF16 | `down` | 1 | 16, 32, 64 |
+| E2M1 | `dense` | 4, 8 | n/a |
+| E2M1 | `gate_up` | 1 | 16, 32 |
+| E2M1 | `down` | 1, 2 | 16, 32, 64 |
+| E4M3 | `dense` | 2, 4, 8, 16 | n/a |
+| E4M3 | `gate_up` | 1, 2 | 16, 32 |
+| E4M3 | `down` | 1, 2 | 16, 32, 64 |
+| E4M3_T2 | `dense` | 1, 2, 4, 8, 16 | n/a |
+| E4M3_T2 | `gate_up` | 1, 2 | 8, 16 |
+| E4M3_T2 | `down` | 1, 2 | 8, 32 |
+
+| Receipt or source | SHA-256 |
+|---|---|
+| `docs/measurements/numerics/gfx1201_v82_summary.json` | `e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a` |
+| `experiments/results/lfm25_gfx1201_v82_numerics_raw_receipt.json` | `113b6ae7aab29079d943bda5c15c11a901d7dbacb2b68d2734088b901a63c116` |
+| `scripts/measure_gfx1201_numerics_v2.py` in the raw run directory | `cdb5b4f7fd8ae5332727634047036088fbd0fe7fbf6e0d18d0d2eba21efc2395` |
+| Serving source at `518a221be6392173e4e10939929b4e2e01b93f1a` | `edaf3523ed4928faa771d73f9a58f7154c7ee594c55528ca186733fcc089ff13` |
+| `docs/measurements/numerics/pass-rule.md` | `493092df16eae258d1a224c50a031788e5ec91d24c08634a68f48c13ecf4a7fd` |
+
+The silicon arithmetic receipt is `docs/measurements/numerics/gfx1201_wmma_arith_receipt.json`.
 
 ## Step throughput (in-process engine)
 
