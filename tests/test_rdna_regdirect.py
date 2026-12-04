@@ -481,6 +481,10 @@ def test_topk_route_planes_match_a_per_token_oracle(scoring_func):
 
     rng = torch.Generator().manual_seed(2492)
     specials = torch.tensor([float("nan"), -float("inf"), float("inf")])
+    empty = torch.empty(0, 33)
+    ids, weights = _naive_topk(empty, 8, scoring_func)
+    _rdna_route_checks.same_tables(_rdna_topk_route_planes(empty, top_k=8, scoring_func=scoring_func),
+                                   _rdna_route_planes(ids, weights, 33))
     checked = 0
     for experts, top_k in ((1, 1), (5, 5), (33, 8), (64, 16)):
         raw = torch.randn(9, experts, generator=rng)

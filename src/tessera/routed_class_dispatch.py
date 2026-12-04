@@ -193,7 +193,7 @@ def _rdna_topk_route_planes(router_logits, *, top_k, scoring_func="sigmoid", ren
     tokens, experts = x.shape
     if scoring_func == "softmax":
         ex = torch.exp(x - x.amax(1, keepdim=True))
-        part = torch.nn.functional.pad(ex, (0, -experts % 32)).reshape(tokens, -1, 32)
+        part = torch.nn.functional.pad(ex, (0, -experts % 32)).reshape(tokens, (experts + 31) // 32, 32)
         denom = torch.zeros(tokens, 32, device=x.device)
         for chunk in part.unbind(1):
             denom = denom + chunk
