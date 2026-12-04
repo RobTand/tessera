@@ -11764,6 +11764,13 @@ The controller polls immediately. Pending responses on polls 1 through 5 start
 three-second waits. Later pending responses start five-second waits. Three
 consecutive API errors each allow a 15-second wait within the deadline.
 A successful poll resets the error count.
+The first disconnected status opens one reconciliation window per invocation.
+It ends at 10 seconds or the original deadline, whichever comes first. Each
+shard polls independently at two-second intervals during this window. A single
+completed `RemoteBazelRun` execution with a nonzero RPC status or command exit
+code fails the shard immediately. A partial status for the same invocation ID
+restores normal polling. A complete status for the same ID goes to receipt
+verification. An expired window fails the shard as disconnected.
 
 `tools/ci/full_shard_plan.py` queries Bazel at the tested HEAD for fallback and
 post-merge runs. It partitions eligible rules and tests into six shards per
