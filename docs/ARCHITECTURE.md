@@ -10085,9 +10085,8 @@ materialised path serves. One cell per regime rather than one per
 per-residency KL was measured in both regimes and came back bit-identical, so
 the residency is not an axis these receipts distinguish. Both grade
 `kl_lower_bound` from a top-1024 teacher/student-intersection bound scored in
-the cell's own regime. `kl_full_vocab` is **not** claimed and the reason is
-measured: no instrument in this repository produces a full-vocabulary KL
-(`moe-evidence-debt-2026-09-04.md` §4). `qualification: device_qualified` is
+the cell's own regime. The v23 measurements retained only the top-1024
+logprobs (`moe-evidence-debt-2026-09-04.md` §4). `qualification: device_qualified` is
 qualified under the receipt's own scope line -- gfx1201 under WSL2 proves the
 HIP code path, says nothing about gfx1151 numerics, and makes no performance
 claim. No routed-MoE cell: the BF16 MoE builder path was not exercised on HIP.
@@ -10139,6 +10138,18 @@ the whole document by schema name until its reader is widened — two different
 fail-closed behaviours, both deliberate, and neither one a silent pass.
 
 ### 4.5a A served KL names which FORWARD it scored
+
+`tools/tessera_served_kl.py` scores eager RDNA batch forwards against FP64
+log-probabilities from a BF16 teacher. Row j predicts prompt token j+1.
+The teacher manifest or its digest-bound capture receipt supplies the gate and model hashes.
+The scorer projects all scored rows together. Each target's FP32 logprob
+must agree with vLLM's prompt logprob. The scorer projects the final row
+alone and requires agreement with the greedy sampler.
+A `tessera.served-kl/1` receipt records both checks,
+the dispatch counts per window and priced module, the resident byte audit, the student weight shard hashes,
+and the number of scored windows.
+Each scored window must cover every priced module. Every dispatch must report a served RDNA route on the requested platform.
+The scorer hashes the student config, serving manifest, optional weight index, and shards before and after vLLM loads the model.
 
 `kl_tool.py dump` has two regimes and they are two metrics. `--regime
 prefill` is the default and is every served number this repo quoted before

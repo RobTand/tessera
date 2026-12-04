@@ -1,0 +1,486 @@
+"""Full-vocabulary KL and the eager capture boundary on a CPU."""
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from tessera.rdna_regdirect_launch import RDNA_DENSE_BF16_PAIR, RDNA_ROUTED_BF16_PAIR
+from tessera.serving.telemetry import emit_route
+from tools.served_kl import full_vocab_kl_rows, summarize
+from tools.tessera_served_kl import main
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_analytic_kl():
+    teacher = torch.tensor([[.75, .25]], dtype=torch.float64).log()
+    student = torch.zeros_like(teacher)
+    result = summarize([full_vocab_kl_rows(teacher, student, targets=[1])])
+    assert result["kl_teacher_to_student"]["mean"] == pytest.approx(.75 * math.log(1.5) + .25 * math.log(.5))
+    assert result["kl_student_to_teacher"]["mean"] == pytest.approx(.5 * math.log(4 / 3))
+    assert result["ppl"] == pytest.approx(2)
+    assert result["top1_agreement"] == 1
+    identical = summarize([full_vocab_kl_rows(student.log_softmax(-1), student)])
+    assert identical["kl_teacher_to_student"]["max"] == identical["kl_student_to_teacher"]["min"] == 0
+    assert identical["top1_agreement"] == 1
+
+
+class Engine(torch.nn.Module):
+    """Exercise the model hook and return independent vLLM-shaped observations."""
+
+    def __init__(self, fault):
+        super().__init__()
+        self.fault = fault
+        self.projection_rows = []
+        for name in ("linear", "experts"):
+            layer = torch.nn.Module()
+            layer.register_buffer("row_scale", torch.ones(1))
+            layer.quant_method = SimpleNamespace(resident_tensors=lambda mod: [])
+            self.add_module(name, layer)
+
+    def generate(self, prompts, params, use_tqdm):
+        assert params.prompt_logprobs == 1
+        for layer, kind, pair in ((self.linear, "dense", RDNA_DENSE_BF16_PAIR),
+                                  (self.experts, "moe", RDNA_ROUTED_BF16_PAIR)):
+            if self.fault == "missing route" and kind == "moe":
+                continue
+            if self.fault == "dense only":
+                kind, pair = "dense", RDNA_DENSE_BF16_PAIR
+            if self.fault == "non-RDNA pair" and kind == "dense":
+                pair = ("other", "torch_window")
+            if kind == "dense":
+                emit_route(layer, kind=kind, policy="resident", tile_m=None if self.fault == "invalid event" else 0,
+                           symbol="other" if self.fault == "overwritten pair" else pair[0], decoder=pair[1],
+                           platform="gfx1151" if self.fault == "overwritten platform" else "gfx1201",
+                           state="fallback" if self.fault == "overwritten fallback" else "served")
+            emit_route(layer, kind=kind, policy="resident", symbol=pair[0], decoder=pair[1],
+                       platform="gfx1201", state="fallback" if self.fault == "fallback" else "served")
+        tokens = prompts[0]["prompt_token_ids"]
+        if self.fault == "extra fallback":
+            emit_route(self, kind="dense", policy="resident", symbol="other", state="fallback")
+        positions = torch.arange(len(tokens))
+        if self.fault == "multiple captures":
+            self(input_ids=torch.tensor(tokens), positions=positions)
+        self(input_ids=torch.tensor(tokens), positions=positions.flip(0) if self.fault == "wrong positions" else positions)
+        token = int(self.fault == "argmax")
+        served = 0 if self.fault == "anchor delta" else math.log([.75, .25][token])
+        sample = SimpleNamespace(token_ids=[token], logprobs=[{token: SimpleNamespace(logprob=served)}])
+        observed = .75 if self.fault == "prompt shift" else .25
+        logps = [None, {1: SimpleNamespace(logprob=math.log(.5))}, {0: SimpleNamespace(logprob=math.log(observed))}]
+        if self.fault == "float prompt":
+            logps[1] = {1: math.log(.5)}
+        elif self.fault == "prompt precision":
+            logps[2][0].logprob += 2 ** -14
+        elif self.fault == "short prompts":
+            logps.pop()
+        elif self.fault == "missing token":
+            logps[2] = {1: SimpleNamespace(logprob=math.log(.75))}
+        return [SimpleNamespace(outputs=[sample], prompt_logprobs=None if self.fault == "no prompts" else logps)]
+
+    def forward(self, input_ids, positions):
+        return positions[:, None]
+
+    def compute_logits(self, hidden):
+        self.projection_rows.append(hidden.shape[0])
+        if self.fault == "projection fallback":
+            emit_route(self.linear, kind="dense", policy="resident", symbol="other", platform="gfx1201", state="fallback")
+        table = torch.tensor([[.5, .5], [.25, .75], [.75, .25]], dtype=torch.float64).log()
+        if self.fault in ("student NaN", "student Inf"):
+            table[0, 1] = float(self.fault.split()[1])
+        if self.fault == "vocab":
+            table = table[:, :1]
+        return table[hidden[:, 0]]
+
+
+def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
+    gate = tmp_path / "gate.safetensors"
+    ids = torch.tensor([[0, 1, 0], [0, 1, 0]])
+    save_file({"input_ids": ids[:, :2].contiguous() if fault == "gate shape" else ids}, str(gate))
+    teacher = np.log(np.array([[.75, .25], [.5, .5]]))
+    if fault in ("teacher NaN", "teacher Inf"):
+        teacher[0, 0] = float(fault.split()[1])
+    if fault == "normalization":
+        teacher += .25
+    if fault == "normalization precision":
+        teacher += 2 ** -48
+    if fault == "teacher dtype":
+        teacher = teacher.astype("float32")
+    if fault == "teacher rows":
+        teacher = teacher[:1]
+    records = []
+    for name in ("first.npy", "other.npy"):
+        path = tmp_path / name
+        np.save(path, teacher if name == "first.npy" else teacher[::-1])
+        record = {"path": name, "sha256": digest(path), "byte_count": path.stat().st_size}
+        if explicit:
+            record.update(shape=[2, 2], dtype="float64")
+        records.append(record)
+    if fault == "unscored window SHA":
+        records[1]["sha256"] = "0" * 64
+    if fault == "window bytes":
+        records[1]["byte_count"] += 1
+    manifest = tmp_path / "teacher_logits.json"
+    header = ({"model": "bf16-teacher", "model_dtype": "bfloat16", "vocab_size": 2} if explicit
+              else {"shape": [2, 2, 2], "stored_dtype": "float64"})
+    header.update(windows=records, model_sha256="1" * 64, gate_ids_sha256=digest(gate))
+    if fault == "partial dtype":
+        header["model_dtype"] = "float16"
+    elif fault == "partial bfloat16":
+        header["model_dtype"] = "bfloat16"
+        del header["gate_ids_sha256"]
+        del header["model_sha256"]
+    elif fault == "partial model":
+        header["model"] = "other-teacher"
+    elif fault == "null model float16":
+        header["model"] = None
+        header["model_dtype"] = "float16"
+    elif fault.startswith("omit "):
+        del header[fault.split()[1]]
+    elif fault.startswith(("empty ", "malformed ")):
+        header[fault.split()[1]] = "" if fault.startswith("empty ") else "x" * 64
+    manifest.write_text(json.dumps(header))
+    capture = {
+        "model": "bf16-teacher", "model_sha256": "1" * 64, "engine": {"dtype": "bfloat16"},
+        "teacher_logits_index_sha256": digest(manifest), "gate_ids_sha256": digest(gate)}
+    if fault in ("teacher_logits_index_sha256", "gate_ids_sha256", "model_sha256"):
+        capture[fault] = "0" * 64
+    if fault == "teacher model dtype":
+        capture["engine"]["dtype"] = "float16"
+    (tmp_path / "teacher_receipt.json").write_text(json.dumps(capture))
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    shards = ["a.safetensors", "b.safetensors"] if explicit else ["model.safetensors"]
+    if not explicit and fault in ("unindexed extra", "mutate extra.safetensors"):
+        shards = ["model.safetensors", "extra.safetensors"]
+    for i, name in enumerate(shards):
+        save_file({str(i): torch.tensor([i])}, checkpoint / name)
+    if fault == "symlink shard":
+        (checkpoint / "model.safetensors").unlink()
+        (checkpoint / "model.safetensors").symlink_to(tmp_path / "external.safetensors")
+    if explicit:
+        if fault == "invalid shard":
+            shards[0] = "../escape.safetensors"
+        if fault == "absolute shard":
+            shards[0] = str(checkpoint / shards[0])
+        if fault == "missing shard":
+            shards[0] = "absent.safetensors"
+        (checkpoint / "model.safetensors.index.json").write_text(json.dumps({
+            "weight_map": {str(i): name for i, name in enumerate(shards)}}))
+    (checkpoint / "config.json").write_text(json.dumps({"vocab_size": 3 if fault == "partial vocab" else 2}))
+    entries = {"linear": {"resident_bytes_resident_mode": 4},
+               "experts": {"structure": "routed_moe", "resident_bytes_resident_mode": 4}}
+    if fault == "dense only":
+        entries["experts"]["structure"] = "dense"
+    if fault == "pricing":
+        entries["linear"]["resident_bytes_resident_mode"] += 1
+        entries["experts"]["resident_bytes_resident_mode"] -= 1
+    (checkpoint / "tessera_serving_manifest.json").write_text(json.dumps({
+        "modules": entries, "totals": {"resident_mode_bytes": 9 if fault == "total" else 8}}))
+    args = SimpleNamespace(checkpoint=checkpoint, gate_ids=gate, teacher_manifest=manifest, max_windows=limit,
+                           out=tmp_path / "out.json", mode="graph" if fault == "mode" else "eager", platform="gfx1201",
+                           gate_ids_sha256="0" * 64 if fault == "gate SHA" else digest(gate),
+                           tessera_commit="2" * 40, max_model_len=3, gpu_memory_utilization=.7)
+    if engine is None:
+        engine = Engine(fault)
+
+    def load_engine(model, **kwargs):
+        assert model == str(checkpoint.resolve(strict=True))
+        if fault.startswith("mutate "):
+            name = fault.split()[1]
+            path = checkpoint / name
+            # Whitespace preserves JSON semantics but changes the exact file digest.
+            path.write_bytes(path.read_bytes() + b" ")
+        if fault == "add extra shard":
+            save_file({"1": torch.tensor([1])}, checkpoint / "extra.safetensors")
+        if fault == "restore shard replace":
+            path = checkpoint / shards[0]
+            original = path.read_bytes()
+            staged = tmp_path / "staged.safetensors"
+            save_file({"0": torch.tensor([2])}, staged)
+            os.replace(staged, path)
+            staged.write_bytes(original)
+            os.replace(staged, path)
+        if fault == "restore shard in place":
+            path = checkpoint / shards[0]
+            original = path.read_bytes()
+            before_stat = path.stat()
+            save_file({"0": torch.tensor([2])}, path)
+            path.write_bytes(original)
+            os.utime(path, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns + 1))
+        if fault == "replace shard":
+            (checkpoint / shards[0]).rename(checkpoint / "new.safetensors")
+            (checkpoint / "model.safetensors.index.json").write_text(json.dumps({
+                "weight_map": {"0": "new.safetensors", "1": shards[1]}}))
+        runner = SimpleNamespace(model=engine)
+        driver = SimpleNamespace(worker=SimpleNamespace(model_runner=runner))
+        return SimpleNamespace(generate=engine.generate,
+                               llm_engine=SimpleNamespace(model_executor=SimpleNamespace(driver_worker=driver)))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=load_engine, SamplingParams=SimpleNamespace,
+                                                           __version__="fixture"))
+        patch.setattr("argparse.ArgumentParser.parse_args", lambda self: args)
+        patch.setattr("tessera.serving.register", lambda: None)
+        patch.setattr("tools.tessera_served_kl.declared_reference", lambda _: {"image": "fixture", "record": {}})
+        device = SimpleNamespace(name="synthetic", gcnArchName="gfx1151" if fault == "platform" else args.platform)
+        patch.setattr(torch.cuda, "get_device_properties", lambda _: device)
+        patch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        patch.setenv("TESSERA_SERVE_MODE", "resident")
+        main()
+    return json.loads(args.out.read_bytes())
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_receipt(tmp_path, explicit):
+    receipt = run_window(tmp_path, explicit=explicit)
+    assert receipt["status"] == "pass" and receipt["schema"] == "tessera.served-kl/1"
+    assert receipt["gate_ids"]["scored_positions"] == receipt["positions"] == 2
+    assert receipt["teacher"]["model"] == "bf16-teacher"
+    names = ("a.safetensors", "b.safetensors") if explicit else ("model.safetensors",)
+    assert receipt["checkpoint"]["weight_shards"] == {n: digest(tmp_path / "checkpoint" / n) for n in names}
+    assert len(receipt["teacher"]["windows"]) == 2
+    assert receipt["ppl"] == pytest.approx(math.sqrt(8))
+    assert receipt["top1_agreement"] == .5
+    low = .75 * math.log(1.5) + .25 * math.log(.5)
+    high = .5 * math.log(4 / 3)
+    assert receipt["kl_teacher_to_student"] == pytest.approx({
+        "min": low, "max": high, "mean": (low + high) / 2,
+        "p95": low + .95 * (high - low), "p99": low + .99 * (high - low)})
+    window, = receipt["per_window"]
+    assert window["kl_teacher_to_student"] == receipt["kl_teacher_to_student"]
+    anchor, = receipt["anchors"]
+    assert anchor["token"] == 0 and anchor["position"] == 2 and anchor["ok"]
+    assert anchor["argmax_agrees"] and anchor["abs_delta"] < anchor["tolerance"]
+    assert window["prompt_logprobs"]["verified_positions"] == 2
+    assert receipt["routes"]["fallback_count"] == 0
+    assert receipt["routes"]["routed_moe"]["symbols"] == [RDNA_ROUTED_BF16_PAIR[0]]
+    assert receipt["pricing_audit"]["total_served_bytes"] == 8
+
+
+def test_unindexed_extra_shard(tmp_path):
+    receipt = run_window(tmp_path, "unindexed extra")
+    assert receipt["checkpoint"]["weight_shards"] == {
+        n: digest(tmp_path / "checkpoint" / n) for n in ("extra.safetensors", "model.safetensors")}
+
+
+def test_projection_shape(tmp_path, monkeypatch):
+    monkeypatch.setattr("tools.tessera_served_kl.CHUNK_ROWS", 1)
+    engine = Engine("")
+    run_window(tmp_path, engine=engine)
+    assert engine.projection_rows == [2, 1]
+
+
+def test_all_windows(tmp_path):
+    receipt = run_window(tmp_path, "float prompt", limit=None)
+    assert receipt["gate_ids"]["scored_windows"] == len(receipt["anchors"]) == 2
+    assert receipt["positions"] == 4
+    routes = receipt["routes"]
+    assert routes["dispatch_count"] == 6
+    assert routes["dense"]["module_dispatches"] == {"linear": 4}
+    assert routes["routed_moe"]["module_dispatches"] == {"experts": 2}
+    first, second = receipt["per_window"]
+    assert second["kl_teacher_to_student"]["mean"] == pytest.approx(.25 * math.log(3))
+    assert receipt["kl_teacher_to_student"]["mean"] == pytest.approx(
+        (first["kl_teacher_to_student"]["mean"] + .25 * math.log(3)) / 2)
+    assert receipt["scored_row_prompt_logprobs_verified"] is True
+    assert all(w["prompt_logprobs"]["verified_positions"] == 2 for w in (first, second))
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    ("student NaN", "nonfinite or non-float student logits"), ("student Inf", "nonfinite or non-float student logits"),
+    ("teacher NaN", "nonfinite teacher logp"), ("teacher Inf", "nonfinite teacher logp"),
+    ("normalization", "teacher logp normalization"),
+    ("normalization precision", "teacher logp normalization"),
+    ("teacher dtype", "{root}/first\\.npy: dtype"), ("teacher rows", "{root}/first\\.npy: shape"),
+    ("vocab", "student logits shape differs from teacher"), ("gate shape", "gate_ids shape"),
+    ("gate SHA", "gate_ids sha256"), ("unscored window SHA", "{root}/other\\.npy: sha256"),
+    ("window bytes", "{root}/other\\.npy: byte_count"), ("partial vocab", "checkpoint and teacher vocab_size differ"),
+    ("teacher model dtype", "BF16 teacher model and dtype"),
+    *((key, f"teacher receipt identity: {key}") for key in ("teacher_logits_index_sha256", "model_sha256", "gate_ids_sha256")),
+    ("argmax", r"sampler anchor at 2: delta=[0-9.e+-]+, argmax_agrees=False"),
+    ("anchor delta", r"sampler anchor at 2: delta=[0-9.e+-]+, argmax_agrees=True"),
+    ("prompt shift", r"prompt_logprobs at 2: delta=[0-9.e+-]+"),
+    ("prompt precision", r"prompt_logprobs at 2: delta=[0-9.e+-]+"),
+    ("no prompts", "prompt_logprobs missing"), ("short prompts", "prompt_logprobs shape"),
+    ("missing token", "prompt_logprobs missing token at 2"), ("extra fallback", "observed route outside priced modules"),
+    ("fallback", "route state for linear: fallback"), ("missing route", r"missing route for experts \(routed_moe\)"),
+    ("non-RDNA pair", r"non-RDNA route for linear: \('other', 'torch_window'\)"),
+    ("dense only", "missing dense or routed_moe route"), ("pricing", "pricing linear: served 4, priced 5"),
+    ("total", "pricing manifest total 9, served 8"), ("platform", "device platform gfx1151, expected gfx1201"),
+    ("mode", "execution_mode graph, expected eager"),
+    ("multiple captures", "expected one held-out prefill forward"),
+    ("wrong positions", "held-out prefill token or position mismatch"),
+    ("overwritten fallback", "route state for linear: fallback"),
+    ("projection fallback", "route state for linear: fallback"),
+    ("invalid event", "incomplete route for linear"),
+    ("overwritten pair", rf"non-RDNA route for linear: {re.escape(str(('other', RDNA_DENSE_BF16_PAIR[1])))}"),
+    ("overwritten platform", "route platform for linear: gfx1151, expected gfx1201"),
+    ("mutate extra.safetensors", "checkpoint changed across model load: extra.safetensors"),
+    ("add extra shard", "checkpoint changed across model load: weight shard list"),
+    ("restore shard replace", "checkpoint changed across model load: checkpoint"),
+    ("restore shard in place", "checkpoint changed across model load: model.safetensors"),
+    ("partial dtype", "teacher manifest: partial model metadata"),
+    ("partial bfloat16", "teacher manifest: partial model metadata"),
+    ("partial model", "teacher manifest: partial model metadata"),
+    ("null model float16", "BF16 teacher model and dtype"),
+])
+def test_refuses_receipt(tmp_path, fault, message):
+    with pytest.raises(ValueError, match="^" + message.format(root=re.escape(str(tmp_path))) + "$"):
+        run_window(tmp_path, fault)
+    assert not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.parametrize("limit", [-1, 0, 3])
+def test_window_limit(tmp_path, limit):
+    with pytest.raises(ValueError, match="^max_windows outside gate corpus$"):
+        run_window(tmp_path, limit=limit)
+    assert not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.parametrize(("fault", "message"), [
+    *((f"{change} {key}", f"teacher manifest: invalid {key}")
+      for key in ("gate_ids_sha256", "model_sha256") for change in ("omit", "empty", "malformed")),
+    *((f"mutate {name}", f"checkpoint changed across model load: {name}")
+      for name in ("config.json", "tessera_serving_manifest.json", "b.safetensors", "model.safetensors.index.json")),
+    ("replace shard", "checkpoint changed across model load: weight shard list"),
+    ("invalid shard", "invalid checkpoint weight shard names"),
+    ("absolute shard", "invalid checkpoint weight shard names"),
+    ("missing shard", "missing checkpoint file: absent.safetensors"),
+])
+def test_explicit_refusals(tmp_path, fault, message):
+    with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
+        run_window(tmp_path, fault, explicit=True)
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_index_added_during_shard_hash(tmp_path, monkeypatch):
+    from tools import served_kl as kl
+
+    real_sha = kl.sha256_file
+    calls = 0
+
+    def race_sha(path):
+        nonlocal calls
+        if path.name == "model.safetensors":
+            calls += 1
+            if calls == 2:
+                (path.parent / "model.safetensors.index.json").write_text(json.dumps({
+                    "weight_map": {"0": "model.safetensors"}}))
+        return real_sha(path)
+
+    monkeypatch.setattr(kl, "sha256_file", race_sha)
+    with pytest.raises(ValueError, match=r"^checkpoint changed across model load: model\.safetensors\.index\.json$"):
+        run_window(tmp_path)
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_index_map_swapped_between_hash_and_inventory(tmp_path, monkeypatch):
+    from tools import served_kl as kl
+
+    real_inventory = kl.source_inventory
+    real_json_identity = kl.json_identity
+
+    def race_json_identity(path):
+        data, sha = real_json_identity(path)
+        if path.name == "model.safetensors.index.json":
+            # Stamped map names tensor "wrong" while shard holds tensor "0".
+            data = {"weight_map": {"wrong": "a.safetensors", "1": "b.safetensors"}}
+        return data, sha
+
+    monkeypatch.setattr(kl, "json_identity", race_json_identity)
+    monkeypatch.setattr(kl, "source_inventory", real_inventory)
+    with pytest.raises(ValueError, match="^invalid checkpoint weight map$"):
+        run_window(tmp_path, explicit=True)
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_symlink_checkpoint_pins_resolved_target(tmp_path):
+    from pathlib import Path
+
+    gate = tmp_path / "gate.safetensors"
+    ids = torch.tensor([[0, 1, 0], [0, 1, 0]])
+    save_file({"input_ids": ids}, str(gate))
+    teacher = np.log(np.array([[.75, .25], [.5, .5]]))
+    records = []
+    for name in ("first.npy", "other.npy"):
+        path = tmp_path / name
+        np.save(path, teacher if name == "first.npy" else teacher[::-1])
+        records.append({"path": name, "sha256": digest(path), "byte_count": path.stat().st_size,
+                        "shape": [2, 2], "dtype": "float64"})
+    manifest = tmp_path / "teacher_logits.json"
+    manifest.write_text(json.dumps({
+        "model": "bf16-teacher", "model_dtype": "bfloat16", "vocab_size": 2,
+        "windows": records, "model_sha256": "1" * 64, "gate_ids_sha256": digest(gate),
+    }))
+    ckpt_a = tmp_path / "ckpt_a"
+    ckpt_b = tmp_path / "ckpt_b"
+    for ckpt, val in ((ckpt_a, 1), (ckpt_b, 2)):
+        ckpt.mkdir()
+        save_file({"0": torch.tensor([val])}, ckpt / "model.safetensors")
+        (ckpt / "config.json").write_text(json.dumps({"vocab_size": 2}))
+        (ckpt / "tessera_serving_manifest.json").write_text(json.dumps({
+            "modules": {
+                "linear": {"resident_bytes_resident_mode": 4},
+                "experts": {"structure": "routed_moe", "resident_bytes_resident_mode": 4},
+            },
+            "totals": {"resident_mode_bytes": 8},
+        }))
+    link = tmp_path / "ckpt_link"
+    link.symlink_to(ckpt_a)
+    expected_bytes = (ckpt_a / "model.safetensors").read_bytes()
+    loaded_bytes = []
+    loaded_model_paths = []
+    engine = Engine("")
+    args = SimpleNamespace(
+        checkpoint=link, gate_ids=gate, teacher_manifest=manifest, max_windows=1,
+        out=tmp_path / "out.json", mode="eager", platform="gfx1201",
+        gate_ids_sha256=digest(gate), tessera_commit="2" * 40, max_model_len=3, gpu_memory_utilization=.7,
+    )
+
+    def load_engine(model, **kwargs):
+        loaded_model_paths.append(model)
+        # Flip the symlink to ckpt_b during load, read from model path, then flip back to ckpt_a.
+        link.unlink()
+        link.symlink_to(ckpt_b)
+        loaded_bytes.append((Path(model) / "model.safetensors").read_bytes())
+        link.unlink()
+        link.symlink_to(ckpt_a)
+        runner = SimpleNamespace(model=engine)
+        driver = SimpleNamespace(worker=SimpleNamespace(model_runner=runner))
+        return SimpleNamespace(generate=engine.generate,
+                               llm_engine=SimpleNamespace(model_executor=SimpleNamespace(driver_worker=driver)))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=load_engine, SamplingParams=SimpleNamespace,
+                                                           __version__="fixture"))
+        patch.setattr("argparse.ArgumentParser.parse_args", lambda self: args)
+        patch.setattr("tessera.serving.register", lambda: None)
+        patch.setattr("tools.tessera_served_kl.declared_reference", lambda _: {"image": "fixture", "record": {}})
+        patch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(name="synthetic", gcnArchName="gfx1201"))
+        patch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        patch.setenv("TESSERA_SERVE_MODE", "resident")
+        main()
+    receipt = json.loads(args.out.read_bytes())
+    resolved_a = str(ckpt_a.resolve(strict=True))
+    assert loaded_model_paths == [resolved_a]
+    assert loaded_bytes == [expected_bytes]
+    assert receipt["checkpoint"]["dir"] == resolved_a
+    assert receipt["checkpoint"]["weight_shards"] == {"model.safetensors": digest(ckpt_a / "model.safetensors")}
+
+
+def test_refuses_symlink_checkpoint_file(tmp_path):
+    external = tmp_path / "external.safetensors"
+    save_file({"0": torch.tensor([0])}, external)
+    with pytest.raises(ValueError, match=r"^checkpoint file must not be a symlink: model\.safetensors$"):
+        run_window(tmp_path, "symlink shard")
+    assert not (tmp_path / "out.json").exists()
