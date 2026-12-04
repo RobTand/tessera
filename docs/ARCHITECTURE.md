@@ -10957,6 +10957,15 @@ It also includes `max_seq_len`, which is null for an unsplit graph or holds the
 applied branch bound. Outcomes add a positive integer `count`. A failure adds
 `error` and has a null bound if branch selection did not occur.
 
+`graph_receipt.replayed_everything` fails closed on failures (tessera#2433).
+An owner qualifies only if its `replay_failures` list is empty and its
+`replays` cover every captured descriptor exactly once. One recorded failure
+makes the arm not equal and `verify` refuse the receipt. The failed descriptor
+can be captured, a later success can cover it, or it can be uncaptured evidence;
+none of these cases qualifies. The producer keeps success and failure counts per
+descriptor with no order, so a success cannot be shown to follow a failure. A
+failure during the attested attempt disqualifies that attempt.
+
 Inventories describe actual descriptor/bound tuples, not a Cartesian product.
 The completed outer capture's final graph maps are authoritative; intermediate
 inner inventories cannot add graphs removed by a model override. The legacy

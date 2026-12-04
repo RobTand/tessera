@@ -204,6 +204,21 @@ def test_verify_requires_each_captured_tuple_in_its_own_history(attack):
     assert gr.verify(receipt, serve) is not None
 
 
+@pytest.mark.parametrize("failed", ["captured", "uncaptured"])
+def test_verify_refuses_any_recorded_replay_failure(failed):
+    """tessera#2433: a recorded failure disqualifies the attempt, even beside full successes."""
+    receipt = _receipt()
+    assert gr.verify(receipt, _serve()) is None
+    owner = receipt["arms"][0]["graph"]["processes"][0]["owner_evidence"]["ModelCudaGraphManager@a"]
+    descriptor = dict(owner["captured"][0])
+    if failed == "uncaptured":
+        descriptor["tokens"] = 16
+    owner["replay_failures"].append(dict(descriptor, count=1, error="replay failed"))
+    assert len(owner["replays"]) == len(owner["captured"])    # successes still cover every capture
+    why = gr.verify(receipt, _serve())
+    assert why is not None and "not equal" in why
+
+
 @pytest.mark.parametrize("count", [float("nan"), float("inf"), -float("inf"), -1, 0, 1.5, True, "1"])
 def test_verify_rejects_invalid_replay_counters(count):
     receipt = _receipt()

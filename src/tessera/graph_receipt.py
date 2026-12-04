@@ -17,7 +17,8 @@ paused, 48 choices per pass, two passes per serve.  A graph choice is a
 MEMBER when its token ids and every top-20 list are bit-identical to the same
 choice of some eager run of the same batch. An arm is ``equal`` when every
 choice is a member and every captured FULL graph descriptor has a successful
-host replay in the same rank, process, owner and capture bound.
+host replay in the same rank, process, owner and capture bound, and no owner
+recorded a replay failure.
 
 THE SCOPE.  An arm attests exactly the serve it ran: image, model (by config
 digest), Tessera source digest, ``compilation_config`` as given, speculative
@@ -190,9 +191,10 @@ def _owner_replayed(owner: Any) -> bool:
         if key not in captured or key in replayed or not _positive_int(record["count"]):
             return False
         replayed.add(key)
-    return replayed == captured and all(
-        _descriptor(record, "count", "error") is not None and _positive_int(record["count"])
-        and isinstance(record.get("error"), str) and record["error"] for record in failures)
+    # Fail closed (tessera#2433): the producer keeps success and failure counts apart with no
+    # order, so a success cannot be shown to follow a failure.  Any recorded failure, of a
+    # captured descriptor or not, disqualifies the attempt.
+    return replayed == captured and not failures
 
 
 def valid_dispatch_attempt(attempt: Any) -> bool:
