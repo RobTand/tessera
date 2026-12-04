@@ -35,14 +35,21 @@ DECLARATION_SCHEMA = "tessera.runtime-image-declaration/1"
 DECLARATION_SOURCE = "launcher_repo_digests"
 
 
-#: A pull reference that names *bytes*: ``repo/name@sha256:<64 hex>``.
+#: TCP port 1..65535 for an optional OCI registry ``host:port/`` prefix.
+_PORT = r"(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])"
+_REPOSITORY = (
+    rf"(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?:{_PORT}/)?"
+    r"[a-z0-9](?:[a-z0-9._/-]*[a-z0-9])?"
+)
+
+#: A pull reference that names *bytes*: ``[host:port/]repo/name@sha256:<64 hex>``.
 #: A tag reference does not match, which is the entire point of the pin.
 _DIGEST_REFERENCE = re.compile(
-    r"^(?P<repository>[a-z0-9][a-z0-9._/-]*[a-z0-9])@(?P<digest>sha256:[0-9a-f]{64})$")
+    rf"^(?P<repository>{_REPOSITORY})@(?P<digest>sha256:[0-9a-f]{{64}})$")
 
 #: A tag reference, for naming what was found when the pin is malformed.
 _TAG_REFERENCE = re.compile(
-    r"^(?P<repository>[a-z0-9][a-z0-9._/-]*[a-z0-9])(?::(?P<tag>[\w][\w.-]*))?$")
+    rf"^(?P<repository>{_REPOSITORY})(?::(?P<tag>[\w][\w.-]*))?$")
 
 
 def parse_reference(reference: str) -> tuple[str, str | None, str | None]:
