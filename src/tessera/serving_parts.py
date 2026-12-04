@@ -32,8 +32,8 @@ if __package__:
         rdna_regdirect_stack_bytes, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
         require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
-        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
-        requires_input_global_scale, routed_native_library)
+        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
+        manifest_role_source, module_activation_contract, requires_input_global_scale, routed_native_library)
 else:
     # A producer can import this file by path without installing Tessera.
     import ast
@@ -66,6 +66,7 @@ else:
     SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
     activation_quant_method = _metadata.activation_quant_method
     fp4_predicate_record = _metadata.fp4_predicate_record
+    manifest_role_source = _metadata.manifest_role_source
     module_activation_contract = _metadata.module_activation_contract
     requires_input_global_scale = _metadata.requires_input_global_scale
     routed_native_library = _metadata.routed_native_library
@@ -551,7 +552,7 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     for name, module in modules.items():
         static = requires_input_global_scale(module_activation_contract(module["family"], module, name))
         for role in module["roles"]:
-            consumed.add(role.get("source_tensor", role["tensor"]))
+            consumed.add(manifest_role_source(module.get("structure"), role))
         wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in module["roles"]]
                  if module.get("structure") == "routed_moe" else [(name + ".wire_bytes", module)])
         for wire, record in wires:

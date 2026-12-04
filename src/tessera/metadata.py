@@ -836,6 +836,17 @@ def fused_module(tensor_name: str, architecture: str | None = None, *,
     return None
 
 
+def manifest_role_source(structure: str | None, role: dict) -> str:
+    """Return the physical source key for a serving manifest role."""
+    tensor = role["tensor"]
+    source = role.get("source_tensor", tensor)
+    if structure == STRUCTURE_ROUTED_MOE:
+        return source
+    if source != tensor:
+        raise ValueError(f"{tensor}: dense role source_tensor {source!r} must match tensor")
+    return tensor
+
+
 def role_name(tensor_name: str) -> str:
     """The scheme role a whole checkpoint tensor is declared under: its leaf."""
     module = tensor_name[: -len(".weight")] if tensor_name.endswith(".weight") else tensor_name

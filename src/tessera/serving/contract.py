@@ -125,6 +125,7 @@ from ..metadata import (
     decide_lane_requirements,
     derive_smoke_attribution,
     derive_smoke_status,
+    manifest_role_source,
     parse_smoke_record,
     route_wire_spelling,
     smoke_status_is_derived,
@@ -3634,7 +3635,7 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
     if offered and modules:
         for name, module in modules.items():
             for role in module["roles"]:
-                source = role.get("source_tensor", role["tensor"])
+                source = manifest_role_source(module.get("structure"), role)
                 owner = mapped_head_owner(entry, source, offered)
                 if owner is not None or name in offered:
                     if name != owner:
