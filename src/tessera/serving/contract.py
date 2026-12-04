@@ -129,7 +129,15 @@ from ..metadata import (
     smoke_status_is_derived,
 )
 
+from ..arithmetic_models import (
+    ARITHMETIC_MODELS,
+    NVIDIA_SM121_MXF4NVF4,
+    arithmetic_models_for,
+    require_silicon_arithmetic_receipt,
+)
 from .activation_attestation import validate_activation_quantizers
+
+_LEGACY_ARITHMETIC_EXEMPT_PLATFORM = ARITHMETIC_MODELS[NVIDIA_SM121_MXF4NVF4].platform
 
 __all__ = [
     "CENSUS_PHASE_REGIMES",
@@ -183,8 +191,9 @@ __all__ = [
     "cell_predicates",
     "refuse_unevaluated_predicates",
     "cell_kernel_build",
-    "cell_kernel_key", "cell_activation_contract",
+    "cell_kernel_key", "cell_activation_contract", "cell_arithmetic_identity",
     "cell_key_compatibility",
+    "platform_arithmetic_identities",
     "cell_matches_runtime",
     "cell_residency_modes",
     "cell_runtime_scope",
@@ -396,13 +405,19 @@ def _validate_platform_entries(block: Mapping[str, Any],
         required = {"backend", arch_key, "serve_image", "executes"}
         if v72:
             required.add("activation_contracts")
-        _require_keys(entry, where, required=required, optional=_PLATFORM_OPTIONAL_KEYS | {"activation_contracts"})
+        _require_keys(entry, where, required=required,
+                      optional=_PLATFORM_OPTIONAL_KEYS | {"activation_contracts", "arithmetic_identities"})
         if backend == "cuda":
             capability = entry[arch_key]
             if (not isinstance(capability, list) or len(capability) != 2
-                    or any(not isinstance(v, int) for v in capability)):
+                    or any(not _is_int(v) or v < 0 for v in capability)):
                 raise ValueError(f"{where}.compute_capability must be [major, minor], "
                                  f"got {capability!r}")
+            expected_key = f"sm_{capability[0]}{capability[1]}"
+            if key != expected_key:
+                raise ValueError(
+                    f"{where}.compute_capability {capability!r} names platform {expected_key!r}, "
+                    f"not {key!r}")
         else:
             arch = entry[arch_key]
             if not isinstance(arch, str) or not arch or ":" in arch:
@@ -410,6 +425,9 @@ def _validate_platform_entries(block: Mapping[str, Any],
                     f"{where}.gcn_arch must be a bare architecture name, got {arch!r}. "
                     "The feature suffixes torch reports (gfx1201:xnack-) are a build "
                     "target's decoration, not a second platform.")
+            if key != arch:
+                raise ValueError(
+                    f"{where}.gcn_arch {arch!r} names platform {arch!r}, not {key!r}")
         for optional in sorted(_PLATFORM_OPTIONAL_KEYS & set(entry)):
             value = entry[optional]
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
@@ -445,6 +463,21 @@ def _validate_platform_entries(block: Mapping[str, Any],
                 if (contracts_by_family[family] in ids) != (executes[family] is not None):
                     raise ValueError(f"{where}.activation_contracts[{family!r}] makes the opposite claim "
                                      f"to executes about {contracts_by_family[family]!r}")
+        if "arithmetic_identities" in entry:
+            identities = entry["arithmetic_identities"]
+            _require_keys(identities, where + ".arithmetic_identities", required=set(contracts_by_family))
+            for family, ids in identities.items():
+                allowed = arithmetic_models_for(key, family)
+                if (not isinstance(ids, list) or any(not isinstance(i, str) or i not in allowed for i in ids)
+                        or len(set(ids)) != len(ids)):
+                    raise ValueError(
+                        f"{where}.arithmetic_identities[{family!r}] must list distinct arithmetic identities "
+                        f"from {list(allowed)!r} for ({key!r}, {family!r}), got {ids!r}")
+                backed = executes[family] is not None or bool(entry.get("activation_contracts", {}).get(family))
+                if ids and not backed:
+                    raise ValueError(
+                        f"{where}.arithmetic_identities[{family!r}] declares {ids!r} for an unbacked family; "
+                        "back the family in executes or activation_contracts first")
 
 
 def contract_path():
@@ -515,6 +548,11 @@ def _legacy_activation(family):
 def cell_activation_contract(cell):
     """Resolve an omitted activation ID to the family's legacy operator."""
     return cell.get("activation_contract", _legacy_activation(cell.get("family")))
+
+
+def cell_arithmetic_identity(cell: Mapping[str, Any]) -> str | None:
+    """Return the cell's declared per-platform arithmetic identity, if any."""
+    return cell.get("arithmetic_identity")
 
 
 def cell_kernel_key(cell: Mapping[str, Any]) -> tuple:
@@ -1474,6 +1512,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     from .dispatch_spec import MOE_BUILDERS, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, STRUCTURES
 
     v72 = contract.get("contract_version", 0) >= 72
+    v78 = contract.get("contract_version", 0) >= 78
     activation_fields = {"supported_quant_methods", "activation_operators", "stock_activation_overrides"}
     _require_keys(contract, "runtime_contract",
                   required={"schema", "contract_version", "quant_method", "versions",
@@ -1693,7 +1732,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                                 "requires_serve_flags", "predicates", "runtime", "evidence"},
                       # v11 (tessera#750): the run tables the cell's census rungs
                       # cover under the family's ``allowable_rungs`` rule.
-                      optional={"run_tables"})
+                      optional={"run_tables", "arithmetic_identity"})
         if not isinstance(cell["id"], str) or not cell["id"]:
             raise ValueError(f"{where}.id must be a non-empty string")
         if cell["id"] in cell_ids:
@@ -1752,6 +1791,34 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
         evidence = cell_evidence(cell, where, regimes=block["regimes"])
         if require_arithmetic and cell_is_device_backed(cell, where) and not evidence.get("arithmetic"):
             raise ValueError(f"{where}.evidence.arithmetic is required for a served cell")
+        cell_identity = cell_arithmetic_identity(cell)
+        declared_identities = platform_arithmetic_identities(cell["family"], cell["platform"], contract)
+        if cell_identity is not None:
+            if not isinstance(cell_identity, str) or cell_identity not in ARITHMETIC_MODELS:
+                raise ValueError(f"{where}.arithmetic_identity {cell_identity!r} is not a registered arithmetic model")
+            model = ARITHMETIC_MODELS[cell_identity]
+            if model.platform != cell["platform"] or cell["family"] not in model.families:
+                raise ValueError(
+                    f"{where}.arithmetic_identity {cell_identity!r} does not apply to "
+                    f"({cell['platform']!r}, {cell['family']!r})")
+            if cell_identity not in declared_identities:
+                raise ValueError(
+                    f"{where}.arithmetic_identity {cell_identity!r} is not declared in "
+                    f"platforms[{cell['platform']!r}].arithmetic_identities[{cell['family']!r}]")
+        silicon_receipt = (evidence.get("arithmetic") or {}).get("silicon_receipt")
+        if v78 and cell["platform"] != _LEGACY_ARITHMETIC_EXEMPT_PLATFORM:
+            if cell_identity is None:
+                raise ValueError(
+                    f"{where}.arithmetic_identity is required before minting any "
+                    f"non-{_LEGACY_ARITHMETIC_EXEMPT_PLATFORM} cell ({cell['platform']!r})")
+            if silicon_receipt is None:
+                raise ValueError(
+                    f"{where}.evidence.arithmetic.silicon_receipt is required before minting any "
+                    f"non-{_LEGACY_ARITHMETIC_EXEMPT_PLATFORM} cell ({cell['platform']!r})")
+        if cell_identity is not None and silicon_receipt is not None and silicon_receipt["arithmetic_identity"] != cell_identity:
+            raise ValueError(
+                f"{where}.evidence.arithmetic.silicon_receipt.arithmetic_identity "
+                f"{silicon_receipt['arithmetic_identity']!r} differs from cell.arithmetic_identity {cell_identity!r}")
         expected = contracts_by_family[cell["family"]]
         activation = cell_activation_contract(cell)
         state, _ = platform_execution_contract(cell["family"], cell["platform"], contract,
@@ -2553,7 +2620,8 @@ def cell_evidence(cell: Mapping[str, Any], where: str = "lane_eligibility cell",
                   optional={"arithmetic"})
     arithmetic = payload.get("arithmetic")
     if "arithmetic" in payload:
-        _require_keys(arithmetic, f"{at}.arithmetic", required={"receipt", "sha256", "scope"})
+        _require_keys(arithmetic, f"{at}.arithmetic", required={"receipt", "sha256", "scope"},
+                      optional={"silicon_receipt"})
         if arithmetic["scope"] != ARITHMETIC_SCOPE:
             raise ValueError(f"{at}.arithmetic.scope must be {ARITHMETIC_SCOPE!r}")
         _require_receipt_path(arithmetic["receipt"], f"{at}.arithmetic")
@@ -2561,6 +2629,25 @@ def cell_evidence(cell: Mapping[str, Any], where: str = "lane_eligibility cell",
             raise ValueError(f"{at}.arithmetic.receipt must name a numerics JSON summary")
         if not isinstance(arithmetic["sha256"], str) or not _SHA256.fullmatch(arithmetic["sha256"]):
             raise ValueError(f"{at}.arithmetic.sha256 must be 64 lowercase hex digits")
+        if "silicon_receipt" in arithmetic:
+            sr = arithmetic["silicon_receipt"]
+            spot = f"{at}.arithmetic.silicon_receipt"
+            _require_keys(sr, spot, required={"schema", "arithmetic_identity", "receipt", "sha256"})
+            ident = sr["arithmetic_identity"]
+            if not isinstance(ident, str) or ident not in ARITHMETIC_MODELS:
+                raise ValueError(f"{spot}.arithmetic_identity {ident!r} is not a registered arithmetic model")
+            model = ARITHMETIC_MODELS[ident]
+            if sr["schema"] != model.receipt_schema:
+                raise ValueError(f"{spot}.schema must be {model.receipt_schema!r} for {ident!r}, got {sr['schema']!r}")
+            if cell.get("platform") is not None and model.platform != cell["platform"]:
+                raise ValueError(f"{spot}.arithmetic_identity {ident!r} is for platform {model.platform!r}, not {cell['platform']!r}")
+            if cell.get("family") is not None and cell["family"] not in model.families:
+                raise ValueError(f"{spot}.arithmetic_identity {ident!r} does not cover family {cell['family']!r}")
+            _require_receipt_path(sr["receipt"], spot)
+            if not sr["receipt"].startswith("docs/measurements/numerics/") or not sr["receipt"].endswith(".json"):
+                raise ValueError(f"{spot}.receipt must name a numerics JSON receipt")
+            if not isinstance(sr["sha256"], str) or not _SHA256.fullmatch(sr["sha256"]):
+                raise ValueError(f"{spot}.sha256 must be 64 lowercase hex digits")
     artifact = _evidence_artifact(payload["artifact"], f"{at}.artifact")
     grade = payload["grade"]
     if grade not in EVIDENCE_GRADES:
@@ -3025,6 +3112,27 @@ def platform_backs(family: str, platform: str,
     if activation_contract is not None and activation_contract != _legacy_activation(family):
         return state == PLATFORM_BACKED
     return state != PLATFORM_UNBACKED
+
+
+def platform_arithmetic_identities(family: str, platform: str,
+                                   contract: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Return the declared per-platform arithmetic identities for ``(platform, family)``."""
+    if family not in _FAMILY_TO_ROUTE:
+        raise KeyError(
+            f"{family!r} is not a payload family this contract publishes; "
+            f"known: {sorted(_FAMILY_TO_ROUTE)}")
+    if contract is None:
+        contract = cached_serving_contract()
+    platforms = contract.get("lane_eligibility", {}).get("platforms", {})
+    if not isinstance(platforms, Mapping):
+        return ()
+    entry = platforms.get(platform)
+    if not isinstance(entry, Mapping):
+        return ()
+    identities = entry.get("arithmetic_identities")
+    if not isinstance(identities, Mapping) or not isinstance(identities.get(family), list):
+        return ()
+    return tuple(identities[family])
 
 
 
@@ -3575,9 +3683,16 @@ def classify_construction(entry: Mapping[str, Any], checkpoint_module: str) -> t
 
 def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
                               summaries=None) -> None:
-    """Check summary files in a source tree. The wheel checks their grammar only."""
+    """Check summary and silicon arithmetic receipt files in a source tree."""
     root = Path(root)
+    referenced_silicon = {
+        (root / sr["receipt"]).resolve()
+        for cell in contract["lane_eligibility"]["cells"]
+        if (sr := (cell_evidence(cell).get("arithmetic") or {}).get("silicon_receipt")) is not None
+    }
     for path in _NUMERICS_ROOT.rglob("*.json") if summaries is None else summaries:
+        if Path(path).resolve() in referenced_silicon:
+            continue
         if any(r["verdict"] != "PASS" for r in json.loads(path.read_bytes())["records"]):
             raise ValueError(f"{path}: non-PASS unit")
     rule_sha256 = hashlib.sha256(Path(rule_path).read_bytes()).hexdigest()
@@ -3586,6 +3701,12 @@ def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
         if evidence is None:
             continue
         at = f"{cell['id']} arithmetic summary"
+        if "silicon_receipt" in evidence:
+            sr = evidence["silicon_receipt"]
+            sr_raw = (root / sr["receipt"]).read_bytes()
+            if hashlib.sha256(sr_raw).hexdigest() != sr["sha256"]:
+                raise ValueError(f"{at}: silicon_receipt sha256 differs")
+            require_silicon_arithmetic_receipt(json.loads(sr_raw), identity=sr["arithmetic_identity"])
         raw = (root / evidence["receipt"]).read_bytes()
         if hashlib.sha256(raw).hexdigest() != evidence["sha256"]:
             raise ValueError(f"{at}: sha256 differs")

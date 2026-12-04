@@ -136,6 +136,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "arithmetic_models",
+    srcs = [
+        "arithmetic_models.py",
+    ],
+)
+
+ts_py_library(
     name = "bf16_route",
     srcs = [
         "bf16_route.py",
@@ -575,6 +582,10 @@ ts_py_library(
     name = "fp4_arithmetic",
     srcs = [
         "fp4_arithmetic.py",
+    ],
+    deps = [
+        ":__init__",
+        ":arithmetic_models",
     ],
 )
 
@@ -1720,6 +1731,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
+        ":arithmetic_models",
         ":errors",
         ":grammar",
         ":image_metadata",

@@ -266,6 +266,10 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_wmma_arith.hip",
     ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:arithmetic_models",
+    ],
 )
 
 ts_py_library(
@@ -3082,6 +3086,7 @@ ts_py_library(
         "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
         "test_payload_grid.py",
+        "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
         "test_piece_major_comparison_protocol.py",
         "test_piece_major_frozen_observer.py",
@@ -11106,6 +11111,7 @@ ts_py_library(
         "//src/tessera:_wire_rs.py",
         "//src/tessera:activation_source.py",
         "//src/tessera:alphabet.py",
+        "//src/tessera:arithmetic_models.py",
         "//src/tessera:bf16_route.py",
         "//src/tessera:cached_unit.py",
         "//src/tessera:calculator.py",
@@ -11686,6 +11692,7 @@ ts_py_library(
         "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
         "test_payload_grid.py",
+        "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
         "test_piece_major_comparison_protocol.py",
         "test_piece_major_frozen_observer.py",
@@ -16767,6 +16774,48 @@ ts_py_library(
         "//src/tessera:encode",
         "//src/tessera:errors",
         "//src/tessera:trellis",
+    ],
+)
+
+ts_py_test(
+    name = "test_per_platform_arithmetic",
+    path = "tests/test_per_platform_arithmetic.py",
+    library = ":test_per_platform_arithmetic_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_per_platform_arithmetic.bytes",
+    path = "tests/test_per_platform_arithmetic.py",
+    library = ":test_per_platform_arithmetic_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_per_platform_arithmetic_lib",
+    srcs = [
+        "test_per_platform_arithmetic.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:arithmetic_models",
+        "//src/tessera:fp4_arithmetic",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/contract",
+        ":csrc/check_rdna_wmma_arith",
+        ":fp4_arithmetic_attestation_support",
     ],
 )
 

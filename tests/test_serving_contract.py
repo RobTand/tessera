@@ -1943,7 +1943,7 @@ def test_routed_fp8_t2_inventory_and_launch(contract):
 
 
 def test_triton_e4m3_contract_inventory(contract):
-    assert contract["contract_version"] == 77
+    assert contract["contract_version"] == 78
     assert all(not launch["decoder"].endswith("_f16") for cell in contract["lane_eligibility"]["cells"]
                for launch in cell["executes"])
 

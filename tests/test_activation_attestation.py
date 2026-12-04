@@ -615,6 +615,7 @@ def test_v3_refuses_malformed_platform_even_if_the_receipt_matches(contract):
     lane = payload["lane_eligibility"]["platforms"]
     lane["sm_86"] = dict(copy.deepcopy(lane["gfx1151"]), backend="cuda", compute_capability=[8, 6])
     del lane["sm_86"]["gcn_arch"]
+    lane["sm_86"].pop("arithmetic_identities", None)
     entries = payload["activation_quantizers"]["platforms"]
     receipt = copy.deepcopy(_fp8_receipt(payload))
     receipt["generated"]["compute_capability"] = "8.6"
