@@ -114,16 +114,13 @@ def test_several_tensors_cannot_be_recut_to_a_different_count():
 
 # --- the census and the contract ----------------------------------------------
 
-def test_the_lfm_receipt_was_retaken_and_the_others_predate_the_field():
-    """A receipt taken before the field attests nothing: None, not [rows].
-
-    The LFM receipt was re-taken on the pinned EUGR image on 2026-09-06 and
-    carries the partitions; the GLM and Qwen receipts predate the field and
-    keep answering None until they are re-taken.
-    """
+def test_receipts_attest_only_the_partition_sizes_they_observed():
     for path in sorted(RECEIPTS.glob("*.json")):
-        entry = construction_entry_from_receipt(json.loads(path.read_text()))
-        assert ("output_sizes" in entry) == (path.name == LFM_RECEIPT.name), path.name
+        receipt = json.loads(path.read_text())
+        entry = construction_entry_from_receipt(receipt)
+        for row in receipt["linears"]:
+            expected = None if row.get("disagreements") else row.get("output_sizes")
+            assert entry.get("output_sizes", {}).get(row["prefix_pattern"]) == expected, path.name
     entry = construction_entry_from_receipt(_receipt(LFM_RECEIPT.name))
     assert output_partitions(entry, "model.layers.0.conv.in_proj") == [2048, 2048, 2048]
     assert output_partitions(entry, "model.layers.0.self_attn.qkv_proj") == [2048, 512, 512]

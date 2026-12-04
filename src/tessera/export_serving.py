@@ -1002,7 +1002,7 @@ def unrouted_modules(src_config, modules):
         return {module: ("uncensused", "-") for module in modules}, None
     verdicts = {}
     for module in modules:
-        verdict, pattern = classify_construction(entry, module)
+        verdict, pattern = classify_construction(entry, module, selected_only=True)
         if verdict != "offered":
             verdicts[module] = (verdict, pattern)
     return verdicts, entry
@@ -1016,6 +1016,7 @@ def _unrouted_refusal(verdicts, architectures) -> str:
              f"pinned runtime, so a wire written there is dead weight and the "
              f"<module>.weight it replaced is gone:"]
     reasons = {
+        "unselected": "the selected construction did not build a Tessera method at this exact prefix",
         "never_offered": "built with quant_config=None -- vLLM's own BF16 method, and "
                          "get_quant_method is never called, so this plugin cannot even refuse it",
         "absent": "the runtime builds no module of this name (a fused role named at the wrong "

@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 79,
+ "contract_version": 80,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -3417,6 +3417,1181 @@
      }
     ],
     "receipt": "docs/measurements/construction/qwen3-0.6b.json"
+   },
+   {
+    "architecture": "Qwen4MoeForConditionalGeneration",
+    "runtime": {
+     "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d",
+     "image_id": "94c90f57a60dd5070c728a0ceaec5ee69cb327a375abb3a06e9415064b585f33",
+     "vllm": "0.1.dev1+gdae9b505a",
+     "vllm_commit": "dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "95d2a0a2f3920fbbc178cdf35090cf5549887a4b"
+    },
+    "model": {
+     "model_type": "qwen4_exp",
+     "num_hidden_layers": 40,
+     "layer_types": [
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention"
+     ],
+     "mlp_layer_types": null
+    },
+    "supports_quant": false,
+    "hf_to_vllm_mapper_unstacked": {
+     "orig_to_new_prefix": {
+      "model.visual.": "visual.",
+      "lm_head.": "language_model.lm_head.",
+      "model.language_model.": "language_model.model."
+     }
+    },
+    "offered": [
+     "language_model.model.layers.*.linear_attn.in_proj_ba",
+     "language_model.model.layers.*.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.*.linear_attn.out_proj",
+     "language_model.model.layers.*.mlp.shared_expert.down_proj",
+     "language_model.model.layers.*.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.*.ple.kv_proj",
+     "language_model.model.layers.*.self_attn.indexer.index_qk_proj",
+     "language_model.model.layers.*.self_attn.o_proj",
+     "language_model.model.layers.*.self_attn.qkv_proj"
+    ],
+    "never_offered": [
+     {
+      "prefix_pattern": "language_model.model.hyper_connection_mixer.input_mix_weight_down",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "language_model.model.hyper_connection_mixer.input_mix_weight_up",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "language_model.model.layers.*.attn_hyper_connection.input_mix_weight_down_block_inject",
+      "class": "MergedColumnParallelLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "language_model.model.layers.*.attn_hyper_connection.input_mix_weight_up",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "language_model.model.layers.*.linear_attn.conv1d",
+      "class": "ColumnParallelLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "language_model.model.layers.*.mlp.gate",
+      "class": "GateLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "language_model.model.layers.*.mlp.shared_expert_gate",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "language_model.model.layers.*.mlp_hyper_connection.input_mix_weight_down_block_inject",
+      "class": "MergedColumnParallelLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "language_model.model.layers.*.mlp_hyper_connection.input_mix_weight_up",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     }
+    ],
+    "offered_non_linear": [
+     {
+      "prefix_pattern": "language_model.lm_head",
+      "class": "ParallelLMHead",
+      "instances": [
+       {
+        "prefix": "language_model.lm_head",
+        "module_name": "language_model.lm_head",
+        "class_module": "vllm.model_executor.layers.vocab_parallel_embedding",
+        "quant_method_class": "vllm.model_executor.layers.vocab_parallel_embedding.UnquantizedEmbeddingMethod",
+        "parameter_shapes": {
+         "weight": [
+          248320,
+          2048
+         ]
+        },
+        "parameter_dtypes": {
+         "weight": "torch.bfloat16"
+        }
+       }
+      ]
+     },
+     {
+      "prefix_pattern": "language_model.model.layers.*.mlp.experts",
+      "class": "RoutedExperts",
+      "instances": [
+       {
+        "prefix": "language_model.model.layers.0.mlp.experts",
+        "module_name": "language_model.model.layers.0.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.1.mlp.experts",
+        "module_name": "language_model.model.layers.1.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.2.mlp.experts",
+        "module_name": "language_model.model.layers.2.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.3.mlp.experts",
+        "module_name": "language_model.model.layers.3.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.4.mlp.experts",
+        "module_name": "language_model.model.layers.4.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.5.mlp.experts",
+        "module_name": "language_model.model.layers.5.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.6.mlp.experts",
+        "module_name": "language_model.model.layers.6.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.7.mlp.experts",
+        "module_name": "language_model.model.layers.7.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.8.mlp.experts",
+        "module_name": "language_model.model.layers.8.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.9.mlp.experts",
+        "module_name": "language_model.model.layers.9.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.10.mlp.experts",
+        "module_name": "language_model.model.layers.10.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.11.mlp.experts",
+        "module_name": "language_model.model.layers.11.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.12.mlp.experts",
+        "module_name": "language_model.model.layers.12.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.13.mlp.experts",
+        "module_name": "language_model.model.layers.13.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.14.mlp.experts",
+        "module_name": "language_model.model.layers.14.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.15.mlp.experts",
+        "module_name": "language_model.model.layers.15.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.16.mlp.experts",
+        "module_name": "language_model.model.layers.16.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.17.mlp.experts",
+        "module_name": "language_model.model.layers.17.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.18.mlp.experts",
+        "module_name": "language_model.model.layers.18.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.19.mlp.experts",
+        "module_name": "language_model.model.layers.19.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.20.mlp.experts",
+        "module_name": "language_model.model.layers.20.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.21.mlp.experts",
+        "module_name": "language_model.model.layers.21.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.22.mlp.experts",
+        "module_name": "language_model.model.layers.22.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.23.mlp.experts",
+        "module_name": "language_model.model.layers.23.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.24.mlp.experts",
+        "module_name": "language_model.model.layers.24.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.25.mlp.experts",
+        "module_name": "language_model.model.layers.25.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.26.mlp.experts",
+        "module_name": "language_model.model.layers.26.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.27.mlp.experts",
+        "module_name": "language_model.model.layers.27.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.28.mlp.experts",
+        "module_name": "language_model.model.layers.28.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.29.mlp.experts",
+        "module_name": "language_model.model.layers.29.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.30.mlp.experts",
+        "module_name": "language_model.model.layers.30.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.31.mlp.experts",
+        "module_name": "language_model.model.layers.31.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.32.mlp.experts",
+        "module_name": "language_model.model.layers.32.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.33.mlp.experts",
+        "module_name": "language_model.model.layers.33.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.34.mlp.experts",
+        "module_name": "language_model.model.layers.34.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.35.mlp.experts",
+        "module_name": "language_model.model.layers.35.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.36.mlp.experts",
+        "module_name": "language_model.model.layers.36.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.37.mlp.experts",
+        "module_name": "language_model.model.layers.37.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.38.mlp.experts",
+        "module_name": "language_model.model.layers.38.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       },
+       {
+        "prefix": "language_model.model.layers.39.mlp.experts",
+        "module_name": "language_model.model.layers.39.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "tessera.serving.moe_route.build_tessera_moe_method.<locals>.TesseraMoEMethod",
+        "parameter_shapes": {
+         "w13_wire": [
+          0
+         ],
+         "w2_wire": [
+          0
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_wire": "torch.uint8",
+         "w2_wire": "torch.uint8"
+        }
+       }
+      ]
+     }
+    ],
+    "selected_targets": [
+     "language_model.model.layers.0.linear_attn.in_proj_ba",
+     "language_model.model.layers.0.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.0.linear_attn.out_proj",
+     "language_model.model.layers.0.mlp.experts",
+     "language_model.model.layers.0.mlp.shared_expert.down_proj",
+     "language_model.model.layers.0.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.1.linear_attn.in_proj_ba",
+     "language_model.model.layers.1.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.1.linear_attn.out_proj",
+     "language_model.model.layers.1.mlp.experts",
+     "language_model.model.layers.1.mlp.shared_expert.down_proj",
+     "language_model.model.layers.1.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.1.ple.kv_proj",
+     "language_model.model.layers.10.linear_attn.in_proj_ba",
+     "language_model.model.layers.10.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.10.linear_attn.out_proj",
+     "language_model.model.layers.10.mlp.experts",
+     "language_model.model.layers.10.mlp.shared_expert.down_proj",
+     "language_model.model.layers.10.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.11.mlp.experts",
+     "language_model.model.layers.11.mlp.shared_expert.down_proj",
+     "language_model.model.layers.11.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.11.self_attn.o_proj",
+     "language_model.model.layers.11.self_attn.qkv_proj",
+     "language_model.model.layers.12.linear_attn.in_proj_ba",
+     "language_model.model.layers.12.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.12.linear_attn.out_proj",
+     "language_model.model.layers.12.mlp.experts",
+     "language_model.model.layers.12.mlp.shared_expert.down_proj",
+     "language_model.model.layers.12.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.13.linear_attn.in_proj_ba",
+     "language_model.model.layers.13.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.13.linear_attn.out_proj",
+     "language_model.model.layers.13.mlp.experts",
+     "language_model.model.layers.13.mlp.shared_expert.down_proj",
+     "language_model.model.layers.13.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.14.linear_attn.in_proj_ba",
+     "language_model.model.layers.14.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.14.linear_attn.out_proj",
+     "language_model.model.layers.14.mlp.experts",
+     "language_model.model.layers.14.mlp.shared_expert.down_proj",
+     "language_model.model.layers.14.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.15.mlp.experts",
+     "language_model.model.layers.15.mlp.shared_expert.down_proj",
+     "language_model.model.layers.15.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.15.self_attn.o_proj",
+     "language_model.model.layers.15.self_attn.qkv_proj",
+     "language_model.model.layers.16.linear_attn.in_proj_ba",
+     "language_model.model.layers.16.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.16.linear_attn.out_proj",
+     "language_model.model.layers.16.mlp.experts",
+     "language_model.model.layers.16.mlp.shared_expert.down_proj",
+     "language_model.model.layers.16.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.17.linear_attn.in_proj_ba",
+     "language_model.model.layers.17.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.17.linear_attn.out_proj",
+     "language_model.model.layers.17.mlp.experts",
+     "language_model.model.layers.17.mlp.shared_expert.down_proj",
+     "language_model.model.layers.17.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.18.linear_attn.in_proj_ba",
+     "language_model.model.layers.18.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.18.linear_attn.out_proj",
+     "language_model.model.layers.18.mlp.experts",
+     "language_model.model.layers.18.mlp.shared_expert.down_proj",
+     "language_model.model.layers.18.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.19.mlp.experts",
+     "language_model.model.layers.19.mlp.shared_expert.down_proj",
+     "language_model.model.layers.19.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.19.self_attn.o_proj",
+     "language_model.model.layers.19.self_attn.qkv_proj",
+     "language_model.model.layers.2.linear_attn.in_proj_ba",
+     "language_model.model.layers.2.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.2.linear_attn.out_proj",
+     "language_model.model.layers.2.mlp.experts",
+     "language_model.model.layers.2.mlp.shared_expert.down_proj",
+     "language_model.model.layers.2.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.20.linear_attn.in_proj_ba",
+     "language_model.model.layers.20.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.20.linear_attn.out_proj",
+     "language_model.model.layers.20.mlp.experts",
+     "language_model.model.layers.20.mlp.shared_expert.down_proj",
+     "language_model.model.layers.20.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.21.linear_attn.in_proj_ba",
+     "language_model.model.layers.21.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.21.linear_attn.out_proj",
+     "language_model.model.layers.21.mlp.experts",
+     "language_model.model.layers.21.mlp.shared_expert.down_proj",
+     "language_model.model.layers.21.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.22.linear_attn.in_proj_ba",
+     "language_model.model.layers.22.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.22.linear_attn.out_proj",
+     "language_model.model.layers.22.mlp.experts",
+     "language_model.model.layers.22.mlp.shared_expert.down_proj",
+     "language_model.model.layers.22.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.23.mlp.experts",
+     "language_model.model.layers.23.mlp.shared_expert.down_proj",
+     "language_model.model.layers.23.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.23.self_attn.o_proj",
+     "language_model.model.layers.23.self_attn.qkv_proj",
+     "language_model.model.layers.24.linear_attn.in_proj_ba",
+     "language_model.model.layers.24.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.24.linear_attn.out_proj",
+     "language_model.model.layers.24.mlp.experts",
+     "language_model.model.layers.24.mlp.shared_expert.down_proj",
+     "language_model.model.layers.24.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.25.linear_attn.in_proj_ba",
+     "language_model.model.layers.25.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.25.linear_attn.out_proj",
+     "language_model.model.layers.25.mlp.experts",
+     "language_model.model.layers.25.mlp.shared_expert.down_proj",
+     "language_model.model.layers.25.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.26.linear_attn.in_proj_ba",
+     "language_model.model.layers.26.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.26.linear_attn.out_proj",
+     "language_model.model.layers.26.mlp.experts",
+     "language_model.model.layers.26.mlp.shared_expert.down_proj",
+     "language_model.model.layers.26.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.27.mlp.experts",
+     "language_model.model.layers.27.mlp.shared_expert.down_proj",
+     "language_model.model.layers.27.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.27.self_attn.o_proj",
+     "language_model.model.layers.27.self_attn.qkv_proj",
+     "language_model.model.layers.28.linear_attn.in_proj_ba",
+     "language_model.model.layers.28.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.28.linear_attn.out_proj",
+     "language_model.model.layers.28.mlp.experts",
+     "language_model.model.layers.28.mlp.shared_expert.down_proj",
+     "language_model.model.layers.28.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.29.linear_attn.in_proj_ba",
+     "language_model.model.layers.29.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.29.linear_attn.out_proj",
+     "language_model.model.layers.29.mlp.experts",
+     "language_model.model.layers.29.mlp.shared_expert.down_proj",
+     "language_model.model.layers.29.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.3.mlp.experts",
+     "language_model.model.layers.3.mlp.shared_expert.down_proj",
+     "language_model.model.layers.3.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.3.self_attn.o_proj",
+     "language_model.model.layers.3.self_attn.qkv_proj",
+     "language_model.model.layers.30.linear_attn.in_proj_ba",
+     "language_model.model.layers.30.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.30.linear_attn.out_proj",
+     "language_model.model.layers.30.mlp.experts",
+     "language_model.model.layers.30.mlp.shared_expert.down_proj",
+     "language_model.model.layers.30.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.31.mlp.experts",
+     "language_model.model.layers.31.mlp.shared_expert.down_proj",
+     "language_model.model.layers.31.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.31.self_attn.o_proj",
+     "language_model.model.layers.31.self_attn.qkv_proj",
+     "language_model.model.layers.32.linear_attn.in_proj_ba",
+     "language_model.model.layers.32.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.32.linear_attn.out_proj",
+     "language_model.model.layers.32.mlp.experts",
+     "language_model.model.layers.32.mlp.shared_expert.down_proj",
+     "language_model.model.layers.32.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.33.linear_attn.in_proj_ba",
+     "language_model.model.layers.33.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.33.linear_attn.out_proj",
+     "language_model.model.layers.33.mlp.experts",
+     "language_model.model.layers.33.mlp.shared_expert.down_proj",
+     "language_model.model.layers.33.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.34.linear_attn.in_proj_ba",
+     "language_model.model.layers.34.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.34.linear_attn.out_proj",
+     "language_model.model.layers.34.mlp.experts",
+     "language_model.model.layers.34.mlp.shared_expert.down_proj",
+     "language_model.model.layers.34.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.35.mlp.experts",
+     "language_model.model.layers.35.mlp.shared_expert.down_proj",
+     "language_model.model.layers.35.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.35.self_attn.o_proj",
+     "language_model.model.layers.35.self_attn.qkv_proj",
+     "language_model.model.layers.36.linear_attn.in_proj_ba",
+     "language_model.model.layers.36.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.36.linear_attn.out_proj",
+     "language_model.model.layers.36.mlp.experts",
+     "language_model.model.layers.36.mlp.shared_expert.down_proj",
+     "language_model.model.layers.36.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.37.linear_attn.in_proj_ba",
+     "language_model.model.layers.37.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.37.linear_attn.out_proj",
+     "language_model.model.layers.37.mlp.experts",
+     "language_model.model.layers.37.mlp.shared_expert.down_proj",
+     "language_model.model.layers.37.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.38.linear_attn.in_proj_ba",
+     "language_model.model.layers.38.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.38.linear_attn.out_proj",
+     "language_model.model.layers.38.mlp.experts",
+     "language_model.model.layers.38.mlp.shared_expert.down_proj",
+     "language_model.model.layers.38.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.39.mlp.experts",
+     "language_model.model.layers.39.mlp.shared_expert.down_proj",
+     "language_model.model.layers.39.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.39.self_attn.o_proj",
+     "language_model.model.layers.39.self_attn.qkv_proj",
+     "language_model.model.layers.4.linear_attn.in_proj_ba",
+     "language_model.model.layers.4.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.4.linear_attn.out_proj",
+     "language_model.model.layers.4.mlp.experts",
+     "language_model.model.layers.4.mlp.shared_expert.down_proj",
+     "language_model.model.layers.4.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.5.linear_attn.in_proj_ba",
+     "language_model.model.layers.5.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.5.linear_attn.out_proj",
+     "language_model.model.layers.5.mlp.experts",
+     "language_model.model.layers.5.mlp.shared_expert.down_proj",
+     "language_model.model.layers.5.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.6.linear_attn.in_proj_ba",
+     "language_model.model.layers.6.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.6.linear_attn.out_proj",
+     "language_model.model.layers.6.mlp.experts",
+     "language_model.model.layers.6.mlp.shared_expert.down_proj",
+     "language_model.model.layers.6.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.7.mlp.experts",
+     "language_model.model.layers.7.mlp.shared_expert.down_proj",
+     "language_model.model.layers.7.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.7.self_attn.o_proj",
+     "language_model.model.layers.7.self_attn.qkv_proj",
+     "language_model.model.layers.8.linear_attn.in_proj_ba",
+     "language_model.model.layers.8.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.8.linear_attn.out_proj",
+     "language_model.model.layers.8.mlp.experts",
+     "language_model.model.layers.8.mlp.shared_expert.down_proj",
+     "language_model.model.layers.8.mlp.shared_expert.gate_up_proj",
+     "language_model.model.layers.9.linear_attn.in_proj_ba",
+     "language_model.model.layers.9.linear_attn.in_proj_qkvz",
+     "language_model.model.layers.9.linear_attn.out_proj",
+     "language_model.model.layers.9.mlp.experts",
+     "language_model.model.layers.9.mlp.shared_expert.down_proj",
+     "language_model.model.layers.9.mlp.shared_expert.gate_up_proj"
+    ],
+    "output_sizes": {
+     "language_model.model.hyper_connection_mixer.input_mix_weight_down": [
+      256
+     ],
+     "language_model.model.hyper_connection_mixer.input_mix_weight_up": [
+      8192
+     ],
+     "language_model.model.layers.*.attn_hyper_connection.input_mix_weight_down_block_inject": [
+      256,
+      4,
+      12
+     ],
+     "language_model.model.layers.*.attn_hyper_connection.input_mix_weight_up": [
+      8192
+     ],
+     "language_model.model.layers.*.linear_attn.conv1d": [
+      8192
+     ],
+     "language_model.model.layers.*.linear_attn.in_proj_ba": [
+      32,
+      32
+     ],
+     "language_model.model.layers.*.linear_attn.in_proj_qkvz": [
+      2048,
+      2048,
+      4096,
+      4096
+     ],
+     "language_model.model.layers.*.linear_attn.out_proj": [
+      2048
+     ],
+     "language_model.model.layers.*.mlp.gate": [
+      256
+     ],
+     "language_model.model.layers.*.mlp.shared_expert.down_proj": [
+      2048
+     ],
+     "language_model.model.layers.*.mlp.shared_expert.gate_up_proj": [
+      512,
+      512
+     ],
+     "language_model.model.layers.*.mlp.shared_expert_gate": [
+      1
+     ],
+     "language_model.model.layers.*.mlp_hyper_connection.input_mix_weight_down_block_inject": [
+      256,
+      4,
+      12
+     ],
+     "language_model.model.layers.*.mlp_hyper_connection.input_mix_weight_up": [
+      8192
+     ],
+     "language_model.model.layers.*.ple.kv_proj": [
+      8192,
+      2048
+     ],
+     "language_model.model.layers.*.self_attn.indexer.index_qk_proj": [
+      640
+     ],
+     "language_model.model.layers.*.self_attn.o_proj": [
+      2048
+     ],
+     "language_model.model.layers.*.self_attn.qkv_proj": [
+      8192,
+      512,
+      512
+     ]
+    },
+    "receipt": "docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json"
    }
   ]
  },
@@ -5581,6 +6756,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 80,
+   "date": "2026-12-04",
+   "change": "Publish the Qwen4 TP1 text-body construction census from image sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d. The vLLM revision is dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14. The kernel build key is legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130. The imported Tessera source matches 95d2a0a2f3920fbbc178cdf35090cf5549887a4b. The selected receipt records weights_loaded=false and forward_executed=false."
+  },
   {
    "contract_version": 79,
    "date": "2026-12-04",

@@ -3327,6 +3327,11 @@ def construction_entry_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any
             for row in ordered if not row["offered_to_quant_config"]],
         "offered_non_linear": [dict(row) for row in receipt["offered_non_linear"]],
     }
+    selection = receipt.get("selection") or {}
+    if "quantization_config" in selection:
+        if selection["missing_calls"]:
+            raise ValueError("Selected construction targets must have live quantization calls")
+        entry["selected_targets"] = sorted(selection["targets"])
     for key in ("vllm_commit", "kernel_build", "tessera_commit"):
         if key in receipt["runtime"]:
             entry["runtime"][key] = receipt["runtime"][key]
@@ -3413,7 +3418,7 @@ def _validate_construction(block: Any, where: str) -> None:
                       required={"architecture", "runtime", "model", "supports_quant",
                                 "hf_to_vllm_mapper_unstacked", "offered", "never_offered",
                                 "offered_non_linear"},
-                      optional={"receipt", "disagreements", "output_sizes"})
+                      optional={"receipt", "disagreements", "output_sizes", "selected_targets"})
         name = entry["architecture"]
         if name in seen:
             raise ValueError(
@@ -3425,6 +3430,13 @@ def _validate_construction(block: Any, where: str) -> None:
         if overlap:
             raise ValueError(
                 f"{row}: {overlap} are both offered and never offered; a census cannot say both")
+        if "selected_targets" in entry:
+            targets = entry["selected_targets"]
+            offered = set(entry["offered"]) | {r["prefix_pattern"] for r in entry["offered_non_linear"]}
+            if (not isinstance(targets, list) or not targets
+                    or not all(isinstance(t, str) and t and "*" not in t for t in targets)
+                    or targets != sorted(set(targets)) or any(normalise_module(t) not in offered for t in targets)):
+                raise ValueError(f"{row}.selected_targets must list unique, offered runtime module names in order")
         _validate_construction_disagreements(entry, row)
         _validate_construction_output_sizes(entry, row)
         for key in ("image", "image_id", "vllm"):
@@ -3646,7 +3658,7 @@ def vllm_module_name(entry: Mapping[str, Any], checkpoint_module: str) -> str:
     return name
 
 
-def classify_construction(entry: Mapping[str, Any], checkpoint_module: str) -> tuple[str, str]:
+def classify_construction(entry: Mapping[str, Any], checkpoint_module: str, *, selected_only=False) -> tuple[str, str]:
     """``(verdict, vllm module pattern)`` for one checkpoint module name.
 
     ``offered`` -- the runtime builds this module and offers it to the quant
@@ -3677,12 +3689,13 @@ def classify_construction(entry: Mapping[str, Any], checkpoint_module: str) -> t
     producer deletes a ``<module>.weight`` the runtime builds with
     ``quant_config=None`` (#204).
     """
-    pattern = normalise_module(vllm_module_name(entry, checkpoint_module))
+    runtime_name = vllm_module_name(entry, checkpoint_module)
+    pattern = normalise_module(runtime_name)
     if pattern in {row["prefix_pattern"] for row in entry.get("disagreements", ())}:
         return "disagreement", pattern
-    if pattern in set(entry["offered"]):
-        return "offered", pattern
-    if pattern in {row["prefix_pattern"] for row in entry.get("offered_non_linear", ())}:
+    if pattern in entry["offered"] or any(pattern == r["prefix_pattern"] for r in entry.get("offered_non_linear", ())):
+        if selected_only and "selected_targets" in entry and runtime_name not in entry["selected_targets"]:
+            return "unselected", pattern
         return "offered", pattern
     if pattern in {row["prefix_pattern"] for row in entry["never_offered"]}:
         return "never_offered", pattern

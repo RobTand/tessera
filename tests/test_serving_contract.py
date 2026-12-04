@@ -1959,7 +1959,7 @@ def test_rdna_regdirect_v79_inventory_and_launch(contract):
     from tessera.serving.dispatch_spec import experimental_launch_pairs
     from tessera.serving.ext import native_extensions_for_version
 
-    assert contract["contract_version"] == 79
+    assert contract["contract_version"] >= 79
     for family, structure, mode, pair in (
         ("TESSERA_BF16", "dense", "resident", RDNA_DENSE_BF16_PAIR),
         ("TESSERA_BF16", "routed_moe", "resident", RDNA_ROUTED_BF16_PAIR),

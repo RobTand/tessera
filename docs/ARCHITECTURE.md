@@ -12115,6 +12115,13 @@ Qwen4 GDN packs Q, K, V, and Z into one Linear. The first three partitions share
 GDN packs B before A. PLE packs key before value.
 The shared expert uses the dense gate/up and down owners.
 
+Contract v80 records Qwen4 text-only construction at TP1 on GB10.
+Stock QSA merges the indexer into QKV. E4M3 QKV with a BF16 indexer keeps separate owners in all ten indexed-attention layers.
+For explicit selection receipts, the export gate checks each runtime prefix against the selected targets.
+All forty routed stacks use 256 experts. The packed source stores gate before up along the output axis.
+PLE replicates its key/value projection at layer 1.
+The census loaded no weights and executed no forward pass.
+
 The constructor census records stock and selected views separately.
 The census accepts a checkpoint's quantization configuration through `--selection-json`.
 Its standalone receipt records live dense and routed targets.

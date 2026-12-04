@@ -422,3 +422,34 @@ def test_the_census_still_produces_the_tables_the_committed_receipts_carry():
         pass
 
     assert census._weights_mapper_table(NoMapper) is None
+
+
+def test_qwen4_selected_receipt_covers_the_text_body():
+    from tessera.metadata import fused_module
+    from tessera.serving.contract import output_partitions
+
+    arch = "Qwen4MoeForConditionalGeneration"
+    entry = construction_entry([arch])
+    assert entry is not None, "Qwen4 has no active construction receipt"
+    receipt = json.loads((ROOT / entry["receipt"]).read_text())
+    assert receipt["model"]["num_hidden_layers"] == 40
+    assert receipt["view"] == "selected" and receipt["selection"]["missing_calls"] == []
+    assert receipt["weights_loaded"] is False and receipt["forward_executed"] is False
+    cfg = receipt["selection"]["quantization_config"]
+    for group in cfg["config_groups"].values():
+        scheme = group["scheme"]
+        for target in group["targets"]:
+            assert classify_construction(entry, target)[0] == "offered"
+            if scheme.get("structure") == "routed_moe":
+                assert scheme["experts"] == 256
+                continue
+            roles = [part[0].split(".")[0] for part in scheme["roles"]]
+            assert output_partitions(entry, target) == [part[1] for part in scheme["roles"]]
+            members = tuple(target.rsplit(".", 1)[0] + "." + leaf + ".weight" for leaf in dict.fromkeys(roles))
+            for member in members:
+                owner = fused_module(member, arch)
+                assert (owner or (member.removesuffix(".weight"), (member,))) == (target, members)
+    indexer, = [r for r in receipt["linears"] if r["prefix_pattern"].endswith(".indexer.index_qk_proj")]
+    assert len(indexer["instances"]) == 10
+    assert all(i["parameter_dtypes"] == {"weight": "torch.bfloat16"} and
+               i["parameter_shapes"] == {"weight": [640, 2048]} for i in indexer["instances"])

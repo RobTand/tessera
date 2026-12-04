@@ -24296,10 +24296,12 @@ ts_py_library(
         "//:docs/measurements/construction/glm53-flash-4layer.json",
         "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
         "//:docs/measurements/construction/qwen3-0.6b.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
         "//:docs/measurements/construction/vllm-module-name-attestation-2026-09-04.md",
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         ":serving_construction_support",
