@@ -1,4 +1,6 @@
 """Select the operand precision for CUDA E4M3 kernels."""
+from .regdirect_launch import REGDIRECT_T2_PAIR, REGDIRECT_T2_PLATFORM
+
 E4M3_MMA_MIN_CAPABILITY: tuple[int, int] = (8, 9)
 E4M3_MMA_MIN_SM: int = 10 * E4M3_MMA_MIN_CAPABILITY[0] + E4M3_MMA_MIN_CAPABILITY[1]
 
@@ -18,6 +20,8 @@ _FP16_OPERANDS = {
 
 def decoder_matches_platform(decoder: str, platform: str | None) -> bool:
     """Accept either stamp when a trace omits the platform."""
+    if decoder == REGDIRECT_T2_PAIR[1]:
+        return not platform or platform == REGDIRECT_T2_PLATFORM
     if "e4m3mma" in decoder.split("_"):
         return not platform_uses_fp16_e4m3_operands(platform)
     fp16 = _FP16_OPERANDS.get(decoder)

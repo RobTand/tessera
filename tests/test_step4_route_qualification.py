@@ -333,3 +333,21 @@ def test_fused_e4m3_trace_platform(platform, mma):
             else:
                 with pytest.raises(QualificationRefused, match=row["decoder"]):
                     qualify_dispatch(routes, mode="resident", expected_modules=expected)
+
+
+@pytest.mark.parametrize("platform", ["sm_80", "sm_86", "sm_89", "sm_120", "sm_121", "gfx1201", None, ""])
+def test_regdirect_t2_trace_platform(platform):
+    from tessera.regdirect_launch import REGDIRECT_T2_PAIR
+
+    family = "TESSERA_FP8"
+    members = {"count": 1, "names": ["layer"]}
+    expected = {family: {**members, "kinds": {"moe": members}}}
+    symbol, decoder = REGDIRECT_T2_PAIR
+    record = entry(family, symbol=symbol, decoder=decoder, names=["layer"])
+    routes = dict(trace(dict(record, kind="moe")), platform=platform)
+    if platform in ("sm_121", None, ""):
+        result = qualify_dispatch(routes, mode="resident", expected_modules=expected)
+        assert result[family]["kinds"]["moe"]["observed"]["decoder"] == decoder
+    else:
+        with pytest.raises(QualificationRefused, match=decoder):
+            qualify_dispatch(routes, mode="resident", expected_modules=expected)
