@@ -404,3 +404,18 @@ def test_no_kernel_spills_on_the_shipping_shapes(name, rate, span, completion, w
         assert spills == 0, (
             f"the fused TCQ {which} kernel spills {spills} bytes (n_regs="
             f"{getattr(ck, 'n_regs', None)}) at {name} R{rate} L{span} c{completion}")
+
+
+def test_fused_want_sse_false_matches_states_and_returns_none():
+    forest = forest_for("E2M1x2", 7)
+    torch.manual_seed(19)
+    targets = torch.randn(32, 16, device="cuda")
+    ref_a, ref_b, _ = viterbi_columns(targets, forest, CODE, 0, span=2, impl="reference")
+    got_a, got_b, got_sse = viterbi_columns(targets, forest, CODE, 0, span=2,
+                                            impl="fused", want_sse=False)
+    assert got_sse is None
+    assert torch.equal(got_a, ref_a) and torch.equal(got_b, ref_b)
+    empty = torch.empty(0, 8, device="cuda")
+    ea, eb, esse = viterbi_columns(empty, forest, CODE, 0, span=2,
+                                   impl="fused", want_sse=False)
+    assert esse is None and ea.shape == (0, 8) and eb.shape == (0, 8)

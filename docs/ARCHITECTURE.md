@@ -6857,11 +6857,13 @@ sync: the host sat in `cudaStreamSynchronize` 80-85 % of a pass while the GPU
 ran 87-90 % busy and every batch started from an empty queue. When a caller requests the SSE, the fused Viterbi adds each chunk's fp32 sum to a float64 device scalar.
 It reads that scalar once, returning the reference float bit for bit.
 With `want_sse=False`, the CUDA trellises skip the chunk sums and host read.
+`viterbi_columns` (TCQ) takes the same `want_sse`, and `_run_joined` passes `False`.
 The batch driver gives each concurrent rate a separate error flag.
 The caller's stream waits for each rate and combines its flag with the batch flag.
 The encoder checks the batch flag when it reads the first unit's reconstruction SSE, before it returns any codes.
 If a refit refuses the pass first, the encoder checks the flag before it reports the error.
-`columns_of` uploads the indices through pinned memory.
+`columns_of` uploads the indices through pinned memory. Columns that form one
+run, as at every uniform-rate rung, are a `slice` instead: no index tensor, gather or scatter.
 Block launches queue behind each other, and the host runs ahead until the pass's refit reads its floats.
 `tests/test_encode_host_sync_contract.py` pins zero waits without SSE, one wait with SSE, and equal LDLQ sync counts at two and eight blocks.
 `tests/test_window_viterbi_cpu.py` checks the reference path on `meta` tensors.
