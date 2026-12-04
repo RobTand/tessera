@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 from pathlib import Path
 
@@ -273,6 +274,13 @@ def test_cli_fingerprints_inputs_and_preserves_existing_receipts(tmp_path, refus
     assert out.read_bytes() == before
 
 
+@pytest.fixture
+def checkpoint_tmp_path():
+    # The remote executor's default scratch path has a shared ancestor.
+    with TemporaryDirectory(prefix="tessera-census-test-", dir="/tmp") as directory:
+        yield Path(directory)
+
+
 @pytest.mark.parametrize(("change", "manifest_override", "lane_flags"), [
     *((change, None, []) for change in (
         None, "shard", "manifest", "missing", "empty", "nested", "shard_directory",
@@ -284,13 +292,14 @@ def test_cli_fingerprints_inputs_and_preserves_existing_receipts(tmp_path, refus
     ("invalid_manifest", b'{"modules":{"m":{"roles":[{"tensor":"w","wire_bytes":0,"rows":1,"cols":1}]}}}', []),
 ])
 def test_census_seals_checkpoint_at_engine_load(
-        tmp_path, monkeypatch, change, manifest_override, lane_flags):
+        checkpoint_tmp_path, monkeypatch, change, manifest_override, lane_flags):
     from types import SimpleNamespace
 
     from tessera.serving.runtime_image import container_env, resolve
     from tools import tessera_route_census as census
 
     torch = pytest.importorskip("torch")
+    tmp_path = checkpoint_tmp_path
 
     def sha(raw):
         return hashlib.sha256(raw).hexdigest()
@@ -456,8 +465,8 @@ def test_census_seals_checkpoint_at_engine_load(
 
 
 @pytest.fixture
-def census_model(tmp_path):
-    model = tmp_path / "models" / "model"
+def census_model(checkpoint_tmp_path):
+    model = checkpoint_tmp_path / "models" / "model"
     model.parent.mkdir(mode=0o700)
     model.mkdir(mode=0o700)
     (model / "config.json").write_bytes(b"{}")
@@ -492,10 +501,10 @@ def test_census_refuses_mutable_load_path_ancestor(census_model, after_load):
             verify()
 
 
-def test_census_override_uses_external_protected_parent(census_model, tmp_path, monkeypatch):
+def test_census_override_uses_external_protected_parent(census_model, checkpoint_tmp_path, monkeypatch):
     from tessera.checkpoint_identity import open_census_checkpoint
 
-    stage = tmp_path / "stage"
+    stage = checkpoint_tmp_path / "stage"
     stage.mkdir(mode=0o700)
     census_model.parent.chmod(0o775)
     monkeypatch.setenv("TESSERA_CENSUS_LOAD_VIEW_DIR", str(stage))
