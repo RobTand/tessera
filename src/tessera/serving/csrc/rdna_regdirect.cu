@@ -918,5 +918,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("out"), pybind11::arg("rows"), pybind11::arg("window"), pybind11::arg("top_k"),
           pybind11::arg("a_mode"), pybind11::arg("limit"), pybind11::arg("routed_bm") = 16);
     m.def("reduce", &reduce);
+    m.def("route_pack", &tessera::rdna::route_pack_tensors);
+    m.attr("route_pack_max_experts") = tessera::rdna::route_max_experts;
 }
 #endif

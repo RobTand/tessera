@@ -6,6 +6,10 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
+INT_DIV = re.compile(r"\b(?:[vs]_cvt_(?:u32_f(?:32|64)|f(?:32|64)_u32)|v_rcp_f64|"
+                     r"[sv]_div_[ui]\d+|__u?(?:div|mod)(?:si|di)3)\w*\b")
+
+
 def isa(text, name, end):
     body = text[text.rindex(name + ":", 0, end):end]
     body = re.sub(r"\.LBB\d+_", ".LBB_", body)
@@ -52,6 +56,7 @@ def main():
         failures = []
         producers = {}
         reducers = set()
+        route_kernels = []
         print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used,output,kernel", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
             name, metadata = match.groups()
@@ -73,6 +78,11 @@ def main():
                 mode, width = fused.groups()
                 reducers.add((mode, 2 if mode == "quant" else 1, int(width)))
                 print(f"{mode} reducer {args.target} V={width} VGPRs={regs} SGPRs={scalar_regs} LDS={lds}", flush=True)
+            if "17route_pack_kernel" in name:
+                route_kernels.append(name)
+                body = text[text.rindex(name + ":", 0, match.start()):match.start()]
+                if INT_DIV.findall(body) or not re.search(r"\bds_bpermute_b32\b", body):
+                    failures.append(f"{name}: integer division or no cross-lane scan")
             producer = re.search(r"2a4(6kernel|12dense_kernel)ILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E(?:Lb([01])E)?E", name)
             if not producer:
                 continue
@@ -92,8 +102,7 @@ def main():
             if bool(nt) != stream or len(nt) > int(projections) or set(nt) - {"b128", "dwordx4"}:
                 failures.append(f"{variant}: unexpected non-temporal loads {nt}")
             # FP32 division also occurs in Down, which divides the weight scale by the input scale.
-            int_div = re.findall(r"\b(?:[vs]_cvt_(?:u32_f(?:32|64)|f(?:32|64)_u32)|v_rcp_f64|"
-                                 r"[sv]_div_[ui]\d+|__u?(?:div|mod)(?:si|di)3)\w*\b", body)
+            int_div = INT_DIV.findall(body)
             if dense:
                 if int_div:
                     failures.append(f"{output} {variant}: integer division instructions {sorted(set(int_div))}")
@@ -131,6 +140,8 @@ def main():
                 failures.append(f"{output} {variant}: dense VGPRs {regs} exceed persistent VGPRs {persistent}")
         if baseline:
             failures.append(f"missing baseline kernels {sorted(baseline)}")
+        if len(route_kernels) != 1:
+            failures.append(f"expected one route_pack kernel, found {route_kernels}")
         if failures:
             raise ValueError("\n".join(failures))
         if args.baseline:

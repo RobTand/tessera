@@ -193,9 +193,8 @@ def _rdna_routed_bf16(
         RDNAFragmentWire(*w2_planes[:5], int(hidden), int(w2_window_bits)), w2_planes[5], w2_planes[6],
     )
     experts = int(w13.wire.seeds.shape[0])
-    rw = routing_weights.to(torch.float32).contiguous()
-    x_in = (x * rw.reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
-    rt = rdna_regdirect_bf16.route(expert_ids, rw, experts)
+    x_in = (x * routing_weights.float().reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
+    rt = rdna_regdirect_bf16.route(expert_ids, routing_weights, experts)
     h = rdna_regdirect_bf16.routed_gate_up(x_in, w13, rt, limit=float(swiglu_limit))
     r = rdna_regdirect_bf16.routed_down(h, w2, rt, sorted_input=True, mul_weight=not input_weight)
     return rdna_regdirect_bf16.token_sum(r, int(expert_ids.shape[1]), shared=shared)
@@ -225,9 +224,8 @@ def _run_routed_e4m3(
     w2_wire = RDNAFragmentWire(*w2_planes[:5], int(hidden), int(w2_window_bits))
     w2_tables, w2_scales = w2_planes[5], w2_planes[6]
     experts = int(w13_wire.seeds.shape[0])
-    rw = routing_weights.to(torch.float32).contiguous()
-    x_in = (x * rw.reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
-    rt = rdna_regdirect.route(expert_ids, rw, experts)
+    x_in = (x * routing_weights.float().reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
+    rt = rdna_regdirect.route(expert_ids, routing_weights, experts)
     if two_term:
         xh, s1h, xl, s1l = rdna_quant.e4m3_per_row_unfloored_t2(x_in)
         h = rdna_regdirect.forward(

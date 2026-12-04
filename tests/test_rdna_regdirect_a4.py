@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import _rdna_route_checks
+
 from tessera.errors import GrammarError
 
 
@@ -872,3 +874,14 @@ def test_split_k_order_invariant_across_batches_and_routing(rd):
             f"W4A4 routed_gate_up_quant scales drift for routes={len(ids_list)}"
         )
     assert len(rgu_slices) >= 2 and 1 in rgu_slices, f"expected varying routed_gate_up_quant slices, got {sorted(rgu_slices)}"
+
+
+def test_route_builds_tables_with_one_native_pack_on_rocm(rd, monkeypatch):
+    _rdna_route_checks.native_pack_wiring(rd, monkeypatch, {16})
+
+
+def test_route_pack_matches_torch_tables(rd):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm device")
+    _rdna_route_checks.matches_torch_tables(rd)
