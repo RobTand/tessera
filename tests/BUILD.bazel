@@ -57,6 +57,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_gate_up_sweep",
+    srcs = [
+        "_rdna_gate_up_sweep.py",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_quant_build",
     srcs = [
         "_rdna_quant_build.py",
@@ -2709,6 +2716,7 @@ ts_py_library(
         "_jit_output_check.py",
         "_nvfp4_nan_probes.py",
         "_nvfp4_stock.py",
+        "_rdna_gate_up_sweep.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
         "_rdna_route_checks.py",
@@ -11376,6 +11384,7 @@ ts_py_library(
         "_jit_output_check.py",
         "_nvfp4_nan_probes.py",
         "_nvfp4_stock.py",
+        "_rdna_gate_up_sweep.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
         "_rdna_route_checks.py",
@@ -18589,6 +18598,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_gate_up_splits.cpp",
         "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect_bf16.hip",
     ],
@@ -18602,6 +18612,7 @@ ts_py_library(
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:unit_artifact",
+        ":_rdna_gate_up_sweep",
         ":_rdna_route_checks",
         ":_rdna_staging_check",
         ":_rdna_wmma_bounds",
@@ -18630,6 +18641,7 @@ ts_py_library(
         "//src/tessera:rdna_regdirect",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:wire",
+        ":_rdna_gate_up_sweep",
         ":_rdna_route_checks",
         ":_rdna_staging_check",
         ":_rdna_wmma_bounds",
