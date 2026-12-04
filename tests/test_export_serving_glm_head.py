@@ -12,7 +12,9 @@ from export_serving_support import HIDDEN, STACK, _config, _declare_fixture_geom
 from tessera import cached_unit, export_serving as export
 from tessera.compact_prep import require_compact_cut
 from tessera.fused import parse_fused
-from tessera.serving.contract import construction_entry, vllm_module_name
+from tessera.serving.contract import (
+    PAYLOAD_FAMILY_BY_ROUTE, construction_entry, validate_serving_contract, vllm_module_name,
+)
 from tessera.serving.head_route import require_head_geometry
 from tessera.serving.scheme import parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme
 from tessera.serving_parts import (
@@ -464,6 +466,44 @@ def test_selected_qwen4_head_requires_qualified_dense_cell(tmp_path, monkeypatch
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
         assert manifest.get("target_platform") == platform
         assert list(manifest["modules"]) == [RUNTIME_HEAD.removesuffix(".weight")]
+
+
+@pytest.mark.parametrize("image_scope", ["matching", "mismatched", "omitted"])
+def test_selected_qwen4_head_requires_exact_image(tmp_path, monkeypatch, qwen4_bf16_head, image_scope):
+    contract = export.load_serving_contract()
+    family = PAYLOAD_FAMILY_BY_ROUTE["TESSERA_BF16"]
+    runtimes = [cell["runtime"] for cell in contract["lane_eligibility"]["cells"]
+                if (cell["platform"], cell["family"], cell["structure"]) == ("sm_121", family, "dense")]
+    assert runtimes
+    for runtime in runtimes:
+        runtime.update(exact_image_only=True, must_understand=["exact_image_only"])
+    validate_serving_contract(contract)
+    monkeypatch.setattr(export, "load_serving_contract", lambda: contract)
+
+    args = ("--layers", "0", "--target-platform", "sm_121", "--allow-unserveable")
+    image = runtimes[0]["image"]
+    if image_scope == "mismatched":
+        image = image.split("@", 1)[0] + "@sha256:" + "a" * 64
+    if image_scope != "omitted":
+        args += ("--partition", "0/1", "--partition-runtime-image", image)
+    src = qwen4_bf16_head
+    if image_scope == "matching":
+        out = run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, *args)
+        validate_serving_part(out, src, partition=(0, 1))
+        merge_serving_parts([out], tmp_path / "merged", src)
+    else:
+        encoded = []
+        encode = export.encode_linear_planes
+
+        def record_encode(weight, **kwargs):
+            encoded.append(kwargs["name"])
+            return encode(weight, **kwargs)
+
+        monkeypatch.setattr(export, "encode_linear_planes", record_encode)
+        with pytest.raises(SystemExit, match=r"language_model\.lm_head: .*no qualified dense cell.*sm_121"):
+            run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, *args)
+        assert encoded == []
+        assert not (tmp_path / "out").exists()
 
 
 def test_refuses_t4_head_with_unaligned_rank_rows(tmp_path, monkeypatch):
