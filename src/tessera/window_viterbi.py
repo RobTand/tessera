@@ -524,9 +524,12 @@ _SCAN_UNROLL_ENV = "TESSERA_WINDOW_SCAN_UNROLL"
 def _resolve_scan_unroll() -> int:
     raw = os.environ.get(_SCAN_UNROLL_ENV)
     if raw is None or raw == "":
-        # The retired front-form _step used 32 on GB10. See
-        # docs/measurements/tessera-window-viterbi-scan-2026-09-02.md.
-        return 32
+        # The largest factor at which _run_best spills at no rate the wire
+        # carries (R 1..8, arity 1 and 2, L=14, sm_121a, Triton 3.8): 16
+        # spills 152 bytes at R=4 under sixteen warps' 128-register cap, 32
+        # spills at R=6..8. The retired front-form _step used 32
+        # (docs/measurements/tessera-window-viterbi-scan-2026-09-02.md).
+        return 8
     try:
         return int(raw)
     except ValueError as exc:

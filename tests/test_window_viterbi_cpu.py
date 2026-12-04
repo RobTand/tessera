@@ -14,7 +14,9 @@ the first-minimal-index rule decides the bytes.
 Edge cases cover non-finite costs, signed weights, higher arities and rates, and empty inputs.
 ``test_fused_address_products_lower_to_int64`` also compiles all fused
 Triton kernels to TTIR on CPU and verifies that every integer multiplication
-uses signed 64-bit arithmetic.
+uses signed 64-bit arithmetic, and
+``test_the_persistent_step_spills_at_no_rate_the_wire_can_carry`` compiles the
+persistent step kernel for sm_121a and reads ptxas's spill count.
 """
 from __future__ import annotations
 
@@ -448,6 +450,55 @@ def test_fused_address_products_lower_to_int64():
             if narrow:
                 failures.append(f"{kernel.__name__} (SCAN_UNROLL={unroll}):\n" + "\n".join(narrow))
     assert not failures, "\n".join(failures)
+
+
+def test_the_persistent_step_spills_at_no_rate_the_wire_can_carry(tmp_path):
+    """Compile ``_run_best`` for GB10 on CPU and read ptxas's own spill count.
+
+    The scan is a serial dependent chain per class, and a spill inside it is a
+    local-memory round trip per predecessor (issue #11). The kernel's default
+    tile and unroll, at every rate the wire carries and both arities, must
+    spill nothing. ``test_the_step_kernel_spills_at_no_rate_the_wire_can_carry``
+    reads the same number from a launch, on a board.
+    """
+    import re
+    import subprocess
+    from types import SimpleNamespace
+
+    pytest.importorskip("triton")
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    nvidia = pytest.importorskip("triton.backends.nvidia.compiler")
+
+    from tessera.window_viterbi import _kernels, _resolve_scan_unroll, _tile_best
+
+    capability = 121
+    ptxas = nvidia.get_ptxas(capability).path
+    kernel = _kernels().step
+    types = dict(back="*u8", ctl="*i32", cols="i32", steps="i32", low="i32")
+    gb10 = SimpleNamespace(multi_processor_count=48, warp_size=32)
+    spills = {}
+    for rate in range(1, 9):
+        for arity in (1, 2):
+            bl, bc, warps = _tile_best(1 << (14 - rate), 128, gb10)
+            values = dict(ARITY=arity, FAN=1 << rate, RATE=rate, HAS_W=True, BACK_U8=True,
+                          BL=bl, BC=bc, SCAN_UNROLL=_resolve_scan_unroll())
+            signature = {name: "constexpr" if name in values else types.get(name, "*fp32")
+                         for name in kernel.arg_names}
+            compiled = triton.compile(ASTSource(kernel, signature, values),
+                                      target=GPUTarget("cuda", capability, 32),
+                                      options=dict(num_warps=warps, enable_fp_fusion=False))
+            ptx = tmp_path / f"r{rate}a{arity}.ptx"
+            ptx.write_text(compiled.asm["ptx"])
+            log = subprocess.run([ptxas, "-v", "--fmad=false", "--gpu-name",
+                                  nvidia.sm_arch_from_capability(capability), str(ptx),
+                                  "-o", str(ptx.with_suffix(".cubin"))],
+                                 capture_output=True, text=True, check=True)
+            stored, loaded = re.search(r"(\d+) bytes spill stores, (\d+) bytes spill loads",
+                                       log.stdout + log.stderr).groups()
+            spills[rate, arity] = int(stored) + int(loaded)
+    assert not any(spills.values()), {key: v for key, v in spills.items() if v}
 
 
 @pytest.mark.parametrize("impl", ["reference", "auto"])
