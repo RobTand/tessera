@@ -3651,10 +3651,16 @@ def require_head_source_names(entry, keys, owners, config) -> None:
 
 
 def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None,
-                               plan=None, schemes=None) -> dict[str, str]:
+                               plan=None, schemes=None, owned_source_keys=()) -> dict[str, str]:
     """Bind runtime owners and return each selected head's exact source key."""
     entry = construction_entry(config.get("architectures"))
     offered = offered_head_owners(entry)
+    plan = plan if isinstance(plan, dict) else {}
+    selected = {
+        source for source in plan.keys() & owned_source_keys
+        if plan[source] not in ("PASSTHROUGH", "BF16")
+        and mapped_head_owner(entry, source, offered, required=True) is not None
+    }
     owners = {}
     for name, module in (modules or {}).items():
         roles = require_manifest_roles(module, name)
@@ -3679,7 +3685,7 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                         raise ValueError(f"{source}: the LM head source must map to {owner}.weight")
                     if name != owner:
                         raise ValueError(f"{source}: manifest target {name!r} requires canonical LM head owner {owner!r}")
-                    choice = plan.get(source) if isinstance(plan, dict) else None
+                    choice = plan.get(source)
                     if (not isinstance(choice, dict) or not isinstance(choice.get("grid"), str)
                             or type(choice.get("q256")) is not int
                             or (choice.get("grid"), choice["q256"]) != (role.get("grid"), role.get("q256"))):
@@ -3697,10 +3703,14 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                     if (operator != module_activation_contract(family, choice, source)
                             or operator != role.get("activation_contract", operator)):
                         raise ValueError(f"{source}: LM head scheme activation_contract disagrees with the sealed plan or role")
+                    if source in owners:
+                        raise ValueError(f"explicit plan tensor {source}: expected one emitted role, got more than one")
                     owners[source] = owner
             if target != owner or wire_owner != owner:
                 raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
                                  f"{target!r} and wire {wire!r} maps to owner {wire_owner!r}")
+    if missing := selected - owners.keys():
+        raise ValueError(f"explicit plan tensor {min(missing)}: expected one emitted role, got 0")
     if entry is None:
         return {}
     if owners:

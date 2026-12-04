@@ -857,6 +857,31 @@ def test_part_output_rejects_two_keys_for_one_runtime_parameter(tmp_path, monkey
     assert not merged.exists()
 
 
+def test_validate_part_refuses_omitted_selected_head(tmp_path, monkeypatch):
+    source = config(64, 32)
+    source["architectures"] = [QWEN4]
+    head = torch.ones(64, 32, dtype=torch.bfloat16)
+    src = _write(tmp_path, {HEAD: head, BODY: head[:32].clone()}, source)
+    args = ("--layers", "0", "--partition", "0/1",
+            "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+    plain = run_export(src, monkeypatch, {}, *args)
+    selected = run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, *args, out=tmp_path / "selected")
+    validate_serving_part(plain, src, partition=(0, 1))
+    validate_serving_part(selected, src, partition=(0, 1))
+    assert torch.equal(load_file(str(plain / "model.safetensors"))[HEAD], head)
+
+    path = plain / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    donor = json.loads((selected / path.name).read_text())
+    for field in ("plan", "plan_schema", "plan_sha256"):
+        manifest[field] = donor[field]
+    manifest["export_partition"]["identity"]["options"] = donor["export_partition"]["identity"]["options"]
+    path.write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match=r"lm_head\.weight: expected one emitted role, got 0"):
+        validate_serving_part(plain, src, partition=(0, 1))
+
+
 def test_t16_head_exports_odd_width_and_reads_all_tp4_cuts(tmp_path, monkeypatch):
     source = config(64, 31)
     source["architectures"] = [QWEN4]
