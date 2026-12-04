@@ -1009,17 +1009,14 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 raise RuntimeError(f"{prefix}: routed class weights have not finished loading")
             if x.ndim != 2 or x.shape[1] != int(declared['hidden_size']):
                 raise ValueError(f"{prefix}: native input must be [tokens, {declared['hidden_size']}]")
-            if (tuple(topk_ids.shape) != tuple(topk_weights.shape)
-                    or topk_ids.ndim != 2 or topk_ids.shape[0] != x.shape[0]):
-                raise ValueError(f"{prefix}: native routing must be [tokens, top_k]")
             if topk_ids.dtype not in (torch.int32, torch.int64) or not topk_weights.is_floating_point():
                 raise ValueError(f"{prefix}: native routing needs integer IDs and floating weights")
             if any(t.device != self._packed.device for t in (x, topk_ids, topk_weights)):
                 raise ValueError(f"{prefix}: routing and packed classes must share one device")
             limit = self._forward_limit(layer)
+            x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             if x.shape[0] == 0:
                 return x.new_empty((0, int(declared['hidden_size'])))
-            x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             stored_ids = (topk_ids if isinstance(self._native, ResidentRdnaMoE) and self._identity_inverse
                           else storage_expert_ids(self._expert_inverse, topk_ids))
             with torch.profiler.record_function(_profiler_label(self._native)):

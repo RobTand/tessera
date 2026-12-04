@@ -565,7 +565,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     f"tessera target {prefix!r}: the routed activation must be "
                     f"[tokens, {hidden}], got {tuple(x.shape)}")
             top_k = int(self.moe.experts_per_token)
-            if tuple(topk_ids.shape) != (x.shape[0], top_k):
+            if topk_ids.shape[-1:] != (top_k,):
                 raise ValueError(
                     f"tessera target {prefix!r}: routing must be [tokens, {top_k}], "
                     f"got {tuple(topk_ids.shape)}")

@@ -125,6 +125,32 @@ def test_unprepared_non_rdna_method_uses_runner_routing_and_shared_experts(stack
         method.apply_monolithic(layer, torch.empty(0, HIDDEN), torch.empty(0, EXPERTS))
 
 
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_routed_apply_checks_shapes_before_masking(stack, runtime, monkeypatch, two_term):
+    from tessera.metadata import NVFP4_T2
+
+    _, scheme, _ = stack
+    layer = _layer()
+    method = _build(dict(scheme, activation_contract=NVFP4_T2) if two_term else scheme, layer)
+    method.moe.dp_size = method.moe.pcp_size = 1
+    method.moe.is_sequence_parallel = False
+    monkeypatch.setattr(sys.modules["vllm"], "envs", types.SimpleNamespace(VLLM_MOE_SKIP_PADDING=True),
+                        raising=False)
+    context = types.SimpleNamespace(is_padding=torch.tensor([False, True, False]))
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", types.SimpleNamespace(
+        is_forward_context_available=lambda: True, get_forward_context=lambda: context))
+    layer.tessera_routed_fused = lambda x, ids, weights, **kwargs: (x, ids, weights)
+    x = torch.arange(3 * HIDDEN).reshape(3, HIDDEN).float()
+    ids = torch.tensor([[1, 0], [-1, EXPERTS], [0, 1]])
+    weights = torch.tensor([[.25, .75], [.5, .5], [.75, .25]])
+    actual = method.apply(layer, x, weights, ids, None, None)
+    for got, original in zip(actual, (x, ids, weights), strict=True):
+        assert torch.equal(got[[0, 2]], original[[0, 2]])
+        assert got[1].count_nonzero() == 0
+    with pytest.raises(ValueError, match="routing_weights"):
+        method.apply(layer, x, weights[:1], ids, None, None)
+
+
 @pytest.mark.parametrize("kind", ["streamed", "ep", "nongated", "rank"])
 def test_constructor_refuses_unsupported_runtime_protocol(stack, runtime, kind):
     _wires, scheme, _ = stack

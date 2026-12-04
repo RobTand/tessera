@@ -38,6 +38,10 @@ def runtime_padding_mask(rows: int, device: torch.device, *, local_rows: bool):
 
 def local_routed_inputs(moe, x, expert_ids, routing_weights):
     """Remove padded contributions before the native expert lookup."""
+    if x.ndim != 2 or expert_ids.ndim != 2 or expert_ids.shape[0] != x.shape[0]:
+        raise ValueError(f"expected x[tokens, hidden] and expert_ids[tokens, top_k], got {x.shape}, {expert_ids.shape}")
+    if routing_weights.shape != expert_ids.shape:
+        raise ValueError(f"routing_weights {routing_weights.shape} must match expert_ids {expert_ids.shape}")
     padding = runtime_padding_mask(x.shape[0], x.device, local_rows=local_t2_rows(moe))
     if padding is None:
         return x, expert_ids, routing_weights
