@@ -204,6 +204,8 @@ def units_from_grouped_bundle(bundle, context: str) -> list:
         if int(has_init[e]) != 0:
             # ``init_all[e]`` is stored in permuted column order (tessera#729);
             # invert ``perm_e`` so original-order repacking sees each column's state.
+            # ``GroupedWindowGemmBundle`` does not retain the exact row index, so
+            # ``row_offset = 1`` acts as the nonzero start-state flag read at repack.
             init_orig = torch.empty((cols,), dtype=torch.int32, device=bundle.init_all.device)
             init_orig[perm_e.long()] = bundle.init_all[e].to(torch.int32)
             row_offset = 1

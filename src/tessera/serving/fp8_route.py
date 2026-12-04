@@ -458,8 +458,12 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
             layer.register_buffer("scale_b",
                                   prepared.row_scale().view(1, layer.tessera_rows).contiguous(),
                                   persistent=False)
-            if not two_term and prepared.lane != LANE_RDNA_REGDIRECT:
-                native_ops.require_native_fp8_quant(f"{prefix}: the Tessera FP8 route's A side")
+            if not two_term:
+                if prepared.lane == LANE_RDNA_REGDIRECT:
+                    native_ops._require_platform_backs(
+                        "TESSERA_E4M3_K1", f"{prefix}: the Tessera FP8 route's A side")
+                else:
+                    native_ops.require_native_fp8_quant(f"{prefix}: the Tessera FP8 route's A side")
             del layer.wire_bytes
             # The dispatch is ONE graph for every M and both residencies, and
             # the op it contains is a property of this module: declare it here

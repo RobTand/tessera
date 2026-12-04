@@ -511,9 +511,20 @@ class _RankLocalPackedIntake:
             from . import rdna_target as rd_target
 
             if rd_target.is_rdna_device(device):
+                from ..rdna_regdirect_launch import (
+                    RDNA_REGDIRECT_BF16_MODULE_PREFIX, RDNA_REGDIRECT_E4M3_MODULE_PREFIX,
+                )
+
                 if _piece_major_requested():
                     raise ValueError(
                         f"{self.target}: {ENV_PIECE_MAJOR} is not supported with RDNA register-direct"
+                    )
+                expected_lib = (RDNA_REGDIRECT_BF16_MODULE_PREFIX if self.routed_family == "value"
+                                else RDNA_REGDIRECT_E4M3_MODULE_PREFIX)
+                if self.native_library is not None and self.native_library != expected_lib:
+                    raise ValueError(
+                        f"{self.target}: RDNA register-direct requires native_library {expected_lib!r} "
+                        f"(or unpinned), got {self.native_library!r}"
                     )
                 rd_target.require_rdna_device(device, self.target)
                 self._piece_major = False
@@ -710,19 +721,13 @@ def _require_regdirect_device(device, prefix):
 
     if backend(torch) == "hip":
         if device is None:
-            target = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else None
-            if target is None:
-                try:
-                    token = probed_platform_token(0, torch)
-                except (RuntimeError, AssertionError, ValueError) as exc:
-                    allowed = ", ".join(sorted(RDNA_REGDIRECT_PLATFORMS))
-                    raise ValueError(f"{prefix}: {FP8_T2} requires ROCm {{{allowed}}}, got {device}") from exc
-                if token not in RDNA_REGDIRECT_PLATFORMS:
-                    allowed = ", ".join(sorted(RDNA_REGDIRECT_PLATFORMS))
-                    raise ValueError(f"{prefix}: {FP8_T2} requires one of {{{allowed}}}, got {token}")
-                return
-            device = target
-        require_rdna_device(device, f"{prefix}: {FP8_T2}")
+            idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+            device = torch.device("cuda", idx)
+        try:
+            require_rdna_device(device, f"{prefix}: {FP8_T2}")
+        except (RuntimeError, AssertionError) as exc:
+            allowed = ", ".join(sorted(RDNA_REGDIRECT_PLATFORMS))
+            raise ValueError(f"{prefix}: {FP8_T2} requires ROCm {{{allowed}}}, got {device}") from exc
         return
     try:
         token = probed_platform_token(device)
@@ -748,12 +753,12 @@ def _require_rdna_routed_t2_stack(hidden, intermediate, classes, tp_size):
             raise GrammarError("register-direct gate and up must share one rate schedule")
         for group, cols in (("w13", hidden), ("w2", intermediate)):
             rung = int(span["q256"][group][0])
-            schedule = bresenham_rate_schedule(Fraction(rung, 256), cols, cap=8)
+            schedule = bresenham_rate_schedule(Fraction(rung, 256), cols, cap=None)
             for start in range(0, cols, 16):
                 r0 = schedule[start]
                 if not 1 <= r0 <= 8 or any(r != r0 for r in schedule[start:start + 16]):
                     raise GrammarError(
-                        f"RDNA register-direct {group} q256={rung}: rate changes inside a 16-column group"
+                        f"RDNA register-direct {group} q256={rung}: rate outside 1..8 or changes inside a 16-column group"
                     )
 
 

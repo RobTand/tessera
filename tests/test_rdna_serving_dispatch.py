@@ -53,9 +53,8 @@ def _make_channel_unit(rows=64, cols=64, *, family="value", rates=None, window_b
     rep = _pack_rep(codes, rates, device)
     state_count = 1 << window_bits
     if family == "value":
-        grid = grid_for_name("BF16")
-        w_codes = torch.randint(0, len(grid.values), (state_count,), generator=gen, dtype=torch.int32)
-        table = window_table_values(w_codes, grid).to(device=device, dtype=torch.bfloat16).contiguous()
+        # Bounded finite BF16 table values so gate*up SwiGLU never overflows FP32 to NaN/Inf.
+        table = (torch.randn((state_count,), generator=gen, dtype=torch.bfloat16) * 0.25).to(device=device).contiguous()
         codes_of_state = None
         native = None
     else:
@@ -569,6 +568,9 @@ def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_tp2_and_fra
     bad_frac = [{"start": 0, "end": 2, "q256": {"w13": [896, 896], "w2": [1024]}}]
     with pytest.raises(GrammarError, match="16-column group"):
         moe_route._require_rdna_routed_t2_stack(64, 64, bad_frac, 1)
+    bad_hi = [{"start": 0, "end": 2, "q256": {"w13": [2304, 2304], "w2": [1024]}}]
+    with pytest.raises(GrammarError, match="1\\.\\.8"):
+        moe_route._require_rdna_routed_t2_stack(64, 64, bad_hi, 1)
 
 
 def test_rdna_quant_loader_uses_disjoint_declared_prefixes_and_refuses_unknown(monkeypatch, tmp_path):
@@ -603,6 +605,330 @@ def test_rdna_quant_loader_uses_disjoint_declared_prefixes_and_refuses_unknown(m
         rdna_quant._load.cache_clear()
 
 
+def _install_fake_vllm(monkeypatch):
+    import sys
+    import types
+
+    class _FakeBase:
+        def __init__(self, *args, **kwargs):
+            if args:
+                self.moe = args[0]
+
+    linear_mod = types.ModuleType("vllm.model_executor.layers.linear")
+    linear_mod.LinearMethodBase = _FakeBase
+    param_mod = types.ModuleType("vllm.model_executor.parameter")
+    param_mod.BasevLLMParameter = _FakeBase
+    base_mod = types.ModuleType("vllm.model_executor.layers.fused_moe.fused_moe_method_base")
+    base_mod.FusedMoEMethodBase = _FakeBase
+    cfg_mod = types.ModuleType("vllm.model_executor.layers.fused_moe.config")
+    cfg_mod.FusedMoEQuantConfig = SimpleNamespace(make=lambda **kw: SimpleNamespace(**kw))
+    utils_mod = types.ModuleType("vllm.model_executor.utils")
+    utils_mod.set_weight_attrs = lambda p, attrs: [setattr(p, k, v) for k, v in attrs.items()]
+    for name, mod in (
+        ("vllm", types.ModuleType("vllm")),
+        ("vllm.model_executor", types.ModuleType("vllm.model_executor")),
+        ("vllm.model_executor.parameter", param_mod),
+        ("vllm.model_executor.layers", types.ModuleType("vllm.model_executor.layers")),
+        ("vllm.model_executor.layers.linear", linear_mod),
+        ("vllm.model_executor.layers.fused_moe", types.ModuleType("vllm.model_executor.layers.fused_moe")),
+        ("vllm.model_executor.layers.fused_moe.fused_moe_method_base", base_mod),
+        ("vllm.model_executor.layers.fused_moe.config", cfg_mod),
+        ("vllm.model_executor.utils", utils_mod),
+    ):
+        if name in ("vllm", "vllm.model_executor", "vllm.model_executor.layers",
+                    "vllm.model_executor.layers.fused_moe"):
+            mod.__path__ = []
+        monkeypatch.setitem(sys.modules, name, mod)
+
+
+def test_route_level_rdna_dense_branches_and_platform_backs_guards(monkeypatch):
+    from tessera.rdna_regdirect_launch import (
+        LANE_RDNA_REGDIRECT, RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR,
+    )
+    from tessera.serving import (
+        bf16_route, fp8_route, native_ops, native_window, nvfp4_route, rdna_a4_dispatch, rdna_target,
+    )
+    from tessera.serving.ext import NativeKernelUnavailableError
+    from tessera.serving.scheme import ROUTES, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
+    from tessera.serving.sharding import plan_shard
+
+    _install_fake_vllm(monkeypatch)
+
+    # 1. fp8_route: RDNA dense still enforces _require_platform_backs before skipping vLLM ABI probe.
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    monkeypatch.setattr(native_ops, "_platform_token", lambda: "gfx1201")
+    monkeypatch.setattr(native_ops, "_backend", lambda: "hip")
+    monkeypatch.setattr(native_ops, "require_native_fp8_quant",
+                        lambda ctx: pytest.fail("must not probe vLLM CUDA FP8 ABI on RDNA"))
+    monkeypatch.setattr(native_ops, "require_native_fp4_quant",
+                        lambda ctx: pytest.fail("must not probe vLLM CUDA FP4 ABI on RDNA"))
+    monkeypatch.setattr(fp8_route, "parse_compact_blob_for_scheme", lambda *a, **k: [("q", SimpleNamespace())])
+    monkeypatch.setattr(fp8_route, "validate_tessera_scheme", lambda s, p: s)
+    monkeypatch.setattr(bf16_route, "validate_tessera_scheme", lambda s, p: s)
+    monkeypatch.setattr(nvfp4_route, "validate_tessera_scheme", lambda s, p: s)
+
+    seen_calls = []
+
+    class _FakeRdnaDense:
+        def __init__(self, pair):
+            self.lane = LANE_RDNA_REGDIRECT
+            self.lane_reason = None
+            self.launch_pair = pair
+            self.symbol, self.decoder = pair
+            self.role_names = ("q",)
+            self.decoded = None
+
+        def row_scale(self):
+            return torch.ones(8, dtype=torch.float32)
+
+        def apply(self, x):
+            seen_calls.append(("apply", tuple(x.shape), x.dtype, x.is_contiguous()))
+            return torch.full((x.shape[0], 8), 2.0, dtype=torch.bfloat16)
+
+    fake_fp8 = _FakeRdnaDense(RDNA_DENSE_FP8_PAIR)
+    monkeypatch.setattr(fp8_route, "prepare_dense_native_module", lambda *a, **k: fake_fp8)
+
+    fp8_act = ROUTES[TESSERA_FP8]["activation_contract"]
+    bf16_act = ROUTES[TESSERA_BF16]["activation_contract"]
+    nvfp4_act = ROUTES[TESSERA_NVFP4]["activation_contract"]
+
+    fp8_method = fp8_route.build_tessera_fp8_method(
+        {"family": TESSERA_FP8, "structure": "dense", "activation_contract": fp8_act,
+         "columns": 16, "wire_bytes": 16}, "layer.fp8", "resident"
+    )
+    layer_fp8 = torch.nn.Module()
+    layer_fp8.wire_bytes = torch.zeros(16, dtype=torch.uint8)
+    layer_fp8.tessera_rows = 8
+    layer_fp8.tessera_columns = 16
+    layer_fp8.tessera_mode = "resident"
+    layer_fp8.tessera_activation_contract = fp8_act
+    layer_fp8.tessera_shard_plan = plan_shard(
+        "layer.fp8", roles=[("q", 8)], columns=16, out_partitions=[8],
+        in_size=16, tp_rank=0, tp_size=1, input_size=16, output_size=8,
+    )
+    with pytest.raises(NativeKernelUnavailableError, match="unbacked"):
+        fp8_method.process_weights_after_loading(layer_fp8)
+
+    # Once platform backing is admitted, fp8_route completes load without CUDA ABI probe and dispatches apply.
+    backs = []
+    monkeypatch.setattr(native_ops, "_require_platform_backs", lambda fam, ctx: backs.append(fam))
+    fp8_method.process_weights_after_loading(layer_fp8)
+    assert backs == ["TESSERA_E4M3_K1"]
+    assert layer_fp8.tessera_lane == LANE_RDNA_REGDIRECT
+    assert layer_fp8.tessera_decoder == RDNA_DENSE_FP8_PAIR[1]
+    out_fp8 = fp8_method.apply(layer_fp8, torch.ones(3, 16, dtype=torch.bfloat16),
+                               bias=torch.ones(8, dtype=torch.bfloat16))
+    assert out_fp8.shape == (3, 8) and torch.equal(out_fp8, torch.full((3, 8), 3.0, dtype=torch.bfloat16))
+    assert seen_calls[-1] == ("apply", (3, 16), torch.bfloat16, True)
+
+    # 2. bf16_route: apply dispatches to RDNA prepared module with bias.
+    bf16_method = bf16_route.build_tessera_bf16_method(
+        {"family": TESSERA_BF16, "structure": "dense", "activation_contract": bf16_act,
+         "rows": 8, "columns": 16, "wire_bytes": 16}, "layer.bf16", "resident"
+    )
+    layer_bf16 = torch.nn.Module()
+    layer_bf16.tessera_native = _FakeRdnaDense(RDNA_DENSE_BF16_PAIR)
+    layer_bf16.tessera_rows = 8
+    layer_bf16.tessera_columns = 16
+    layer_bf16.tessera_mode = "resident"
+    layer_bf16.tessera_activation_contract = bf16_act
+    out_bf16 = bf16_method.apply(layer_bf16, torch.ones(2, 16, dtype=torch.bfloat16),
+                                 bias=torch.full((8,), 0.5, dtype=torch.bfloat16))
+    assert out_bf16.shape == (2, 8) and torch.equal(out_bf16, torch.full((2, 8), 2.5, dtype=torch.bfloat16))
+
+    # 3. nvfp4_route: enforces _require_platform_backs on RDNA, builds PreparedRdnaA4DenseModule, and applies it.
+    fake_a4 = _FakeRdnaDense(RDNA_DENSE_A4_PAIR)
+
+    def _make_nvfp4_layer():
+        layer = torch.nn.Module()
+        layer.wire_bytes = torch.zeros(16, dtype=torch.uint8)
+        layer.register_parameter("trellis_input_global_scale", torch.nn.Parameter(torch.tensor([1.25]), requires_grad=False))
+        layer.tessera_rows = 8
+        layer.tessera_columns = 16
+        layer.tessera_mode = "resident"
+        layer.tessera_activation_contract = nvfp4_act
+        layer.tessera_shard_plan = plan_shard(
+            "layer.nvfp4", roles=[("q", 8)], columns=16, out_partitions=[8],
+            in_size=16, tp_rank=0, tp_size=1, input_size=16, output_size=8,
+        )
+        return layer
+
+    nvfp4_method = nvfp4_route.build_tessera_nvfp4_method(
+        {"family": TESSERA_NVFP4, "structure": "dense", "activation_contract": nvfp4_act,
+         "rows": 8, "columns": 16, "wire_bytes": 16}, "layer.nvfp4", "resident"
+    )
+    # Restore real _require_platform_backs to prove unbacked gfx1201 refuses inside nvfp4_route.
+    monkeypatch.undo()
+    _install_fake_vllm(monkeypatch)
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    monkeypatch.setattr(native_ops, "_platform_token", lambda: "gfx1201")
+    monkeypatch.setattr(native_ops, "_backend", lambda: "hip")
+    monkeypatch.setattr(native_ops, "require_native_fp4_quant",
+                        lambda ctx: pytest.fail("must not probe vLLM CUDA FP4 ABI on RDNA"))
+    monkeypatch.setattr(nvfp4_route, "parse_compact_blob_for_scheme",
+                        lambda *a, **k: [("q", SimpleNamespace(name="q"))])
+    monkeypatch.setattr("tessera.compact_prep.prepare_window_lut_compact", lambda member, **kw: member)
+    monkeypatch.setattr(rdna_target, "is_rdna_device", lambda device: True)
+    monkeypatch.setattr(rdna_a4_dispatch, "prepare_rdna_a4_dense", lambda *a, **k: fake_a4)
+    with pytest.raises(NativeKernelUnavailableError, match="unbacked"):
+        nvfp4_method.process_weights_after_loading(_make_nvfp4_layer())
+
+    backs_a4 = []
+    monkeypatch.setattr(native_ops, "_require_platform_backs", lambda fam, ctx: backs_a4.append(fam))
+    layer_a4 = _make_nvfp4_layer()
+    nvfp4_method.process_weights_after_loading(layer_a4)
+    assert backs_a4 == ["TESSERA_E2M1_K2"]
+    assert layer_a4.tessera_a4_roles is fake_a4
+    assert (layer_a4.tessera_symbol, layer_a4.tessera_decoder) == RDNA_DENSE_A4_PAIR
+    out_a4 = nvfp4_method.apply(layer_a4, torch.ones(2, 16, dtype=torch.bfloat16))
+    assert out_a4.shape == (2, 8) and torch.equal(out_a4, torch.full((2, 8), 2.0, dtype=torch.bfloat16))
+
+
+def test_route_level_rdna_moe_intake_refusals_and_dispatch_wiring(monkeypatch):
+    from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_E4M3_MODULE_PREFIX
+    from tessera.serving import (
+        backend as backend_mod, flags, moe_route, nvfp4_moe_route,
+        rdna_a4_dispatch, rdna_target, rdna_window_dispatch,
+    )
+
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    monkeypatch.setattr(rdna_target, "is_rdna_device", lambda device: True)
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, ctx="": "gfx1201")
+
+    intake = object.__new__(moe_route._RankLocalPackedIntake)
+    intake.declared = {"expert_ids": [0], "activation_contract": "e4m3_per_token_dynamic"}
+    intake.target = "experts"
+    intake.routed_family = "e4m3"
+    intake.native_library = "tessera_routed_fused_e4m3"
+    intake._has_loaded = False
+    intake._piece_major = True
+    cuda_dev = torch.device("cuda:0")
+
+    flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
+    try:
+        # Explicit piece-major request refuses on RDNA.
+        monkeypatch.setenv(moe_route.ENV_PIECE_MAJOR, "1")
+        with pytest.raises(ValueError, match="not supported with RDNA"):
+            intake.load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cuda:0")
+
+        # Mismatched CUDA native_library pin refuses on RDNA instead of being silently ignored.
+        monkeypatch.delenv(moe_route.ENV_PIECE_MAJOR)
+        flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
+        with pytest.raises(ValueError, match="native_library"):
+            intake.load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cuda:0")
+
+        # Matching RDNA native_library pin (or None) clears _piece_major and proceeds to unit unpack.
+        intake.native_library = RDNA_REGDIRECT_E4M3_MODULE_PREFIX
+        intake.declared["groups"] = {"w13": {}}
+        intake.plans = {"w13": SimpleNamespace()}
+        intake._scratch = {}
+        recorded = []
+        intake.axis = {"w13": SimpleNamespace(put=lambda name, exp, unit: recorded.append((name, exp)))}
+        monkeypatch.setattr(moe_route, "expert_role_declarations", lambda group, expert: [SimpleNamespace()])
+        monkeypatch.setattr(moe_route, "_compact_expert_units", lambda *a, **k: ("gate_proj", SimpleNamespace(rep=None)))
+        intake.load("w13", 0, 0, torch.zeros(4, dtype=torch.uint8), device="cuda:0")
+        assert intake._piece_major is False
+        assert intake._has_loaded is True
+        assert recorded == [("gate_proj", 0)]
+    finally:
+        flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
+
+    # Exercise moe_route and nvfp4_moe_route process_weights_after_loading RDNA branches.
+    _install_fake_vllm(monkeypatch)
+    monkeypatch.setattr(backend_mod, "require_platform_backs", lambda *a, **k: None)
+
+    moe_cfg = SimpleNamespace(
+        has_bias=False, is_act_and_mul=True, experts_per_token=2, num_experts=1,
+        moe_parallel_config=SimpleNamespace(tp_size=1, tp_rank=0, ep_size=1, ep_rank=0),
+    )
+    fake_layer = torch.nn.Module()
+    fake_layer.moe_config = moe_cfg
+    fake_layer.activation = "silu"
+
+    # moe_route process_weights_after_loading -> ResidentRdnaWindowMoE on RDNA.
+    monkeypatch.setattr(moe_route, "validate_tessera_moe_scheme", lambda s, p: {
+        "family": "TESSERA_BF16", "activation_contract": "bf16_unquantized", "structure": "routed_moe",
+        "experts": 1, "expert_ids": [0], "native_library": None,
+        "groups": {"w13": {"wire_stride": 8}, "w2": {"wire_stride": 8}},
+        "expert_classes": [{"start": 0, "end": 1, "q256": {"w13": [1024, 1024], "w2": [1024]}}],
+    })
+    monkeypatch.setattr(moe_route, "require_activation_execution", lambda *a, **k: None)
+    monkeypatch.setattr(moe_route, "_bind_module_prefix", lambda *a, **k: None)
+    moe_method = moe_route.build_tessera_moe_method({}, "model.layers.0.mlp.experts", "resident", fake_layer)
+    sentinel_win = SimpleNamespace(
+        launch_pair=("tessera::rdna_regdirect_routed_bf16", "native_rdna_regdirect_routed_bf16"),
+        device=torch.device("cpu"),
+    )
+    seen_win = []
+    monkeypatch.setattr(rdna_window_dispatch, "prepare_rdna_window_moe_from_packed",
+                        lambda packed, **kw: seen_win.append((packed, kw)) or sentinel_win)
+    moe_method._research_phase = "loading"
+    moe_method._w13_len = torch.zeros(1, 2, dtype=torch.long)
+    moe_method._w2_len = torch.zeros(1, dtype=torch.long)
+    fake_layer.w13_wire = torch.empty(0, dtype=torch.uint8)
+    fake_layer.w2_wire = torch.empty(0, dtype=torch.uint8)
+    fake_packed = SimpleNamespace(device=cuda_dev, family="value")
+    moe_method._rank_local_intake = SimpleNamespace(finish=lambda *a: fake_packed)
+    moe_method.process_weights_after_loading(fake_layer)
+    assert moe_method._native is sentinel_win and moe_method._packed is sentinel_win
+    assert fake_layer.tessera_decoder == "native_rdna_regdirect_routed_bf16"
+    assert len(seen_win) == 1 and seen_win[0][1]["two_term"] is False and callable(seen_win[0][1]["warm"])
+
+    # nvfp4_moe_route process_weights_after_loading -> ResidentRdnaA4MoE (T1) and refusal (T2).
+    from tessera.serving.scheme import ROUTES, TESSERA_NVFP4
+    nvfp4_act = ROUTES[TESSERA_NVFP4]["activation_contract"]
+    monkeypatch.setattr(nvfp4_moe_route, "validate_tessera_moe_scheme", lambda s, p: {
+        "family": "TESSERA_NVFP4", "activation_contract": s["activation_contract"], "structure": "routed_moe",
+        "experts": 1, "expert_ids": [0], "native_library": None, "hidden_size": 64, "intermediate_size": 64,
+        "groups": {"w13": {"wire_stride": 8, "rows": 128, "cols": 64},
+                   "w2": {"wire_stride": 8, "rows": 64, "cols": 64}},
+        "expert_classes": [{"start": 0, "end": 1, "q256": {"w13": [1024, 1024], "w2": [1024]}}],
+    })
+    monkeypatch.setattr(nvfp4_moe_route, "_bind_module_prefix", lambda *a, **k: None)
+    monkeypatch.setattr(nvfp4_moe_route, "validate_moe_wire_lengths", lambda *a, **k: None)
+    monkeypatch.setattr(nvfp4_moe_route, "_window_bundles",
+                        lambda *a, **k: SimpleNamespace(device=cuda_dev, family="e2m1"))
+    monkeypatch.setattr(nvfp4_moe_route, "_static_input_global", lambda scales, dev: float(scales.reshape(-1)[0]))
+    sentinel_a4 = SimpleNamespace(launch_pair=("tessera::rdna_regdirect_routed_e2m1", "native_rdna_regdirect_routed_e2m1"))
+    seen_a4 = []
+    monkeypatch.setattr(rdna_a4_dispatch, "prepare_rdna_a4_moe_from_packed",
+                        lambda bundles, **kw: seen_a4.append((bundles, kw)) or sentinel_a4)
+    a4_method = nvfp4_moe_route.build_tessera_nvfp4_moe_method(
+        {"activation_contract": nvfp4_act}, "model.layers.0.mlp.experts", "resident", fake_layer,
+    )
+    a4_layer = torch.nn.Module()
+    a4_layer.activation = "silu"
+    a4_layer.w13_wire = torch.empty(0, dtype=torch.uint8)
+    a4_layer.w2_wire = torch.empty(0, dtype=torch.uint8)
+    a4_layer.w13_input_global_scale = torch.tensor([[1.25, 1.25]], dtype=torch.float32)
+    a4_layer.w2_input_global_scale = torch.tensor([0.75], dtype=torch.float32)
+    a4_method._intake = SimpleNamespace(release=lambda: None)
+    a4_method._axes = {}
+    a4_method._tiles = {}
+    a4_method._w13_len = torch.full((1, 2), 8, dtype=torch.long)
+    a4_method._w2_len = torch.full((1,), 8, dtype=torch.long)
+    a4_method._input_global = {
+        "w13": a4_layer.w13_input_global_scale,
+        "w2": a4_layer.w2_input_global_scale,
+    }
+    a4_method._decode_device = lambda: cuda_dev
+    a4_method.process_weights_after_loading(a4_layer)
+    assert a4_layer.tessera_routed_fused is sentinel_a4
+    assert len(seen_a4) == 1 and seen_a4[0][1]["gs13"] == 1.25 and seen_a4[0][1]["gs2"] == 0.75
+
+    # Two-term W4A4 routed experts must fail closed on RDNA.
+    a4_t2_method = nvfp4_moe_route.build_tessera_nvfp4_moe_method(
+        {"activation_contract": "e2m1_group16_ue4m3_dynamic_t2"}, "model.layers.0.mlp.experts", "resident", fake_layer,
+    )
+    a4_t2_method._intake = SimpleNamespace(release=lambda: None)
+    a4_t2_method._axes = {}
+    a4_t2_method._w13_len = torch.full((1, 2), 8, dtype=torch.long)
+    a4_t2_method._w2_len = torch.full((1,), 8, dtype=torch.long)
+    a4_t2_method._input_global = {}
+    with pytest.raises(ValueError, match="two-term W4A4 routed experts are not supported on RDNA"):
+        a4_t2_method.process_weights_after_loading(SimpleNamespace(activation="silu"))
+
+
 # --------------------------------------------------------------------------
 # Live gfx1201 / gfx1151 silicon end-to-end verification
 # --------------------------------------------------------------------------
@@ -632,6 +958,7 @@ def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
         x = x_full[:m].contiguous()
         got = mod_bf16.apply(x)
         want = torch.cat([rdna_regdirect_bf16.dense(x, s0), rdna_regdirect_bf16.dense(x, s1)], dim=1)
+        assert torch.isfinite(got).all()
         assert torch.equal(got, want)
 
     # 2. W4A8 (TESSERA_FP8) T1 and T2 multi-role fused modules via rdna_quant
@@ -655,12 +982,14 @@ def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
                 rdna_regdirect.forward(e0.wire, e0.tables, e0.scales, xq, a_s),
                 rdna_regdirect.forward(e1.wire, e1.tables, e1.scales, xq, a_s),
             ], dim=1)
+            assert torch.isfinite(got_t1).all()
             assert torch.equal(got_t1, want_t1)
             xh, sh, xl, sl = rdna_quant.e4m3_per_row_unfloored_t2(x)
             want_t2 = torch.cat([
                 rdna_regdirect.forward(e0.wire, e0.tables, e0.scales, xh, sh, x_lo=xl, a_scale_lo=sl),
                 rdna_regdirect.forward(e1.wire, e1.tables, e1.scales, xh, sh, x_lo=xl, a_scale_lo=sl),
             ], dim=1)
+            assert torch.isfinite(got_t2).all()
             assert torch.equal(got_t2, want_t2)
 
     # 3. W4A4 (TESSERA_NVFP4) T1 multi-role fused module via rdna_quant + rdna_regdirect_a4
@@ -681,6 +1010,7 @@ def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
                 rdna_regdirect_a4.dense(w0, ac, asc, input_global=1.25),
                 rdna_regdirect_a4.dense(w1, ac, asc, input_global=1.25),
             ], dim=1)
+            assert torch.isfinite(got_a4).all()
             assert torch.equal(got_a4, want_a4)
 
 
@@ -766,4 +1096,5 @@ def test_live_rdna_routed_moe_all_families_match_reference():
                         owner.w13, ac, asc, rt, input_global=1.25, output_global=0.75, limit=limit)
                     want = rdna_regdirect_a4.routed_down_sum(
                         owner.w2, hc, hsc, rt, input_global=0.75, shared=sh)
+                assert torch.isfinite(got).all(), (family, two_term, on_input, m)
                 assert torch.equal(got, want), (family, two_term, on_input, m)

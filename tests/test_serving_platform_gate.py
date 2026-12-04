@@ -457,15 +457,13 @@ def test_the_sixteen_bit_expectation_survives_on_the_same_platform(platform):
 
 
 def test_an_unattested_hopper_platform_uses_native_e4m3():
-    from tessera.e4m3_operands import decoder_matches_platform
+    from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS
     from tessera.serving import fp8_gemv, scheme
 
     all_platforms = fp8_gemv.census_expected(compiled=False)
     assert fp8_gemv.census_expected(compiled=False, platform="sm_90") == {
-        regime: {pair for pair in pairs if decoder_matches_platform(pair[1], "sm_90")}
+        regime: pairs - {scheme.DENSE_WINDOW_FP8_F16} - set(RDNA_REGDIRECT_PAIRS)
         for regime, pairs in all_platforms.items()}
-    for pairs in fp8_gemv.census_expected(compiled=False, platform="sm_90").values():
-        assert scheme.DENSE_WINDOW_FP8_F16 not in pairs
 
 
 # --------------------------------------------------------------------------

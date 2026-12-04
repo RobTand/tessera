@@ -229,8 +229,12 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             from . import rdna_target as rd_target
 
             on_rdna = rd_target.is_rdna_device(device)
-            if not two_term and not on_rdna:
-                native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
+            if not two_term:
+                if on_rdna:
+                    native_ops._require_platform_backs(
+                        "TESSERA_E2M1_K2", f"{prefix}: the Tessera NVFP4 route's A side")
+                else:
+                    native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
 
             def local_units():
                 for name, member in members:

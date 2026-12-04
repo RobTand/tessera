@@ -114,13 +114,9 @@ def _rdna_routed_e2m1(
     rt = rdna_regdirect_a4.route(expert_ids, rw_eff, experts)
     ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x_in, float(gs13))
     lim = None if float(swiglu_limit) == inf else float(swiglu_limit)
-    if int(inter) % 16 == 0:
-        hc, hsc = rdna_regdirect_a4.routed_gate_up_quant(
-            w13, ac, asc, rt, input_global=float(gs13), output_global=float(gs2), limit=lim,
-        )
-    else:
-        h = rdna_regdirect_a4.routed_gate_up(w13, ac, asc, rt, input_global=float(gs13), limit=lim)
-        hc, hsc = rdna_quant.e2m1_group16_ue4m3_static(h, float(gs2))
+    hc, hsc = rdna_regdirect_a4.routed_gate_up_quant(
+        w13, ac, asc, rt, input_global=float(gs13), output_global=float(gs2), limit=lim,
+    )
     return rdna_regdirect_a4.routed_down_sum(w2, hc, hsc, rt, input_global=float(gs2), shared=shared)
 
 
