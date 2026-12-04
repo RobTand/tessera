@@ -244,6 +244,9 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     using tessera::rdna::hip_max_x_blocks;
     using tessera::rdna::reducer_grid_x;
     using tessera::rdna::sum_routes_grid_x;
+    using tessera::rdna::sum_routes_blocks;
+    using tessera::rdna::sum_routes_chunks;
+    using tessera::rdna::sum_routes_vec_width;
     using tessera::rdna::valid_producer_grid;
     static_assert(hip_max_x_blocks(0) == 0u);
     static_assert(hip_max_x_blocks(128) == 33'554'431u);
@@ -267,6 +270,14 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     static_assert(sum_routes_grid_x(33'554'431LL * 128) == 33'554'431u);
     static_assert(sum_routes_grid_x(33'554'431LL * 128 + 1) == 33'554'431u);
     static_assert(sum_routes_grid_x(std::numeric_limits<int64_t>::max()) == 33'554'431u);
+    static_assert(sum_routes_vec_width(2048, 0, 0, 0) == 8 && sum_routes_vec_width(2048, 16, 16, 16) == 8);
+    static_assert(sum_routes_vec_width(2048, 8, 0, 0) == 4 && sum_routes_vec_width(12, 0, 0, 0) == 4);
+    static_assert(sum_routes_vec_width(2048, 4, 0, 0) == 1 && sum_routes_vec_width(7, 0, 0, 0) == 1);
+    static_assert(sum_routes_vec_width(2052, 0, 0, 0) == 4);
+    static_assert(sum_routes_chunks(0, 1) == 0u && sum_routes_chunks(1, 1) == 1u && sum_routes_chunks(128, 1) == 1u);
+    static_assert(sum_routes_chunks(129, 1) == 2u && sum_routes_chunks(1024, 8) == 1u && sum_routes_chunks(1032, 8) == 2u);
+    static_assert(sum_routes_blocks(0, 8, 1) == 0u && sum_routes_blocks(32, 1024, 8) == 32u);
+    static_assert(sum_routes_blocks(INT32_MAX, 2048, 1) == 33'554'431u);
     static_assert(valid_producer_grid(1u, 1) && valid_producer_grid(33'554'431u, 32));
     static_assert(!valid_producer_grid(0u, 1) && !valid_producer_grid(33'554'432u, 1));
     static_assert(!valid_producer_grid(1u, 0) && !valid_producer_grid(1u, 3) && !valid_producer_grid(1u, 64));
@@ -1060,29 +1071,9 @@ static void fp8_products() {
     equal("isolated OCP E4M3FN A x W", out.read(), want);
 }
 
-static void sums() {
-    const std::vector<uint16_t> routed{bf16(1.f), bf16(16777216.f), bf16(1.f/256), bf16(1.f), 0, bf16(-16777216.f)};
-    Buffer<uint16_t> r(routed), s({bf16(-1.f), bf16(2.f)}), o({0xdead, 0xdead});
-    check(sum_routes(r.ptr, nullptr, o.ptr, 1, 3, 2, nullptr));
-    equal("token_sum", o.read(), {bf16(1.f), bf16(0.f)});
-    check(sum_routes(r.ptr, s.ptr, o.ptr, 1, 3, 2, nullptr));
-    equal("token_sum_shared", o.read(), {bf16(0.f), bf16(2.f)});
-    // Invariant check (already grid-stride on master): verify sum_kernel covers every element when clamped to 1 block.
-    constexpr int stride_tokens = 3, stride_top = 2, stride_width = 130;
-    std::vector<uint16_t> sr(stride_tokens * stride_top * stride_width), want(stride_tokens * stride_width);
-    for (int t = 0; t < stride_tokens; ++t) for (int c = 0; c < stride_width; ++c) {
-        float a = float((t * 17 + c) % 13 - 6) * 0.25f, b = float((t * 7 + c * 3) % 11 - 5) * 0.5f;
-        sr[(t * stride_top + 0) * stride_width + c] = bf16(a);
-        sr[(t * stride_top + 1) * stride_width + c] = bf16(b);
-        want[t * stride_width + c] = bf16(a + b);
-    }
-    Buffer<uint16_t> dsr(sr), dso(std::vector<uint16_t>(want.size(), 0xdead));
-    hipLaunchKernelGGL(sum_kernel, dim3(1), dim3(128), 0, nullptr,
-                       dsr.ptr, static_cast<const uint16_t*>(nullptr), dso.ptr,
-                       int64_t(want.size()), stride_top, stride_width);
-    check(hipGetLastError());
-    equal("token_sum_grid_stride", dso.read(), want);
-}
+#include "rdna_sum_routes_cases.hpp"
+
+static void sums() { sum_cases::all(); }
 
 static void refuse_grid_overflow() {
     // Tiny valid DUMP buffers so an unguarded ROCm 7.1 wrapped launch (33,554,433 * 128 == 128 mod 2^32)

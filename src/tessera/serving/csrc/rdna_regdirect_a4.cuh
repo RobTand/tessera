@@ -20,7 +20,6 @@ using tessera::rdna::plan_splits;
 using tessera::rdna::reducer_chunks;
 using tessera::rdna::reducer_grid_x;
 using tessera::rdna::reducer_vec_width;
-using tessera::rdna::sum_routes_grid_x;
 using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;
 using tessera::rdna::work_range;
