@@ -398,14 +398,22 @@ _CENSUS_EVIDENCE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tm
 _WEIGHT_MANIFEST = "weight_content_manifest.json"
 _LOAD_CONFIG_NAMES = ("config.json", "tokenizer_config.json", "generation_config.json",
                       "processor_config.json", "preprocessor_config.json")
-_HASH_METADATA = {"quant_config.json", _WEIGHT_MANIFEST}
+_CONFIG_MAX_BYTES = 16 << 20
+_MANIFEST_MAX_BYTES = 128 << 20
+_HASH_METADATA = dict.fromkeys(("quant_config.json", _WEIGHT_MANIFEST), _MANIFEST_MAX_BYTES)
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _CENSUS_LOAD_LOCATION = "Set TESSERA_CENSUS_LOAD_VIEW_DIR to a protected writable directory, or mount the checkpoint read-only."
 
 
+def _read_checkpoint_metadata(fh, name, size, limit):
+    if size > limit or len(raw := fh.read(limit + 1)) > limit:
+        raise ValueError(f"{name} exceeds {limit >> 20} MiB")
+    return raw
+
+
 def checkpoint_sidecar_bytes(checkpoint):
-    def read(name, *, missing_ok):
+    def read(name, limit, *, missing_ok):
         try:
             fd = os.open(os.path.join(checkpoint, name), _READ_FLAGS)
         except FileNotFoundError:
@@ -413,12 +421,14 @@ def checkpoint_sidecar_bytes(checkpoint):
                 return None
             raise
         with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"checkpoint sidecar must be a regular file: {name}")
-            return fh.read()
+            return _read_checkpoint_metadata(fh, name, info.st_size, limit)
 
     config, manifest = CHECKPOINT_SIDECAR_NAMES
-    return {config: read(config, missing_ok=False), manifest: read(manifest, missing_ok=True)}
+    return {config: read(config, _CONFIG_MAX_BYTES, missing_ok=False),
+            manifest: read(manifest, _MANIFEST_MAX_BYTES, missing_ok=True)}
 
 
 def checkpoint_sidecar_digests(data):
@@ -485,7 +495,7 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None, load_configs=()):
                 raise ValueError(f"incomplete shipcard publication: {rel}")
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
             top_level_file = not prefix and (
-                name in {"quant_config.json", _WEIGHT_MANIFEST} or name.endswith(_WEIGHT_SUFFIXES)
+                name in _HASH_METADATA or name.endswith(_WEIGHT_SUFFIXES)
             )
             if stat.S_ISDIR(st.st_mode) and not top_level_file:
                 if stage is not None:
@@ -516,11 +526,9 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None, load_configs=()):
                             raise ValueError(f"checkpoint file changed while copying: {rel}")
                         continue
                     digest = hashlib.sha256()
-                    if rel in load_configs or rel in _HASH_METADATA:
-                        limit = 16 * 1024 * 1024
-                        metadata[rel] = fh.read(limit + 1) if rel in load_configs else fh.read()
-                        if rel in load_configs and len(metadata[rel]) > limit:
-                            raise ValueError(f"checkpoint config exceeds 16 MiB: {rel}")
+                    limit = _CONFIG_MAX_BYTES if rel in load_configs else _HASH_METADATA.get(rel)
+                    if limit is not None:
+                        metadata[rel] = _read_checkpoint_metadata(fh, rel, st.st_size, limit)
                         digest.update(metadata[rel])
                     else:
                         for block in iter(lambda: fh.read(8 * 1024 * 1024), b""):
