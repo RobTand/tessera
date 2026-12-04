@@ -10,6 +10,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _rdna_sum_routes_isa import sum_routes_failures
+from rdna_route_isa import route_kernel_failures
 
 
 def audit(text, target):
@@ -53,6 +54,7 @@ def audit(text, target):
     if variants != expected:
         errors.append(f"missing or unexpected variants: {variants ^ expected}")
     errors += sum_routes_failures(text, target)
+    errors += route_kernel_failures(text)
     if errors:
         raise ValueError("\n".join(errors))
 

@@ -396,6 +396,167 @@ def test_route_pack_graph_replays_new_ids(routes):
                    if bm in index.prefixes)
 
 
+def test_topk_route_builds_tables_with_one_native_launch_on_rocm(monkeypatch):
+    from tessera import rdna_regdirect as rd
+
+    _rdna_route_checks.topk_native_wiring(rd, monkeypatch, {8, 16})
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+def test_topk_route_pack_matches_reference():
+    from tessera import rdna_regdirect as rd
+
+    _rdna_route_checks.topk_matches_reference(rd)
+
+
+@pytest.mark.skipif(not torch.version.hip or not torch.cuda.is_available(), reason="requires a ROCm device")
+@pytest.mark.parametrize("tokens", [3, 32])
+def test_topk_route_graph_replays_new_logits(tokens):
+    from tessera import rdna_regdirect as rd
+    from tessera.routed_class_dispatch import _rdna_topk_route_planes
+
+    if rd.rdna_quant.probed_platform_token(0, torch) not in rd.rdna_quant.SUPPORTED_RDNA_ARCHS:
+        pytest.skip("requires gfx1151 or gfx1201")
+    logits = torch.zeros(tokens, 32, device="cuda", dtype=torch.bfloat16)
+    bias = torch.linspace(-.25, .25, 32, device="cuda")
+    rd.topk_route(logits, top_k=4, bias=bias, routed_scaling_factor=2.5)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        index = rd.topk_route(logits, top_k=4, bias=bias, routed_scaling_factor=2.5)
+    rng = torch.Generator().manual_seed(tokens)
+    for _ in range(3):
+        logits.copy_(torch.randn(logits.shape, generator=rng))
+        graph.replay()
+        want = _rdna_topk_route_planes(logits, top_k=4, bias=bias, routed_scaling_factor=2.5)
+        assert torch.equal(index.offsets, want[0]) and torch.equal(index.flat_sorted, want[1])
+        assert torch.equal(index.rw_sorted.view(torch.int32), want[2].view(torch.int32))
+        assert all(torch.equal(index.superblocks(bm), want[3][r]) for r, bm in enumerate((8, 16, 32, 64))
+                   if bm in index.prefixes)
+
+
+def _naive_topk(logits, top_k, scoring_func="sigmoid", renormalize=True, routed_scaling_factor=1., bias=None):
+    """Per-token oracle: rank experts by (is a number, score, -expert), as Python compares tuples."""
+    ids, weights = [], []
+    for row in logits.float():
+        if scoring_func == "softmax":
+            ex = torch.exp(row - row.max())
+            lanes = [torch.tensor(0.)] * 32
+            for e, value in enumerate(ex):
+                lanes[e % 32] = lanes[e % 32] + value
+            for d in (16, 8, 4, 2, 1):
+                lanes = [lanes[lane] + lanes[lane ^ d] for lane in range(32)]
+            score = ex / lanes[0]
+        else:
+            score = 1 / (1 + torch.exp(-row))
+        select = score if bias is None else score + bias
+        rank = sorted(range(row.numel()), reverse=True, key=lambda e: (
+            not select[e].isnan(), 0. if select[e].isnan() else float(select[e]), -e))[:top_k]
+        chosen = score[rank]
+        if renormalize:
+            total = torch.tensor(0.)
+            for value in chosen:
+                total = total + value
+            chosen = chosen / total
+        if routed_scaling_factor != 1:
+            chosen = chosen * torch.tensor(routed_scaling_factor)
+        ids.append(rank)
+        weights.append(chosen)
+    if not ids:
+        return torch.empty(0, top_k, dtype=torch.long), torch.empty(0, top_k)
+    return torch.tensor(ids), torch.stack(weights)
+
+
+def _route_ids(planes):
+    """Undo the sort: the bin and the weight of every flat route."""
+    offsets, flat, rw = planes[:3]
+    bins = torch.repeat_interleave(torch.arange(offsets.numel()), torch.diff(offsets, append=torch.tensor([flat.numel()])))
+    ids, weights = torch.empty_like(bins), torch.empty_like(rw)
+    ids[flat.long()], weights[flat.long()] = bins, rw
+    return ids, weights
+
+
+@pytest.mark.parametrize("scoring_func", ["sigmoid", "softmax"])
+def test_topk_route_planes_match_a_per_token_oracle(scoring_func):
+    from tessera.routed_class_dispatch import _rdna_route_planes, _rdna_topk_route_planes
+
+    rng = torch.Generator().manual_seed(2492)
+    specials = torch.tensor([float("nan"), -float("inf"), float("inf")])
+    checked = 0
+    for experts, top_k in ((1, 1), (5, 5), (33, 8), (64, 16)):
+        raw = torch.randn(9, experts, generator=rng)
+        raw.view(-1)[::3] = raw.view(-1)[::3].round()  # exact ties
+        raw.view(-1)[1::5] = -0.
+        slots = raw.view(-1)[2::7]
+        slots.copy_(specials.repeat(slots.numel())[:slots.numel()])
+        raw[0] = float("nan")  # a token with no number
+        bias = torch.randn(experts, generator=rng) / 8
+        perm = torch.randperm(experts, generator=rng).int()
+        bad = perm.clone()
+        bad[-1] = -1
+        for dtype in (torch.float32, torch.bfloat16, torch.float16):
+            logits = raw.to(dtype)
+            for options in (dict(), dict(renormalize=False, routed_scaling_factor=2.5, bias=bias),
+                            dict(routed_scaling_factor=2.5, bias=bias)):
+                ids, weights = _naive_topk(logits, top_k, scoring_func, **options)
+                for inverse in (None, perm, bad):
+                    got = _rdna_topk_route_planes(logits, top_k=top_k, scoring_func=scoring_func,
+                                                  expert_inverse=inverse, **options)
+                    _rdna_route_checks.same_tables(got, _rdna_route_planes(ids, weights, experts, inverse))
+                    checked += 1
+    assert checked == 108
+
+
+def test_topk_route_planes_select_numbers_then_score_then_lower_expert():
+    from tessera.routed_class_dispatch import _rdna_topk_route_planes
+
+    nan, inf = float("nan"), float("inf")
+    logits = torch.tensor([[0., -0., 1., 1.], [nan, -inf, nan, 0.], [nan, nan, nan, nan]])
+    ids, weights = _route_ids(_rdna_topk_route_planes(logits, top_k=3, renormalize=False))
+    assert ids.reshape(3, 3).tolist() == [[2, 3, 0], [3, 1, 0], [0, 1, 2]]
+    assert weights[3:5].tolist() == [.5, 0.] and weights[6:].isnan().all()
+    # The bias moves the selection, never the weights.
+    flat = torch.zeros(1, 4)
+    bias = torch.tensor([0., .1, 0., .2])
+    for renormalize, scale, weight in ((False, 1., .5), (True, 1., .5), (True, 2.5, 1.25)):
+        ids, weights = _route_ids(_rdna_topk_route_planes(flat, top_k=2, bias=bias, renormalize=renormalize,
+                                                          routed_scaling_factor=scale))
+        assert ids.tolist() == [3, 1] and weights.tolist() == [weight, weight]
+
+
+@pytest.mark.parametrize("experts, options, message", [
+    (4, dict(top_k=0), "top_k"), (4, dict(top_k=5), "top_k"), (32, dict(top_k=17), "top_k"),
+    (4, dict(top_k=True), "top_k"), (4, dict(top_k=2, scoring_func="relu"), "scoring_func"),
+    (4, dict(top_k=2, bias=torch.zeros(4, dtype=torch.float16)), "bias"),
+    (4, dict(top_k=2, bias=torch.zeros(3)), "bias"),
+    (4, dict(top_k=2, expert_inverse=torch.arange(4)), "expert_inverse"),
+])
+def test_topk_route_refuses_by_name(experts, options, message):
+    from tessera import rdna_regdirect as rd
+
+    with pytest.raises(GrammarError, match=message):
+        rd.topk_route(torch.zeros(3, experts), **options)
+    for logits in (torch.zeros(3, 4, dtype=torch.int32), torch.zeros(3, 4, 1), torch.zeros(3, 0)):
+        with pytest.raises(GrammarError, match="router_logits"):
+            rd.topk_route(logits, top_k=1)
+
+
+def test_route_maps_expert_inverse_inside_the_sort():
+    from tessera import rdna_regdirect as rd
+    from tessera.routed_class_dispatch import RDNA_ROUTE_WIDTHS, rdna_route
+
+    ids = torch.tensor([[0, 3], [2, 1], [3, 3]])
+    weights = torch.linspace(-1., 1., 6).reshape(3, 2)
+    inverse = torch.tensor([2, 0, 3, 1], dtype=torch.int32)
+    got = rd.route(ids, weights, 4, expert_inverse=inverse)
+    want = rdna_route(inverse.long()[ids], weights, 4, RDNA_ROUTE_WIDTHS)
+    for name in ("offsets", "flat_sorted", "rw_sorted"):
+        assert torch.equal(getattr(got, name), getattr(want, name)), name
+    with pytest.raises(GrammarError, match="expert_inverse"):
+        rd.route(ids, weights, 4, expert_inverse=torch.tensor([2, 0, 4, 1], dtype=torch.int32))
+    with pytest.raises(GrammarError, match="expert_inverse"):
+        rd.route(ids, weights, 4, expert_inverse=inverse.long())
+
+
 @pytest.mark.parametrize("field", ["x", "a_scale", "w_scale", "routed", "shared"])
 def test_dtype_refusal_precedes_jit(monkeypatch, field):
     from tessera import rdna_regdirect as rd

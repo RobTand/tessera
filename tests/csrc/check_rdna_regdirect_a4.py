@@ -10,6 +10,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from _rdna_sum_routes_isa import sum_routes_failures
+from rdna_route_isa import route_kernel_failures
 
 
 INT_DIV = re.compile(r"\b(?:[vs]_cvt_(?:u32_f(?:32|64)|f(?:32|64)_u32)|v_rcp_f64|"
@@ -70,7 +71,6 @@ def main():
         failures = []
         producers = {}
         reducers = set()
-        route_kernels = []
         print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used,output,kernel", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
             name, metadata = match.groups()
@@ -93,7 +93,6 @@ def main():
                 reducers.add((mode, 2 if mode == "quant" else 1, int(width)))
                 print(f"{mode} reducer {args.target} V={width} VGPRs={regs} SGPRs={scalar_regs} LDS={lds}", flush=True)
             if "17route_pack_kernel" in name:
-                route_kernels.append(name)
                 body = text[text.rindex(name + ":", 0, match.start()):match.start()]
                 if INT_DIV.findall(body) or not re.search(r"\bds_bpermute_b32\b", body):
                     failures.append(f"{name}: integer division or no cross-lane scan")
@@ -178,9 +177,8 @@ def main():
                 failures.append(f"{output} {variant}: dense VGPRs {regs} exceed persistent VGPRs {persistent}")
         if baseline:
             failures.append(f"missing baseline kernels {sorted(baseline)}")
-        if len(route_kernels) != 1:
-            failures.append(f"expected one route_pack kernel, found {route_kernels}")
         failures += sum_routes_failures(text, args.target)
+        failures += route_kernel_failures(text)
         if failures:
             raise ValueError("\n".join(failures))
         if args.baseline:

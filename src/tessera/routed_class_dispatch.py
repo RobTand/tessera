@@ -156,16 +156,23 @@ def _routing_tables(expert_ids: torch.Tensor, routing_weights: torch.Tensor, exp
 
 # Superblock widths of the RDNA route prefix plane, in row order.
 RDNA_ROUTE_WIDTHS = (8, 16, 32, 64)
+# topk_route_pack scoring codes and its largest top_k.
+RDNA_ROUTE_SCORES = {"sigmoid": 0, "softmax": 1}
+RDNA_ROUTE_MAX_TOP_K = 16
 
 
-def _rdna_route_planes(expert_ids, routing_weights, experts):
+def _rdna_route_planes(expert_ids, routing_weights, experts, expert_inverse=None):
     """Return offsets, flat_sorted, rw_sorted, prefixes [4, E + 1], valid and peak.
 
-    Out-of-range IDs count in a sentinel bin, so they never reach scatter_add_.
-    Peak is -1 when an ID is out of range.
+    ``expert_inverse`` [E] maps each expert ID to its storage ID. Out-of-range IDs and storage
+    IDs count in a sentinel bin, so they never reach scatter_add_. Peak is -1 when one occurs.
     """
-    ids = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)
-    index = _routing_tables(ids, routing_weights, experts + 1, ids.device, ())
+    bad = (expert_ids < 0) | (expert_ids >= experts)
+    ids = expert_ids
+    if expert_inverse is not None:
+        ids = expert_inverse.long()[expert_ids.long().clamp(0, experts - 1)]
+        bad |= (ids < 0) | (ids >= experts)
+    index = _routing_tables(ids.masked_fill(bad, experts), routing_weights, experts + 1, ids.device, ())
     offsets = index.offsets[:-1]
     counts = offsets.diff().long()  # int64 keeps ceil(count / 64) exact near INT32_MAX routes.
     valid = offsets[-1] == index.routes
@@ -173,13 +180,89 @@ def _rdna_route_planes(expert_ids, routing_weights, experts):
     return offsets, index.flat_sorted, index.rw_sorted, prefixes, valid, torch.where(valid, counts.max(), -1)
 
 
-def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...], load=None) -> _Routing:
+def _rdna_topk_route_planes(router_logits, *, top_k, scoring_func="sigmoid", renormalize=True,
+                            routed_scaling_factor=1.0, bias=None, expert_inverse=None):
+    """Return the _rdna_route_planes tables of each token's top_k experts, as topk_route_pack does.
+
+    FP32 scores: sigmoid is 1 / (1 + exp(-x)). Softmax is exp(x - max) / sum, where lane l sums
+    experts l, l + 32, ... in order and the 32 lane sums fold by xor 16, 8, 4, 2, 1. Bias is added
+    for selection only. Selection takes a number over NaN, a larger score, then the lower expert
+    (+0 equals -0). The chosen scores sum in rank order for renormalization; then the scale applies.
+    """
+    x = router_logits.float()
+    tokens, experts = x.shape
+    if scoring_func == "softmax":
+        ex = torch.exp(x - x.amax(1, keepdim=True))
+        part = torch.nn.functional.pad(ex, (0, -experts % 32)).reshape(tokens, -1, 32)
+        denom = torch.zeros(tokens, 32, device=x.device)
+        for chunk in part.unbind(1):
+            denom = denom + chunk
+        for d in (16, 8, 4, 2, 1):
+            denom = denom + denom[:, torch.arange(32, device=x.device) ^ d]
+        scores = ex / denom[:, :1]
+    else:
+        scores = 1 / (1 + torch.exp(-x))
+    select = scores if bias is None else scores + bias.float()
+    bits = select.masked_fill(select == 0, 0).view(torch.int32).long() & 0xFFFFFFFF
+    order = torch.where(select.isnan(), 1, torch.where(bits >= 2**31, bits ^ 0xFFFFFFFF, bits | 2**31))
+    key = (order - 2**31) * 2**32 + (2**32 - 1 - torch.arange(experts, device=x.device))
+    ids = key.topk(top_k, 1).indices
+    chosen = scores.gather(1, ids)
+    weights = chosen
+    if renormalize:
+        total = torch.zeros(tokens, device=x.device)
+        for column in chosen.unbind(1):
+            total = total + column
+        weights = chosen / total[:, None]
+    if routed_scaling_factor != 1:
+        weights = weights * torch.tensor(routed_scaling_factor, dtype=torch.float32)
+    return _rdna_route_planes(ids, weights, experts, expert_inverse)
+
+
+def _rdna_inverse(expert_inverse, experts, device):
+    if expert_inverse is not None and (expert_inverse.shape != (experts,) or expert_inverse.dtype != torch.int32
+                                       or expert_inverse.device != device):
+        raise GrammarError(f"expert_inverse must be int32 [{experts}] on the routing device")
+    return None if expert_inverse is None else expert_inverse.contiguous().resolve_neg()
+
+
+def _rdna_routing(x, planes, experts, widths, top_k, checked, message) -> _Routing:
+    """Keep each declared width that the largest live expert needs.
+
+    CPU routes and eager CUDA routes above 16 read the peak once and raise a named GrammarError.
+    Captured and short CUDA routes size widths from the route count, so a captured launch keeps
+    its kernel when the IDs change; they check IDs with _assert_async unless they are ``checked``.
+    """
+    offsets, flat_sorted, rw_sorted, prefixes, valid, peak = planes
+    tokens = int(x.shape[0])
+    capturing = False
+    if x.is_cuda and tokens * top_k > 16:
+        if x.device.type == "cuda":
+            with torch.cuda.device(x.device):
+                capturing = torch.cuda.is_current_stream_capturing()
+        else:
+            capturing = torch.cuda.is_current_stream_capturing()
+    if x.is_cuda and (tokens * top_k <= 16 or capturing):
+        if not checked:
+            torch._assert_async(valid, message)
+        peak = (tokens * top_k + experts - 1) // experts
+    else:
+        peak = int(peak.item())
+        if peak < 0:
+            raise GrammarError(message)
+    planes = dict(zip(RDNA_ROUTE_WIDTHS, prefixes.unbind(0)))
+    kept = {bm: planes[bm] for bm in widths if (peak <= 8 if bm == 8 else bm == 16 or peak > bm // 2)}
+    return _Routing(offsets=offsets, flat_sorted=flat_sorted, rw_sorted=rw_sorted,
+                    prefixes=kept, tokens=tokens, top_k=top_k)
+
+
+def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...], load=None, *,
+               expert_inverse=None) -> _Routing:
     """Sort the routes once and keep each declared width that the largest live expert needs.
 
-    CPU routes and eager CUDA routes above 16 read the peak once and raise a named
-    GrammarError. Captured and short CUDA routes check IDs with _assert_async and size
-    widths from the route count, so a captured launch keeps its kernel when the IDs change.
+    ``expert_inverse`` [E] int32 maps each expert ID to its storage ID inside the sort.
     On ROCm, ``load`` returns the binding whose ``route_pack`` builds every table in one launch.
+    The IDs come from the caller, so they are always checked (see _rdna_routing).
     """
     if (expert_ids.dim() != 2 or expert_ids.shape[1] < 1 or routing_weights.shape != expert_ids.shape
             or expert_ids.numel() > 2**31 - 1):
@@ -191,34 +274,59 @@ def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...
         raise GrammarError("routing_weights must be floating point")
     if routing_weights.device != expert_ids.device:
         raise GrammarError("expert_ids and routing_weights must share a device")
-    tokens, top_k = (int(v) for v in expert_ids.shape)
+    inverse = _rdna_inverse(expert_inverse, experts, expert_ids.device)
     planes = _rdna_route_planes
     if (load is not None and torch.version.hip and expert_ids.device.type == "cuda"
             and routing_weights.dtype in (torch.float32, torch.bfloat16, torch.float16)):
         native = load(expert_ids)
         if experts <= native.route_pack_max_experts:
             planes = native.route_pack
-    offsets, flat_sorted, rw_sorted, prefixes, valid, peak = planes(
-        expert_ids.contiguous().resolve_neg(), routing_weights.contiguous().resolve_neg(), experts)
+    args = (expert_ids.contiguous().resolve_neg(), routing_weights.contiguous().resolve_neg(), experts)
+    tables = planes(*args) if inverse is None else planes(*args, inverse)
     message = f"RDNA expert_ids must satisfy 0 <= expert_ids < {experts}"
-    capturing = False
-    if expert_ids.is_cuda and tokens * top_k > 16:
-        if expert_ids.device.type == "cuda":
-            with torch.cuda.device(expert_ids.device):
-                capturing = torch.cuda.is_current_stream_capturing()
-        else:
-            capturing = torch.cuda.is_current_stream_capturing()
-    if expert_ids.is_cuda and (tokens * top_k <= 16 or capturing):
-        torch._assert_async(valid, message)
-        peak = (tokens * top_k + experts - 1) // experts
-    else:
-        peak = int(peak.item())
-        if peak < 0:
-            raise GrammarError(message)
-    planes = dict(zip(RDNA_ROUTE_WIDTHS, prefixes.unbind(0)))
-    kept = {bm: planes[bm] for bm in widths if (peak <= 8 if bm == 8 else bm == 16 or peak > bm // 2)}
-    return _Routing(offsets=offsets, flat_sorted=flat_sorted, rw_sorted=rw_sorted,
-                    prefixes=kept, tokens=tokens, top_k=top_k)
+    if inverse is not None:
+        message += f" and 0 <= expert_inverse[expert_ids] < {experts}"
+    return _rdna_routing(expert_ids, tables, experts, widths, int(expert_ids.shape[1]), False, message)
+
+
+def rdna_topk_route(router_logits, widths: tuple[int, ...], *, top_k: int, scoring_func="sigmoid",
+                    renormalize=True, routed_scaling_factor=1.0, bias=None, expert_inverse=None,
+                    trusted_inverse=False, load=None) -> _Routing:
+    """Route each token of router_logits [T, E] to its top_k experts and sort the routes.
+
+    On ROCm, ``load`` returns the binding whose ``topk_route_pack`` does both in one launch.
+    Selected IDs lie in [0, E), so no ID check runs unless an ``expert_inverse`` that the caller
+    did not validate at load (``trusted_inverse``) can map one out of range.
+    """
+    if (router_logits.dim() != 2 or router_logits.shape[1] < 1
+            or router_logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
+        raise GrammarError("router_logits must be FP32, BF16 or FP16 [tokens, positive experts]")
+    tokens, experts = (int(v) for v in router_logits.shape)
+    if (isinstance(top_k, bool) or not isinstance(top_k, int)
+            or not 1 <= top_k <= min(experts, RDNA_ROUTE_MAX_TOP_K) or tokens * top_k > 2**31 - 1):
+        raise GrammarError(f"top_k must be an int in [1, min(experts, {RDNA_ROUTE_MAX_TOP_K})] "
+                           "with at most INT32_MAX routes")
+    if scoring_func not in RDNA_ROUTE_SCORES:
+        raise GrammarError(f"scoring_func must be one of {sorted(RDNA_ROUTE_SCORES)}")
+    device = router_logits.device
+    if bias is not None:
+        if bias.shape != (experts,) or bias.dtype != torch.float32 or bias.device != device:
+            raise GrammarError(f"bias must be FP32 [{experts}] on the router_logits device")
+        bias = bias.contiguous().resolve_neg()
+    inverse = _rdna_inverse(expert_inverse, experts, device)
+    logits = router_logits.contiguous().resolve_neg()
+    options = dict(renormalize=bool(renormalize), routed_scaling_factor=float(routed_scaling_factor),
+                   bias=bias, expert_inverse=inverse)
+    tables = None
+    if load is not None and torch.version.hip and device.type == "cuda":
+        native = load(router_logits)
+        if experts <= native.route_pack_max_experts:
+            tables = native.topk_route_pack(logits, top_k, RDNA_ROUTE_SCORES[scoring_func], **options)
+    if tables is None:
+        tables = _rdna_topk_route_planes(logits, top_k=top_k, scoring_func=scoring_func, **options)
+    message = f"RDNA expert_inverse must map every expert into [0, {experts})"
+    return _rdna_routing(router_logits, tables, experts, widths, top_k,
+                         inverse is None or trusted_inverse, message)
 
 
 @dataclasses.dataclass(frozen=True)

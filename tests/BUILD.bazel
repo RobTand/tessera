@@ -239,6 +239,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:rdna_regdirect",
         ":_rdna_sum_routes_isa",
+        ":csrc/rdna_route_isa",
     ],
 )
 
@@ -258,6 +259,7 @@ ts_py_library(
     ],
     deps = [
         ":_rdna_sum_routes_isa",
+        ":csrc/rdna_route_isa",
     ],
 )
 
@@ -277,6 +279,7 @@ ts_py_library(
     ],
     deps = [
         ":_rdna_sum_routes_isa",
+        ":csrc/rdna_route_isa",
     ],
 )
 
@@ -306,6 +309,13 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:arithmetic_models",
+    ],
+)
+
+ts_py_library(
+    name = "csrc/rdna_route_isa",
+    srcs = [
+        "csrc/rdna_route_isa.py",
     ],
 )
 

@@ -435,18 +435,23 @@ __device__ __forceinline__ int routed_live_splits(const Params& p, unsigned item
 #endif
 
 // Route tables for every routed binding: one stable counting sort of [tokens, top_k] expert IDs.
-// Bin E counts out-of-range IDs, so no scatter sees them. The table tensors equal
+// An optional inverse maps each expert ID to its storage ID. Bin E counts out-of-range IDs and
+// storage IDs, so no scatter sees them. The table tensors equal
 // routed_class_dispatch._rdna_route_planes bit for bit; peak is int32.
 constexpr int route_widths = 4;              // prefix rows for superblock widths 8 << r
-constexpr int route_lds_words = 65536 / 4;   // RDNA workgroup LDS, in int32 cursors
+constexpr int route_lds_bytes = 65536;       // RDNA workgroup LDS
+constexpr int route_lds_words = route_lds_bytes / 4;  // in int32 cursors
 constexpr int route_max_waves = 32;          // 1024 threads
 constexpr int route_max_experts = route_lds_words - 1;
+constexpr int route_max_top_k = 16;
 
 enum RouteWeight : int { route_fp32, route_bf16, route_fp16 };
+enum RouteScore : int { route_score_sigmoid, route_score_softmax };
 
 struct RoutePack {
     const void* ids;      // int32 or int64 [routes]
     const void* weights;  // RouteWeight [routes]
+    const int32_t* inverse;  // [E] storage ID of each expert ID, or nullptr
     int32_t* offsets;     // [bins]
     int32_t* sorted;      // [routes]
     float* rw;            // [routes]
@@ -473,6 +478,33 @@ TESSERA_RDNA_HD constexpr int64_t route_segment(int64_t routes, int waves) {
     return ((routes + waves - 1) / waves + 31) & ~int64_t(31);
 }
 
+// Router logits to route tables: each token keeps its top_k experts, then one RoutePack sort.
+struct TopkRoute {
+    const void* logits;  // RouteWeight [tokens, experts]
+    const float* bias;   // [experts] added to the selection score only, or nullptr
+    int64_t tokens;
+    int64_t per_wave;    // tokens per wave of the fused kernel
+    int experts, top_k, logit, score;
+    bool renormalize;
+    float scale;         // routed_scaling_factor
+};
+
+// Fused top-k route LDS: W cursor rows, then an FP32 weight and a uint16 key for every route.
+TESSERA_RDNA_HD constexpr int64_t topk_route_lds_bytes(int waves, int64_t routes, int bins) {
+    return 4 * int64_t(waves) * bins + ((6 * routes + 3) & ~int64_t(3));
+}
+
+// Phase 1 picks experts one token per wave, so the fused kernel takes the most waves that fit the
+// workgroup LDS, at most one per token. 0 when one wave does not fit: route the split path.
+TESSERA_RDNA_HD constexpr int topk_route_waves(int64_t tokens, int64_t routes, int bins) {
+    if (bins < 2 || bins > route_lds_words || tokens < 0 || routes < 0) return 0;
+    const int64_t room = route_lds_bytes - topk_route_lds_bytes(0, routes, bins);
+    int64_t waves = room < 0 ? 0 : room / (4 * int64_t(bins));
+    if (waves > route_max_waves) waves = route_max_waves;
+    if (waves > tokens) waves = tokens > 1 ? tokens : 1;
+    return int(waves);
+}
+
 TESSERA_RDNA_HD constexpr unsigned route_superblocks(unsigned count, int row) {
     return (count + (8u << row) - 1) >> (row + 3);
 }
@@ -484,16 +516,28 @@ TESSERA_RDNA_HD constexpr int route_rank(unsigned peers, int lane) {
 TESSERA_RDNA_HD constexpr int route_leader(unsigned peers) { return 31 - __builtin_clz(peers); }
 
 #if defined(__HIPCC__)
+// The bin of expert ID id: its storage ID, or the sentinel bin E when either is out of range.
+__device__ __forceinline__ int route_bin(const RoutePack& p, int64_t id) {
+    const int experts = p.bins - 1;
+    if (id < 0 || id >= experts) return experts;
+    if (!p.inverse) return int(id);
+    const int stored = p.inverse[id];
+    return stored >= 0 && stored < experts ? stored : experts;
+}
+
 __device__ __forceinline__ int route_key(const RoutePack& p, int64_t i) {
-    int64_t id = p.ids64 ? static_cast<const int64_t*>(p.ids)[i] : static_cast<const int32_t*>(p.ids)[i];
-    return id >= 0 && id < p.bins - 1 ? int(id) : p.bins - 1;
+    return route_bin(p, p.ids64 ? static_cast<const int64_t*>(p.ids)[i] : static_cast<const int32_t*>(p.ids)[i]);
 }
 
 // Equal to torch's .to(torch.float32) for each dtype.
+__device__ __forceinline__ float route_float(const void* data, int type, int64_t i) {
+    if (type == route_bf16) return __uint_as_float(unsigned(static_cast<const uint16_t*>(data)[i]) << 16);
+    if (type == route_fp16) return float(static_cast<const _Float16*>(data)[i]);
+    return static_cast<const float*>(data)[i];
+}
+
 __device__ __forceinline__ float route_weight(const RoutePack& p, int64_t i) {
-    if (p.weight == route_bf16) return __uint_as_float(unsigned(static_cast<const uint16_t*>(p.weights)[i]) << 16);
-    if (p.weight == route_fp16) return float(static_cast<const _Float16*>(p.weights)[i]);
-    return static_cast<const float*>(p.weights)[i];
+    return route_float(p.weights, p.weight, i);
 }
 
 __device__ __forceinline__ unsigned route_peers(int key, bool active, int key_bits) {
@@ -659,6 +703,143 @@ inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uin
         default: return launch(std::integral_constant<int, 1>{});
     }
 }
+__device__ __forceinline__ uint64_t route_lane64(uint64_t v, int lane) {
+    return uint64_t(route_lane(unsigned(v >> 32), lane)) << 32 | route_lane(unsigned(v), lane);
+}
+
+// Selection order, larger first: a number beats NaN, a larger score wins, and the lower expert
+// wins a tie (+0 equals -0). Keys are unique per expert. Zero is below every key.
+__device__ __forceinline__ uint64_t route_order(float score, int expert) {
+    const unsigned bits = score == 0.f ? 0u : __float_as_uint(score);
+    const unsigned order = score != score ? 1u : bits >> 31 ? ~bits : bits | 0x80000000u;
+    return uint64_t(order) << 32 | ~unsigned(expert);
+}
+
+// Scores are FP32, in the order of routed_class_dispatch._rdna_topk_route_planes. Sigmoid is
+// 1 / (1 + exp(-x)). Softmax is exp(x - shift) / denom: lane l sums experts l, l + 32, ... and the
+// lane sums fold by xor, so every lane holds the same denom. Every lane of the wave must call it.
+struct RouteSoftmax { float shift, denom; };
+
+__device__ __forceinline__ RouteSoftmax route_softmax(const TopkRoute& r, int64_t row) {
+    const int lane = threadIdx.x & 31;
+    RouteSoftmax s{-INFINITY, 0.f};
+    if (r.score != route_score_softmax) return s;
+    for (int e = lane; e < r.experts; e += 32) s.shift = fmaxf(s.shift, route_float(r.logits, r.logit, row + e));
+    for (int d = 16; d; d >>= 1) s.shift = fmaxf(s.shift, __uint_as_float(route_lane(__float_as_uint(s.shift), lane ^ d)));
+    for (int e = lane; e < r.experts; e += 32) s.denom += expf(route_float(r.logits, r.logit, row + e) - s.shift);
+    for (int d = 16; d; d >>= 1) s.denom += __uint_as_float(route_lane(__float_as_uint(s.denom), lane ^ d));
+    return s;
+}
+
+__device__ __forceinline__ float route_score(const TopkRoute& r, RouteSoftmax s, int64_t row, int e) {
+    const float x = route_float(r.logits, r.logit, row + e);
+    return r.score == route_score_softmax ? expf(x - s.shift) / s.denom : 1.f / (1.f + expf(-x));
+}
+
+struct RoutePick { int id; float weight; };
+
+// One wave routes token t: top_k successive maxima of the selection order, their unbiased scores
+// summed in rank order, then renormalized and scaled. Lane r < top_k returns rank r.
+// Every lane runs every cross-lane step.
+__device__ __forceinline__ RoutePick route_topk(const TopkRoute& r, int64_t t) {
+    const int lane = threadIdx.x & 31, experts = r.experts;
+    const int64_t row = t * experts;
+    const RouteSoftmax softmax = route_softmax(r, row);
+    auto order = [&](int e, float& score) {
+        score = route_score(r, softmax, row, e);
+        return route_order(r.bias ? score + r.bias[e] : score, e);
+    };
+    float first_score = 0.f;  // experts 0..31 stay in registers across ranks
+    const uint64_t first = lane < experts ? order(lane, first_score) : 0;
+    uint64_t last = ~uint64_t(0);
+    float sum = 0.f;
+    RoutePick pick{0, 0.f};
+    for (int k = 0; k < r.top_k; ++k) {
+        uint64_t best = first < last ? first : 0;
+        float best_score = first_score;
+        for (int e = lane + 32; e < experts; e += 32) {
+            float score;
+            const uint64_t key = order(e, score);
+            if (key < last && key > best) {
+                best = key;
+                best_score = score;
+            }
+        }
+        uint64_t win = best;
+        for (int d = 16; d; d >>= 1) {
+            const uint64_t other = route_lane64(win, lane ^ d);
+            win = other > win ? other : win;
+        }
+        const int owner = __builtin_ctz(__builtin_amdgcn_ballot_w32(best == win));
+        const float score = __uint_as_float(route_lane(__float_as_uint(best_score), owner));
+        sum += score;
+        if (lane == k) pick = {int(~unsigned(win)), score};
+        last = win;
+    }
+    if (r.renormalize) pick.weight /= sum;
+    if (r.scale != 1.f) pick.weight *= r.scale;
+    return pick;
+}
+
+// One workgroup. Wave w routes tokens [w * per_wave, (w + 1) * per_wave) into LDS keys and
+// weights, then route_pack_waves sorts them, so the tables equal route_pack of the same picks.
+__global__ __launch_bounds__(route_max_waves * 32) void topk_route_pack_kernel(TopkRoute r, RoutePack p) {
+    extern __shared__ int32_t cursors[];  // [waves, bins], then weights [routes] FP32, keys [routes] uint16
+    const int lane = threadIdx.x & 31, top_k = r.top_k;
+    float* weights = reinterpret_cast<float*>(cursors + (blockDim.x >> 5) * p.bins);
+    uint16_t* keys = reinterpret_cast<uint16_t*>(weights + p.routes);
+    const int64_t start = (threadIdx.x >> 5) * r.per_wave;
+    const int64_t first = start < r.tokens ? start : r.tokens;
+    const int64_t last = r.tokens < first + r.per_wave ? r.tokens : first + r.per_wave;
+    for (int64_t t = first; t < last; ++t) {
+        const RoutePick pick = route_topk(r, t);
+        if (lane < top_k) {
+            keys[t * top_k + lane] = uint16_t(route_bin(p, pick.id));
+            weights[t * top_k + lane] = pick.weight;
+        }
+    }
+    route_pack_waves(p, cursors, first * top_k, last * top_k, [&](int64_t i) { return int(keys[i]); },
+                     [&](int64_t i) { return weights[i]; });
+}
+
+// The split path writes the same picks to global [tokens, top_k], one wave per token.
+__global__ __launch_bounds__(launch_threads) void topk_select_kernel(TopkRoute r, int32_t* ids, float* weights) {
+    const int lane = threadIdx.x & 31, top_k = r.top_k;
+    const int64_t stride = int64_t(gridDim.x) * (blockDim.x >> 5);
+    for (int64_t t = int64_t(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5); t < r.tokens; t += stride) {
+        const RoutePick pick = route_topk(r, t);
+        if (lane < top_k) {
+            ids[t * top_k + lane] = pick.id;
+            weights[t * top_k + lane] = pick.weight;
+        }
+    }
+}
+
+// One launch when the route table fits the workgroup LDS (topk_route_waves > 0).
+inline hipError_t topk_route_pack_fused(TopkRoute r, RoutePack p, hipStream_t stream) {
+    const int waves = topk_route_waves(r.tokens, p.routes, p.bins);
+    if (!waves) return hipErrorInvalidValue;
+    r.per_wave = (r.tokens + waves - 1) / waves;
+    hipLaunchKernelGGL(topk_route_pack_kernel, dim3(1), dim3(32 * waves),
+                       size_t(topk_route_lds_bytes(waves, p.routes, p.bins)), stream, r, p);
+    return hipGetLastError();
+}
+
+// Any size: topk_select_kernel into ids and weights [tokens, top_k], then route_pack. Same tables.
+inline hipError_t topk_route_pack_split(TopkRoute r, RoutePack p, int32_t* ids, float* weights,
+                                        hipStream_t stream) {
+    constexpr int per_block = launch_threads / 32;
+    const unsigned blocks = clamp_grid_x((r.tokens + per_block - 1) / per_block, launch_threads);
+    if (blocks) {
+        hipLaunchKernelGGL(topk_select_kernel, dim3(blocks), dim3(launch_threads), 0, stream, r, ids, weights);
+        if (hipError_t status = hipGetLastError(); status != hipSuccess) return status;
+    }
+    p.ids = ids;
+    p.weights = weights;
+    p.weight = route_fp32;
+    p.ids64 = false;
+    return route_pack(p, stream);
+}
 #endif
 
 }  // namespace tessera::rdna
@@ -668,13 +849,43 @@ inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uin
 #include <c10/core/DeviceGuard.h>
 #include <c10/hip/HIPException.h>
 #include <c10/hip/HIPStream.h>
+#include <optional>
+#include <torch/csrc/utils/pybind.h>
+#include <pybind11/stl.h>
 #include <tuple>
 
 namespace tessera::rdna {
-// Return offsets [E + 1], flat_sorted [P], rw_sorted [P] FP32, prefixes [4, E + 1] for widths
-// 8, 16, 32 and 64, valid (bool) and peak (int32, -1 when an ID is out of range).
-inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-route_pack_tensors(const at::Tensor& ids, const at::Tensor& weights, int64_t experts) {
+using RouteTables = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
+
+// Allocate offsets [E + 1], flat_sorted [routes], rw_sorted [routes] FP32, prefixes [4, E + 1] for
+// widths 8, 16, 32 and 64, valid (bool) and peak (int32, -1 when an ID is out of range), and point p at them.
+inline RouteTables route_outputs(RoutePack& p, const at::Tensor& like, int64_t routes, int64_t experts,
+                                 const std::optional<at::Tensor>& inverse) {
+    TORCH_CHECK(experts >= 1 && experts <= route_max_experts, "route_pack experts must lie in [1, ",
+                route_max_experts, "]");
+    TORCH_CHECK(!inverse || (inverse->device() == like.device() && inverse->scalar_type() == at::kInt &&
+                             inverse->dim() == 1 && inverse->size(0) == experts && inverse->is_contiguous() &&
+                             !inverse->is_neg()),
+                "route_pack expert_inverse must be contiguous int32 [experts] on the routing device");
+    const int bins = int(experts) + 1;
+    const auto ints = like.options().dtype(at::kInt);
+    at::Tensor offsets = at::empty({bins}, ints), sorted = at::empty({routes}, ints),
+               rw = at::empty({routes}, ints.dtype(at::kFloat)), prefixes = at::empty({route_widths, bins}, ints),
+               valid = at::empty({}, ints.dtype(at::kBool)), peak = at::empty({}, ints);
+    p.inverse = inverse ? static_cast<const int32_t*>(inverse->const_data_ptr()) : nullptr;
+    p.offsets = offsets.mutable_data_ptr<int32_t>(); p.sorted = sorted.mutable_data_ptr<int32_t>();
+    p.rw = rw.mutable_data_ptr<float>(); p.prefixes = prefixes.mutable_data_ptr<int32_t>();
+    p.valid = valid.mutable_data_ptr<bool>(); p.peak = peak.mutable_data_ptr<int32_t>();
+    p.routes = routes; p.bins = bins; p.key_bits = 32 - __builtin_clz(unsigned(experts));
+    return {offsets, sorted, rw, prefixes, valid, peak};
+}
+
+inline int route_type(at::ScalarType dtype) {
+    return dtype == at::kBFloat16 ? route_bf16 : dtype == at::kHalf ? route_fp16 : route_fp32;
+}
+
+inline RouteTables route_pack_tensors(const at::Tensor& ids, const at::Tensor& weights, int64_t experts,
+                                      const std::optional<at::Tensor>& inverse) {
     TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.is_contiguous() && !ids.is_neg() &&
                 (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong) && ids.numel() <= INT32_MAX,
                 "route_pack expert_ids must be contiguous int32 or int64 [tokens, top_k] on a ROCm device "
@@ -685,24 +896,62 @@ route_pack_tensors(const at::Tensor& ids, const at::Tensor& weights, int64_t exp
     const auto dtype = weights.scalar_type();
     TORCH_CHECK(dtype == at::kFloat || dtype == at::kBFloat16 || dtype == at::kHalf,
                 "route_pack routing_weights must be FP32, BF16 or FP16");
-    TORCH_CHECK(experts >= 1 && experts <= route_max_experts, "route_pack experts must lie in [1, ",
-                route_max_experts, "]");
     const c10::DeviceGuard guard(ids.device());
-    const int bins = int(experts) + 1;
-    const auto ints = ids.options().dtype(at::kInt);
-    at::Tensor offsets = at::empty({bins}, ints), sorted = at::empty({ids.numel()}, ints),
-               rw = at::empty({ids.numel()}, ints.dtype(at::kFloat)), prefixes = at::empty({route_widths, bins}, ints),
-               valid = at::empty({}, ints.dtype(at::kBool)), peak = at::empty({}, ints);
     RoutePack p{};
+    RouteTables out = route_outputs(p, ids, ids.numel(), experts, inverse);
     p.ids = ids.const_data_ptr(); p.weights = weights.const_data_ptr();
-    p.offsets = offsets.mutable_data_ptr<int32_t>(); p.sorted = sorted.mutable_data_ptr<int32_t>();
-    p.rw = rw.mutable_data_ptr<float>(); p.prefixes = prefixes.mutable_data_ptr<int32_t>();
-    p.valid = valid.mutable_data_ptr<bool>(); p.peak = peak.mutable_data_ptr<int32_t>();
-    p.routes = ids.numel(); p.bins = bins; p.key_bits = 32 - __builtin_clz(unsigned(experts));
-    p.weight = dtype == at::kBFloat16 ? route_bf16 : dtype == at::kHalf ? route_fp16 : route_fp32;
+    p.weight = route_type(dtype);
     p.ids64 = ids.scalar_type() == at::kLong;
     C10_HIP_CHECK(route_pack(p, c10::hip::getCurrentHIPStream()));
-    return {offsets, sorted, rw, prefixes, valid, peak};
+    return out;
+}
+
+// The route_pack tables of the top_k experts of each token of router_logits [tokens, experts]:
+// one launch when they fit the workgroup LDS, else topk_select_kernel and route_pack.
+inline RouteTables topk_route_pack_tensors(const at::Tensor& logits, int64_t top_k, int64_t score,
+                                           bool renormalize, double scale, const std::optional<at::Tensor>& bias,
+                                           const std::optional<at::Tensor>& inverse) {
+    const auto dtype = logits.scalar_type();
+    TORCH_CHECK(logits.is_cuda() && logits.dim() == 2 && logits.is_contiguous() && !logits.is_neg() &&
+                (dtype == at::kFloat || dtype == at::kBFloat16 || dtype == at::kHalf),
+                "topk_route_pack router_logits must be contiguous FP32, BF16 or FP16 [tokens, experts] "
+                "on a ROCm device");
+    const int64_t tokens = logits.size(0), experts = logits.size(1);
+    TORCH_CHECK(top_k >= 1 && top_k <= route_max_top_k && top_k <= experts,
+                "topk_route_pack top_k must lie in [1, min(experts, ", route_max_top_k, ")]");
+    TORCH_CHECK(tokens * top_k <= INT32_MAX, "topk_route_pack allows at most INT32_MAX routes");
+    TORCH_CHECK(score == route_score_sigmoid || score == route_score_softmax,
+                "topk_route_pack scoring must be 0 (sigmoid) or 1 (softmax)");
+    TORCH_CHECK(!bias || (bias->device() == logits.device() && bias->scalar_type() == at::kFloat &&
+                          bias->dim() == 1 && bias->size(0) == experts && bias->is_contiguous() && !bias->is_neg()),
+                "topk_route_pack bias must be contiguous FP32 [experts] on the logits device");
+    const c10::DeviceGuard guard(logits.device());
+    RoutePack p{};
+    RouteTables out = route_outputs(p, logits, tokens * top_k, experts, inverse);
+    TopkRoute r{};
+    r.logits = logits.const_data_ptr(); r.bias = bias ? static_cast<const float*>(bias->const_data_ptr()) : nullptr;
+    r.tokens = tokens; r.experts = int(experts); r.top_k = int(top_k); r.logit = route_type(dtype);
+    r.score = int(score); r.renormalize = renormalize; r.scale = float(scale);
+    const auto stream = c10::hip::getCurrentHIPStream();
+    if (topk_route_waves(tokens, p.routes, p.bins)) {
+        C10_HIP_CHECK(topk_route_pack_fused(r, p, stream));
+    } else {
+        at::Tensor ids = at::empty({p.routes}, logits.options().dtype(at::kInt)),
+                   weights = at::empty({p.routes}, logits.options().dtype(at::kFloat));
+        C10_HIP_CHECK(topk_route_pack_split(r, p, ids.mutable_data_ptr<int32_t>(),
+                                            weights.mutable_data_ptr<float>(), stream));
+    }
+    return out;
+}
+
+inline void def_route_pack(pybind11::module_& m) {
+    using pybind11::arg;
+    m.def("route_pack", &route_pack_tensors, arg("expert_ids"), arg("routing_weights"), arg("experts"),
+          arg("expert_inverse") = pybind11::none());
+    m.def("topk_route_pack", &topk_route_pack_tensors, arg("router_logits"), arg("top_k"), arg("scoring"),
+          arg("renormalize"), arg("routed_scaling_factor"), arg("bias") = pybind11::none(),
+          arg("expert_inverse") = pybind11::none());
+    m.attr("route_pack_max_experts") = route_max_experts;
 }
 }  // namespace tessera::rdna
 #endif
