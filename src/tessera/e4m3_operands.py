@@ -1,4 +1,5 @@
-"""Select CUDA E4M3 operand precision and match decoders to NVIDIA platforms."""
+"""Select CUDA E4M3 operand precision and match decoders to supported platforms."""
+from .rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS, is_rdna_regdirect_decoder
 from .regdirect_launch import REGDIRECT_T2_PAIR, REGDIRECT_T2_PLATFORM
 
 E2M1_MMA_PLATFORMS: tuple[str, ...] = ("sm_120", "sm_121")
@@ -22,6 +23,8 @@ _FP16_OPERANDS = {
 
 def decoder_matches_platform(decoder: str, platform: str | None) -> bool:
     """Accept either stamp when a trace omits the platform."""
+    if is_rdna_regdirect_decoder(decoder):
+        return not platform or platform in RDNA_REGDIRECT_PLATFORMS
     if decoder == REGDIRECT_T2_PAIR[1]:
         return not platform or platform == REGDIRECT_T2_PLATFORM
     tokens = decoder.split("_")

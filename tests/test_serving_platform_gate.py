@@ -457,11 +457,13 @@ def test_the_sixteen_bit_expectation_survives_on_the_same_platform(platform):
 
 
 def test_an_unattested_hopper_platform_uses_native_e4m3():
+    from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS
     from tessera.serving import fp8_gemv, scheme
 
     all_platforms = fp8_gemv.census_expected(compiled=False)
     assert fp8_gemv.census_expected(compiled=False, platform="sm_90") == {
-        regime: pairs - {scheme.DENSE_WINDOW_FP8_F16} for regime, pairs in all_platforms.items()}
+        regime: pairs - {scheme.DENSE_WINDOW_FP8_F16} - set(RDNA_REGDIRECT_PAIRS)
+        for regime, pairs in all_platforms.items()}
 
 
 # --------------------------------------------------------------------------
@@ -576,8 +578,11 @@ def test_regdirect_t2_platform(platform, monkeypatch):
 def test_window_nvfp4_platform(platform, monkeypatch):
     from tessera.e4m3_operands import decoder_matches_platform
     from tessera.metadata import NVFP4_T2
+    from tessera.rdna_regdirect_launch import (
+        RDNA_REGDIRECT_A4_MODULE_PREFIX, RDNA_REGDIRECT_PLATFORMS, is_rdna_regdirect_decoder,
+    )
     from tessera.routed_fused import _cflags
-    from tessera.serving import dispatch_spec as spec
+    from tessera.serving import contract as contract_mod, dispatch_spec as spec
     from tessera.serving.native_ops import require_window_nvfp4_t2_device
 
     family = spec.TESSERA_NVFP4
@@ -585,12 +590,19 @@ def test_window_nvfp4_platform(platform, monkeypatch):
     historical = spec.HISTORICAL_QUALIFIED_LAUNCHES.get(family, ())
     for row in (*current, *historical):
         pair = row["symbol"], row["decoder"]
-        assert ("e2m1" in pair[1].split("_")) == (row["lane"] == "tessera_routed_fused_e2m1")
-        t2 = pair in (spec.DENSE_WINDOW_NVFP4_T2, spec.ROUTED_WINDOW_NVFP4_T2)
-        allowed = not platform or platform == "sm_121" or (not t2 and platform == "sm_120")
+        if is_rdna_regdirect_decoder(pair[1]):
+            assert row["lane"] == RDNA_REGDIRECT_A4_MODULE_PREFIX
+            allowed = not platform or platform in RDNA_REGDIRECT_PLATFORMS
+            backed = (not platform or contract_mod.platform_execution_contract("TESSERA_E2M1_K2", platform)[0]
+                      != contract_mod.PLATFORM_UNBACKED)
+        else:
+            assert ("e2m1" in pair[1].split("_")) == (row["lane"] == "tessera_routed_fused_e2m1")
+            t2 = pair in (spec.DENSE_WINDOW_NVFP4_T2, spec.ROUTED_WINDOW_NVFP4_T2)
+            allowed = not platform or platform == "sm_121" or (not t2 and platform == "sm_120")
+            backed = allowed
         assert decoder_matches_platform(pair[1], platform) == allowed
         options = census_module.platform_expectation("TESSERA_E2M1_K2", platform, {"decode": {pair}})
-        assert (pair in options["decode"]) == allowed
+        assert (pair in options["decode"]) == (allowed and backed)
         for structure in row["structures"]:
             scope = dict(structure=structure, platform=platform)
             launches = spec.route_launches(family, include_experimental=True, **scope)

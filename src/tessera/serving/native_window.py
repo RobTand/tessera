@@ -606,6 +606,8 @@ def prepare_dense_native_module(
     on the module (``lane_reason``) and logged.
     """
     from .. import window_gemm as wg
+    from . import rdna_target as rd_target
+    from . import rdna_window_dispatch as rd_win
 
     if family not in DENSE_FAMILIES:
         raise ValueError(f"{family!r} is not a dense native window family ({DENSE_FAMILIES})")
@@ -615,8 +617,8 @@ def prepare_dense_native_module(
     device = torch.device("cuda" if device is None else device)
     if not compact_roles:
         raise ValueError("a Tessera module needs at least one role")
-    roles: List[_NativeRole] = []
-    offset = 0
+    on_rdna = rd_target.is_rdna_device(device)
+    raw_units: List[tuple[str, object]] = []
     columns = None
     for name, wire in compact_roles:
         metadata = wire.metadata
@@ -631,6 +633,27 @@ def prepare_dense_native_module(
             columns = int(unit.cols)
         elif int(unit.cols) != columns:
             raise ValueError(f"role {name!r} has {unit.cols} input columns, the module {columns}")
+        raw_units.append((wire.name or name, unit))
+
+    rdna_refusal = None
+    if on_rdna:
+        for role_name, unit in raw_units:
+            reason = rd_target.rdna_unit_refusal(unit, family=window_family)
+            if reason is not None:
+                if two_term:
+                    raise ValueError(f"two-term dense FP8 refuses role {role_name!r}: {reason}")
+                rdna_refusal = f"role {role_name!r}: {reason}"
+                break
+        if rdna_refusal is None:
+            return rd_win.prepare_rdna_window_dense(
+                raw_units, family=window_family, device=device,
+                two_term=two_term, context=plan.prefix,
+                warm=_warm_rdna_window_extensions,
+            )
+
+    roles: List[_NativeRole] = []
+    offset = 0
+    for role_name, unit in raw_units:
         facts = _RoleFacts(
             rates=tuple(unit.rep.rates), rows_p=int(unit.rep.rows_p),
             cols=int(unit.cols), row_offset=int(unit.row_offset),
@@ -639,13 +662,34 @@ def prepare_dense_native_module(
         bundle = wg.prepare_window_gemm(
             unit, block_m=block_m, block_n=block_n, block_k=block_k,
             quantizer="native" if window_family == "e4m3" and not two_term else None)
-        roles.append(_NativeRole(name=wire.name or name, rows=int(unit.rows),
+        roles.append(_NativeRole(name=role_name, rows=int(unit.rows),
                                  bundle=bundle, facts=facts))
         offset += int(unit.rows)
+    if on_rdna:
+        _log.info("Triton dense window GEMM kept on RDNA for a %s module of %d role(s): %s",
+                  window_family, len(roles), rdna_refusal)
+        return PreparedDenseNativeModule(roles, rows=offset, columns=columns,
+                                         device=device, family=window_family,
+                                         lane=LANE_TRITON, fused_roles=None,
+                                         lane_reason=rdna_refusal, two_term=False)
     lane, fused, reason = _decide_lane(roles, window_family, two_term=two_term)
     return PreparedDenseNativeModule(roles, rows=offset, columns=columns,
                                      device=device, family=window_family,
                                      lane=lane, fused_roles=fused, lane_reason=reason, two_term=two_term)
+
+
+def _warm_rdna_window_extensions(device: torch.device, family: str) -> None:
+    """Warm the W4A16/W4A8 RDNA HIP extensions at dense module load time."""
+    from .. import rdna_quant, rdna_regdirect, rdna_regdirect_bf16
+
+    probe = torch.empty(1, device=device, dtype=torch.bfloat16)
+    if family == "value":
+        rdna_regdirect_bf16._extension(probe)
+    elif family == "e4m3":
+        rdna_quant._extension(probe)
+        rdna_regdirect._extension(probe)
+    else:
+        raise ValueError(f"unsupported RDNA dense family {family!r}")
 
 
 def _decide_lane(roles, window_family: str, *, two_term=False):

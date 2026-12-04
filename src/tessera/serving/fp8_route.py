@@ -37,6 +37,7 @@ import torch
 
 from .short_conv_profile import install_short_conv_profile_output
 from ..alphabet import require_hardware_byte_grid
+from ..rdna_regdirect_launch import LANE_RDNA_REGDIRECT, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR
 from .compile_identity import declared_forward_is_compiled, note_traced_dispatch
 from .scheme import DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FP8_T2, MODES
 from . import e4m3_prefill
@@ -58,6 +59,7 @@ __all__ = [
     "DENSE_FUSED_LAUNCH",
     "DENSE_FUSED_MMA_E4M3_LAUNCH",
     "DENSE_LAUNCHES", "DENSE_FUSED_T2_LAUNCH", "DENSE_FUSED_MMA_E4M3_T2_LAUNCH",
+    "DENSE_RDNA_LAUNCH", "DENSE_RDNA_T2_LAUNCH",
     "PreparedTesseraFp8Module",
     "PreparedTesseraFp8Batch",
     "prepare_tessera_fp8_module",
@@ -107,8 +109,11 @@ DENSE_FUSED_MMA_E4M3_LAUNCH = (FUSED_WINDOW_DENSE_SYMBOL, DECODER_NATIVE_FUSED_W
 DENSE_DECODE_ONCE_LAUNCH = (DECODE_ONCE_DENSE_SYMBOL, DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3)
 DENSE_FUSED_T2_LAUNCH = DENSE_WINDOW_FP8_T2
 DENSE_FUSED_MMA_E4M3_T2_LAUNCH = DENSE_WINDOW_FP8_E4M3MMA_T2
+DENSE_RDNA_LAUNCH = RDNA_DENSE_FP8_PAIR
+DENSE_RDNA_T2_LAUNCH = RDNA_DENSE_FP8_T2_PAIR
 DENSE_LAUNCHES = (DENSE_LAUNCH, DENSE_FUSED_LAUNCH, DENSE_FUSED_MMA_E4M3_LAUNCH,
-                  DENSE_DECODE_ONCE_LAUNCH, DENSE_FUSED_T2_LAUNCH, DENSE_FUSED_MMA_E4M3_T2_LAUNCH, DENSE_WINDOW_FP8_F16)
+                  DENSE_DECODE_ONCE_LAUNCH, DENSE_FUSED_T2_LAUNCH, DENSE_FUSED_MMA_E4M3_T2_LAUNCH,
+                  DENSE_WINDOW_FP8_F16, DENSE_RDNA_LAUNCH, DENSE_RDNA_T2_LAUNCH)
 
 
 class _Fp8Role:
@@ -432,6 +437,9 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
                     f"the route publishes {DENSE_LAUNCHES!r}")
             # Decode-once (explicit 1) adds a resident copy; a compiled
             # forward refuses it here, at load.
+            if e4m3_prefill.enabled() and prepared.lane == LANE_RDNA_REGDIRECT:
+                raise RuntimeError(
+                    f"{prefix}: {e4m3_prefill.FLAG}=1 is not supported with RDNA register-direct")
             if e4m3_prefill.enabled() and layer.tessera_mode == "resident":
                 if declared_forward_is_compiled():
                     raise RuntimeError(
@@ -451,7 +459,11 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
                                   prepared.row_scale().view(1, layer.tessera_rows).contiguous(),
                                   persistent=False)
             if not two_term:
-                native_ops.require_native_fp8_quant(f"{prefix}: the Tessera FP8 route's A side")
+                if prepared.lane == LANE_RDNA_REGDIRECT:
+                    native_ops._require_platform_backs(
+                        "TESSERA_E4M3_K1", f"{prefix}: the Tessera FP8 route's A side")
+                else:
+                    native_ops.require_native_fp8_quant(f"{prefix}: the Tessera FP8 route's A side")
             del layer.wire_bytes
             # The dispatch is ONE graph for every M and both residencies, and
             # the op it contains is a property of this module: declare it here
@@ -483,7 +495,7 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
                     f"{prefix}: the Tessera FP8 module was not prepared "
                     "(tessera_native missing); refusing to fall back to a "
                     "materialised weight path this build no longer wires")
-            if layer.tessera_activation_contract == FP8_T2:
+            if layer.tessera_activation_contract == FP8_T2 or getattr(native, "lane", None) == LANE_RDNA_REGDIRECT:
                 y = native.apply(x2.contiguous())
             else:
                 a_q, a_scale = native_ops.native_fp8_quant(x2.contiguous())

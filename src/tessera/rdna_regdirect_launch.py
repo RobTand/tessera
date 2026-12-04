@@ -1,0 +1,38 @@
+"""Launch identities and supported targets for RDNA register-direct serving."""
+from __future__ import annotations
+
+RDNA_REGDIRECT_PLATFORMS: frozenset[str] = frozenset({"gfx1151", "gfx1201"})
+LANE_RDNA_REGDIRECT: str = "rdna_regdirect"
+
+RDNA_QUANT_MODULE_PREFIX = "tessera_rdna_quant_"
+RDNA_REGDIRECT_E4M3_MODULE_PREFIX = "tessera_rdna_regdirect_e4m3_"
+RDNA_REGDIRECT_BF16_MODULE_PREFIX = "tessera_rdna_regdirect_bf16_"
+RDNA_REGDIRECT_A4_MODULE_PREFIX = "tessera_rdna_regdirect_a4_"
+
+RDNA_DENSE_BF16_PAIR = ("tessera::rdna_regdirect_dense_bf16", "native_rdna_regdirect_dense_bf16")
+RDNA_DENSE_FP8_PAIR = ("tessera::rdna_regdirect_dense_e4m3", "native_rdna_regdirect_dense_e4m3")
+RDNA_DENSE_FP8_T2_PAIR = ("tessera::rdna_regdirect_dense_e4m3_t2", "native_rdna_regdirect_dense_e4m3_t2")
+RDNA_DENSE_A4_PAIR = ("tessera::rdna_regdirect_dense_e2m1", "native_rdna_regdirect_dense_e2m1")
+
+RDNA_ROUTED_BF16_PAIR = ("tessera::rdna_regdirect_routed_bf16", "native_rdna_regdirect_routed_bf16")
+RDNA_ROUTED_FP8_PAIR = ("tessera::rdna_regdirect_routed_e4m3", "native_rdna_regdirect_routed_e4m3")
+RDNA_ROUTED_FP8_T2_PAIR = ("tessera::rdna_regdirect_routed_e4m3_t2", "native_rdna_regdirect_routed_e4m3_t2")
+RDNA_ROUTED_A4_PAIR = ("tessera::rdna_regdirect_routed_e2m1", "native_rdna_regdirect_routed_e2m1")
+
+RDNA_REGDIRECT_PAIRS = (
+    RDNA_DENSE_BF16_PAIR,
+    RDNA_DENSE_FP8_PAIR,
+    RDNA_DENSE_FP8_T2_PAIR,
+    RDNA_DENSE_A4_PAIR,
+    RDNA_ROUTED_BF16_PAIR,
+    RDNA_ROUTED_FP8_PAIR,
+    RDNA_ROUTED_FP8_T2_PAIR,
+    RDNA_ROUTED_A4_PAIR,
+)
+
+RDNA_REGDIRECT_DECODERS: frozenset[str] = frozenset(decoder for _, decoder in RDNA_REGDIRECT_PAIRS)
+
+
+def is_rdna_regdirect_decoder(decoder: str) -> bool:
+    """Return True iff ``decoder`` names an RDNA register-direct serving launch."""
+    return decoder in RDNA_REGDIRECT_DECODERS

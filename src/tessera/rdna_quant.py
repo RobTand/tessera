@@ -4,10 +4,18 @@ from hashlib import sha256
 from pathlib import Path
 
 from .errors import GrammarError
-from .serving.ext import GUARDED_BUILD_SUFFIX, jit_build_directory, refuse_build
+from .rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS as SUPPORTED_RDNA_ARCHS
+from tessera.serving.ext import (
+    GUARDED_BUILD_SUFFIX,
+    RDNA_QUANT_MODULE_PREFIX,
+    RDNA_REGDIRECT_A4_MODULE_PREFIX,
+    RDNA_REGDIRECT_BF16_MODULE_PREFIX,
+    RDNA_REGDIRECT_E4M3_MODULE_PREFIX,
+    jit_build_directory,
+    refuse_build,
+)
 from .serving.backend import ensure_toolchain_on_path, offload_flags, pin_build_arch, probed_platform_token
 
-SUPPORTED_RDNA_ARCHS = frozenset({"gfx1151", "gfx1201"})
 __all__ = [
     "SUPPORTED_RDNA_ARCHS", "e2m1_group16_ue4m3_static", "fp8_per_token_dynamic",
     "e4m3_per_row_unfloored_t2", "e4m3_per_row_unfloored_t2_packed",
@@ -17,6 +25,12 @@ __all__ = [
 _QUANT_SOURCES = ("rdna_quant.cu", "rdna_quant.cuh")
 _QUANT_THREADS = 256
 _QUANT_MAX_GRID_X = (2**32 - 1) // _QUANT_THREADS
+_RDNA_PREFIX_BY_ENTRY = {
+    "rdna_quant.cu": RDNA_QUANT_MODULE_PREFIX,
+    "rdna_regdirect.cu": RDNA_REGDIRECT_E4M3_MODULE_PREFIX,
+    "rdna_regdirect_bf16.cu": RDNA_REGDIRECT_BF16_MODULE_PREFIX,
+    "rdna_regdirect_a4.cu": RDNA_REGDIRECT_A4_MODULE_PREFIX,
+}
 
 
 def _window(window_bits):
@@ -32,10 +46,13 @@ def _load(arch, sources=_QUANT_SOURCES, flags=()):
 
     csrc = Path(__file__).resolve().parent / "serving" / "csrc"
     files = [csrc / name for name in (*sources, "rdna_wmma.cuh")]
+    entry = files[0].name
+    prefix = _RDNA_PREFIX_BY_ENTRY.get(entry)
+    if prefix is None:
+        raise ValueError(f"undeclared RDNA native source {entry!r}")
     contents = [path.read_bytes() for path in files]
     digest = sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest()
-    name = f"tessera_{files[0].stem}_{arch}_{digest}"
-    build = _get_build_directory(name + GUARDED_BUILD_SUFFIX, verbose=False)
+    build = _get_build_directory(f"{prefix}{arch}_{digest}" + GUARDED_BUILD_SUFFIX, verbose=False)
     with jit_build_directory(build) as build:
         # Hipify writes beside its inputs. Give each build its own writable copies so
         # read-only installs stay untouched and warm-cache loads keep their intermediates.
@@ -45,8 +62,19 @@ def _load(arch, sources=_QUANT_SOURCES, flags=()):
                 local.write_bytes(data)
         ensure_toolchain_on_path(torch)
         pin_build_arch(arch, torch)
-        return load(name=name, sources=[str(Path(build) / files[0].name)], build_directory=build,
-                    extra_cuda_cflags=[*offload_flags(arch), "-O2", "-fno-fast-math", "-ffp-contract=off", *flags])
+        build_kwargs = dict(
+            sources=[str(Path(build) / entry)],
+            build_directory=build,
+            extra_cuda_cflags=[*offload_flags(arch), "-O2", "-fno-fast-math", "-ffp-contract=off", *flags],
+        )
+        # Keep each extension's prefix statically legible to the serving inventory scanner.
+        if entry == "rdna_quant.cu":
+            return load(name=f"{RDNA_QUANT_MODULE_PREFIX}{arch}_{digest}", **build_kwargs)
+        if entry == "rdna_regdirect.cu":
+            return load(name=f"{RDNA_REGDIRECT_E4M3_MODULE_PREFIX}{arch}_{digest}", **build_kwargs)
+        if entry == "rdna_regdirect_bf16.cu":
+            return load(name=f"{RDNA_REGDIRECT_BF16_MODULE_PREFIX}{arch}_{digest}", **build_kwargs)
+        return load(name=f"{RDNA_REGDIRECT_A4_MODULE_PREFIX}{arch}_{digest}", **build_kwargs)
 
 
 def _extension(x, sources=_QUANT_SOURCES, flags=()):

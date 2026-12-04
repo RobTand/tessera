@@ -50,6 +50,7 @@ from typing import List, Optional, Sequence
 
 import torch
 
+from ..rdna_regdirect_launch import RDNA_DENSE_BF16_PAIR
 from .compile_identity import note_traced_dispatch
 from .ext import WINDOW_GEMV_MODULE_NAME
 from .scheme import MODES
@@ -69,6 +70,7 @@ __all__ = [
     "ACTIVATION_CONTRACT",
     "DENSE_LAUNCH",
     "DENSE_FUSED_LAUNCH",
+    "DENSE_RDNA_LAUNCH",
     "DENSE_LAUNCHES",
     "GEMM_SYMBOL",
     "STREAMED_APPLY_OP",
@@ -110,7 +112,8 @@ GEMM_SYMBOL = ROUTES[TESSERA_BF16]["gemm_symbol"]
 #: ``routed_fused.fused_dense_window_supported`` admits.
 DENSE_LAUNCH = (WINDOW_GEMM_SYMBOL, DECODER_NATIVE_WINDOW_GEMM_BF16)
 DENSE_FUSED_LAUNCH = (FUSED_WINDOW_DENSE_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16)
-DENSE_LAUNCHES = (DENSE_LAUNCH, DENSE_FUSED_LAUNCH)
+DENSE_RDNA_LAUNCH = RDNA_DENSE_BF16_PAIR
+DENSE_LAUNCHES = (DENSE_LAUNCH, DENSE_FUSED_LAUNCH, DENSE_RDNA_LAUNCH)
 
 #: The JIT module name the GEMV load path asks for -- ``ext``'s constant, so the
 #: contract table and the load call cannot drift (the same string ``fp8_gemv`` reads).

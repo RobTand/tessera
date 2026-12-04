@@ -1133,3 +1133,18 @@ def test_routed_fp8_t2_library_identity(name):
     assert Path(ext.native_source_path(name)).name == name.removeprefix("tessera_") + ".cu"
     assert matches[0]["lane"]["decoder"] == "native_routed_regdirect_e4m3_t2"
     assert all(row["status"] == "refused" for row in matches[0]["when_unavailable"].values())
+
+
+@pytest.mark.parametrize("prefix,source,decoder", [
+    (ext.RDNA_QUANT_MODULE_PREFIX, "rdna_quant.cu", "native_rdna_regdirect_routed_e4m3"),
+    (ext.RDNA_REGDIRECT_E4M3_MODULE_PREFIX, "rdna_regdirect.cu", "native_rdna_regdirect_routed_e4m3"),
+    (ext.RDNA_REGDIRECT_BF16_MODULE_PREFIX, "rdna_regdirect_bf16.cu", "native_rdna_regdirect_routed_bf16"),
+    (ext.RDNA_REGDIRECT_A4_MODULE_PREFIX, "rdna_regdirect_a4.cu", "native_rdna_regdirect_routed_e2m1"),
+])
+def test_rdna_regdirect_library_identities(prefix, source, decoder):
+    sample = f"{prefix}gfx1201_{_VARIES}.so"
+    matches = [lib for lib in _declared_libraries() if fnmatch.fnmatch(sample, lib["filename_glob"])]
+    assert [lib["module_name_prefix"] for lib in matches] == [prefix]
+    assert Path(ext.native_source_path(prefix)).name == source
+    assert matches[0]["lane"]["decoder"] == decoder
+    assert all(row["status"] == "refused" for row in matches[0]["when_unavailable"].values())

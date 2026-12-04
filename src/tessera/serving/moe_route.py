@@ -507,12 +507,22 @@ class _RankLocalPackedIntake:
         target = f'{self.target} {group} expert {logical_expert} (storage {expert})'
         if device.type != "cuda":
             raise ValueError(f"{target}: the routed class lane requires a CUDA load device; got {device}")
-        if not self._has_loaded and self.declared["activation_contract"] == FP8_T2:
-            _require_regdirect_device(device, self.target)
-        elif not self._has_loaded:
-            from ..routed_fused import library_for_device, library_mma8
-            library = library_for_device(self.routed_family, device, native_library=self.native_library, target=self.target)
-            self._piece_major = self._piece_major and library_mma8(library)
+        if not self._has_loaded:
+            from . import rdna_target as rd_target
+
+            if rd_target.is_rdna_device(device):
+                if _piece_major_requested():
+                    raise ValueError(
+                        f"{self.target}: {ENV_PIECE_MAJOR} is not supported with RDNA register-direct"
+                    )
+                rd_target.require_rdna_device(device, self.target)
+                self._piece_major = False
+            elif self.declared["activation_contract"] == FP8_T2:
+                _require_regdirect_device(device, self.target)
+            else:
+                from ..routed_fused import library_for_device, library_mma8
+                library = library_for_device(self.routed_family, device, native_library=self.native_library, target=self.target)
+                self._piece_major = self._piece_major and library_mma8(library)
         blob = wire.detach().cpu().contiguous().numpy().tobytes()
         name, unit = _compact_expert_units(
             blob, expert_role_declarations(self.declared['groups'][group], expert=expert)[index],
@@ -692,10 +702,22 @@ def _selected_bf16_apply(x, selected, weights, ids, expert_map, *, layer, prefix
 
 
 def _require_regdirect_device(device, prefix):
+    from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
     from ..regdirect_launch import REGDIRECT_T2_PLATFORM
     from ..routed_fused import regdirect_library_for
-    from .backend import probed_platform_token
+    from .backend import backend, probed_platform_token
+    from .rdna_target import require_rdna_device
 
+    if backend(torch) == "hip":
+        if device is None:
+            idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+            device = torch.device("cuda", idx)
+        try:
+            require_rdna_device(device, f"{prefix}: {FP8_T2}")
+        except (RuntimeError, AssertionError) as exc:
+            allowed = ", ".join(sorted(RDNA_REGDIRECT_PLATFORMS))
+            raise ValueError(f"{prefix}: {FP8_T2} requires ROCm {{{allowed}}}, got {device}") from exc
+        return
     try:
         token = probed_platform_token(device)
     except (RuntimeError, AssertionError, ValueError) as exc:
@@ -703,8 +725,35 @@ def _require_regdirect_device(device, prefix):
     regdirect_library_for(token, prefix)
 
 
+def _require_rdna_routed_t2_stack(hidden, intermediate, classes, tp_size):
+    from fractions import Fraction
+    from ..grammar import bresenham_rate_schedule
+
+    if tp_size != 1:
+        raise GrammarError("routed FP8 T2 requires TP1 for full-logical-K down quantization")
+    if hidden <= 0 or intermediate <= 0 or hidden % 16 or intermediate % 16:
+        raise GrammarError(
+            f"RDNA routed FP8 T2 requires positive multiples of 16 for hidden ({hidden}) "
+            f"and intermediate ({intermediate})"
+        )
+    for span in classes:
+        gate, up = span["q256"]["w13"]
+        if gate != up:
+            raise GrammarError("register-direct gate and up must share one rate schedule")
+        for group, cols in (("w13", hidden), ("w2", intermediate)):
+            rung = int(span["q256"][group][0])
+            schedule = bresenham_rate_schedule(Fraction(rung, 256), cols, cap=None)
+            for start in range(0, cols, 16):
+                r0 = schedule[start]
+                if not 1 <= r0 <= 8 or any(r != r0 for r in schedule[start:start + 16]):
+                    raise GrammarError(
+                        f"RDNA register-direct {group} q256={rung}: rate outside 1..8 or changes inside a 16-column group"
+                    )
+
+
 def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):
     from ..fragment_geometry import require_routed_stack
+    from .backend import backend
     from .flags import latched_bool
     from .glm53_shared_fold import FLAG
 
@@ -718,6 +767,10 @@ def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):
     parallel = moe.moe_parallel_config
     if getattr(parallel, "use_ep", False) or getattr(parallel, "enable_eplb", False):
         raise ValueError(f"{prefix}: {FP8_T2} requires local experts without EP/EPLB")
+    if backend(torch) == "hip":
+        _require_rdna_routed_t2_stack(declared["hidden_size"], declared["intermediate_size"],
+                                      declared["expert_classes"], parallel.tp_size)
+        return
     require_routed_stack(declared["hidden_size"], declared["intermediate_size"],
                          declared["expert_classes"], parallel.tp_size)
 
@@ -886,7 +939,26 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             self._research_phase = 'failed'
             intake, self._rank_local_intake = self._rank_local_intake, None
             prepared = intake.finish(self._w13_len, self._w2_len)
-            if two_term:
+            from . import rdna_target as rd_target
+            from . import rdna_window_dispatch as rd_win
+
+            if rd_target.is_rdna_device(prepared.device):
+                def _warm_rdna(device, fam):
+                    from .. import rdna_quant, rdna_regdirect, rdna_regdirect_bf16
+
+                    probe = torch.empty(1, device=device, dtype=torch.bfloat16)
+                    if fam == "value":
+                        rdna_regdirect_bf16._extension(probe)
+                    else:
+                        rdna_quant._extension(probe)
+                        rdna_regdirect._extension(probe)
+
+                self._native = self._packed = rd_win.prepare_rdna_window_moe_from_packed(
+                    prepared, two_term=two_term, context=prefix, warm=_warm_rdna)
+                if two_term:
+                    from .short_conv_profile import install_short_conv_profile_output
+                    install_short_conv_profile_output()
+            elif two_term:
                 from ..regdirect_op import ResidentRegDirect
                 from .short_conv_profile import install_short_conv_profile_output
 
