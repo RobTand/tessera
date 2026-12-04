@@ -805,3 +805,36 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
     monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
     export.main()
     assert torch.equal(safetensors_torch.load_file(cached / "model.safetensors")[key], fresh)
+
+
+@pytest.mark.parametrize("partition", [True, False], ids=["part", "stock-twin"])
+def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, partition):
+    _declare_fixture_geometry(monkeypatch)
+    tensors = _checkpoint(experts=0)
+    src = tmp_path / "source"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps(_config()))
+    root = "model.language_model.layers.0.mlp"
+    weight_map = {}
+    for i, role in enumerate(("gate_proj", "up_proj"), 1):
+        name = f"{root}.{role}.weight"
+        shard = f"model-0000{i}-of-00002.safetensors"
+        safetensors_torch.save_file({name: tensors[name]}, str(src / shard))
+        weight_map[name] = shard
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    out, twin = tmp_path / "wire", tmp_path / "twin"
+    extra = PART_ARGV if partition else ("--stock-twin", str(twin))
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--grid", "E4M3", "--q256", "1024",
+                                      "--device", "cpu", "--passthrough-unrouted", *extra])
+    export.main()
+    manifest = _part_manifest(out)
+    for folder in [out] if partition else [out, twin]:
+        index = json.loads((folder / "model.safetensors.index.json").read_text())
+        written = {p.name for p in folder.glob("*.safetensors")}
+        assert len(written) == 1
+        assert written == set(index["weight_map"].values())
+        assert index["metadata"]["total_size"] == sum((folder / s).stat().st_size for s in written)
+    if partition:
+        assert set(manifest["export_partition"]["output_sha256"]) == written
+        parts.merge_serving_parts([out], tmp_path / "merged", src)

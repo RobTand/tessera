@@ -8996,6 +8996,10 @@ on, pinned by the dispatch command -- never a claim about the process that
 wrote the part; a selected host producer executes its own venv, and its
 environment is the receipt, not the image.
 
+A fused module can consume weights from two source shards and write its wire to one output shard.
+The exporter writes only shards with output tensors.
+It derives each checkpoint's byte total and each partition's shard hashes from the output index.
+
 The staged action also refuses an exhausted remaining deadline before
 starting either correctness or probe work; zero is never passed to GNU timeout.
 Both export wrappers require `PART_BOUND_S` in 1..2700; zero refuses rather
