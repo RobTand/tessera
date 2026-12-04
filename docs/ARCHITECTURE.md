@@ -568,6 +568,9 @@ The repository owns the serving Dockerfile, image job and source patch files und
 The Qwen4 image patch matches GDN constituent names at the parameter separator.
 An already fused QKVZ or BA parameter keeps its checkpoint name and carries no constituent shard ID.
 The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
+An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
+It refuses an existing index or a shard outside the single-file replacement case.
+An unindexed single-shard export can replace its one matching shard by atomic rename.
 Local routed methods require one expert-ID row per token and one weight per ID.
 They zero padded inputs, IDs, and weights before the native expert lookup.
 vLLM supplies the row mask. Active rows retain their router IDs.

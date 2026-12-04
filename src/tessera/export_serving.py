@@ -1174,6 +1174,10 @@ def _glm_head_shape(src, shards, config):
     return shape
 
 
+def checkpoint_shards(directory: Path):
+    return directory.glob("*.safetensors")
+
+
 def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected_shapes=None):
     """Project the decoder body and explicitly selected GLM head or vision weights.
 
@@ -1207,7 +1211,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                 snapshot.watch(src / shard)
     else:
         shards = {}
-        for path in sorted(src.glob("*.safetensors")):
+        for path in sorted(checkpoint_shards(src)):
             if snapshot is not None:
                 snapshot.watch(path)
             with safe_open(str(path), framework="pt") as handle:
@@ -3675,13 +3679,21 @@ def _main(resources):
                           inspected_shapes, identity_for, activation)
         return
 
+    twin = args.stock_twin
     if cached_export:
-        claim_cached_outputs(args.out, args.stock_twin)
+        claim_cached_outputs(args.out, twin)
         staging = resources.enter_context(
             tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out))
         verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
     else:
-        args.out.mkdir(parents=True, exist_ok=True)
+        for folder in (args.out,) if twin is None else (args.out, twin):
+            folder.mkdir(parents=True, exist_ok=True)
+            # A single shard can replace its own file by atomic rename.
+            replaceable = set(shards) if not sharded_source and not args.partition else set()
+            index = folder / "model.safetensors.index.json"
+            if (folder.samefile(args.src) or index.exists() or index.is_symlink()
+                    or any(path.name not in replaceable for path in checkpoint_shards(folder))):
+                raise SystemExit(f"existing checkpoint in {folder}; use a fresh output directory")
         verified = None
 
     def open_shard(shard):
@@ -3689,9 +3701,6 @@ def _main(resources):
             return verified.open(shard)
         return safe_open(str(args.src / shard), framework="pt")
 
-    twin = args.stock_twin
-    if twin is not None and not cached_export:
-        twin.mkdir(parents=True, exist_ok=True)
     started = time.time()
     new_weight_map: dict[str, str] = {}
     twin_weight_map: dict[str, str] = {}
@@ -4156,6 +4165,8 @@ def _main(resources):
             del pending_modules[module]
         for folder, payload, weight_map in ((args.out, shard_payload, new_weight_map),
                                             (twin, twin_payload, twin_weight_map)):
+            if folder is not None and not payload and (folder / shard).exists():
+                raise SystemExit(f"existing checkpoint shard {folder / shard} has no output tensors")
             if folder is not None and payload:
                 save_serving_shard(payload, folder / shard)
                 weight_map.update(dict.fromkeys(payload, shard))
