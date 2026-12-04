@@ -8,6 +8,14 @@ import sys
 from tempfile import TemporaryDirectory
 
 
+def num_vgpr(text, name):
+    """VGPR count of kernel `name`; ROCm 7.2.4 emits the directive as `.set .L<name>.num_vgpr`."""
+    match = re.search(rf"\.set (?:\.L)?{re.escape(name)}\.num_vgpr, (\d+)", text)
+    if match is None:
+        raise ValueError(f"{name}: missing .set ...num_vgpr directive")
+    return int(match[1])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", choices=("gfx1151", "gfx1201"))
@@ -50,7 +58,7 @@ def main():
             reducer = re.search(r"13reduce_splitsILi([12])ELi([14])E", name)
             if reducer or re.search(r"20reduce_splits_pairedILi", name):
                 next_free = int(re.search(r"\.amdhsa_next_free_vgpr (\d+)", metadata)[1])
-                used = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
+                used = num_vgpr(text, name)
                 if next_free != used:
                     raise ValueError(f"{name} has next_free_vgpr {next_free}, used {used}")
             if reducer:
@@ -84,7 +92,7 @@ def main():
             dump = dump or "0"
             lds, next_free, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
                                    for field in ("group_segment_fixed_size", "next_free_vgpr", "private_segment_fixed_size")]
-            vgprs = int(re.search(rf"\.set {re.escape(name)}\.num_vgpr, (\d+)", text)[1])
+            vgprs = num_vgpr(text, name)
             body = text[text.rindex(name + ":", 0, match.start()):match.start()]
             streaming = re.search(r"(?:global|flat)_load_(?:b32|dword)\b[^\n]*(?:TH_LOAD_NT|\bslc\s+dlc\b)", body)
             if bool(streaming) != (args.arch == "gfx1201" and mt == "1" and dump == "0"):

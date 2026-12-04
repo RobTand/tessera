@@ -805,3 +805,19 @@ def test_split_k_order_invariant_across_batches_and_routing():
             ref_gu = y_bits[:2]
         assert torch.equal(y_bits, ref_gu.repeat(m // 2, 1)), f"gate_up dense drift at M={m}"
     assert len(gu_slices) >= 3 and 1 in gu_slices, f"expected varying gate_up slices including 1, got {sorted(gu_slices)}"
+
+
+@pytest.mark.parametrize("prefix, count", [("", 44), (".L", 43)])
+def test_num_vgpr_directive_across_rocm_spellings(prefix, count):
+    from csrc.check_rdna_regdirect import num_vgpr
+
+    text = f"\t.set {prefix}kern.num_vgpr, {count}\n\t.set {prefix}other.num_vgpr, 7\n"
+    assert num_vgpr(text, "kern") == count
+
+
+@pytest.mark.parametrize("text", ["", "\t.set .Lother.num_vgpr, 7\n", "\t.set xkern.num_vgpr, 7\n"])
+def test_num_vgpr_missing_directive_names_the_kernel(text):
+    from csrc.check_rdna_regdirect import num_vgpr
+
+    with pytest.raises(ValueError, match="kern: missing .set"):
+        num_vgpr(text, "kern")
