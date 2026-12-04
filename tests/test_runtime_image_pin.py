@@ -598,3 +598,49 @@ def test_podman_census_reaches_launcher_in_flux(tmp_path, entry):
     assert result.returncode == 7, result.stdout + result.stderr
     assert (tmp_path / 'launcher-argv').read_text().splitlines()[:1] == [str(checkout)]
     assert 'root Docker inside a Flux job is refused' not in result.stderr
+
+
+def test_host_port_registry_references_resolve_and_declare():
+    """Registry host:port image references (e.g. local mirror 192.168.1.107:5000/...)
+    must parse, resolve via RepoDigests, emit container_env, and validate cleanly,
+    while rejecting malformed ports, tag+digest combos, and mid-path colons."""
+    from tessera.serving.contract import require_runtime_image
+
+    digest = "sha256:" + "04" * 32
+    repo = "192.168.1.107:5000/prismaquant/vllm-rocm"
+    ref = f"{repo}@{digest}"
+    tagged = f"{repo}:0.30.0.dev0-rocm714-gfx1201"
+
+    assert parse_reference(ref) == (repo, None, digest)
+    assert parse_reference(tagged) == (repo, "0.30.0.dev0-rocm714-gfx1201", None)
+    assert parse_reference(repo) == (repo, None, None)
+    assert parse_reference("localhost:5000/a:v1") == ("localhost:5000/a", "v1", None)
+    assert parse_reference("vllm/vllm-openai:5000") == ("vllm/vllm-openai", "5000", None)
+    assert require_runtime_image(ref) == ref
+
+    # Malformed host:port or tag+digest forms stay refused.
+    for bad in (
+        "registry.example/repo:café",
+        f"bad..registry:5000/repo@{digest}",
+        f"registry/a//b@{digest}",
+        f"{repo}:tag@{digest}",
+        f"192.168.1.107:0/prismaquant/vllm-rocm@{digest}",
+        f"192.168.1.107:70000/prismaquant/vllm-rocm@{digest}",
+        f"192.168.1.107:/prismaquant/vllm-rocm@{digest}",
+        f"prismaquant/vllm:5000/rocm@{digest}",
+    ):
+        assert parse_reference(bad) == (bad, None, None), bad
+        with pytest.raises(ValueError, match="exact digest reference"):
+            require_runtime_image(bad)
+
+    rec = resolve(ref, inspector=_inspector(repo_digests=[ref]))
+    assert rec["resolved_digest"] == digest
+    assert rec["resolved_reference"] == ref
+    env = container_env(rec)
+    assert env[CENSUS_IMAGE_ENV] == ref
+    decl = declared_reference(ref, env=env)
+    assert decl["image"] == ref and decl["schema"] == DECLARATION_SCHEMA
+
+def test_resolver_refuses_malformed_reference():
+    record = resolve("bad..registry:5000/a//b:dev", inspector=_inspector(repo_digests=[]))
+    assert record["refused"] and record["resolved_reference"] is None
