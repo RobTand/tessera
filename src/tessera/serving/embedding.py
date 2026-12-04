@@ -6,7 +6,7 @@ import torch
 from ..compact_prep import _nibble_at, _window_codes, _window_cut_state, gather_packed_fields
 from ..embedding_layout import EmbeddingLayout
 from ..vocab_geometry import embedding_partition, require_untied_embedding
-from ..encode import grid_vector_table
+from .._encode_tables import grid_vector_table
 from ..lane_planes import require_no_post_decode_transforms
 from ..planes import PlaneKind
 from ..wire import scales_from_lut, unpack_fp16

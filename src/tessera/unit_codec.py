@@ -28,7 +28,7 @@ from .grammar import (
 )
 from .container import ParsedArtifact, parse, serialize
 from .decode import reconstruct_unit
-from .encode import EncodedUnit
+from ._encode_tables import EncodedUnit
 from .errors import GrammarError
 from .layout import TerminalSpec, build_plane_region, build_planes, build_terminal
 from .manifest import (
@@ -1317,7 +1317,7 @@ def _tcq_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
         # codes run past 15 and the gather is an ``IndexError`` in a reader
         # that has already accepted the artifact.
         from .decode import decode_codes_mixed, unit_scale_field
-        from .encode import grid_value_table
+        from ._encode_tables import grid_value_table
 
         pre = decode_codes_mixed(unit, forests, code, apply_release=False)
         scale = unit_scale_field(unit, rows, cols)
@@ -1388,7 +1388,7 @@ def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
         # Both for the reason the TCQ reader gives.
         require_release_defined(grid)
         from .decode import decode_codes_mixed, unit_scale_field
-        from .encode import grid_value_table
+        from ._encode_tables import grid_value_table
 
         pre = decode_codes_mixed(unit, grid, None, apply_release=False)
         scale = unit_scale_field(unit, rows, cols)
@@ -1711,7 +1711,7 @@ def _release_placement(manifest, decoded, cols: int, n_released: int):
     and are read back here.
     """
     from .decode import release_order
-    from .encode import _canonical_release_order
+    from ._encode_tables import _canonical_release_order
 
     superblock = manifest.geometry.superblock_columns
     descriptor = manifest.plane(PlaneKind.RELEASE)
