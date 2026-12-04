@@ -575,6 +575,24 @@ def test_complete_explicit_stack_plan_still_merges_partial_matrix(tmp_path):
     assert manifest["totals"]["units"] == 6
 
 
+def test_routed_part_requires_roles(tmp_path):
+    source, (path,), plan = _moe_plan_parts(tmp_path, count=1)
+    parts.validate_serving_part(path, source, partition=(0, 1))
+    stack, = plan
+    shard = path / "model.safetensors"
+    manifest_path = path / "tessera_serving_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    part = manifest["export_partition"]
+    manifest["modules"][stack]["roles"] = []
+    _tensor_file(shard, part["source_tensors"])
+    part["output_sha256"][shard.name] = parts.sha256_file(shard)
+    manifest_path.write_text(json.dumps(manifest))
+    (path / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": dict.fromkeys(part["source_tensors"], shard.name)}))
+    with pytest.raises(ValueError, match=r"\.experts: roles must be a nonempty list"):
+        parts.validate_serving_part(path, source, partition=(0, 1))
+
+
 def test_routed_nvfp4_input_scales_are_expected_outputs(tmp_path):
     """A routed NVFP4 part writes one A-side scale per role, and merges.
 

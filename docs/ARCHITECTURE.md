@@ -5865,7 +5865,9 @@ older shard-split wire exports. Before creating its output it requires every
 partition exactly once, exact source-tensor ownership and coverage, identical
 source/config/tokenizer hashes, encoder source and behavior fixture hashes, full plan/options and
 dispatch-pinned runtime digest, and an index matching the hashed output files.
-It copies the containers unchanged under unique shard names, unions the schemes
+Partition validation and assembly require a nonempty `roles` list for each
+dense module and routed expert stack before they accept its wire outputs.
+Assembly copies the containers unchanged under unique shard names, unions the schemes
 and ignores, derives totals from the combined module records, and writes the
 final `config.json` last. Each assembled weight shard gains owner/group/other
 read bits so a root-squashed serving container can read it; no write or execute
