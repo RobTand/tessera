@@ -572,7 +572,7 @@ __device__ __forceinline__ int b8swz(int k) {
 __device__ __forceinline__ int b8off(int chunk, int k) {     // chunk: eight n
     return ((((chunk >> 1) ^ b8swz(k)) & 7) << 4) | ((chunk & 1) << 3);
 }
-__device__ __forceinline__ void mma16832_e4m3(float (&d)[4], const uint32_t (&a)[4],
+[[maybe_unused]] __device__ __forceinline__ void mma16832_e4m3(float (&d)[4], const uint32_t (&a)[4],
                                               const uint32_t (&b)[2]) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -2011,28 +2011,28 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                             w[c >> 1] |= uint32_t(bits) << (16 * (c & 1));
                                         }
                                         store_seg(out + (long)pos * p.out_stride + col, w);
-                                        continue;
-                                    }
-                                    float y[SEGW];
-                                    #pragma unroll
-                                    for (int c = 0; c < SEGW; ++c) y[c] = 0.f;
-                                    for (int s = 0; s < p.k_split; ++s) {
-                                        const float* src = p.partial + ((long)s * p.rows_x + pos) * p.N + col0 + n0 + cb;
-                                        if constexpr (SEGW == 4) {
-                                            const float4 v = __ldcg(reinterpret_cast<const float4*>(src));
-                                            y[0] += v.x; y[1] += v.y; y[2] += v.z; y[3] += v.w;
-                                        } else {
-                                            const float2 v = __ldcg(reinterpret_cast<const float2*>(src));
-                                            y[0] += v.x; y[1] += v.y;
+                                    } else {
+                                        float y[SEGW];
+                                        #pragma unroll
+                                        for (int c = 0; c < SEGW; ++c) y[c] = 0.f;
+                                        for (int s = 0; s < p.k_split; ++s) {
+                                            const float* src = p.partial + ((long)s * p.rows_x + pos) * p.N + col0 + n0 + cb;
+                                            if constexpr (SEGW == 4) {
+                                                const float4 v = __ldcg(reinterpret_cast<const float4*>(src));
+                                                y[0] += v.x; y[1] += v.y; y[2] += v.z; y[3] += v.w;
+                                            } else {
+                                                const float2 v = __ldcg(reinterpret_cast<const float2*>(src));
+                                                y[0] += v.x; y[1] += v.y;
+                                            }
                                         }
+                                        uint32_t w[SEGW / 2] = {};
+                                        #pragma unroll
+                                        for (int c = 0; c < SEGW; ++c) {
+                                            const float v = __fmul_rn(__fmul_rn(y[c], a_s), wsc[slot * BN + cb + c]);
+                                            w[c >> 1] |= (uint32_t)bf16_bits_rn(v) << (16 * (c & 1));
+                                        }
+                                        store_seg(out + (long)pos * p.out_stride + col0 + n0 + cb, w);
                                     }
-                                    uint32_t w[SEGW / 2] = {};
-                                    #pragma unroll
-                                    for (int c = 0; c < SEGW; ++c) {
-                                        const float v = __fmul_rn(__fmul_rn(y[c], a_s), wsc[slot * BN + cb + c]);
-                                        w[c >> 1] |= (uint32_t)bf16_bits_rn(v) << (16 * (c & 1));
-                                    }
-                                    store_seg(out + (long)pos * p.out_stride + col0 + n0 + cb, w);
                                 }
                             }
                         }
