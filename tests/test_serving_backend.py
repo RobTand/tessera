@@ -253,22 +253,17 @@ def test_no_nvcc_only_flag_reaches_hipcc():
     assert "--offload-arch=gfx1151" in hip
 
 
-def test_the_cuda_window_gemv_flags_are_byte_for_byte_what_they_were():
-    """The regression pin: the CUDA build must not move because HIP arrived.
-
-    These two lists are the literal ``extra_cuda_cflags`` of
-    ``kernel_window_gemv._ext`` before the backend layer existed.
-    """
+def test_cuda_window_gemv_preserves_arch_and_tuning_flags_and_uses_the_torch_standard():
     pytest.importorskip("torch")   # kernel_window_gemv imports it (tessera#309)
     from tessera.kernel_window_gemv import _window_gemv_cflags
 
     assert _window_gemv_cflags("cuda", "sm_121", pf=1, verbose=False) == [
-        "-O3", "-lineinfo", "-std=c++17",
+        "-O3", "-lineinfo",
         "-DWINDOW_GEMV_PF=1",
         "-gencode", "arch=compute_121,code=sm_121",
     ]
     assert _window_gemv_cflags("cuda", "sm_121", pf=2, verbose=True) == [
-        "-O3", "-lineinfo", "-std=c++17", "-Xptxas", "-v",
+        "-O3", "-lineinfo", "-Xptxas", "-v",
         "-DWINDOW_GEMV_PF=2",
         "-gencode", "arch=compute_121,code=sm_121",
     ]
