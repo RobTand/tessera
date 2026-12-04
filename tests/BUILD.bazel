@@ -112,6 +112,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_sum_routes_isa",
+    srcs = [
+        "_rdna_sum_routes_isa.py",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_wmma_bounds",
     srcs = [
         "_rdna_wmma_bounds.py",
@@ -230,6 +237,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:rdna_regdirect",
+        ":_rdna_sum_routes_isa",
     ],
 )
 
@@ -246,6 +254,9 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/test_rdna_regdirect_a4.hip",
     ],
+    deps = [
+        ":_rdna_sum_routes_isa",
+    ],
 )
 
 ts_py_library(
@@ -260,6 +271,9 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_regdirect_bf16.hip",
+    ],
+    deps = [
+        ":_rdna_sum_routes_isa",
     ],
 )
 
@@ -2721,6 +2735,7 @@ ts_py_library(
         "_rdna_quant_sources.py",
         "_rdna_route_checks.py",
         "_rdna_staging_check.py",
+        "_rdna_sum_routes_isa.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "_tautology.py",
@@ -11469,6 +11484,7 @@ ts_py_library(
         "_rdna_quant_sources.py",
         "_rdna_route_checks.py",
         "_rdna_staging_check.py",
+        "_rdna_sum_routes_isa.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "_tautology.py",
