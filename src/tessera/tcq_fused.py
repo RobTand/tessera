@@ -425,7 +425,7 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
         # empty ``[steps, cols]`` and its sse sums the pinned start's zeros
         # (or nothing), exactly ``0.0``.  Launching nothing answers the same.
         empty = torch.empty(steps, cols, dtype=torch.long, device=device)
-        return empty, torch.empty_like(empty), 0.0
+        return empty, torch.empty_like(empty), (0.0 if want_sse else None)
 
     tabs = _tables(forest, completion, code, device)
     states = code.states

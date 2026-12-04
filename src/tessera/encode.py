@@ -1602,6 +1602,12 @@ def _fit_lut(
         return _fit_lut_exact(targets, weights, global_scale, entries)
     device = targets.device
     grid_values = e4m3_positive_values(device) * global_scale          # [119]
+    if targets.numel() == 0:
+        first_byte = E4M3_NORMAL_BYTES[0]
+        return (
+            torch.arange(first_byte, first_byte + entries, dtype=torch.uint8, device=device),
+            grid_values[:entries],
+        )
     live = weights > 0
     # The live targets' range and the grid values below and up to it, read
     # from the device together.
