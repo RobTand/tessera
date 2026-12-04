@@ -752,7 +752,8 @@ def _seal_census_checkpoint(root, sidecars, expected_stamps, tokenizer):
         model["codebooks"] = codebooks
     model["auxiliary_files"] = {
         name: row for name, row in files.items()
-        if name.rsplit("/", 1)[-1] not in _MODEL_EXCLUDED and not name.endswith((".safetensors", ".pqcb"))
+        if name.rsplit("/", 1)[-1] not in _MODEL_EXCLUDED
+        and not _CENSUS_EVIDENCE.fullmatch(name) and not name.endswith((".safetensors", ".pqcb"))
     }
 
     def verify():

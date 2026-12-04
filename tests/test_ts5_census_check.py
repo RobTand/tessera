@@ -602,6 +602,7 @@ def test_overlapping_censuses_keep_checkpoint_identity(census_model):
     (".shipcard.extra.pqcb", "codebooks"), (".shipcard.note.json", "auxiliary_files"),
     ("tokenizer/shipcard.json", None),
     ("shipcard.route-census-" + "a" * 64 + ".json.tmp.safetensors", "weights"),
+    ("shipcard.route-census-" + "a" * 64 + ".json.tmp.gguf", None),
 ])
 def test_census_identity_includes_shipcard_prefixed_load_files(census_model, name, section):
     from tessera.checkpoint_identity import open_census_checkpoint

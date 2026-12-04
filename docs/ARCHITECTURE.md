@@ -9760,8 +9760,10 @@ Set `TESSERA_CENSUS_LOAD_VIEW_DIR` to select the private directory's parent.
 The defaults are `PQ_LOAD_VIEW_DIR` if set, then the checkpoint's parent.
 The parent must be outside the checkpoint.
 The census includes every top-level `.safetensors` file and refuses nested
-weight containers and symlink entries. Only the root `shipcard.json` is
-excluded from the load view. Weight suffixes take precedence over evidence names.
+weight containers and symlink entries. The private load view omits root
+`shipcard.json` and route-census evidence files unless they have a weight suffix.
+The model digest excludes root route-census evidence from its auxiliary files,
+including evidence names that end in `.gguf`.
 Before load, the census rejects config redirects in the checkpoint root and
 the selected tokenizer directory. It maps a local `--tokenizer` into the
 verified view. After load, it checks vLLM's resolved model and
