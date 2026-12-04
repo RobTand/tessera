@@ -25,7 +25,7 @@ from ..metadata import FP8_T2
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .glm53_shared_fold import native_call
-from .padding_mask import local_routed_inputs
+from .padding_mask import local_routed_inputs, require_routing_shape
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
                      moe_census_symbol_base as census_symbol_base,
@@ -1018,6 +1018,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 if self.moe.moe_parallel_config.tp_rank != self._tp_rank:
                     raise ValueError(f"{prefix}: research rank changed after construction")
             limit = self._require_native_contract(layer)
+            require_routing_shape(self.moe, x, topk_ids, topk_weights)
             x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             if x.shape[0] == 0:
                 return x.new_empty((0, int(declared['hidden_size'])))

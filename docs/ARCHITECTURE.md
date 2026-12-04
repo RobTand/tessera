@@ -571,7 +571,8 @@ The routed fused, routed register-direct, and window GEMV extensions use the C++
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
 It refuses an existing index or a shard outside the single-file replacement case.
 An unindexed single-shard export can replace its one matching shard by atomic rename.
-Local routed methods require one expert-ID row per token and one weight per ID.
+Local routed methods require one expert-ID row per token, including empty batches.
+Each row has `experts_per_token` IDs and one weight per ID.
 They zero padded inputs, IDs, and weights before the native expert lookup.
 vLLM supplies the row mask. Active rows retain their router IDs.
 The image job prints its job description; `--submit` submits through `tools/_suite_flux.py`.

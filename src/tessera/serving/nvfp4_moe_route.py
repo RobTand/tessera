@@ -23,7 +23,7 @@ from typing import Mapping
 
 import torch
 
-from .padding_mask import local_routed_inputs
+from .padding_mask import local_routed_inputs, require_routing_shape
 from .short_conv_profile import install_short_conv_profile_output
 from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
@@ -588,11 +588,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 raise ValueError(
                     f"tessera target {prefix!r}: the routed activation must be "
                     f"[tokens, {hidden}], got {tuple(x.shape)}")
-            top_k = int(self.moe.experts_per_token)
-            if topk_ids.shape[-1:] != (top_k,):
-                raise ValueError(
-                    f"tessera target {prefix!r}: routing must be [tokens, {top_k}], "
-                    f"got {tuple(topk_ids.shape)}")
+            require_routing_shape(self.moe, x, topk_ids, topk_weights)
             x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             out = layer.tessera_routed_fused(
                 x, topk_ids, topk_weights,

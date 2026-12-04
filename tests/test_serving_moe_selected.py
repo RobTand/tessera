@@ -374,3 +374,20 @@ def test_builder_records_rank_local_projection_groups(stub_runtime, family, grid
     assert layer.tessera_routed_groups == {
         "w13": {"rows": 2 * local, "columns": HIDDEN, "experts": EXPERTS, "members": ["gate_proj", "up_proj"]},
         "w2": {"rows": HIDDEN, "columns": local, "experts": EXPERTS, "members": ["down_proj"]}}
+
+
+@pytest.mark.parametrize("family,grid", [("TESSERA_FP8", "E4M3"), ("TESSERA_BF16", "BF16")])
+@pytest.mark.parametrize("tokens", [3, 0])
+def test_apply_rejects_wrong_experts_per_token(stub_runtime, monkeypatch, family, grid, tokens):
+    scheme = dict(_stack_scheme(EXPERTS, HIDDEN, INTER, 1024, 4096, 4096), family=family, grid=grid)
+    layer = _layer()
+    method = moe_route.build_tessera_moe_method(scheme, "m", "resident", layer)
+    method._research_phase = "ready"
+    method._packed = types.SimpleNamespace(device=torch.device("cpu"))
+    x = torch.empty(tokens, HIDDEN)
+    ids = torch.zeros(tokens, 1, dtype=torch.int32)
+    assert method.moe.experts_per_token == 2
+    monkeypatch.setattr(moe_route, "local_routed_inputs",
+                        lambda *args: pytest.fail("wrong top-k reached the padding mask"))
+    with pytest.raises(ValueError, match="experts_per_token"):
+        method.apply(layer, x, torch.ones_like(ids, dtype=torch.float), ids, None, None)
