@@ -463,7 +463,7 @@ _OBSERVER_LOCK = threading.Lock()
 
 @contextmanager
 def observe_routes():
-    """Collect all route events across threads for one eager generation in this process."""
+    """Collect route events across threads for one eager scoring window. A missing record marks a failed emission."""
     global _ROUTE_EVENTS
     if not _OBSERVER_LOCK.acquire(blocking=False):
         raise RuntimeError("route observation already active")
@@ -499,6 +499,7 @@ def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
     consumer treats missing-or-null as unknown and refuses a present-but-empty
     or non-string value as a defect.
     """
+    values = None
     try:
         values = {
             "kind": str(kind), "policy": str(policy), "symbol": str(symbol),
@@ -519,9 +520,6 @@ def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
             # unobserved rather than as a claim.
             "kernel_schedule": kernel_schedule,
         }
-        events = _ROUTE_EVENTS
-        if events is not None:
-            events.append((layer, values))
         for field in ROUTE_FIELDS:
             setattr(layer, f"{ATTR_PREFIX}{field}", values[field])
         trace = _TRACE
@@ -529,6 +527,10 @@ def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
             trace.count(layer, values)
     except Exception:  # noqa: BLE001 -- telemetry must never break a request
         pass
+    finally:
+        events = _ROUTE_EVENTS
+        if events is not None:
+            events.append((layer, values))
 
 
 class _RouteTrace:

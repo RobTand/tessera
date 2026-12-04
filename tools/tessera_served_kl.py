@@ -56,6 +56,7 @@ def audit_routes(events, modules, platform_name, routes):
     for layer, route in events:
         kl.require(layer in modules, "observed route outside priced modules")
         name, spec = modules[layer]
+        kl.require(route is not None, f"incomplete route for {name}")
         structure = spec.get("structure", "dense")
         kl.require(structure in routes and STRUCTURE_BY_RECORD_KIND.get(route["kind"]) == structure,
                    f"unexpected route for {name}: {route}")
