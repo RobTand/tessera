@@ -1618,9 +1618,13 @@ def _fit_lut(
     # entries equal, so ``argmin |s - t|`` is monotone in ``s``.
     lo = torch.where(live, targets, float("inf")).amin()
     hi = torch.where(live, targets, float("-inf")).amax()
+    normal_min = torch.finfo(grid_values.dtype).tiny
     count, below, upto, ordered = torch.stack([
         live.sum(), (grid_values < lo).sum(), (grid_values <= hi).sum(),
         ((~live | (targets.isfinite() & weights.isfinite())).all()
+         & grid_values.isfinite().all()
+         & (grid_values[0] >= normal_min)
+         & (grid_values[1:] > grid_values[:-1]).all()
          & (hi <= grid_values[-1]) & (lo >= -grid_values[-1])).long(),
     ]).tolist()
     if not count:

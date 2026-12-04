@@ -163,7 +163,7 @@ def _exact_unit(n, seed):
 
 
 @cuda
-@pytest.mark.parametrize("n", [128, 1024, 4000])
+@pytest.mark.parametrize("n", [128, 1024, 3000])
 def test_the_fused_elimination_is_the_reference_on_exact_losses(n):
     t, w = _exact_unit(n, seed=n)
     grid = enc.e4m3_positive_values("cuda")
@@ -176,6 +176,26 @@ def test_the_fused_elimination_is_the_reference_on_exact_losses(n):
     assert n * 81 < 2 ** 18
     want = enc._lut_eliminate_reference(t, w, table, 16)
     assert torch.equal(eliminate_fused(t, w, table, 16), want)
+
+
+def test_subnormal_underflow_global_scale_falls_back_to_reference(monkeypatch):
+    """A tiny ``global_scale`` that rounds low E4M3 entries into subnormals or
+    duplicate zeros violates the strictly-normal spacing guard and must route
+    to ``_lut_eliminate_reference`` (never ``eliminate_fused``)."""
+    called = []
+    real_elim = enc._lut_eliminate
+
+    def spy(s, w, table, entries, ordered):
+        called.append(ordered)
+        return real_elim(s, w, table, entries, ordered)
+
+    monkeypatch.setattr(enc, "_lut_eliminate", spy)
+    gs = float(2.0 ** -145)
+    grid = enc.e4m3_positive_values() * gs
+    targets = torch.tensor([0.0, float(grid[-1])] * 32, dtype=torch.float32)
+    weights = torch.ones_like(targets)
+    enc._fit_lut(targets, weights, gs, swaps=0)
+    assert called == [False]
 
 
 @cuda
