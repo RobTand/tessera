@@ -53,7 +53,7 @@ from typing import Any, Callable, Mapping
 from tessera.dev_mode import dev_mode_enabled, seal_check
 from tessera.image_metadata import (
     CENSUS_DECLARATION_ENV, CENSUS_IMAGE_ENV, DECLARATION_SCHEMA,
-    DECLARATION_SOURCE, RuntimeImageError, _DIGEST_REFERENCE, declared_reference,
+    DECLARATION_SOURCE, RuntimeImageError, declared_reference,
     parse_reference,
 )
 __all__ = [
@@ -97,7 +97,7 @@ def pinned_reference(contract: Mapping[str, Any] | None = None) -> str:
                 "the serve-image pin lives there and nowhere else",
                 {"refused": True, "reason": "pin_missing"})
         node = node[key]
-    if not isinstance(node, str) or not _DIGEST_REFERENCE.match(node):
+    if not isinstance(node, str) or parse_reference(node)[2] is None:
         raise RuntimeImageError(
             f"runtime_contract.json {'.'.join(PIN_CONTRACT_FIELD)} is {node!r}, "
             "which is not a digest reference (repository@sha256:<64 hex>). A tag "

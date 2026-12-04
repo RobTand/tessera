@@ -575,27 +575,43 @@ def cell_key_compatibility(cells) -> dict[str, tuple]:
 
 def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None,
                          activation_contract=None, graph_mode="none") -> bool:
-    """Use a build key, or the historical image map when no build is supplied."""
+    """Match the cell image policy and any supplied build key."""
     recorded_image, modes = cell_runtime_scope(cell)
     if graph_mode == "cuda_graph":
         graph_mode = "full_replay"
     if activation_contract is None:
         activation_contract = _legacy_activation(cell.get("family"))
     if (execution_mode not in modes or activation_contract != cell_activation_contract(cell)
-            or graph_mode != cell["runtime"].get("graph_mode", "none")):
+            or graph_mode != cell["runtime"].get("graph_mode", "none")
+            or (cell["runtime"].get("exact_image_only") and image != recorded_image)):
         return False
     if kernel_build is not None:
         return cell_kernel_build(cell) == kernel_build
     return recorded_image == image
 
 
+def _cell_runtime(cell, at, required):
+    runtime = cell.get("runtime")
+    fields = RUNTIME_SCOPE_KEYS | RUNTIME_VERSION_KEYS | RUNTIME_CODE_KEYS | {
+        "kernel_build", "graph_mode", "exact_image_only"}
+    _require_keys(runtime, at, required=required, optional=fields | {"must_understand"})
+    exact = runtime.get("exact_image_only", False)
+    if not isinstance(exact, bool):
+        raise ValueError(f"{at}.exact_image_only must be a boolean")
+    marked = runtime.get("must_understand", [])
+    if (not isinstance(marked, list) or any(not isinstance(k, str) or k not in fields for k in marked)
+            or len(set(marked)) != len(marked)):
+        raise ValueError(f"{at}.must_understand must list unique known runtime fields")
+    if exact and "exact_image_only" not in marked:
+        raise ValueError(f"{at}.must_understand must include exact_image_only when true")
+    return runtime
+
+
 def cell_runtime_scope(cell: Mapping[str, Any],
                        where: str = "lane_eligibility cell") -> tuple[str, tuple[str, ...]]:
     """The explicit runtime scope a cell attests; no global image fallback."""
-    runtime = cell.get("runtime")
     at = f"{where}.runtime"
-    _require_keys(runtime, at, required=set(RUNTIME_SCOPE_KEYS),
-                  optional=RUNTIME_VERSION_KEYS | RUNTIME_CODE_KEYS | {"kernel_build", "graph_mode"})
+    runtime = _cell_runtime(cell, at, RUNTIME_SCOPE_KEYS)
     if runtime.get("graph_mode", "none") not in ("none", "full_replay"):
         raise ValueError(f"{at}.graph_mode must be none or full_replay")
     image = require_runtime_image(runtime["image"], f"{at}.image")
@@ -618,10 +634,8 @@ def cell_runtime_versions(cell: Mapping[str, Any],
     global version block; :func:`cell_runtime_scope` is the lenient reader
     for the census join.
     """
-    runtime = cell.get("runtime")
     at = f"{where}.runtime"
-    _require_keys(runtime, at, required=set(RUNTIME_SCOPE_KEYS | RUNTIME_VERSION_KEYS),
-                  optional=RUNTIME_CODE_KEYS | {"kernel_build", "graph_mode"})
+    runtime = _cell_runtime(cell, at, RUNTIME_SCOPE_KEYS | RUNTIME_VERSION_KEYS)
     out = []
     for field in ("vllm", "torch"):
         value = runtime[field]

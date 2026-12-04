@@ -576,7 +576,12 @@ The job requests central processors only. This change starts no image build.
 Cells use kernel build and module kind for portable lookup.
 The compatibility map preserves historical cell identifiers and image-only calls.
 Legacy build names identify recorded toolchain scopes. They do not prove native binary equivalence.
-An explicit build context selects the portable key. The image remains provenance.
+By default, a supplied build selects the portable key. An image-only query requires the recorded image.
+Cells qualified on a patched Qwen4 image must set `runtime.exact_image_only` to `true`
+and `runtime.must_understand` to `["exact_image_only"]` in lane schema v12.
+These cells require the recorded manifest for every lookup. A supplied build must also match.
+A registry port in an image reference must be in the range 1 through 65535.
+Readers must refuse a runtime that marks a field they do not understand.
 Existing defaults, pins, wire bytes, rungs, evidence and paired-rank checks remain unchanged.
 No new device qualification or performance claim accompanies this change.
 Both validators reject overlapping image-only and kernel-build scopes.
