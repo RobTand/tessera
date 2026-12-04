@@ -3649,6 +3649,8 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                 owner = vllm_module_name(entry, fused[0] + ".weight" if fused else source).rpartition(".")[0]
                 wire_owner = vllm_module_name(entry, wire).rpartition(".")[0]
                 if owner in offered:
+                    if mapped_head_owner(entry, source, offered) != owner:
+                        raise ValueError(f"{source}: the LM head source must map to {owner}.weight")
                     if name != owner:
                         raise ValueError(f"{source}: manifest target {name!r} requires canonical LM head owner {owner!r}")
                     choice = plan.get(source) if isinstance(plan, dict) else None

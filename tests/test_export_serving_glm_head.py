@@ -26,6 +26,7 @@ RUNTIME_HEAD = "language_model.lm_head.weight"
 EMBED = "model.language_model.embed_tokens.weight"
 BODY = "model.language_model.layers.0.mlp.down_proj.weight"
 CHOICE = {"grid": "E4M3", "q256": 768}
+BF16_CHOICE = {"grid": "BF16", "q256": 1024}
 
 
 def config(vocab=128, hidden=32):
@@ -49,6 +50,13 @@ def run_export(src, monkeypatch, plan, *args, grid="E4M3", out=None):
         patch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
         export.main()
     return out
+
+
+@pytest.fixture
+def qwen4_bf16_head(tmp_path):
+    source = config(64, 32)
+    source["architectures"] = [QWEN4]
+    return _write(tmp_path, {HEAD: torch.ones(64, 32, dtype=torch.bfloat16)}, source)
 
 
 def test_projection_requires_the_exact_selected_source_name(tmp_path):
@@ -265,6 +273,40 @@ def test_partition_refuses_head_omitted_from_sealed_plan(tmp_path, monkeypatch, 
             merge_serving_parts([selected, empty], merged, src)
         else:
             validate_serving_part(selected, src, partition=(0, 2))
+    assert not merged.exists()
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+def test_partition_refuses_bias_as_head_weight(tmp_path, monkeypatch, qwen4_bf16_head, merge):
+    src = qwen4_bf16_head
+    out = run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, "--layers", "0", "--partition", "0/1",
+                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+    validate_serving_part(out, src, partition=(0, 1))
+    merge_serving_parts([out], tmp_path / "control", src)
+
+    bias = "lm_head.bias"
+    save_file({bias: torch.zeros(64, dtype=torch.bfloat16)}, str(src / "model.safetensors"))
+    plan_path = tmp_path / "plan.json"
+    plan = {bias: BF16_CHOICE}
+    plan_path.write_text(json.dumps(plan))
+    manifest_path = out / "tessera_serving_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    part = manifest["export_partition"]
+    part["source_tensors"] = [bias]
+    part["identity"]["source"] = source_part_identity(src)
+    part["identity"]["options"].update(plan=plan, plan_sha256=sha256_file(plan_path))
+    manifest["plan_sha256"] = part["identity"]["options"]["plan_sha256"]
+    module, = manifest["modules"].values()
+    role, = module["roles"]
+    role["tensor"] = bias
+    manifest_path.write_text(json.dumps(manifest))
+
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=r"lm_head\.bias: .*LM head.*\.weight"):
+        if merge:
+            merge_serving_parts([out], merged, src)
+        else:
+            validate_serving_part(out, src, partition=(0, 1))
     assert not merged.exists()
 
 
