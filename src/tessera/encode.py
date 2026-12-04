@@ -2208,9 +2208,9 @@ def _refit_scales_lut_metric(
         B = (W.reshape(rows, nb, half) * Ub * h).sum(dim=2)
         target = torch.where(A > 0, B / A.clamp_min(1e-30), S)
 
-        def cost(C: torch.Tensor) -> float:
+        def cost(C: torch.Tensor) -> torch.Tensor:
             q = A * C * C - 2.0 * B * C
-            return float(q.sum() if rw is None else (q * rw).sum())
+            return q.sum() if rw is None else (q * rw).sum()
     else:
         H = metric.to(W.dtype).to(W.device)
         Hd = torch.diagonal(H.reshape(nb, half, nb, half), dim1=0, dim2=2).permute(2, 0, 1)
@@ -2251,10 +2251,10 @@ def _refit_scales_lut_metric(
         t = torch.where(den > 0, num / den.clamp_min(1e-30), torch.zeros_like(num))
         target = S + t.clamp_min(0.0).unsqueeze(1) * step
 
-        def cost(C: torch.Tensor) -> float:
+        def cost(C: torch.Tensor) -> torch.Tensor:
             Ec = W - C.repeat_interleave(half, dim=1) * U
             q = (Ec @ H) * Ec
-            return float(q.sum() if rw is None else (q * rw).sum())
+            return q.sum() if rw is None else (q * rw).sum()
 
     diagnostic = _REFIT_DIAG
     if diagnostic is not None:
@@ -2274,9 +2274,18 @@ def _refit_scales_lut_metric(
 
     flat_t, flat_w = target.reshape(-1), weights.reshape(-1)
 
-    best_bytes, best_index, best_eff = table_bytes, index.long(), S
+    # Each candidate is kept on the device by the same strict accept test the
+    # host comparison made: a float32 cost read as a Python float compares as
+    # the float32 does, NaN included.  ``won`` indexes ``labels``.
+    best_bytes, best_index, best_eff = table_bytes, index.long().reshape(-1), S
     before = best = cost(S)
-    won = "kept"
+    labels = ("kept", "old-table", "new-table", _LUT_LANDING)
+    won = torch.zeros((), dtype=torch.long, device=S.device)
+
+    def keep(here, code):
+        take = here < best
+        return take, torch.where(take, here, best), torch.where(take, code, won)
+
     if _LUT_LANDING == "table":
         old_table = _lut_values(table_bytes, global_scale)
         new_bytes, new_table = _fit_lut(flat_t, flat_w, global_scale, table_bytes.numel(),
@@ -2288,13 +2297,14 @@ def _refit_scales_lut_metric(
         # makes this monotone once the cross-block terms are charged -- under a
         # separable metric it never wins, because re-assignment lands every block
         # on its own minimiser.
-        for label, cand_bytes, cand_table in (("old-table", table_bytes, old_table),
-                                              ("new-table", new_bytes, new_table)):
+        for code, cand_bytes, cand_table in ((1, table_bytes, old_table),
+                                             (2, new_bytes, new_table)):
             idx = _nearest(flat_t, cand_table)
             eff = cand_table[idx].reshape(rows, nb)
-            here = cost(eff)
-            if here < best:
-                best, best_bytes, best_index, best_eff, won = here, cand_bytes, idx, eff, label
+            take, best, won = keep(cost(eff), code)
+            best_bytes = torch.where(take, cand_bytes, best_bytes)
+            best_index = torch.where(take, idx, best_index)
+            best_eff = torch.where(take, eff, best_eff)
     else:
         # The ceiling read (issue #50, ``lut_landing``).  One candidate against
         # the plane the unit has, scored on the same full quadratic and kept
@@ -2310,9 +2320,8 @@ def _refit_scales_lut_metric(
             cand = free[_nearest(flat_t, free)].reshape(rows, nb)
         else:
             cand = target
-        here = cost(cand)
-        if here < best:
-            best, best_eff, won = here, cand, _LUT_LANDING
+        take, best, won = keep(cost(cand), 3)
+        best_eff = torch.where(take, cand, best_eff)
     landed = best
     coupled = None
     if coupled_landing and metric.ndim == 2:
@@ -2333,12 +2342,13 @@ def _refit_scales_lut_metric(
                 f"lut_landing({_LUT_LANDING!r}) removed it, so the two cannot be "
                 "read in one refit"
             )
+        best = float(best)
         c_eff, c_index, c_cost, coupled = _coupled_landing(
             W, U, Ub, H, A, best_eff, best_index.reshape(rows, nb),
             _lut_values(best_bytes, global_scale), half, best, row_weight=rw)
         if c_cost < best:
             best_eff, best_index, best = c_eff, c_index.reshape(-1), c_cost
-            won = won + "+coupled"
+            labels = tuple(label + "+coupled" for label in labels)
         else:
             # The incumbent stands; the record describes the plane returned,
             # which is what the sink's one consumer scores.
@@ -2375,13 +2385,13 @@ def _refit_scales_lut_metric(
             "gauss_seidel_requested": bool(gauss_seidel),
             "metric_ndim": int(metric.ndim),
             "rows": int(rows), "blocks": int(nb),
-            "before": before,
-            "stepped": cost(stepped),
-            "continuous": cost(target),
-            "landed": landed,
+            "before": float(before),
+            "stepped": float(cost(stepped)),
+            "continuous": float(cost(target)),
+            "landed": float(landed),
             "landing": _LUT_LANDING,
             "reverted": int((~valid).sum()),
-            "candidate": won,
+            "candidate": labels[int(won)],
             **({} if coupled is None else {
                 "coupled": coupled["cost"], "coupled_sweeps": coupled["sweeps"],
                 "coupled_moves": coupled["moves"]}),
@@ -2563,20 +2573,20 @@ def _refit_scales_lut(
     # a held half under the new table is charged at its true cost and the
     # step is monotone with no hole: under the old table each valid half
     # lands on its exact minimiser and each held half on the entry it holds.
-    def exact_cost(table: torch.Tensor) -> "tuple[torch.Tensor, float]":
+    def exact_cost(table: torch.Tensor) -> "tuple[torch.Tensor, torch.Tensor]":
         index = _nearest(targets, table)
         c = table[index]
-        return index, float((A * c * c - 2.0 * B * c).sum())
+        return index, (A * c * c - 2.0 * B * c).sum()
 
     old_table = _lut_values(table_bytes, global_scale)
     new_bytes, new_table = _fit_lut(targets, weights, global_scale, table_bytes.numel(),
                                     exact=exact_fit)
     old_index, old_cost = exact_cost(old_table)
     new_index, new_cost = exact_cost(new_table)
-    if new_cost < old_cost:
-        table_bytes, table, index = new_bytes, new_table, new_index
-    else:
-        table, index = old_table, old_index
+    # The strict test a host comparison of the two floats made, NaN included.
+    take = new_cost < old_cost
+    table_bytes = torch.where(take, new_bytes, table_bytes)
+    table, index = torch.where(take, new_table, old_table), torch.where(take, new_index, old_index)
     return table_bytes, index.to(torch.uint8), table[index]
 
 
