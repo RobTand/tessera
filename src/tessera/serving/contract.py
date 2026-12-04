@@ -1174,12 +1174,13 @@ def _validate_serving_loader(loaded_by: Any, at: str) -> None:
     """``loaded_by`` names a module of this serving package that exists."""
     from importlib import util as importlib_util
 
-    if not isinstance(loaded_by, str) or not loaded_by.startswith(f"{__package__}."):
+    published = PLUGIN_ENTRY_POINT.split()[-1].split(":", 1)[0] + "."
+    if not isinstance(loaded_by, str) or not loaded_by.startswith(published):
         raise ValueError(
             f"{at}.loaded_by is {loaded_by!r}; an entry belongs in this table only when the "
             f"library can be resident in a SERVING process, so it is loaded by a "
-            f"{__package__}.* module. A producer-side extension does not belong here.")
-    if importlib_util.find_spec(loaded_by) is None:
+            f"{published}* module. A producer-side extension does not belong here.")
+    if importlib_util.find_spec("." + loaded_by.removeprefix(published), __package__) is None:
         raise ValueError(f"{at}.loaded_by names no module in this build: {loaded_by!r}")
 
 
@@ -3634,9 +3635,26 @@ def offered_head_owners(entry) -> set[str]:
             if row["class"] == "ParallelLMHead"}
 
 
+def _mapped_parameters(entry, keys):
+    _require_replayable_mapper(entry.get("hf_to_vllm_mapper_unstacked") or {})
+    for key in keys:
+        try:
+            mapped = vllm_module_name(entry, key)
+        except ValueError:
+            continue  # The mapper drops this key.
+        yield key, mapped
+
+
+def mapped_head_owner(entry, key, offered):
+    if offered and key.endswith(".weight"):
+        owner, _, field = vllm_module_name(entry, key).rpartition(".")
+        if field == "weight" and owner in offered:
+            return owner
+    return None
+
+
 def require_head_source_names(entry, keys, owners, text) -> None:
     """Reserve each selected head's runtime parameters for the exporter."""
-    _require_replayable_mapper(entry.get("hf_to_vllm_mapper_unstacked") or {})
     sources = {owner: source for source, owner in owners.items()}
     if entry["architecture"] == "Glm5NextForConditionalGeneration":
         layers = int(text.get("num_nextn_predict_layers") or 0)
@@ -3647,26 +3665,35 @@ def require_head_source_names(entry, keys, owners, text) -> None:
             draft_heads = glm_mtp_vocab_weights(first, layers, head=True)
             if aliases := draft_heads.intersection(keys):
                 raise ValueError(f"{sorted(aliases)}: the GLM MTP draft shares the selected LM head")
-    for key in keys:
-        try:
-            owner, _, _ = vllm_module_name(entry, key).rpartition(".")
-        except ValueError:
-            continue
+    for key, mapped in _mapped_parameters(entry, keys):
+        owner = mapped.rpartition(".")[0]
         if owner in sources and key != sources[owner]:
             raise ValueError(f"{sources[owner]}: {key} also targets the selected head {owner}")
 
 
-def require_part_head_sources(config, keys, modules) -> None:
+def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None) -> None:
+    """Bind part targets to their source heads and require unique mapped tensor keys."""
     entry = construction_entry(config.get("architectures"))
+    if entry is None:
+        return
     offered = offered_head_owners(entry)
     owners = {}
-    for name, module in modules.items():
-        for role in module["roles"]:
-            source = role.get("source_tensor", role["tensor"])
-            if name in offered:
-                owners[source] = name
+    if offered and modules:
+        for name, module in modules.items():
+            for role in module["roles"]:
+                source = role.get("source_tensor", role["tensor"])
+                owner = mapped_head_owner(entry, source, offered)
+                if owner is not None or name in offered:
+                    if name != owner:
+                        raise ValueError(f"{source}: manifest target {name!r} requires canonical LM head owner {owner!r}")
+                    owners[source] = owner
     if owners:
-        require_head_source_names(entry, keys, owners, config.get("text_config", config))
+        require_head_source_names(entry, source_keys, owners, config.get("text_config", config))
+    seen = {}
+    for key, mapped in _mapped_parameters(entry, output_keys):
+        if mapped in seen:
+            raise ValueError(f"{seen[mapped]} and {key} both map to runtime parameter {mapped}")
+        seen[mapped] = key
 
 
 #: The ``WeightsMapper`` fields ``vllm_module_name`` replays, in vLLM's own
