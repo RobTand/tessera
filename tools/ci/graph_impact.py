@@ -9,7 +9,7 @@ labels and Rust crates. With loc, its keys also declare unreached source files;
 without it, source nodes are edge endpoints minus test IDs, plus test reach.
 Zero-line files count in U but contribute zero weight to LOC-weighted U.
 
-``measure(tests, edges, loc=None, test_packages=None)`` returns a JSON-serializable measurement.
+``measure(tests, edges, loc=None, test_packages=None, data_only_reach=None)`` returns a JSON-serializable measurement.
 ``compare(base, head, baseline, changed_tests=(), allowlist=None)`` returns
 failures. Package maxima permit inherited reach; only SCC and edge rules
 fail. U/LOC U are reported and keep their minimum on explicit baseline writes.
