@@ -701,7 +701,12 @@ def serialize_unit(
         rates=rates,
         planes=planes,
         terminals=(terminal,),
-        payload_digest=hashlib.sha256(region).digest(),
+        # The terminal already hashed this region; reuse it when it covers the
+        # whole of it, which is every unit this tree writes.
+        payload_digest=(
+            terminal.payload_digest if terminal.exact_bytes == len(region)
+            else hashlib.sha256(region).digest()
+        ),
         span=span,
         scale_plane=scale_plane,
         body=body,
