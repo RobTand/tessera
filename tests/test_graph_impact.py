@@ -284,7 +284,7 @@ _PROMOTION = ('serving/route', 'src/staged')
 
 
 def _stage_graph(core, *extra_edges, missing_peer=None, extra_sources=()):
-    tests = ('tests/stage', 'tests/route', 'tests/data', 'tests/unrelated')
+    tests = ('tests/stage', 'tests/route', 'tests/program', 'tests/unrelated')
     edges = {
         *((test, 'src/peer') for test in tests if test != missing_peer),
         *((test, 'tests/conftest') for test in tests),
@@ -293,8 +293,8 @@ def _stage_graph(core, *extra_edges, missing_peer=None, extra_sources=()):
         ('tests/unrelated', 'src/hub'), ('tools/cli', 'src/hub'), ('src/hub', 'src/wired'),
         ('tests/unrelated', 'src/staged_other'), *extra_edges,
     }
-    # The data test reaches the caller without an import. Only blame sees this path.
-    paths = edges | {('tests/data', 'serving/route')}
+    # The program test launches the caller. The launch is outside the import graph.
+    paths = edges | {('tests/program', 'serving/route')}
     sources = {node for edge in paths for node in edge if not node.startswith('tests/')} | set(extra_sources)
 
     def reach(start):
@@ -311,7 +311,7 @@ def _stage_graph(core, *extra_edges, missing_peer=None, extra_sources=()):
 
 
 @pytest.mark.parametrize('harness', [False, True], ids=['production', 'experiment-consumer'])
-def test_promote_a_staged_chain_with_a_data_consumer(tessera, harness):
+def test_promote_a_staged_chain_with_a_program_consumer(tessera, harness):
     core = tessera.core
     before = [('experiments/harness', 'src/staged'), ('experiments/harness', 'src/leaf')] if harness else []
     base = _stage_graph(core, *before)
@@ -372,6 +372,69 @@ def test_promotion_requires_the_entry_caller_in_measured_test_reach(tessera):
         f'gate accepted {edge} although tests/scan never reached serving/route in the base: {errors}')
     assert any(e.startswith('existing test reach grew:') and 'tests/scan +1' in e and edge in e for e in errors)
     assert core.promoted_sources(base, head) == {}
+
+
+@pytest.mark.parametrize('caller_access', ['import', 'program', 'data', 'test_data', 'both'])
+def test_promotion_requires_import_or_program_reach(tessera, tmp_path, caller_access):
+    caller, staged = 'tools/routes/entry.py', 'tools/stage/staged.py'
+    test, peer = 'tests/test_route.py', 'tools/stage/peer.py'
+    files = {
+        tessera.graph.CONFTEST: '', 'pyproject.toml': '',
+        test: 'from stage import peer, consumer\n',
+        'tests/test_stage.py': 'from stage import staged, peer\n',
+        caller: '', staged: '', peer: '', 'tools/stage/consumer.py': '',
+    }
+    if caller_access in {'import', 'both'}:
+        files[test] += 'import routes.entry\n'
+    if caller_access == 'program':
+        files['tools/stage/consumer.py'] = 'import runpy\nrunpy.run_path("tools/routes/entry.py")\n'
+    if caller_access in {'data', 'both'}:
+        files['tools/stage/consumer.py'] = 'from pathlib import Path\nPath("tools/routes/entry.py").read_text()\n'
+    if caller_access == 'test_data':
+        files['tools/stage/consumer.py'] = (
+            'def entry(path):\n    return path.with_name("entry.py").read_text()\n'
+        )
+    for name, source in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source)
+
+    built = tessera.graph.Graph(tessera.evidence.Evidence(tmp_path, list(files)))
+    assert (caller in built.data['tools/stage/consumer.py']) == (caller_access in {'data', 'both'})
+    assert (caller in built.test_data(test)) == (caller_access == 'test_data')
+    base = tessera.measure_tree(tmp_path, list(files))
+    assert caller in base['reach'][test] and staged not in base['reach'][test]
+    (tmp_path / caller).write_text('import stage.staged\n')
+    if caller_access in {'data', 'test_data'}:
+        (tmp_path / 'tools/stage/consumer.py').write_text(
+            files['tools/stage/consumer.py'] + 'import stage.staged\n')
+    head = tessera.measure_tree(tmp_path, list(files))
+    assert staged in head['reach'][test]
+
+    core = tessera.core
+    data_only = caller_access in {'data', 'test_data'}
+    errors = core.compare(base, head, core.baseline_record(base))
+    if data_only:
+        assert any(error.startswith('existing source fanout grew:') for error in errors), errors
+        assert any(error.startswith('existing test reach grew:') for error in errors), errors
+    else:
+        assert errors == []
+    assert core.promoted_sources(base, head) == ({} if data_only else {staged: 'tools/stage'})
+    assert base['data_only_reach'] == ({test: [caller]} if data_only else {})
+    assert test in base['selectors'][caller]
+
+
+@pytest.mark.parametrize('entries', [None, {'test': 'source'}, {'test': [1]},
+                                     {'other': ['source']}, {'test': ['outside']}])
+def test_core_refuses_invalid_data_only_reach(tessera, entries):
+    core = tessera.core
+    live = core.measure({'test': {'source'}}, set())
+    baseline = core.baseline_record(live)
+    assert core.compare(live, live, baseline) == []
+    malformed = dict(live, data_only_reach=entries)
+    for base, head in ((malformed, live), (live, malformed)):
+        with pytest.raises(ValueError, match='data_only_reach'):
+            core.compare(base, head, baseline)
 
 
 @pytest.mark.parametrize('diff_source', ['argument', 'measurement', 'accepted-test-edge'])
@@ -450,8 +513,8 @@ def test_promoted_sources_give_an_existing_consumer_no_reach_budget(tessera):
 
 def test_promotion_requires_a_peer_that_reached_every_head_consumer_in_base(tessera):
     core = tessera.core
-    base = _stage_graph(core, missing_peer='tests/data')
-    head = _stage_graph(core, _PROMOTION, missing_peer='tests/data')
+    base = _stage_graph(core, missing_peer='tests/program')
+    head = _stage_graph(core, _PROMOTION, missing_peer='tests/program')
     assert any('src/staged +2' in e for e in core.compare(base, head, core.baseline_record(base)))
     assert core.promoted_sources(base, head) == {}
 
