@@ -1,4 +1,4 @@
-"""Device-specific, default-off qualification for native block-scaled FP4.
+"""Device-specific, default-off qualification for block-scaled FP4 and RDNA WMMA arithmetic.
 
 Finite probes attest a measured implementation model. They are not a universal
 hardware proof. The independent reference uses exact represented operands.
@@ -7,48 +7,49 @@ from __future__ import annotations
 
 import math
 import re
+import struct
 from fractions import Fraction
 
-INSTRUCTION = "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3"
+from .arithmetic_models import (
+    ALIGNMENT_BITS,
+    ARITHMETIC_MODELS,
+    ATOM_ERROR,
+    ArithmeticModel,
+    EPSILON,
+    FP32_MAX,
+    FP4QualificationError,
+    GFX1151_WMMA_BF16,
+    GFX1151_WMMA_F16,
+    GFX1151_WMMA_FOLDED_F16,
+    GFX1201_WMMA_BF16,
+    GFX1201_WMMA_FOLDED_F16,
+    GFX1201_WMMA_FP8,
+    INSTRUCTION,
+    NVIDIA_SM121_MXF4NVF4,
+    PROPERTIES,
+    RDNA_ARCHES,
+    RDNA_BIAS_CASES,
+    RDNA_CANCELLATION_EXPONENTS,
+    RDNA_OPCODE_PREFIX,
+    RDNA_RECEIPT_MODELS,
+    RDNA_RNE_BITS,
+    RDNA_STRIX_TIES,
+    RDNA_TRIPLES,
+    RDNA_WMMA_RECEIPT_SCHEMA,
+    arithmetic_models_for,
+    get_arithmetic_model,
+    rdna_cancellation_bias_bits,
+    rdna_cancellation_mask,
+    rdna_expected_kernels,
+    rdna_strix_residuals,
+    require_probe_contract,
+    require_silicon_arithmetic_receipt,
+    validate_rdna_wmma_receipt,
+)
+
 PACKED_STOCK_BOUND_SCHEMA = "tessera.packed_stock_arithmetic_bound.v1"
-PROPERTIES = ("product_exactness", "scale_application_order", "accumulation_alignment_width", "rounding_mode", "subnormal_handling", "intermediate_domain")
-EPSILON = Fraction(1, 1 << 23)
 FP32_UNIT_ROUNDOFF = EPSILON / 2
 DIVISION_ERRORS = {n: (1 + FP32_UNIT_ROUNDOFF)**n - 1 for n in (1, 2)}
-# The cancellation probes retain exponent gaps through 35 and discard gap 36.
-# An atom has 64 products and one incoming accumulator. Each alignment loses
-# less than one 36-bit quantum. Final normalization returns a 24-bit float.
-ALIGNMENT_BITS = 36
-ATOM_ERROR = 65 * Fraction(1, 1 << (ALIGNMENT_BITS - 1)) + EPSILON
-FP32_MAX = Fraction((1 << 24) - 1) * (1 << 104)
-
-
-class FP4QualificationError(ValueError):
-    pass
-
-
-def require_probe_contract(report, *, device):
-    """Refuse a missing or failed required probe by the actual device name."""
-    prefix = f"T4 refused on {device}: "
-    if not isinstance(report, dict) or report.get("schema") != "tessera.fp4_mma_attestation.v1":
-        raise FP4QualificationError(prefix + "native arithmetic evidence is absent")
-    if report.get("device", {}).get("device") != device:
-        raise FP4QualificationError(prefix + "this device has no measured arithmetic evidence")
-    if report.get("instruction") != INSTRUCTION:
-        raise FP4QualificationError(prefix + "the required native instruction was not exercised")
-    if report.get("harness_status") != "pass":
-        raise FP4QualificationError(prefix + "the probe harness did not establish its operand layout")
-    results = report.get("properties", {})
-    for name in PROPERTIES:
-        result = results.get(name, {})
-        if result.get("status") != "pass" or type(result.get("cases")) is not int or result["cases"] < 1:
-            raise FP4QualificationError(prefix + f"required probe {name} failed or is absent")
-    contract = report.get("contract", {})
-    if contract.get("alignment_bits_min") != 36 or contract.get("atom_summands") != 65:
-        raise FP4QualificationError(prefix + "the accumulation inequality is unsupported")
-    if contract.get("scaled_product_error") != "0" or contract.get("atom_error") != "(65*2^-35+2^-23)*S":
-        raise FP4QualificationError(prefix + "the product or atom inequality is unsupported")
-    return contract
 
 
 def _native_atoms(k, device=None):
@@ -112,7 +113,6 @@ def derive_attested_fp4_bound(magnitude, *, k, report, device, output_scale=None
         if isinstance(output_scale, float) and not math.isfinite(output_scale):
             raise ValueError("output_scale must be finite")
         scale = Fraction(output_scale)
-        import struct
         try:
             represented = struct.unpack("<f", struct.pack("<f", float(scale)))[0]
         except OverflowError as exc:
@@ -138,10 +138,7 @@ def derive_attested_fp4_bound(magnitude, *, k, report, device, output_scale=None
         error += term
     elif output_dtype != "float32":
         raise ValueError("output_dtype must be float32 or bfloat16")
-    upper = float(error)
-    if Fraction(upper) < error:
-        upper = math.nextafter(upper, math.inf)
-    return {"absolute_bound": upper, "exact_bound": str(error), "atoms": atoms,
+    return {"absolute_bound": _outward_float(error), "exact_bound": str(error), "atoms": atoms,
             "atom_error": "(65*2^-35+2^-23)*S", "accumulation_bound": "((1+65*2^-35+2^-23)^(K/64)-1)*M",
             "boundary_term": str(boundary), "normalization_term": "0: represented scale bytes enter the native instruction directly",
             "arithmetic_qualified": False, "scope": "measured implementation contract; exact represented-operand reference"}
@@ -414,4 +411,55 @@ def check_packed_stock_arithmetic(actual, expected, magnitude_upper, *, k, globa
     receipt["max_abs_error"] = error
     receipt.update(allowance)
     return receipt
+
+
+def derive_model_bound(magnitude, *, k: int, identity: str, receipt, device: str | None = None,
+                       output_scale=None, output_dtype: str = "float32"):
+    """Derive a per-instruction accumulation bound from an attested silicon receipt."""
+    model = require_silicon_arithmetic_receipt(receipt, identity=identity, device=device)
+    if identity == NVIDIA_SM121_MXF4NVF4:
+        target = device if device is not None else receipt["device"]["device"]
+        out = derive_attested_fp4_bound(
+            magnitude, k=k, report=receipt, device=target, output_scale=output_scale, output_dtype=output_dtype
+        )
+        return {**out, "arithmetic_identity": model.identity, "platform": model.platform, "instruction": model.instruction}
+    if output_scale is not None:
+        raise FP4QualificationError(
+            f"{model.identity}: output_scale requires an attested float32_multiply output boundary, "
+            f"which {model.receipt_schema} does not carry"
+        )
+    if output_dtype != "float32":
+        raise FP4QualificationError(
+            f"{model.identity}: output_dtype={output_dtype!r} requires an attested output-conversion boundary, "
+            f"which {model.receipt_schema} does not carry"
+        )
+    if type(k) is not int or k < model.k_atom or k % model.k_atom:
+        raise FP4QualificationError(
+            f"{model.identity}: k must be a positive multiple of the native {model.k_atom}-column atom"
+        )
+    if isinstance(magnitude, bool) or not isinstance(magnitude, (int, float, Fraction)):
+        raise ValueError("magnitude must be a finite nonnegative exact operand bound")
+    if isinstance(magnitude, float) and not math.isfinite(magnitude):
+        raise ValueError("magnitude must be finite")
+    m = Fraction(magnitude)
+    if m < 0:
+        raise ValueError("magnitude must be nonnegative")
+    atoms = k // model.k_atom
+    factor = (1 + model.atom_error) ** atoms
+    if factor * m > FP32_MAX:
+        raise ValueError("the native intermediate domain can overflow")
+    error = (factor - 1) * m
+    return {
+        "arithmetic_identity": model.identity,
+        "platform": model.platform,
+        "instruction": model.instruction,
+        "absolute_bound": _outward_float(error),
+        "exact_bound": str(error),
+        "atoms": atoms,
+        "atom_error": model.atom_error_formula,
+        "accumulation_bound": model.accumulation_bound_formula,
+        "boundary_term": "0",
+        "arithmetic_qualified": False,
+        "scope": "measured implementation contract; exact represented-operand reference",
+    }
 
