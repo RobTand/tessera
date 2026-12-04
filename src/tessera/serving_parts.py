@@ -848,7 +848,8 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
                          f"{sorted(part['identity']['source']['files'])[:5]}, read {sorted(read)[:5]}")
     local_map = index["weight_map"]
     modules = manifest["modules"]
-    require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"], modules=modules)
+    require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"], modules=modules,
+                               plan=part["identity"]["options"].get("plan"))
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
