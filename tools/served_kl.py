@@ -1,6 +1,7 @@
 """Verify full-vocabulary teacher data and score teacher-forced rows in nats."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import statistics
 
 import numpy as np
@@ -28,8 +30,18 @@ def json_identity(path):
 
 
 def _file_fingerprint(path: Path):
-    with path.open("rb") as handle:
-        status = os.fstat(handle.fileno())
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"checkpoint file must not be a symlink: {path.name}") from exc
+        raise
+    try:
+        status = os.fstat(fd)
+    finally:
+        os.close(fd)
+    require(stat.S_ISREG(status.st_mode), f"checkpoint file must be regular: {path.name}")
     return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
 
 
@@ -37,8 +49,12 @@ def _require_snapshot_stable(watch: SourceSnapshot):
     try:
         watch.require_unchanged()
     except ValueError as exc:
-        changed = Path(str(exc).removeprefix("source changed during export: ")).name
-        raise ValueError(f"checkpoint changed across model load: {changed}") from exc
+        text = str(exc)
+        prefix = "source changed during export: "
+        if text.startswith(prefix):
+            changed = Path(text.removeprefix(prefix)).name
+            raise ValueError(f"checkpoint changed across model load: {changed}") from exc
+        raise
 
 
 def checkpoint_snapshot(checkpoint):
@@ -47,6 +63,7 @@ def checkpoint_snapshot(checkpoint):
     files = {}
     metadata = {}
     try:
+        require(checkpoint == checkpoint.resolve(strict=True), f"checkpoint path must be resolved: {checkpoint}")
         watch = SourceSnapshot(checkpoint, _file_fingerprint)
         for path in (checkpoint / "config.json", checkpoint / "tessera_serving_manifest.json", index):
             if path == index and not path.exists():

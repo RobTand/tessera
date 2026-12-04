@@ -186,6 +186,7 @@ def main():
                "image": declaration["image"], "image_declaration": declaration["record"],
                "versions": {"torch": torch.__version__, "vllm": vllm.__version__,
                             "hip": torch.version.hip, "python": platform.python_version()}}
+    args.checkpoint = args.checkpoint.resolve(strict=True)
     snapshot = kl.checkpoint_snapshot(args.checkpoint)
     llm = vllm.LLM(model=str(args.checkpoint), dtype="bfloat16", enforce_eager=True, tensor_parallel_size=1,
                    max_model_len=args.max_model_len, max_num_batched_tokens=args.max_model_len, max_num_seqs=1,

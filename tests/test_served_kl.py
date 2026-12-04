@@ -164,6 +164,9 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
         shards = ["model.safetensors", "extra.safetensors"]
     for i, name in enumerate(shards):
         save_file({str(i): torch.tensor([i])}, checkpoint / name)
+    if fault == "symlink shard":
+        (checkpoint / "model.safetensors").unlink()
+        (checkpoint / "model.safetensors").symlink_to(tmp_path / "external.safetensors")
     if explicit:
         if fault == "invalid shard":
             shards[0] = "../escape.safetensors"
@@ -191,7 +194,7 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
         engine = Engine(fault)
 
     def load_engine(model, **kwargs):
-        assert model == str(checkpoint)
+        assert model == str(checkpoint.resolve(strict=True))
         if fault.startswith("mutate "):
             name = fault.split()[1]
             path = checkpoint / name
@@ -398,4 +401,86 @@ def test_index_map_swapped_between_hash_and_inventory(tmp_path, monkeypatch):
     monkeypatch.setattr(kl, "source_inventory", real_inventory)
     with pytest.raises(ValueError, match="^invalid checkpoint weight map$"):
         run_window(tmp_path, explicit=True)
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_symlink_checkpoint_pins_resolved_target(tmp_path):
+    from pathlib import Path
+
+    gate = tmp_path / "gate.safetensors"
+    ids = torch.tensor([[0, 1, 0], [0, 1, 0]])
+    save_file({"input_ids": ids}, str(gate))
+    teacher = np.log(np.array([[.75, .25], [.5, .5]]))
+    records = []
+    for name in ("first.npy", "other.npy"):
+        path = tmp_path / name
+        np.save(path, teacher if name == "first.npy" else teacher[::-1])
+        records.append({"path": name, "sha256": digest(path), "byte_count": path.stat().st_size,
+                        "shape": [2, 2], "dtype": "float64"})
+    manifest = tmp_path / "teacher_logits.json"
+    manifest.write_text(json.dumps({
+        "model": "bf16-teacher", "model_dtype": "bfloat16", "vocab_size": 2,
+        "windows": records, "model_sha256": "1" * 64, "gate_ids_sha256": digest(gate),
+    }))
+    ckpt_a = tmp_path / "ckpt_a"
+    ckpt_b = tmp_path / "ckpt_b"
+    for ckpt, val in ((ckpt_a, 1), (ckpt_b, 2)):
+        ckpt.mkdir()
+        save_file({"0": torch.tensor([val])}, ckpt / "model.safetensors")
+        (ckpt / "config.json").write_text(json.dumps({"vocab_size": 2}))
+        (ckpt / "tessera_serving_manifest.json").write_text(json.dumps({
+            "modules": {
+                "linear": {"resident_bytes_resident_mode": 4},
+                "experts": {"structure": "routed_moe", "resident_bytes_resident_mode": 4},
+            },
+            "totals": {"resident_mode_bytes": 8},
+        }))
+    link = tmp_path / "ckpt_link"
+    link.symlink_to(ckpt_a)
+    expected_bytes = (ckpt_a / "model.safetensors").read_bytes()
+    loaded_bytes = []
+    loaded_model_paths = []
+    engine = Engine("")
+    args = SimpleNamespace(
+        checkpoint=link, gate_ids=gate, teacher_manifest=manifest, max_windows=1,
+        out=tmp_path / "out.json", mode="eager", platform="gfx1201",
+        gate_ids_sha256=digest(gate), tessera_commit="2" * 40, max_model_len=3, gpu_memory_utilization=.7,
+    )
+
+    def load_engine(model, **kwargs):
+        loaded_model_paths.append(model)
+        # Flip the symlink to ckpt_b during load, read from model path, then flip back to ckpt_a.
+        link.unlink()
+        link.symlink_to(ckpt_b)
+        loaded_bytes.append((Path(model) / "model.safetensors").read_bytes())
+        link.unlink()
+        link.symlink_to(ckpt_a)
+        runner = SimpleNamespace(model=engine)
+        driver = SimpleNamespace(worker=SimpleNamespace(model_runner=runner))
+        return SimpleNamespace(generate=engine.generate,
+                               llm_engine=SimpleNamespace(model_executor=SimpleNamespace(driver_worker=driver)))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=load_engine, SamplingParams=SimpleNamespace,
+                                                           __version__="fixture"))
+        patch.setattr("argparse.ArgumentParser.parse_args", lambda self: args)
+        patch.setattr("tessera.serving.register", lambda: None)
+        patch.setattr("tools.tessera_served_kl.declared_reference", lambda _: {"image": "fixture", "record": {}})
+        patch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(name="synthetic", gcnArchName="gfx1201"))
+        patch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        patch.setenv("TESSERA_SERVE_MODE", "resident")
+        main()
+    receipt = json.loads(args.out.read_bytes())
+    resolved_a = str(ckpt_a.resolve(strict=True))
+    assert loaded_model_paths == [resolved_a]
+    assert loaded_bytes == [expected_bytes]
+    assert receipt["checkpoint"]["dir"] == resolved_a
+    assert receipt["checkpoint"]["weight_shards"] == {"model.safetensors": digest(ckpt_a / "model.safetensors")}
+
+
+def test_refuses_symlink_checkpoint_file(tmp_path):
+    external = tmp_path / "external.safetensors"
+    save_file({"0": torch.tensor([0])}, external)
+    with pytest.raises(ValueError, match=r"^checkpoint file must not be a symlink: model\.safetensors$"):
+        run_window(tmp_path, "symlink shard")
     assert not (tmp_path / "out.json").exists()
