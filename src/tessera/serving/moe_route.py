@@ -25,6 +25,7 @@ from ..metadata import FP8_T2
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .glm53_shared_fold import native_call
+from .padding_mask import local_routed_inputs
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
@@ -1018,6 +1019,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             limit = self._forward_limit(layer)
             if x.shape[0] == 0:
                 return x.new_empty((0, int(declared['hidden_size'])))
+            x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             stored_ids = (topk_ids if isinstance(self._native, ResidentRdnaMoE) and self._identity_inverse
                           else storage_expert_ids(self._expert_inverse, topk_ids))
             with torch.profiler.record_function(_profiler_label(self._native)):

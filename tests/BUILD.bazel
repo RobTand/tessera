@@ -3274,6 +3274,7 @@ ts_py_library(
         "test_serving_moe_bf16_tp1_intake.py",
         "test_serving_moe_dispatch.py",
         "test_serving_moe_intake_guard.py",
+        "test_serving_moe_padding.py",
         "test_serving_moe_route.py",
         "test_serving_moe_scheme.py",
         "test_serving_moe_selected.py",
@@ -12023,6 +12024,7 @@ ts_py_library(
         "test_serving_moe_bf16_tp1_intake.py",
         "test_serving_moe_dispatch.py",
         "test_serving_moe_intake_guard.py",
+        "test_serving_moe_padding.py",
         "test_serving_moe_route.py",
         "test_serving_moe_scheme.py",
         "test_serving_moe_selected.py",
@@ -25370,6 +25372,41 @@ ts_py_library(
         ":serving_dispatch_support",
         ":serving_moe_dispatch_support",
         ":test_serving_moe_bf16_tp1_intake_lib",
+    ],
+)
+
+ts_py_test(
+    name = "test_serving_moe_padding",
+    path = "tests/test_serving_moe_padding.py",
+    library = ":test_serving_moe_padding_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_serving_moe_padding.bytes",
+    path = "tests/test_serving_moe_padding.py",
+    library = ":test_serving_moe_padding_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_serving_moe_padding_lib",
+    srcs = [
+        "test_serving_moe_padding.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:expert_classes",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/padding_mask",
     ],
 )
 
