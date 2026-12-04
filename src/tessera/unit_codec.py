@@ -337,7 +337,15 @@ def _read_forest_planes(
     return out
 
 
-def serialize_unit(
+def serialize_unit(*args, **kwargs):
+    """Serialise one encoded Linear.  Returns ``(manifest, region, blob)``.
+
+    The caller supplies the stamp when the validated planes enter the manifest.
+    """
+    return prepare_unit(*args, **kwargs)()
+
+
+def prepare_unit(
     unit: EncodedUnit,
     unit_id: str,
     forests: "dict[int, AnchorForest]",
@@ -349,10 +357,10 @@ def serialize_unit(
     layout: PlaneLayout = PlaneLayout.LADDER,
     *, stamp,
 ):
-    """Serialise one encoded Linear.  Returns ``(manifest, region, blob)``.
-
-    The caller supplies the stamp when the validated planes enter the manifest.
-    """
+    """``serialize_unit`` in two halves: this one packs the planes, which reads
+    tensors and so belongs to the thread that owns them, and returns the
+    zero-argument ``frame`` that does the rest in bytes alone and may run on any
+    thread."""
     # Every per-code plane is one row per CODE, and a code covers ``arity``
     # consecutive rows of the weight.  ``geometry`` is declared in **weight**
     # space -- the scale planes are per position, ``positions`` is rows*columns,
@@ -631,92 +639,101 @@ def serialize_unit(
                 f"{state_bits} bits"
             )
         payloads[PlaneKind.INITIAL_STATE] = pack_uniform(start, state_bits)
-    spec = TerminalSpec(
-        TERMINAL_SLOT_ID,
-        widths,
-        released_positions=unit.released_positions,
-        # A LUT plane has no base plane: its count is zero, exactly as a
-        # T-po2 terminal omits the refinement.  The nibble plane stays.  A
-        # CHANNEL plane has neither block plane; its rows ride DIAG_SV.  The
-        # triple comes from the plane kind's one home
-        # (``manifest.scale_plane_terminal_flags``), which the byte-matched
-        # control reads too, so the two cannot price different terminals.
-        with_scale_base=with_base,
-        with_scale_refine=with_refine,
-        with_diagonals=has_diagonals,
-        with_row_scale=row_scale,
-        state_bits=state_bits,
-    )
-    # The spec is built first and handed to the layout on purpose: the plane
-    # extent, the bytes packed into it and the terminal that describes it are
-    # one decision, and the bug this fixes was three call sites disagreeing
-    # about it (the extent said "capacity", the payload said "capacity", the
-    # encoder said "min(limit, capacity)").
-    planes = build_planes(
-        geometry,
-        rates,
-        alphabet,
-        descendant,
-        alignment_bytes=alignment_bytes,
-        max_released=unit.released_positions,
-        payloads=payloads,
-        with_diagonals=has_diagonals,
-        cap=cap,
-        arity=grid.arity,
-        spec=spec,
-        span=span,
-        with_row_scale=row_scale,
-        state_bits=state_bits,
-        release_counts=release_counts,
-        layout=layout,
-    )
-    region = build_plane_region(planes, payloads)
-    terminal = build_terminal(
-        geometry, rates, spec, planes, len(alphabet), len(descendant),
-        plane_region=region, cap=cap, arity=grid.arity, span=span,
-    )
-    shard = None
-    if getattr(unit, "parent_rows", 0):
-        shard = ShardOrigin(
-            row_offset=int(unit.row_offset),
-            col_offset=int(unit.col_offset),
-            parent_rows=int(unit.parent_rows),
-            parent_columns=int(unit.parent_columns),
-            parent_digest=unit.parent_digest,
+    # Everything above touches tensors and the stamp; everything below is
+    # bytes and integers, so a caller with a pool may run it off-thread
+    # while the device work stays where it was called from.
+    fixture_id = stamp()
+
+    def frame():
+        """Lay out, hash and frame the packed planes: pure bytes."""
+        spec = TerminalSpec(
+            TERMINAL_SLOT_ID,
+            widths,
+            released_positions=unit.released_positions,
+            # A LUT plane has no base plane: its count is zero, exactly as a
+            # T-po2 terminal omits the refinement.  The nibble plane stays.  A
+            # CHANNEL plane has neither block plane; its rows ride DIAG_SV.  The
+            # triple comes from the plane kind's one home
+            # (``manifest.scale_plane_terminal_flags``), which the byte-matched
+            # control reads too, so the two cannot price different terminals.
+            with_scale_base=with_base,
+            with_scale_refine=with_refine,
+            with_diagonals=has_diagonals,
+            with_row_scale=row_scale,
             state_bits=state_bits,
         )
-    manifest = Manifest(
-        encoder_profile_id=encoder_profile_id(
-            code, rates, grid, span, plane_kind, body, window_bits,
-            seed, wsigma, csigma,
-        ),
-        branch=BranchIdentity(
-            unit_id=unit_id,
-            root_q256=q256,
-            rotation=unit.rotation,
-            container=container,
-        ),
-        geometry=geometry,
-        arrangement=_arrangement_for(rates, q256, cols),
-        rates=rates,
-        planes=planes,
-        terminals=(terminal,),
-        # The terminal already hashed this region; reuse it when it covers the
-        # whole of it, which is every unit this tree writes.
-        payload_digest=(
-            terminal.payload_digest if terminal.exact_bytes == len(region)
-            else hashlib.sha256(region).digest()
-        ),
-        span=span,
-        scale_plane=scale_plane,
-        body=body,
-        window_bits=window_bits,
-        shard=shard,
-        reach=reach,
-        encoder_fixture_id=stamp(),
-        layout=layout,
-    )
-    return manifest, region, serialize(manifest, region)
+        # The spec is built first and handed to the layout on purpose: the plane
+        # extent, the bytes packed into it and the terminal that describes it are
+        # one decision, and the bug this fixes was three call sites disagreeing
+        # about it (the extent said "capacity", the payload said "capacity", the
+        # encoder said "min(limit, capacity)").
+        planes = build_planes(
+            geometry,
+            rates,
+            alphabet,
+            descendant,
+            alignment_bytes=alignment_bytes,
+            max_released=unit.released_positions,
+            payloads=payloads,
+            with_diagonals=has_diagonals,
+            cap=cap,
+            arity=grid.arity,
+            spec=spec,
+            span=span,
+            with_row_scale=row_scale,
+            state_bits=state_bits,
+            release_counts=release_counts,
+            layout=layout,
+        )
+        region = build_plane_region(planes, payloads)
+        terminal = build_terminal(
+            geometry, rates, spec, planes, len(alphabet), len(descendant),
+            plane_region=region, cap=cap, arity=grid.arity, span=span,
+        )
+        shard = None
+        if getattr(unit, "parent_rows", 0):
+            shard = ShardOrigin(
+                row_offset=int(unit.row_offset),
+                col_offset=int(unit.col_offset),
+                parent_rows=int(unit.parent_rows),
+                parent_columns=int(unit.parent_columns),
+                parent_digest=unit.parent_digest,
+                state_bits=state_bits,
+            )
+        manifest = Manifest(
+            encoder_profile_id=encoder_profile_id(
+                code, rates, grid, span, plane_kind, body, window_bits,
+                seed, wsigma, csigma,
+            ),
+            branch=BranchIdentity(
+                unit_id=unit_id,
+                root_q256=q256,
+                rotation=unit.rotation,
+                container=container,
+            ),
+            geometry=geometry,
+            arrangement=_arrangement_for(rates, q256, cols),
+            rates=rates,
+            planes=planes,
+            terminals=(terminal,),
+            # The terminal already hashed this region; reuse it when it covers the
+            # whole of it, which is every unit this tree writes.
+            payload_digest=(
+                terminal.payload_digest if terminal.exact_bytes == len(region)
+                else hashlib.sha256(region).digest()
+            ),
+            span=span,
+            scale_plane=scale_plane,
+            body=body,
+            window_bits=window_bits,
+            shard=shard,
+            reach=reach,
+            encoder_fixture_id=fixture_id,
+            layout=layout,
+        )
+        return manifest, region, serialize(manifest, region)
+
+    return frame
 
 
 def _reach_attrs(manifest: Manifest) -> "tuple[int, float | None, float | None]":
@@ -736,7 +753,13 @@ def _reach_attrs(manifest: Manifest) -> "tuple[int, float | None, float | None]"
 def read_unit_artifact(blob: bytes, device="cpu") -> torch.Tensor:
     """Decode an artifact to weights from **bytes alone**: ``reconstruct_unit``
     over ``parse_unit_artifact``."""
-    parsed = parse_unit_artifact(blob, device)
+    return read_container_artifact(parse(blob), device)
+
+
+def read_container_artifact(art: ParsedArtifact, device="cpu") -> torch.Tensor:
+    """``read_unit_artifact`` from the bytes ``container.parse`` already read:
+    the half that builds tensors, for a caller that parses off the tensors' thread."""
+    parsed = _parse_container_artifact(art, device)
     return reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
 
 

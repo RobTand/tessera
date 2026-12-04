@@ -933,6 +933,7 @@ ts_py_library(
         ":__init__",
         ":activation_source",
         ":alphabet",
+        ":container",
         ":decode",
         ":encode",
         ":errors",
