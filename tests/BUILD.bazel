@@ -18612,6 +18612,7 @@ ts_py_library(
         "//src/tessera:wire",
         ":_rdna_staging_check",
         ":_rdna_wmma_bounds",
+        ":csrc/check_rdna_regdirect",
     ],
 )
 
