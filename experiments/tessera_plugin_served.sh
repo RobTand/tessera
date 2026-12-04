@@ -15,7 +15,7 @@
 # There is NO enable flag: ``quant_method: "tessera"`` in the checkpoint selects
 # the plugin.  TESSERA_SERVE_MODE declares the residency.
 #
-# usage: tessera_plugin_served.sh <model-dir> <arm-name> [resident|streamed]
+# usage: tessera_plugin_served.sh <model-dir> <arm-name> [resident|streamed] [checkpoint-bind]
 set -euo pipefail
 MODEL="$1"; ARM="$2"; MODE="${3:-resident}"
 TS=${TS:-/home/rob/tessera}
@@ -54,6 +54,9 @@ mkdir -p "$EXT" "$VLLM_CACHE" "$RUNS"
 load_model=$(realpath -e -- "$MODEL") || exit 2
 MODEL_MOUNT=$(dirname -- "$load_model")
 checkpoint_load=(-v "${MODEL_MOUNT}:${MODEL_MOUNT}")
+if [[ -n ${4:-} ]]; then
+  checkpoint_load+=(-v "$4")
+fi
 engine_model=$load_model
 if [[ -n ${PRISMAQUANT_ROOT:-} ]]; then
   pq_root="$(cd "$PRISMAQUANT_ROOT" && pwd)"

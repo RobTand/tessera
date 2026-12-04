@@ -115,7 +115,7 @@ def test_census_options_pass_the_flux_launcher_parser(tmp_path):
                    and isinstance(node.value.elts[0], ast.Constant)
                    and node.value.elts[0].value == "experiments/tessera_plugin_run.sh")
     model = tmp_path / "model"
-    namespace = dict(NAME="old-census-name", load_model=model, local=tmp_path, commit="test-head")
+    namespace = dict(NAME="old-census-name", model_real=model, local=tmp_path, commit="test-head")
     exec(compile(ast.Module(body=[assignment], type_ignores=[]), str(DRIVER), "exec"), namespace)
     command = namespace["command"]
     parse = runpy.run_path(str(ROOT / "tools/_flux_gpu_jobspec.py"))["container_options"]

@@ -106,8 +106,8 @@ try:
     assert not gpu_processes(), "previous GPU stage has not finished cleanup"
     seal_path = SEAL
     seal = read_artifact_seal(MODEL, seal_path)
-    load_model = MODEL.resolve(strict=True) if stage == "census" else MODEL
-    pre = source_identity(load_model)
+    model_real = MODEL.resolve(strict=True)
+    pre = source_identity(model_real)
     assert pre == seal["checkpoint_identity"], "merged checkpoint differs from checked assembly"
     assert sha256_file(CORPUS) == "2fdd48eeab69109c6222ef2f857815d2b35d5422747815c495e0467712751d44"
     commit = capture(["git", "rev-parse", "HEAD"])
@@ -125,7 +125,7 @@ try:
         local.mkdir()
         env["IMG"] = IMAGE
         command = ["experiments/tessera_plugin_run.sh",
-                   "-e", "TESSERA_SERVE_MODE=resident", "-v", f"{load_model}:/model:ro",
+                   "-e", "TESSERA_SERVE_MODE=resident", "-v", f"{model_real}:/model:ro",
                    "-v", f"{local}:/census", "--",
                    "python3 tools/tessera_route_census.py /model /census/census.json "
                    # The container's own value, not this constant: the census
@@ -152,8 +152,9 @@ try:
                     "TESSERA_KL_LOG": str(OUT / "serve_student.log"),
                     "TESSERA_GPU_MEM_UTIL": "0.35", "TESSERA_KL_TOPK": "1024",
                     "TESSERA_LANE_EAGER": "1",
-                    "TESSERA_LANE_DOCKER_EXTRA": f"--memory=64g --memory-swap=64g -v {MODEL}:{MODEL}:ro"})
-        command = ["experiments/tessera_plugin_served.sh", str(MODEL), "ts5lfm", "resident"]
+                    "TESSERA_LANE_DOCKER_EXTRA": "--memory=64g --memory-swap=64g"})
+        command = ["experiments/tessera_plugin_served.sh", str(model_real), "ts5lfm", "resident",
+                   f"{model_real}:{model_real}:ro"]
     with (OUT / "action.log").open("w") as log:
         launched = True  # Ownership starts only when the launch can begin.
         if stage == "census":
@@ -168,7 +169,7 @@ try:
             launcher_succeeded = True
         else:
             subprocess.run(command, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
-    post = source_identity(MODEL)
+    post = source_identity(model_real)
     assert post == pre == seal["checkpoint_identity"], "assembled checkpoint changed across serve"
     assert sha256_file(CORPUS) == evidence["corpus_sha256"], "corpus changed across serve"
     outputs = []
@@ -176,7 +177,7 @@ try:
         shutil.copy2(local / "census.json", OUT / "census.json")
         with (OUT / "check.log").open("w") as log:
             subprocess.run([PY, "experiments/ts5_census_check.py", "--plan", str(CAMPAIGN / "plan.json"),
-                            "--checkpoint", str(MODEL), "--census", str(OUT / "census.json"),
+                            "--checkpoint", str(model_real), "--census", str(OUT / "census.json"),
                             "--runtime-image", IMAGE, "--out", str(OUT / "check-before-promotion.json")],
                            check=True, stdout=log, stderr=subprocess.STDOUT, timeout=120)
         outputs = ["census.json", "check-before-promotion.json"]

@@ -29565,6 +29565,8 @@ ts_py_library(
     ],
     deps = [
         "//experiments:ts5_lfm_served_bound",
+        "//src/tessera:__init__",
+        "//src/tessera:checkpoint_identity",
     ],
 )
 
