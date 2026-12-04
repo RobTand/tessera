@@ -3022,8 +3022,9 @@ def _main(resources):
                 g = grid_for(spec["grid"])
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks
                              else STRUCTURE_DENSE)
+                allow_unserveable = args.allow_unserveable and name not in selected_heads
                 check_recipe(g, int(spec["q256"]), where=name, structure=structure,
-                             allow_unserveable=args.allow_unserveable and name not in selected_heads,
+                             allow_unserveable=allow_unserveable,
                              overrides=gate_overrides,
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
@@ -3032,8 +3033,7 @@ def _main(resources):
                             structure=structure)
                 _check_target_platform_backing(
                     args.target_platform, family_for(g), name,
-                    allow_unserveable=args.allow_unserveable and name not in selected_heads,
-                    overrides=gate_overrides,
+                    allow_unserveable=allow_unserveable, overrides=gate_overrides,
                 )
                 overrides[name] = (g, int(spec["q256"]))
                 if "source_layout" in spec:
@@ -3501,6 +3501,8 @@ def _main(resources):
             continue
         refusal = (f"{target}: no platform in runtime_contract.json admits "
                    f"activation_contract {operator!r} for {family}")
+        if target in head_modules:
+            raise SystemExit(refusal)
         if not args.allow_unserveable:
             raise SystemExit(f"{refusal}. Pass --allow-unserveable to record this override.")
         gate_overrides.append({"target": target, "activation_contract": operator, "refusal": refusal})
