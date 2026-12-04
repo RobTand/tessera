@@ -14,7 +14,10 @@ from tessera.fused import parse_fused
 from tessera.serving.contract import construction_entry, vllm_module_name
 from tessera.serving.head_route import require_head_geometry
 from tessera.serving.scheme import parse_tessera_blob_for_scheme
-from tessera.serving_parts import merge_serving_parts, source_identity, validate_serving_part, wire_input_scale_key
+from tessera.serving_parts import (
+    merge_serving_parts, sha256_file, source_identity, source_part_identity, validate_serving_part,
+    wire_input_scale_key,
+)
 
 HEAD = "lm_head.weight"
 QWEN4 = "Qwen4MoeForConditionalGeneration"
@@ -318,3 +321,43 @@ def test_refuses_two_sources_for_the_same_head(tmp_path, monkeypatch, extra, ind
         run_export(src, monkeypatch, {HEAD: CHOICE})
     assert extra in str(refusal.value)
     assert not (tmp_path / "out").exists()
+
+
+def test_refuses_source_scale_mapped_to_selected_t4_head(tmp_path, monkeypatch):
+    stale = "lm_head.trellis_input_global_scale"
+    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16),
+                            stale: torch.tensor([3.0])}, config(64, 256))
+    donor = tmp_path / "scales.safetensors"
+    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(donor))
+    with pytest.raises(SystemExit, match=stale):
+        run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
+                   "--layers", "0", "--input-scales", str(donor), grid="BF16")
+    assert not (tmp_path / "out").exists()
+
+
+def test_partition_refuses_source_scale_mapped_to_selected_head(tmp_path, monkeypatch):
+    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, config(64, 256))
+    donor = tmp_path / "scales.safetensors"
+    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(donor))
+    out = run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
+                     "--layers", "0", "--input-scales", str(donor), "--partition", "0/1",
+                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64, grid="BF16")
+    validate_serving_part(out, src, partition=(0, 1))
+
+    stale = "lm_head.trellis_input_global_scale"
+    for directory in (src, out):
+        shard = directory / "model.safetensors"
+        save_file({**load_file(str(shard)), stale: torch.tensor([3.0])}, str(shard))
+    index_path = out / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"][stale] = shard.name
+    index_path.write_text(json.dumps(index))
+    manifest_path = out / "tessera_serving_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    part = manifest["export_partition"]
+    part["source_tensors"].append(stale)
+    part["identity"]["source"] = source_part_identity(src)
+    part["output_sha256"][shard.name] = sha256_file(shard)
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=stale):
+        validate_serving_part(out, src, partition=(0, 1))
