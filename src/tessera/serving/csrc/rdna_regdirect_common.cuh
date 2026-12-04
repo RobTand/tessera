@@ -418,4 +418,213 @@ __device__ __forceinline__ int routed_live_splits(const Params& p, unsigned item
 }
 #endif
 
+// Route tables for every routed binding: one stable counting sort of [tokens, top_k] expert IDs.
+// Bin E counts out-of-range IDs, so no scatter sees them. The outputs equal
+// routed_class_dispatch._rdna_route_planes bit for bit.
+constexpr int route_widths = 4;              // prefix rows for superblock widths 8 << r
+constexpr int route_lds_words = 65536 / 4;   // RDNA workgroup LDS, in int32 cursors
+constexpr int route_max_waves = 32;          // 1024 threads
+constexpr int route_max_experts = route_lds_words - 1;
+
+enum RouteWeight : int { route_fp32, route_bf16, route_fp16 };
+
+struct RoutePack {
+    const void* ids;      // int32 or int64 [routes]
+    const void* weights;  // RouteWeight [routes]
+    int32_t* offsets;     // [bins]
+    int32_t* sorted;      // [routes]
+    float* rw;            // [routes]
+    int32_t* prefixes;    // [route_widths, bins]
+    bool* valid;          // every ID lies in [0, E)
+    int32_t* peak;        // largest expert count, or -1 when an ID is out of range
+    int64_t routes, segment;
+    int bins, key_bits, weight;
+    bool ids64;
+};
+
+// Phases 1 and 3 walk routes / (32 W) chunks per wave. Phase 2 reads W cursors per bin.
+// Their sum is least near W = sqrt(routes / bins), bounded by the workgroup and its LDS.
+TESSERA_RDNA_HD constexpr int route_waves(int64_t routes, int bins) {
+    if (bins < 2 || bins > route_lds_words || routes < 0) return 0;
+    int cap = route_lds_words / bins < route_max_waves ? route_lds_words / bins : route_max_waves;
+    int waves = 1;
+    while (waves < cap && int64_t(waves) * waves * bins < routes) ++waves;
+    return waves;
+}
+
+// Routes per wave: whole 32-lane chunks, so every chunk loop is uniform across its wave.
+TESSERA_RDNA_HD constexpr int64_t route_segment(int64_t routes, int waves) {
+    return ((routes + waves - 1) / waves + 31) & ~int64_t(31);
+}
+
+TESSERA_RDNA_HD constexpr unsigned route_superblocks(unsigned count, int row) {
+    return (count + (8u << row) - 1) >> (row + 3);
+}
+
+// Peers are the lanes that hold this lane's key; the highest one owns the cursor update.
+TESSERA_RDNA_HD constexpr int route_rank(unsigned peers, int lane) {
+    return __builtin_popcount(peers & ((1u << lane) - 1));
+}
+TESSERA_RDNA_HD constexpr int route_leader(unsigned peers) { return 31 - __builtin_clz(peers); }
+
+#if defined(__HIPCC__)
+__device__ __forceinline__ int route_key(const RoutePack& p, int64_t i) {
+    int64_t id = p.ids64 ? static_cast<const int64_t*>(p.ids)[i] : static_cast<const int32_t*>(p.ids)[i];
+    return id >= 0 && id < p.bins - 1 ? int(id) : p.bins - 1;
+}
+
+// Equal to torch's .to(torch.float32) for each dtype.
+__device__ __forceinline__ float route_weight(const RoutePack& p, int64_t i) {
+    if (p.weight == route_bf16) return __uint_as_float(unsigned(static_cast<const uint16_t*>(p.weights)[i]) << 16);
+    if (p.weight == route_fp16) return float(static_cast<const _Float16*>(p.weights)[i]);
+    return static_cast<const float*>(p.weights)[i];
+}
+
+__device__ __forceinline__ unsigned route_peers(int key, bool active, int key_bits) {
+    unsigned peers = __builtin_amdgcn_ballot_w32(active);
+    for (int b = 0; b < key_bits; ++b) {
+        bool bit = (key >> b) & 1;
+        unsigned set = __builtin_amdgcn_ballot_w32(bit);
+        peers &= bit ? set : ~set;
+    }
+    return peers;
+}
+
+__device__ __forceinline__ unsigned route_lane(unsigned v, int lane) {
+    return unsigned(__builtin_amdgcn_ds_bpermute(lane << 2, int(v)));
+}
+
+// One workgroup of W waves; wave w owns routes [w * segment, (w + 1) * segment).
+// 1. Each wave counts its routes per bin in its own LDS row.
+// 2. Wave 0 scans the bins in 32-bin rounds. It writes offsets and the four prefix rows,
+//    and turns each row into the first sorted slot of that wave's routes in that bin.
+// 3. Each wave walks its routes in flat order. Equal keys in one chunk take consecutive
+//    slots in lane order, so slots ascend with the flat index in every bin (stable).
+__global__ __launch_bounds__(route_max_waves * 32) void route_pack_kernel(RoutePack p) {
+    extern __shared__ int32_t cursors[];  // [waves, bins]
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, waves = blockDim.x >> 5, bins = p.bins;
+    for (int j = threadIdx.x; j < waves * bins; j += blockDim.x) cursors[j] = 0;
+    __syncthreads();
+    int32_t* own = cursors + wave * bins;
+    const int64_t begin = wave * p.segment;
+    const int64_t end = p.routes < begin + p.segment ? p.routes : begin + p.segment;
+    for (int64_t i = begin + lane; i < end; i += 32) atomicAdd(&own[route_key(p, i)], 1);
+    __syncthreads();
+    if (wave == 0) {
+        unsigned carry[1 + route_widths] = {};
+        int peak = 0;
+        bool bad = false;
+        for (int first = 0; first < bins; first += 32) {
+            const int b = first + lane;
+            unsigned count = 0;
+            if (b < bins)
+                for (int w = 0; w < waves; ++w) count += unsigned(cursors[w * bins + b]);
+            unsigned term[1 + route_widths], sum[1 + route_widths];
+            term[0] = count;
+            for (int r = 0; r < route_widths; ++r) term[r + 1] = route_superblocks(count, r);
+            for (int k = 0; k <= route_widths; ++k) sum[k] = term[k];
+            for (int d = 1; d < 32; d <<= 1)
+                for (int k = 0; k <= route_widths; ++k) {
+                    unsigned lower = route_lane(sum[k], lane - d);
+                    if (lane >= d) sum[k] += lower;
+                }
+            if (b < bins) {
+                unsigned slot = carry[0] + sum[0] - term[0];
+                p.offsets[b] = int32_t(slot);
+                for (int r = 0; r < route_widths; ++r)
+                    p.prefixes[r * bins + b] = int32_t(carry[r + 1] + sum[r + 1] - term[r + 1]);
+                for (int w = 0; w < waves; ++w) {
+                    unsigned c = unsigned(cursors[w * bins + b]);
+                    cursors[w * bins + b] = int32_t(slot);
+                    slot += c;
+                }
+                if (b < bins - 1) peak = int(count) > peak ? int(count) : peak;
+                else bad = count != 0;
+            }
+            for (int k = 0; k <= route_widths; ++k) carry[k] += route_lane(sum[k], 31);
+        }
+        for (int d = 16; d; d >>= 1) {
+            int other = int(route_lane(unsigned(peak), lane ^ d));
+            peak = other > peak ? other : peak;
+        }
+        bool valid = __builtin_amdgcn_ballot_w32(bad) == 0;
+        if (lane == 0) {
+            *p.valid = valid;
+            *p.peak = valid ? peak : -1;
+        }
+    }
+    __syncthreads();
+    for (int64_t base = begin; base < end; base += 32) {
+        const int64_t i = base + lane;
+        const bool active = i < end;
+        const int key = active ? route_key(p, i) : 0;
+        const unsigned peers = route_peers(key, active, p.key_bits);
+        const int leader = active ? route_leader(peers) : lane;
+        unsigned slot = 0;
+        if (active && leader == lane) {
+            slot = unsigned(own[key]);
+            own[key] = int32_t(slot + __builtin_popcount(peers));
+        }
+        slot = route_lane(slot, leader) + route_rank(peers, lane);
+        if (active) {
+            p.sorted[slot] = int32_t(i);
+            p.rw[slot] = route_weight(p, i);
+        }
+    }
+}
+
+inline hipError_t route_pack(RoutePack p, hipStream_t stream) {
+    const int waves = route_waves(p.routes, p.bins);
+    if (!waves) return hipErrorInvalidValue;
+    p.segment = route_segment(p.routes, waves);
+    hipLaunchKernelGGL(route_pack_kernel, dim3(1), dim3(32 * waves), size_t(waves) * p.bins * sizeof(int32_t),
+                       stream, p);
+    return hipGetLastError();
+}
+#endif
+
 }  // namespace tessera::rdna
+
+#if defined(TORCH_EXTENSION_NAME)
+#include <ATen/ATen.h>
+#include <c10/core/DeviceGuard.h>
+#include <c10/hip/HIPException.h>
+#include <c10/hip/HIPStream.h>
+#include <tuple>
+
+namespace tessera::rdna {
+// Return offsets [E + 1], flat_sorted [P], rw_sorted [P] FP32, prefixes [4, E + 1] for widths
+// 8, 16, 32 and 64, valid (bool) and peak (int32, -1 when an ID is out of range).
+inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+route_pack_tensors(const at::Tensor& ids, const at::Tensor& weights, int64_t experts) {
+    TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.is_contiguous() && !ids.is_neg() &&
+                (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong) && ids.numel() <= INT32_MAX,
+                "route_pack expert_ids must be contiguous int32 or int64 [tokens, top_k] on a ROCm device "
+                "with at most INT32_MAX routes");
+    TORCH_CHECK(weights.sizes() == ids.sizes() && weights.device() == ids.device() && weights.is_contiguous() &&
+                !weights.is_neg(), "route_pack routing_weights must be contiguous, not a lazy negative view, "
+                "and match the expert_ids shape and device");
+    const auto dtype = weights.scalar_type();
+    TORCH_CHECK(dtype == at::kFloat || dtype == at::kBFloat16 || dtype == at::kHalf,
+                "route_pack routing_weights must be FP32, BF16 or FP16");
+    TORCH_CHECK(experts >= 1 && experts <= route_max_experts, "route_pack experts must lie in [1, ",
+                route_max_experts, "]");
+    const c10::DeviceGuard guard(ids.device());
+    const int bins = int(experts) + 1;
+    const auto ints = ids.options().dtype(at::kInt);
+    at::Tensor offsets = at::empty({bins}, ints), sorted = at::empty({ids.numel()}, ints),
+               rw = at::empty({ids.numel()}, ints.dtype(at::kFloat)), prefixes = at::empty({route_widths, bins}, ints),
+               valid = at::empty({}, ints.dtype(at::kBool)), peak = at::empty({}, ints);
+    RoutePack p{};
+    p.ids = ids.const_data_ptr(); p.weights = weights.const_data_ptr();
+    p.offsets = offsets.mutable_data_ptr<int32_t>(); p.sorted = sorted.mutable_data_ptr<int32_t>();
+    p.rw = rw.mutable_data_ptr<float>(); p.prefixes = prefixes.mutable_data_ptr<int32_t>();
+    p.valid = valid.mutable_data_ptr<bool>(); p.peak = peak.mutable_data_ptr<int32_t>();
+    p.routes = ids.numel(); p.bins = bins; p.key_bits = 32 - __builtin_clz(unsigned(experts));
+    p.weight = dtype == at::kBFloat16 ? route_bf16 : dtype == at::kHalf ? route_fp16 : route_fp32;
+    p.ids64 = ids.scalar_type() == at::kLong;
+    C10_HIP_CHECK(route_pack(p, c10::hip::getCurrentHIPStream()));
+    return {offsets, sorted, rw, prefixes, valid, peak};
+}
+}  // namespace tessera::rdna
+#endif

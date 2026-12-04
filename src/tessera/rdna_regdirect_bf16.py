@@ -257,7 +257,7 @@ def route(expert_ids, routing_weights, experts):
     e = _count(experts, "experts")
     if not 0 < e <= 2**31-1:
         raise GrammarError("experts must fit a positive int32")
-    return rdna_route(expert_ids, routing_weights, e, (16, 32, 64))
+    return rdna_route(expert_ids, routing_weights, e, (16, 32, 64), _extension)
 
 
 def _project(x, weight, p, routing, mode, limit, mul_weight):

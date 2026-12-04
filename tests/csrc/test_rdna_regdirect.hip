@@ -405,6 +405,33 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("overflow_max_dims", choose_splits(64, big_spec), 1);
     check_eq("overflow_max_dims_routed", choose_splits<true>(64, big_spec), 1);
     check_eq("overflow_max_tiles", choose_splits(int64_t(big) * 64, make_split_cost_spec(64, 1, 4096, 16, 32, 256, 32, 0, true, false)), 1);
+    // route_pack plan: every route has one wave, every wave fits the workgroup and its LDS,
+    // and the wave count is the least W with W * W * bins >= routes unless that bound caps it.
+    namespace rt = tessera::rdna;
+    for (int bins : {2, 9, 33, 257, 289, 513, 1025, 4097, rt::route_lds_words}) {
+        int cap = rt::route_lds_words / bins < rt::route_max_waves ? rt::route_lds_words / bins : rt::route_max_waves;
+        for (int64_t routes : {int64_t(0), int64_t(1), int64_t(31), int64_t(33), int64_t(512), int64_t(65536),
+                               int64_t(1) << 20, int64_t(INT32_MAX)}) {
+            int waves = rt::route_waves(routes, bins);
+            int64_t segment = rt::route_segment(routes, waves);
+            check_eq("route_waves fits", waves >= 1 && waves <= cap, 1);
+            check_eq("route_segment", segment % 32 == 0 && segment * waves >= routes &&
+                     segment < (routes + waves - 1) / waves + 32, 1);
+            check_eq("route_waves least", waves == 1 || int64_t(waves - 1) * (waves - 1) * bins < routes, 1);
+            check_eq("route_waves enough", int64_t(waves) * waves * bins >= routes || waves == cap, 1);
+        }
+    }
+    check_eq("route_waves no bins", rt::route_waves(8, 1), 0);
+    check_eq("route_waves LDS", rt::route_waves(8, rt::route_lds_words + 1), 0);
+    check_eq("route_waves decode", rt::route_waves(32, 33), 1);
+    for (unsigned count : {0u, 1u, 7u, 8u, 9u, 63u, 64u, 65u, unsigned(INT32_MAX)})
+        for (int row = 0; row < rt::route_widths; ++row)
+            check_eq("route_superblocks", rt::route_superblocks(count, row),
+                     (int64_t(count) + (8 << row) - 1) / (8 << row));
+    check_eq("route_rank lane 0", rt::route_rank(0xffffffffu, 0), 0);
+    check_eq("route_rank", rt::route_rank(0b10110110u, 7), 4);
+    check_eq("route_leader", rt::route_leader(0b10110110u), 7);
+    check_eq("route_leader lane 31", rt::route_leader(0x80000001u), 31);
     if (out && cap && used < cap) out[used] = '\0';
     return failures;
 }

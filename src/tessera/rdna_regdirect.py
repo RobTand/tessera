@@ -213,7 +213,7 @@ def route(expert_ids, routing_weights, experts):
     experts = _count(experts, "experts")
     if experts < 1:
         raise GrammarError("RDNA experts must be positive")
-    return rdna_route(expert_ids, routing_weights, experts, (8, 16, 32, 64))
+    return rdna_route(expert_ids, routing_weights, experts, (8, 16, 32, 64), _extension)
 
 
 def _weights(wire, tables):

@@ -81,6 +81,19 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_route_checks",
+    srcs = [
+        "_rdna_route_checks.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:routed_class_dispatch",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_staging_check",
     srcs = [
         "_rdna_staging_check.py",
@@ -2698,6 +2711,7 @@ ts_py_library(
         "_nvfp4_stock.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
+        "_rdna_route_checks.py",
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
@@ -11363,6 +11377,7 @@ ts_py_library(
         "_nvfp4_stock.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
+        "_rdna_route_checks.py",
         "_rdna_staging_check.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
@@ -18533,6 +18548,7 @@ ts_py_library(
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_a4",
         "//src/tessera:unit_artifact",
+        ":_rdna_route_checks",
         ":_rdna_staging_check",
         ":window_lut_reference",
         ":window_pack_reference",
@@ -18584,6 +18600,7 @@ ts_py_library(
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:unit_artifact",
+        ":_rdna_route_checks",
         ":_rdna_staging_check",
         ":_rdna_wmma_bounds",
         ":window_pack_reference",
@@ -18609,7 +18626,9 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_regdirect",
+        "//src/tessera:routed_class_dispatch",
         "//src/tessera:wire",
+        ":_rdna_route_checks",
         ":_rdna_staging_check",
         ":_rdna_wmma_bounds",
     ],

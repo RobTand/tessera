@@ -93,7 +93,7 @@ def route(expert_ids, routing_weights, experts):
 
     if _integer(experts, "experts") < 1:
         raise GrammarError("route requires positive experts")
-    return rdna_route(expert_ids, routing_weights, experts, (16, 32, 64))
+    return rdna_route(expert_ids, routing_weights, experts, (16, 32, 64), _extension)
 
 
 def dump(wire):

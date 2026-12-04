@@ -173,12 +173,13 @@ def _rdna_route_planes(expert_ids, routing_weights, experts):
     return offsets, index.flat_sorted, index.rw_sorted, prefixes, valid, torch.where(valid, counts.max(), -1)
 
 
-def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...]) -> _Routing:
+def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...], load=None) -> _Routing:
     """Sort the routes once and keep each declared width that the largest live expert needs.
 
     CPU routes and eager CUDA routes above 16 read the peak once and raise a named
     GrammarError. Captured and short CUDA routes check IDs with _assert_async and size
     widths from the route count, so a captured launch keeps its kernel when the IDs change.
+    On ROCm, ``load`` returns the binding whose ``route_pack`` builds every table in one launch.
     """
     if (expert_ids.dim() != 2 or expert_ids.shape[1] < 1 or routing_weights.shape != expert_ids.shape
             or expert_ids.numel() > 2**31 - 1):
@@ -189,8 +190,14 @@ def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...
     if not routing_weights.is_floating_point():
         raise GrammarError("routing_weights must be floating point")
     tokens, top_k = (int(v) for v in expert_ids.shape)
-    offsets, flat_sorted, rw_sorted, prefixes, valid, peak = _rdna_route_planes(
-        expert_ids, routing_weights, experts)
+    planes = _rdna_route_planes
+    if (load is not None and torch.version.hip and expert_ids.device.type == "cuda"
+            and routing_weights.dtype in (torch.float32, torch.bfloat16, torch.float16)):
+        native = load(expert_ids)
+        if experts <= native.route_pack_max_experts:
+            planes = native.route_pack
+    offsets, flat_sorted, rw_sorted, prefixes, valid, peak = planes(
+        expert_ids.contiguous().resolve_neg(), routing_weights.contiguous().resolve_neg(), experts)
     message = f"RDNA expert_ids must satisfy 0 <= expert_ids < {experts}"
     if expert_ids.is_cuda and (tokens * top_k <= 16 or torch.cuda.is_current_stream_capturing()):
         torch._assert_async(valid, message)

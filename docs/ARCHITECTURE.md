@@ -1306,8 +1306,12 @@ Each block owns one M tile and loads its expert's table once for its assigned ou
 
 Down uses 16, 32 or 64 activation rows per tile. Gate/up uses 16 or 32 (`m_tiles` in `rdna_regdirect_common.cuh`). The kernel skips empty 16-row activation tiles.
 Both dense and routed launches select power-of-two Split-K slices via the shared calibrated cost model in `src/tessera/serving/csrc/rdna_regdirect_common.cuh` (`make_split_cost_spec` with `paired = false` and `choose_splits<Routed>`, using full resident `split_capacity`, `table_bytes` dynamic LDS, and `partial_cost_den(gfx11)`).
-Eager routing validates all IDs and reads the largest expert count once per routing table.
-Stream capture uses the average count and checks the IDs on the device.
+All three RDNA bindings build the routing tables through `routed_class_dispatch.rdna_route`.
+On ROCm, one Wave32 workgroup (`route_pack_kernel` in `rdna_regdirect_common.cuh`, `ext.route_pack` on each binding) writes offsets, `flat_sorted`, FP32 `rw_sorted`, the 8/16/32/64 prefix plane, `valid` and the peak in one launch.
+It is a stable counting sort: each wave counts its contiguous route segment per expert in its own LDS row, wave 0 scans the bins, and each wave then gives equal keys in one 32-lane chunk consecutive slots in lane order.
+The tables equal the torch tables (`_rdna_route_planes`) bit for bit; CPU tensors and more than `route_pack_max_experts` (16,383, the LDS bound) experts use the torch tables.
+Eager routing above 16 routes validates all IDs and reads the largest expert count once per routing table.
+Stream capture and eager routes of at most 16 use the average count and check the IDs on the device.
 These policies can select different tile widths and slice counts while preserving bitwise-identical FP32 summation order.
 Gate/up and down reuse these prefixes.
 When all routes fit one M tile (`routes <= bm`), the host plans for one live expert; for `routes > bm`, the host plans on the upper tile bound.

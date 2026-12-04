@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+import _rdna_route_checks
+
 from _rdna_wmma_bounds import negative_zero_mask, wmma_bounds
 from tessera.errors import GrammarError
 
@@ -636,3 +638,14 @@ def test_split_k_order_invariant_across_batches_and_routing(rd):
             ref_gu = y_bits[:2]
         assert torch.equal(y_bits, ref_gu.repeat(m // 2, 1)), f"W4A16 gate_up dense drift at M={m}"
     assert len(gu_slices) >= 3 and 1 in gu_slices, f"expected varying gate_up slices including 1, got {sorted(gu_slices)}"
+
+
+def test_route_builds_tables_with_one_native_pack_on_rocm(rd, monkeypatch):
+    _rdna_route_checks.native_pack_wiring(rd, monkeypatch, {16})
+
+
+def test_route_pack_matches_torch_tables(rd):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm device")
+    _rdna_route_checks.matches_torch_tables(rd)
