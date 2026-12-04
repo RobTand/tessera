@@ -3626,7 +3626,7 @@ def require_head_source_names(entry, keys, owners, text) -> None:
             raise ValueError(f"{sources[owner]}: {key} also targets the selected head {owner}")
 
 
-def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None) -> None:
+def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None, plan=None) -> None:
     """Bind part targets and wires to their source owners in the runtime namespace."""
     entry = construction_entry(config.get("architectures"))
     offered = offered_head_owners(entry)
@@ -3651,6 +3651,11 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                 if owner in offered:
                     if name != owner:
                         raise ValueError(f"{source}: manifest target {name!r} requires canonical LM head owner {owner!r}")
+                    choice = plan.get(source) if isinstance(plan, dict) else None
+                    if (not isinstance(choice, dict) or not isinstance(choice.get("grid"), str)
+                            or type(choice.get("q256")) is not int
+                            or (choice.get("grid"), choice["q256"]) != (role.get("grid"), role.get("q256"))):
+                        raise ValueError(f"{source}: the sealed plan must select the emitted LM head grid and q256")
                     owners[source] = owner
             if target != owner or wire_owner != owner:
                 raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
