@@ -154,8 +154,10 @@ def _routing_tables(expert_ids: torch.Tensor, routing_weights: torch.Tensor, exp
 
     ``native`` returns a CUDA library with ``route_worklist``: one launch that
     builds these same tables bit for bit, plus zeroed claim counters. It is
-    called for CUDA routes only. Other routes, and bindings without such a
-    library, take the torch body below, which is also the parity reference.
+    called for CUDA routes only, over at most the library's
+    ``WORKLIST_EXPERTS_MAX`` experts (its shared-memory capacity). Other
+    routes, and bindings without such a library, take the torch body below,
+    which is also the parity reference.
     """
     if expert_ids.dim() != 2 or routing_weights.shape != expert_ids.shape:
         raise GrammarError("expert_ids and routing_weights must share [T, top_k]")
@@ -164,8 +166,9 @@ def _routing_tables(expert_ids: torch.Tensor, routing_weights: torch.Tensor, exp
     if expert_ids.dtype not in (torch.int32, torch.int64):
         raise GrammarError("expert_ids must be int32 or int64")
     tokens, top_k = (int(v) for v in expert_ids.shape)
-    if native is not None and expert_ids.is_cuda:
-        ints, rw_sorted = native().route_worklist(expert_ids.resolve_neg().contiguous(),
+    lib = native() if native is not None and expert_ids.is_cuda else None
+    if lib is not None and experts <= lib.WORKLIST_EXPERTS_MAX:
+        ints, rw_sorted = lib.route_worklist(expert_ids.resolve_neg().contiguous(),
             routing_weights.resolve_neg().contiguous(), experts, list(widths))
         routes, row = tokens * top_k, experts + 1
         tables = ints[row + routes:-2].view(len(widths), row)
