@@ -111,10 +111,26 @@ class _Routing:
     prefixes: dict[int, torch.Tensor]  # Each declared width: [E + 1] int32
     tokens: int
     top_k: int
+    # [2] int32, zeroed by a native worklist: the gate/up and down claim counters.
+    claims: torch.Tensor | None = None
+    _claimed: set = dataclasses.field(default_factory=set, init=False, compare=False, repr=False)
 
     @property
     def routes(self) -> int:
         return self.tokens * self.top_k
+
+    def claim(self, slot: int) -> torch.Tensor:
+        """Return claim counter ``slot`` for one launch.
+
+        A launch leaves its counter past its last item, so a second launch on
+        the same slot would claim nothing and write nothing. Refuse it here.
+        """
+        if slot in self._claimed:
+            raise GrammarError(f"claim slot {slot} of this routing is spent; build a new routing per launch")
+        self._claimed.add(slot)
+        if self.claims is None:   # the reference tables carry none: a fresh zero counter
+            return torch.zeros(1, dtype=torch.int32, device=self.offsets.device)
+        return self.claims[slot:slot + 1]
 
     def superblocks(self, bm: int) -> torch.Tensor:
         """Return the absolute prefix for a bound-kernel superblock width."""
@@ -132,8 +148,14 @@ def _item_off(counts: torch.Tensor, bm: int) -> torch.Tensor:
 
 
 def _routing_tables(expert_ids: torch.Tensor, routing_weights: torch.Tensor, experts: int,
-                    device: torch.device, widths: tuple[int, ...]) -> _Routing:
-    """Sort the routes once and derive every declared width from the same counts."""
+                    device: torch.device, widths: tuple[int, ...], native=None) -> _Routing:
+    """Sort the routes once and derive every declared width from the same counts.
+
+    ``native`` returns a CUDA library with ``route_worklist``: one launch that
+    builds these same tables bit for bit, plus zeroed claim counters. It is
+    called for CUDA routes only. Other routes, and bindings without such a
+    library, take the torch body below, which is also the parity reference.
+    """
     if expert_ids.dim() != 2 or routing_weights.shape != expert_ids.shape:
         raise GrammarError("expert_ids and routing_weights must share [T, top_k]")
     if expert_ids.device != device or routing_weights.device != device:
@@ -141,6 +163,14 @@ def _routing_tables(expert_ids: torch.Tensor, routing_weights: torch.Tensor, exp
     if expert_ids.dtype not in (torch.int32, torch.int64):
         raise GrammarError("expert_ids must be int32 or int64")
     tokens, top_k = (int(v) for v in expert_ids.shape)
+    if native is not None and expert_ids.is_cuda:
+        ints, rw_sorted = native().route_worklist(expert_ids.resolve_neg().contiguous(),
+            routing_weights.resolve_neg().contiguous(), experts, list(widths))
+        routes, row = tokens * top_k, experts + 1
+        tables = ints[row + routes:-2].view(len(widths), row)
+        return _Routing(offsets=ints[:row], flat_sorted=ints[row:row + routes], rw_sorted=rw_sorted,
+                        prefixes=dict(zip(widths, tables.unbind())), tokens=tokens, top_k=top_k,
+                        claims=ints[-2:])
     ids = expert_ids.reshape(-1).to(torch.int64)
     counts = torch.zeros(experts, dtype=torch.int32, device=device)
     counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
