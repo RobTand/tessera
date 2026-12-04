@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import wraps
+from functools import cached_property, wraps
 import hashlib
 import importlib
 import inspect
@@ -28,6 +28,8 @@ from threading import RLock
 from typing import Any
 
 import torch
+
+from ..metadata import glm_mtp_vocab_weights
 
 _log = logging.getLogger(__name__)
 
@@ -123,15 +125,10 @@ class _DraftLoad:
     def intercepted(self) -> set[str]:
         return {"model.embed_tokens"} | (self.heads if self.draft_heads else set())
 
-    def shared_weight(self, name: str) -> bool:
-        # Exact source grammar owned by Glm5NextMTP._rewrite_spec_layer_name.
-        # No suffix/substring filter: shared_head.norm and all decoder weights stay.
-        for i in range(self.first_layer, self.first_layer + self.layer_count):
-            for root in ("model.", "model.language_model."):
-                if name in (f"{root}layers.{i}.embed_tokens.weight",
-                            f"{root}layers.{i}.shared_head.head.weight"):
-                    return True
-        return False
+    @cached_property
+    def shared_weights(self) -> set[str]:
+        return (glm_mtp_vocab_weights(self.first_layer, self.layer_count, head=False)
+                | glm_mtp_vocab_weights(self.first_layer, self.layer_count, head=True))
 
 
 _LOAD: ContextVar[_DraftLoad | None] = ContextVar("tessera_mtp_draft_load", default=None)
@@ -454,7 +451,7 @@ def _install(interface: _Interface, glm: Any, deepseek: Any, v1: Any, v2: Any, e
         if state is None:
             return original_weights(self, weights)
         return original_weights(self, ((name, weight) for name, weight in weights
-                                       if not state.shared_weight(name)))
+                                       if name not in state.shared_weights))
 
     glm.VocabParallelEmbedding = _constructor(glm.VocabParallelEmbedding, head=False)
     if interface.draft_heads:
