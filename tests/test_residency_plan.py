@@ -417,3 +417,86 @@ def test_native_window_storage_requires_native_window_bits(planner, kind, family
         assert reason["code"] == "invalid_storage"
         assert reason["field"].endswith(".window_bits")
         assert str(NATIVE_WINDOW_BITS) in reason["message"]
+
+
+def test_rdna_native_storage_pricing_and_refusals(planner):
+    from pathlib import Path
+    from tessera.resident_pricing import RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, rdna_regdirect_stack_bytes
+
+    rates = [3] * 16 + [5] * 16
+    for platform in sorted(RDNA_PRICING_PLATFORMS):
+        # Dense BF16 / FP8 (includes rows * 4 route scale buffer)
+        for family in ("TESSERA_BF16", "TESSERA_FP8"):
+            storage = {"kind": "dense_window", "family": family, "rates": rates,
+                       "window_bits": 14, "tile_rows": RDNA_TILE_ROWS, "backend": platform}
+            expected = 64 * 4 + rdna_regdirect_stack_bytes(
+                family, 64, rates, projection_group="down", window_bits=14, experts=1, backend=platform)
+            report = planner.plan_residency(spec(w=([64, 32], "bfloat16")),
+                                            plan(allocation("w", storage=storage), capacities=(expected,)))
+            assert report["fits"] is True
+            assert report["ranks"][0]["peak_bytes"] == expected
+
+        # Dense A4 (no static scale tensor retained on RDNA)
+        a4_storage = {"kind": "dense_a4", "rates": rates, "arity": 2, "half": 16,
+                      "window_bits": 14, "tile_rows": RDNA_TILE_ROWS, "backend": platform}
+        expected_a4 = rdna_regdirect_stack_bytes(
+            "TESSERA_NVFP4", 64, rates, projection_group="down", window_bits=14, experts=1, backend=platform)
+        report = planner.plan_residency(spec(w=([64, 32], "bfloat16")),
+                                        plan(allocation("w", storage=a4_storage), capacities=(expected_a4,)))
+        assert report["ranks"][0]["peak_bytes"] == expected_a4
+
+        # Routed stacks across all 3 families (down and gate_up)
+        for family, table_dtype, group in (
+            ("TESSERA_BF16", "bfloat16", "gate_up"),
+            ("TESSERA_FP8", "uint8", "down"),
+            ("TESSERA_NVFP4", "uint8", "gate_up"),
+        ):
+            r_storage = {"kind": "routed_window", "family": family, "rates": rates,
+                         "window_bits": 14, "tile_rows": RDNA_TILE_ROWS,
+                         "table_dtype": table_dtype, "projection_group": group, "backend": platform}
+            expected_r = rdna_regdirect_stack_bytes(
+                family, 64, rates, projection_group=group, window_bits=14, experts=2, backend=platform)
+            report = planner.plan_residency(spec(e=([2, 64, 32], "bfloat16")),
+                                            plan(allocation("e", storage=r_storage), capacities=(expected_r,)))
+            assert report["ranks"][0]["peak_bytes"] == expected_r
+
+    # CUDA tile_rows (512) is refused on RDNA; non-16-group rates are refused on RDNA; gfx1100 refused.
+    bad_tile = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": rates,
+                "window_bits": 14, "tile_rows": 512, "backend": "gfx1201"}
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(spec(w=([64, 32], "bfloat16")), plan(allocation("w", storage=bad_tile)))
+    assert caught.value.report["reasons"][0]["field"].endswith(".tile_rows")
+
+    bad_rates = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [3, 4] * 16,
+                 "window_bits": 14, "tile_rows": RDNA_TILE_ROWS, "backend": "gfx1201"}
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(spec(w=([64, 32], "bfloat16")), plan(allocation("w", storage=bad_rates)))
+    assert caught.value.report["reasons"][0]["field"].endswith(".rates")
+
+    for bad_backend in ("gfx1100", "GFX1201", UserString("gfx1201"), _StrSub("gfx1201")):
+        bad_b = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": rates,
+                 "window_bits": 14, "tile_rows": RDNA_TILE_ROWS, "backend": bad_backend}
+        with pytest.raises(planner.ResidencyRefusal) as caught:
+            planner.plan_residency(spec(w=([64, 32], "bfloat16")), plan(allocation("w", storage=bad_b)))
+        assert caught.value.report["reasons"][0]["field"].endswith(".backend")
+
+    # Stdlib-only execution under -I -S (no torch import).
+    payload = json.dumps([
+        spec(w=([64, 32], "bfloat16")),
+        plan(allocation("w", storage={"kind": "dense_window", "family": "TESSERA_FP8", "rates": rates,
+                                      "window_bits": 14, "tile_rows": RDNA_TILE_ROWS, "backend": "gfx1201"}),
+             capacities=(100000,)),
+    ])
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    code = f"""
+import json, sys
+sys.path.insert(0, {source!r})
+from tessera.residency_plan import plan_residency
+structure, placement = json.loads({payload!r})
+report = plan_residency(structure, placement)
+assert 'torch' not in sys.modules
+print(json.dumps(report))
+"""
+    res = subprocess.run([sys.executable, "-I", "-S", "-c", code], text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
+    assert json.loads(res.stdout)["fits"] is True

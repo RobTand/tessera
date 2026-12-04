@@ -916,3 +916,56 @@ def test_partition_merge_refuses_different_native_library_prices(tmp_path, carri
         manifest_path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match=reason):
         parts.merge_serving_parts(paths, tmp_path / "merged", source)
+
+
+def test_rdna_dense_resident_pricing_per_platform():
+    from tessera.metadata import FP8_T2
+
+    rates = [3] * 16 + [5] * 16
+    role_w = {"rows": 64, "cols": 32, "rates": rates, "window_bits": 14, "tile_rows": 64}
+    role_a4 = {"rows": 64, "cols": 32, "rates": rates, "arity": 2, "half": 16, "window_bits": 14, "tile_rows": 64}
+
+    # Exact closed-form Wave32 RDNA stack bytes (E=1, P=1, T=1, G=2, rate_sum=8, L=14).
+    # BF16 / FP8 dense routes also register a rows*4 FP32 row_scale/scale_b buffer.
+    bf16_role = 128 * 1 * 1 * (8 + 2) + 4 * 1 * 5 + 8 * 2 + 2 * (1 << 14) + 4 * 64
+    fp8_role = 128 * 1 * 1 * (8 + 2) + 4 * 1 * 5 + 8 * 2 + 1 * (1 << 14) + 4 * 64
+    a4_role = 64 * 1 * 1 * (8 + 2) + 4 * 1 * 5 + 8 * 2 + 1 * (1 << 14) + 20
+
+    for platform in sorted(parts.RDNA_PRICING_PLATFORMS):
+        assert parts.dense_resident_bytes_resident_mode(
+            "TESSERA_BF16", 128, 32, native_roles=[role_w, role_w], backend=platform,
+        ) == 128 * 4 + 2 * bf16_role
+        assert parts.dense_resident_bytes_resident_mode(
+            "TESSERA_FP8", 128, 32, native_roles=[role_w, role_w], backend=platform,
+        ) == 128 * 4 + 2 * fp8_role
+        assert parts.dense_resident_bytes_resident_mode(
+            "TESSERA_FP8", 128, 32, native_roles=[role_w, role_w],
+            backend=platform, activation_contract=FP8_T2,
+        ) == 128 * 4 + 2 * fp8_role
+        # RDNA NVFP4 deletes trellis_input_global_scale (input_global is a Python float).
+        assert parts.dense_resident_bytes_resident_mode(
+            "TESSERA_NVFP4", 128, 32, native_roles=[role_a4, role_a4], backend=platform,
+        ) == 2 * a4_role
+        # RDNA refuses W4A4 T2 closed by name.
+        with pytest.raises(ValueError, match="two-term|e2m1_group16_ue4m3_dynamic_t2|W4A4"):
+            parts.dense_resident_bytes_resident_mode(
+                "TESSERA_NVFP4", 64, 32, native_roles=[role_a4],
+                backend=platform, activation_contract=NVFP4_T2,
+            )
+        # CUDA-only routed_fused helpers stay CUDA-only and refuse RDNA platforms.
+        for cuda_only, args, kw in (
+            (parts.routed_window_unit_resident_bytes, ("TESSERA_FP8", 64, 32, [4] * 32),
+             {"window_bits": 14, "tile_rows": 512}),
+            (parts.routed_window_part_resident_bytes, (2,), {}),
+            (parts.routed_fused_table_bytes, (14,), {"element_bytes": 1}),
+            (parts.routed_fused_unit_bytes, (14, 128), {"table_element_bytes": 1}),
+        ):
+            with pytest.raises(ValueError, match=rf"backend {platform!r}.*cuda"):
+                cuda_only(*args, **kw, backend=platform)
+
+    # Unsupported or non-exact RDNA tokens are refused.
+    for bad in ("gfx1100", "gfx942", "gfx1201 ", "GFX1201", UserString("gfx1201"), _StrSub("gfx1201")):
+        with pytest.raises(ValueError, match=rf"backend {bad!r}"):
+            parts.dense_resident_bytes_resident_mode(
+                "TESSERA_FP8", 64, 32, native_roles=[role_w], backend=bad,
+            )

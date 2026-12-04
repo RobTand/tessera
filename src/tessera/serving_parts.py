@@ -25,9 +25,11 @@ if __package__:
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .resident_pricing import (
-        NATIVE_WINDOW_BITS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS,
-        _require_native_window_bits, lut_launch_bytes, require_resident_pricing_backend,
-        routed_fused_table_bytes, routed_window_unit_resident_bytes)
+        NATIVE_WINDOW_BITS, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS,
+        ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits,
+        is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates,
+        rdna_regdirect_stack_bytes, rdna_routed_stack_resident_bytes, require_rdna_pricing_backend,
+        require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
         SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
         requires_input_global_scale, routed_native_library)
@@ -261,10 +263,18 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     The old expanded tensor formula is available only for an explicitly named
     reference decoder; missing native layout must never silently price it.
     """
-    require_resident_pricing_backend(backend)
+    require_resident_pricing_backend(backend, allow_rdna=True)
     if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
         raise ValueError(f"no resident-mode accounting for family {family!r}")
     scale_bytes = static_input_scale_bytes(family, activation_contract)
+    if is_rdna_pricing_backend(backend):
+        if decoder != "native":
+            raise ValueError(f"RDNA dense resident accounting supports decoder='native', got {decoder!r}")
+        if trellis_table_bytes:
+            raise ValueError("RDNA register-direct roles retain no TCQ trellis tables")
+        return rdna_dense_resident_bytes(
+            family, rows, cols, native_roles, backend=backend, activation_contract=activation_contract,
+        )
     if family == "TESSERA_NVFP4":
         if decoder == "torch_window":
             return rows * cols // 2 + rows * cols // 16 + scale_bytes + trellis_table_bytes

@@ -1,27 +1,322 @@
-"""CUDA resident byte prices for rank-local WINDOW projections."""
+"""Per-platform resident byte prices for CUDA WINDOW and RDNA Wave32 projections.
+
+Pure-stdlib module (no torch or numpy imports) shared by ``serving_parts``,
+``residency_plan``, ``export_serving``, and ``fragment_geometry``.
+"""
+from __future__ import annotations
+
+from operator import index as _index
 
 
 NATIVE_WINDOW_BITS = 14
+RDNA_TILE_ROWS = 64
+RDNA_GROUP_COLS = 16
+RDNA_WINDOW_BITS_MIN = 10
+RDNA_WINDOW_BITS_MAX = 14
+RDNA_RATE_MIN = 1
+RDNA_RATE_MAX = 8
+
+#: Supported RDNA platform tokens, restated from ``rdna_regdirect_launch.RDNA_REGDIRECT_PLATFORMS``
+#: so this module stays a zero-dependency pure-stdlib leaf (pinned equal by
+#: ``tests/test_rdna_resident_pricing.py``).
+RDNA_PRICING_PLATFORMS: frozenset[str] = frozenset({"gfx1151", "gfx1201"})
+#: Restated from ``metadata.NVFP4_T2`` for the same zero-dependency leaf boundary.
+_NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
+
+_RDNA_FAMILIES = ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4")
 
 
-def require_resident_pricing_backend(backend: str) -> None:
-    if type(backend) is not str or backend != "cuda":
-        raise ValueError(f"resident pricing for backend {backend!r} ({type(backend).__name__}) is unavailable. "
-                         "Use the string 'cuda'.")
+def is_rdna_pricing_backend(backend: object) -> bool:
+    """Return True iff ``backend`` is an exact supported RDNA platform token."""
+    return type(backend) is str and backend in RDNA_PRICING_PLATFORMS
+
+
+def require_rdna_pricing_backend(backend: str) -> None:
+    if not is_rdna_pricing_backend(backend):
+        supported = ", ".join(repr(p) for p in sorted(RDNA_PRICING_PLATFORMS))
+        raise ValueError(
+            f"RDNA resident pricing for backend {backend!r} ({type(backend).__name__}) is unavailable. "
+            f"Use a supported RDNA platform ({supported})."
+        )
+
+
+def require_resident_pricing_backend(backend: str, *, allow_rdna: bool = False) -> None:
+    if type(backend) is str and backend == "cuda":
+        return
+    if allow_rdna and is_rdna_pricing_backend(backend):
+        return
+    if allow_rdna:
+        supported = ", ".join(repr(p) for p in sorted(RDNA_PRICING_PLATFORMS))
+        raise ValueError(
+            f"resident pricing for backend {backend!r} ({type(backend).__name__}) is unavailable. "
+            f"Use 'cuda' or a supported RDNA platform ({supported})."
+        )
+    raise ValueError(f"resident pricing for backend {backend!r} ({type(backend).__name__}) is unavailable. "
+                     "Use the string 'cuda'.")
 
 
 def _require_native_window_bits(window_bits: int, context: str) -> int:
-    bits = int(window_bits)
+    bits = _exact_int(window_bits, "window_bits")
     if bits != NATIVE_WINDOW_BITS:
         raise ValueError(f"{context}: window_bits {bits} != {NATIVE_WINDOW_BITS}")
     return bits
+
+
+def _exact_int(value, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    try:
+        return _index(value)
+    except TypeError:
+        raise ValueError(f"{name} must be an integer, got {value!r}") from None
+
+
+def rdna_group_rates(rates) -> tuple[tuple[int, ...], ...]:
+    """Validate 1D or per-expert 2D column rates for RDNA K=16 Wave32 groups."""
+    seq = tuple(rates)
+    if not seq:
+        raise ValueError("RDNA rates must be nonempty")
+    first = seq[0]
+    if isinstance(first, (str, bytes)):
+        raise ValueError("RDNA rates must contain integer column rates")
+    try:
+        iter(first)
+    except TypeError:
+        schedules = (seq,)
+    else:
+        schedules = tuple(tuple(row) for row in seq)
+    groups = []
+    width = None
+    for sched in schedules:
+        cols = len(sched)
+        if cols <= 0 or cols % RDNA_GROUP_COLS:
+            raise ValueError(f"RDNA rates need complete groups of {RDNA_GROUP_COLS} columns, got {cols}")
+        if width is None:
+            width = cols
+        elif cols != width:
+            raise ValueError(f"RDNA expert schedules must share one column count ({width} vs {cols})")
+        parsed = tuple(_exact_int(r, "rate") for r in sched)
+        g_rates = parsed[::RDNA_GROUP_COLS]
+        if any(r < RDNA_RATE_MIN or r > RDNA_RATE_MAX for r in g_rates):
+            raise ValueError(f"RDNA rate must be in {RDNA_RATE_MIN}..{RDNA_RATE_MAX}")
+        if any(r != g_rates[k // RDNA_GROUP_COLS] for k, r in enumerate(parsed)):
+            raise ValueError(f"RDNA rate changes inside an original K={RDNA_GROUP_COLS} group")
+        groups.append(g_rates)
+    return tuple(groups)
+
+
+def rdna_regdirect_stack_bytes(
+    family: str,
+    rows: int,
+    rates,
+    *,
+    projection_group: str,
+    window_bits: int,
+    experts: int | None = None,
+    table_experts: int | None = None,
+    tables_per_expert: int | None = None,
+    backend: str = "gfx1201",
+) -> int:
+    """Exact resident GPU bytes of one RDNA Wave32 register-direct stack.
+
+    Matches ``rdna_regdirect_bf16.resident_bytes`` (``TESSERA_BF16``),
+    ``rdna_regdirect.resident_bytes`` (``TESSERA_FP8``), and
+    ``rdna_fragment_wire_a4.resident_bytes`` (``TESSERA_NVFP4``) byte-for-byte.
+    """
+    require_rdna_pricing_backend(backend)
+    if family not in _RDNA_FAMILIES:
+        raise ValueError(f"no RDNA register-direct accounting for family {family!r}")
+    if projection_group not in ("down", "gate_up"):
+        raise ValueError(f"RDNA projection_group must be 'down' or 'gate_up', got {projection_group!r}")
+    p = 2 if projection_group == "gate_up" else 1
+    n = _exact_int(rows, "rows")
+    if n <= 0 or (family == "TESSERA_NVFP4" and n % 2):
+        raise ValueError(f"invalid RDNA rows {n} for {family}")
+    wb = _exact_int(window_bits, "window_bits")
+    if not RDNA_WINDOW_BITS_MIN <= wb <= RDNA_WINDOW_BITS_MAX:
+        raise ValueError(f"RDNA window_bits must be in {RDNA_WINDOW_BITS_MIN}..{RDNA_WINDOW_BITS_MAX}, got {wb}")
+    groups = rdna_group_rates(rates)
+    e = len(groups) if experts is None else _exact_int(experts, "experts")
+    if e <= 0 or len(groups) not in (1, e):
+        raise ValueError("RDNA rates need one schedule or one per expert")
+    te = e if table_experts is None else _exact_int(table_experts, "table_experts")
+    pt = p if tables_per_expert is None else _exact_int(tables_per_expert, "tables_per_expert")
+    if te not in (0, 1, e):
+        raise ValueError("RDNA table_experts must be 0, 1 or the expert count")
+    if pt not in (1, p):
+        raise ValueError("RDNA tables_per_expert must be 1 or the projection count")
+    tiles = (n + RDNA_TILE_ROWS - 1) // RDNA_TILE_ROWS
+    g = len(groups[0])
+    rate_sum = sum(sum(sched) for sched in groups) * (e // len(groups))
+    if family == "TESSERA_NVFP4":
+        return (64 * tiles * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
+                + te * pt * (1 << wb) + 20 * e * p)
+    table_elem = 2 if family == "TESSERA_BF16" else 1
+    return (128 * tiles * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
+            + table_elem * te * pt * (1 << wb) + 4 * e * p * n)
+
+
+def rdna_dense_resident_bytes(
+    family: str,
+    rows: int,
+    cols: int,
+    native_roles,
+    *,
+    backend: str,
+    activation_contract: str | None = None,
+) -> int:
+    """Price a dense RDNA register-direct module as served by bf16/fp8/nvfp4 routes.
+
+    ``bf16_route`` and ``fp8_route`` register an independent ``float32 [rows]``
+    row-scale buffer (``row_scale`` / ``scale_b``) beside
+    ``PreparedRdnaWindowDenseModule``; ``nvfp4_route`` deletes
+    ``trellis_input_global_scale`` after reading ``input_global`` into a float.
+    """
+    require_rdna_pricing_backend(backend)
+    if family not in _RDNA_FAMILIES:
+        raise ValueError(f"no RDNA resident-mode accounting for family {family!r}")
+    if family == "TESSERA_NVFP4" and activation_contract == _NVFP4_T2:
+        raise ValueError(f"RDNA W4A4 does not support two-term activation contract {_NVFP4_T2!r}")
+    if not native_roles:
+        raise ValueError("RDNA dense resident accounting requires per-role layout")
+    rows = _exact_int(rows, "rows")
+    cols = _exact_int(cols, "cols")
+    if rows <= 0 or cols <= 0:
+        raise ValueError("invalid RDNA dense module geometry")
+    total = 0 if family == "TESSERA_NVFP4" else rows * 4
+    role_rows = 0
+    for role in native_roles:
+        count = _exact_int(role["rows"], "rows")
+        width = _exact_int(role["cols"], "cols")
+        rates = role["rates"]
+        if count <= 0 or width != cols or len(rates) != width:
+            raise ValueError("invalid RDNA dense role geometry")
+        if "tile_rows" in role and role["tile_rows"] is not None:
+            tile = _exact_int(role["tile_rows"], "tile_rows")
+            if tile != RDNA_TILE_ROWS:
+                raise ValueError(f"RDNA dense role tile_rows must be {RDNA_TILE_ROWS}, got {tile}")
+        bits = _require_native_window_bits(role["window_bits"], "invalid RDNA dense window layout")
+        if family == "TESSERA_NVFP4":
+            arity = _exact_int(role.get("arity", 2), "arity")
+            half = _exact_int(role.get("half", 16), "half")
+            if arity != 2 or half != 16 or count % 2:
+                raise ValueError("invalid RDNA W4A4 dense role layout")
+        total += rdna_regdirect_stack_bytes(
+            family, count, rates, projection_group="down", window_bits=bits,
+            experts=1, table_experts=1, tables_per_expert=1, backend=backend,
+        )
+        role_rows += count
+    if role_rows != rows:
+        raise ValueError("RDNA dense role rows do not cover the fused module")
+    return total
+
+
+def rdna_routed_stack_resident_bytes(
+    family: str,
+    experts: int,
+    layouts,
+    *,
+    backend: str,
+    activation_contract: str | None = None,
+) -> tuple[int, int]:
+    """Price a rank-local routed RDNA MoE stack as ``(units_bytes, stack_bytes)``.
+
+    ``units_bytes`` matches ``ResidentRdnaWindowMoE.resident_bytes()`` (or
+    ``ResidentRdnaA4MoE.resident_bytes()``) across the packed ``w13`` and ``w2``
+    stacks. ``stack_bytes`` counts ``moe_route._expert_inverse`` (``4 * experts``)
+    for ``TESSERA_BF16``/``TESSERA_FP8`` and ``0`` for ``TESSERA_NVFP4``.
+    """
+    require_rdna_pricing_backend(backend)
+    if family not in _RDNA_FAMILIES:
+        raise ValueError(f"no RDNA routed accounting for family {family!r}")
+    if family == "TESSERA_NVFP4" and activation_contract == _NVFP4_T2:
+        raise ValueError(f"RDNA W4A4 does not support two-term activation contract {_NVFP4_T2!r}")
+    experts = _exact_int(experts, "experts")
+    if experts <= 0:
+        raise ValueError("a routed stack needs at least one expert")
+    layouts = list(layouts)
+    if not layouts:
+        return 0, 0
+
+    w13_parts: dict[tuple[int, str], dict] = {}
+    w2_parts: dict[int, dict] = {}
+    for part in layouts:
+        group = part.get("group")
+        proj = part.get("projection")
+        expert = _exact_int(part["expert"], "expert")
+        if not 0 <= expert < experts:
+            raise ValueError(f"expert index {expert} outside 0..{experts - 1}")
+        bits = _require_native_window_bits(part["window_bits"], "invalid RDNA routed window layout")
+        rows = _exact_int(part["rows"], "rows")
+        cols = _exact_int(part["cols"], "cols")
+        rates = tuple(_exact_int(r, "rate") for r in part["rates"])
+        if len(rates) != cols:
+            raise ValueError(f"RDNA routed expert {expert} {proj}: rates length {len(rates)} != cols {cols}")
+        entry = {"rows": rows, "cols": cols, "rates": rates, "window_bits": bits}
+        if group == "w13":
+            if proj not in ("gate_proj", "up_proj"):
+                raise ValueError(f"invalid w13 projection {proj!r}")
+            if (expert, proj) in w13_parts:
+                raise ValueError(f"duplicate w13 layout for expert {expert} {proj}")
+            w13_parts[(expert, proj)] = entry
+        elif group == "w2":
+            if proj != "down_proj":
+                raise ValueError(f"invalid w2 projection {proj!r}")
+            if expert in w2_parts:
+                raise ValueError(f"duplicate w2 layout for expert {expert}")
+            w2_parts[expert] = entry
+        else:
+            raise ValueError(f"unknown routed MoE group {group!r}")
+
+    units_bytes = 0
+    if w13_parts:
+        first = w13_parts.get((0, "gate_proj"))
+        if first is None:
+            raise ValueError("RDNA routed w13 stack is missing expert 0 gate_proj")
+        inter, hidden = first["rows"], first["cols"]
+        w13_schedules = []
+        for e in range(experts):
+            gate = w13_parts.get((e, "gate_proj"))
+            up = w13_parts.get((e, "up_proj"))
+            if gate is None or up is None:
+                raise ValueError(f"RDNA routed w13 stack is missing gate_proj/up_proj for expert {e}")
+            if (gate["rows"], gate["cols"]) != (inter, hidden) or (up["rows"], up["cols"]) != (inter, hidden):
+                raise ValueError(f"RDNA routed w13 expert {e}: inconsistent shape")
+            if gate["rates"] != up["rates"]:
+                raise ValueError(f"RDNA routed w13 expert {e}: gate_proj and up_proj must share one rate schedule")
+            w13_schedules.append(gate["rates"])
+        units_bytes += rdna_regdirect_stack_bytes(
+            family, inter, w13_schedules, projection_group="gate_up",
+            window_bits=NATIVE_WINDOW_BITS, experts=experts, backend=backend,
+        )
+
+    if w2_parts:
+        first = w2_parts.get(0)
+        if first is None:
+            raise ValueError("RDNA routed w2 stack is missing expert 0 down_proj")
+        hidden, inter = first["rows"], first["cols"]
+        w2_schedules = []
+        for e in range(experts):
+            down = w2_parts.get(e)
+            if down is None:
+                raise ValueError(f"RDNA routed w2 stack is missing down_proj for expert {e}")
+            if (down["rows"], down["cols"]) != (hidden, inter):
+                raise ValueError(f"RDNA routed w2 expert {e}: inconsistent shape")
+            w2_schedules.append(down["rates"])
+        units_bytes += rdna_regdirect_stack_bytes(
+            family, hidden, w2_schedules, projection_group="down",
+            window_bits=NATIVE_WINDOW_BITS, experts=experts, backend=backend,
+        )
+
+    stack_bytes = 0 if family == "TESSERA_NVFP4" else 4 * experts
+    return units_bytes, stack_bytes
 
 
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
                                       *, window_bits: int, tile_rows: int, backend: str = "cuda") -> int:
     """Price packed words, weight scales, init and has_init for one rank-local projection."""
     require_resident_pricing_backend(backend)
-    if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
+    if family not in _RDNA_FAMILIES:
         raise ValueError(f"no native routed accounting for family {family!r}")
     rows, cols, tile = int(rows), int(cols), int(tile_rows)
     rates = tuple(int(rate) for rate in rates)

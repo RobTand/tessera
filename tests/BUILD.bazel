@@ -3122,6 +3122,7 @@ ts_py_library(
         "test_rdna_regdirect_a4.py",
         "test_rdna_regdirect_bf16.py",
         "test_rdna_regdirect_two_term.py",
+        "test_rdna_resident_pricing.py",
         "test_rdna_serving_dispatch.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
@@ -7592,6 +7593,7 @@ ts_py_library(
         "//src/tessera:export_serving",
         "//src/tessera:fused",
         "//src/tessera:metadata",
+        "//src/tessera:resident_pricing",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/dispatch_spec",
@@ -11768,6 +11770,7 @@ ts_py_library(
         "test_rdna_regdirect_a4.py",
         "test_rdna_regdirect_bf16.py",
         "test_rdna_regdirect_two_term.py",
+        "test_rdna_resident_pricing.py",
         "test_rdna_serving_dispatch.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
@@ -18628,6 +18631,52 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_rdna_resident_pricing",
+    path = "tests/test_rdna_resident_pricing.py",
+    library = ":test_rdna_resident_pricing_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_resident_pricing.bytes",
+    path = "tests/test_rdna_resident_pricing.py",
+    library = ":test_rdna_resident_pricing_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_resident_pricing_lib",
+    srcs = [
+        "test_rdna_resident_pricing.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:metadata",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:rdna_regdirect_a4",
+        "//src/tessera:rdna_regdirect_bf16",
+        "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/rdna_a4_dispatch",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/rdna_window_dispatch",
+        ":window_pack_reference",
+    ],
+)
+
+ts_py_test(
     name = "test_rdna_serving_dispatch",
     path = "tests/test_rdna_serving_dispatch.py",
     library = ":test_rdna_serving_dispatch_lib",
@@ -20110,6 +20159,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:manifest",
         "//src/tessera:residency_plan",
+        "//src/tessera:resident_pricing",
         "//src/tessera:serving_parts",
         "//src/tessera:window_geometry",
     ],
