@@ -547,7 +547,7 @@ def test_rank_census_checks_both_routed_groups_against_the_checkpoint():
 def test_qwen4_tokenizer_and_engram_reach_the_engine(capsys):
     from tessera.serving.runtime_image import container_env, resolve
 
-    image = "test/qwen4@sha256:" + "1" * 64
+    image = "registry.test:5000/test/qwen4@sha256:" + "1" * 64
     env = container_env(resolve(image, inspector=lambda _: {
         "present": True, "local_id": "sha256:" + "2" * 64, "repo_digests": [image],
     }))

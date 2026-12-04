@@ -37,12 +37,12 @@ DECLARATION_SOURCE = "launcher_repo_digests"
 
 #: A pull reference that names *bytes*: ``repo/name@sha256:<64 hex>``.
 #: A tag reference does not match, which is the entire point of the pin.
-_DIGEST_REFERENCE = re.compile(
-    r"^(?P<repository>[a-z0-9][a-z0-9._/-]*[a-z0-9])@(?P<digest>sha256:[0-9a-f]{64})$")
+_REPOSITORY = r"(?P<repository>(?:[a-z0-9][a-z0-9.-]*:[0-9]+/)?[a-z0-9](?:[a-z0-9._/-]*[a-z0-9])?)"
+_DIGEST_REFERENCE = re.compile(rf"^{_REPOSITORY}@(?P<digest>sha256:[0-9a-f]{{64}})$")
 
 #: A tag reference, for naming what was found when the pin is malformed.
 _TAG_REFERENCE = re.compile(
-    r"^(?P<repository>[a-z0-9][a-z0-9._/-]*[a-z0-9])(?::(?P<tag>[\w][\w.-]*))?$")
+    rf"^{_REPOSITORY}(?::(?P<tag>[\w][\w.-]*))?$")
 
 
 def parse_reference(reference: str) -> tuple[str, str | None, str | None]:
