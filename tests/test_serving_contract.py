@@ -800,8 +800,8 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
         # v56, tessera#931): default-off, resident only, experimental.
         extra = ((module.DENSE_FUSED_MMA_E4M3_LAUNCH, module.DENSE_DECODE_ONCE_LAUNCH,
                   module.DENSE_FUSED_T2_LAUNCH, module.DENSE_FUSED_MMA_E4M3_T2_LAUNCH,
-                  scheme.DENSE_WINDOW_FP8_F16)
-                 if module is fp8_route else ())
+                  scheme.DENSE_WINDOW_FP8_F16, module.DENSE_RDNA_LAUNCH, module.DENSE_RDNA_T2_LAUNCH)
+                 if module is fp8_route else (module.DENSE_RDNA_LAUNCH,))
         resident_only = set()
         if module is fp8_route:
             assert module.DENSE_FUSED_MMA_E4M3_LAUNCH == (
@@ -811,8 +811,11 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
                 scheme.DECODE_ONCE_DENSE_SYMBOL, telemetry.DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3)
             assert module.DENSE_DECODE_ONCE_LAUNCH in scheme.EXPERIMENTAL_LAUNCHES
             resident_only = {module.DENSE_DECODE_ONCE_LAUNCH, module.DENSE_FUSED_T2_LAUNCH,
-                             module.DENSE_FUSED_MMA_E4M3_T2_LAUNCH}
+                             module.DENSE_FUSED_MMA_E4M3_T2_LAUNCH, module.DENSE_RDNA_T2_LAUNCH}
             assert resident_only <= scheme.EXPERIMENTAL_LAUNCHES
+            assert module.DENSE_RDNA_LAUNCH in scheme.EXPERIMENTAL_LAUNCHES
+        else:
+            assert module.DENSE_RDNA_LAUNCH in scheme.EXPERIMENTAL_LAUNCHES
         assert module.DENSE_LAUNCHES == (module.DENSE_LAUNCH, module.DENSE_FUSED_LAUNCH, *extra)
         assert launch_pairs(route, structure=STRUCTURE_DENSE,
                             include_experimental=True) == set(module.DENSE_LAUNCHES), route
@@ -1943,9 +1946,36 @@ def test_routed_fp8_t2_inventory_and_launch(contract):
 
 
 def test_triton_e4m3_contract_inventory(contract):
-    assert contract["contract_version"] == 78
+    assert contract["contract_version"] >= 78
     assert all(not launch["decoder"].endswith("_f16") for cell in contract["lane_eligibility"]["cells"]
                for launch in cell["executes"])
+
+
+def test_rdna_regdirect_v79_inventory_and_launch(contract):
+    from tessera.rdna_regdirect_launch import (
+        RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
+        RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
+    )
+    from tessera.serving.dispatch_spec import experimental_launch_pairs
+    from tessera.serving.ext import native_extensions_for_version
+
+    assert contract["contract_version"] == 79
+    for family, structure, mode, pair in (
+        ("TESSERA_BF16", "dense", "resident", RDNA_DENSE_BF16_PAIR),
+        ("TESSERA_BF16", "routed_moe", "resident", RDNA_ROUTED_BF16_PAIR),
+        ("TESSERA_FP8", "dense", "resident", RDNA_DENSE_FP8_PAIR),
+        ("TESSERA_FP8", "dense", "resident", RDNA_DENSE_FP8_T2_PAIR),
+        ("TESSERA_FP8", "routed_moe", "resident", RDNA_ROUTED_FP8_PAIR),
+        ("TESSERA_FP8", "routed_moe", "resident", RDNA_ROUTED_FP8_T2_PAIR),
+        ("TESSERA_NVFP4", "dense", "resident", RDNA_DENSE_A4_PAIR),
+        ("TESSERA_NVFP4", "routed_moe", "resident", RDNA_ROUTED_A4_PAIR),
+    ):
+        assert pair in experimental_launch_pairs(family, structure=structure, mode=mode)
+    for version in (76, 77, 78):
+        historical = copy.deepcopy(contract)
+        historical["contract_version"] = version
+        historical["native_extensions"] = native_extensions_for_version(version)
+        validate_serving_contract(historical)
 
 
 @pytest.mark.parametrize("platform,suffix", [("sm_86", "_f16"), ("sm_89", ""), ("sm_90", ""), ("sm_121", "")])

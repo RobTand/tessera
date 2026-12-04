@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 78,
+ "contract_version": 79,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -440,6 +440,216 @@
    ],
    "lane": {
     "decoder": "native_routed_regdirect_e4m3_t2"
+   },
+   "when_unavailable": {
+    "resident": {
+     "status": "refused",
+     "decoder": null
+    },
+    "streamed": {
+     "status": "refused",
+     "decoder": null
+    }
+   }
+  },
+  {
+   "module_name_prefix": "tessera_rdna_quant_",
+   "filename_glob": "tessera_rdna_quant_*.so",
+   "match": "basename_fnmatch",
+   "source": "csrc/rdna_quant.cu",
+   "loaded_by": "tessera.serving.rdna_window_dispatch",
+   "routes": [
+    "TESSERA_FP8",
+    "TESSERA_NVFP4"
+   ],
+   "lane": {
+    "decoder": "native_rdna_regdirect_routed_e4m3"
+   },
+   "when_unavailable": {
+    "resident": {
+     "status": "refused",
+     "decoder": null
+    },
+    "streamed": {
+     "status": "refused",
+     "decoder": null
+    }
+   }
+  },
+  {
+   "module_name_prefix": "tessera_rdna_regdirect_e4m3_",
+   "filename_glob": "tessera_rdna_regdirect_e4m3_*.so",
+   "match": "basename_fnmatch",
+   "source": "csrc/rdna_regdirect.cu",
+   "loaded_by": "tessera.serving.rdna_window_dispatch",
+   "routes": [
+    "TESSERA_FP8"
+   ],
+   "lane": {
+    "decoder": "native_rdna_regdirect_routed_e4m3",
+    "requires": {
+     "column_rates": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+     ],
+     "column_rates_routed_moe": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+     ],
+     "window_bits": [
+      10,
+      11,
+      12,
+      13,
+      14
+     ],
+     "body": "window",
+     "plane": "channel",
+     "release_overrides": false,
+     "diagonals": false,
+     "rotation": [
+      "none"
+     ],
+     "grid_arities": [
+      1
+     ]
+    }
+   },
+   "when_unavailable": {
+    "resident": {
+     "status": "refused",
+     "decoder": null
+    },
+    "streamed": {
+     "status": "refused",
+     "decoder": null
+    }
+   }
+  },
+  {
+   "module_name_prefix": "tessera_rdna_regdirect_bf16_",
+   "filename_glob": "tessera_rdna_regdirect_bf16_*.so",
+   "match": "basename_fnmatch",
+   "source": "csrc/rdna_regdirect_bf16.cu",
+   "loaded_by": "tessera.serving.rdna_window_dispatch",
+   "routes": [
+    "TESSERA_BF16"
+   ],
+   "lane": {
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "requires": {
+     "column_rates": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+     ],
+     "column_rates_routed_moe": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+     ],
+     "window_bits": [
+      10,
+      11,
+      12,
+      13,
+      14
+     ],
+     "body": "window",
+     "plane": "channel",
+     "release_overrides": false,
+     "diagonals": false,
+     "rotation": [
+      "none"
+     ],
+     "grid_arities": [
+      1
+     ]
+    }
+   },
+   "when_unavailable": {
+    "resident": {
+     "status": "refused",
+     "decoder": null
+    },
+    "streamed": {
+     "status": "refused",
+     "decoder": null
+    }
+   }
+  },
+  {
+   "module_name_prefix": "tessera_rdna_regdirect_a4_",
+   "filename_glob": "tessera_rdna_regdirect_a4_*.so",
+   "match": "basename_fnmatch",
+   "source": "csrc/rdna_regdirect_a4.cu",
+   "loaded_by": "tessera.serving.rdna_a4_dispatch",
+   "routes": [
+    "TESSERA_NVFP4"
+   ],
+   "lane": {
+    "decoder": "native_rdna_regdirect_routed_e2m1",
+    "requires": {
+     "column_rates": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+     ],
+     "column_rates_routed_moe": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+     ],
+     "window_bits": [
+      10,
+      11,
+      12,
+      13,
+      14
+     ],
+     "body": "window",
+     "plane": "lut16",
+     "release_overrides": false,
+     "diagonals": false,
+     "rotation": [
+      "none"
+     ],
+     "grid_arities": [
+      2
+     ]
+    }
    },
    "when_unavailable": {
     "resident": {
@@ -5371,6 +5581,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 79,
+   "date": "2026-12-04",
+   "change": "Publish the four RDNA register-direct HIP serving libraries in native_extensions (tessera_rdna_quant_, tessera_rdna_regdirect_e4m3_, tessera_rdna_regdirect_bf16_, tessera_rdna_regdirect_a4_) with statically legible disjoint prefixes. All eight RDNA launch pairs remain experimental; platforms, arithmetic_identities and lane_eligibility.cells are unchanged."
+  },
   {
    "contract_version": 78,
    "date": "2026-12-04",

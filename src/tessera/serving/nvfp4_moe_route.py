@@ -508,9 +508,30 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 raise ValueError(
                     f"tessera target {prefix!r}: apply_router_weight_on_input requires topk=1")
             bundles = _window_bundles(self._axes, experts, declared["expert_classes"])
-            layer.tessera_routed_fused = FusedRoutedE2M1MoE.from_bundles(
-                bundles.gate, bundles.up, bundles.down, gs13=globals_.get("w13"), gs2=globals_.get("w2"),
-                two_term_act=two_term)
+            from . import rdna_a4_dispatch as rd_a4
+            from . import rdna_target as rd_target
+
+            if rd_target.is_rdna_device(bundles.device):
+                if two_term:
+                    raise ValueError(
+                        f"tessera target {prefix!r}: two-term W4A4 routed experts are not supported on RDNA"
+                    )
+
+                def _warm_rdna_a4(dev):
+                    from .. import rdna_quant, rdna_regdirect_a4
+
+                    probe = torch.empty(1, device=dev, dtype=torch.bfloat16)
+                    rdna_quant._extension(probe)
+                    rdna_regdirect_a4._extension(probe)
+
+                layer.tessera_routed_fused = rd_a4.prepare_rdna_a4_moe_from_packed(
+                    bundles, gs13=float(globals_["w13"]), gs2=float(globals_["w2"]),
+                    context=prefix, warm=_warm_rdna_a4,
+                )
+            else:
+                layer.tessera_routed_fused = FusedRoutedE2M1MoE.from_bundles(
+                    bundles.gate, bundles.up, bundles.down, gs13=globals_.get("w13"), gs2=globals_.get("w2"),
+                    two_term_act=two_term)
             self._axes = None
             self._intake.release()
             del layer.w13_wire, layer.w2_wire

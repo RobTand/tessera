@@ -225,19 +225,43 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             members = parse_compact_blob_for_scheme(
                 blob.contiguous().numpy().tobytes(), scheme, prefix, device=device)
             plan = layer.tessera_shard_plan
+            from . import rdna_a4_dispatch as rd_a4
+            from . import rdna_target as rd_target
+
+            on_rdna = rd_target.is_rdna_device(device)
             if not two_term:
-                native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
+                if on_rdna:
+                    native_ops._require_platform_backs(
+                        "TESSERA_E2M1_K2", f"{prefix}: the Tessera NVFP4 route's A side")
+                else:
+                    native_ops.require_native_fp4_quant(f"{prefix}: the Tessera NVFP4 route's A side")
 
             def local_units():
                 for name, member in members:
                     shard = plan.role(name)
                     cut = (shard.lo, shard.hi)
-                    yield prepare_window_lut_compact(member, rows=cut if plan.axis == "row" else None,
-                                                     cols=cut if plan.axis == "column" else None, device=device)
+                    yield (name, prepare_window_lut_compact(member, rows=cut if plan.axis == "row" else None,
+                                                            cols=cut if plan.axis == "column" else None, device=device))
 
-            layer.tessera_a4_roles = prepare_dense_roles(local_units(), scale, two_term_act=two_term)
-            layer.tessera_symbol, layer.tessera_decoder = (
-                DENSE_WINDOW_NVFP4_T2 if two_term else (GEMM_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
+            if on_rdna:
+                def _warm_rdna_a4(dev):
+                    from .. import rdna_quant, rdna_regdirect_a4
+
+                    probe = torch.empty(1, device=dev, dtype=torch.bfloat16)
+                    rdna_quant._extension(probe)
+                    rdna_regdirect_a4._extension(probe)
+
+                prepared = rd_a4.prepare_rdna_a4_dense(
+                    list(local_units()), device=device, input_global=gs, context=prefix, warm=_warm_rdna_a4,
+                )
+                layer.tessera_a4_roles = prepared
+                layer.tessera_symbol, layer.tessera_decoder = prepared.launch_pair
+            else:
+                layer.tessera_a4_roles = prepare_dense_roles(
+                    (unit for _name, unit in local_units()), scale, two_term_act=two_term,
+                )
+                layer.tessera_symbol, layer.tessera_decoder = (
+                    DENSE_WINDOW_NVFP4_T2 if two_term else (GEMM_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
             layer.tessera_roles = [name for name, _wire in members]
             del layer.wire_bytes
             if two_term:
@@ -258,12 +282,15 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
             if x2.dtype != torch.bfloat16:
                 x2 = x2.to(torch.bfloat16)
             roles = layer.tessera_a4_roles
-            operands = ([r.rows for r in roles], [r.tile_words for r in roles], [r.slot_words for r in roles],
-                        [r.words for r in roles], [r.codes for r in roles], [r.init for r in roles],
-                        [r.has_init for r in roles], [r.plane for r in roles], [r.lut for r in roles],
-                        [r.weight_global if two_term else r.ratio for r in roles],
-                        [r.runs for r in roles], [r.desc for r in roles])
-            y = _dense_t2(x2, *operands) if two_term else _dense(x2, roles[0].gs, *operands)
+            if hasattr(roles, "apply"):
+                y = roles.apply(x2.contiguous())
+            else:
+                operands = ([r.rows for r in roles], [r.tile_words for r in roles], [r.slot_words for r in roles],
+                            [r.words for r in roles], [r.codes for r in roles], [r.init for r in roles],
+                            [r.has_init for r in roles], [r.plane for r in roles], [r.lut for r in roles],
+                            [r.weight_global if two_term else r.ratio for r in roles],
+                            [r.runs for r in roles], [r.desc for r in roles])
+                y = _dense_t2(x2, *operands) if two_term else _dense(x2, roles[0].gs, *operands)
             symbol = getattr(layer, "tessera_symbol", GEMM_SYMBOL)
             try:
                 emit_route(

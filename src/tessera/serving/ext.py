@@ -40,6 +40,15 @@ import sys
 from tempfile import mkdtemp
 from threading import Lock
 
+from ..rdna_regdirect_launch import (
+    RDNA_QUANT_MODULE_PREFIX,
+    RDNA_REGDIRECT_A4_MODULE_PREFIX,
+    RDNA_REGDIRECT_BF16_MODULE_PREFIX,
+    RDNA_REGDIRECT_E4M3_MODULE_PREFIX,
+    RDNA_ROUTED_A4_PAIR,
+    RDNA_ROUTED_BF16_PAIR,
+    RDNA_ROUTED_FP8_PAIR,
+)
 from ..regdirect_launch import REGDIRECT_T2_PAIR
 from ..fragment_rates import FRAGMENT_RATES, FRAGMENT_WINDOW
 from ..kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED
@@ -54,6 +63,12 @@ __all__ = [
     "jit_build_directory",
     "jit_build_lock",
     "NATIVE_EXTENSIONS", "STOCK_ACTIVATION_OVERRIDES",
+    "RDNA_QUANT_MODULE_PREFIX",
+    "RDNA_REGDIRECT_E4M3_MODULE_PREFIX",
+    "RDNA_REGDIRECT_BF16_MODULE_PREFIX",
+    "RDNA_REGDIRECT_A4_MODULE_PREFIX",
+    "RDNA_REGDIRECT_CHANNEL_LANE_REQUIRES",
+    "RDNA_REGDIRECT_E2M1_LANE_REQUIRES",
     "ROUTED_FUSED_E4M3_MODULE_NAME",
     "ROUTED_FUSED_E2M1_MODULE_NAME",
     "ROUTED_FUSED_E2M1_LANE_REQUIRES",
@@ -446,7 +461,26 @@ _NATIVE_EXTENSIONS_V74 = [
 ]
 
 
-NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V74 + [
+#: RDNA register-direct HIP lanes (gfx1151/gfx1201, contract v79): rates 1..8
+#: grouped per 16 columns, window bits 10..14, reading whole units and TP row cuts alike.
+RDNA_REGDIRECT_CHANNEL_LANE_REQUIRES = {
+    "column_rates": [1, 2, 3, 4, 5, 6, 7, 8],
+    "column_rates_routed_moe": [1, 2, 3, 4, 5, 6, 7, 8],
+    "window_bits": [10, 11, 12, 13, 14],
+    "body": "window",
+    "plane": "channel",
+    "release_overrides": False,
+    "diagonals": False,
+    "rotation": ["none"],
+    "grid_arities": [1],
+}
+RDNA_REGDIRECT_E2M1_LANE_REQUIRES = {
+    **RDNA_REGDIRECT_CHANNEL_LANE_REQUIRES,
+    "plane": "lut16",
+    "grid_arities": [2],
+}
+
+_NATIVE_EXTENSIONS_V76 = _NATIVE_EXTENSIONS_V74 + [
     {
         "module_name_prefix": "tessera_" + source,
         "filename_glob": "tessera_" + source + "*.so",
@@ -465,9 +499,37 @@ NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V74 + [
     )
 ]
 
+NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V76 + [
+    {
+        "module_name_prefix": prefix,
+        "filename_glob": prefix + "*.so",
+        "match": MATCH_BASENAME_FNMATCH,
+        "source": source,
+        "loaded_by": loader,
+        "routes": routes,
+        "lane": lane,
+        "when_unavailable": {mode: {"status": FALLBACK_REFUSED, "decoder": None}
+                             for mode in ("resident", "streamed")},
+    }
+    for prefix, source, loader, routes, lane in (
+        (RDNA_QUANT_MODULE_PREFIX, "csrc/rdna_quant.cu", "tessera.serving.rdna_window_dispatch",
+         ["TESSERA_FP8", "TESSERA_NVFP4"], {"decoder": RDNA_ROUTED_FP8_PAIR[1]}),
+        (RDNA_REGDIRECT_E4M3_MODULE_PREFIX, "csrc/rdna_regdirect.cu", "tessera.serving.rdna_window_dispatch",
+         ["TESSERA_FP8"], {"decoder": RDNA_ROUTED_FP8_PAIR[1], "requires": RDNA_REGDIRECT_CHANNEL_LANE_REQUIRES}),
+        (RDNA_REGDIRECT_BF16_MODULE_PREFIX, "csrc/rdna_regdirect_bf16.cu", "tessera.serving.rdna_window_dispatch",
+         ["TESSERA_BF16"], {"decoder": RDNA_ROUTED_BF16_PAIR[1], "requires": RDNA_REGDIRECT_CHANNEL_LANE_REQUIRES}),
+        (RDNA_REGDIRECT_A4_MODULE_PREFIX, "csrc/rdna_regdirect_a4.cu", "tessera.serving.rdna_a4_dispatch",
+         ["TESSERA_NVFP4"], {"decoder": RDNA_ROUTED_A4_PAIR[1], "requires": RDNA_REGDIRECT_E2M1_LANE_REQUIRES}),
+    )
+]
+
 
 def native_extensions_for_version(version):
-    return NATIVE_EXTENSIONS if version >= 76 else _NATIVE_EXTENSIONS_V74
+    if version >= 79:
+        return NATIVE_EXTENSIONS
+    if version >= 76:
+        return _NATIVE_EXTENSIONS_V76
+    return _NATIVE_EXTENSIONS_V74
 
 
 def substitutes_when_unavailable(mode: str, module_name_prefix: str) -> bool:

@@ -1,6 +1,7 @@
 """Standalone folded-FP16 Wave32 projections for quantized E2M1 activations."""
 from collections.abc import Mapping
 from math import inf
+import weakref
 
 from .errors import GrammarError
 from .rdna_fragment_wire_a4 import (
@@ -35,6 +36,11 @@ def _check_indices(w, tiles, projections, groups):
     versions = (tiles, projections, w.words.numel(), *(t._version for t in indices))
     if versions == getattr(w, "_checked_indices", None):
         return
+    cached = getattr(w.expert_offsets, "_tessera_a4_checked", None)
+    if (cached is not None and cached[0]() is w.rate_offsets
+            and cached[1]() is w.kperm and cached[2] == versions):
+        object.__setattr__(w, "_checked_indices", versions)
+        return
     ends, offsets, permutations = (t.tolist() for t in indices)
     if ends[0] != 0 or ends[-1] != w.words.numel():
         raise GrammarError("expert_offsets must cover the complete words plane")
@@ -48,6 +54,12 @@ def _check_indices(w, tiles, projections, groups):
         if sorted(perm) != original:
             raise GrammarError("kperm must contain every original K group once")
     object.__setattr__(w, "_checked_indices", versions)
+    try:
+        w.expert_offsets._tessera_a4_checked = (
+            weakref.ref(w.rate_offsets), weakref.ref(w.kperm), versions,
+        )
+    except (AttributeError, TypeError):
+        pass
 
 
 def _wire(w):
