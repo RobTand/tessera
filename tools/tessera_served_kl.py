@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Score eager RDNA batch logits against a BF16 teacher. Run inside the serving image."""
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import os
+from pathlib import Path
+import platform
+import sys
+import tempfile
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import served_kl as kl
+from tessera.image_metadata import CENSUS_IMAGE_ENV, declared_reference
+from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_PLATFORMS
+from tessera.serving.residency import resident_storage_bytes
+from tessera.serving.telemetry import ATTR_PREFIX, read_route
+
+CHUNK_ROWS = 16
+
+
+def live_modules(model, manifest):
+    live = {name: layer for name, layer in model.named_modules()
+            if callable(getattr(getattr(layer, "quant_method", None), "resident_tensors", None))}
+    modules = []
+    for name, spec in manifest["modules"].items():
+        # vLLM can keep the quant method on the RoutedExperts child of a fused stack.
+        live_name = name if name in live else f"{name}.routed_experts"
+        kl.require(live_name in live, f"pricing: missing live module {name}")
+        modules.append((name, live.pop(live_name), spec))
+    kl.require(not live, f"pricing: undeclared live modules {list(live)}")
+    return modules
+
+
+def audit(modules, manifest_total, platform_name, records, routes):
+    total = 0
+    for name, layer, spec in modules:
+        owned = list(layer.quant_method.resident_tensors(layer))
+        owned.extend((key, buf) for key, buf in layer.named_buffers(recurse=False) if key in ("row_scale", "scale_b"))
+        served = resident_storage_bytes(owned)
+        priced = spec["resident_bytes_resident_mode"]
+        kl.require(type(priced) is int and priced == served, f"pricing {name}: served {served}, priced {priced}")
+        total += served
+
+        route = records.pop(layer, None)
+        structure = spec.get("structure", "dense")
+        kl.require(structure in routes and route is not None, f"missing route for {name} ({structure})")
+        kind = {"moe": "routed_moe"}.get(route["kind"], route["kind"])
+        symbol, decoder = route["symbol"], route["decoder"]
+        kl.require(kind == structure and route["state"] == "served" and route["platform"] == platform_name
+                   and (symbol, decoder) in RDNA_REGDIRECT_PAIRS, f"unexpected route for {name}: {route}")
+        for key in ("symbol", "decoder", "platform", "state"):
+            routes[structure][key + "s"].add(route[key])
+    kl.require(not records, "observed route outside priced modules")
+    kl.require(all(group["symbols"] for group in routes.values()), "missing dense or routed_moe route")
+    kl.require(total == manifest_total, f"pricing manifest total {manifest_total}, served {total}")
+    return {"exact_match_all_modules": True, "modules": len(modules), "total_priced_bytes": manifest_total,
+            "total_served_bytes": total, "total_delta_bytes": total - manifest_total}
+
+
+@torch.inference_mode()
+def capture_window(llm, model, tokens, sampling, teacher):
+    captures = []
+
+    def capture(_model, args, kwargs, hidden):
+        used = kwargs.get("input_ids", args[0] if args else None)
+        positions = kwargs.get("positions", args[1] if len(args) > 1 else None)
+        captures.append((used.tolist(), positions.tolist(), hidden.detach().clone()))
+
+    with model.register_forward_hook(capture, with_kwargs=True):
+        generation, = llm.generate([{"prompt_token_ids": tokens}], sampling, use_tqdm=False)
+    kl.require(len(captures) == 1, "expected one held-out prefill forward")
+    used, positions, hidden = captures[0]
+    kl.require(used == tokens and positions == list(range(len(tokens))) and hidden.shape[0] == len(tokens),
+               "held-out prefill token or position mismatch")
+    chunks = []
+    for start in range(0, len(tokens) - 1, CHUNK_ROWS):
+        end = min(start + CHUNK_ROWS, len(tokens) - 1)
+        logits = model.compute_logits(hidden[start:end])
+        chunks.append(kl.full_vocab_kl_rows(teacher[start:end], logits, targets=tokens[start + 1:end + 1]))
+    sample, = generation.outputs
+    token, = sample.token_ids
+    anchor = kl.sampler_anchor(model.compute_logits(hidden[-1:]), token, sample.logprobs[0][token].logprob,
+                               len(tokens) - 1, teacher.shape[1])
+    alignment = kl.prompt_alignment(getattr(generation, "prompt_logprobs", None), tokens[1:],
+                                    [loss for chunk in chunks for loss in chunk["nll"]],
+                                    getattr(sampling, "prompt_logprobs", None) is not None)
+    return chunks, anchor, alignment
+
+
+def score(args, llm, model, sampling, runtime):
+    kl.require(args.mode == "eager" and runtime["platform"] == args.platform, "execution_mode or device platform")
+    ids, gate, teacher, records = kl.load_corpus(args.teacher_manifest, args.gate_ids, args.gate_ids_sha256)
+    limit = len(ids) if args.max_windows is None else args.max_windows
+    kl.require(0 < limit <= len(ids), "max_windows outside gate corpus")
+    manifest, manifest_sha = kl.json_identity(args.checkpoint / "tessera_serving_manifest.json")
+    config, config_sha = kl.json_identity(args.checkpoint / "config.json")
+    kl.require(config["vocab_size"] == teacher["vocab_size"], "checkpoint and teacher vocab_size differ")
+    checkpoint = {"dir": str(args.checkpoint), "config_sha256": config_sha,
+                  "manifest_sha256": manifest_sha}
+    modules = live_modules(model, manifest)
+    routes = {structure: {key: set() for key in ("symbols", "decoders", "platforms", "states")}
+              for structure in ("dense", "routed_moe")}
+    windows, anchors, chunks = [], [], []
+    shape = (gate["rows"] - 1, teacher["vocab_size"])
+    for i, record in enumerate(records):
+        window, identity = kl.load_window(args.teacher_manifest.parent, record, shape)
+        teacher["windows"].append(identity)
+        if i < limit:
+            # A module must publish a fresh record during this forward, even after warmup.
+            for layer in model.modules():
+                if read_route(layer) is not None:
+                    delattr(layer, ATTR_PREFIX + "state")
+            rows, anchor, alignment = capture_window(llm, model, ids[i], sampling, window)
+            observed = {layer: route for layer in model.modules() if (route := read_route(layer)) is not None}
+            pricing = audit(modules, manifest["totals"]["resident_mode_bytes"], args.platform, observed, routes)
+            anchors.append(dict(window=i, **anchor))
+            windows.append(dict(window=i, prompt_logprobs=alignment, **kl.summarize(rows)))
+            chunks.extend(rows)
+        else:
+            for block in window.split(CHUNK_ROWS):
+                kl.check_teacher(block)
+        del window
+    observed = {s: {k: sorted(v) for k, v in group.items()} for s, group in routes.items()}
+    summary = kl.summarize(chunks)
+    receipt = dict(schema="tessera.served-kl/1", status="pass", regime="batch", execution_mode=args.mode,
+                   scoring_dtype="float64", capture_mechanism="forward_hook_compute_logits_with_sampler_anchor",
+                   scored_row_prompt_logprobs_verified=all(w["prompt_logprobs"]["verified"] for w in windows),
+                   teacher=teacher, gate_ids=dict(gate, scored_windows=limit, scored_positions=summary["positions"]),
+                   checkpoint=checkpoint, runtime=runtime, routes=dict(observed, fallback_count=0),
+                   pricing_audit=pricing, anchors=anchors, per_window=windows, **summary)
+    data = json.dumps(receipt, allow_nan=False, indent=2) + "\n"
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=args.out.parent, mode="w") as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.link(tmp.name, args.out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("checkpoint", "gate-ids", "teacher-manifest", "out"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--gate-ids-sha256", help="Additional required digest for the gate corpus")
+    parser.add_argument("--mode", choices=["eager"], default="eager")
+    parser.add_argument("--platform", choices=sorted(RDNA_REGDIRECT_PLATFORMS), default="gfx1201")
+    parser.add_argument("--tessera-commit", required=True)
+    parser.add_argument("--max-windows", type=int)
+    parser.add_argument("--max-model-len", type=int, default=1024)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=.70)
+    args = parser.parse_args()
+    if args.out.exists():
+        parser.error("--out must name a new receipt")
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    kl.require(os.environ.setdefault("TESSERA_SERVE_MODE", "resident") == "resident", "resident serving required")
+    from tessera.serving import register
+    import vllm
+
+    register()
+    declaration = declared_reference(os.environ.get(CENSUS_IMAGE_ENV, ""))
+    props = torch.cuda.get_device_properties(0)
+    runtime = {"device": props.name, "platform": props.gcnArchName.split(":")[0], "tessera_commit": args.tessera_commit,
+               "image": declaration["image"], "image_declaration": declaration["record"],
+               "versions": {"torch": torch.__version__, "vllm": vllm.__version__,
+                            "hip": torch.version.hip, "python": platform.python_version()}}
+    llm = vllm.LLM(model=str(args.checkpoint), dtype="bfloat16", enforce_eager=True, tensor_parallel_size=1,
+                   max_model_len=args.max_model_len, max_num_batched_tokens=args.max_model_len, max_num_seqs=1,
+                   gpu_memory_utilization=args.gpu_memory_utilization, enable_prefix_caching=False,
+                   enable_chunked_prefill=False, distributed_executor_backend="uni", async_scheduling=False)
+    fields = inspect.signature(vllm.SamplingParams).parameters
+    accepts_prompt = "prompt_logprobs" in fields or any(p.kind == p.VAR_KEYWORD for p in fields.values())
+    prompt = {"prompt_logprobs": 1} if accepts_prompt else {}
+    sampling = vllm.SamplingParams(max_tokens=1, temperature=0, logprobs=1, detokenize=False, ignore_eos=True, **prompt)
+    model = llm.llm_engine.model_executor.driver_worker.worker.model_runner.model
+    score(args, llm, model, sampling, runtime)
+
+
+if __name__ == "__main__":
+    main()

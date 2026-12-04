@@ -598,6 +598,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "served_kl",
+    srcs = [
+        "served_kl.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:checkpoint_identity",
+    ],
+)
+
+ts_py_library(
     name = "shard_receipt",
     srcs = [
         "shard_receipt.py",
@@ -762,6 +773,30 @@ ts_py_library(
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving/topology",
         "//src/tessera:serving/weights_mapper",
+    ],
+)
+
+ts_py_library(
+    name = "tessera_served_kl",
+    srcs = [
+        "tessera_served_kl.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:image_metadata",
+        "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_graphs",
+        "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/residency",
+        "//src/tessera:serving/stock_nvfp4_t2",
+        "//src/tessera:serving/telemetry",
+        ":__init__",
+        ":served_kl",
     ],
 )
 

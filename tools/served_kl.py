@@ -1,0 +1,155 @@
+"""Verify full-vocabulary teacher data and score teacher-forced rows in nats."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import math
+import statistics
+
+import numpy as np
+from safetensors.torch import load
+import torch
+
+from tessera.checkpoint_identity import unique_json_pairs
+
+
+def require(condition, field):
+    if not condition:
+        raise ValueError(field)
+
+
+def json_identity(path):
+    data = path.read_bytes()
+    return json.loads(data, object_pairs_hook=unique_json_pairs), hashlib.sha256(data).hexdigest()
+
+
+def check_teacher(teacher):
+    require(teacher.ndim == 2 and min(teacher.shape) > 0, "teacher shape")
+    require(teacher.dtype == torch.float64, "teacher dtype must be float64")
+    require(torch.isfinite(teacher).all(), "nonfinite teacher logp")
+    # Allow FP64 rounding at each level of a pairwise vocabulary reduction.
+    tolerance = 8 * torch.finfo(torch.float64).eps * (1 + teacher.shape[1].bit_length())
+    require((teacher.logsumexp(-1).abs() <= tolerance).all(), "teacher logp normalization")
+
+
+def full_vocab_kl_rows(teacher_logp, student_logits, *, targets=None):
+    """Return one observation per row. Preserve the sign of FP64 rounding error."""
+    teacher = torch.as_tensor(teacher_logp)
+    student = torch.as_tensor(student_logits)
+    check_teacher(teacher)
+    require(student.shape == teacher.shape, "student logits shape differs from teacher")
+    require(student.is_floating_point() and torch.isfinite(student).all(), "nonfinite or non-float student logits")
+    student = student.double().log_softmax(-1)
+    teacher = teacher.to(student.device)
+    delta = teacher - student
+    forward = (teacher.exp() * delta).sum(-1)
+    reverse = -(student.exp() * delta).sum(-1)
+    require(torch.isfinite(forward).all() and torch.isfinite(reverse).all(), "nonfinite KL")
+    rows = {"kl_teacher_to_student": forward.tolist(), "kl_student_to_teacher": reverse.tolist(),
+            "top1": (teacher.argmax(-1) == student.argmax(-1)).tolist()}
+    if targets is not None:
+        labels = torch.as_tensor(targets, device=student.device)
+        require(labels.shape == student.shape[:1] and labels.dtype in (torch.int32, torch.int64)
+                and ((labels >= 0) & (labels < student.shape[1])).all(), "target shape, dtype or vocabulary")
+        rows["nll"] = (-student.gather(1, labels.long()[:, None])).flatten().tolist()
+    return rows
+
+
+def summarize(chunks):
+    def values(key):
+        return [v for chunk in chunks for v in chunk[key]]
+
+    top1 = values("top1")
+    result = {"positions": len(top1), "top1_agreement": statistics.mean(top1)}
+    for key in ("kl_teacher_to_student", "kl_student_to_teacher"):
+        data = values(key)
+        p95, p99 = np.quantile(data, [.95, .99], method="linear")
+        result[key] = {"min": min(data), "max": max(data), "mean": statistics.mean(data),
+                       "p95": float(p95), "p99": float(p99)}
+    if "nll" in chunks[0]:
+        result["nll"] = statistics.mean(values("nll"))
+        result["ppl"] = math.exp(result["nll"])
+    return result
+
+
+def load_corpus(manifest_path, gate_path, gate_sha256=None):
+    manifest, identity = json_identity(manifest_path)
+    records = manifest["windows"]
+    require(isinstance(records, list) and records, "teacher windows")
+    declared = manifest.get("shape")
+    if declared is None:
+        declared = [len(records), *records[0]["shape"]]
+    require(len(declared) == 3 and all(type(n) is int and n > 0 for n in declared), "teacher shape")
+    count, positions, vocab = declared
+    require(len(records) == count and manifest.get("vocab_size", vocab) == vocab, "teacher shape or vocab_size")
+    require(manifest.get("stored_dtype", "float64") == "float64", "teacher stored_dtype")
+    gate_bytes = gate_path.read_bytes()
+    digest = hashlib.sha256(gate_bytes).hexdigest()
+    require(digest == manifest.get("gate_ids_sha256", gate_sha256)
+            and gate_sha256 in (None, digest), "gate_ids sha256")
+    ids = load(gate_bytes)["input_ids"]
+    require(tuple(ids.shape) == (count, positions + 1), "gate_ids shape")
+    require(ids.dtype in (torch.int32, torch.int64) and int(ids.min()) >= 0 and int(ids.max()) < vocab,
+            "gate_ids dtype or token outside vocabulary")
+    model, dtype = manifest.get("model"), manifest.get("model_dtype")
+    teacher = {"manifest_path": str(manifest_path), "manifest_sha256": identity,
+               "model_sha256": manifest.get("model_sha256"), "vocab_size": vocab, "windows": []}
+    if model is None or dtype is None:
+        # The celestia index stores the model hash. The capture receipt binds the index digest to the model dtype.
+        companion = manifest_path.with_name("teacher_receipt.json")
+        capture, capture_sha = json_identity(companion)
+        require(capture["teacher_logits_index_sha256"] == identity and capture["gate_ids_sha256"] == digest
+                and capture["model_sha256"] == manifest["model_sha256"], "teacher receipt identity")
+        model, dtype = capture["model"], capture["engine"]["dtype"]
+        teacher.update(capture_receipt_path=str(companion), capture_receipt_sha256=capture_sha)
+    require(isinstance(model, str) and model and dtype in ("bfloat16", "bf16"), "BF16 teacher model and dtype")
+    teacher.update(model=model, dtype=dtype)
+    gate = {"path": str(gate_path), "sha256": digest, "windows": count, "rows": positions + 1}
+    return ids.tolist(), gate, teacher, records
+
+
+def load_window(directory, record, shape):
+    """Hash and decode the same .npy bytes, including its header."""
+    path = directory / record["path"]
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    require(digest == record["sha256"], f"{path}: sha256")
+    require(len(data) == record.get("byte_count", len(data)), f"{path}: byte_count")
+    window = np.load(io.BytesIO(data), allow_pickle=False)
+    require(window.dtype == np.float64 and record.get("dtype", "float64") == "float64", f"{path}: dtype")
+    require(window.shape == shape and tuple(record.get("shape", shape)) == shape, f"{path}: shape")
+    return torch.from_numpy(window), {"path": str(path), "sha256": digest, "dtype": "float64", "shape": list(shape)}
+
+
+# The celestia BF16 capture uses this absolute tolerance for vLLM's FP32 sampler.
+SAMPLER_ATOL = 2e-4
+
+
+def sampler_anchor(logits, token, served_logp, position, vocab):
+    require(logits.shape == (1, vocab), "sampler logits shape")
+    require(type(token) is int and 0 <= token < vocab, "sampler anchor token")
+    require(torch.isfinite(logits).all(), "nonfinite sampler logits")
+    head = logits[0].float().log_softmax(-1)
+    observed = float(head[token])
+    delta = abs(observed - served_logp)
+    agrees = bool(head[token] == head.max())
+    require(delta < SAMPLER_ATOL and agrees, f"sampler anchor at {position}: delta={delta}, argmax_agrees={agrees}")
+    return {"token": token, "position": position, "served_logp": served_logp, "head_logp": observed,
+            "abs_delta": delta, "tolerance": SAMPLER_ATOL, "argmax_agrees": agrees, "ok": True}
+
+
+def prompt_alignment(prompt_logprobs, targets, nll, requested):
+    """Compare vLLM's observed next-token logprob with the exact row used for KL."""
+    if prompt_logprobs is None:
+        require(not requested, "requested prompt_logprobs missing")
+        return {"verified": False, "verified_positions": 0}
+    require(len(prompt_logprobs) == len(targets) + 1 and prompt_logprobs[0] is None, "prompt_logprobs shape")
+    deltas = []
+    for position, (observed, token, loss) in enumerate(zip(prompt_logprobs[1:], targets, nll, strict=True)):
+        require(observed is not None and token in observed, f"prompt_logprobs missing token at {position + 1}")
+        delta = abs(observed[token].logprob + loss)
+        require(delta < SAMPLER_ATOL, f"prompt_logprobs at {position + 1}: delta={delta}")
+        deltas.append(delta)
+    return {"verified": True, "verified_positions": len(deltas), "max_abs_delta": max(deltas),
+            "tolerance": SAMPLER_ATOL}

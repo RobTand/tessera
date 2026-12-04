@@ -3194,6 +3194,7 @@ ts_py_library(
         "test_serve_wrapper_topk.py",
         "test_served_e2m1_window.py",
         "test_served_generation_client.py",
+        "test_served_kl.py",
         "test_served_recipe_receipt.py",
         "test_serving_attested_wire.py",
         "test_serving_backend.py",
@@ -11858,6 +11859,7 @@ ts_py_library(
         "test_serve_wrapper_topk.py",
         "test_served_e2m1_window.py",
         "test_served_generation_client.py",
+        "test_served_kl.py",
         "test_served_recipe_receipt.py",
         "test_serving_attested_wire.py",
         "test_serving_backend.py",
@@ -24028,6 +24030,44 @@ ts_py_library(
     ],
     deps = [
         "//tools:served_generation_client",
+    ],
+)
+
+ts_py_test(
+    name = "test_served_kl",
+    path = "tests/test_served_kl.py",
+    library = ":test_served_kl_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_served_kl.bytes",
+    path = "tests/test_served_kl.py",
+    library = ":test_served_kl_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_served_kl_lib",
+    srcs = [
+        "test_served_kl.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/telemetry",
+        "//tools:__init__",
+        "//tools:served_kl",
+        "//tools:tessera_served_kl",
     ],
 )
 
