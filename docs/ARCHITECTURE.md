@@ -10128,8 +10128,10 @@ fail-closed behaviours, both deliberate, and neither one a silent pass.
 
 `tools/tessera_served_kl.py` scores eager RDNA batch forwards against FP64
 log-probabilities from a BF16 teacher. Row j predicts prompt token j+1.
-The scorer requires vLLM's prompt logprob for each scored target. It also
-requires the final row to agree with the greedy sampler. A `tessera.served-kl/1` receipt records both checks,
+The scorer projects all scored rows together. Each target's FP32 logprob
+must agree with vLLM's prompt logprob. The scorer projects the final row
+alone and requires agreement with the greedy sampler.
+A `tessera.served-kl/1` receipt records both checks,
 the observed routes, the resident byte audit, and the number of scored windows.
 
 `kl_tool.py dump` has two regimes and they are two metrics. `--regime

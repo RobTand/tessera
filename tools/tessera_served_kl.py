@@ -76,17 +76,21 @@ def capture_window(llm, model, tokens, sampling, teacher):
     used, positions, hidden = captures[0]
     kl.require(used == tokens and positions == list(range(len(tokens))) and hidden.shape[0] == len(tokens),
                "held-out prefill token or position mismatch")
-    chunks = []
-    for start in range(0, len(tokens) - 1, CHUNK_ROWS):
-        end = min(start + CHUNK_ROWS, len(tokens) - 1)
-        logits = model.compute_logits(hidden[start:end])
-        chunks.append(kl.full_vocab_kl_rows(teacher[start:end], logits, targets=tokens[start + 1:end + 1]))
+    # V1 projects all next-token rows of an unchunked prompt in one GEMM.
+    logits = model.compute_logits(hidden[:-1])
+    kl.require(logits.shape == teacher.shape, "student logits shape differs from teacher")
+    chunks, head_logps = [], []
+    labels = torch.tensor(tokens[1:], device=logits.device)
+    for start in range(0, len(labels), CHUNK_ROWS):
+        rows = slice(start, start + CHUNK_ROWS)
+        block, targets = logits[rows], labels[rows]
+        chunks.append(kl.full_vocab_kl_rows(teacher[rows], block, targets=targets))
+        head_logps.extend(block.float().log_softmax(-1).gather(1, targets[:, None]).flatten().tolist())
     sample, = generation.outputs
     token, = sample.token_ids
     anchor = kl.sampler_anchor(model.compute_logits(hidden[-1:]), token, sample.logprobs[0][token].logprob,
                                len(tokens) - 1, teacher.shape[1])
-    alignment = kl.prompt_alignment(getattr(generation, "prompt_logprobs", None), tokens[1:],
-                                    [loss for chunk in chunks for loss in chunk["nll"]])
+    alignment = kl.prompt_alignment(getattr(generation, "prompt_logprobs", None), tokens[1:], head_logps)
     return chunks, anchor, alignment
 
 

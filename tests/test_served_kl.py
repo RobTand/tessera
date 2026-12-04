@@ -38,6 +38,7 @@ class Engine(torch.nn.Module):
     def __init__(self, fault):
         super().__init__()
         self.fault = fault
+        self.projection_rows = []
         for name in ("linear", "experts"):
             layer = torch.nn.Module()
             layer.register_buffer("row_scale", torch.ones(1))
@@ -72,6 +73,7 @@ class Engine(torch.nn.Module):
         return positions[:, None]
 
     def compute_logits(self, hidden):
+        self.projection_rows.append(hidden.shape[0])
         table = torch.tensor([[.5, .5], [.25, .75], [.75, .25]], dtype=torch.float64).log()
         if self.fault in ("student NaN", "student Inf"):
             table[0, 1] = float(self.fault.split()[1])
@@ -80,7 +82,7 @@ class Engine(torch.nn.Module):
         return table[hidden[:, 0]]
 
 
-def run_window(tmp_path, fault="", *, explicit=False, limit=1):
+def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
     gate = tmp_path / "gate.safetensors"
     ids = torch.tensor([[0, 1, 0], [0, 1, 0]])
     save_file({"input_ids": ids[:, :2].contiguous() if fault == "gate shape" else ids}, str(gate))
@@ -123,7 +125,8 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1):
     args = SimpleNamespace(checkpoint=checkpoint, gate_ids=gate, teacher_manifest=manifest, max_windows=limit,
                            out=tmp_path / "out.json", mode="eager", platform="gfx1201",
                            gate_ids_sha256="0" * 64 if fault == "gate SHA" else None)
-    engine = Engine(fault)
+    if engine is None:
+        engine = Engine(fault)
     runtime = {"device": "synthetic", "platform": args.platform, "image": "fixture",
                "image_declaration": {"requested": "fixture"}, "tessera_commit": "2" * 40,
                "versions": {"vllm": "fixture", "torch": torch.__version__}}
@@ -154,6 +157,13 @@ def test_receipt(tmp_path, explicit):
     assert receipt["routes"]["fallback_count"] == 0
     assert receipt["routes"]["routed_moe"]["symbols"] == [RDNA_ROUTED_BF16_PAIR[0]]
     assert receipt["pricing_audit"]["total_served_bytes"] == 8
+
+
+def test_projection_shape(tmp_path, monkeypatch):
+    monkeypatch.setattr("tools.tessera_served_kl.CHUNK_ROWS", 1)
+    engine = Engine("")
+    run_window(tmp_path, engine=engine)
+    assert engine.projection_rows == [2, 1]
 
 
 def test_all_windows(tmp_path):
