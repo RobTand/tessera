@@ -519,3 +519,28 @@ def test_graph_witness_reads_single_rank_top_level_records():
     assert all(not phase["graph_rows_stated"] for phase in block["phases"].values())
 
 
+
+
+def test_rank_census_checks_both_routed_groups_against_the_checkpoint():
+    pytest.importorskip("torch")
+    from tessera.serving.census import routed_group_problems
+
+    class Stack:
+        _tessera_route_state = "served"
+        tessera_routed_groups = {
+            "w13": {"rows": 64, "columns": 128, "experts": 4, "members": ["gate_proj", "up_proj"]},
+            "w2": {"rows": 128, "columns": 32, "experts": 4, "members": ["down_proj"]}}
+
+        def named_modules(self):
+            return [("stack", self)]
+
+    record = _tool().census(Stack())["stack"]
+    scheme = {"experts": 4, "structure": "routed_moe", "groups": {
+        "w13": {"rows": 128, "columns": 128, "roles": [["gate_proj", 64], ["up_proj", 64]]},
+        "w2": {"rows": 128, "columns": 64, "roles": [["down_proj", 128]]}}}
+    assert routed_group_problems(record, scheme, 2) == []
+    record["routed_groups"]["w2"]["columns"] = 64
+    record["routed_groups"]["w13"]["members"].reverse()
+    problems = routed_group_problems(record, scheme, 2)
+    assert any("w2" in problem for problem in problems)
+    assert any("w13" in problem for problem in problems)

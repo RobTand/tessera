@@ -9102,6 +9102,9 @@ and refuses a repeated tensor name across shards before aggregating their
 headers. It recomputes each group's maximum wire length from those headers. A missing
 projection cannot pass merely because another wire has the declared stride.
 
+Routed layers record the rank-local rows, columns, expert count, and ordered projection names for both w13 and w2.
+The route census checks these fields against each checkpoint group at the observed tensor-parallel size.
+
 The route census emits `tessera.serving.route_census/2` with its measured
 `runtime={image,execution_mode}`. Its `tessera.cell-launch-agreement.by-structure/1`
 aggregate contains `tessera.cell-launch-agreement/3` per-structure blocks under
