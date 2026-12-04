@@ -121,7 +121,7 @@ __device__ __forceinline__ void write_quant(QuantOutput out, int64_t at, Vec<uin
 }
 
 // Each lane reads four adjacent column histories. The lane for the other row
-// of the pair reads the other K quartet. One exchange gives both rows eight codes.
+// of the pair reads the other K quartet. Two DPP moves give both rows eight codes.
 struct ReadPosition {
     int word, shift;
     bool need_before, use_seed;
@@ -166,23 +166,13 @@ __device__ __forceinline__ uint32_t lookup(Quad words, Quad before, int shift, c
     return pairs;
 }
 
-__device__ __forceinline__ uint32_t pack_quartet(uint32_t pairs, int shift) {
-    pairs = (pairs >> shift) & 0x0f0f0f0f;
-    pairs = (pairs | (pairs >> 4)) & 0x00ff00ff;
-    return (pairs | (pairs >> 8)) & 0xffff;
+// The K-loop runs with every lane active. Each lane reads the table bytes of the even
+// (quad permutation [0,0,2,2]) and odd ([1,1,3,3]) lane of its pair in one VALU each.
+template<bool Odd> __device__ __forceinline__ uint32_t pair_lane(uint32_t bytes) {
+    return __builtin_amdgcn_mov_dpp(int(bytes), Odd ? 0xf5 : 0xa0, 15, 15, false);
 }
 
-__device__ __forceinline__ Fp16Fragment operand(uint32_t codes, uint16_t scale_bits, int lane) {
-    // Each E2M1 magnitude maps to a half with a zero low byte. V_PERM
-    // puts two high bytes in their FP16 positions with one table lookup.
-    Quad pairs;
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        unsigned n = codes >> (8*j);
-        unsigned digits = ((n & 15) << 8) | ((n & 0xf0) << 20);
-        pairs[j] = __builtin_amdgcn_perm(0x46444240, 0x3e3c3800, digits & 0x07000700)
-                   | ((digits & 0x08000800) << 4);
-    }
+__device__ __forceinline__ Fp16Fragment operand(Fp16Pairs pairs, uint16_t scale_bits, int lane) {
     auto local = __builtin_bit_cast(Vec<_Float16, 8>, pairs) * __builtin_bit_cast(_Float16, scale_bits);
 #if defined(TESSERA_RDNA_GFX12)
     return local;
@@ -203,8 +193,7 @@ __device__ __forceinline__ Fp16Fragment operand(uint32_t codes, uint16_t scale_b
 }
 
 __device__ __forceinline__ Fp16Fragment activation_operand(uint64_t bytes, uint16_t scale_bits, int lane) {
-    bytes >>= 16 * (lane >> 4);
-    return operand(uint32_t((bytes & 0xffff) | ((bytes >> 16) & 0xffff0000u)), scale_bits, lane);
+    return operand(activation_fp16_pairs(bytes, lane >> 4), scale_bits, lane);
 }
 
 // Sorted rates make equality with R over a prefix monotonic.
@@ -299,13 +288,9 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                                 __builtin_memcpy(out + k, &lo, 4); \
                             } \
                         } else { \
-                            uint32_t peer = __shfl_xor(mine, 1, 32); \
-                            int shift = parity ? 0 : 4; \
-                            uint32_t low = pack_quartet(parity ? peer : mine, shift); \
-                            uint32_t high = pack_quartet(parity ? mine : peer, shift); \
-                            int si = (scale_index[proj] >> shift) & 15; \
+                            int si = (scale_index[proj] >> (parity ? 0 : 4)) & 15; \
                             auto sb = __shfl(int(lut[proj]), si, 16); \
-                            auto b = operand(low | (high << 16), sb, lane); \
+                            auto b = operand(weight_fp16_pairs(pair_lane<false>(mine), pair_lane<true>(mine), parity), sb, lane); \
                             if constexpr (stream_acts) bs[proj] = b; \
                             else { \
                                 _Pragma("unroll") \
