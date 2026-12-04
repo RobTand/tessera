@@ -6759,7 +6759,7 @@
   {
    "contract_version": 80,
    "date": "2026-12-04",
-   "change": "Publish the Qwen4 TP1 text-body construction census from image sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d. The vLLM revision is dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14. The kernel build key is legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130. The imported Tessera source matches 95d2a0a2f3920fbbc178cdf35090cf5549887a4b. The selected receipt records weights_loaded=false and forward_executed=false."
+   "change": "Publish the Qwen4 TP1 text-body construction census from image sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d. The vLLM revision is dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14. The kernel build key is legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130. The imported Tessera source matches 95d2a0a2f3920fbbc178cdf35090cf5549887a4b. The selected receipt records weights_loaded=false and forward_executed=false. The optional selected_targets field lists exact runtime names. Other offered modules receive the unselected verdict."
   },
   {
    "contract_version": 79,

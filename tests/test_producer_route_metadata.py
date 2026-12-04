@@ -34,4 +34,4 @@ def test_public_lookup_refuses_an_unowned_grid():
 
 def test_packaged_contract_matches_the_v80_digest():
     source = Path(scheme.__file__).with_name("runtime_contract.json").read_bytes()
-    assert hashlib.sha256(source).hexdigest() == "9b65fdcd63cfd5ff0b126de71f26b856ca95928f35f11b1ba38b764d674be7b2"
+    assert hashlib.sha256(source).hexdigest() == "bb0bda34b56342ac37375d13ed75c542358d44eafbf0ee75e1598cb27ed5407a"

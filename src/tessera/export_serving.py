@@ -972,29 +972,15 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
 
 
 def unrouted_modules(src_config, modules):
-    """Return modules that the active construction receipt does not offer.
+    """Return refused checkpoint modules and the active construction entry.
 
-    The runtime publishes one active receipt for each architecture. The
-    exporter maps checkpoint names and reads that receipt. It does not
-    keep a second module roster. An explicit selected constructor can
-    supply the quant config where the stock constructor omits it.
+    Each refused module maps to its verdict and runtime pattern.
 
-    Returns ``{checkpoint module: (verdict, vllm module pattern)}`` for every
-    module that is not ``offered``:
-
-    * ``never_offered`` -- the receipt observed no quant config call for
-      this module, including the declared selected construction scope.
-    * ``absent`` -- the runtime builds no module of this name at all.  It is
-      what a fused role named at the wrong seam looks like: the checkpoint has
-      ``self_attn.{q,k,v}_proj`` on a KDA layer and vLLM builds ONE
-      ``self_attn.in_proj_qkvbfg_a``, so the ``qkv_proj`` this script would
-      declare corresponds to nothing.
-    * ``disagreement`` -- the census observed the members of this normalised
-      pattern answering differently and recorded which ones.  A pattern that
-      answered both ways clears none of its members, and the ones it did not
-      observe least of all.
-    * ``uncensused`` -- no census covers this architecture.  That is an honest
-      gap, not a clearance: the answer is unknown, so the wire is unpriced.
+    * ``unselected``: The runtime offered this module, but the selected targets omit it.
+    * ``never_offered``: The runtime built this module without a quant config call.
+    * ``absent``: The census has no matching module.
+    * ``disagreement``: Members of the runtime pattern gave different answers.
+    * ``uncensused``: No construction receipt covers this architecture.
     """
     architectures = list(src_config.get("architectures") or ())
     entry = construction_entry(architectures)

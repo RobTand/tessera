@@ -3661,33 +3661,15 @@ def vllm_module_name(entry: Mapping[str, Any], checkpoint_module: str) -> str:
 def classify_construction(entry: Mapping[str, Any], checkpoint_module: str) -> tuple[str, str]:
     """``(verdict, vllm module pattern)`` for one checkpoint module name.
 
-    ``offered`` -- the runtime builds this module and offers it to the quant
-    config, so a wire written here is executed.  ``never_offered`` -- it builds
-    it with ``quant_config=None``, so the plugin is never asked and the wire is
-    dead.  ``absent`` -- the census walked the whole module tree and this name
-    is not a module the runtime builds at all (a fused role named at its leaf,
-    a name from another architecture).  ``disagreement`` -- the census observed
-    the members of this pattern answering differently and recorded which ones,
-    so the pattern says nothing about any of them.  The last three are the same
-    outcome for a producer and are told apart only so the refusal can say which
-    it is.
+    The census records quant config calls for Linear and non-Linear modules.
+    Return one verdict for the mapped runtime name.
 
-    ``offered`` IS TWO LISTS, because "was this prefix offered a quant config"
-    and "is this prefix a Linear" are different questions and the census
-    records them separately.  ``offered`` holds the ``LinearBase`` rows;
-    ``offered_non_linear`` holds every prefix the probe config WAS asked about
-    that is not one -- the LM head, and the ``RoutedExperts`` stack a routed
-    MoE layer builds.  An expert stack read only the first list resolved
-    ``absent``, which would have refused the one module the expert route
-    exists to serve while the census receipt said, in the same file, that the
-    runtime asks about it.  The census is the attestation either way
-    (principle 14); this reads all of what it wrote.
-
-    That includes what it wrote about members that DISAGREED, which is checked
-    first: a pattern the census saw answer both ways is not evidence for either
-    answer, and reading the first member's ``True`` as a clearance is how a
-    producer deletes a ``<module>.weight`` the runtime builds with
-    ``quant_config=None`` (#204).
+    * ``disagreement``: Members of this pattern gave different answers.
+    * ``unselected``: The runtime offered this module, but the receipt's
+      explicit target list omits its exact runtime name.
+    * ``offered``: The runtime offered this module and any explicit target list includes it.
+    * ``never_offered``: The runtime built this module without a quant config call.
+    * ``absent``: The census has no matching module.
     """
     runtime_name = vllm_module_name(entry, checkpoint_module)
     pattern = normalise_module(runtime_name)
