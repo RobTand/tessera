@@ -70,7 +70,7 @@ constexpr unsigned mask = 0xffffffffu;
 
 struct Item { int expert, first, end; };
 
-constexpr int route_experts = 512;
+constexpr int route_experts = 512, route_warps = route_experts / 32;
 
 struct RouteSum {
     DEVICE int3 operator()(int3 a, int3 b) const {
@@ -92,17 +92,23 @@ __global__ void build_routes(const Id* ids, int n, int experts, int* sorted,
                              int3* paired, int paired_capacity, int paired_width) {
     using Scan = cub::BlockScan<int3, route_experts, cub::BLOCK_SCAN_WARP_SCANS>;
     __shared__ typename Scan::TempStorage scratch;
-    __shared__ int counts[route_experts];
-    int expert = threadIdx.x;
-    counts[expert] = 0;
+    // Each warp owns one contiguous segment of whole 32-ID chunks, so a decode batch uses one warp.
+    // A segment row first counts each expert and then holds the next position.
+    __shared__ int counts[route_warps][route_experts];
+    int expert = threadIdx.x, warp = expert / 32, lane = expert % 32;
+    int64_t chunk = (int64_t(n) + route_experts - 1) / route_experts * 32;
+    int segments = int((n + chunk - 1) / chunk);
+    for (int w = 0; w < segments; ++w) counts[w][expert] = 0;
     __syncthreads();
-    for (int64_t i = expert; i < n; i += route_experts) {
+    int64_t begin = warp * chunk, end = begin + chunk < n ? begin + chunk : n;
+    for (int64_t i = begin + lane; i < end; i += 32) {
         Id id = ids[i];
         if (id < 0 || id >= experts) asm volatile("trap;");
-        atomicAdd(counts + id, 1);
+        atomicAdd(&counts[warp][id], 1);
     }
     __syncthreads();
-    int count = counts[expert];
+    int count = 0;
+    for (int w = 0; w < segments; ++w) count += counts[w][expert];
     int3 first, total;
     Scan(scratch).ExclusiveScan(make_int3(count, count ? (count - 1) / width + 1 : 0,
                                          count ? (count - 1) / paired_width + 1 : 0),
@@ -111,13 +117,24 @@ __global__ void build_routes(const Id* ids, int n, int experts, int* sorted,
         items[capacity].x = total.y;
         paired[paired_capacity].x = total.z;
     }
-    if (!count) return;
     write_route_items(items, first.y, expert, first.x, count, width);
     if (items != paired)
         write_route_items(paired, first.z, expert, first.x, count, paired_width);
-    int pos = first.x;
-    for (int64_t i = 0; i < n && pos < first.x + count; ++i)
-        if (ids[i] == expert) sorted[pos++] = int(i);
+    for (int w = 0, pos = first.x; w < segments; ++w) {
+        int segment = counts[w][expert];
+        counts[w][expert] = pos;
+        pos += segment;
+    }
+    __syncthreads();
+    // Lanes rank equal IDs in index order, so each segment keeps route order.
+    for (int64_t i = begin + lane; i - lane < end; i += 32) {
+        int id = i < end ? int(ids[i]) : -1;
+        unsigned peers = __match_any_sync(mask, id);
+        if (id >= 0) sorted[counts[warp][id] + __popc(peers & ((1u << lane) - 1))] = int(i);
+        __syncwarp();
+        if (id >= 0 && !(peers >> lane >> 1)) counts[warp][id] += __popc(peers);
+        __syncwarp();
+    }
 }
 
 template<int RT, bool DevicePlan = false>
