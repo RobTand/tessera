@@ -319,6 +319,10 @@ def test_partition_refuses_bias_as_head_weight(tmp_path, monkeypatch, qwen4_bf16
     pytest.param("structure", "dense", "embedding_gather",
                  r"language_model\.lm_head.*structure.*embedding_gather.*dense", id="embedding_gather"),
     pytest.param("roles", [["lm_head", 64]], [], r"language_model\.lm_head.*roles", id="roles"),
+    pytest.param("columns", 32, 33, r"language_model\.lm_head.*columns", id="columns"),
+    pytest.param("roles", [["lm_head", 64]], [["other", 64]],
+                 r"language_model\.lm_head.*container holds roles", id="role-name"),
+    pytest.param("wire_bytes", None, 1, r"language_model\.lm_head.*wire_bytes", id="wire-bytes"),
 ])
 def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf16_head, merge,
                                                 field, original, value, reason):
@@ -326,12 +330,21 @@ def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf1
     out = run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, "--layers", "0", "--partition", "0/1",
                      "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
     validate_serving_part(out, src, partition=(0, 1))
-    merge_serving_parts([out], tmp_path / "control", src)
+    control = tmp_path / "control"
+    merge_serving_parts([out], control, src)
+    target = RUNTIME_HEAD.removesuffix(".weight")
+    key = f"{target}.wire_bytes"
+    index = json.loads((control / "model.safetensors.index.json").read_text())
+    blob = load_file(control / index["weight_map"][key])[key].numpy().tobytes()
+    control_config = json.loads((control / "config.json").read_text())
+    control_group, = control_config["quantization_config"]["config_groups"].values()
+    (name, unit), = parse_tessera_blob_for_scheme(blob, control_group["scheme"], target)
+    assert (name, unit.manifest.geometry.rows, unit.manifest.geometry.columns) == ("lm_head", 64, 32)
 
     cfg_path = out / "tessera_part_config.json"
     cfg = json.loads(cfg_path.read_text())
     group, = cfg["quantization_config"]["config_groups"].values()
-    assert group["scheme"][field] == original
+    assert group["scheme"][field] == (len(blob) if field == "wire_bytes" else original)
     group["scheme"][field] = value
     cfg_path.write_text(json.dumps(cfg))
 

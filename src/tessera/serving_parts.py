@@ -1,8 +1,8 @@
 """Whole-layer export ownership and checked assembly of serving checkpoints.
 
 A part has no config.json, so it cannot masquerade as a loadable checkpoint.
-The encoded containers are copied unchanged; only their index and summaries
-are assembled. This module deliberately needs no tensor runtime.
+Assembly copies the encoded containers unchanged. The compact CPU reader
+checks selected output heads without expanding their weight planes.
 """
 from __future__ import annotations
 
@@ -834,12 +834,41 @@ def consumed_input_content(path, plan, hessian, authority, scales=None):
     return current
 
 
-def _validate_head_scheme(scheme, target):
+def _prove_head_container(shard, scheme, module, target):
+    from safetensors import SafetensorError, safe_open
+
     if __package__:
-        from .serving.scheme import validate_tessera_scheme
+        from .errors import TesseraError
+        from .serving.scheme import parse_compact_blob_for_scheme
     else:
-        validate_tessera_scheme = import_module(".serving.scheme", _namespace).validate_tessera_scheme
-    validate_tessera_scheme(scheme, target, lm_head=True)
+        TesseraError = import_module(".errors", _namespace).TesseraError
+        parse_compact_blob_for_scheme = import_module(".serving.scheme", _namespace).parse_compact_blob_for_scheme
+    key = f"{target}.wire_bytes"
+    try:
+        with safe_open(str(shard), framework="pt") as handle:
+            tensor = handle.get_slice(key)
+            if tensor.get_dtype() != "U8" or len(tensor.get_shape()) != 1:
+                raise ValueError(f"{key}: expected a one-dimensional uint8 tensor")
+            blob = handle.get_tensor(key).numpy().tobytes()
+        wires = parse_compact_blob_for_scheme(blob, scheme, target, device="cpu", lm_head=True)
+    except (SafetensorError, TesseraError) as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+    roles = module["roles"]
+    if len(wires) != 1 or len(roles) != 1:
+        raise ValueError(f"{target}: expected one LM head role in the container and manifest")
+    (name, wire), = wires
+    meta = wire.metadata
+    shared = {"family": scheme["family"], "grid": meta.grid.name, "q256": scheme["q256"],
+              "rows": meta.rows, "cols": meta.columns, "wire_bytes": meta.terminal.exact_bytes}
+    for scope, record, expected in (
+        ("module", module, {**shared, "container_bytes": len(blob)}),
+        ("role", roles[0], {**shared, "role": name, "blob_bytes": wire.blob_len,
+                            "padding_rows": 0, "row_offset": 0, "source_rows": meta.rows}),
+    ):
+        for field, value in expected.items():
+            actual = record.get(field)
+            if type(actual) is not type(value) or actual != value:
+                raise ValueError(f"{target}: manifest {scope} {field}={actual!r} disagrees with the head wire ({value!r})")
 
 
 def _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, hash_file, *, qconfig):
@@ -860,8 +889,6 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     schemes = _validate_part_schemes(qconfig, modules, rank, options)
     heads = require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"],
                                        modules=modules, plan=options.get("plan"), schemes=schemes)
-    for target in heads:
-        _validate_head_scheme(schemes[target], target)
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
@@ -883,6 +910,9 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: output shard coverage disagrees with directory")
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
+    for target in heads:
+        shard = actual[f"{target}.wire_bytes"]
+        _prove_head_container(path / shard, schemes[target], modules[target], target)
     return owned, local_map, payloads
 
 
