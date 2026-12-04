@@ -133,7 +133,8 @@ def test_prepare_unit_snapshots_mutable_fields_and_defers_stamp(monkeypatch):
     unit.release_index = torch.tensor([0, 1, 2], dtype=torch.int64)
     manifest, _, blob = frame()
     assert manifest.branch.rotation is RotationState.NONE
-    assert manifest.terminals[0].released_positions == 0
+    release_planes = [p for p in manifest.planes if p.kind.name == "RELEASE"]
+    assert release_planes and sum(release_planes[0].counts) == 0
     assert blob == exported.blob
 
     # Restore unit before testing that a validation failure inside frame()
