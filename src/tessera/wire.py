@@ -282,8 +282,41 @@ def pack_body(
     if top == 0:
         return b""
     plane = values.to(torch.uint8 if top <= 8 else torch.int16 if top <= 15 else torch.int64).T.contiguous()
+    weight = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8, device=device)
     if uniform:
+        if top == 8:
+            return plane.reshape(-1).cpu().numpy().tobytes()
+        if top == 4:
+            flat = plane.reshape(-1)
+            if flat.numel() % 2:
+                flat = torch.cat([flat, flat.new_zeros(1)])
+            return ((flat[0::2] << 4) | flat[1::2]).cpu().numpy().tobytes()
         bits = _bit_cube(plane, top).reshape(-1)
+    elif span == 1 and rows % 8 == 0:
+        # Every column carries ``rows * w`` bits, a whole number of bytes when
+        # ``rows % 8 == 0``, so each distinct width group packs straight to
+        # bytes and scatters into the output without a cols-way ``torch.cat``.
+        col_widths = table[:, 0]
+        col_bytes = (col_widths * rows) // 8
+        total_bytes = int(col_bytes.sum())
+        packed = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+        byte_offsets = np.cumsum(col_bytes) - col_bytes
+        for w in sorted(set(col_widths.tolist()) - {0}):
+            members = np.nonzero(col_widths == w)[0]
+            group = plane[torch.from_numpy(members).to(device)]
+            if w == 8:
+                group_bytes = group
+            elif w == 4:
+                group_bytes = (group[:, 0::2] << 4) | group[:, 1::2]
+            else:
+                group_bytes = (_bit_cube(group, w).reshape(-1, 8) * weight).sum(
+                    dim=1, dtype=torch.uint8
+                )
+            stride = (rows * w) // 8
+            starts = torch.from_numpy(byte_offsets[members]).to(device)
+            idx = (starts[:, None] + torch.arange(stride, device=device)[None, :]).reshape(-1)
+            packed.index_copy_(0, idx, group_bytes.reshape(-1))
+        return packed.cpu().numpy().tobytes()
     elif span == 1:
         # Column-major with one width per column, so the stream is each
         # column's ``rows * width`` bits one after another: expand the columns
@@ -301,7 +334,6 @@ def pack_body(
     pad = (-bits.numel()) % 8
     if pad:
         bits = torch.cat([bits, bits.new_zeros(pad)])
-    weight = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8, device=device)
     packed = (bits.view(-1, 8) * weight).sum(dim=1, dtype=torch.uint8)
     return packed.cpu().numpy().tobytes()
 

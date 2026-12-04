@@ -36,6 +36,19 @@ def test_pack_uniform_is_the_bit_packer_bit_for_bit(width, count, monkeypatch):
 
 
 @pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64])
+def test_pack_uniform_handles_signed_and_unsigned_dtypes(width, dtype, monkeypatch):
+    cap = 1 << width
+    if dtype is torch.int8 and width == 8:
+        cap = 128
+    raw = np.random.default_rng(width * 97 + cap).integers(0, cap, 33)
+    values = torch.from_numpy(raw).to(dtype)
+    expected = _reference_uniform(values.numpy(), width)
+    monkeypatch.setattr(wire, "_to_bits", lambda *a: pytest.fail("bit expansion"))
+    assert pack_uniform(values, width) == expected
+
+
+@pytest.mark.parametrize("width", [4, 8])
 def test_pack_uniform_allocates_no_bit_matrix(width):
     count = 65536
     values = torch.from_numpy(np.arange(count) % (1 << width))
@@ -136,6 +149,30 @@ def test_a_mixed_rate_plane_is_laid_out_without_a_width_table():
     # One byte per bit of the widest rate is the most any step needs; the
     # ``(rows, cols)`` int64 width table was eight bytes per position.
     assert watch.widest <= 4 * rows * len(rates), watch.widest
+
+
+def test_pack_body_2048_mixed_r3_r4_avoids_per_column_cat():
+    """Production Qwen4 width (2,048 mixed R3/R4 columns): bit-exact and bounded
+    without building a 2,048-tensor ``torch.cat``."""
+    rates = (3, 4) * 1024
+    rows = 64
+    body = _body(rows, rates, 1, seed=19)
+    with _Widest() as watch:
+        blob = pack_body(body, rates)
+    assert blob == _by_column(body, rates, 1)
+    assert torch.equal(unpack_body(blob, rates, rows, span=1).long(), body)
+    assert watch.widest <= 4 * rows * len(rates), watch.widest
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_pack_body_2048_mixed_r3_r4_cuda_matches_cpu():
+    rates = (3, 4) * 1024
+    rows = 64
+    body = _body(rows, rates, 1, seed=29)
+    expected = _by_column(body, rates, 1)
+    blob = pack_body(body.cuda(), rates)
+    assert blob == expected
+    assert torch.equal(unpack_body(blob, rates, rows, device="cuda", span=1).cpu().long(), body)
 
 
 def test_pack_body_still_refuses_what_it_always_refused():
