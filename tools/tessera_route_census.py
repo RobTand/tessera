@@ -165,6 +165,8 @@ def census(model):
     for name, mod in model.named_modules():
         rec = read_route(mod)
         if rec is not None:
+            if hasattr(mod, "tessera_routed_groups"):
+                rec["routed_groups"] = mod.tessera_routed_groups
             out[name] = rec
     return out
 
@@ -1370,7 +1372,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                                  symbol_for, symbol_base, families_by_route, policy_prefixes,
                                  allow_fallback_decoder=False, expect_modules=None,
                                  required_lanes=(), lane_decoders=None, manifest_lanes=(),
-                                 require_decoder=(), draft=None, kernel_build=None):
+                                 require_decoder=(), draft=None, kernel_build=None, routed_schemes=None):
     """Every check a census makes on what its forwards recorded, without an engine or device.
 
     ``main`` gathers the observations -- per-rank route records per phase,
@@ -1384,7 +1386,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     capture: only a real trace takes the shape-polymorphic arm, while a
     graph-only run keeps concrete shapes and states capture time only.
     """
-    from tessera.serving.census import join_rank_histograms, lane_engagement, phase_histogram
+    from tessera.serving.census import join_rank_histograms, lane_engagement, phase_histogram, routed_group_problems
     from tessera.serving.scheme import eager_regime_problem
 
     phase_regimes = phase_plan["phase_regimes"]
@@ -1429,6 +1431,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                     problems.append(
                         f"{tag}{phase}: {name} took a Tessera route but the checkpoint declares none for it")
                     continue
+                scheme = (routed_schemes or {}).get(owner.get(name, name))
+                problems.extend(f"{tag}{phase}: {name} {p}" for p in routed_group_problems(r, scheme, world_size))
                 if r["state"] != "served":
                     problems.append(f"{tag}{phase}: {name} state={r['state']!r} reason={r.get('reason')!r}")
                 if r["contract"] != contract_for[family]:
@@ -1963,6 +1967,8 @@ def main() -> int:
     # borrowing one member's cell.
     declared_rungs = {t: declared_rung(g["scheme"])
                       for g in tessera_groups.values() for t in g.get("targets", [])}
+    routed_schemes = {t: g["scheme"] for g in tessera_groups.values() if g["scheme"].get("structure") == "routed_moe"
+                      for t in g.get("targets", [])}
     draft_declared = {}
     draft_rungs = {}
     if args.draft_routes:
@@ -2007,6 +2013,7 @@ def main() -> int:
                 f"e.g. {dropped[:3]}; the runtime builds no module for them")
         declared = {name_map[t] or t: f for t, f in declared.items()}
         declared_rungs = {name_map[t] or t: r for t, r in declared_rungs.items()}
+        routed_schemes = {name_map[t] or t: s for t, s in routed_schemes.items() if t in name_map}
     draft_names = None
     if args.draft_routes:
         # ``apply_model`` calls WorkerBase.apply_model -> get_model(): target
@@ -2098,7 +2105,7 @@ def main() -> int:
     mode = os.environ.get(TESSERA_MODE_ENV, "")
     checked = validate_census_observations(
         phases_by_rank=phases_by_rank, identities=identities,
-        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs,
+        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs, routed_schemes=routed_schemes,
         phase_plan=phase_plan, mode=mode, platform=served_platform,
         runtime_image=args.runtime_image, execution_mode=args.execution_mode,
         kernel_build=args.kernel_build,

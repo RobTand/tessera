@@ -832,6 +832,7 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
     revived = dict(dispatch_spec.ROUTE_LAUNCHES)
     revived[TESSERA_FP8] = dispatch_spec.ROUTE_LAUNCHES[TESSERA_FP8] + (
         {"symbol": "torch._scaled_mm", "decoder": "torch_window",
+         "activation_contract": scheme.FP8_ACTIVATION_CONTRACT,
          "regimes": ("batch", "decode"), "modes": ("resident", "streamed"),
          "lane": None, "structures": (STRUCTURE_DENSE,), "when_lane_absent": True},)
     monkeypatch.setattr(dispatch_spec, "ROUTE_LAUNCHES", revived)
@@ -1074,6 +1075,7 @@ def test_moe_census_expectation_is_derived_from_the_shared_launch_table(monkeypa
     regimes = tuple(CENSUS_PHASE_REGIMES.values())
     monkeypatch.setitem(scheme.ROUTE_LAUNCHES, scheme.TESSERA_FP8, (
         {"symbol": pair[0], "decoder": pair[1], "regimes": regimes,
+         "activation_contract": scheme.FP8_ACTIVATION_CONTRACT,
          "modes": ("resident",), "lane": None, "when_lane_absent": True,
          "structures": (scheme.STRUCTURE_ROUTED_MOE,)},))
     for compiled in (False, True):

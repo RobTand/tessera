@@ -275,3 +275,12 @@ def test_t2_routed_admission(stack, runtime):
     with pytest.raises(ValueError, match="sm_121") as caught:
         _load_wires(method, layer, wires)
     assert NVFP4_T2 in str(caught.value)
+
+
+def test_census_records_both_routed_groups(stack, runtime):
+    _, scheme, _ = stack
+    layer = _layer()
+    _build(scheme, layer).create_weights(layer, EXPERTS, HIDDEN, INTER, torch.bfloat16)
+    assert layer.tessera_routed_groups == {
+        "w13": {"rows": 2 * INTER, "columns": HIDDEN, "experts": EXPERTS, "members": ["gate_proj", "up_proj"]},
+        "w2": {"rows": HIDDEN, "columns": INTER, "experts": EXPERTS, "members": ["down_proj"]}}

@@ -58,6 +58,30 @@ LANE_ENGAGEMENT_SCHEMA = "tessera.lane-engagement/1"
 STRUCTURE_BY_RECORD_KIND = {"dense": "dense", "moe": "routed_moe", STRUCTURE_EMBEDDING: STRUCTURE_EMBEDDING}
 
 
+def routed_group_problems(record, scheme, tp_size):
+    """Compare each observed rank-local projection group with the checkpoint."""
+    if "routed_groups" not in record:
+        return []
+    groups = record["routed_groups"]
+    if not isinstance(groups, dict) or set(groups) != {"w13", "w2"}:
+        return ["routed_groups must contain w13 and w2"]
+    if not scheme or scheme.get("structure") != "routed_moe":
+        return ["routed_groups has no declared routed stack"]
+    problems = []
+    for name, actual in groups.items():
+        group = scheme["groups"][name]
+        rows, columns = group["rows"], group["columns"]
+        if name == "w13":
+            rows, remainder = divmod(rows, tp_size)
+        else:
+            columns, remainder = divmod(columns, tp_size)
+        expected = {"rows": rows, "columns": columns, "experts": scheme["experts"],
+                    "members": [role for role, _ in group["roles"]]}
+        if (remainder or actual != expected or any(type(actual[k]) is not int for k in ("rows", "columns", "experts"))):
+            problems.append(f"{name} on TP{tp_size}: observed {actual!r}, declared {expected!r}")
+    return problems
+
+
 def decoder_histogram(records: Mapping[str, Mapping[str, Any]]) -> dict:
     """``decoder -> module count`` over one phase's route records.
 
