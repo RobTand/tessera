@@ -127,6 +127,7 @@ from ..metadata import (
     derive_smoke_status,
     manifest_role_source,
     parse_smoke_record,
+    require_manifest_roles,
     route_wire_spelling,
     smoke_status_is_derived,
 )
@@ -3628,14 +3629,15 @@ def require_head_source_names(entry, keys, owners, text) -> None:
 def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None) -> None:
     """Bind part targets and wires to their source owners in the runtime namespace."""
     entry = construction_entry(config.get("architectures"))
-    if entry is None:
-        return
     offered = offered_head_owners(entry)
     owners = {}
     for name, module in (modules or {}).items():
+        roles = require_manifest_roles(module, name)
+        if entry is None:
+            continue
         target = vllm_module_name(entry, name)
         structure = module.get("structure")
-        for role in module["roles"]:
+        for role in roles:
             source = manifest_role_source(structure, role)
             if structure == "routed_moe":
                 wire = role["tensor"].removesuffix(".weight") + ".wire"
@@ -3653,6 +3655,8 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
             if target != owner or wire_owner != owner:
                 raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
                                  f"{target!r} and wire {wire!r} maps to owner {wire_owner!r}")
+    if entry is None:
+        return
     if owners:
         require_head_source_names(entry, source_keys, owners, config.get("text_config", config))
     seen = {}
