@@ -551,7 +551,7 @@ __device__ __forceinline__ unsigned route_peers(int key, bool active, int key_bi
 }
 
 __device__ __forceinline__ unsigned route_lane(unsigned v, int lane) {
-    return unsigned(__builtin_amdgcn_ds_bpermute(lane << 2, int(v)));
+    return unsigned(__builtin_amdgcn_ds_bpermute(int(unsigned(lane) << 2), int(v)));
 }
 
 // One workgroup of W waves; this wave owns routes [begin, end), and wave order is flat order.
@@ -585,7 +585,7 @@ __device__ __forceinline__ void route_pack_waves(const RoutePack& p, int32_t* cu
             for (int k = 0; k <= route_widths; ++k) sum[k] = term[k];
             for (int d = 1; d < 32; d <<= 1)
                 for (int k = 0; k <= route_widths; ++k) {
-                    unsigned lower = route_lane(sum[k], lane - d);
+                    unsigned lower = route_lane(sum[k], lane >= d ? lane - d : 0);
                     if (lane >= d) sum[k] += lower;
                 }
             if (b < bins) {
