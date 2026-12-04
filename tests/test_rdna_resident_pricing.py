@@ -13,6 +13,8 @@ Covers:
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -37,35 +39,35 @@ from tessera.serving.backend import probed_platform_token
 from window_pack_reference import pack_bitstream
 
 
+def _pack_rep(codes: torch.Tensor, rates, device: torch.device) -> kg.Repacked:
+    rep = pack_bitstream(codes, list(rates))
+    return replace(
+        rep,
+        words=rep.words.to(device).contiguous(),
+        perm=rep.perm.to(device).contiguous(),
+        runs=rep.runs.to(device).contiguous(),
+    )
+
+
 def _channel_unit(rows: int, cols: int, *, family: str, rates, window_bits: int = NATIVE_WINDOW_BITS,
                   seed: int = 0, device: torch.device = torch.device("cpu")) -> kg.WindowGemvUnit:
     gen = torch.Generator().manual_seed(seed)
     codes = torch.zeros((rows, cols), dtype=torch.int64)
     for col, rate in enumerate(rates):
         codes[:, col] = torch.randint(0, 1 << int(rate), (rows,), generator=gen, dtype=torch.int64)
-    rep = pack_bitstream(codes, list(rates))
+    rep = _pack_rep(codes, rates, device)
     size = 1 << window_bits
-    scale = (0.1 + 0.05 * torch.rand(rows, generator=gen, dtype=torch.float32)).contiguous()
-    init = torch.randint(0, size, (cols,), generator=gen, dtype=torch.int32)
-    if device.type != "cpu":
-        rep = rep.to(device)
-        scale = scale.to(device)
-        init = init.to(device)
+    scale = (0.1 + 0.05 * torch.rand(rows, generator=gen, dtype=torch.float32)).to(device).contiguous()
+    init = torch.randint(0, size, (cols,), generator=gen, dtype=torch.int32).to(device).contiguous()
     if family == "value":
-        table = (torch.randn(size, generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16).contiguous()
-        if device.type != "cpu":
-            table = table.to(device)
+        table = (torch.randn(size, generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16).to(device).contiguous()
         return kg.WindowGemvUnit(
             rep=rep, table=table, scale=scale, window_bits=window_bits, plan=kg.Plan(),
             family="value", initial_state=init, row_offset=0,
         )
-    codes_of_state = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8)
-    native = torch.arange(256, dtype=torch.uint8)
-    table = torch.zeros(size, dtype=torch.bfloat16)
-    if device.type != "cpu":
-        codes_of_state = codes_of_state.to(device)
-        native = native.to(device)
-        table = table.to(device)
+    codes_of_state = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8).to(device).contiguous()
+    native = torch.arange(256, dtype=torch.uint8, device=device).contiguous()
+    table = torch.zeros(size, dtype=torch.bfloat16, device=device).contiguous()
     return kg.WindowGemvUnit(
         rep=rep, table=table, scale=scale,
         window_bits=window_bits, plan=kg.Plan(),
@@ -82,23 +84,16 @@ def _lut_unit(rows: int, cols: int, *, rates, window_bits: int = NATIVE_WINDOW_B
     codes = torch.zeros((pair_rows, cols), dtype=torch.int64)
     for col, rate in enumerate(rates):
         codes[:, col] = torch.randint(0, 1 << int(rate), (pair_rows,), generator=gen, dtype=torch.int64)
-    rep = pack_bitstream(codes, list(rates))
+    rep = _pack_rep(codes, rates, device)
     size = 1 << window_bits
-    table = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8)
-    scale_plane = torch.randint(0, 256, ((cols // 16) * pair_rows,), generator=gen, dtype=torch.uint8)
-    scale_lut = torch.randint(16, 80, (16,), generator=gen, dtype=torch.uint8)
-    init = torch.randint(0, size, (cols,), generator=gen, dtype=torch.int32)
-    unit = WindowLutUnit(
+    table = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8).to(device).contiguous()
+    scale_plane = torch.randint(0, 256, ((cols // 16) * pair_rows,), generator=gen, dtype=torch.uint8).to(device).contiguous()
+    scale_lut = torch.randint(16, 80, (16,), generator=gen, dtype=torch.uint8).to(device).contiguous()
+    init = torch.randint(0, size, (cols,), generator=gen, dtype=torch.int32).to(device).contiguous()
+    return WindowLutUnit(
         rep=rep, codes=table, scale_plane=scale_plane, scale_lut=scale_lut,
         global_scale=float(global_scale), window_bits=window_bits,
         rows=rows, cols=cols, arity=2, half=16, initial_state=init, row_offset=0,
-    )
-    if device.type == "cpu":
-        return unit
-    return WindowLutUnit(
-        rep=rep.to(device), codes=table.to(device), scale_plane=scale_plane.to(device),
-        scale_lut=scale_lut.to(device), global_scale=float(global_scale), window_bits=window_bits,
-        rows=rows, cols=cols, arity=2, half=16, initial_state=init.to(device), row_offset=0,
     )
 
 
@@ -247,17 +242,17 @@ def test_rdna_hip_sources_avoid_templated_const_data_ptr():
     import inspect
     from pathlib import Path
     import re
-    from tessera import rdna_quant
+    from tessera import rdna_quant, rdna_window
 
     csrc = Path(__file__).resolve().parents[1] / "src" / "tessera" / "serving" / "csrc"
-    # Derive the complete RDNA .cu/.cuh set from the modules that load them (Rule 3).
-    names: set[str] = set(rdna_quant._RDNA_PREFIX_BY_ENTRY) | set(rdna_quant._QUANT_SOURCES) | {"rdna_wmma.cuh"}
-    for mod in (rdna_regdirect, rdna_regdirect_bf16, rdna_regdirect_a4):
-        tree = ast.parse(inspect.getsource(mod._extension))
+    # Derive the complete RDNA .cu/.cuh set from all five loader modules (Rule 3).
+    names: set[str] = set(rdna_quant._RDNA_PREFIX_BY_ENTRY) | set(rdna_quant._QUANT_SOURCES)
+    for fn in (rdna_window._load, rdna_regdirect._extension, rdna_regdirect_bf16._extension, rdna_regdirect_a4._extension):
+        tree = ast.parse(inspect.getsource(fn))
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith((".cu", ".cuh")):
                 names.add(node.value)
-    assert len(names) >= 9, f"expected all RDNA .cu/.cuh sources, got {sorted(names)}"
+    assert len(names) >= 12, f"expected all RDNA .cu/.cuh sources, got {sorted(names)}"
 
     pattern = re.compile(r"\bconst_data_ptr\s*<")
     hits = []

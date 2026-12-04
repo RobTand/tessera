@@ -473,6 +473,20 @@ def test_rdna_native_storage_pricing_and_refusals(planner):
         planner.plan_residency(spec(w=([64, 32], "bfloat16")), plan(allocation("w", storage=bad_rates)))
     assert caught.value.report["reasons"][0]["field"].endswith(".rates")
 
+    # Column-sharding a 48-col RDNA dense_window across 2 ranks yields 24-col shards
+    # (not divisible by 16); the planner must fail closed rather than silently pricing
+    # tile_rows=64 on the CUDA/Triton fallback formula.
+    sharded_rdna = {"kind": "dense_window", "family": "TESSERA_BF16", "rates": [4] * 48,
+                    "window_bits": 14, "tile_rows": RDNA_TILE_ROWS, "backend": "gfx1201"}
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(
+            spec(w=([64, 48], "bfloat16")),
+            plan(allocation("w", shard_axis=1, ranks=(0, 1), storage=sharded_rdna),
+                 capacities=(100000, 100000)),
+        )
+    assert caught.value.report["reasons"][0]["code"] == "invalid_storage"
+    assert "tile_rows=512" in caught.value.report["reasons"][0]["message"]
+
     for bad_backend in ("gfx1100", "GFX1201", UserString("gfx1201"), _StrSub("gfx1201")):
         bad_b = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": rates,
                  "window_bits": 14, "tile_rows": RDNA_TILE_ROWS, "backend": bad_backend}

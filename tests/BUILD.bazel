@@ -18670,6 +18670,7 @@ ts_py_library(
         "//src/tessera:rdna_regdirect_a4",
         "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:rdna_window",
         "//src/tessera:resident_pricing",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",

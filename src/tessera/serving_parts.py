@@ -277,13 +277,18 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         # BF16/FP8 dense modules whose wire fails RDNA K=16 group-rate eligibility
         # fall back to LANE_TRITON (PreparedDenseNativeModule, TILE_ROWS=512),
         # whereas two-term FP8 and W4A4 fail closed on RDNA.
-        if (family in ("TESSERA_BF16", "TESSERA_FP8") and activation_contract != FP8_T2
+        if not (family in ("TESSERA_BF16", "TESSERA_FP8") and activation_contract != FP8_T2
                 and native_roles and not rdna_roles_eligible(native_roles)):
-            pass
-        else:
             return rdna_dense_resident_bytes(
                 family, rows, cols, native_roles, backend=backend, activation_contract=activation_contract,
             )
+        for role in native_roles:
+            tile = role.get("tile_rows")
+            if tile is None or isinstance(tile, bool) or int(tile) != 512:
+                raise ValueError(
+                    f"RDNA LANE_TRITON dense fallback requires tile_rows=512 "
+                    f"(PreparedDenseNativeModule), got {tile!r}"
+                )
     if family == "TESSERA_NVFP4":
         if decoder == "torch_window":
             return rows * cols // 2 + rows * cols // 16 + scale_bytes + trellis_table_bytes

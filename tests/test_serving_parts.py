@@ -982,3 +982,24 @@ def test_rdna_dense_resident_pricing_per_platform():
         assert parts.dense_static_scale_bytes(modules, backend=platform) == 0
     with pytest.raises(ValueError, match="backend 'gfx1100'"):
         parts.dense_static_scale_bytes(modules, backend="gfx1100")
+
+
+def test_rdna_triton_fallback_refuses_non_512_tile_rows():
+    """RDNA one-term dense fallback runs PreparedDenseNativeModule (TILE_ROWS=512);
+    pricing an ineligible role at tile_rows=64 must fail closed instead of pricing
+    a wrong 64-row CUDA tile."""
+    for platform in sorted(parts.RDNA_PRICING_PLATFORMS):
+        for family in ("TESSERA_BF16", "TESSERA_FP8"):
+            for rates in ([4] * 24, [3, 4] * 16):
+                bad_role = {"rows": 64, "cols": len(rates), "rates": rates,
+                            "window_bits": 14, "tile_rows": 64}
+                with pytest.raises(ValueError, match="tile_rows=512"):
+                    parts.dense_resident_bytes_resident_mode(
+                        family, 64, len(rates), native_roles=[bad_role], backend=platform,
+                    )
+                good_role = {**bad_role, "tile_rows": 512}
+                assert parts.dense_resident_bytes_resident_mode(
+                    family, 64, len(rates), native_roles=[good_role], backend=platform,
+                ) == parts.dense_resident_bytes_resident_mode(
+                    family, 64, len(rates), native_roles=[good_role], backend="cuda",
+                )
