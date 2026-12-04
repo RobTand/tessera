@@ -3020,14 +3020,6 @@ def _main(resources):
                 overrides[name] = None
             else:
                 g = grid_for(spec["grid"])
-                if name in selected_heads:
-                    rows, columns = shapes[name]
-                    local_rows = vocab_parallel_rows(rows, args.fit_tp_size)
-                    try:
-                        require_export_head_geometry(family_for(g), selected_heads[name],
-                                                     rows, columns, local_rows, args.fit_tp_size)
-                    except ValueError as exc:
-                        raise SystemExit(f"{name}: {exc}") from exc
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks
                              else STRUCTURE_DENSE)
                 check_recipe(g, int(spec["q256"]), where=name, structure=structure,
@@ -3221,7 +3213,14 @@ def _main(resources):
         if MOE_ROUTER.match(name) and name not in explicit:
             passthrough.append(name); continue
         grid, q256 = overrides.get(name, (default_grid, args.q256))
-        if family_for(grid) == NVFP4:
+        family = family_for(grid)
+        if name in selected_heads:
+            try:
+                require_export_head_geometry(family, selected_heads[name], rows, cols,
+                                             vocab_parallel_rows(rows, args.fit_tp_size), args.fit_tp_size)
+            except ValueError as exc:
+                raise SystemExit(f"{name}: {exc}") from exc
+        elif family == NVFP4:
             from tessera.serving.scheme import e2m1_shape_reason
             reason = e2m1_shape_reason(rows, cols)
             if reason is not None:
@@ -3237,7 +3236,7 @@ def _main(resources):
                     "PASSTHROUGH to keep it at source precision deliberately.")
             passthrough.append(name); continue
         selection = plan_snapshot.entries[name] if name in explicit else {}
-        operators[name] = module_activation_contract(family_for(grid), selection, name)
+        operators[name] = module_activation_contract(family, selection, name)
         plan[name] = (grid, q256, rows, cols)
     # Group by vLLM module: every role quantizable, and every role on the same
     # ``module_scheme_key`` -- one family, grid, body, plane, and activation. The rate may differ
