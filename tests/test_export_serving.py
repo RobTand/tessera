@@ -564,21 +564,21 @@ def test_the_projection_omits_exactly_what_the_wheel_omits():
     assert shipped == sorted(shipped)
 
 
-def test_cached_dense_slice_export(tmp_path, monkeypatch):
+@pytest.fixture(scope="module")
+def dense_slice_baseline(tmp_path_factory):
     from tessera import cached_unit
-    from tessera.metadata import NVFP4_T2
     from tessera.fused import parse_fused
     import reuse_authority_fixture as authority
 
+    tmp_path = tmp_path_factory.mktemp("slice-baseline")
     src = tmp_path / "source"
     src.mkdir()
     module = "model.layers.0.feed_forward.w2"
     tensor = module + ".weight"
-    weight = torch.randn(256, 256, generator=torch.Generator().manual_seed(2405)).bfloat16()
+    weight = torch.randn(128, 256, generator=torch.Generator().manual_seed(2405)).bfloat16()
     safetensors_torch.save_file({tensor: weight}, src / "model.safetensors")
     (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"],
                                                   "hidden_size": 256, "num_experts": 1}))
-    monkeypatch.setattr(export, "output_partitions", lambda census, name: [64, 64, 128])
     grid, rung = export.grid_for("E2M1x2"), 896
     scale_path = tmp_path / "scales.safetensors"
     safetensors_torch.save_file({module + ".input_global_scale": torch.tensor([2.])}, scale_path)
@@ -587,36 +587,31 @@ def test_cached_dense_slice_export(tmp_path, monkeypatch):
         "text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 32}}, capture)
     activation = export.ActivationSource.from_capture(capture, ldlq_sigma=-1)
 
-    def run(name, *options):
-        out = tmp_path / name
-        monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--grid", grid.name,
-                            "--q256", str(rung), "--device", "cpu", "--allow-unrouted",
-                            "--hessian", str(capture), "--ldlq-sigma", "-1",
-                            *(["--input-scales", str(scale_path)] if scale_path.exists() else []),
-                            *map(str, options)])
-        export.main()
+    def run(out, *options):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(export, "output_partitions", lambda census, name: [32, 32, 64])
+            patch.setattr(sys, "argv", ["export", str(src), str(out), "--grid", grid.name,
+                          "--q256", str(rung), "--device", "cpu", "--allow-unrouted",
+                          "--hessian", str(capture), "--ldlq-sigma", "-1", *map(str, options)])
+            export.main()
         return safetensors_torch.load_file(out / "model.safetensors")[module + ".wire_bytes"].numpy().tobytes()
 
-    fresh = run("fresh")
+    fresh = run(tmp_path / "fresh", "--input-scales", scale_path)
     members = parse_fused(fresh)
-    assert [m.rows for m in members] == [64, 64, 128]
+    assert [m.rows for m in members] == [32, 32, 64]
     records = {}
-    for start, member in zip((0, 64, 128), members, strict=True):
+    for start, member in zip((0, 32, 64), members, strict=True):
         stop = start + member.rows
         key = f"{tensor}[{start}:{stop}]"
         filename = f"unit-{start}.wire"
-        wire = export.encode_dense_role(weight[start:stop], tensor, key, grid, rung, activation=activation,
-                                        device="cpu", verify=False)[0].blob
-        assert wire == member.blob
-        (tmp_path / filename).write_bytes(wire)
+        (tmp_path / filename).write_bytes(member.blob)
         inputs = cached_unit.encoding_input_identity(weight[start:stop], tensor, grid, rung, activation=activation)
         role = dict(tensor=tensor, row_offset=start, source_rows=member.rows, rows=member.rows,
                     padding_rows=0)
         identity = dict(inputs, unit=key, dense_slice=role, input_global_scale=2.)
-        records[key] = cached_unit.make_unit_record(wire, identity, filename=filename)
+        records[key] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
     source = parts.source_identity(src)
     manifest = dict(schema=cached_unit.CACHE_SCHEMA, source=source, units=records)
-    path = tmp_path / "bundle.json"
 
     def bound(name, doc):
         target = tmp_path / name
@@ -647,33 +642,166 @@ def test_cached_dense_slice_export(tmp_path, monkeypatch):
                     served_activations=dict.fromkeys(records, {"group": module, "input_global_scale": 2.}))
     parent = dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source,
                   children=[dict(manifest=bound("child", manifest), producer_package=None)])
-    whole = cached_unit.encoding_input_identity(weight, tensor, grid, rung, activation=activation)
-    whole_blob = export.encode_dense_role(weight, tensor, tensor, grid, rung, activation=activation,
-                                          device="cpu", verify=False)[0].blob
-    (tmp_path / "whole.wire").write_bytes(whole_blob)
-    whole_path = tmp_path / "whole.json"
-    whole_path.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, source=source,
-        units={module: cached_unit.make_unit_record(whole_blob, whole, filename="whole.wire")})))
-    monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
-    for name, document in (("v1", flat), ("v2", manifest), ("v3", parent)):
-        path.write_text(json.dumps(document))
-        assert run(name, "--cached-units", path, "--producer-authority", authority.PATH) == fresh
-    with pytest.raises(ValueError, match=r"coverage.*w2\.weight\[0:64\]"):
-        run("whole", "--cached-units", whole_path)
-    safetensors_torch.save_file({module + ".input_global_scale": torch.tensor([3.])}, scale_path)
-    for name, document, refusal in (("v1", flat, "input_global_scale"), ("v3", parent, "bound served policy")):
-        path.write_text(json.dumps(document))
-        with pytest.raises(ValueError, match=refusal):
-            run(name + "-wrong-scale", "--cached-units", path, "--producer-authority", authority.PATH)
+    for name, document in (("flat", flat), ("rooted", manifest), ("composed", parent)):
+        (tmp_path / name).write_text(json.dumps(document))
+    return tmp_path, run, fresh
 
-    scale_path.unlink()
-    plan = tmp_path / "t2.json"
-    plan.write_text(json.dumps({tensor: {"grid": grid.name, "q256": rung, "activation_contract": NVFP4_T2}}))
-    for key, record in records.items():
-        identity = record["identity"]
-        del identity["input_global_scale"]
-        adoptions[key]["reference_encoding_identity"] = dict(identity, encoder_source_sha256=original)
-    manifest.update(served_activation_policy=None, served_activations={})
-    path.write_text(json.dumps(manifest))
-    assert run("t2", "--plan-json", plan, "--allow-unserveable", "--cached-units", path,
-               "--producer-authority", authority.PATH) == fresh
+
+@pytest.fixture
+def cached_slice(dense_slice_baseline, tmp_path, monkeypatch):
+    import reuse_authority_fixture as authority
+
+    root, run, fresh = dense_slice_baseline
+    monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
+
+    def adopt(bundle, *options):
+        return run(tmp_path / "cached", "--cached-units", root / bundle,
+                   "--producer-authority", authority.PATH, *options)
+
+    return root, adopt, fresh
+
+
+@pytest.mark.parametrize("schema", ["flat", "rooted", "composed"])
+def test_cached_dense_slice_export(cached_slice, schema):
+    root, adopt, fresh = cached_slice
+    assert adopt(schema, "--input-scales", root / "scales.safetensors") == fresh
+
+
+def _produce_dense_slice(root, window):
+    from tessera import cached_unit
+
+    weights = safetensors_torch.load_file(root / "source" / "model.safetensors")
+    tensor, weight = next(iter(weights.items()))
+    activation = export.ActivationSource.from_capture(root / "fit.pt", ldlq_sigma=-1)
+    grid, rung = export.grid_for("E2M1x2"), 896
+    unit = tensor
+    if window is not None:
+        start, stop = window
+        unit = f"{tensor}[{start}:{stop}]"
+        weight = weight[start:stop]
+    wire = export.encode_dense_role(weight, tensor, unit, grid, rung, activation=activation,
+                                    device="cpu", verify=False)[0].blob
+    identity = cached_unit.encoding_input_identity(weight, tensor, grid, rung, activation=activation)
+    return wire, identity
+
+
+@pytest.mark.parametrize("window", [(0, 32), (32, 64), (64, 128)])
+def test_fresh_dense_slice_matches_independent_encode(dense_slice_baseline, window):
+    root, _, _ = dense_slice_baseline
+    wire, _ = _produce_dense_slice(root, window)
+    assert wire == (root / f"unit-{window[0]}.wire").read_bytes()
+
+
+def test_cached_dense_slice_requires_slice_coverage(dense_slice_baseline, tmp_path):
+    from tessera import cached_unit
+
+    root, run, _ = dense_slice_baseline
+    wire, identity = _produce_dense_slice(root, None)
+    filename = "whole.wire"
+    (tmp_path / filename).write_bytes(wire)
+    units = {identity["unit"]: cached_unit.make_unit_record(wire, identity, filename=filename)}
+    bundle = tmp_path / "whole.json"
+    bundle.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, units=units,
+                                      source=parts.source_identity(root / "source"))))
+    with pytest.raises(ValueError, match=r"coverage.*w2\.weight\[0:32\]"):
+        run(tmp_path / "cached", "--cached-units", bundle, "--input-scales", root / "scales.safetensors")
+
+
+@pytest.mark.parametrize(("schema", "refusal"), [("flat", "input_global_scale"), ("composed", "bound served policy")])
+def test_cached_dense_slice_refuses_wrong_scale(cached_slice, tmp_path, schema, refusal):
+    _, adopt, _ = cached_slice
+    scale_path = tmp_path / "wrong.safetensors"
+    safetensors_torch.save_file({"model.layers.0.feed_forward.w2.input_global_scale": torch.tensor([3.])}, scale_path)
+    with pytest.raises(ValueError, match=refusal):
+        adopt(schema, "--input-scales", scale_path)
+
+
+@pytest.mark.parametrize("donor_policy", [False, True])
+def test_cached_dense_slice_t2(cached_slice, tmp_path, donor_policy):
+    from tessera.metadata import NVFP4_T2
+
+    root, adopt, fresh = cached_slice
+    manifest = json.loads((root / "rooted").read_text())
+    for key, record in manifest["units"].items():
+        del record["identity"]["input_global_scale"]
+        adoption = manifest["encoder_adoptions"][key]
+        for field in ("candidate_encoding_identity", "reference_encoding_identity"):
+            del adoption[field]["input_global_scale"]
+    if not donor_policy:
+        manifest.update(served_activation_policy=None, served_activations={})
+    bundle = tmp_path / "t2-bundle.json"
+    bundle.write_text(json.dumps(manifest))
+    plan = tmp_path / "t2-plan.json"
+    plan.write_text(json.dumps({"model.layers.0.feed_forward.w2.weight": {
+        "grid": "E2M1x2", "q256": 896, "activation_contract": NVFP4_T2}}))
+    assert adopt(bundle, "--plan-json", plan, "--allow-unserveable") == fresh
+
+
+@pytest.mark.parametrize("part", ["x", {}, {"tensor": "donor.weight"}])
+def test_served_scale_rejects_whole_unit_slice(part):
+    from tessera.cached_unit import CachedUnitBundle
+
+    bundle = types.SimpleNamespace(units={"whole": {"identity": {"dense_slice": part, "input_global_scale": 2.}}},
+                                   served_activations={"whole": {"input_global_scale": 2.}})
+    with pytest.raises(ValueError, match="whole.*dense_slice"):
+        CachedUnitBundle.require_served_scales(bundle, {"donor.input_global_scale": 2.}, slice_scales={})
+
+
+@pytest.mark.parametrize("part", ["x", {}])
+def test_served_scale_requires_slice_tensor(part):
+    from tessera.cached_unit import CachedUnitBundle
+
+    name = "proj.weight[0:64]"
+    bundle = types.SimpleNamespace(units={name: {"identity": {"dense_slice": part}}},
+                                   served_activations={name: {"input_global_scale": 2.}})
+    with pytest.raises(ValueError, match=r"proj\.weight\[0:64\].*dense_slice"):
+        CachedUnitBundle.require_served_scales(bundle, {}, slice_scales={name: None})
+
+
+@pytest.mark.parametrize("scale", [None, 2.], ids=["scale_free", "missing_static_receipt_scale"])
+def test_sliced_donor_policy(scale):
+    from tessera.cached_unit import CachedUnitBundle
+
+    key = "proj.weight[0:64]"
+    bundle = types.SimpleNamespace(units={key: {"identity": {"dense_slice": {"tensor": "proj.weight"}}}},
+                                   served_activations={key: {"input_global_scale": 2.}})
+    if scale is None:
+        CachedUnitBundle.require_served_scales(bundle, {}, slice_scales={key: None})
+    else:
+        with pytest.raises(ValueError, match="exported activation scale"):
+            CachedUnitBundle.require_served_scales(bundle, {}, slice_scales={key: scale})
+
+
+def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
+    from export_serving_support import mixed_dense_checkpoint
+    from tessera import cached_unit
+    from tessera.fused import parse_fused
+    from tessera.serving.dense_ownership import Member
+
+    out, module, tensors = mixed_dense_checkpoint(tmp_path, monkeypatch)
+    export.main()
+    key = module + ".wire_bytes"
+    fresh = safetensors_torch.load_file(out / "model.safetensors")[key]
+    members = parse_fused(fresh.numpy().tobytes())
+    assert [m.name for m in members] == ["gate_proj.0", "gate_proj.1", "gate_proj.2", "up_proj"]
+    records = {}
+    for member in members:
+        leaf, _, index = member.name.partition(".")
+        tensor = module.rsplit(".", 1)[0] + "." + leaf + ".weight"
+        weight = tensors[tensor]
+        start = int(index or 0) * 32
+        part = Member(member.name, tensor, start, 32)
+        inputs = cached_unit.encoding_input_identity(weight[start:start + 32], tensor, export.grid_for("BF16"),
+                                                     1024 if index else 896)
+        identity = cached_unit.dense_role_input_identity(inputs, part, len(weight), input_global_scale=None)
+        filename = member.name + ".wire"
+        (tmp_path / filename).write_bytes(member.blob)
+        records[identity["unit"]] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+    path = tmp_path / "bundle.json"
+    path.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, units=records,
+                                    source=parts.source_identity(tmp_path / "src"))))
+    cached = tmp_path / "cached"
+    monkeypatch.setattr(sys, "argv", [*sys.argv[:2], str(cached), *sys.argv[3:], "--cached-units", str(path)])
+    monkeypatch.setattr(export, "encode_dense_role", lambda *a, **kw: pytest.fail("cache encoded a role"))
+    export.main()
+    assert torch.equal(safetensors_torch.load_file(cached / "model.safetensors")[key], fresh)

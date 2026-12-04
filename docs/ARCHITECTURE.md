@@ -6977,7 +6977,7 @@ Each row slice uses `tensor.weight[start:stop]` as its cache key and wire unit I
 The start row is inclusive and the stop row is exclusive.
 The slice receipt binds the parent tensor, row counts, offset, sliced weight, parent Hessian, grid, and rung.
 A static activation contract also binds the served module's fp32 input scale.
-Scale-free slices omit this field.
+Scale-free slices omit this field and skip the donor scale comparison.
 The exporter refuses padded source roles and requires a fresh output directory.
 The two cache flags are mutually exclusive.
 The paired `--cached-producer-package PATH` and

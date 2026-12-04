@@ -845,16 +845,26 @@ class CachedUnitBundle:
 
     def require_served_scales(self, scales, *, omitted=(), slice_scales=None):
         """Compare donor scales or the joined scale of each sliced module with its policy."""
+        slice_scales = slice_scales or {}
         for name, value in self.served_activations.items():
             identity = self.units[name]["identity"]
-            part = identity.get("dense_slice")
-            donor = ActivationSource.unit_name(part["tensor"]) if part is not None else name
-            key = donor + ".input_global_scale"
+            sliced = name in slice_scales
+            if sliced:
+                part = identity.get("dense_slice")
+                if not isinstance(part, dict) or not isinstance(part.get("tensor"), str) or not part["tensor"]:
+                    raise ValueError(f"{name}: dense_slice requires a tensor name")
+                actual = slice_scales[name]
+                if actual is None:
+                    continue
+            else:
+                if "dense_slice" in identity:
+                    raise ValueError(f"{name}: whole unit has an unexpected dense_slice")
+                key = name + ".input_global_scale"
+                if key in omitted:
+                    continue
+                actual = scales.get(key)
             expected = struct.unpack("f", struct.pack("f", value["input_global_scale"]))[0]
-            if key in omitted and part is None:
-                continue
-            actual = (slice_scales or {}).get(name, scales.get(key))
-            if actual != expected or (part is not None and identity.get("input_global_scale") != expected):
+            if actual != expected or (sliced and identity.get("input_global_scale") != expected):
                 raise ValueError(f"{name}: exported activation scale differs from the bound served policy")
 
 

@@ -7681,6 +7681,7 @@ ts_py_library(
         "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
+        "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving_parts",
         "//src/tessera:source_profiles",
         ":export_serving_support",

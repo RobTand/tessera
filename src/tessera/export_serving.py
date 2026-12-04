@@ -3352,12 +3352,18 @@ def _main(resources):
                       if not requires_input_global_scale(spec["activation_contract"]) for unit in spec["units"])
     omitted_scales = {name + ".input_global_scale" for name in scale_free}
     input_scales, input_scales_sha256 = read_input_scales(args.input_scales, omitted=omitted_scales)
+    scale_modules = modules
+    if args.partition:
+        index, count = args.partition
+        owns = lambda name: partition_owner(name, count) == index
+        # Donor checks cover all planned slices. Each worker writes only its own modules.
+        scale_modules = {m: members for m, members in modules.items()
+                         if owns(m) or (args.cached_units and m in sliced_modules)}
+    dense_input_scales = validate_nvfp4_dense_input_scales(
+        scale_modules, plan, input_scales, args.input_scales, operators=operators)
     slice_scales = {}
-    if args.cached_units and sliced_modules:
-        # A partition still checks the bound policy against the complete bundle.
-        shared = validate_nvfp4_dense_input_scales(
-            {m: modules[m] for m in sliced_modules}, plan, input_scales, args.input_scales, operators=operators)
-        slice_scales = {dense_role_unit_key(p, plan[p.tensor][2]): shared.get(m)
+    if args.cached_units:
+        slice_scales = {dense_role_unit_key(p, plan[p.tensor][2]): dense_input_scales.get(m)
                         for m in sliced_modules for p in partitions[m]
                         if dense_role_name(p, plan[p.tensor][2]) != p.tensor}
     partition_record = None
@@ -3371,7 +3377,6 @@ def _main(resources):
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
     if args.partition:
-        index, count = args.partition
         options = {key: value for key, value in vars(args).items()
                    if key not in {"src", "out", "partition", "partition_runtime_image",
                                   "device", "stock_twin", "plan_json", "hessian", "input_scales",
@@ -3413,7 +3418,6 @@ def _main(resources):
             require_json(options, "export_partition.identity.options")
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
-        owns = lambda name: partition_owner(name, count) == index
         selected = sorted(name for names in shards.values() for name in names if owns(name))
         if not selected:
             raise SystemExit(f"partition {index}/{count} owns no source tensors")
@@ -3570,8 +3574,6 @@ def _main(resources):
         priced_inputs.require(activation, input_scales, omitted=omitted_scales)
     routed_input_scales = validate_nvfp4_routed_input_scales(
         stack_plan, input_scales, args.input_scales)
-    dense_input_scales = validate_nvfp4_dense_input_scales(
-        modules, plan, input_scales, args.input_scales, operators=operators)
 
     if args.encode_dense_only:
         write_dense_cache(args, shards, roles_by_tensor, plan, source, source_snapshot,
