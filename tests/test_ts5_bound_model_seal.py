@@ -52,6 +52,7 @@ def _check_binding(tmp_path, checkpoint, identity):
                if isinstance(node, ast.Assert)
                and "merged checkpoint differs" in ast.unparse(node))
     model = tmp_path / "full-model"
+    model.mkdir()
     seal_path = tmp_path / "merge-action-r1/artifact-seal.json"
     seal_path.parent.mkdir()
     seal_path.write_text(json.dumps({"checkpoint": checkpoint,
@@ -63,7 +64,7 @@ def _check_binding(tmp_path, checkpoint, identity):
         return {"files": {"shard": "actual-bytes"}}
 
     namespace = {"Path": Path, "json": json, "CAMPAIGN": tmp_path,
-                 "MODEL": model, "SEAL": seal_path, "NAME": "unused",
+                 "MODEL": model, "SEAL": seal_path, "NAME": "unused", "stage": "census",
                  "capture": lambda command: "", "gpu_processes": lambda: "",
                  "source_identity": source_identity}
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(DRIVER), "exec"), namespace)
