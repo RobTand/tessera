@@ -25,6 +25,51 @@ using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;
 using tessera::rdna::work_range;
 
+// V_PERM_B32 for selector bytes 0..7: byte i of the result is byte sel[i] of {hi, lo}.
+TESSERA_RDNA_HD inline uint32_t byte_perm(uint32_t hi, uint32_t lo, uint32_t sel) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_perm(hi, lo, sel);
+#else
+    const uint64_t bytes = uint64_t(hi) << 32 | lo;
+    uint32_t out = 0;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t s = (sel >> (8 * i)) & 0xffu;
+        if (s > 7) __builtin_trap();
+        out |= uint32_t((bytes >> (8 * s)) & 0xffu) << (8 * i);
+    }
+    return out;
+#endif
+}
+
+// The E2M1 codes in the low nibbles of bytes 1 and 3 become two FP16 values.
+// Each magnitude is an FP16 high byte with a zero low byte. Bytes 0 and 2 are ignored.
+TESSERA_RDNA_HD inline uint32_t e2m1_pair_fp16_bits(uint32_t spread) {
+    return byte_perm(0x46444240u, 0x3e3c3800u, spread & 0x07000700u) | ((spread << 4) & 0x80008000u);
+}
+
+// FP16 pairs of one WMMA operand quarter: K 2j and 2j+1 in word j.
+struct Fp16Pairs { uint32_t word[4]; };
+
+// Each table byte holds the even row in its high nibble and the odd row in its low nibble.
+// The even lane of a pair reads K 0..3 of its eight and the odd lane reads K 4..7.
+TESSERA_RDNA_HD inline Fp16Pairs weight_fp16_pairs(uint32_t even, uint32_t odd_bytes, bool odd) {
+    const uint32_t low = even >> (odd ? 0 : 4), high = odd_bytes >> (odd ? 0 : 4);
+    Fp16Pairs out;
+    for (int j = 0; j < 4; ++j)
+        out.word[j] = e2m1_pair_fp16_bits(byte_perm(high, low, 0x01010000u + 0x02020202u * j));
+    return out;
+}
+
+// Eight packed bytes hold 16 K codes, low nibble first. Each half-wave decodes its two bytes of each word.
+TESSERA_RDNA_HD inline Fp16Pairs activation_fp16_pairs(uint64_t bytes, int half) {
+    Fp16Pairs out;
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t word = uint32_t(bytes >> (32 * (j >> 1)));
+        out.word[j] = e2m1_pair_fp16_bits(byte_perm(word >> 4, word, 0x04040000u + 0x01010101u * (2 * half + (j & 1))));
+    }
+    return out;
+}
+
 struct FastDiv { uint32_t mul, shift; };
 
 // Granlund-Montgomery division for d >= 2. Compute 2^l - d before the shift for l == 32.
