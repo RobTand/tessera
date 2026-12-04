@@ -764,6 +764,14 @@ QWEN4_FUSED = (
 SEPARATE_QKV_ARCHITECTURES = frozenset({"Glm5NextForConditionalGeneration"})
 
 
+def glm_mtp_vocab_weights(first_layer: int, layer_count: int, *, head: bool) -> set[str]:
+    """Return exact source keys from Glm5NextMTP._rewrite_spec_layer_name."""
+    module = "shared_head.head" if head else "embed_tokens"
+    return {f"{root}layers.{layer}.{module}.weight"
+            for layer in range(first_layer, first_layer + layer_count)
+            for root in ("model.", "model.language_model.")}
+
+
 # GLM member order follows the current loader's stacked_params_mapping.
 GLM_FUSED = (
     (re.compile(r"^(.*\.self_attn\.)(q_proj|k_proj|v_proj|b_proj|f_a_proj|g_a_proj)\.weight$"),

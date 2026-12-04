@@ -109,6 +109,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from ..metadata import (
+    glm_mtp_vocab_weights,
     ACTIVATION_OPERATORS, ROUTES, SUPPORTED_QUANT_METHODS,
     EVIDENCE_CONTROL_REFERENCES,
     EVIDENCE_SMOKE_FORMS,
@@ -3586,10 +3587,19 @@ def offered_head_owners(entry) -> set[str]:
             if row["class"] == "ParallelLMHead"}
 
 
-def require_head_source_names(entry, keys, owners) -> None:
+def require_head_source_names(entry, keys, owners, text) -> None:
     """Reserve each selected head's runtime parameters for the exporter."""
     _require_replayable_mapper(entry.get("hf_to_vllm_mapper_unstacked") or {})
     sources = {owner: source for source, owner in owners.items()}
+    if entry["architecture"] == "Glm5NextForConditionalGeneration":
+        layers = int(text.get("num_nextn_predict_layers") or 0)
+        if layers > 0:
+            first = text.get("num_hidden_layers")
+            if type(first) is not int or first < 0:
+                raise ValueError("num_hidden_layers must be a nonnegative integer for a GLM MTP draft")
+            draft_heads = glm_mtp_vocab_weights(first, layers, head=True)
+            if aliases := draft_heads.intersection(keys):
+                raise ValueError(f"{sorted(aliases)}: the GLM MTP draft shares the selected LM head")
     for key in keys:
         try:
             owner, _, _ = vllm_module_name(entry, key).rpartition(".")
@@ -3609,7 +3619,7 @@ def require_part_head_sources(config, keys, modules) -> None:
             if name in offered:
                 owners[source] = name
     if owners:
-        require_head_source_names(entry, keys, owners)
+        require_head_source_names(entry, keys, owners, config.get("text_config", config))
 
 
 #: The ``WeightsMapper`` fields ``vllm_module_name`` replays, in vLLM's own

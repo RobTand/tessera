@@ -1236,7 +1236,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                 # The index assigns the source shard. Check the actual headers for duplicates and aliases.
                 keys = handle.keys()
                 try:
-                    require_head_source_names(census, keys, head_owners)
+                    require_head_source_names(census, keys, head_owners, text)
                 except ValueError as exc:
                     raise SystemExit(str(exc)) from exc
                 for key in head_owners.keys() & keys:
