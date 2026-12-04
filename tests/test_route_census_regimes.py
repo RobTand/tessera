@@ -384,8 +384,8 @@ def test_compiled_validator_checks_each_rank_and_phase_only_child(bad_rank, bad_
             kernel_build=cell["runtime"]["kernel_build"],
             execution_mode="compiled", compiled=True, compilation_config={"mode": 3},
             cells=cells, contract_for={family: moe_route.ACTIVATION_CONTRACT},
-            expected=lambda fam, regime, kind: tool.expected_pairs(
-                fam, regime, kind, compiled=True, platform="sm_121"),
+            expected=lambda fam, regime, kind, op: tool.expected_pairs(
+                fam, regime, kind, op, compiled=True, platform="sm_121"),
             symbol_for={fam: ROUTES[fam]["gemm_symbol"] for fam in TESSERA_FAMILIES},
             symbol_base=moe_census_symbol_base, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
             policy_prefixes=tuple(f"{fam}:" for fam in TESSERA_FAMILIES))

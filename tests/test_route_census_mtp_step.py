@@ -93,7 +93,7 @@ def _replay(fixture, *, plan, with_draft=True):
         contract_for={TESSERA_NVFP4: nvfp4_route.ACTIVATION_CONTRACT,
                       TESSERA_FP8: fp8_route.ACTIVATION_CONTRACT,
                       TESSERA_BF16: bf16_route.ACTIVATION_CONTRACT},
-        expected=lambda family, regime, kind: {
+        expected=lambda family, regime, kind, op: {
             (launch["symbol"], launch["decoder"])
             for cell in cells if cell["family"] == PAYLOAD_FAMILY_BY_ROUTE[family]
             and cell["regime"] == regime

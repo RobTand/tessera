@@ -739,6 +739,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:checkpoint_identity",
+        "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/bf16_route",
