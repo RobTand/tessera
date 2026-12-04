@@ -339,6 +339,10 @@ ts_py_library(
     srcs = [
         "e4m3_operands.py",
     ],
+    deps = [
+        ":__init__",
+        ":regdirect_launch",
+    ],
 )
 
 ts_py_library(
@@ -1370,6 +1374,7 @@ ts_py_library(
         ":load_built",
         ":metadata",
         ":moe_activation",
+        ":regdirect_launch",
         ":routed_class_dispatch",
         ":routed_window_op",
         ":serving/__init__",
