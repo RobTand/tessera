@@ -169,6 +169,7 @@ def test_v72_operator_scope_and_overlap(monkeypatch):
     receipt = dict(platform=cell["platform"], family=cell["family"], structure=cell["structure"],
                    regimes=(cell["regime"],), residencies=contract.cell_residency_modes(cell),
                    image=cell["runtime"]["image"], execution_modes=tuple(cell["runtime"]["execution_modes"]),
+                   kernel_build=cell["runtime"]["kernel_build"],
                    activation_contract=cell["activation_contract"], rungs_q256=tuple(cell["rungs_q256"]),
                    pair=("test.measured", "test_t2"))
     monkeypatch.setattr(contract, "_SCOPED_EXECUTION_RECEIPTS",

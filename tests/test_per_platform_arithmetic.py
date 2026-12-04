@@ -265,6 +265,7 @@ def _mint_rdna_a4_contract(
         regimes=("decode",),
         residencies=("resident",),
         image=image,
+        kernel_build=cell["runtime"]["kernel_build"],
         execution_modes=("eager",),
         activation_contract=activation,
         rungs_q256=(896,),
