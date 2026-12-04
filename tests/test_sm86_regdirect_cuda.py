@@ -38,6 +38,50 @@ def case(mode, experts, pair=None):
     return rd.prepare(**planes, device="cuda"), torch.stack(reference), planes
 
 
+@pytest.mark.parametrize("m", [1, 4, 8, 16, 64, 256])
+def test_build_routes_inside_graph(m):
+    from tessera import sm86_regdirect as rd
+
+    ids = torch.zeros((m, 3), dtype=torch.int32 if m <= 8 else torch.int64, device="cuda")
+    gen = torch.Generator().manual_seed(860)
+    x = with_zero_row(torch.randint(-2, 3, (m, 128), generator=gen).cuda().half() / 32)
+    gate, _, _ = case(0, 3)
+    down, _, _ = case(2, 3)
+
+    def project(routes):
+        up = rd.forward(gate, x, a_mode="fp16", routing=routes)
+        return up, rd.forward(down, with_zero_row(up[:, :128].contiguous().half()), a_mode="fp16", routing=routes)
+
+    initial = rd.routes(ids, 3, device="cuda")
+    table_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(table_graph):
+        wide = rd.routes(511 - ids, 512, device="cuda", paired=True)
+
+    project(initial)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        routing = rd.routes(ids, 3, device="cuda", paired=True)
+        output = project(routing)
+
+    def check(actual, reference):
+        assert torch.equal(actual._sorted, reference._sorted)
+        for field in ("_items", "_paired_items"):
+            expected = getattr(reference, field)
+            table = getattr(actual, field)
+            assert table[-1, 0].item() == len(expected)
+            assert torch.equal(table[:len(expected)], expected)
+
+    for fixture in (torch.tensor([2, 0, 2]).expand(m, -1), torch.randint(3, (m, 3), generator=gen)):
+        ids.copy_(fixture)
+        table_graph.replay()
+        graph.replay()
+        reference = rd.routes(fixture, 3, device="cuda", paired=True)
+        check(routing, reference)
+        check(wide, rd.routes(511 - fixture, 512, device="cuda", paired=True))
+        for actual, expected in zip(output, project(reference)):
+            assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 def test_packed_widening_on_device():
     from tessera import sm86_regdirect as rd
     words = torch.empty(256, device="cuda", dtype=torch.int32)

@@ -127,6 +127,7 @@ class Routing:
     _sorted: torch.Tensor
     _items: torch.Tensor
     _spans: tuple
+    _device_plan: bool = False
     _paired: torch.Tensor | None = field(default=None, init=False, compare=False, repr=False)
     _paired_lock: object = field(default_factory=Lock, init=False, compare=False, repr=False)
 
@@ -180,15 +181,50 @@ def _route_items(spans, width, device):
     return torch.tensor(tasks, device=device, dtype=torch.int32)
 
 
+def _cuda_routes(ids, experts, device):
+    if ids.device != device:
+        raise ValueError("expert_ids must be on the routing device")
+    if experts > 512:
+        raise ValueError("CUDA routes support at most 512 experts")
+    ids = ids.resolve_neg().contiguous()
+    tokens, top_k = ids.shape
+    n = ids.numel()
+    width = _route_tile(n, experts, False)[1]
+    paired_width = _route_tile(n, experts, True)[1]
+
+    def items_for(width):
+        count = n if n <= experts else experts + (n - experts) // width
+        return torch.empty((count + 1, 3), dtype=torch.int32, device=device)
+
+    order = torch.empty(n, dtype=torch.int32, device=device)
+    items = items_for(width)
+    paired = items if paired_width == width else items_for(paired_width)
+    with torch.cuda.device(device):
+        stream = torch.cuda.current_stream(device)
+        torch.cuda.check_error(_native(device).sm86_routes(
+            ids.data_ptr(), ids.dtype == torch.int64, n, experts, order.data_ptr(),
+            items.data_ptr(), len(items) - 1, width,
+            paired.data_ptr(), len(paired) - 1, paired_width, stream.cuda_stream))
+        ids.record_stream(stream)
+    routing = Routing(experts, tokens, top_k, order, items, (), True)
+    object.__setattr__(routing, "_paired", paired)
+    return routing
+
+
 def routes(expert_ids, experts, *, device, paired=False):
-    """Prepare expert-sorted routes. Set paired=True before two-term CUDA graph capture."""
+    """Prepare expert-sorted routes. CUDA input can change on each graph replay."""
     if expert_ids.ndim != 2 or expert_ids.dtype not in (torch.int32, torch.int64):
         raise ValueError("expert_ids needs integer shape [tokens, top_k]")
     m, top_k = expert_ids.shape
     experts = operator.index(experts)
     if not 0 < expert_ids.numel() <= 2**31 - 1 or not 0 < top_k <= experts <= 2**31 - 1:
         raise ValueError("invalid route count, expert count or top_k")
-    ids = expert_ids.detach().cpu().flatten()
+    device = torch.device(device)
+    if expert_ids.is_cuda:
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        return _cuda_routes(expert_ids, experts, device)
+    ids = expert_ids.detach().flatten()
     keys, order = ids.sort(stable=True)
     if keys[0] < 0 or keys[-1] >= experts:
         raise ValueError("expert_ids outside expert range")
@@ -233,6 +269,9 @@ def _library(token):
     lib.sm86_capacity.restype = ctypes.c_int
     lib.sm86_widen_rows.argtypes = [ptr, ptr, ctypes.c_int64, ptr, ctypes.c_int64, ptr]
     lib.sm86_widen_rows.restype = ctypes.c_int
+    lib.sm86_routes.argtypes = [ptr, ctypes.c_int, ctypes.c_int, ctypes.c_int, ptr,
+                              ptr, ctypes.c_int, ctypes.c_int, ptr, ctypes.c_int, ctypes.c_int, ptr]
+    lib.sm86_routes.restype = ctypes.c_int
     return lib
 
 
@@ -246,11 +285,13 @@ def _native(device):
 
 
 @lru_cache(None)
-def _capacity(device, mode, rt, fp16, routed=False, extended=False, single_ks=0, splits=1, scaled=False, paired=False):
+def _capacity(device, mode, rt, fp16, routed=False, extended=False, single_ks=0, splits=1, scaled=False, paired=False,
+              *, device_plan=False):
     blocks = ctypes.c_int()
     with torch.cuda.device(device):
         torch.cuda.check_error(_native(device).sm86_capacity(
-            mode, rt, fp16, routed, extended, single_ks, splits, scaled, paired, ctypes.byref(blocks)))
+            mode, rt, fp16, 2 if device_plan else routed, extended, single_ks, splits, scaled, paired,
+            ctypes.byref(blocks)))
     return blocks.value
 
 
@@ -348,17 +389,22 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
     widen = routing is None and weight.mode == 0 and rt == 4 and not fp16 and not paired
     fp16 = fp16 or widen
     count = len(items) if items is not None else (n + width - 1) // width
+    plan = routing is not None and routing._device_plan
+    count -= plan
+    auto = plan and splits is None
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    single_ks = weight.ks if routing is not None and weight.mode == 0 and fp16 and n == count else 0
+    single_ks = weight.ks if routing is not None and not plan and weight.mode == 0 and fp16 and n == count else 0
     capacity = _capacity(device, weight.mode, rt, fp16, routing is not None, weight._extended, single_ks,
-                         paired=paired)
+                         paired=paired, device_plan=plan)
     if single_ks and not capacity:
         single_ks = 0
         capacity = _capacity(device, weight.mode, rt, fp16, True, weight._extended)
     full_capacity = 0
     if routing is None and weight.mode == 2 and fp16 and _full_down_candidate(n, splits):
         full_capacity = _capacity(device, weight.mode, 8, True, extended=weight._extended)
-    rt, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=count, splits=splits,
+    # Every item contains at most width routes. This bounds graph scratch for any replay.
+    min_items = (n + width - 1) // width if auto else count
+    rt, splits = geometry(routes=n, experts=e, rows=rows, ks=weight.ks, items=min_items, splits=splits,
                           sms=sms, blocks_per_sm=capacity, dense_down_blocks_per_sm=full_capacity, paired=paired)
     if rt == 8:
         count, capacity = (n + 63) // 64, full_capacity
@@ -372,6 +418,7 @@ def forward(weight, x, *, a_mode, a_scale=None, routing=None, route_weight=None,
         x = _widen_rows(x, arrivals)
     out = torch.empty((n, rows), device=device, dtype=torch.bfloat16)
     _launch(weight, (x, a_scale, sorted_ids, items, route_weight, out, partial, None, arrivals, x_lo, a_scale_lo),
-            (weight.ks, rows, e, n, top_k, count, splits, ("token", "sorted", "flat").index(order), sms * capacity),
+            (weight.ks, rows, e, n, top_k, -count if plan else count, -splits if auto else splits,
+             ("token", "sorted", "flat").index(order), sms * capacity),
             limit, rt, fp16, single_ks)
     return out
