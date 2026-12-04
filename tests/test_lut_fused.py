@@ -371,7 +371,7 @@ def test_a_torch_release_nobody_checked_keeps_the_reference(monkeypatch):
     table = grid[40:56]
     monkeypatch.setattr(torch, "__version__", "2.12.0+cu130")
     assert "torch 2.12.0+cu130" in lut_swap_refusal(s, w, table, grid)
-    for release in ("2.11.0+cu130", "2.13.0+cu130", "2.13.1"):
+    for release in ("2.11.0+cu130", "2.13.0+cu130", "2.13.1", "2.14.0+cu130", "2.14.1"):
         monkeypatch.setattr(torch, "__version__", release)
         assert lut_swap_refusal(s, w, table, grid) is None, release
 

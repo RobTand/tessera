@@ -4462,6 +4462,14 @@ cell that is not a receipt" are two sentences. No published cell moves: every
 cell in `runtime_contract.json` is `device_qualified` and
 `backed_with_serve_flag`, so no shipped rung is newly refused.
 
+Re-stamped 2026-12-04 for torch 2.14 on the fused LUT swap passes (tessera#2472).
+`lut_swap_refusal` now admits fits on torch 2.14 (`2.14.0+cu130` in
+`spark-vllm-nccl230@sha256:f98fc1787...`) as well as 2.11 and 2.13. On GB10
+(Flux `ƒ6QU4DemjrF`), `experiments/tessera486_sum_order_probe.py` matches
+`torch.sum` bitwise in 906 of 906 cases (611 order-sensitive across 151 sizes
+from 128 to 33,333,331), and `tests/test_lut_fused.py` passes 94/94 under
+`--strict-cuda` (Flux `ƒ6QUYifUy3u`, `cuda_surface.executed=82`).
+
 Re-stamped 2026-09-15 for torch 2.13 on the fused LUT swap passes
 (tessera#486, tessera#519). `lut_swap_refusal` now admits fits on torch 2.13,
 the GLM census image's release, as well as on 2.11. 2.13's `Reduce.cuh` keeps
@@ -4475,7 +4483,7 @@ Re-stamped 2026-09-15 for the fused LUT swap passes (tessera#486, stage 2).
 `encode._fit_lut`'s swap refinement now takes `lut_fused.swap_passes_fused`
 on a CUDA device whenever `fused_available()` holds and `lut_swap_refusal`
 names nothing: float32 targets, weights, table and grid on one device, 128 to
-33,333,331 live halves, torch 2.11 or 2.13 and the native caching allocator.
+33,333,331 live halves, torch 2.11, 2.13 or 2.14 and the native caching allocator.
 The passes make one host sync a pass instead of one a trial.
 `TESSERA_LUT_FUSED=0` runs `_lut_swap_passes_reference`, the unchanged loop,
 on every fit. The contract is identity with that loop: the same bytes, the
