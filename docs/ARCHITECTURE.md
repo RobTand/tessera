@@ -9569,16 +9569,17 @@ and the campaign checker requires equality with both supplied file hashes.
 Before vLLM loads the model, the census captures the current PrismaQuant
 `model_sha` scope, the canonical `weight_content_sha256` over exact top-level
 safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The census
-validates the manifest structure even with `--no-manifest-lanes`. Before JSON
-parsing, the census limits `tessera_serving_manifest.json`, `quant_config.json`,
+validates the manifest structure even with `--no-manifest-lanes`. Before copying files or
+parsing JSON, the census limits `tessera_serving_manifest.json`, `quant_config.json`,
 and `weight_content_manifest.json` to 128 MiB each. It limits `config.json` and
 other load configs to 16 MiB each. It resolves the source path once.
 vLLM loads the checkpoint in place only when that directory is a read-only mount point.
 On Linux, the kernel mount table must contain the exact checkpoint path.
 The census checks file change times to detect writes through a writable alias.
 For other checkpoint directories, it copies each load file into a private 0700 directory.
-It uses FICLONE when available and streams the copy otherwise. It checks source
-file stats before and after the copy and hashes the private files.
+It uses FICLONE when available. Otherwise, it copies the recorded number of bytes
+and checks for end of file. It checks source file stats before and after the copy
+and hashes the private files.
 Set `TESSERA_CENSUS_LOAD_VIEW_DIR` to select the private directory's parent.
 The defaults are `PQ_LOAD_VIEW_DIR` if set, then the checkpoint's parent.
 The parent must be outside the checkpoint.

@@ -550,23 +550,60 @@ def test_census_loads_read_only_checkpoint_in_place(census_model, monkeypatch, d
                 pytest.fail("census opened a descendant of a read-only mount in place")
 
 
+@pytest.mark.parametrize("staged", [False, True], ids=["in-place", "staged"])
 @pytest.mark.parametrize(("name", "limit_mib"), [
     ("config.json", 16), ("tessera_serving_manifest.json", 128),
     ("quant_config.json", 128), ("weight_content_manifest.json", 128),
 ])
-def test_census_refuses_oversized_metadata(census_model, monkeypatch, name, limit_mib):
-    from tessera.checkpoint_identity import checkpoint_sidecar_bytes, open_census_checkpoint
+def test_census_refuses_oversized_metadata(census_model, monkeypatch, name, limit_mib, staged):
+    from tessera import checkpoint_identity as identity
 
     with (census_model / name).open("wb") as handle:
         handle.write(b"{}")
         handle.truncate((limit_mib << 20) + 1)
+    if staged:
+        def copy(*_args):
+            pytest.fail("census started a staging copy before checking metadata size")
+
+        monkeypatch.setattr(identity, "_copy_load_file", copy)
+    else:
+        _mock_read_only_mount(monkeypatch, census_model, ismount=True)
+
     with pytest.raises(ValueError, match=rf"{name} exceeds {limit_mib} MiB"):
-        if name in {"config.json", "tessera_serving_manifest.json"}:
-            checkpoint_sidecar_bytes(census_model)
+        if not staged and name in identity.CHECKPOINT_SIDECAR_NAMES:
+            identity.checkpoint_sidecar_bytes(census_model)
         else:
-            _mock_read_only_mount(monkeypatch, census_model, ismount=True)
-            with open_census_checkpoint(census_model):
+            with identity.open_census_checkpoint(census_model):
                 pytest.fail("census accepted oversized metadata")
+
+
+def test_census_stream_copy_stops_at_recorded_size(census_model, monkeypatch):
+    import errno
+    import fcntl
+    from tessera import checkpoint_identity as identity
+
+    source = census_model / "config.json"
+    size = source.stat().st_size
+    copied = []
+    copy_file = identity._copy_load_file
+
+    def refuse_clone(*_args):
+        with source.open("ab") as handle:
+            handle.write(b"extra bytes")
+        raise OSError(errno.EOPNOTSUPP, "test requires the stream-copy path")
+
+    def record_copy(*args):
+        try:
+            copy_file(*args)
+        finally:
+            copied.append(args[1].stat().st_size)
+
+    monkeypatch.setattr(fcntl, "ioctl", refuse_clone)
+    monkeypatch.setattr(identity, "_copy_load_file", record_copy)
+    with pytest.raises(ValueError, match="changed while copying: config.json"):
+        with identity.open_census_checkpoint(census_model):
+            pytest.fail("census accepted a file that grew during the copy")
+    assert copied == [size]
 
 
 @pytest.mark.parametrize("read_only", [False, True])
