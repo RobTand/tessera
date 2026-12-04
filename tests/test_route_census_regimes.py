@@ -519,8 +519,6 @@ def test_graph_witness_reads_single_rank_top_level_records():
     assert all(not phase["graph_rows_stated"] for phase in block["phases"].values())
 
 
-
-
 def test_rank_census_checks_both_routed_groups_against_the_checkpoint():
     pytest.importorskip("torch")
     from tessera.serving.census import routed_group_problems

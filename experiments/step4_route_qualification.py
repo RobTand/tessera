@@ -224,7 +224,7 @@ def expected_module_kinds(expected_modules):
         if count < 0:
             raise QualificationRefused(f"negative module count for {family}")
         if not isinstance(value, dict) or "kinds" not in value:
-            result[family] = {"dense": value if isinstance(value, dict) else {"count": count}} if count else {}
+            result[family] = {"dense": dict(value, count=count) if isinstance(value, dict) else {"count": count}} if count else {}
             continue
         kinds = value["kinds"]
         if not isinstance(kinds, dict) or not kinds or set(kinds) - set(KIND_LAUNCHES):

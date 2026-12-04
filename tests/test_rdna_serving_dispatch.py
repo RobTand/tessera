@@ -185,19 +185,20 @@ def test_rdna_launch_spec_and_platform_filter():
     assert fp8_route.DENSE_RDNA_T2_LAUNCH == RDNA_DENSE_FP8_T2_PAIR
     assert {fp8_route.DENSE_RDNA_LAUNCH, fp8_route.DENSE_RDNA_T2_LAUNCH} <= set(fp8_route.DENSE_LAUNCHES)
 
-    for family, expected_pairs, expected_lane in (
+    for family, expected_pairs, expected_lane, contract in (
         (spec.TESSERA_BF16, {RDNA_DENSE_BF16_PAIR, RDNA_ROUTED_BF16_PAIR},
-         RDNA_REGDIRECT_BF16_MODULE_PREFIX),
-        (spec.TESSERA_FP8, {RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
-                            RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR},
-         RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+         RDNA_REGDIRECT_BF16_MODULE_PREFIX, spec.BF16_ACTIVATION_CONTRACT),
+        (spec.TESSERA_FP8, {RDNA_DENSE_FP8_PAIR, RDNA_ROUTED_FP8_PAIR},
+         RDNA_REGDIRECT_E4M3_MODULE_PREFIX, spec.FP8_ACTIVATION_CONTRACT),
+        (spec.TESSERA_FP8, {RDNA_DENSE_FP8_T2_PAIR, RDNA_ROUTED_FP8_T2_PAIR},
+         RDNA_REGDIRECT_E4M3_MODULE_PREFIX, spec.FP8_T2),
         (spec.TESSERA_NVFP4, {RDNA_DENSE_A4_PAIR, RDNA_ROUTED_A4_PAIR},
-         RDNA_REGDIRECT_A4_MODULE_PREFIX),
+         RDNA_REGDIRECT_A4_MODULE_PREFIX, spec.NVFP4_ACTIVATION_CONTRACT),
     ):
         rows = [row for row in spec.ROUTE_LAUNCHES[family]
                 if (row["symbol"], row["decoder"]) in expected_pairs]
         assert len(rows) == len(expected_pairs)
-        assert all(row["lane"] == expected_lane for row in rows)
+        assert all(row["lane"] == expected_lane and row["activation_contract"] == contract for row in rows)
         for structure in (spec.STRUCTURE_DENSE, spec.STRUCTURE_ROUTED_MOE):
             assert not (spec.qualification_launch_pairs(family, structure=structure) & expected_pairs)
 

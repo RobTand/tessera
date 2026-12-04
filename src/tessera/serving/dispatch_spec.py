@@ -12,7 +12,10 @@ from ..rdna_regdirect_launch import (
     RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
 )
 from ..regdirect_launch import REGDIRECT_T2_PAIR
-from ..metadata import FP8_T2, NVFP4_T2, ROUTES as PRODUCER_ROUTES, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
+from ..metadata import (
+    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT,
+    NVFP4_T2, ROUTES as PRODUCER_ROUTES, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4,
+)
 
 
 ROUTES = PRODUCER_ROUTES
@@ -162,7 +165,7 @@ def e2m1_expert_rate_reason(rungs) -> "str | None":
 #: launch is reachable only at a rung the lane reads -- the predicate the
 #: extension publishes at ``lane.requires`` -- and the contract validator ties
 #: the cell's rungs to it, so a GEMV cell cannot outlive the kernel's constants.
-LAUNCH_FIELDS = ("symbol", "decoder", "regimes", "modes", "structures", "lane",
+LAUNCH_FIELDS = ("symbol", "decoder", "activation_contract", "regimes", "modes", "structures", "lane",
                  "when_lane_absent")
 
 
@@ -344,7 +347,7 @@ _ALL_MODES = ("resident", "streamed")
 #: Both current execution and historical qualification use the same lane filter.
 
 
-def _dense_native_window_launch(decoder: str, fused_decoder: str, lane: str, *other_decoders: str) -> tuple[dict, ...]:
+def _dense_native_window_launch(contract: str, decoder: str, fused_decoder: str, lane: str, *other_decoders: str) -> tuple[dict, ...]:
     """The compact loader's native window GEMM, the dense half of both routes.
 
     ``serving.native_window`` prepares each dense role from the verified wire
@@ -370,11 +373,11 @@ def _dense_native_window_launch(decoder: str, fused_decoder: str, lane: str, *ot
     module and ``apply`` stamps that module's pair.
     """
     return (
-        *({"symbol": WINDOW_GEMM_SYMBOL, "decoder": name,
+        *({"symbol": WINDOW_GEMM_SYMBOL, "decoder": name, "activation_contract": contract,
          "regimes": _ALL_REGIMES, "modes": _ALL_MODES, "lane": None,
          "structures": (STRUCTURE_DENSE,),
          "when_lane_absent": False} for name in (decoder, *other_decoders)),
-        {"symbol": FUSED_WINDOW_DENSE_SYMBOL, "decoder": fused_decoder,
+        {"symbol": FUSED_WINDOW_DENSE_SYMBOL, "decoder": fused_decoder, "activation_contract": contract,
          "regimes": _ALL_REGIMES, "modes": _ALL_MODES, "lane": lane,
          "structures": (STRUCTURE_DENSE,),
          "when_lane_absent": False},
@@ -398,21 +401,21 @@ HISTORICAL_QUALIFIED_LAUNCHES: dict[str, tuple[dict, ...]] = {
 }
 
 
-def _window_class_launch(decoder, lane):
-    return {"symbol": "tessera::routed_window_classes", "decoder": decoder,
+def _window_class_launch(contract, decoder, lane):
+    return {"symbol": "tessera::routed_window_classes", "decoder": decoder, "activation_contract": contract,
             "regimes": _ALL_REGIMES, "modes": ("resident",), "lane": lane,
             "structures": (STRUCTURE_ROUTED_MOE,), "when_lane_absent": False}
 
 
 WINDOW_CLASS_LAUNCHES = {
-    "e4m3": _window_class_launch("native_routed_window_classes", None),
-    "e4m3mma": _window_class_launch("native_routed_window_classes_e4m3mma",
-                                  "tessera_routed_fused_mma_e4m3"),
-    "value": _window_class_launch("native_routed_window_classes_bf16", None),
+    "e4m3": _window_class_launch(FP8_ACTIVATION_CONTRACT, "native_routed_window_classes", None),
+    "e4m3mma": _window_class_launch(FP8_ACTIVATION_CONTRACT, "native_routed_window_classes_e4m3mma",
+                                    "tessera_routed_fused_mma_e4m3"),
+    "value": _window_class_launch(BF16_ACTIVATION_CONTRACT, "native_routed_window_classes_bf16", None),
 }
 
 
-_REGDIRECT_T2_LAUNCH = dict(_window_class_launch(REGDIRECT_T2_PAIR[1], "tessera_regdirect_routed"),
+_REGDIRECT_T2_LAUNCH = dict(_window_class_launch(FP8_T2, REGDIRECT_T2_PAIR[1], "tessera_regdirect_routed"),
                             symbol=REGDIRECT_T2_PAIR[0])
 
 
@@ -426,8 +429,9 @@ def routed_class_launch_pair(library: str, *, uniform: bool = False) -> tuple[st
     return launch["symbol"], launch["decoder"]
 
 
-def _rdna_launch(pair, structure, modes, lane):
-    return {"symbol": pair[0], "decoder": pair[1], "regimes": _ALL_REGIMES, "modes": modes,
+def _rdna_launch(pair, contract, structure, modes, lane):
+    return {"symbol": pair[0], "decoder": pair[1], "activation_contract": contract,
+            "regimes": _ALL_REGIMES, "modes": modes,
             "lane": lane, "structures": (structure,), "when_lane_absent": False}
 
 
@@ -435,18 +439,22 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
     # Launch support is not qualification. Historical TCQ cells are withdrawn;
     # a real serving receipt must earn new WINDOW lane_eligibility cells.
     TESSERA_NVFP4: tuple(
-        {"symbol": symbol, "decoder": decoder,
+        {"symbol": symbol, "decoder": decoder, "activation_contract": contract,
          "regimes": _ALL_REGIMES, "modes": modes, "lane": "tessera_routed_fused_e2m1",
          "structures": (structure,), "when_lane_absent": False}
-        for (symbol, decoder), structure, modes in (
-            ((FUSED_WINDOW_DENSE_E2M1_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1), STRUCTURE_DENSE, _ALL_MODES),
-            ((ROUTED_FUSED_WINDOW_E2M1_SYMBOL, _DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1), STRUCTURE_ROUTED_MOE, ("resident",)),
-            (DENSE_WINDOW_NVFP4_T2, STRUCTURE_DENSE, ("resident",)),
-            (ROUTED_WINDOW_NVFP4_T2, STRUCTURE_ROUTED_MOE, ("resident",)),
+        for (symbol, decoder), contract, structure, modes in (
+            ((FUSED_WINDOW_DENSE_E2M1_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1),
+             NVFP4_ACTIVATION_CONTRACT, STRUCTURE_DENSE, _ALL_MODES),
+            ((ROUTED_FUSED_WINDOW_E2M1_SYMBOL, _DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1),
+             NVFP4_ACTIVATION_CONTRACT, STRUCTURE_ROUTED_MOE, ("resident",)),
+            (DENSE_WINDOW_NVFP4_T2, NVFP4_T2, STRUCTURE_DENSE, ("resident",)),
+            (ROUTED_WINDOW_NVFP4_T2, NVFP4_T2, STRUCTURE_ROUTED_MOE, ("resident",)),
         )
     ) + (
-        _rdna_launch(RDNA_DENSE_A4_PAIR, STRUCTURE_DENSE, _ALL_MODES, RDNA_REGDIRECT_A4_MODULE_PREFIX),
-        _rdna_launch(RDNA_ROUTED_A4_PAIR, STRUCTURE_ROUTED_MOE, ("resident",), RDNA_REGDIRECT_A4_MODULE_PREFIX),
+        _rdna_launch(RDNA_DENSE_A4_PAIR, NVFP4_ACTIVATION_CONTRACT, STRUCTURE_DENSE, _ALL_MODES,
+                     RDNA_REGDIRECT_A4_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_A4_PAIR, NVFP4_ACTIVATION_CONTRACT, STRUCTURE_ROUTED_MOE, ("resident",),
+                     RDNA_REGDIRECT_A4_MODULE_PREFIX),
     ),
     # The dense half is TWO launches since contract v43: ``fp8_route.apply``
     # runs the prepared module's packed native window GEMM -- the Triton op,
@@ -458,13 +466,14 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
     # dispatch by ``1b767a207``; a table that outlived its dispatch is what let
     # the published ``lane_eligibility`` cells go on naming them.
     TESSERA_FP8: _dense_native_window_launch(
-        _DECODER_NATIVE_WINDOW_GEMM, _DECODER_NATIVE_FUSED_WINDOW_DENSE,
+        FP8_ACTIVATION_CONTRACT, _DECODER_NATIVE_WINDOW_GEMM, _DECODER_NATIVE_FUSED_WINDOW_DENSE,
         "tessera_routed_fused_e4m3", DENSE_WINDOW_FP8_F16[1]) + (
         # The dense identity on the E4M3 instruction (``TESSERA_FUSED_E4M3_
         # MMA=e4m3``): the same kernel, launch symbol and admission predicate
         # as the row above, built as ``tessera_routed_fused_mma_e4m3``.
         # Attested since contract v47 (see ``EXPERIMENTAL_LAUNCHES``).
         {"symbol": FUSED_WINDOW_DENSE_SYMBOL, "decoder": _DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA,
+         "activation_contract": FP8_ACTIVATION_CONTRACT,
          "regimes": _ALL_REGIMES, "modes": _ALL_MODES, "lane": "tessera_routed_fused_mma_e4m3",
          "structures": (STRUCTURE_DENSE,), "when_lane_absent": False},
         # The decode-once prefill lane (tessera#931, contract v56): default-off
@@ -476,10 +485,12 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
         # the GEMM is torch's.  Experimental until a served census earns it a
         # cell (``EXPERIMENTAL_LAUNCHES``).
         {"symbol": DECODE_ONCE_DENSE_SYMBOL, "decoder": _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3,
+         "activation_contract": FP8_ACTIVATION_CONTRACT,
          "regimes": _ALL_REGIMES, "modes": ("resident",), "lane": None,
          "structures": (STRUCTURE_DENSE,), "when_lane_absent": False},
     ) + tuple(
-        {"symbol": symbol, "decoder": decoder, "regimes": _ALL_REGIMES, "modes": ("resident",),
+        {"symbol": symbol, "decoder": decoder, "activation_contract": FP8_T2,
+         "regimes": _ALL_REGIMES, "modes": ("resident",),
          "lane": lane, "structures": (STRUCTURE_DENSE,), "when_lane_absent": False}
         for (symbol, decoder), lane in ((DENSE_WINDOW_FP8_T2, "tessera_routed_fused_e4m3"),
                                         (DENSE_WINDOW_FP8_E4M3MMA_T2, "tessera_routed_fused_mma_e4m3"))
@@ -487,18 +498,24 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
         _REGDIRECT_T2_LAUNCH,
         WINDOW_CLASS_LAUNCHES["e4m3"], WINDOW_CLASS_LAUNCHES["e4m3mma"],
         WINDOW_UNIFORM_LAUNCHES["e4m3"], WINDOW_UNIFORM_LAUNCHES["e4m3mma"],
-        _rdna_launch(RDNA_DENSE_FP8_PAIR, STRUCTURE_DENSE, _ALL_MODES, RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
-        _rdna_launch(RDNA_DENSE_FP8_T2_PAIR, STRUCTURE_DENSE, ("resident",), RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
-        _rdna_launch(RDNA_ROUTED_FP8_PAIR, STRUCTURE_ROUTED_MOE, ("resident",), RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
-        _rdna_launch(RDNA_ROUTED_FP8_T2_PAIR, STRUCTURE_ROUTED_MOE, ("resident",), RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+        _rdna_launch(RDNA_DENSE_FP8_PAIR, FP8_ACTIVATION_CONTRACT, STRUCTURE_DENSE, _ALL_MODES,
+                     RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+        _rdna_launch(RDNA_DENSE_FP8_T2_PAIR, FP8_T2, STRUCTURE_DENSE, ("resident",),
+                     RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_FP8_PAIR, FP8_ACTIVATION_CONTRACT, STRUCTURE_ROUTED_MOE, ("resident",),
+                     RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_FP8_T2_PAIR, FP8_T2, STRUCTURE_ROUTED_MOE, ("resident",),
+                     RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
     ),
     # Both WINDOW families share the class owner and keep distinct arithmetic.
     TESSERA_BF16: _dense_native_window_launch(
-        _DECODER_NATIVE_WINDOW_GEMM_BF16, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16,
+        BF16_ACTIVATION_CONTRACT, _DECODER_NATIVE_WINDOW_GEMM_BF16, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16,
         "tessera_routed_fused_value") + (
         WINDOW_CLASS_LAUNCHES["value"], WINDOW_UNIFORM_LAUNCHES["value"],
-        _rdna_launch(RDNA_DENSE_BF16_PAIR, STRUCTURE_DENSE, _ALL_MODES, RDNA_REGDIRECT_BF16_MODULE_PREFIX),
-        _rdna_launch(RDNA_ROUTED_BF16_PAIR, STRUCTURE_ROUTED_MOE, ("resident",), RDNA_REGDIRECT_BF16_MODULE_PREFIX),
+        _rdna_launch(RDNA_DENSE_BF16_PAIR, BF16_ACTIVATION_CONTRACT, STRUCTURE_DENSE, _ALL_MODES,
+                     RDNA_REGDIRECT_BF16_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_BF16_PAIR, BF16_ACTIVATION_CONTRACT, STRUCTURE_ROUTED_MOE, ("resident",),
+                     RDNA_REGDIRECT_BF16_MODULE_PREFIX),
     ),
 }
 
@@ -650,12 +667,6 @@ EAGER_ONLY_LAUNCHES: frozenset = frozenset({
 })
 
 
-_TWO_TERM_CONTRACTS = {
-    DENSE_WINDOW_NVFP4_T2: NVFP4_T2, ROUTED_WINDOW_NVFP4_T2: NVFP4_T2,
-    DENSE_WINDOW_FP8_T2: FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2: FP8_T2, REGDIRECT_T2_PAIR: FP8_T2,
-}
-
-
 def route_launches(route: str, *, structure: str = STRUCTURE_DENSE,
                    regime: str | None = None, mode: str | None = None,
                    lanes: "tuple[str, ...] | None" = None, platform: str | None = None,
@@ -674,11 +685,8 @@ def route_launches(route: str, *, structure: str = STRUCTURE_DENSE,
     if structure not in STRUCTURES:
         raise ValueError(
             f"{structure!r} is not a structure this package serves ({list(STRUCTURES)})")
-    launches = ROUTE_LAUNCHES[route]
-    if activation_contract is not None:
-        default = ROUTES[route]["activation_contract"]
-        launches = (row for row in launches if
-                    _TWO_TERM_CONTRACTS.get((row["symbol"], row["decoder"]), default) == activation_contract)
+    launches = (row for row in ROUTE_LAUNCHES[route]
+                if row["activation_contract"] == activation_contract or activation_contract is None)
     return _narrow_launches(launches, structure=structure, regime=regime,
                             mode=mode, lanes=lanes, platform=platform, include_experimental=include_experimental)
 

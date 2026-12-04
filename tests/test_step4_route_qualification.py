@@ -406,3 +406,43 @@ def test_declared_contract_partitions_manifest_dispatch(family, contract, dense,
         rows[1][field] = rows[0][field]
     with pytest.raises(QualificationRefused, match=rows[0]["decoder"]):
         qualify_dispatch(routes, mode="resident", expected_modules=expected)
+
+
+def test_route_launches_match_each_explicit_activation_contract(monkeypatch):
+    from tessera.serving import dispatch_spec as spec
+
+    for family, rows in spec.ROUTE_LAUNCHES.items():
+        contracts = spec.ROUTES[family]["activation_contracts"]
+        for row in rows:
+            assert row["activation_contract"] and row["activation_contract"] in contracts
+        for structure in spec.STRUCTURES:
+            for contract in (*contracts, "unknown"):
+                expected = tuple(row for row in rows if structure in row["structures"]
+                                 and row["activation_contract"] == contract)
+                assert spec.route_launches(family, structure=structure, activation_contract=contract,
+                                           include_experimental=True) == expected
+
+        with monkeypatch.context() as patch:
+            missing = dict(rows[0])
+            del missing["activation_contract"]
+            patch.setitem(spec.ROUTE_LAUNCHES, family, (missing,))
+            with pytest.raises(KeyError, match="activation_contract"):
+                spec.route_launches(family, activation_contract=contracts[0])
+
+
+@pytest.mark.parametrize("names,overrides,reason", [
+    (["a"], {"a": "unknown"}, "invalid activation contract"),
+    (["a"], {"b": FP8_ACTIVATION_CONTRACT}, "invalid contract roster"),
+    (["a", "a"], {"a": FP8_ACTIVATION_CONTRACT}, "invalid contract roster"),
+])
+def test_invalid_module_contracts_are_refused(names, overrides, reason):
+    members = {"count": len(names), "names": names, "module_contracts": overrides}
+    with pytest.raises(QualificationRefused, match=reason):
+        qualify_dispatch(trace(), mode="resident", expected_modules={"TESSERA_FP8": members})
+
+
+def test_legacy_dense_count_accepts_decimal_strings():
+    members = {family: dict(value, count=str(value["count"])) for family, value in EXPECTED.items()}
+    claims = qualify_dispatch(good_trace(), mode="resident", expected_modules=members)
+    assert {family: claim["expected"]["modules"] for family, claim in claims.items()} == {
+        "TESSERA_FP8": 2, "TESSERA_BF16": 1, "TESSERA_NVFP4": 1}
