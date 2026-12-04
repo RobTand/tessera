@@ -225,3 +225,32 @@ def test_rdna_cpu_repacked_owners_match_resident_pricing(monkeypatch):
 def test_live_rdna_served_owners_match_resident_pricing():
     token = _live_rdna()
     _assert_served_equals_priced(torch.device("cuda:0"), token, warm=None)
+
+
+def test_rdna_hip_sources_avoid_templated_const_data_ptr():
+    """PyTorch 2.11 ROCm headers declare ``TensorBase::const_data_ptr<T>`` with an
+    ``enable_if_t`` default template parameter that Clang ``hipcc`` mangles
+    differently from GCC-built ``libtorch_cpu.so``, causing undefined-symbol
+    failures at ``.so`` load. Keep RDNA HIP sources on ``mutable_data_ptr<T>``
+    or untyped ``const_data_ptr()``.
+    """
+    from pathlib import Path
+    import re
+
+    csrc = Path(__file__).resolve().parents[1] / "src" / "tessera" / "serving" / "csrc"
+    pattern = re.compile(r"\bconst_data_ptr\s*<")
+    hits = []
+    for name in (
+        "rdna_quant.cu",
+        "rdna_regdirect.cu",
+        "rdna_regdirect_bf16.cu",
+        "rdna_regdirect_a4.cu",
+    ):
+        text = (csrc / name).read_text()
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if pattern.search(line):
+                hits.append(f"{name}:{lineno}: {line.strip()}")
+    assert not hits, (
+        "templated const_data_ptr<T> breaks Clang-vs-GCC PyTorch 2.11 ROCm linking:\n"
+        + "\n".join(hits)
+    )

@@ -18657,6 +18657,18 @@ ts_py_library(
     srcs = [
         "test_rdna_resident_pricing.py",
     ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cu",
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:compact_prep",
