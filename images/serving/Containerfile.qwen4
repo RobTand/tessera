@@ -1,0 +1,17 @@
+FROM 192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d
+ARG TESSERA_COMMIT
+ARG MAPPER_PATCH
+LABEL io.prismaquant.vllm.mapper-patch.sha256=$MAPPER_PATCH io.prismaquant.tessera.commit=$TESSERA_COMMIT org.opencontainers.image.base.digest=sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d
+RUN --mount=type=bind,source=.,target=/wheel-input \
+    set -eu; work=$(mktemp -d); cp -r /wheel-input/. "$work"; cd "$work"; \
+    target=/usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/qwen3_5.py; \
+    cp "$target" "$work/before.py"; \
+    python3 images/serving/apply_patches.py --patch-files qwen4_gdn.py; \
+    mkdir -p /opt/tessera; \
+    diff -u --label a/vllm/model_executor/models/qwen3_5.py --label b/vllm/model_executor/models/qwen3_5.py "$work/before.py" "$target" > /opt/tessera/vllm-mapper.diff || test "$?" = 1; \
+    test -s /opt/tessera/vllm-mapper.diff; \
+    install -m 644 images/serving/patches/check_qwen4_gdn.py /opt/tessera/check_qwen4_gdn.py; \
+    uv build --no-cache --no-build-isolation --wheel --out-dir ./wheel .; \
+    uv pip install --no-cache --no-deps --no-build-isolation --force-reinstall wheel/*.whl; \
+    install -D -m 755 tools/tessera_route_census.py /opt/tessera/tessera_route_census.py; \
+    printf '%s\n' "$TESSERA_COMMIT" > /opt/tessera/commit; cd /; rm -rf "$work"

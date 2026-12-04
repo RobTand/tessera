@@ -565,6 +565,8 @@ Direct buffer assertions use the recorded source rows and columns, not an incide
 
 Re-stamped 2026-10-07 for issue #1036.
 The repository owns the serving Dockerfile, image job and source patch files under `images/serving`.
+The Qwen4 image patch matches GDN constituent names at the parameter separator.
+An already fused QKVZ or BA parameter keeps its checkpoint name and carries no constituent shard ID.
 The image job prints its job description; `--submit` submits through `tools/_suite_flux.py`.
 The job requests central processors only. This change starts no image build.
 Cells use kernel build and module kind for portable lookup.
