@@ -91,13 +91,17 @@ def _body(rows, rates, span, seed):
 
 
 class _Widest(TorchDispatchMode):
-    """The byte size of the largest new tensor any operation produced."""
+    """The byte size of the largest new tensor any operation produced, and the
+    largest operand list passed to ``aten.cat``."""
 
     def __init__(self):
         super().__init__()
         self.widest = 0
+        self.max_cat_inputs = 0
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func is torch.ops.aten.cat.default and args and isinstance(args[0], (list, tuple)):
+            self.max_cat_inputs = max(self.max_cat_inputs, len(args[0]))
         out = func(*args, **(kwargs or {}))
         held = {
             t.untyped_storage().data_ptr()
@@ -161,6 +165,7 @@ def test_pack_body_2048_mixed_r3_r4_avoids_per_column_cat():
         blob = pack_body(body, rates)
     assert blob == _by_column(body, rates, 1)
     assert torch.equal(unpack_body(blob, rates, rows, span=1).long(), body)
+    assert watch.max_cat_inputs <= 4, watch.max_cat_inputs
     assert watch.widest <= 4 * rows * len(rates), watch.widest
 
 

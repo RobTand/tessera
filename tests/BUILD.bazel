@@ -8120,6 +8120,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
         "//src/tessera:errors",
+        "//src/tessera:fixture_build",
         "//src/tessera:linear_encoding",
         "//src/tessera:manifest",
         "//src/tessera:unit_codec",

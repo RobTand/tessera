@@ -425,10 +425,12 @@ def encode_linears_planes(
     # thread, rather than leaving ``build_unit_artifact`` to trigger it from
     # wherever the last unit happens to finish.  The fixture encodes are torch
     # work, the graph-capture contract forbids surprise device work from a
-    # worker thread while a capture may be running, and this call is memoised
-    # so every unit after the first pays nothing.  Inside the fixture build
-    # itself it answers ``None`` and does no work.
-    stamp()
+    # worker thread while a capture may be running, ``fixture_build.building()``
+    # is thread-local, and this call is memoised so every unit in the batch
+    # carries the same value without calling ``stamp`` from framing workers.
+    # Inside the fixture build itself it answers ``None`` and does no work.
+    fixture_id = stamp()
+    batch_stamp = lambda: fixture_id  # noqa: E731
     rows, columns = weights[0].shape
     for name, weight in zip(names, weights):
         if weight.shape[0] % grid.arity:
@@ -476,7 +478,7 @@ def encode_linears_planes(
     # confusion ``build_unit_artifact``'s own comment flags.
     def prepare_one(entry):
         name, _weight, unit = entry
-        return prepare_unit(unit, name, forests, q256 * grid.arity, code, stamp=stamp)
+        return prepare_unit(unit, name, forests, q256 * grid.arity, code, stamp=batch_stamp)
 
     def finish_one(frame):
         return _frame_and_parse(frame, verify)

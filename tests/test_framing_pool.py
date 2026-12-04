@@ -128,14 +128,18 @@ def test_prepare_unit_snapshots_mutable_fields_and_defers_stamp(monkeypatch):
         linear_encoding.DEFAULT_CODE, stamp=lambda: None,
     )
     # Mutate live unit fields after prepare_unit has returned.
-    unit.rotation = RotationState.HADAMARD_64
+    orig_release = unit.release_index
+    unit.rotation = RotationState.R_IN_ONLY
     unit.release_index = torch.tensor([0, 1, 2], dtype=torch.int64)
     manifest, _, blob = frame()
     assert manifest.branch.rotation is RotationState.NONE
     assert manifest.terminals[0].released_positions == 0
     assert blob == exported.blob
 
-    # An error during layout/terminal validation inside frame() must not call stamp().
+    # Restore unit before testing that a validation failure inside frame()
+    # does not consume stamp().
+    unit.rotation = RotationState.NONE
+    unit.release_index = orig_release
     stamp_calls = 0
 
     def counting_stamp():
@@ -154,3 +158,29 @@ def test_prepare_unit_snapshots_mutable_fields_and_defers_stamp(monkeypatch):
     with pytest.raises(GrammarError, match="terminal invalid"):
         frame_bad()
     assert stamp_calls == 0
+
+
+def test_encode_linears_planes_stamps_on_calling_thread_under_fixture_build(monkeypatch):
+    """``stamp()`` must run on the calling thread (never on framing workers) so
+    thread-local ``fixture_build()`` state is respected for multi-unit batches."""
+    from tessera.fixture_build import building, fixture_build
+
+    _cpus(monkeypatch, 4)
+    caller = threading.get_ident()
+    observed = []
+
+    def thread_sensitive_stamp():
+        observed.append((threading.get_ident(), building()))
+        return None if building() else b"\xab" * 32
+
+    g = torch.Generator().manual_seed(31)
+    weights = [torch.randn(32, 32, generator=g) * 0.05 for _ in range(3)]
+    with fixture_build():
+        out = encode_linears_planes(
+            weights, stamp=thread_sensitive_stamp, grid=E4M3_GRID, q256=1024,
+            names=["f0", "f1", "f2"], verify=True, scale_refit=0,
+        )
+    assert observed == [(caller, True)]
+    for exported, _, _ in out:
+        parsed = unit_codec.parse_unit_metadata(exported.blob)
+        assert parsed.manifest.encoder_fixture_id is None
