@@ -1508,12 +1508,12 @@ def test_cached_scanner_checks_the_extracted_tree_before_each_exec(monkeypatch, 
 @pytest.mark.parametrize('interval,expected', [(None, [3, 15, 3, 3, 3, 5, 5]), (0.25, [0.25]*7)])
 def test_invocation_poll_schedule_counts_transient_errors(interval, expected):
     client = Mock()
-    done = {'invocationStatus': remote_gate.DONE}
-    client.call.side_effect = [{}, remote_gate.RemoteError('transient'), *[{}]*5, {'invocation': [done]}]
+    done = invocation_reply('id', remote_gate.DONE)
+    client.call.side_effect = [{}, remote_gate.RemoteError('transient'), *[{}]*5, done]
     waits = []
     kwargs = {} if interval is None else {'interval': interval}
     assert remote_gate.await_invocation(client, 'id', 200, clock=lambda: sum(waits), sleep=waits.append,
-                                        **kwargs) == done
+                                        **kwargs) == done['invocation'][0]
     assert waits == expected
 
 
@@ -1522,17 +1522,17 @@ def test_poll_tolerates_45_seconds_of_consecutive_api_errors(recovers):
     elapsed = []
     client = Mock()
     outage = remote_gate.RemoteError('HTTP 503')
-    done = {'invocationStatus': remote_gate.DONE}
+    done = invocation_reply('id', remote_gate.DONE)
 
-    def poll(*args):
+    def poll(*args, **kwargs):
         if recovers and sum(elapsed) >= 45:
-            return {'invocation': [done]}
+            return done
         raise outage
 
     client.call.side_effect = poll
     options = dict(clock=lambda: sum(elapsed), sleep=elapsed.append)
     if recovers:
-        assert remote_gate.await_invocation(client, 'id', 120, **options) == done
+        assert remote_gate.await_invocation(client, 'id', 120, **options) == done['invocation'][0]
     else:
         with pytest.raises(remote_gate.RemoteError) as caught:
             remote_gate.await_invocation(client, 'id', 120, **options)
@@ -1548,6 +1548,220 @@ def test_poll_tolerates_45_seconds_of_consecutive_api_errors(recovers):
     assert elapsed == [2]
 
 
+def invocation_reply(target, status, **fields):
+    return {'invocation': [{'id': {'invocationId': target}, 'invocationStatus': status, **fields}]}
+
+
+def execution_reply(code=0, exit_code=0, **fields):
+    row = {'executionId': 'execution', 'actionMnemonic': 'RemoteBazelRun', 'stage': 'COMPLETED',
+           'status': {'code': code}, 'exitCode': exit_code}
+    return {'execution': [dict(row, **fields)]}
+
+
+class PollClock:
+    now = 0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, delay):
+        assert delay > 0
+        self.now += delay
+
+
+def test_disconnected_runner_recovers_at_six_seconds():
+    clock = PollClock()
+    observed = []
+    done = invocation_reply('run', remote_gate.DONE, success=True)
+
+    def call(method, body, *, timeout=120):
+        observed.append((method, clock()))
+        if method == 'GetExecution':
+            assert body == {'execution_lookup': {'invocation_id': 'run'}}
+            assert 0 < timeout <= 2
+            return execution_reply(stage='EXECUTING')
+        assert method == 'GetInvocation' and body['selector'] == {'invocation_id': 'run'}
+        if clock() == 6:
+            return invocation_reply('run', 'PARTIAL_INVOCATION_STATUS')
+        if clock() > 10:
+            return done
+        return invocation_reply('run', remote_gate.LOST, updatedAtUsec=str(clock() + 1))
+
+    client = Mock()
+    client.call.side_effect = call
+    assert remote_gate.await_invocation(client, 'run', 30, interval=5, clock=clock, sleep=clock.sleep) == done['invocation'][0]
+    assert observed == [('GetInvocation', 0), ('GetExecution', 0), ('GetInvocation', 2), ('GetExecution', 2),
+                        ('GetInvocation', 4), ('GetExecution', 4), ('GetInvocation', 6), ('GetInvocation', 11)]
+
+
+@pytest.mark.parametrize('partial_at,second_at,interval,failed_at', [(4, 11, 7, 11), (2, 5, 3, 10)])
+def test_second_disconnect_continues_the_first_reconciliation_window(partial_at, second_at, interval, failed_at):
+    clock = PollClock()
+    observed = []
+
+    def call(method, body, *, timeout=120):
+        observed.append((method, clock()))
+        if method == 'GetExecution':
+            return execution_reply(stage='EXECUTING')
+        if clock() == partial_at:
+            return invocation_reply('run', 'PARTIAL_INVOCATION_STATUS')
+        return invocation_reply('run', remote_gate.LOST)
+
+    client = Mock()
+    client.call.side_effect = call
+    with pytest.raises(remote_gate.RemoteError, match='remote run run disconnected$'):
+        remote_gate.await_invocation(client, 'run', 60, interval=interval, clock=clock, sleep=clock.sleep)
+    assert clock() == failed_at
+    assert ('GetInvocation', second_at) in observed
+    assert [at for method, at in observed if method == 'GetExecution' and at >= second_at] == (
+        [] if second_at > 10 else [second_at, second_at + 2, second_at + 4])
+
+
+@pytest.mark.parametrize('code,exit_code,reason', [(1, 0, 'invocation cancelled'), (14, 0, 'RPC status 14'),
+                                                   (0, 7, 'exit code 7')])
+def test_disconnected_runner_fails_immediately_on_terminal_execution(code, exit_code, reason):
+    clock = PollClock()
+    client = Mock()
+    client.call.side_effect = [invocation_reply('run', remote_gate.LOST), execution_reply(code, exit_code)]
+    with pytest.raises(remote_gate.RemoteError, match=reason):
+        remote_gate.await_invocation(client, 'run', 30, clock=clock, sleep=clock.sleep)
+    assert clock() == 0
+    assert [call.args[0] for call in client.call.call_args_list] == ['GetInvocation', 'GetExecution']
+
+
+def test_disconnected_runner_checks_exit_code_when_execution_has_no_status():
+    reply = execution_reply(0, 7)
+    del reply['execution'][0]['status']
+    client = Mock()
+    client.call.side_effect = [invocation_reply('run', remote_gate.LOST), reply]
+    clock = PollClock()
+    with pytest.raises(remote_gate.RemoteError, match='exit code 7'):
+        remote_gate.await_invocation(client, 'run', 30, clock=clock, sleep=clock.sleep)
+
+
+@pytest.mark.parametrize('deadline,evidence', [
+    (60, 'empty'), (5, 'empty'), (60, 'transient'), (60, 'success'), (60, 'ambiguous'),
+    (60, 'wrong runner'), (60, 'wrong ID'), (60, 'wrong command'), (60, 'invalid status'),
+])
+def test_disconnected_runner_spends_only_its_reconciliation_budget(deadline, evidence):
+    clock = PollClock()
+    expires = min(10, deadline)
+    observed = []
+
+    def call(method, body, *, timeout=120):
+        if observed:
+            assert 0 < timeout <= expires - clock()
+        observed.append((method, clock()))
+        if method == 'GetInvocation':
+            if evidence == 'transient' and clock():
+                raise remote_gate.RemoteError('HTTP 503')
+            if evidence == 'wrong runner' and clock():
+                return invocation_reply('other', remote_gate.DONE, success=True)
+            return invocation_reply('run', remote_gate.LOST, updatedAtUsec=str(clock() + 1))
+        assert method == 'GetExecution' and body == {'execution_lookup': {'invocation_id': 'run'}}
+        if evidence == 'transient':
+            raise remote_gate.RemoteError('HTTP 503')
+        rows = execution_reply(1)['execution']
+        return {'empty': {}, 'success': execution_reply(), 'wrong runner': {},
+                'ambiguous': {'execution': rows * 2}, 'wrong ID': execution_reply(1, invocationId='other'),
+                'wrong command': execution_reply(1, actionMnemonic='TestRunner'),
+                'invalid status': execution_reply(status={'code': True})}[evidence]
+
+    client = Mock()
+    client.call.side_effect = call
+    with pytest.raises(remote_gate.RemoteError, match='remote run run disconnected'):
+        remote_gate.await_invocation(client, 'run', deadline, clock=clock, sleep=clock.sleep)
+    assert clock() == expires
+    assert observed == [(method, second) for second in range(0, expires, 2)
+                        for method in ('GetInvocation', 'GetExecution')]
+
+
+@pytest.mark.parametrize('late_method', ['GetInvocation', 'GetExecution'])
+def test_disconnected_runner_rejects_reply_after_reconciliation_deadline(late_method):
+    clock = PollClock()
+
+    def call(method, body, *, timeout=120):
+        if clock() == 8 and method == late_method:
+            assert timeout == 2
+            clock.sleep(2.1)
+            return (invocation_reply('run', remote_gate.DONE, success=True) if method == 'GetInvocation'
+                    else execution_reply(1))
+        return invocation_reply('run', remote_gate.LOST) if method == 'GetInvocation' else {}
+
+    client = Mock()
+    client.call.side_effect = call
+    with pytest.raises(remote_gate.RemoteError, match='remote run run disconnected$'):
+        remote_gate.await_invocation(client, 'run', 60, clock=clock, sleep=clock.sleep)
+    assert clock() == pytest.approx(10.1)
+
+
+@pytest.mark.parametrize('defect', [None, 'failed Bazel child', 'missing CAS artifact', 'wrong source'])
+def test_selected_shard_reconciliation_preserves_verdict_and_does_not_wait_for_sibling(
+        tmp_path, monkeypatch, selected_receipts, defect):
+    plan, parts = selected_receipts
+    args = SelectedArgs()
+    args.output_dir = tmp_path
+    clock = PollClock()
+    waiting, recovered = threading.Event(), threading.Event()
+    admitted = []
+    await_invocation = remote_gate.await_invocation
+
+    def wait(client, target, deadline, **options):
+        if target == '1':
+            options.update(clock=clock, sleep=clock.sleep)
+            deadline = 30
+        try:
+            return await_invocation(client, target, deadline, **options)
+        finally:
+            if target == '1':
+                recovered.set()
+
+    monkeypatch.setattr(remote_gate, 'await_invocation', wait)
+    if defect == 'failed Bazel child':
+        parts[1].update(verdict='fail', bazel_exit=3, failed=['//tests:b'])
+    if defect == 'wrong source':
+        parts[1]['head'] = 'c' * 40
+
+    class Client:
+        def call(self, method, body, **options):
+            if method == 'Run':
+                command = body['steps'][0]['run'].split()
+                target = command[command.index('--selected-shard') + 1] if '--selected-shard' in command else 'plan'
+                admitted.append(target)
+                return {'invocationId': target}
+            if method == 'GetFile':
+                target = body['uri']
+                return json.dumps(plan if target == 'plan' else parts[int(target)]).encode()
+            if method == 'CancelExecutions':
+                return {}
+            if method == 'GetExecution':
+                assert body == {'execution_lookup': {'invocation_id': '1'}}
+                return execution_reply()
+            assert method == 'GetInvocation'
+            target = body['selector']['invocation_id']
+            if target == '0':
+                waiting.set()
+                assert recovered.wait(15), 'the sibling blocked recovery'
+            if target == '1' and not body.get('include_child_invocations'):
+                assert waiting.wait(15), 'the sibling never entered its status RPC'
+                if clock() < 6:
+                    return invocation_reply(target, remote_gate.LOST)
+            artifacts = [] if target == '1' and defect == 'missing CAS artifact' else [
+                {'name': remote_gate.RESULT, 'uri': target}]
+            return invocation_reply(target, remote_gate.DONE, success=True, artifacts=artifacts)
+
+    message = {'missing CAS artifact': 'left no gate-result', 'wrong source': 'wrong schema or head'}.get(defect)
+    if message:
+        with pytest.raises(remote_gate.RemoteError, match=message):
+            remote_gate.execute(Client(), args)
+    else:
+        result = remote_gate.execute(Client(), args)
+        assert remote_gate.outputs(result)['tests'] == ('success' if defect is None else 'failure')
+        assert result['failed'] == (['//tests:b'] if defect else [])
+    assert clock() == 6
+    assert sorted(admitted) == ['0', '1', 'plan']
+
+
 def test_cancel_uses_the_buildbuddy_rpc_service(monkeypatch):
     urls = []
 
@@ -1557,9 +1771,10 @@ def test_cancel_uses_the_buildbuddy_rpc_service(monkeypatch):
 
     monkeypatch.setattr(remote_gate.urllib.request, 'urlopen', open_request)
     client = remote_gate.BuildBuddy('fixture', api='https://example.invalid/api/v1/')
-    for method in ('GetInvocation', 'CancelExecutions'):
+    for method in ('GetInvocation', 'GetExecution', 'CancelExecutions'):
         client.call(method, {})
     assert urls == ['https://example.invalid/api/v1/GetInvocation',
+                    'https://example.invalid/rpc/BuildBuddyService/GetExecution',
                     'https://example.invalid/rpc/BuildBuddyService/CancelExecutions']
 
 
@@ -1650,6 +1865,9 @@ def test_parallel_gate_records_admissions_and_stops_pending_shards(tmp_path, mon
                 return {}
             if method == 'GetFile':
                 return json.dumps(plan if body['uri'] == 'plan' else shards[1]).encode()
+            if method == 'GetExecution':
+                assert body == {'execution_lookup': {'invocation_id': '1'}}
+                return execution_reply(1)
             assert method == 'GetInvocation'
             target = body['selector']['invocation_id']
             if body.get('include_child_invocations'):
@@ -1660,15 +1878,15 @@ def test_parallel_gate_records_admissions_and_stops_pending_shards(tmp_path, mon
             if target == '0':
                 pending.set()
                 if target not in cancelled:
-                    return {'invocation': [{'invocationStatus': 'PARTIAL_INVOCATION_STATUS'}]}
+                    return invocation_reply(target, 'PARTIAL_INVOCATION_STATUS')
                 raise AssertionError('controller kept polling a cancelled shard')
             if target == '1':
                 assert pending.wait(15)
                 if failure == 'poll error':
-                    return {'invocation': [{'invocationStatus': remote_gate.LOST}]}
+                    return invocation_reply(target, remote_gate.LOST)
                 shards[1].update(verdict='fail', failed=['//tests:b'], bazel_exit=3)
-            return {'invocation': [{'invocationStatus': remote_gate.DONE, 'success': target == 'plan',
-                                    'artifacts': [{'name': remote_gate.RESULT, 'uri': target}]}]}
+            return invocation_reply(target, remote_gate.DONE, success=target == 'plan',
+                                    artifacts=[{'name': remote_gate.RESULT, 'uri': target}])
 
     if failure == 'poll error':
         with pytest.raises(remote_gate.RemoteError, match='remote run 1 disconnected'):
@@ -1715,14 +1933,17 @@ def test_failure_owns_a_shard_acknowledged_during_cleanup(tmp_path, monkeypatch,
                 if body['invocation_id'] == '1':
                     cleaning.set()
                 return {}
+            if method == 'GetExecution':
+                assert body == {'execution_lookup': {'invocation_id': '1'}}
+                return execution_reply(1)
             target = body['selector']['invocation_id']
             if body.get('include_child_invocations'):
                 return {'invocation': [{}]}
             if target == 'plan':
-                return {'invocation': [{'invocationStatus': remote_gate.DONE, 'success': True,
-                                        'artifacts': [{'name': remote_gate.RESULT, 'uri': 'plan'}]}]}
+                return invocation_reply(target, remote_gate.DONE, success=True,
+                                        artifacts=[{'name': remote_gate.RESULT, 'uri': 'plan'}])
             assert target == '1' and submitting.wait(15)
-            return {'invocation': [{'invocationStatus': remote_gate.LOST}]}
+            return invocation_reply(target, remote_gate.LOST)
 
     with pytest.raises(remote_gate.RemoteError, match='remote run 1 disconnected'):
         remote_gate.execute(Client(), args)
