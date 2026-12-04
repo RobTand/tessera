@@ -53,8 +53,8 @@ from typing import Any, Callable, Mapping
 from tessera.dev_mode import dev_mode_enabled, seal_check
 from tessera.image_metadata import (
     CENSUS_DECLARATION_ENV, CENSUS_IMAGE_ENV, DECLARATION_SCHEMA,
-    DECLARATION_SOURCE, RuntimeImageError, _DIGEST_REFERENCE, declared_reference,
-    parse_reference,
+    DECLARATION_SOURCE, RuntimeImageError, declared_reference,
+    parse_reference, parsed_reference,
 )
 __all__ = [
     "CENSUS_DECLARATION_ENV",
@@ -97,7 +97,7 @@ def pinned_reference(contract: Mapping[str, Any] | None = None) -> str:
                 "the serve-image pin lives there and nowhere else",
                 {"refused": True, "reason": "pin_missing"})
         node = node[key]
-    if not isinstance(node, str) or not _DIGEST_REFERENCE.match(node):
+    if not isinstance(node, str) or parse_reference(node)[2] is None:
         raise RuntimeImageError(
             f"runtime_contract.json {'.'.join(PIN_CONTRACT_FIELD)} is {node!r}, "
             "which is not a digest reference (repository@sha256:<64 hex>). A tag "
@@ -145,9 +145,9 @@ def resolve(requested: str, *,
     """
     pinned = pinned_reference(contract)
     pinned_repo, _, pinned_digest = parse_reference(pinned)
-    repository, tag, digest = parse_reference(requested)
-
-    found = dict(inspector(requested))
+    parsed = parsed_reference(requested)
+    repository, tag, digest = parsed or (requested, None, None)
+    found = dict(inspector(requested)) if parsed else {}
     repo_digests = list(found.get("repo_digests") or [])
     # One image can carry several manifest digests (the same bytes pulled under
     # two repositories, or re-tagged).  Report the one for the repository that
@@ -192,6 +192,9 @@ def resolve(requested: str, *,
         "reason": None,
         "fix": None,
     }
+    if parsed is None:
+        record.update(refused=True, gated=True, reason="invalid_image_reference", fix="Use a valid repository, tag or digest reference.")
+        return record
     if digest is not None:
         if not found.get("present"):
             record.update(refused=True, reason="image_absent", required=requested,

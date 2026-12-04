@@ -620,6 +620,8 @@ def test_host_port_registry_references_resolve_and_declare():
 
     # Malformed host:port or tag+digest forms stay refused.
     for bad in (
+        f"bad..registry:5000/repo@{digest}",
+        f"registry/a//b@{digest}",
         f"{repo}:tag@{digest}",
         f"192.168.1.107:0/prismaquant/vllm-rocm@{digest}",
         f"192.168.1.107:70000/prismaquant/vllm-rocm@{digest}",
@@ -637,3 +639,7 @@ def test_host_port_registry_references_resolve_and_declare():
     assert env[CENSUS_IMAGE_ENV] == ref
     decl = declared_reference(ref, env=env)
     assert decl["image"] == ref and decl["schema"] == DECLARATION_SCHEMA
+
+def test_resolver_refuses_malformed_reference():
+    record = resolve("bad..registry:5000/a//b:dev", inspector=_inspector(repo_digests=[]))
+    assert record["refused"] and record["resolved_reference"] is None
