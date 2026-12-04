@@ -1,4 +1,5 @@
 """Standalone TESSERA_E4M3_K1 operations for gfx1151 and gfx1201."""
+from dataclasses import dataclass
 from math import inf
 from operator import index
 
@@ -10,9 +11,153 @@ from .rdna_quant import _window
 
 def _count(value, field):
     try:
+        if isinstance(value, bool):
+            raise TypeError
         return index(value)
     except TypeError:
         raise GrammarError(f"RDNA {field} must be an integer") from None
+
+
+@dataclass(frozen=True)
+class E4M3Stack:
+    wire: object    # RDNAFragmentWire
+    tables: object  # uint8 [physical experts, physical projections, 2**L]
+    scales: object  # FP32 [experts, projections, rows]
+
+    def named_tensors(self):
+        for name, plane in zip(("words", "seeds", "kperm", "rate_offsets", "expert_offsets"), self.wire.planes()):
+            yield name, plane
+        yield "tables", self.tables
+        yield "scales", self.scales
+
+
+def prepared_bytes(*stacks):
+    """Count each retained backing allocation once, including tables shared across stacks."""
+    from .serving.residency import resident_storage_bytes
+
+    return resident_storage_bytes(entry for stack in stacks for entry in stack.named_tensors())
+
+
+def _same_bytes(a, b):
+    if isinstance(a, bytes) and isinstance(b, bytes):
+        return a == b
+    import torch
+    return torch.equal(a, b.to(a.device))
+
+
+def physical_table_counts(tables):
+    """Smallest (Et, Pt) for a rectangle of E4M3 byte tables."""
+    if not tables or len(tables[0]) not in (1, 2) or any(len(row) != len(tables[0]) for row in tables):
+        raise GrammarError("provide one table or a gate/up table pair per expert")
+    first = tables[0]
+    et = 1 if all(_same_bytes(t, ref) for row in tables[1:] for t, ref in zip(row, first)) else len(tables)
+    pt = 1 if all(_same_bytes(t, row[0]) for row in tables[:et] for t in row[1:]) else len(first)
+    return et, pt
+
+
+def _table_axes(e, p, table_experts, tables_per_expert):
+    et = e if table_experts is None else _count(table_experts, "table_experts")
+    pt = p if tables_per_expert is None else _count(tables_per_expert, "tables_per_expert")
+    if et not in (0, 1, e):
+        raise GrammarError("table_experts must be 0, 1 or the expert count")
+    if pt not in (1, p):
+        raise GrammarError("tables_per_expert must be 1 or the projection count")
+    return et, pt
+
+
+def _unit_e4m3_table(unit, size):
+    import torch
+
+    codes = getattr(unit, "codes_of_state", None)
+    native = getattr(unit, "native", None)
+    if (not isinstance(codes, torch.Tensor) or codes.shape != (size,) or codes.dtype != torch.uint8
+            or not codes.is_contiguous() or codes.device != unit.rep.words.device):
+        raise GrammarError("codes_of_state must be contiguous uint8 [2**window_bits] on the BODY device")
+    if (not isinstance(native, torch.Tensor) or native.shape != (256,) or native.dtype != torch.uint8
+            or not native.is_contiguous() or native.device != unit.rep.words.device):
+        raise GrammarError("native must be contiguous uint8 [256] on the BODY device")
+    return native[codes.long()].contiguous()
+
+
+def _pack_e4m3_tables(tables, device, shared, table_experts, tables_per_expert):
+    import torch
+
+    e, p = len(tables), len(tables[0])
+    et, pt = _table_axes(e, p, table_experts, tables_per_expert)
+    if shared is not None:
+        size = tables[0][0].numel()
+        if (shared.device != device or shared.ndim != 3 or shared.shape[0] not in (1, e)
+                or shared.shape[1] not in (1, p) or shared.shape[2] != size or not shared.is_contiguous()
+                or shared.dtype != torch.uint8 or shared.nbytes != shared.untyped_storage().nbytes()):
+            raise GrammarError("shared tables require full contiguous uint8 storage [1 or E, 1 or P, 2**L] on the target device")
+        if table_experts is not None and et not in (0, shared.shape[0]):
+            raise GrammarError("table_experts disagrees with the shared bank")
+        if tables_per_expert is not None and pt != shared.shape[1]:
+            raise GrammarError("tables_per_expert disagrees with the shared bank")
+        for i, pair in enumerate(tables):
+            for j, source in enumerate(pair):
+                target = shared[i % shared.shape[0], j % shared.shape[1]]
+                if not _same_bytes(target, source):
+                    raise GrammarError("shared table bytes differ from the source unit")
+        return shared
+    if et == 0:
+        raise GrammarError("table_experts=0 requires a shared bank on the target device")
+    if (et, pt) != (e, p):
+        min_et, min_pt = physical_table_counts(tables)
+        if et < min_et:
+            raise GrammarError("table_experts=1 requires identical table bytes across experts")
+        if pt < min_pt:
+            raise GrammarError("tables_per_expert=1 requires identical table bytes across projections")
+    return torch.stack([t.to(device) for pair in tables[:et] for t in pair[:pt]]).view(et, pt, -1)
+
+
+def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
+    """Pack E by P E4M3 WindowGemvUnits into resident Wave32 fragment planes."""
+    import torch
+    from .kernel_window_gemv import unpack_tile_words
+    from .rdna_fragment_wire import _group_rates, repack_codes
+
+    pairs = [tuple(item) if isinstance(item, (tuple, list)) else (item,) for item in experts]
+    if not pairs or len(pairs[0]) not in (1, 2) or any(len(pair) != len(pairs[0]) for pair in pairs):
+        raise GrammarError("provide one projection or a gate/up pair for each expert")
+    first = pairs[0][0]
+    n, k, window = first.rows, first.cols, first.window_bits
+    size = _window(window)
+    device = first.rep.words.device if device is None else torch.device(device)
+    schedules = []
+    byte_tables = []
+    for pair in pairs:
+        schedule = tuple(pair[0].rep.rates)
+        _group_rates(schedule, k)
+        if n <= 0 or len(schedule) != k:
+            raise GrammarError("invalid rows or column rates")
+        schedules.append(schedule)
+        row_tables = []
+        for u in pair:
+            if u.family != "e4m3" or getattr(u, "arity", 1) != 1:
+                raise GrammarError("E4M3 requires family e4m3 and arity 1")
+            if (u.rows, u.cols, u.window_bits) != (n, k, window) or tuple(u.rep.rates) != schedule:
+                raise GrammarError("rows, columns and window_bits must match, with matching rates per pair")
+            if (u.scale.shape != (n,) or u.scale.dtype != torch.float32 or not u.scale.is_contiguous()
+                    or u.scale.device != u.rep.words.device):
+                raise GrammarError("scale must be contiguous FP32 [rows] on the BODY device")
+            if u.row_offset and u.initial_state is None:
+                raise GrammarError("a row cut requires initial_state")
+            row_tables.append(_unit_e4m3_table(u, size))
+        byte_tables.append(row_tables)
+    codes = torch.stack([torch.stack([unpack_tile_words(u.rep).to(device="cpu", dtype=torch.uint8)
+                                      for u in pair]) for pair in pairs])
+    starts = torch.stack([torch.stack([u.initial_state.cpu() if u.initial_state is not None
+                                       else torch.zeros(k, dtype=torch.int32) for u in pair]) for pair in pairs])
+    wire = repack_codes(codes, schedules, projection_group="down" if len(pairs[0]) == 1 else "gate_up",
+                        window_bits=window, start_state=starts)
+    scales = torch.stack([u.scale.to(device) for pair in pairs for u in pair]).view(len(pairs), -1, n)
+    return E4M3Stack(wire.to(device), _pack_e4m3_tables(byte_tables, scales.device, tables, table_experts, tables_per_expert), scales)
+
+
+def repack_e4m3_unit(unit, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
+    return repack_e4m3_stack([unit], device=device, tables=tables,
+                             table_experts=table_experts, tables_per_expert=tables_per_expert)
 
 
 def lds_bytes(window_bits, tables_per_expert, *, arch, dump=False):
@@ -134,7 +279,7 @@ def forward(wire, tables, w_scale, x, a_scale, *, routing=None, a_row_mode=None,
     The number of routes per tile is eight times the number of subtiles.
     """
     import torch
-    from .native_window_moe import checked_swiglu_limit
+    from .moe_activation import checked_swiglu_limit
 
     limit = checked_swiglu_limit(None if limit == inf else limit)
     if x.ndim != 2 or x.dtype not in (torch.uint8, torch.float8_e4m3fn):

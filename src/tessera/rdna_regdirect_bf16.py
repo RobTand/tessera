@@ -298,7 +298,7 @@ def route(expert_ids, routing_weights, experts):
 
 def _project(x, weight, p, routing, mode, limit, mul_weight):
     import torch
-    from .native_window_moe import checked_swiglu_limit
+    from .moe_activation import checked_swiglu_limit
 
     limit = inf if limit == inf else checked_swiglu_limit(limit)
     if limit is None:

@@ -357,6 +357,7 @@ def test_regdirect_t2_trace_platform(platform):
 
 @pytest.mark.parametrize("platform", ["sm_80", "sm_86", "sm_89", "sm_120", "sm_121", "gfx1201", None, ""])
 def test_window_nvfp4_platform_trace(platform):
+    from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS, is_rdna_regdirect_decoder
     from tessera.serving import dispatch_spec as spec
 
     family = spec.TESSERA_NVFP4
@@ -364,8 +365,11 @@ def test_window_nvfp4_platform_trace(platform):
     current = spec.ROUTE_LAUNCHES[family]
     for row in (*current, *spec.HISTORICAL_QUALIFIED_LAUNCHES.get(family, ())):
         symbol, decoder = row["symbol"], row["decoder"]
-        t2 = (symbol, decoder) in (spec.DENSE_WINDOW_NVFP4_T2, spec.ROUTED_WINDOW_NVFP4_T2)
-        allowed = not platform or platform == "sm_121" or (not t2 and platform == "sm_120")
+        if is_rdna_regdirect_decoder(decoder):
+            allowed = not platform or platform in RDNA_REGDIRECT_PLATFORMS
+        else:
+            t2 = (symbol, decoder) in (spec.DENSE_WINDOW_NVFP4_T2, spec.ROUTED_WINDOW_NVFP4_T2)
+            allowed = not platform or platform == "sm_121" or (not t2 and platform == "sm_120")
         for structure in row["structures"]:
             kind = "dense" if structure == spec.STRUCTURE_DENSE else "moe"
             expected = {family: {**members, "kinds": {kind: members}}}

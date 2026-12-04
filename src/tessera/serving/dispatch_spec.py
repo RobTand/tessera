@@ -5,6 +5,12 @@ import re
 from typing import Any
 
 from ..e4m3_operands import DENSE_F16_DECODER, decoder_matches_platform
+from ..rdna_regdirect_launch import (
+    RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
+    RDNA_REGDIRECT_A4_MODULE_PREFIX, RDNA_REGDIRECT_BF16_MODULE_PREFIX,
+    RDNA_REGDIRECT_E4M3_MODULE_PREFIX, RDNA_REGDIRECT_PAIRS, RDNA_ROUTED_A4_PAIR,
+    RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
+)
 from ..regdirect_launch import REGDIRECT_T2_PAIR
 from ..metadata import ROUTES as PRODUCER_ROUTES, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
 
@@ -420,6 +426,11 @@ def routed_class_launch_pair(library: str, *, uniform: bool = False) -> tuple[st
     return launch["symbol"], launch["decoder"]
 
 
+def _rdna_launch(pair, structure, modes, lane):
+    return {"symbol": pair[0], "decoder": pair[1], "regimes": _ALL_REGIMES, "modes": modes,
+            "lane": lane, "structures": (structure,), "when_lane_absent": False}
+
+
 ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
     # Launch support is not qualification. Historical TCQ cells are withdrawn;
     # a real serving receipt must earn new WINDOW lane_eligibility cells.
@@ -433,6 +444,9 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
             (DENSE_WINDOW_NVFP4_T2, STRUCTURE_DENSE, ("resident",)),
             (ROUTED_WINDOW_NVFP4_T2, STRUCTURE_ROUTED_MOE, ("resident",)),
         )
+    ) + (
+        _rdna_launch(RDNA_DENSE_A4_PAIR, STRUCTURE_DENSE, _ALL_MODES, RDNA_REGDIRECT_A4_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_A4_PAIR, STRUCTURE_ROUTED_MOE, ("resident",), RDNA_REGDIRECT_A4_MODULE_PREFIX),
     ),
     # The dense half is TWO launches since contract v43: ``fp8_route.apply``
     # runs the prepared module's packed native window GEMM -- the Triton op,
@@ -469,13 +483,22 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
          "lane": lane, "structures": (STRUCTURE_DENSE,), "when_lane_absent": False}
         for (symbol, decoder), lane in ((DENSE_WINDOW_FP8_T2, "tessera_routed_fused_e4m3"),
                                         (DENSE_WINDOW_FP8_E4M3MMA_T2, "tessera_routed_fused_mma_e4m3"))
-    ) + (_REGDIRECT_T2_LAUNCH, WINDOW_CLASS_LAUNCHES["e4m3"], WINDOW_CLASS_LAUNCHES["e4m3mma"],
-         WINDOW_UNIFORM_LAUNCHES["e4m3"], WINDOW_UNIFORM_LAUNCHES["e4m3mma"]),
+    ) + (
+        _REGDIRECT_T2_LAUNCH,
+        WINDOW_CLASS_LAUNCHES["e4m3"], WINDOW_CLASS_LAUNCHES["e4m3mma"],
+        WINDOW_UNIFORM_LAUNCHES["e4m3"], WINDOW_UNIFORM_LAUNCHES["e4m3mma"],
+        _rdna_launch(RDNA_DENSE_FP8_PAIR, STRUCTURE_DENSE, _ALL_MODES, RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+        _rdna_launch(RDNA_DENSE_FP8_T2_PAIR, STRUCTURE_DENSE, ("resident",), RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_FP8_PAIR, STRUCTURE_ROUTED_MOE, ("resident",), RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_FP8_T2_PAIR, STRUCTURE_ROUTED_MOE, ("resident",), RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+    ),
     # Both WINDOW families share the class owner and keep distinct arithmetic.
     TESSERA_BF16: _dense_native_window_launch(
         _DECODER_NATIVE_WINDOW_GEMM_BF16, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16,
         "tessera_routed_fused_value") + (
         WINDOW_CLASS_LAUNCHES["value"], WINDOW_UNIFORM_LAUNCHES["value"],
+        _rdna_launch(RDNA_DENSE_BF16_PAIR, STRUCTURE_DENSE, _ALL_MODES, RDNA_REGDIRECT_BF16_MODULE_PREFIX),
+        _rdna_launch(RDNA_ROUTED_BF16_PAIR, STRUCTURE_ROUTED_MOE, ("resident",), RDNA_REGDIRECT_BF16_MODULE_PREFIX),
     ),
 }
 
@@ -609,6 +632,7 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
 EXPERIMENTAL_LAUNCHES: frozenset = frozenset({
     DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2,
     REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_F16,
+    *RDNA_REGDIRECT_PAIRS,
     (DECODE_ONCE_DENSE_SYMBOL, _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3),
     (WINDOW_GEMM_SYMBOL, _DECODER_NATIVE_WINDOW_GEMM_BF16),
     (FUSED_WINDOW_DENSE_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16),

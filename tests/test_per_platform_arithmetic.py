@@ -468,7 +468,7 @@ def test_derive_model_bound_per_instruction_and_cancellation_envelopes():
 
 def test_serving_contract_v78_platform_arithmetic_identities():
     packaged = contract_module.load_serving_contract()
-    assert packaged["contract_version"] == 78
+    assert packaged["contract_version"] >= 78
     assert all(contract_module.cell_arithmetic_identity(c) is None for c in packaged["lane_eligibility"]["cells"])
     assert contract_module.platform_arithmetic_identities("TESSERA_E2M1_K2", "sm_121", packaged) == (
         NVIDIA_SM121_MXF4NVF4,
@@ -550,8 +550,10 @@ def test_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt(
         )
 
     # Pre-v78 historical documents retain compatibility when non-sm_121 cells lack v78 silicon fields.
+    from tessera.serving.ext import native_extensions_for_version
     historical = copy.deepcopy(payload)
     historical["contract_version"] = 77
+    historical["native_extensions"] = native_extensions_for_version(77)
     del historical["lane_eligibility"]["cells"][-1]["arithmetic_identity"]
     del historical["lane_eligibility"]["cells"][-1]["evidence"]["arithmetic"]["silicon_receipt"]
     contract_module.validate_serving_contract(historical)

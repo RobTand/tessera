@@ -1,0 +1,769 @@
+"""Fail-closed RDNA register-direct serving dispatch tests (#2403)."""
+from __future__ import annotations
+
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+
+def _live_rdna():
+    from tessera.rdna_quant import SUPPORTED_RDNA_ARCHS, probed_platform_token
+
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires live ROCm gfx1151 or gfx1201")
+    arch = probed_platform_token(0, torch)
+    if arch not in SUPPORTED_RDNA_ARCHS:
+        pytest.skip(f"requires live ROCm gfx1151 or gfx1201, got {arch}")
+    return arch
+
+
+def _stub_rdna_device(monkeypatch, arch="gfx1201"):
+    from tessera.serving import backend as backend_mod
+
+    monkeypatch.setattr(torch.version, "hip", "7.1.0")
+    monkeypatch.setattr(backend_mod, "probed_platform_token", lambda device=0, torch=None: arch)
+
+
+def _pack_rep(codes, rates, device):
+    from window_pack_reference import pack_bitstream
+
+    rep = pack_bitstream(codes, rates)
+    return replace(
+        rep,
+        words=rep.words.to(device).contiguous(),
+        perm=rep.perm.to(device).contiguous(),
+        runs=rep.runs.to(device).contiguous(),
+    )
+
+
+def _make_channel_unit(rows=64, cols=64, *, family="value", rates=None, window_bits=12,
+                       row_offset=0, seed=11, device="cpu"):
+    from tessera.alphabet import grid_for_name
+    from tessera.bf16_route import window_table_values
+    from tessera.kernel_window_gemv import WindowGemvUnit, default_plan
+
+    gen = torch.Generator().manual_seed(seed)
+    rates = tuple(rates) if rates is not None else (4,) * cols
+    codes = torch.empty((rows, cols), dtype=torch.int32)
+    for col, rate in enumerate(rates):
+        codes[:, col] = torch.randint(0, 1 << rate, (rows,), generator=gen, dtype=torch.int32)
+    rep = _pack_rep(codes, rates, device)
+    state_count = 1 << window_bits
+    if family == "value":
+        grid = grid_for_name("BF16")
+        w_codes = torch.randint(0, len(grid.values), (state_count,), generator=gen, dtype=torch.int32)
+        table = window_table_values(w_codes, grid).to(device=device, dtype=torch.bfloat16).contiguous()
+        codes_of_state = None
+        native = None
+    else:
+        grid = grid_for_name("E4M3")
+        w_codes = torch.randint(0, len(grid.native), (state_count,), generator=gen, dtype=torch.int64)
+        native = torch.tensor(grid.native, dtype=torch.uint8, device=device)
+        table = native.view(torch.float8_e4m3fn).float()[w_codes.to(device)].to(torch.bfloat16).contiguous()
+        codes_of_state = w_codes.to(device=device, dtype=torch.uint8).contiguous()
+    scale = (0.25 + torch.rand((rows,), generator=gen, dtype=torch.float32)).to(device).contiguous()
+    init = (torch.randint(0, state_count, (cols,), generator=gen, dtype=torch.int32).to(device)
+            if row_offset else torch.zeros((cols,), dtype=torch.int32, device=device))
+    plan = default_plan(rep.rows, rep.cols, 1, table_dtype=torch.bfloat16, window_bits=window_bits)
+    return WindowGemvUnit(
+        rep=rep, table=table, scale=scale, window_bits=window_bits, plan=plan,
+        codes_of_state=codes_of_state, native=native, family=family,
+        initial_state=init, row_offset=row_offset,
+    )
+
+
+def _make_lut_unit(rows=64, cols=64, *, rates=None, window_bits=12, row_offset=0,
+                   global_scale=0.5, seed=23, device="cpu"):
+    from tessera.compact_prep import WindowLutUnit
+    from tessera.lane_planes import pack_scale_nibbles
+
+    gen = torch.Generator().manual_seed(seed)
+    rates = tuple(rates) if rates is not None else (4,) * cols
+    code_rows = rows // 2
+    codes_body = torch.empty((code_rows, cols), dtype=torch.uint8)
+    for col, rate in enumerate(rates):
+        codes_body[:, col] = torch.randint(0, 1 << rate, (code_rows,), generator=gen, dtype=torch.uint8)
+    rep = _pack_rep(codes_body, rates, device)
+    state_count = 1 << window_bits
+    # Even-row high nibble, odd-row low nibble (each nibble in 0..15).
+    table_codes = torch.randint(0, 256, (state_count,), generator=gen, dtype=torch.uint8).to(device)
+    idx = torch.randint(0, 16, (rows, cols // 16), generator=gen, dtype=torch.int64)
+    scale_plane = pack_scale_nibbles(idx, rows, cols).to(device).contiguous()
+    # Finite positive UE4M3 LUT entries (0x20..0x48 avoid zero/subnormal extremes and NaN 0x7f).
+    scale_lut = torch.randint(0x20, 0x48, (16,), generator=gen, dtype=torch.uint8).to(device)
+    init = (torch.randint(0, state_count, (cols,), generator=gen, dtype=torch.int32).to(device)
+            if row_offset else torch.zeros((cols,), dtype=torch.int32, device=device))
+    return WindowLutUnit(
+        rep=rep, codes=table_codes, scale_plane=scale_plane, scale_lut=scale_lut,
+        global_scale=float(global_scale), window_bits=window_bits,
+        rows=rows, cols=cols, arity=2, half=16, initial_state=init, row_offset=row_offset,
+    )
+
+
+def _make_packed_moe_bundles(family, *, experts=3, hidden=64, inter=64,
+                             rates_gu=None, rates_dn=None, row_offset=0, device="cpu"):
+    from tessera.native_window_moe import PackedWindowMoeBundles, WindowUnitAxis
+    from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
+
+    make = _make_lut_unit if family == "e2m1" else (
+        lambda r, c, **kw: _make_channel_unit(r, c, family=family, **kw)
+    )
+    w13 = WindowUnitAxis(experts, ("gate_proj", "up_proj"), family=family)
+    w2 = WindowUnitAxis(experts, ("down_proj",), family=family)
+    gate_units, up_units, down_units = [], [], []
+    for e in range(experts):
+        r_gu = rates_gu[e] if rates_gu is not None else (4,) * hidden
+        r_dn = rates_dn[e] if rates_dn is not None else (4,) * inter
+        g = make(inter, hidden, rates=r_gu, row_offset=row_offset, seed=100 + 10 * e, device=device)
+        u = make(inter, hidden, rates=r_gu, row_offset=row_offset, seed=101 + 10 * e, device=device)
+        d = make(hidden, inter, rates=r_dn, row_offset=row_offset, seed=102 + 10 * e, device=device)
+        w13.put("gate_proj", e, g)
+        w13.put("up_proj", e, u)
+        w2.put("down_proj", e, d)
+        gate_units.append(g)
+        up_units.append(u)
+        down_units.append(d)
+    soa13 = w13.finish()
+    soa2 = w2.finish()
+
+    def wrap(slot):
+        extra = {}
+        if family == "e2m1":
+            extra = dict(
+                scale_plane_all=slot["scale_plane"],
+                scale_lut_all=slot["scale_lut"],
+                global_all=slot["global_scale"],
+            )
+        return prepare_grouped_window_gemm_from_soa(
+            words_all=slot["words"], table_all=slot["table"],
+            codes_all=slot["codes"], native_all=slot["native"],
+            scale_all=slot["scale"], runs_all=slot["runs"],
+            init_all=slot["init"], has_init=slot["has_init"],
+            word_off=slot["word_off"], tile_words=slot["tile_words"],
+            total_words=slot["total_words"], run_off=slot["run_off"],
+            perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"],
+            experts=experts, window_bits=slot["window_bits"], family=family,
+            word_layout=str(slot.get("word_layout", "legacy")), **extra,
+        )
+
+    classes = [{"start": 0, "end": experts, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
+    bundles = PackedWindowMoeBundles(
+        gate=wrap(soa13["gate_proj"]),
+        up=wrap(soa13["up_proj"]),
+        down=wrap(soa2["down_proj"]),
+        family=family,
+        expert_classes=classes,
+    )
+    return bundles, gate_units, up_units, down_units
+
+
+# --------------------------------------------------------------------------
+# Launch-spec, platform filter, and telemetry registry invariants
+# --------------------------------------------------------------------------
+
+def test_rdna_launch_spec_and_platform_filter():
+    from tessera.e4m3_operands import decoder_matches_platform
+    from tessera.rdna_quant import SUPPORTED_RDNA_ARCHS
+    from tessera.rdna_regdirect_launch import (
+        RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
+        RDNA_REGDIRECT_A4_MODULE_PREFIX, RDNA_REGDIRECT_BF16_MODULE_PREFIX,
+        RDNA_REGDIRECT_DECODERS, RDNA_REGDIRECT_E4M3_MODULE_PREFIX, RDNA_REGDIRECT_PAIRS,
+        RDNA_REGDIRECT_PLATFORMS, RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_BF16_PAIR,
+        RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
+    )
+    from tessera.serving import bf16_route, dispatch_spec as spec, fp8_route, telemetry
+
+    assert SUPPORTED_RDNA_ARCHS == RDNA_REGDIRECT_PLATFORMS == frozenset({"gfx1151", "gfx1201"})
+    assert len(RDNA_REGDIRECT_PAIRS) == 8
+    assert RDNA_REGDIRECT_DECODERS <= telemetry.DECODERS
+    assert set(RDNA_REGDIRECT_PAIRS) <= spec.EXPERIMENTAL_LAUNCHES
+    assert bf16_route.DENSE_RDNA_LAUNCH == RDNA_DENSE_BF16_PAIR
+    assert bf16_route.DENSE_RDNA_LAUNCH in bf16_route.DENSE_LAUNCHES
+    assert fp8_route.DENSE_RDNA_LAUNCH == RDNA_DENSE_FP8_PAIR
+    assert fp8_route.DENSE_RDNA_T2_LAUNCH == RDNA_DENSE_FP8_T2_PAIR
+    assert {fp8_route.DENSE_RDNA_LAUNCH, fp8_route.DENSE_RDNA_T2_LAUNCH} <= set(fp8_route.DENSE_LAUNCHES)
+
+    for family, expected_pairs, expected_lane in (
+        (spec.TESSERA_BF16, {RDNA_DENSE_BF16_PAIR, RDNA_ROUTED_BF16_PAIR},
+         RDNA_REGDIRECT_BF16_MODULE_PREFIX),
+        (spec.TESSERA_FP8, {RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
+                            RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR},
+         RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+        (spec.TESSERA_NVFP4, {RDNA_DENSE_A4_PAIR, RDNA_ROUTED_A4_PAIR},
+         RDNA_REGDIRECT_A4_MODULE_PREFIX),
+    ):
+        rows = [row for row in spec.ROUTE_LAUNCHES[family]
+                if (row["symbol"], row["decoder"]) in expected_pairs]
+        assert len(rows) == len(expected_pairs)
+        assert all(row["lane"] == expected_lane for row in rows)
+        for structure in (spec.STRUCTURE_DENSE, spec.STRUCTURE_ROUTED_MOE):
+            assert not (spec.qualification_launch_pairs(family, structure=structure) & expected_pairs)
+
+    for _sym, decoder in RDNA_REGDIRECT_PAIRS:
+        for ok in ("gfx1151", "gfx1201", None, ""):
+            assert decoder_matches_platform(decoder, ok) is True
+        for bad in ("sm_80", "sm_86", "sm_89", "sm_90", "sm_120", "sm_121", "gfx1100"):
+            assert decoder_matches_platform(decoder, bad) is False
+
+
+# --------------------------------------------------------------------------
+# E4M3 wire repacking parity in rdna_regdirect
+# --------------------------------------------------------------------------
+
+def test_repack_e4m3_stack_matches_reference_decoder_with_row_cut_and_mixed_rates():
+    from tessera.rdna_fragment_wire import decode_rdna_fragment
+    from tessera.rdna_regdirect import (
+        prepared_bytes, repack_e4m3_stack, repack_e4m3_unit, resident_bytes,
+    )
+
+    rates = (3,) * 16 + (5,) * 16 + (2,) * 16 + (4,) * 16
+    unit_g = _make_channel_unit(64, 64, family="e4m3", rates=rates, row_offset=64, seed=41)
+    unit_u = _make_channel_unit(64, 64, family="e4m3", rates=rates, row_offset=64, seed=42)
+    single = repack_e4m3_unit(unit_g, device="cpu")
+    pair = repack_e4m3_stack([(unit_g, unit_u)], device="cpu")
+
+    assert prepared_bytes(single) == resident_bytes(
+        64, rates, projection_group="down", window_bits=12, experts=1,
+        table_experts=1, tables_per_expert=1,
+    )
+    assert prepared_bytes(pair) == resident_bytes(
+        64, rates, projection_group="gate_up", window_bits=12, experts=1,
+        table_experts=1, tables_per_expert=2,
+    )
+
+    decoded = decode_rdna_fragment(pair.wire, pair.tables)
+    assert decoded.shape == (1, 2, 64, 64)
+    from tessera.kernel_window_gemv import unpack_tile_words
+
+    mask = (1 << 12) - 1
+    for p, unit in enumerate((unit_g, unit_u)):
+        codes = unpack_tile_words(unit.rep).cpu()
+        table = unit.native[unit.codes_of_state.long()].cpu()
+        state = unit.initial_state.cpu().to(torch.int64)
+        want = torch.empty((64, 64), dtype=torch.uint8)
+        for row in range(64):
+            for col, rate in enumerate(rates):
+                state[col] = ((state[col] << rate) | int(codes[row, col])) & mask
+                want[row, col] = table[state[col]]
+        assert torch.equal(decoded[0, p], want)
+        assert torch.equal(pair.scales[0, p], unit.scale)
+
+
+# --------------------------------------------------------------------------
+# Fail-closed platform, eligibility, contract, and shape refusals
+# --------------------------------------------------------------------------
+
+def test_rdna_dispatch_fail_closed_platform_and_unit_refusals(monkeypatch):
+    from tessera.serving import backend as backend_mod
+    from tessera.serving import rdna_dispatch as rd
+
+    assert rd.is_rdna_device(torch.device("cpu")) is False
+    with pytest.raises(ValueError, match="ROCm"):
+        rd.require_rdna_device(torch.device("cpu"), "layer")
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(backend_mod, "probed_platform_token", lambda device=0, torch=None: "sm_121")
+    assert rd.is_rdna_device(torch.device("cuda:0")) is False
+    with pytest.raises(ValueError, match="ROCm"):
+        rd.require_rdna_device(torch.device("cuda:0"), "layer")
+
+    _stub_rdna_device(monkeypatch, "gfx1100")
+    assert rd.is_rdna_device(torch.device("cuda:0")) is False
+    with pytest.raises(ValueError, match="gfx1151.*gfx1201.*gfx1100"):
+        rd.require_rdna_device(torch.device("cuda:0"), "layer")
+
+    # TESSERA_PLATFORM_TOKEN override must never unlock RDNA dispatch on a non-RDNA device.
+    monkeypatch.setenv(backend_mod.PLATFORM_TOKEN_ENV, "gfx1201")
+    with pytest.raises(ValueError, match="gfx1100"):
+        rd.require_rdna_device(torch.device("cuda:0"), "layer")
+
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    assert rd.is_rdna_device(torch.device("cuda:0")) is True
+    assert rd.require_rdna_device(torch.device("cuda:0"), "layer") == "gfx1201"
+
+    bad_rate_unit = _make_channel_unit(64, 64, family="value", rates=(9,) * 64)
+    assert rd.rdna_unit_refusal(bad_rate_unit, family="value") is not None
+
+    bad_group_unit = _make_channel_unit(64, 64, family="value", rates=(3, 4) * 32)
+    assert rd.rdna_unit_refusal(bad_group_unit, family="value") is not None
+
+    bad_cols_unit = _make_channel_unit(64, 24, family="value", rates=(4,) * 24)
+    assert rd.rdna_unit_refusal(bad_cols_unit, family="value") is not None
+
+    good_bf16 = _make_channel_unit(64, 64, family="value")
+    assert rd.rdna_unit_refusal(good_bf16, family="value") is None
+
+    good_a4 = _make_lut_unit(64, 64)
+    assert rd.rdna_unit_refusal(good_a4, family="e2m1") is None
+    bad_a4_rows = replace(good_a4, rows=63)
+    assert rd.rdna_unit_refusal(bad_a4_rows, family="e2m1") is not None
+
+
+def test_rdna_dispatch_refuses_invalid_contracts_and_two_term_w4a4(monkeypatch):
+    from tessera.serving import rdna_dispatch as rd
+
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    bf16_u = _make_channel_unit(64, 64, family="value")
+    a4_u = _make_lut_unit(64, 64)
+
+    with pytest.raises(ValueError, match="two-term"):
+        rd.prepare_rdna_dense_module([("q", bf16_u)], family="value", device="cuda:0", two_term=True)
+    with pytest.raises(ValueError, match="two-term"):
+        rd.prepare_rdna_dense_module([("q", a4_u)], family="e2m1", device="cuda:0",
+                                     two_term=True, input_global=1.0)
+    with pytest.raises(ValueError, match="input_global"):
+        rd.prepare_rdna_dense_module([("q", a4_u)], family="e2m1", device="cuda:0", input_global=None)
+    with pytest.raises(ValueError, match="input_global"):
+        rd.prepare_rdna_dense_module([("q", a4_u)], family="e2m1", device="cuda:0", input_global=-1.0)
+    with pytest.raises(ValueError, match="input_global"):
+        rd.prepare_rdna_dense_module([("q", bf16_u)], family="value", device="cuda:0", input_global=1.0)
+
+
+def test_packed_moe_bundles_round_trip_to_resident_rdna_with_mixed_rates_and_init(monkeypatch):
+    from tessera.rdna_fragment_wire import decode_rdna_fragment
+    from tessera.rdna_fragment_wire_a4 import decode_a4_fragment
+    from tessera.serving import rdna_dispatch as rd, rdna_target
+
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    monkeypatch.setattr(rd, "_warm_rdna_extensions", lambda *args, **kwargs: None)
+
+    rates_gu = [(3,) * 16 + (5,) * 16 + (2,) * 16 + (4,) * 16 for _ in range(2)]
+    rates_dn = [(6,) * 16 + (2,) * 16 + (4,) * 16 + (3,) * 16 for _ in range(2)]
+    for family, two_term, gs_kw in (
+        ("value", False, {}),
+        ("e4m3", False, {}),
+        ("e4m3", True, {}),
+        ("e2m1", False, {"gs13": 1.25, "gs2": 0.75}),
+    ):
+        bundles, g_units, u_units, d_units = _make_packed_moe_bundles(
+            family, experts=2, hidden=64, inter=64,
+            rates_gu=rates_gu, rates_dn=rates_dn, row_offset=64, device="cpu",
+        )
+        # Keep tensors on CPU while bypassing the CUDA device check for CPU-only parity.
+        monkeypatch.setattr(rd, "require_rdna_device", lambda device, context: "gfx1201")
+        monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, context: "gfx1201")
+        owner = rd.prepare_rdna_moe_from_packed(bundles, two_term=two_term, **gs_kw)
+        direct = rd.prepare_rdna_moe_from_units(
+            g_units, u_units, d_units, family=family, device="cpu", two_term=two_term, **gs_kw,
+        )
+        assert owner.launch_pair == direct.launch_pair
+        assert owner.resident_bytes() == direct.resident_bytes()
+        assert dict(owner.named_tensors()).keys() == dict(direct.named_tensors()).keys()
+        if family == "e2m1":
+            assert torch.equal(decode_a4_fragment(owner.w13), decode_a4_fragment(direct.w13))
+            assert torch.equal(decode_a4_fragment(owner.w2), decode_a4_fragment(direct.w2))
+        elif family == "e4m3":
+            assert torch.equal(decode_rdna_fragment(owner.w13.wire, owner.w13.tables),
+                               decode_rdna_fragment(direct.w13.wire, direct.w13.tables))
+            assert torch.equal(decode_rdna_fragment(owner.w2.wire, owner.w2.tables),
+                               decode_rdna_fragment(direct.w2.wire, direct.w2.tables))
+            assert torch.equal(owner.w13.scales, direct.w13.scales)
+            assert torch.equal(owner.w2.scales, direct.w2.scales)
+        else:
+            from tessera.rdna_regdirect_bf16 import dump as dump_bf16
+
+            assert torch.equal(dump_bf16(owner.w13), dump_bf16(direct.w13))
+            assert torch.equal(dump_bf16(owner.w2), dump_bf16(direct.w2))
+            assert torch.equal(owner.w13.scales, direct.w13.scales)
+            assert torch.equal(owner.w2.scales, direct.w2.scales)
+
+
+def test_rdna_custom_ops_fake_kernels_preserve_output_shapes_and_dtypes():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from tessera.serving import rdna_dispatch as rd
+
+    u_bf16 = _make_channel_unit(64, 64, family="value")
+    u_fp8 = _make_channel_unit(64, 64, family="e4m3")
+    u_a4 = _make_lut_unit(64, 64)
+    from tessera.rdna_regdirect import repack_e4m3_stack, repack_e4m3_unit
+    from tessera.rdna_regdirect_a4 import repack_a4_stack, repack_a4_unit
+    from tessera.rdna_regdirect_bf16 import repack_bf16_stack, repack_bf16_unit
+
+    s_bf16 = repack_bf16_unit(u_bf16, device="cpu")
+    s_fp8 = repack_e4m3_unit(u_fp8, device="cpu")
+    s_a4 = repack_a4_unit(u_a4, device="cpu")
+    m_bf16_gu = repack_bf16_stack([(u_bf16, u_bf16)], device="cpu")
+    m_bf16_dn = repack_bf16_stack([u_bf16], device="cpu")
+    m_fp8_gu = repack_e4m3_stack([(u_fp8, u_fp8)], device="cpu")
+    m_fp8_dn = repack_e4m3_stack([u_fp8], device="cpu")
+    m_a4_gu = repack_a4_stack([(u_a4, u_a4)], device="cpu")
+    m_a4_dn = repack_a4_stack([(u_a4,)], device="cpu")
+
+    with FakeTensorMode() as mode:
+        x = mode.from_tensor(torch.empty((5, 64), dtype=torch.bfloat16))
+        ids = mode.from_tensor(torch.zeros((5, 2), dtype=torch.int32))
+        rw = mode.from_tensor(torch.ones((5, 2), dtype=torch.float32))
+        shared = mode.from_tensor(torch.empty((5, 64), dtype=torch.bfloat16))
+
+        def f_planes(tensors):
+            return [mode.from_tensor(t) for t in tensors]
+
+        y = rd._rdna_dense_bf16(
+            x, *([t] for t in f_planes(s_bf16.wire.planes())),
+            f_planes([s_bf16.tables]), f_planes([s_bf16.scales]), [64], [12],
+        )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+        y = rd._rdna_dense_e4m3(
+            x, None, *([t] for t in f_planes(s_fp8.wire.planes())),
+            f_planes([s_fp8.tables]), f_planes([s_fp8.scales]), [64], [12],
+        )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+        y = rd._rdna_dense_e4m3_t2(
+            x, *([t] for t in f_planes(s_fp8.wire.planes())),
+            f_planes([s_fp8.tables]), f_planes([s_fp8.scales]), [64], [12],
+        )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+        y = rd._rdna_dense_e2m1(
+            x, *([t] for t in f_planes(s_a4.planes())), [64], [12], 1.0,
+        )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+        y = rd._rdna_routed_bf16(
+            x, ids, rw, shared,
+            f_planes((*m_bf16_gu.wire.planes(), m_bf16_gu.tables, m_bf16_gu.scales)),
+            f_planes((*m_bf16_dn.wire.planes(), m_bf16_dn.tables, m_bf16_dn.scales)),
+            64, 64, 12, 12, False, float("inf"),
+        )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+        y = rd._rdna_routed_e4m3(
+            x, ids, rw, shared,
+            f_planes((*m_fp8_gu.wire.planes(), m_fp8_gu.tables, m_fp8_gu.scales)),
+            f_planes((*m_fp8_dn.wire.planes(), m_fp8_dn.tables, m_fp8_dn.scales)),
+            64, 64, 12, 12, False, float("inf"),
+        )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+        y = rd._rdna_routed_e4m3_t2(
+            x, ids, rw, shared,
+            f_planes((*m_fp8_gu.wire.planes(), m_fp8_gu.tables, m_fp8_gu.scales)),
+            f_planes((*m_fp8_dn.wire.planes(), m_fp8_dn.tables, m_fp8_dn.scales)),
+            64, 64, 12, 12, False, float("inf"),
+        )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+        y = rd._rdna_routed_e2m1(
+            x, ids, rw, shared,
+            f_planes(m_a4_gu.planes()), f_planes(m_a4_dn.planes()),
+            64, 64, 12, 12, 1.0, 1.0, False, float("inf"),
+        )
+        assert y.shape == (5, 64) and y.dtype == torch.bfloat16
+
+
+def test_moe_route_regdirect_device_gate_admits_rdna_and_refuses_others(monkeypatch):
+    from tessera.serving import backend as backend_mod, moe_route
+
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    moe_route._require_regdirect_device(torch.device("cuda:0"), "layer")
+    _stub_rdna_device(monkeypatch, "gfx1151")
+    moe_route._require_regdirect_device(torch.device("cuda:0"), "layer")
+
+    _stub_rdna_device(monkeypatch, "gfx1100")
+    with pytest.raises(ValueError, match="gfx1100"):
+        moe_route._require_regdirect_device(torch.device("cuda:0"), "layer")
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(backend_mod, "probed_platform_token", lambda device=0, torch=None: "sm_86")
+    with pytest.raises(ValueError, match="sm_86"):
+        moe_route._require_regdirect_device(torch.device("cuda:0"), "layer")
+
+
+def test_native_window_dispatches_to_rdna_and_refuses_ineligible_t2(monkeypatch):
+    from tessera.rdna_regdirect_launch import (
+        RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
+    )
+    from tessera.serving import native_window as nw
+    from tessera.serving import rdna_dispatch as rd, rdna_target
+    from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8
+    from tessera.serving.sharding import plan_shard
+
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    monkeypatch.setattr(rdna_target, "is_rdna_device", lambda device: True)
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, context: "gfx1201")
+    monkeypatch.setattr(nw, "_warm_rdna_window_extensions", lambda *args, **kwargs: None)
+    monkeypatch.setattr(nw, "_require_route_unit", lambda *args, **kwargs: None)
+
+    for family, window_family, two_term, expected_pair in (
+        (TESSERA_BF16, "value", False, RDNA_DENSE_BF16_PAIR),
+        (TESSERA_FP8, "e4m3", False, RDNA_DENSE_FP8_PAIR),
+        (TESSERA_FP8, "e4m3", True, RDNA_DENSE_FP8_T2_PAIR),
+    ):
+        u0 = _make_channel_unit(64, 64, family=window_family, seed=81)
+        u1 = _make_channel_unit(64, 64, family=window_family, seed=82)
+        units = {"q": u0, "k": u1}
+        monkeypatch.setattr(
+            nw, "prepare_window_compact",
+            lambda wire, **kw: units[wire.name],
+        )
+        plan = plan_shard(
+            "layer", roles=[("q", 64), ("k", 64)], columns=64,
+            out_partitions=[64, 64], in_size=64, tp_rank=0, tp_size=1,
+            input_size=64, output_size=128,
+        )
+        compact = [
+            ("q", SimpleNamespace(name="q", metadata=SimpleNamespace())),
+            ("k", SimpleNamespace(name="k", metadata=SimpleNamespace())),
+        ]
+        prepared = nw.prepare_dense_native_module(
+            compact, plan, family=family, device="cpu", two_term=two_term,
+        )
+        assert prepared.lane == rd.LANE_RDNA_REGDIRECT
+        assert prepared.launch_pair == expected_pair
+        assert prepared.rows == 128 and prepared.columns == 64
+        assert prepared.role_names == ("q", "k")
+        assert prepared.packed_bytes() > 0
+
+    # Rate > 8 on two-term RDNA dense FP8 must fail closed (never silently fall back).
+    bad_u = _make_channel_unit(64, 64, family="e4m3", rates=(9,) * 64, seed=83)
+    monkeypatch.setattr(nw, "prepare_window_compact", lambda wire, **kw: bad_u)
+    plan1 = plan_shard(
+        "layer", roles=[("q", 64)], columns=64,
+        out_partitions=[64], in_size=64, tp_rank=0, tp_size=1,
+        input_size=64, output_size=64,
+    )
+    compact1 = [("q", SimpleNamespace(name="q", metadata=SimpleNamespace()))]
+    with pytest.raises(ValueError, match="two-term dense FP8"):
+        nw.prepare_dense_native_module(compact1, plan1, family=TESSERA_FP8, device="cpu", two_term=True)
+
+
+def test_a4_fragment_index_validation_caches_across_reconstructed_views_and_refuses_mutation():
+    from tessera.errors import GrammarError
+    from tessera.rdna_fragment_wire_a4 import A4Fragment, repack_a4_unit
+    from tessera import rdna_regdirect_a4 as a4
+
+    unit = _make_lut_unit(64, 64, rates=(3,) * 16 + (5,) * 16 + (4,) * 16 + (2,) * 16, seed=91)
+    frag = repack_a4_unit(unit, device="cpu")
+    assert a4._wire(frag) == (1, 1, 4)
+
+    # Reconstructing A4Fragment inside a custom op from the same validated planes
+    # reuses the load-time index validation without invoking .tolist() host syncs.
+    rebuilt = A4Fragment(*frag.planes(), frag.rows, frag.window_bits)
+    assert getattr(rebuilt, "_checked_indices", None) is None
+    assert a4._wire(rebuilt) == (1, 1, 4)
+    assert getattr(rebuilt, "_checked_indices", None) is not None
+
+    # Any in-place mutation bumps ._version and fails closed on re-validation.
+    rebuilt.kperm[0, 0] = rebuilt.kperm[0, 1]
+    rebuilt2 = A4Fragment(*rebuilt.planes(), rebuilt.rows, rebuilt.window_bits)
+    with pytest.raises(GrammarError, match="kperm"):
+        a4._wire(rebuilt2)
+
+
+def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_tp2_and_fractional():
+    from tessera.errors import GrammarError
+    from tessera.serving import moe_route
+
+    classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
+    moe_route._require_rdna_routed_t2_stack(64, 64, classes, 1)
+
+    with pytest.raises(GrammarError, match="TP1"):
+        moe_route._require_rdna_routed_t2_stack(64, 64, classes, 2)
+    with pytest.raises(GrammarError, match="multiples? of 16"):
+        moe_route._require_rdna_routed_t2_stack(72, 64, classes, 1)
+    bad_frac = [{"start": 0, "end": 2, "q256": {"w13": [896, 896], "w2": [1024]}}]
+    with pytest.raises(GrammarError, match="16-column group"):
+        moe_route._require_rdna_routed_t2_stack(64, 64, bad_frac, 1)
+
+
+def test_rdna_quant_loader_uses_disjoint_declared_prefixes_and_refuses_unknown(monkeypatch, tmp_path):
+    from torch.utils import cpp_extension
+    from tessera import rdna_quant
+    from tessera.serving import ext
+
+    calls = []
+    build_dir = tmp_path / f"rdna{rdna_quant.GUARDED_BUILD_SUFFIX}"
+    build_dir.mkdir()
+    monkeypatch.setattr(cpp_extension, "_get_build_directory", lambda *a, **k: str(build_dir))
+    monkeypatch.setattr(cpp_extension, "load", lambda **kw: calls.append(kw) or SimpleNamespace(**kw))
+    monkeypatch.setattr(rdna_quant, "ensure_toolchain_on_path", lambda _torch: None)
+    monkeypatch.setattr(rdna_quant, "pin_build_arch", lambda _arch, _torch: None)
+    rdna_quant._load.cache_clear()
+    try:
+        cases = (
+            (("rdna_quant.cu", "rdna_quant.cuh"), ext.RDNA_QUANT_MODULE_PREFIX),
+            (("rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_regdirect_common.cuh"),
+             ext.RDNA_REGDIRECT_E4M3_MODULE_PREFIX),
+            (("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh", "rdna_regdirect_common.cuh"),
+             ext.RDNA_REGDIRECT_BF16_MODULE_PREFIX),
+            (("rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh", "rdna_quant.cuh"),
+             ext.RDNA_REGDIRECT_A4_MODULE_PREFIX),
+        )
+        for sources, prefix in cases:
+            out = rdna_quant._load("gfx1201", sources, ())
+            assert out.name.startswith(f"{prefix}gfx1201_")
+        with pytest.raises(ValueError, match="undeclared RDNA native source"):
+            rdna_quant._load("gfx1201", ("rdna_window.cu",), ())
+    finally:
+        rdna_quant._load.cache_clear()
+
+
+# --------------------------------------------------------------------------
+# Live gfx1201 / gfx1151 silicon end-to-end verification
+# --------------------------------------------------------------------------
+
+def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
+    _live_rdna()
+    from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+    from tessera.rdna_regdirect_launch import (
+        RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
+    )
+    from tessera.serving import rdna_dispatch as rd
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator().manual_seed(303)
+    rates = (3,) * 16 + (5,) * 16 + (4,) * 16 + (2,) * 16
+    x_full = torch.randn((19, 64), generator=gen, dtype=torch.bfloat16).to(device).contiguous()
+
+    # 1. W4A16 (TESSERA_BF16) multi-role fused module with nonzero row-cut initial_state
+    u0 = _make_channel_unit(64, 64, family="value", rates=rates, row_offset=64, seed=51, device=device)
+    u1 = _make_channel_unit(64, 64, family="value", rates=rates, row_offset=0, seed=52, device=device)
+    mod_bf16 = rd.prepare_rdna_dense_module([("q", u0), ("k", u1)], family="value", device=device)
+    assert mod_bf16.launch_pair == RDNA_DENSE_BF16_PAIR
+    assert mod_bf16.packed_bytes() > 0
+    s0 = rdna_regdirect_bf16.repack_bf16_unit(u0, device=device)
+    s1 = rdna_regdirect_bf16.repack_bf16_unit(u1, device=device)
+    for m in (0, 1, 5, 19):
+        x = x_full[:m].contiguous()
+        got = mod_bf16.apply(x)
+        want = torch.cat([rdna_regdirect_bf16.dense(x, s0), rdna_regdirect_bf16.dense(x, s1)], dim=1)
+        assert torch.equal(got, want)
+
+    # 2. W4A8 (TESSERA_FP8) T1 and T2 multi-role fused modules via rdna_quant
+    f0 = _make_channel_unit(64, 64, family="e4m3", rates=rates, row_offset=64, seed=61, device=device)
+    f1 = _make_channel_unit(64, 64, family="e4m3", rates=rates, row_offset=0, seed=62, device=device)
+    mod_fp8_t1 = rd.prepare_rdna_dense_module([("q", f0), ("k", f1)], family="e4m3", device=device, two_term=False)
+    mod_fp8_t2 = rd.prepare_rdna_dense_module([("q", f0), ("k", f1)], family="e4m3", device=device, two_term=True)
+    assert mod_fp8_t1.launch_pair == RDNA_DENSE_FP8_PAIR
+    assert mod_fp8_t2.launch_pair == RDNA_DENSE_FP8_T2_PAIR
+    e0 = rdna_regdirect.repack_e4m3_unit(f0, device=device)
+    e1 = rdna_regdirect.repack_e4m3_unit(f1, device=device)
+    for m in (0, 1, 5, 19):
+        x = x_full[:m].contiguous()
+        got_t1 = mod_fp8_t1.apply(x)
+        got_t2 = mod_fp8_t2.apply(x)
+        if m == 0:
+            assert got_t1.shape == (0, 128) and got_t2.shape == (0, 128)
+        else:
+            xq, a_s = rdna_quant.fp8_per_token_dynamic(x)
+            want_t1 = torch.cat([
+                rdna_regdirect.forward(e0.wire, e0.tables, e0.scales, xq, a_s),
+                rdna_regdirect.forward(e1.wire, e1.tables, e1.scales, xq, a_s),
+            ], dim=1)
+            assert torch.equal(got_t1, want_t1)
+            xh, sh, xl, sl = rdna_quant.e4m3_per_row_unfloored_t2(x)
+            want_t2 = torch.cat([
+                rdna_regdirect.forward(e0.wire, e0.tables, e0.scales, xh, sh, x_lo=xl, a_scale_lo=sl),
+                rdna_regdirect.forward(e1.wire, e1.tables, e1.scales, xh, sh, x_lo=xl, a_scale_lo=sl),
+            ], dim=1)
+            assert torch.equal(got_t2, want_t2)
+
+    # 3. W4A4 (TESSERA_NVFP4) T1 multi-role fused module via rdna_quant + rdna_regdirect_a4
+    a0 = _make_lut_unit(64, 64, rates=rates, row_offset=64, global_scale=0.5, seed=71, device=device)
+    a1 = _make_lut_unit(64, 64, rates=rates, row_offset=0, global_scale=0.75, seed=72, device=device)
+    mod_a4 = rd.prepare_rdna_dense_module([("q", a0), ("k", a1)], family="e2m1", device=device, input_global=1.25)
+    assert mod_a4.launch_pair == RDNA_DENSE_A4_PAIR
+    w0 = rdna_regdirect_a4.repack_a4_unit(a0, device=device)
+    w1 = rdna_regdirect_a4.repack_a4_unit(a1, device=device)
+    for m in (0, 1, 5, 19):
+        x = x_full[:m].contiguous()
+        got_a4 = mod_a4.apply(x)
+        if m == 0:
+            assert got_a4.shape == (0, 128)
+        else:
+            ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x, 1.25)
+            want_a4 = torch.cat([
+                rdna_regdirect_a4.dense(w0, ac, asc, input_global=1.25),
+                rdna_regdirect_a4.dense(w1, ac, asc, input_global=1.25),
+            ], dim=1)
+            assert torch.equal(got_a4, want_a4)
+
+
+def test_live_rdna_routed_moe_all_families_match_reference():
+    _live_rdna()
+    from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+    from tessera.rdna_regdirect_launch import (
+        RDNA_ROUTED_A4_PAIR, RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
+    )
+    from tessera.serving import rdna_dispatch as rd
+
+    device = torch.device("cuda:0")
+    gen = torch.Generator().manual_seed(404)
+    experts = 3
+    rates_gu = [(3,) * 16 + (5,) * 16 + (4,) * 16 + (2,) * 16 for _ in range(experts)]
+    rates_dn = [(4,) * 16 + (3,) * 16 + (5,) * 16 + (2,) * 16 for _ in range(experts)]
+    x_full = torch.randn((8, 64), generator=gen, dtype=torch.bfloat16).to(device).contiguous()
+    shared_full = torch.randn((8, 64), generator=gen, dtype=torch.bfloat16).to(device).contiguous()
+    ids_k2 = torch.tensor([[0, 2], [1, 0], [2, 1], [0, 1], [2, 0], [1, 2], [0, 2], [1, 0]],
+                          dtype=torch.int32, device=device)
+    rw_k2 = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.8, 0.2],
+                          [0.25, 0.75], [0.9, 0.1], [0.3, 0.7], [0.55, 0.45]],
+                         dtype=torch.float32, device=device)
+    ids_k1 = ids_k2[:, :1].contiguous()
+    rw_k1 = rw_k2[:, :1].contiguous()
+    limit = 2.5
+
+    for family, two_term, expected_pair, gs_kw in (
+        ("value", False, RDNA_ROUTED_BF16_PAIR, {}),
+        ("e4m3", False, RDNA_ROUTED_FP8_PAIR, {}),
+        ("e4m3", True, RDNA_ROUTED_FP8_T2_PAIR, {}),
+        ("e2m1", False, RDNA_ROUTED_A4_PAIR, {"gs13": 1.25, "gs2": 0.75}),
+    ):
+        bundles, _, _, _ = _make_packed_moe_bundles(
+            family, experts=experts, hidden=64, inter=64,
+            rates_gu=rates_gu, rates_dn=rates_dn, row_offset=64, device=device,
+        )
+        owner = rd.prepare_rdna_moe_from_packed(bundles, two_term=two_term, **gs_kw)
+        assert owner.launch_pair == expected_pair
+        assert owner.resident_bytes() > 0
+
+        # Empty batch returns [0, hidden] cleanly without launching.
+        assert owner(x_full[:0], ids_k2[:0], rw_k2[:0], swiglu_limit=limit).shape == (0, 64)
+
+        for on_input, ids, rw in ((False, ids_k2, rw_k2), (True, ids_k1, rw_k1)):
+            for m in (1, 8):
+                x = x_full[:m].contiguous()
+                sh = shared_full[:m].contiguous()
+                got = owner(x, ids[:m], rw[:m], shared=sh,
+                            apply_router_weight_on_input=on_input, swiglu_limit=limit)
+                x_in = (x * rw[:m].reshape(-1, 1).to(x.dtype)).contiguous() if on_input else x
+                if family == "value":
+                    rt = rdna_regdirect_bf16.route(ids[:m], rw[:m], experts)
+                    h = rdna_regdirect_bf16.routed_gate_up(x_in, owner.w13, rt, limit=limit)
+                    r = rdna_regdirect_bf16.routed_down(h, owner.w2, rt, sorted_input=True,
+                                                        mul_weight=not on_input)
+                    want = rdna_regdirect_bf16.token_sum(r, ids.shape[1], shared=sh)
+                elif family == "e4m3" and not two_term:
+                    rt = rdna_regdirect.route(ids[:m], rw[:m], experts)
+                    xq, a1 = rdna_quant.fp8_per_token_dynamic(x_in)
+                    h = rdna_regdirect.forward(owner.w13.wire, owner.w13.tables, owner.w13.scales,
+                                               xq, a1, routing=rt, a_row_mode=0, mul_weight=False, limit=limit)
+                    hq, a2 = rdna_quant.fp8_per_token_dynamic(h)
+                    r = rdna_regdirect.forward(owner.w2.wire, owner.w2.tables, owner.w2.scales,
+                                               hq, a2, routing=rt, a_row_mode=1, mul_weight=not on_input)
+                    want = rdna_regdirect.token_sum(r, ids.shape[1], shared=sh)
+                elif family == "e4m3":
+                    rt = rdna_regdirect.route(ids[:m], rw[:m], experts)
+                    xh, s1h, xl, s1l = rdna_quant.e4m3_per_row_unfloored_t2(x_in)
+                    h = rdna_regdirect.forward(owner.w13.wire, owner.w13.tables, owner.w13.scales,
+                                               xh, s1h, x_lo=xl, a_scale_lo=s1l,
+                                               routing=rt, a_row_mode=0, mul_weight=False, limit=limit)
+                    hh, s2h, hl, s2l = rdna_quant.e4m3_per_row_unfloored_t2(h)
+                    r = rdna_regdirect.forward(owner.w2.wire, owner.w2.tables, owner.w2.scales,
+                                               hh, s2h, x_lo=hl, a_scale_lo=s2l,
+                                               routing=rt, a_row_mode=1, mul_weight=not on_input)
+                    want = rdna_regdirect.token_sum(r, ids.shape[1], shared=sh)
+                else:
+                    rw_eff = torch.ones_like(rw[:m]) if on_input else rw[:m]
+                    rt = rdna_regdirect_a4.route(ids[:m], rw_eff, experts)
+                    ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x_in, 1.25)
+                    hc, hsc = rdna_regdirect_a4.routed_gate_up_quant(
+                        owner.w13, ac, asc, rt, input_global=1.25, output_global=0.75, limit=limit)
+                    want = rdna_regdirect_a4.routed_down_sum(
+                        owner.w2, hc, hsc, rt, input_global=0.75, shared=sh)
+                assert torch.equal(got, want), (family, two_term, on_input, m)

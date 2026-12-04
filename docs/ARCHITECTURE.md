@@ -1102,7 +1102,7 @@ For paired Split-K, each slice stores a `float2` per projection, route, and outp
 The reducer sums each term in the same balanced binary FP32 pairwise tree (`#1864`). The epilogue rounds the low-term product and the sum separately.
 It skips the low-term addition if both operands are finite and either operand is zero.
 
-The serving plugin has no entry for this kernel. Flux submits the CPU tests to BuildBuddy.
+`tessera.serving.rdna_dispatch` (over `rdna_target`, `rdna_window_dispatch`, and `rdna_a4_dispatch`) wires the RDNA register-direct kernels (`rdna_regdirect_bf16`, `rdna_regdirect`, `rdna_regdirect_a4`) and `rdna_quant` activation paths into the dense and routed serving routes (`native_window`, `bf16_route`, `fp8_route`, `moe_route`, `nvfp4_route`, `nvfp4_moe_route`) for probed `gfx1151` and `gfx1201` devices (ignoring `TESSERA_PLATFORM_TOKEN`) via eight functional custom ops with fake implementations (`tessera.rdna_regdirect_launch`). Contract `v79` publishes the four disjoint RDNA HIP libraries (`tessera_rdna_quant_`, `tessera_rdna_regdirect_e4m3_`, `tessera_rdna_regdirect_bf16_`, `tessera_rdna_regdirect_a4_`) in `ext.NATIVE_EXTENSIONS` and `runtime_contract.json["native_extensions"]` while keeping all eight launch pairs in `dispatch_spec.EXPERIMENTAL_LAUNCHES` and leaving `platforms`, `arithmetic_identities`, and `lane_eligibility.cells` unchanged until served ROCm censuses qualify them; `e4m3_operands.decoder_matches_platform` restricts RDNA decoders to `RDNA_REGDIRECT_PLATFORMS`. Unsupported targets, rates outside `1..8`, non-uniform 16-column groups, two-term W4A4, and `TESSERA_E4M3_DECODE_ONCE=1` / `TESSERA_ROUTED_PIECE_MAJOR=1` fail closed. Flux submits the CPU tests to BuildBuddy.
 `tests/csrc/check_rdna_regdirect.py` checks 50 single-term and DUMP kernels, 35 paired kernels, and eight Split-K reducers.
 Its device mode checks the output on the selected GPU.
 `tests/csrc/check_rdna_regdirect_two_term.py` checks paired output across tile widths, graph capture, and row placement.
@@ -1111,8 +1111,11 @@ It reports exact and bounded comparisons separately and uses the native two-term
 
 ## Standalone RDNA register-direct W4A4
 
-The entry points in `tessera.rdna_regdirect_a4` run standalone. The serving
-plugin has no registration for them. The module prepares `TESSERA_E2M1_K2` from one
+The entry points in `tessera.rdna_regdirect_a4` run both standalone and via
+`tessera.serving.rdna_dispatch` on probed `gfx1151`/`gfx1201` devices (dense and
+routed T1 W4A4; two-term W4A4 refuses on RDNA, and `runtime_contract.json` `v79`
+still keeps `TESSERA_E2M1_K2` unbacked at the platform gate until a served ROCm
+census qualifies it). The module prepares `TESSERA_E2M1_K2` from one
 `WindowLutUnit` or an expert-by-projection stack. Each original K=16 group
 has one rate in 1..8. Both projections of a gate/up expert use the same
 schedule. A stable sort moves complete groups. All 16 columns retain their

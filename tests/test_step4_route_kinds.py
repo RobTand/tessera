@@ -50,7 +50,8 @@ def test_mixed_dispatch_qualifies_each_kind_without_double_counting():
 def _all_launch_moe(family="TESSERA_FP8"):
     """One routed owner per admissible entry, repeated across two M groups."""
     from experiments.step4_route_qualification import MOE_LAUNCHES
-    pairs = MOE_LAUNCHES[family][1]
+    from tessera.e4m3_operands import decoder_matches_platform
+    pairs = tuple(p for p in MOE_LAUNCHES[family][1] if decoder_matches_platform(p[1], "sm_121"))
     dense = "model.layers.0.mlp.down_proj"
     names = [f"model.layers.{i + 3}.mlp.experts" for i in range(len(pairs))]
     expected = {family: {"count": 1 + len(names), "names": sorted([dense, *names]), "kinds": {
@@ -69,11 +70,12 @@ def _all_launch_moe(family="TESSERA_FP8"):
 
 def test_all_admissible_routed_launches_qualify_once_per_module():
     from experiments.step4_route_qualification import DENSE_LAUNCHES, MOE_LAUNCHES
+    from tessera.e4m3_operands import decoder_matches_platform
     expected, routes = _all_launch_moe()
     result = qualify_dispatch(routes, mode="resident", expected_modules=expected)
     moe = result["TESSERA_FP8"]["kinds"]["moe"]
     names = expected["TESSERA_FP8"]["kinds"]["moe"]["names"]
-    pairs = MOE_LAUNCHES["TESSERA_FP8"][1]
+    pairs = tuple(p for p in MOE_LAUNCHES["TESSERA_FP8"][1] if decoder_matches_platform(p[1], "sm_121"))
     assert moe["observed"]["modules"] == len(names)
     assert moe["observed"]["launches"] == 2 * len(names)
     assert moe["observed"]["module_names"] == names
@@ -85,7 +87,7 @@ def test_all_admissible_routed_launches_qualify_once_per_module():
     assert dense["observed"]["symbol"] == "tessera::window_gemm_dense"
     assert "symbol" not in dense["expected"]
     assert routes["platform"] == "sm_121"
-    expected_dense = set(DENSE_LAUNCHES["TESSERA_FP8"][1]) - {("tessera::window_gemm_dense", "native_window_gemm_f16")}
+    expected_dense = {p for p in DENSE_LAUNCHES["TESSERA_FP8"][1] if decoder_matches_platform(p[1], "sm_121")}
     assert {(e["symbol"], e["decoder"]) for e in dense["expected"]["launches"]} == expected_dense
 
 
