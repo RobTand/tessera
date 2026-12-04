@@ -870,6 +870,9 @@ def require_head_scheme(scheme: Mapping, target: str, *, families=HEAD_FAMILIES)
     structure = scheme.get("structure", STRUCTURE_DENSE)
     if structure != STRUCTURE_DENSE:
         raise ValueError(f"tessera target {target!r}: LM head structure {structure!r} must be {STRUCTURE_DENSE!r}")
+    padding = scheme.get("padding_rows", 0)
+    if type(padding) is not int or padding != 0:
+        raise ValueError(f"tessera target {target!r}: LM head padding_rows must be 0, got {padding!r}")
 
 
 def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False) -> dict:
@@ -1034,7 +1037,7 @@ def _declared_members(blob: bytes, declared: Mapping, target: str,
     ``wire_bytes`` check (dense side), the fused framing, and the role list
     comparison are one question asked before either reader touches a unit.
     """
-    from tessera import fused
+    from .. import fused
 
     if expect_bytes is not None and len(blob) != expect_bytes:
         raise ValueError(
@@ -1152,7 +1155,7 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
     and the expert compact adapters, exactly as ``_parse_container`` is for
     the materialising ones.
     """
-    from tessera.unit_codec import parse_compact_wire
+    from ..unit_codec import parse_compact_wire
 
     members = _declared_members(blob, declared, target, expect_bytes)
     out = []
@@ -1178,7 +1181,7 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
 
 
 def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
-                                  device="cuda") -> list:
+                                  device="cuda", *, lm_head: bool = False) -> list:
     """The compact twin of ``parse_tessera_blob_for_scheme``: a module's fused
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
@@ -1186,7 +1189,7 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     (It imports ``unit_artifact``, which imports torch, so it lives here as a
     function and the module stays torch-free at import.)
     """
-    declared = validate_tessera_scheme(scheme, target)
+    declared = validate_tessera_scheme(scheme, target, lm_head=lm_head)
     return _parse_compact_container(blob, declared, target, device,
                                     expect_bytes=declared["wire_bytes"])
 
