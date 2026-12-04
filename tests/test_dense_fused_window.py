@@ -1487,3 +1487,40 @@ def test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_f
     past = _roles_out([role], xq, a)
     _force_split(monkeypatch, s - 1)
     assert torch.equal(past, _roles_out([role], xq, a)), family
+
+
+@cuda
+@pytest.mark.parametrize("family", ["value", "e4m3mma"], indirect=True)
+def test_dense_l2_groups_match_cache_sized_row_batches(family, monkeypatch):
+    """Compare full launches with fit-path launches at the same split and width."""
+    k = 7168
+    t2 = family == "e4m3"
+    roles = [rf.prepare_dense_role(_role(family, rows=n, cols=k, seed=n, quantizer=None)[1], two_term=t2)
+             for n in ((132, 12) if t2 else (132,))]
+    lib = rf._ext(roles[0].library)
+    _force_split(monkeypatch, 2)
+    logical_rows = rf.BM_T2 if t2 else rf.BM
+    props = torch.cuda.get_device_properties(roles[0].words.device)
+    cache = props.L2_cache_size
+    weight_bytes = rf.BN * roles[0].tile_words * 4 // 512
+
+    def forward(x, scale):
+        if not t2:
+            return _fused(roles[0], x, None)
+        out = scale.new_empty((x.size(1), sum(r.rows for r in roles)), dtype=torch.bfloat16)
+        rf.dense_forward_roles_t2(roles, x, scale, out)
+        return out
+
+    for m in (512, 2048, 2080):
+        nsb = -(-m // logical_rows)
+        group = lib.dense_sb_group_size(m, logical_rows, k * 2, weight_bytes, cache)
+        if cache == 24 << 20:
+            assert group == (nsb if m == 512 else (27 if t2 else 13))
+        x = torch.randn((m, k), generator=torch.Generator().manual_seed(m)).bfloat16().cuda()
+        scale = None
+        if t2:
+            x, scale = rf.quantize_e4m3_two_term_packed(x, library=roles[0].library)
+        full = forward(x, scale)
+        pieces = [forward(part.contiguous(), scale[:, i:i + 512].contiguous() if t2 else None)
+                  for i, part in zip(range(0, m, 512), x.split(512, dim=-2))]
+        assert torch.equal(full.view(torch.int16), torch.cat(pieces).view(torch.int16))

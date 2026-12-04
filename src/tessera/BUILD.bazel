@@ -1358,6 +1358,7 @@ ts_py_library(
         "routed_fused.py",
     ],
     data = [
+        "serving/csrc/dense_schedule.cuh",
         "serving/csrc/routed_fused_window.cu",
         "serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -1701,6 +1702,7 @@ ts_py_library(
         "//experiments:results/glm53_r768_stub_base_tp2_eager_census.json",
         "//experiments:results/glm53_requal_v68_bf16_census.json",
         "//experiments:results/glm53_requal_v68_e2m1_census.json",
+        "serving/csrc/dense_schedule.cuh",
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",
@@ -1808,6 +1810,7 @@ ts_py_library(
     ],
     data = [
         "//:docs/measurements/2026-12-02-stock-nvfp4-t2-promotion.md",
+        "serving/csrc/dense_schedule.cuh",
         "serving/csrc/mhc_fused.cu",
         "serving/csrc/mla_prefill_mg.cu",
         "serving/csrc/multi_term_nvfp4.cu",

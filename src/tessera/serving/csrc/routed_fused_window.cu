@@ -78,7 +78,9 @@
 #include <cuda_fp4.h>
 #include <cfloat>
 #endif
+#include <atomic>
 #include <cstdint>
+#include "dense_schedule.cuh"
 #include <type_traits>
 #include <cmath>
 #include <limits>
@@ -858,6 +860,7 @@ struct Params {
     int inter;                     // I (mode 1: the up half's column offset)
     int rows_x;                    // DENSE: M, the rows of x (and of out)
     int k_split;                   // DENSE: S, the K-range splits per (n-block, superblock)
+    int dense_sb_group;            // DENSE: consecutive superblocks per group
     float* partial;                // DENSE && SPLIT: fp32 [S, M, N] raw accumulators
     // ---- appended (tessera#750 WP2): the E4M3 libraries' dense launch (MULTI)
     // takes a module's roles in one launch and reduces its K split in-kernel.
@@ -898,7 +901,7 @@ __device__ __forceinline__ float2 reduce_term_pair(const Params& p, long m, int 
 // rate's 16-byte alignment depends on the piece index in a way the piece-major
 // address (t64 * ncols + c) does not preserve, so the odd-rate copy path is
 // deliberately not ported.
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool PAIRED = false, bool T2 = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM = false, bool PAIRED = false, bool T2 = false, bool GROUPED = false>
 __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p) {
     static_assert(!T2 || (FP8 && MODE == 2 && DENSE), "term pairing requires dense FP8");
     constexpr int LOGICAL_BMT = T2 ? BMT / 2 : BMT;
@@ -986,18 +989,18 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 bar_arrive(BAR_FULL0 + (gc & 1), THREADS);
                 return;
             }
-            // item -> (expert, n-block, superblock); items of one expert are
-            // contiguous and ordered (n-block, superblock) so that neighbouring
-            // items read the same words.  DENSE: one expert, the superblocks
-            // of x in order, and a K-split index innermost so the S splits of
-            // one (n-block, superblock) run on neighbouring SMs.
+            // Routed items visit one expert at a time. Dense items keep the K split innermost.
             int e, nb, sb, pos0, mb, kc0, nkc, ks;
             if constexpr (DENSE) {
-                const int per_nb = dense_nsb * p.k_split;
-                nb = item / per_nb;
-                const int rem = item - nb * per_nb;
-                sb = rem / p.k_split;
-                ks = rem - sb * p.k_split;
+                if constexpr (GROUPED) {
+                    dense_grouped_item(item, p.n_blocks, dense_nsb, p.k_split, p.dense_sb_group, nb, sb, ks);
+                } else {
+                    const int per_nb = dense_nsb * p.k_split;
+                    nb = item / per_nb;
+                    const int rem = item - nb * per_nb;
+                    sb = rem / p.k_split;
+                    ks = rem - sb * p.k_split;
+                }
                 e = 0;
                 if constexpr (MULTI) {
                     // nb is the block in the launch's list: find its role
@@ -1065,7 +1068,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
             }
             // The expert's table(s): 32 KB each, asynchronously -- unless shared
             // memory already holds this expert's, which it does for every item
-            // after the first of one expert (always, in the dense case).  Safe
+            // after the first of one expert or dense role. Safe
             // because every producer passed the barrier above after its last
             // lookup of the previous item, and consumers never read the table.
             if (e != last_e) {
@@ -2053,6 +2056,19 @@ __global__ void token_sum_shared_kernel(const uint16_t* __restrict__ routed,
     *reinterpret_cast<uint4*>(out + t * width + c) = o;
 }
 
+int device_l2_bytes(int device) {
+    static std::atomic<int> cache[C10_COMPILE_TIME_MAX_GPUS]{};
+    static_assert(std::atomic<int>::is_always_lock_free);
+    if (device < 0 || device >= C10_COMPILE_TIME_MAX_GPUS) return 0;
+    int bytes = cache[device].load(std::memory_order_relaxed);
+    if (bytes == 0) {
+        C10_CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device));
+        bytes = bytes > 0 ? bytes : -1;
+        cache[device].store(bytes, std::memory_order_relaxed);
+    }
+    return bytes;
+}
+
 int max_dynamic_smem_bytes(int device) {
     int v = 0;
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
@@ -2068,11 +2084,17 @@ void opt_in_smem(int bytes) {
     });
 }
 
-template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false, bool T2 = false>
+template <bool FP8, int MODE, bool DENSE, bool SPLIT, int RL, bool TWO, int BMT, bool PM, bool PAIRED = false, bool T2 = false, bool GROUPED = false>
 void launch_variant(const Params& p, int grid, cudaStream_t stream) {
+    if constexpr (DENSE && !GROUPED) {
+        if (p.dense_sb_group < ceil_blocks(p.rows_x, T2 ? BMT / 2 : BMT)) {
+            launch_variant<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, true>(p, grid, stream);
+            return;
+        }
+    }
     const int smem = launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED);
-    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2>>(smem);
-    routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2><<<grid, THREADS, smem, stream>>>(p);
+    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED>>(smem);
+    routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED><<<grid, THREADS, smem, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -3794,6 +3816,9 @@ void dense_launch(
     p.item_off = nullptr;
     p.counter = counter.data_ptr<int32_t>();
     p.n_blocks = blocks_total;
+    constexpr int terms = T2 ? 2 : 1;
+    p.dense_sb_group = dense_sb_group_size(M, bm / terms, K * terms * x.element_size(),
+                                          BN * tile_words * sizeof(int32_t) / TILE_ROWS, device_l2_bytes(x.get_device()));
     p.top_k = 1;
     p.a_row_mode = 2;
     p.mul_weight = 0;
@@ -4153,6 +4178,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !TESSERA_ROUTED_FUSED_FP4
     m.def("routed_fused_forward", &routed_fused_forward);
     m.def("dense_forward", &dense_forward);
+    m.def("dense_sb_group_size", [](int rows, int logical_rows, int row_bytes, int weight_bytes, int l2_bytes) {
+        TORCH_CHECK(rows >= 0 && logical_rows > 0 && row_bytes > 0 && weight_bytes >= 0, "invalid dense schedule dimensions");
+        return dense_sb_group_size(rows, logical_rows, row_bytes, weight_bytes, l2_bytes);
+    });
 #if TESSERA_ROUTED_FUSED_FP8
     m.attr("BM_T2") = BM / 2;
     m.def("dense_forward_roles_t2", &dense_forward_roles_t2);

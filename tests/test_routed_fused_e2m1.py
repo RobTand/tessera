@@ -1117,6 +1117,8 @@ def test_shared_memory_opt_in_follows_the_device(tmp_path):
 
     source = (Path(fe.__file__).parent / "serving/csrc/routed_fused_window.cu").read_text()
     start = source.index("\n}", source.index("int max_dynamic_smem_bytes(")) + 2
+    ceil_start = source.index("constexpr int64_t ceil_blocks(")
+    ceil_blocks = source[ceil_start:source.index("\n}", ceil_start) + 2]
     variant = source[start:source.index("\n}", source.index("void launch_variant(", start)) + 2]
     start = source.index("template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>\nvoid launch_pair(")
     pair = source[start:source.index("\n}", start) + 2]
@@ -1128,7 +1130,7 @@ def test_shared_memory_opt_in_follows_the_device(tmp_path):
 int device = 0, calls[2] = {};
 namespace c10::cuda { int current_device() { return device; } int device_count() { return 2; } }
 using cudaStream_t = int;
-struct Params { int slot_words; };
+struct Params { int slot_words, rows_x, dense_sb_group; };
 constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 0;
 template <auto...> void routed_fused_kernel() {}
 template <auto...> void routed_fused_fp4_kernel() {}
@@ -1137,12 +1139,14 @@ int cudaFuncSetAttribute(void(*)(), int, int) { ++calls[device]; return 0; }
 #define C10_CUDA_KERNEL_LAUNCH_CHECK()
 int launch_smem_bytes(int, int, int, bool) { return 65536; }
 int smem_bytes(int, int) { return 65536; }
-""" + launchers + r"""
+""" + ceil_blocks + "\n" + launchers + r"""
 int main() {
     for (int d : {0, 1, 0, 1}) {
         device = d;
         launch_variant<false,0,false,false,4,false,64,false>({8}, 1, 0);
         launch_pair<0,false,false,4,false>({8}, 1, 0);
+        for (int group : {2, 1})
+            launch_variant<false,2,true,false,4,false,64,false>({8, 128, group}, 1, 0);
     }
     std::printf("%d %d", calls[0], calls[1]);
 }
@@ -1153,4 +1157,4 @@ int main() {
     subprocess.run([compiler, "-std=c++17", "-pthread", "-x", "c++", "-", "-o", str(binary)],
                    input=program, text=True, check=True)
     calls = subprocess.check_output([str(binary)], text=True)
-    assert calls == "2 2", f"expected both kernels to opt in once on each device, got {calls}"
+    assert calls == "4 4", f"expected all four kernels to opt in once on each device, got {calls}"

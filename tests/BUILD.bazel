@@ -743,6 +743,7 @@ ts_py_library(
         "piece_major_preparation_support.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
         "data/legacy/e4m3-1024-window-channel-256c.tessera",
@@ -855,6 +856,7 @@ ts_py_library(
         "routed_native_support.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -2840,6 +2842,7 @@ ts_py_library(
         "test_dense_prefill_cross_check_merge.py",
         "test_dense_prefill_native_closure.py",
         "test_dense_prepared_census.py",
+        "test_dense_schedule.py",
         "test_dev_mode_seal_check.py",
         "test_diagonals.py",
         "test_directory_read_census.py",
@@ -5698,6 +5701,38 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/telemetry",
+    ],
+)
+
+ts_py_test(
+    name = "test_dense_schedule",
+    path = "tests/test_dense_schedule.py",
+    library = ":test_dense_schedule_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_dense_schedule.bytes",
+    path = "tests/test_dense_schedule.py",
+    library = ":test_dense_schedule_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_dense_schedule_lib",
+    srcs = [
+        "test_dense_schedule.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
     ],
 )
 
@@ -11445,6 +11480,7 @@ ts_py_library(
         "test_dense_prefill_cross_check_merge.py",
         "test_dense_prefill_native_closure.py",
         "test_dense_prepared_census.py",
+        "test_dense_schedule.py",
         "test_dev_mode_seal_check.py",
         "test_diagonals.py",
         "test_directory_read_census.py",
@@ -17084,6 +17120,7 @@ ts_py_library(
         "test_piece_major_preparation.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -20483,6 +20520,7 @@ ts_py_library(
         "test_routed_fused_e2m1.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -21006,6 +21044,7 @@ ts_py_library(
         "test_routed_paired_k32.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -21044,6 +21083,7 @@ ts_py_library(
         "test_routed_terminal_barrier.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -21077,6 +21117,7 @@ ts_py_library(
         "test_routed_terminal_cuda.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],
@@ -26410,6 +26451,7 @@ ts_py_library(
     data = [
         "//experiments:configs/stageprev_793_expected.json",
         "//experiments:t8r_speed/ab_arms.sh",
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
         "//src/tessera:serving/csrc/routed_fused_window.cu",
         "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
     ],

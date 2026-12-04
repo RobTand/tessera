@@ -7443,6 +7443,13 @@ A missing feasible candidate leaves the comparison incomplete.
 The measurement encoder drains the window Viterbi cache after each serialized unit.
 This releases its traceback buffers without a different recipe or a new encoder default.
 
+The dense BF16 and E4M3 kernels keep the original item order when all activation bytes and one packed N-block fit in L2.
+One N-block uses `BN * tile_words * 4 / 512` bytes.
+Each superblock uses `A_sb` packed activation bytes across all its terms.
+When the operands exceed L2, each group contains `clamp(floor(L2 / (2 * A_sb)), 1, dense_nsb)` consecutive superblocks.
+Each group visits all N-blocks, then its superblocks within each N-block, with the K split innermost.
+The last group uses its actual superblock count.
+
 **The dense identity (contract v43).** A dense Linear is the E = 1, top-1,
 unweighted case of the routed lane, and since v43 the same kernel serves the
 q256 1024 dense and shared-expert window modules of both families through a
