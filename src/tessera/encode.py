@@ -2769,6 +2769,22 @@ def encode_unit(
     )[0]
 
 
+def _constant_stride_slice(listed: "list[int]") -> "slice | None":
+    """Return ``slice(start, stop, step)`` when ``listed`` is an ascending arithmetic progression."""
+    n = len(listed)
+    if n == 0:
+        return slice(0, 0)
+    if n == 1:
+        return slice(listed[0], listed[0] + 1)
+    step = listed[1] - listed[0]
+    if step <= 0:
+        return None
+    for i in range(2, n):
+        if listed[i] - listed[i - 1] != step:
+            return None
+    return slice(listed[0], listed[-1] + 1, step)
+
+
 def encode_units(
     weights: "Sequence[torch.Tensor]",
     forest: "AnchorForest | dict[int, AnchorForest]",
@@ -2881,8 +2897,46 @@ def encode_units(
                 "units' trellis calls in step"
             )
 
+    ldl_checked = False
+    if count > 1 and ldl_[0] is not None and weights[0].ndim == 2:
+        cols = weights[0].shape[1]
+        first_ldl = ldl_[0]
+        if (
+            ldl_block >= 1
+            and cols > 0
+            and cols % ldl_block == 0
+            and len(rates) == cols
+            and first_ldl.device.type in ("cpu", "cuda")
+            and first_ldl.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+            and first_ldl.layout == torch.strided
+            and first_ldl.is_contiguous()
+            and all(
+                l is not None
+                and l.layout == torch.strided
+                and l.is_contiguous()
+                and l.shape == (cols, cols)
+                and l.dtype == first_ldl.dtype
+                and l.device == first_ldl.device
+                for l in ldl_
+            )
+        ):
+            _m = cols // ldl_block
+            _diags = torch.stack([
+                torch.diagonal(
+                    l.reshape(_m, ldl_block, _m, ldl_block), dim1=0, dim2=2
+                )
+                for l in ldl_
+            ])
+            _eye = torch.eye(
+                ldl_block, dtype=first_ldl.dtype, device=first_ldl.device
+            ).view(1, ldl_block, ldl_block, 1)
+            ldl_checked = bool(torch.allclose(_diags, _eye.expand_as(_diags), atol=1e-5))
+
     nonfinite = (torch.zeros((), dtype=torch.bool, device=weights[0].device)
                  if BodyKind(body) is BodyKind.WINDOW else None)
+    deferred_sse: "list[torch.Tensor] | None" = (
+        [] if (count > 1 and _LUT_LANDING_SINK is None) else None
+    )
     steps = [
         _encode_unit_steps(
             weights[i], forest, rates, code,
@@ -2913,11 +2967,20 @@ def encode_units(
             refit_gauss_seidel=refit_gauss_seidel,
             refit_lut_exact=refit_lut_exact,
             refit_coupled_landing=refit_coupled_landing,
+            _ldl_checked=ldl_checked,
+            _deferred_sse=deferred_sse,
         )
         for i in range(count)
     ]
     try:
-        return _drive_in_step(steps, nonfinite)
+        results = _drive_in_step(steps, nonfinite)
+        if deferred_sse is not None:
+            sses = torch.stack(deferred_sse).tolist()
+            if any(s == -1 for s in sses):
+                raise NonFiniteWindowCost()
+            for unit, s in zip(results, sses):
+                unit.sse = float(s)
+        return results
     except GrammarError as error:
         # A refit can reject an invalid pass before the final SSE read.
         if not isinstance(error, NonFiniteWindowCost) and nonfinite is not None and bool(nonfinite):
@@ -2957,6 +3020,8 @@ def _encode_unit_steps(
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
     nonfinite: torch.Tensor | None = None,
+    _ldl_checked: bool = False,
+    _deferred_sse: "list[torch.Tensor] | None" = None,
 ):
     """``encode_unit``'s body as a generator: every trellis call is yielded.
 
@@ -3199,6 +3264,7 @@ def _encode_unit_steps(
     completion_bits = torch.zeros(steps, cols, dtype=torch.long, device=device)
     codes = torch.zeros(steps, cols, dtype=torch.long, device=device)
     vectors = grid_vector_table(grid, device)
+    vectors_1d = vectors.squeeze(1) if arity == 1 else None
     window_codes = window_vectors = window_index = None
     if body is BodyKind.WINDOW:
         # Under a CHANNEL plane the table models the Gaussian the rows were
@@ -3246,20 +3312,34 @@ def _encode_unit_steps(
     # the campaign's shapes was several hundred a unit (tessera#385).  The
     # indices are exactly what ``nonzero`` returned: ascending, one per
     # column whose rate is ``present`` inside the half-open range.  Columns
-    # that are one run -- every column of a uniform-rate schedule -- are a
+    # forming an ascending arithmetic progression -- uniform-rate runs (step 1)
+    # and half-integer Bresenham mixes such as E4M3@896 (step 2) -- are a
     # ``slice``: the same columns, read and written as a view, with no index
     # gather and no index scatter.
     column_index: dict = {}
 
-    def columns_of(lo: int, hi: int, present: int) -> "slice | torch.Tensor":
+    def columns_of(
+        lo: int, hi: int, present: int
+    ) -> "tuple[slice | torch.Tensor, slice | torch.Tensor | None, int]":
         key = (lo, hi, present)
         found = column_index.get(key)
         if found is None:
             listed = [i for i in range(lo, hi) if rates[i] == present]
-            if listed == list(range(listed[0], listed[-1] + 1)):
-                column_index[key] = slice(listed[0], listed[-1] + 1)
-                return column_index[key]
+            width = len(listed)
+            slc = _constant_stride_slice(listed)
+            if slc is not None:
+                l_start = slc.start - lo
+                l_stop = slc.stop - lo
+                l_step = slc.step
+                if l_start == 0 and l_stop == hi - lo and (l_step is None or l_step == 1):
+                    local = None
+                else:
+                    local = slice(l_start, l_stop, l_step)
+                found = (slc, local, width)
+                column_index[key] = found
+                return found
             picked = torch.tensor(listed, dtype=torch.long)
+            local_picked = picked - lo
             if device.type == "cuda":
                 # Through pinned memory, so the upload is enqueued and the
                 # host moves on.  A pageable host tensor copied to the device
@@ -3267,9 +3347,12 @@ def _encode_unit_steps(
                 # and this is called at every LDLQ block of every unit: with
                 # the Viterbi no longer waiting per chunk, that sync would be
                 # where the pass stalled instead.  Same indices either way.
-                found = picked.pin_memory().to(device, non_blocking=True)
+                g_idx = picked.pin_memory().to(device, non_blocking=True)
+                l_idx = local_picked.pin_memory().to(device, non_blocking=True)
             else:
-                found = picked.to(device)
+                g_idx = picked.to(device)
+                l_idx = local_picked.to(device)
+            found = (g_idx, l_idx, width)
             column_index[key] = found
         return found
 
@@ -3277,6 +3360,8 @@ def _encode_unit_steps(
         targets: torch.Tensor,
         weights: "torch.Tensor | None" = None,
         span_cols: "tuple[int, int] | None" = None,
+        local_targets: bool = False,
+        channel_weights_fn=None,
     ):
         # One Viterbi per rate: columns are independent, so a mixed-rate
         # schedule is a partition of columns and not a harder problem.
@@ -3293,6 +3378,21 @@ def _encode_unit_steps(
         # is not returned: the unit's ``sse`` is computed once at the end,
         # from the planes and codes the unit returns.
         lo, hi = (0, cols) if span_cols is None else span_cols
+
+        def slice_targets(which, local_which):
+            if local_targets:
+                if local_which is None:
+                    return targets if targets.is_contiguous() else targets.contiguous()
+                return targets[:, local_which].contiguous()
+            return targets[:, which].contiguous()
+
+        def slice_weights(which, width):
+            if channel_weights_fn is not None:
+                return channel_weights_fn(width)
+            if weights is None:
+                return None
+            return weights[:, which].contiguous()
+
         if body is BodyKind.WINDOW:
             # One table for every rate: a state indexes the same entry
             # whatever width the column's new bits have.
@@ -3307,19 +3407,20 @@ def _encode_unit_steps(
             # gathers now all precede the Viterbi calls and the scatters all
             # follow them; every tensor holds the values the one-rate-at-a-time
             # loop gave it.
-            present_cols = [(present, columns_of(lo, hi, present))
+            present_cols = [(present, *columns_of(lo, hi, present))
                             for present in sorted(set(rates[lo:hi]))]
             if not present_cols:
                 return
             states = yield tuple(
                 _TrellisCall(
-                    body=body, rate=present, targets=targets[:, which].contiguous(),
-                    weights=None if weights is None else weights[:, which].contiguous(),
+                    body=body, rate=present,
+                    targets=slice_targets(which, local_which),
+                    weights=slice_weights(which, width),
                     window_vectors=window_vectors, window_bits=window_bits,
                 )
-                for present, which in present_cols
+                for present, which, local_which, width in present_cols
             )
-            for (present, which), state in zip(present_cols, states):
+            for (present, which, _local, _width), state in zip(present_cols, states):
                 anchors[:, which] = state
                 body_bits[:, which] = (state & ((1 << present) - 1)).to(body_dtype)
                 codes[:, which] = window_index[state]
@@ -3328,9 +3429,9 @@ def _encode_unit_steps(
             picked = forests[present]
             depth = picked.cap - present
             level = depth if completion is None else min(completion, depth)
-            which = columns_of(lo, hi, present)
-            sub = targets[:, which].contiguous()
-            sub_w = None if weights is None else weights[:, which].contiguous()
+            which, local_which, width = columns_of(lo, hi, present)
+            sub = slice_targets(which, local_which)
+            sub_w = slice_weights(which, width)
             a, b = yield _TrellisCall(
                 body=body, rate=present, targets=sub, weights=sub_w,
                 forest=picked, code=code, level=level, span=span,
@@ -3569,20 +3670,21 @@ def _encode_unit_steps(
         # arithmetic stays well-formed while pricing an arm that is neither
         # block size.  (The reverse -- a coarser factor read at a finer block --
         # keeps the identity here and merely compensates less, so it passes.)
-        _m = cols // ldl_block
-        _diag = torch.diagonal(
-            ldl.reshape(_m, ldl_block, _m, ldl_block), dim1=0, dim2=2
-        ).permute(2, 0, 1)
-        if not torch.allclose(
-            _diag,
-            torch.eye(ldl_block, dtype=ldl.dtype, device=ldl.device).expand(_m, -1, -1),
-            atol=1e-5,
-        ):
-            raise GrammarError(
-                f"the LDL factor's {ldl_block}-column diagonal blocks are not the "
-                f"identity: it was not produced by block_ldl at block {ldl_block}. "
-                "Pass the ldl_block the factor was built with."
-            )
+        if not _ldl_checked:
+            _m = cols // ldl_block
+            _diag = torch.diagonal(
+                ldl.reshape(_m, ldl_block, _m, ldl_block), dim1=0, dim2=2
+            ).permute(2, 0, 1)
+            if not torch.allclose(
+                _diag,
+                torch.eye(ldl_block, dtype=ldl.dtype, device=ldl.device).expand(_m, -1, -1),
+                atol=1e-5,
+            ):
+                raise GrammarError(
+                    f"the LDL factor's {ldl_block}-column diagonal blocks are not the "
+                    f"identity: it was not produced by block_ldl at block {ldl_block}. "
+                    "Pass the ldl_block the factor was built with."
+                )
         # LDLQ used to refuse every plane but CHANNEL, on the reasoning that a
         # block plane's within-row column spans "would have to be scheduled
         # with the blocks".  They do not: the plane is read ONCE per pass,
@@ -3599,6 +3701,8 @@ def _encode_unit_steps(
             (max(stop - ldl_block, 0), stop) for stop in range(cols, 0, -ldl_block)
         ]
     ldlq_target = None
+    units = None
+    ldlq_base = work.float() if ldl is not None else None
     passes = max(scale_refit, 1)
     for p in range(passes):
         # The schedule (issue #75): inner refits minimise ``refit_metric``,
@@ -3607,46 +3711,84 @@ def _encode_unit_steps(
         last = scale_refit > 0 and p == passes - 1
         metric_now = (refit_metric_trailing if last and refit_metric_trailing is not None
                       else refit_metric)
-        scale = current_scale()
+        row_scale = None
         weights = None
-        if trellis_weighting == "scale":
-            # One weight per POSITION (a half is sixteen columns of one row,
-            # so every position of a trellis column has its own scale).
-            # Normalised to the column's loudest position so the fp32 path
-            # costs stay O(1); a per-column constant moves no argmin.
-            weights = (scale / scale.amax(dim=0, keepdim=True)) ** 2
+        channel_weights_fn = None
+        if scale_plane is ScalePlaneKind.CHANNEL:
+            row_scale = (channel_rows.float() * float(global_scale)).view(rows, 1)
+            scale = row_scale.expand(rows, cols)
+            if trellis_weighting == "scale":
+                # Every column of a CHANNEL plane shares one per-row scale, so
+                # the normalised weights depend only on row and width.
+                row_w = (row_scale / row_scale.amax(dim=0, keepdim=True)) ** 2
+                w_cache: dict = {}
+
+                def channel_weights_fn(w_cols: int, _rw=row_w, _cache=w_cache):
+                    cached = _cache.get(w_cols)
+                    if cached is None:
+                        cached = _rw.expand(rows, w_cols).contiguous()
+                        _cache[w_cols] = cached
+                    return cached
+        else:
+            scale = current_scale()
+            if trellis_weighting == "scale":
+                # One weight per POSITION (a half is sixteen columns of one row,
+                # so every position of a trellis column has its own scale).
+                # Normalised to the column's loudest position so the fp32 path
+                # costs stay O(1); a per-column constant moves no argmin.
+                weights = (scale / scale.amax(dim=0, keepdim=True)) ** 2
         # ``trellis_pass`` writes ``codes``/``anchors``/``body_bits`` from the
         # yielded Viterbi answers. The driver discards the trellis's cost;
         # the unit's ``sse`` is computed once at the end, from the planes and
         # codes the unit returns.
         if ldl is None:
-            targets = work / scale
-            yield from trellis_pass(targets, weights)
+            units = None
+            targets = work / (row_scale if row_scale is not None else scale)
+            yield from trellis_pass(
+                targets, weights, channel_weights_fn=channel_weights_fn,
+            )
         else:
             # LDLQ: quantise column blocks last to first, and push each
             # block's reconstruction residual into the blocks still to come.
-            base = work.float()
-            ldlq_target = base.clone()
-            recon = torch.zeros_like(base)
-            targets = torch.empty_like(base)
+            # Maintain ``residual`` incrementally in O(cols) per pass instead of
+            # recomputing ``base[:, stop:] - recon[:, stop:]`` on every block,
+            # and keep the decoded ``units`` directly for refit and final SSE.
+            residual = torch.empty_like(ldlq_base)
+            ldlq_target = ldlq_base.clone() if refit_reach_floor else None
+            units = torch.empty_like(ldlq_base)
             for start, stop in block_spans:
                 if stop < cols:
-                    residual = base[:, stop:] - recon[:, stop:]
-                    ldlq_target[:, start:stop] = (
-                        base[:, start:stop] + residual @ ldl_factor[stop:, start:stop]
+                    block_target = (
+                        ldlq_base[:, start:stop]
+                        + residual[:, stop:] @ ldl_factor[stop:, start:stop]
                     )
-                # Only this block's columns are read; scaling the whole matrix
-                # once per block would cost the pass a factor of cols/block.
-                targets[:, start:stop] = ldlq_target[:, start:stop] / scale[:, start:stop]
-                yield from trellis_pass(targets, weights, span_cols=(start, stop))
-                block_units = (
-                    vectors[codes[:, start:stop]].permute(0, 2, 1).reshape(rows, stop - start)
+                else:
+                    block_target = ldlq_base[:, start:stop]
+                if ldlq_target is not None:
+                    ldlq_target[:, start:stop] = block_target
+                block_scale = row_scale if row_scale is not None else scale[:, start:stop]
+                block_targets = block_target / block_scale
+                yield from trellis_pass(
+                    block_targets, weights, span_cols=(start, stop),
+                    local_targets=True, channel_weights_fn=channel_weights_fn,
                 )
-                recon[:, start:stop] = block_units * scale[:, start:stop]
-            del base, recon, targets
+                if arity == 1:
+                    block_units = vectors_1d[codes[:, start:stop]]
+                else:
+                    block_units = (
+                        vectors[codes[:, start:stop]].permute(0, 2, 1).reshape(rows, stop - start)
+                    )
+                units[:, start:stop] = block_units
+                if start > 0:
+                    residual[:, start:stop] = ldlq_base[:, start:stop] - block_units * block_scale
+            del residual
         if scale_refit == 0:
             break
-        units = vectors[codes].permute(0, 2, 1).reshape(rows, cols)
+        if units is None:
+            units = (
+                vectors_1d[codes] if arity == 1
+                else vectors[codes].permute(0, 2, 1).reshape(rows, cols)
+            )
         if scale_plane is ScalePlaneKind.CHANNEL:
             from .scale_channel import refit_channel_scale
 
@@ -3689,6 +3831,7 @@ def _encode_unit_steps(
             base_byte, refine, effective = _refit_scales(
                 work, units, group, half, base_byte, refine, effective
             )
+    del ldlq_base
     # The plane may have moved after the last pass, and release below may still
     # move codes.  ``sse`` is computed once, at the end, from the planes and
     # codes the unit actually returns.
@@ -3712,6 +3855,7 @@ def _encode_unit_steps(
         best = ((flat_t / flat_s).unsqueeze(1) - values.unsqueeze(0)) ** 2
         release_code = best.argmin(dim=1)
         codes.reshape(-1)[release_index] = release_code
+        units = None
 
     # ``sse``, and it means ONE thing: the unweighted squared error of this
     # unit's reconstruction against the weight it was built from, in the
@@ -3740,7 +3884,11 @@ def _encode_unit_steps(
     #
     # Diagnostic, not wire: no plane carries it, ``unit_artifact`` parses one
     # back as 0.0, and no artifact byte depends on it.
-    units = vectors[codes].permute(0, 2, 1).reshape(rows, cols)
+    if units is None:
+        units = (
+            vectors_1d[codes] if arity == 1
+            else vectors[codes].permute(0, 2, 1).reshape(rows, cols)
+        )
     error = work - units * scale
     if fitted is not None:
         error = undo_diagonals(error, fitted)
@@ -3748,9 +3896,13 @@ def _encode_unit_steps(
     if nonfinite is not None:
         # The first unit reads the whole batch flag with its nonnegative SSE.
         squared_error.masked_fill_(nonfinite, -1)
-    sse = float(squared_error)
-    if sse == -1:
-        raise NonFiniteWindowCost()
+    if _deferred_sse is not None:
+        _deferred_sse.append(squared_error)
+        sse = 0.0
+    else:
+        sse = float(squared_error)
+        if sse == -1:
+            raise NonFiniteWindowCost()
 
     if _LUT_LANDING_SINK is not None:
         # Debug-only, floats out, no byte in.  In a non-default landing mode
