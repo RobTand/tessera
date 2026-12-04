@@ -234,6 +234,22 @@ def test_an_explicit_digest_outside_the_default_repository_is_verified(repositor
     assert record["resolved_digest"] == requested.split("@", 1)[1]
 
 
+def test_registry_port_range_for_exact_images_and_tags():
+    from tessera.serving.contract import require_runtime_image
+
+    digest = "sha256:" + "f" * 64
+    for port in ("1", "65535", "5000"):
+        repo = f"registry:{port}/team/runtime"
+        assert require_runtime_image(f"{repo}@{digest}") == f"{repo}@{digest}"
+        assert parse_reference(repo + ":release") == (repo, "release", None)
+    for port in ("0", "65536", "9" * 5000):
+        repo = f"registry:{port}/team/runtime"
+        with pytest.raises(ValueError, match="exact digest reference"):
+            require_runtime_image(f"{repo}@{digest}")
+        tagged = repo + ":release"
+        assert parse_reference(tagged) == (tagged, None, None)
+
+
 @pytest.mark.parametrize("present", [False, True])
 def test_an_explicit_digest_cannot_borrow_another_images_stamp(present):
     requested = "example/runtime@sha256:" + "f" * 64
