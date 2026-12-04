@@ -974,6 +974,10 @@ so when the smaller tiles need multiple waves and the larger tiles fill at
 least one CTA per SM in one resident wave. Each lane stages its own FP16
 fragments and the CTA writes its output directly.
 The planner uses the SM count, kernel occupancy and route-item count to choose K parts.
+CUDA expert IDs build stable sorted routes and both tile tables on the current stream.
+The CUDA planner supports up to 512 experts and checks each ID before indexing the histogram.
+Tile buffers have fixed sizes for each input shape. Each graph replay updates their device counts.
+The projection reads those counts and selects the K split without a host copy.
 Dense RT = 4 gate/up widens single-term E4M3 input once into an FP16 scratch tensor.
 The widening kernel also clears the split arrival counters.
 The epilogue still applies the FP32 activation scale.
@@ -984,7 +988,7 @@ The four-rate kernel also uses this split schedule for widened dense E4M3.
 Dense split FP16 gate/up uses this schedule for every rate pair at RT = 1 and RT = 2.
 The planner uses the full-K kernel capacity to choose the part count.
 The four-rate kernel uses a widened table for RT = 4 FP16 down and paired E4M3 down.
-When each active expert has one route, FP16 gate/up can stage its permuted input row with its lookup table.
+When a CPU route table assigns one route per active expert, FP16 gate/up can stage its permuted input row with its lookup table.
 Each worker then processes tiles from one expert. Rows that exceed the shared memory limit use direct loads.
 At RT = 2, FP16 and down kernels prefetch one wire slot. Other kernels
 prefetch two slots. Routed down blocks widen the lookup table into FP16 shared memory.
