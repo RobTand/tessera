@@ -1338,3 +1338,49 @@ def test_hessian_v1_seal_header_has_a_single_owner():
                   "seqlen": 128, "source": "fixture"}
     assert capture_sha256_from_units(provenance, {"w": "ab" * 32}) == (
         "3e7fe0e4ca2c3d45fe7ffc386211dcf42127e673c5b13e1071e3f24f42e07a1f")
+
+
+def test_cached_dense_slice_identity_rejects_substitutions(tmp_path):
+    from tessera.serving.dense_ownership import Member
+
+    export, cached_unit = _exporter(), _api()
+    grid, rung = E4M3_GRID, 1024
+    parent = "gdn.qkv.weight"
+    weight = torch.randn(128, 128, generator=torch.Generator().manual_seed(2405)).bfloat16()
+    part = Member("q", parent, 0, 64)
+    key = parent + "[0:64]"
+    capture = tmp_path / "fit.pt"
+    torch.save({"H": {"gdn.qkv": torch.eye(128)}, "provenance": {
+        "text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 32}}, capture)
+    activation = export.ActivationSource.from_capture(capture, ldlq_sigma=-1)
+    inputs = cached_unit.encoding_input_identity(weight[:64], parent, grid, rung, activation=activation)
+    identify = cached_unit.dense_role_input_identity
+    identity = identify(inputs, part, 128, input_global_scale=None)
+    assert identity["unit"] == key and "input_global_scale" not in identity
+    assert identify(inputs, part, 64, input_global_scale=None) == inputs
+    for tensor in (parent, "gdn.z.weight"):
+        for offset in (0, 64):
+            key_part = Member("role", tensor, offset, 64)
+            assert cached_unit.dense_role_unit_key(key_part, 128) == f"{tensor}[{offset}:{offset + 64}]"
+    with pytest.raises(ValueError, match="unpadded"):
+        identify(inputs, Member("q", parent, 0, 65, padding_rows=1), 128, input_global_scale=None)
+    blob = export.encode_dense_role(weight[:64], parent, key, grid, rung,
+                                    activation=activation, device="cpu", verify=False)[0].blob
+    record = cached_unit.make_unit_record(blob, identity, filename="q.wire")
+    assert cached_unit.verify_cached_unit(blob, record, identity).blob == blob
+    for path, value in [(("dense_slice", k), v) for k, v in (
+            ("row_offset", 64), ("rows", 128), ("source_rows", 128), ("padding_rows", 1))] + [
+            (("recipe", "grid"), "BF16"), (("recipe", "q256"), 896),
+            (("source", "sha256"), "0" * 64), (("calibration", "hessian", "sha256"), "1" * 64)]:
+        changed = copy.deepcopy(record)
+        field = changed["identity"]
+        for name in path[:-1]:
+            field = field[name]
+        field[path[-1]] = value
+        with pytest.raises(ValueError, match=r"gdn\.qkv\.weight\[0:64\]"):
+            cached_unit.verify_cached_unit(blob, changed, identity)
+    other = export.encode_dense_role(weight[64:], parent, parent + "[64:128]", grid, rung,
+                                     activation=activation, device="cpu", verify=False)[0].blob
+    with pytest.raises(ValueError, match="wire unit_id"):
+        cached_unit.verify_cached_unit(other, dict(record, blob_bytes=len(other),
+                                       blob_sha256=hashlib.sha256(other).hexdigest()), identity)

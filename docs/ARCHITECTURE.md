@@ -6971,10 +6971,15 @@ missing selected rung, including an interpolated rate with no measured blob,
 refuses; this intake has no encode fallback. `--cached-units MANIFEST` uses
 that same bundle and verifier for the complete planned dense-plus-expert roster.
 It frames each verified dense original into its declared fused role and records
-its original blob SHA. Dense row-sliced modules refuse because a whole original
-unit cannot stand for a different source slice. The two cache flags are mutually
-exclusive; the expert-only flag preserves its prior scope. The cache mode requires a fresh output
-directory and records each accepted blob's SHA in the export manifest.
+its original blob SHA.
+Whole dense units keep their original keys and receipts.
+Each row slice uses `tensor.weight[start:stop]` as its cache key and wire unit ID.
+The start row is inclusive and the stop row is exclusive.
+The slice receipt binds the parent tensor, row counts, offset, sliced weight, parent Hessian, grid, and rung.
+A static activation contract also binds the served module's fp32 input scale.
+Scale-free slices omit this field.
+The exporter refuses padded source roles and requires a fresh output directory.
+The two cache flags are mutually exclusive.
 The paired `--cached-producer-package PATH` and
 `--cached-producer-source-sha256 SHA` option is available only with one of
 these cache modes. It derives `expected_identity` from the original producer

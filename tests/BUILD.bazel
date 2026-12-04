@@ -3489,6 +3489,8 @@ ts_py_library(
         "//src/tessera:historical_producer",
         "//src/tessera:manifest",
         "//src/tessera:moe_execution",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving_parts",
         "//src/tessera:unit_codec",
         ":cached_producer_support",
@@ -7520,6 +7522,10 @@ ts_py_test(
     name = "test_export_serving",
     path = "tests/test_export_serving.py",
     library = ":test_export_serving_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7535,6 +7541,10 @@ ts_py_test(
     name = "test_export_serving.bytes",
     path = "tests/test_export_serving.py",
     library = ":test_export_serving_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -7663,14 +7673,18 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:_dev/suite_source",
+        "//src/tessera:cached_unit",
         "//src/tessera:encoder_identity",
         "//src/tessera:exact",
         "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:metadata",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving_parts",
         "//src/tessera:source_profiles",
         ":export_serving_support",
+        ":reuse_authority_fixture",
         ":serving_parts_support",
     ],
 )

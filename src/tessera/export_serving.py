@@ -164,7 +164,8 @@ from tessera.stock import (  # noqa: E402
     FP8_INPUTS, FP8_WEIGHTS, NVFP4_INPUTS, NVFP4_WEIGHTS,
     require_stock_linears, stock_quantization_config, stock_targets)
 from tessera import producer_authority as producer_authority_option  # noqa: E402
-from tessera.cached_unit import CachedUnitIdentity, HESSIAN_IDENTITY_MODES  # noqa: E402
+from tessera.cached_unit import (CachedUnitIdentity, HESSIAN_IDENTITY_MODES, dense_cache_key,
+                                dense_role_input_identity, dense_role_name, dense_role_unit_key)
 from tessera.alphabet import (  # noqa: E402
     BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid)
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
@@ -2399,16 +2400,6 @@ def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, v
         channel_sigma=recipe.channel_sigma, verify=verify, **extra)
 
 
-def dense_role_name(part, source_rows):
-    if part.row_offset == 0 and part.source_rows == source_rows:
-        return part.tensor
-    return dense_cache_key(part)
-
-
-def dense_cache_key(part):
-    return f"{part.tensor}[{part.row_offset}:{part.row_offset + part.source_rows}]"
-
-
 def sync_directory(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -3347,10 +3338,7 @@ def _main(resources):
         padded = sorted(module for module, parts in partitions.items() if any(p.padding_rows for p in parts))
         if padded:
             raise SystemExit(f"--cached-units cannot adopt unpadded NoPE source wires: {padded}")
-        if sliced_modules:
-            raise SystemExit("--cached-units requires whole dense source tensors; "
-                             f"row-sliced modules cannot reuse whole original wires: {sliced_modules}")
-        cache_unit_names.update(ActivationSource.unit_name(part.tensor)
+        cache_unit_names.update(dense_role_unit_key(part, plan[part.tensor][2])
                                 for parts in partitions.values() for part in parts)
     cache_path = args.cached_units or args.cached_expert_units
     cache_scope = "cached_units" if args.cached_units is not None else "cached_expert_units"
@@ -3364,6 +3352,14 @@ def _main(resources):
                       if not requires_input_global_scale(spec["activation_contract"]) for unit in spec["units"])
     omitted_scales = {name + ".input_global_scale" for name in scale_free}
     input_scales, input_scales_sha256 = read_input_scales(args.input_scales, omitted=omitted_scales)
+    slice_scales = {}
+    if args.cached_units and sliced_modules:
+        # A partition still checks the bound policy against the complete bundle.
+        shared = validate_nvfp4_dense_input_scales(
+            {m: modules[m] for m in sliced_modules}, plan, input_scales, args.input_scales, operators=operators)
+        slice_scales = {dense_role_unit_key(p, plan[p.tensor][2]): shared.get(m)
+                        for m in sliced_modules for p in partitions[m]
+                        if dense_role_name(p, plan[p.tensor][2]) != p.tensor}
     partition_record = None
     source_digest_cache = None
     if args.source_digest_cache is not None:
@@ -3569,7 +3565,7 @@ def _main(resources):
 
     # Check the donor values from the same snapshot as the partition digest.
     if cached_units is not None:
-        cached_units.require_served_scales(input_scales, omitted=omitted_scales)
+        cached_units.require_served_scales(input_scales, omitted=omitted_scales, slice_scales=slice_scales)
     if priced_inputs is not None:
         priced_inputs.require(activation, input_scales, omitted=omitted_scales)
     routed_input_scales = validate_nvfp4_routed_input_scales(
@@ -3911,7 +3907,11 @@ def _main(resources):
                         cached_blob, cache_record = dense_cache.read(expected["unit"])
                         producer = None
                     else:
-                        expected = cached_identity(weight, member, None, member_grid, q256)
+                        key = dense_role_unit_key(part, source_rows)
+                        derive = cached_identity.for_unit(key) if cached_units.producer_packages else cached_identity
+                        expected = dense_role_input_identity(
+                            derive(weight, member, None, member_grid, q256), part, source_rows,
+                            input_global_scale=dense_input_scales.get(module))
                         cached_blob, cache_record = cached_units.read(expected["unit"])
                         producer = (cached_identity.producer_for(expected["unit"])
                                     if cached_units.producer_packages else historical_producer)
