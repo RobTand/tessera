@@ -262,39 +262,57 @@ def pack_body(
     device = values.device
     top = int(table.max()) if rows * cols else 0
     uniform = not rows * cols or top == int(table.min())
-    if not uniform:
-        position = torch.arange(rows, device=device) % span
-        width = torch.from_numpy(table).to(device)[:, position].T  # (rows, cols)
-    if values.numel():
-        bound = (
-            1 << top if uniform
-            else torch.bitwise_left_shift(torch.ones((), dtype=torch.int64, device=device), width)
+    ones = torch.ones((), dtype=torch.int64, device=device)
+    bad = None
+    if values.numel() and span == 1:
+        # One width per column: the range check is a per-column min and max
+        # against one bound per column, not a plane-sized table.
+        bound = torch.bitwise_left_shift(ones, torch.from_numpy(table[:, 0]).to(device))
+        bad = (values.amin(0) < 0) | (values.amax(0) >= bound)
+    elif values.numel():
+        width = torch.from_numpy(table).to(device)[:, torch.arange(rows, device=device) % span].T
+        bad = ((values < 0) | (values >= torch.bitwise_left_shift(ones, width))).any(dim=0)
+    if bad is not None and bool(bad.any()):
+        j = int(bad.nonzero()[0])
+        column = values[:, j]
+        raise GrammarError(
+            f"value out of range for a {int(table[j].min())}-bit field "
+            f"in column {j}: [{int(column.min())}, {int(column.max())}]"
         )
-        bad = (values < 0) | (values >= bound)
-        if bool(bad.any()):
-            j = int(bad.any(dim=0).nonzero()[0])
-            column = values[:, j]
-            raise GrammarError(
-                f"value out of range for a {int(table[j].min())}-bit field "
-                f"in column {j}: [{int(column.min())}, {int(column.max())}]"
-            )
     if top == 0:
         return b""
     plane = values.to(torch.uint8 if top <= 8 else torch.int16 if top <= 15 else torch.int64).T.contiguous()
-    cube = torch.empty((cols, rows, top), dtype=torch.uint8, device=device)
-    for i in range(top):
-        cube[:, :, i] = (plane >> (top - 1 - i)) & 1
     if uniform:
-        bits = cube.reshape(-1)
+        bits = _bit_cube(plane, top).reshape(-1)
+    elif span == 1:
+        # Column-major with one width per column, so the stream is each
+        # column's ``rows * width`` bits one after another: expand the columns
+        # of each width together, then lay the column blocks end to end.
+        blocks = [None] * cols
+        for w in sorted(set(table[:, 0].tolist()) - {0}):
+            members = np.nonzero(table[:, 0] == w)[0]
+            cube = _bit_cube(plane[torch.from_numpy(members).to(device)], w)
+            for slot, j in enumerate(members.tolist()):
+                blocks[j] = cube[slot].reshape(-1)
+        bits = torch.cat([block for block in blocks if block is not None])
     else:
         keep = torch.arange(top, device=device)[None, None, :] >= (top - width.T)[:, :, None]
-        bits = cube[keep]  # the stream, one element per bit
+        bits = _bit_cube(plane, top)[keep]  # the stream, one element per bit
     pad = (-bits.numel()) % 8
     if pad:
         bits = torch.cat([bits, bits.new_zeros(pad)])
     weight = torch.tensor([128, 64, 32, 16, 8, 4, 2, 1], dtype=torch.uint8, device=device)
     packed = (bits.view(-1, 8) * weight).sum(dim=1, dtype=torch.uint8)
     return packed.cpu().numpy().tobytes()
+
+
+def _bit_cube(plane: torch.Tensor, width: int) -> torch.Tensor:
+    """``plane``'s values as ``width`` bits each, most significant first, one
+    byte per bit: shape ``(*plane.shape, width)``."""
+    cube = torch.empty((*plane.shape, width), dtype=torch.uint8, device=plane.device)
+    for i in range(width):
+        cube[..., i] = (plane >> (width - 1 - i)) & 1
+    return cube
 
 
 def _field_table(rates: "tuple[int, ...]", span: int) -> np.ndarray:

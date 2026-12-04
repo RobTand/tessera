@@ -121,6 +121,18 @@ def test_pack_body_builds_no_stream_wider_than_one_word_per_position(rates):
     assert watch.widest <= 8 * rows * cols, watch.widest
 
 
+def test_a_mixed_rate_plane_is_laid_out_without_a_width_table():
+    rates = (3, 4) * 8
+    rows = 64
+    body = _body(rows, rates, 1, seed=11)
+    with _Widest() as watch:
+        blob = pack_body(body, rates)
+    assert blob == _by_column(body, rates, 1)
+    # One byte per bit of the widest rate is the most any step needs; the
+    # ``(rows, cols)`` int64 width table was eight bytes per position.
+    assert watch.widest <= 4 * rows * len(rates), watch.widest
+
+
 def test_pack_body_still_refuses_what_it_always_refused():
     body = torch.tensor([[0, 16], [1, 2]])
     with pytest.raises(GrammarError, match=r"value out of range for a 4-bit field in column 1: \[2, 16\]"):
