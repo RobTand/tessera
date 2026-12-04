@@ -36,7 +36,7 @@ from math import gcd
 
 import torch
 
-from .encode import EncodedUnit
+from ._encode_tables import EncodedUnit
 from .errors import GrammarError
 from .grammar import superblock_count
 from .manifest import BodyKind, Manifest, RotationState, ScalePlaneKind, scale_block_columns

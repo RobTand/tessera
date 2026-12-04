@@ -422,6 +422,32 @@ def test_every_declared_extension_is_actually_loadable_from_serving():
             f"{library['filename_glob']} is published and no reachable code loads it")
 
 
+def test_serving_does_not_reach_encoder_modules():
+    """Serving routes must not pull producer-only encoder modules into their import closure.
+
+    Shared value tables and ``EncodedUnit`` live in ``tessera._encode_tables`` so
+    producer-only native kernels (such as fused Viterbi or LUT elimination) stay
+    outside ``tessera.serving`` and never require serving-contract entries.
+    """
+    seen: set[str] = set()
+    queue = list(_serving_modules())
+    while queue:
+        module = queue.pop()
+        if module in seen:
+            continue
+        seen.add(module)
+        path = _module_path(module, SRC)
+        if path is None:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        queue.extend(_imports(tree, module) - seen)
+    forbidden = {"tessera.encode", "tessera.window_viterbi", "tessera.lut_fused", "tessera.tcq_fused"}
+    reached = sorted(seen & forbidden)
+    assert not reached, (
+        f"tessera.serving transitively imports producer-only module(s) {reached}; "
+        "move shared schema/table helpers into tessera._encode_tables instead")
+
+
 # --- the scanner itself has teeth ---------------------------------------------
 
 def test_the_scanner_finds_an_undeclared_loader_through_an_import(tmp_path):
