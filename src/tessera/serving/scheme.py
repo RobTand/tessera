@@ -85,7 +85,7 @@ from .dispatch_spec import (
     TESSERA_FP8, TESSERA_MODE_ENV, TESSERA_NVFP4, TESSERA_SCHEME_KEY,
     WINDOW_GEMM_SYMBOL, WINDOW_GEMV_SYMBOL, WINDOW_MOE_COMPACT_SYMBOL, _BODIES, _REQUIRED,
     e2m1_expert_rate_reason, e2m1_shape_reason, eager_regime_problem, experimental_launch_pairs,
-    launch_pairs, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
+    launch_pairs, mainloop_column_reason, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
     regime_of_m, route_launches, routed_class_launch_pair,
 )
 from ..structure import STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB, VOCAB_OWNER
@@ -754,10 +754,10 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
     rows = _as_int(group, "rows", target)
     columns = _as_int(group, "columns", target)
     embedding = group.get("structure") == STRUCTURE_EMBEDDING and experts is None
-    if not embedding and family != TESSERA_NVFP4 and columns % route["columns_multiple"]:
-        raise ValueError(
-            f"tessera target {target!r}: the {family} mainloop needs "
-            f"K % {route['columns_multiple']} == 0, got {columns}")
+    if not embedding and family != TESSERA_NVFP4:
+        reason = mainloop_column_reason(family, columns)
+        if reason is not None:
+            raise ValueError(f"tessera target {target!r}: {reason}")
     wire = _as_int(group, byte_field, target)
     roles = group.get("roles")
     if (not isinstance(roles, (list, tuple)) or not roles
