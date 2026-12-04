@@ -162,6 +162,12 @@ def _mint_rdna_a4_contract(
 ):
     """Build a self-contained serving contract with a synthetic RDNA A4 cell and receipts."""
     payload = copy.deepcopy(contract_module.load_serving_contract())
+    # Packaged arithmetic cells cite receipts this temporary tree does not hold.
+    payload["lane_eligibility"]["cells"] = [
+        c for c in payload["lane_eligibility"]["cells"] if "arithmetic" not in c["evidence"]]
+    for key, entry in payload["lane_eligibility"]["platforms"].items():
+        if not any(c["platform"] == key for c in payload["lane_eligibility"]["cells"]):
+            entry["serve_image"] = None
     platform = payload["lane_eligibility"]["platforms"][arch]
     image = f"example.invalid/rocm-{arch}@sha256:" + ("7" if arch == "gfx1201" else "8") * 64
     activation = "e2m1_group16_ue4m3_dynamic_t2" if t2_only else "e2m1_group16_ue4m3_static"
@@ -469,7 +475,9 @@ def test_derive_model_bound_per_instruction_and_cancellation_envelopes():
 def test_serving_contract_v78_platform_arithmetic_identities():
     packaged = contract_module.load_serving_contract()
     assert packaged["contract_version"] >= 78
-    assert all(contract_module.cell_arithmetic_identity(c) is None for c in packaged["lane_eligibility"]["cells"])
+    # sm_121 cells predate per-platform identities; every other cell must name one (v82, #2422).
+    for c in packaged["lane_eligibility"]["cells"]:
+        assert (contract_module.cell_arithmetic_identity(c) is None) == (c["platform"] == "sm_121"), c["id"]
     assert contract_module.platform_arithmetic_identities("TESSERA_E2M1_K2", "sm_121", packaged) == (
         NVIDIA_SM121_MXF4NVF4,
     )
@@ -479,7 +487,9 @@ def test_serving_contract_v78_platform_arithmetic_identities():
     assert contract_module.platform_arithmetic_identities("TESSERA_BF16_K1", "gfx1151", packaged) == (
         GFX1151_WMMA_BF16,
     )
-    assert contract_module.platform_arithmetic_identities("TESSERA_E2M1_K2", "gfx1201", packaged) == ()
+    assert contract_module.platform_arithmetic_identities("TESSERA_E2M1_K2", "gfx1201", packaged) == (
+        GFX1201_WMMA_FOLDED_F16,
+    )
     assert contract_module.platform_arithmetic_identities("TESSERA_E2M1_K2", "gfx1151", packaged) == ()
     assert contract_module.platform_arithmetic_identities("TESSERA_E2M1_K2", "sm_90", packaged) == ()
     with pytest.raises(KeyError):
@@ -491,7 +501,7 @@ def test_serving_contract_v78_platform_arithmetic_identities():
         ("gfx1151", "TESSERA_BF16_K1", [GFX1201_WMMA_BF16], "arithmetic_identities"),
         ("gfx1201", "TESSERA_BF16_K1", [GFX1201_WMMA_FOLDED_F16], "arithmetic_identities"),
         ("gfx1201", "TESSERA_BF16_K1", [GFX1201_WMMA_BF16, GFX1201_WMMA_BF16], "arithmetic_identities"),
-        ("gfx1201", "TESSERA_E2M1_K2", [GFX1201_WMMA_FOLDED_F16], "unbacked"),
+        ("gfx1151", "TESSERA_E2M1_K2", [GFX1151_WMMA_FOLDED_F16], "unbacked"),
     ):
         broken = copy.deepcopy(packaged)
         broken["lane_eligibility"]["platforms"][platform]["arithmetic_identities"][family] = value

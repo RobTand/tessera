@@ -663,7 +663,10 @@ def test_historical_decode_cells_cite_the_graph_gap(contract):
     """Keep the graph gap on historical decode cells and the eager scope on all cells."""
     for cell in contract["lane_eligibility"]["cells"]:
         assert cell["runtime"]["execution_modes"] == ["eager"], cell["id"]
-        if cell["regime"] == "decode" and not cell["runtime"].get("exact_image_only"):
+        if cell["regime"] == "decode" and cell["platform"] != "sm_121":
+            assert cell["evidence"]["grade"] == "route_only", cell["id"]
+            assert cell["evidence"]["kl"] == [], cell["id"]
+        elif cell["regime"] == "decode" and not cell["runtime"].get("exact_image_only"):
             assert cell["evidence"]["grade"] == "route_only", cell["id"]
             assert [entry["kind"] for entry in cell["evidence"]["kl"]] == [
                 "graph_equality"], cell["id"]
@@ -1001,6 +1004,12 @@ def test_arithmetic_receipt_gate(contract, tmp_path, case):
     import hashlib
     from tessera.serving import contract as reader
     payload = copy.deepcopy(contract)
+    # Packaged arithmetic cells cite receipts this temporary tree does not hold.
+    payload["lane_eligibility"]["cells"] = [
+        c for c in payload["lane_eligibility"]["cells"] if "arithmetic" not in c["evidence"]]
+    for key, entry in payload["lane_eligibility"]["platforms"].items():
+        if not any(c["platform"] == key for c in payload["lane_eligibility"]["cells"]):
+            entry["serve_image"] = None
     cell = next(c for c in payload["lane_eligibility"]["cells"]
                 if c["family"] == "TESSERA_E4M3_K1" and (c["structure"] == "routed_moe" if case.startswith("routed") else len(c["rungs_q256"]) > 15))
     if case == "census":

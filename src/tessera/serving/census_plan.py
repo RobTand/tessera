@@ -117,7 +117,8 @@ def _build_validated_census_plan(requests: Iterable[Mapping[str, Any]], *,
                       "step_q256": step,
                       "accepts_q256": reader_accepts(scope["q256"], low, high, step)}
         pairs = scheme.launch_pairs(scope["route"], structure=scope["structure"],
-                                    regime=scope["regime"], mode=scope["mode"])
+                                    regime=scope["regime"], mode=scope["mode"],
+                                    platform=scope["requested_platform"])
         rows.append({"id": row_id, "scope": scope,
                      "published_dense_reader": reader,
                      "reader_scope": "dense_range_only_not_routed_admission",

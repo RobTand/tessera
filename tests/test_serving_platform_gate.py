@@ -53,6 +53,14 @@ SRC = Path(__file__).resolve().parents[1] / "src" / "tessera"
 #: that changes its mind fails here instead of passing against a copy.
 AMD_PLATFORMS = ("gfx1151", "gfx1201")
 QUANTIZED = ("TESSERA_E4M3_K1", "TESSERA_E2M1_K2")
+#: The AMD platforms whose shipped ``executes`` leaves both quantized families
+#: unbacked -- the refusal these tests drive. gfx1201 backs them since v82 (#2422);
+#: the set is read off the document so it follows the next platform that does.
+UNBACKED_AMD = tuple(
+    platform for platform in AMD_PLATFORMS
+    if all(contract_module.platform_execution_contract(
+        family, platform, contract_module.cached_serving_contract())[0]
+        == contract_module.PLATFORM_UNBACKED for family in QUANTIZED))
 
 
 @pytest.fixture(autouse=True)
@@ -87,7 +95,7 @@ def _stub_platform(monkeypatch, token, hip=True):
 # the gate itself
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("platform", AMD_PLATFORMS)
+@pytest.mark.parametrize("platform", UNBACKED_AMD)
 @pytest.mark.parametrize("family", QUANTIZED)
 def test_a_quantized_family_is_refused_on_a_platform_that_executes_none(
         monkeypatch, platform, family):
@@ -187,7 +195,7 @@ def _dense_scheme(family, rows=256, columns=256):
 
 
 @pytest.mark.parametrize("contract_cached", [False, True], ids=["cold-contract", "warm-contract"])
-@pytest.mark.parametrize("platform", AMD_PLATFORMS)
+@pytest.mark.parametrize("platform", UNBACKED_AMD)
 @pytest.mark.parametrize("route,family", [("TESSERA_FP8", "TESSERA_E4M3_K1"),
                                           ("TESSERA_NVFP4", "TESSERA_E2M1_K2")])
 def test_the_dense_load_refuses_before_it_imports_the_route(monkeypatch, platform,
@@ -433,7 +441,7 @@ def test_the_expectation_is_unchanged_when_no_platform_is_given():
             module.census_expected(compiled=False)
 
 
-@pytest.mark.parametrize("platform", AMD_PLATFORMS)
+@pytest.mark.parametrize("platform", UNBACKED_AMD)
 def test_a_platform_that_executes_no_e4m3_route_expects_no_e4m3_launch(platform):
     """Nothing of that family can load, so every regime's expectation is the
     empty set -- and a record that turns up anyway is a disagreement rather
@@ -477,7 +485,7 @@ def test_the_gate_and_the_abi_probe_raise_one_refusal(monkeypatch):
     the contract has already refused."""
     from tessera.serving import native_ops
 
-    _stub_platform(monkeypatch, "gfx1201")
+    _stub_platform(monkeypatch, UNBACKED_AMD[0])
     monkeypatch.setattr(native_ops, "_load_native_ops",
                         lambda context: pytest.fail("the ABI was probed after an "
                                                     "attested platform refusal"))
@@ -492,10 +500,13 @@ def test_the_packaged_contract_is_what_all_of_this_reads():
     ``runtime_contract.json`` is what the gate reads, and this is the
     statement it makes."""
     shipped = contract_module.cached_serving_contract()
+    assert UNBACKED_AMD, "no AMD platform leaves the quantized families unbacked; the refusal is undriven"
     for platform in AMD_PLATFORMS:
+        executes = shipped["lane_eligibility"]["platforms"][platform]["executes"]
         for family in QUANTIZED:
-            assert contract_module.platform_execution_contract(family, platform, shipped) \
-                == (contract_module.PLATFORM_UNBACKED, None)
+            expected = ((contract_module.PLATFORM_UNBACKED, None) if platform in UNBACKED_AMD
+                        else (contract_module.PLATFORM_BACKED, executes[family]))
+            assert contract_module.platform_execution_contract(family, platform, shipped) == expected
         assert contract_module.platform_execution_contract(
             "TESSERA_BF16_K1", platform, shipped) == (
                 contract_module.PLATFORM_BACKED, "bf16_unquantized")
