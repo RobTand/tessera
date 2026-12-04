@@ -8,7 +8,13 @@ The study timed the dense forward, counter reset and split reduction in a CUDA g
 The half-L2 rule reduced latency in all 102 changed comparisons, with a 37.2% geometric mean reduction.
 All 168 comparisons at M ≤ 512 used the original kernel.
 The sweep and fresh-input confirmation produced 3,204 matching BF16 output hashes across 3,204 comparisons, including baseline controls.
-The 11 inspected dense specializations matched register counts, had zero spills and admitted one CTA per SM in both builds.
+In both study builds, the 11 inspected dense specializations had identical register counts, zero spills and one CTA per SM.
+SM clocks held at 2190 MHz, and the study repeated the windows with power-cap mask 4.
+
+The production build preserved identical machine code for all 234 ungrouped BF16 and E4M3 entries and all 60 E2M1 entries.
+Of 234 grouped entries, 233 kept their register counts.
+The unsplit E4M3 MMA T2 entry at rates 7/8 and width 128 used 118 registers instead of 120.
+It had zero spills and one CTA per SM.
 
 Cold spread is the maximum minus the minimum median time across offsets of 0, 4 and 8 MiB.
 Watts and tokens per joule describe separate warm GPU rail measurements at offset zero.
