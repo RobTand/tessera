@@ -1,7 +1,24 @@
 import pytest
 import torch
 
+from tessera.e4m3_operands import E2M1_MMA_PLATFORMS
 from tessera.multi_term_nvfp4 import dequantize_nvfp4_multi_term, quantize_nvfp4_multi_term
+
+
+@pytest.mark.parametrize("token", (*E2M1_MMA_PLATFORMS, "sm_80", "sm_86", "sm_89", "gfx1201", None, ""))
+def test_extension_platform_gate(monkeypatch, token):
+    from tessera.serving import nvfp4_quant
+
+    monkeypatch.setattr(nvfp4_quant, "probed_platform_token", lambda device, torch: token)
+    loaded = []
+    monkeypatch.setattr(nvfp4_quant, "_load", loaded.append)
+    if token in E2M1_MMA_PLATFORMS:
+        nvfp4_quant.extension()
+        assert loaded == [token]
+    else:
+        with pytest.raises(ValueError, match="cannot run multi-term NVFP4"):
+            nvfp4_quant.extension()
+        assert loaded == []
 
 
 def test_codes_scales_and_residuals():

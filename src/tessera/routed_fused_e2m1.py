@@ -2,7 +2,7 @@
 
 A fourth library of ``serving/csrc/routed_fused_window.cu``,
 ``tessera_routed_fused_e2m1`` (``-DTESSERA_ROUTED_FUSED_FP4=1``, built for the
-architecture-specific target ``sm_121a``), serves the Tessera-4 wire -- the
+architecture-specific target ``sm_120a`` or ``sm_121a``), serves the Tessera-4 wire -- the
 E2M1x2 window body over the LUT16 scale plane -- on the block-scaled FP4
 tensor-core instruction
 ``mma.sync.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.e2m1.e2m1.f32.ue4m3``.
