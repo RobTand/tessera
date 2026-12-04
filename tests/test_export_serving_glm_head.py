@@ -451,6 +451,49 @@ def test_partition_refuses_conflicting_dense_source_tensor(tmp_path, monkeypatch
     assert not merged.exists()
 
 
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.mark.parametrize("target", ["lm_head", BODY.removesuffix(".weight")], ids=["head", "body"])
+def test_partition_refuses_wire_under_another_runtime_owner(tmp_path, monkeypatch, merge, target):
+    source = config(64, 256)
+    source["architectures"] = [QWEN4]
+    body = "model.language_model.layers.0.linear_attn.in_proj_ba"
+    weight = torch.ones(64, 256, dtype=torch.bfloat16)
+    src = _write(tmp_path, {body + ".weight": weight, HEAD: -weight}, source)
+    out = run_export(src, monkeypatch, {body + ".weight": CHOICE}, "--partition", "0/1",
+                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64, grid="BF16")
+    validate_serving_part(out, src, partition=(0, 1))
+    merge_serving_parts([out], tmp_path / "control", src)
+
+    manifest_path = out / "tessera_serving_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["modules"][target] = manifest["modules"].pop(body)
+    cfg_path = out / "tessera_part_config.json"
+    cfg = json.loads(cfg_path.read_text())
+    group, = cfg["quantization_config"]["config_groups"].values()
+    group["targets"] = [target]
+    cfg["quantization_config"]["ignore"] = [name for name in cfg["quantization_config"]["ignore"] if name != target]
+    cfg_path.write_text(json.dumps(cfg))
+
+    shard = out / "model.safetensors"
+    tensors = load_file(str(shard))
+    tensors[target + ".wire_bytes"] = tensors.pop(body + ".wire_bytes")
+    save_file(tensors, str(shard))
+    manifest["export_partition"]["output_sha256"][shard.name] = sha256_file(shard)
+    manifest_path.write_text(json.dumps(manifest))
+    index_path = out / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    index["weight_map"] = dict.fromkeys(tensors, shard.name)
+    index_path.write_text(json.dumps(index))
+
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=r"in_proj_ba\.weight: .*runtime owner"):
+        if merge:
+            merge_serving_parts([out], merged, src)
+        else:
+            validate_serving_part(out, src, partition=(0, 1))
+    assert not merged.exists()
+
+
 @pytest.mark.parametrize("count", [1, 2], ids=["within-part", "across-parts"])
 def test_part_output_rejects_two_keys_for_one_runtime_parameter(tmp_path, monkeypatch, count):
     source = config(64, 16)
