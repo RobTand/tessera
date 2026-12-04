@@ -3071,16 +3071,18 @@ and defaults are unchanged; no latency or energy improvement is claimed.
 
 Re-stamped 2026-10-01 for the dense module launch as an opt-in setting
 (tessera#778, Refs #750). `TESSERA_DENSE_MODULE_LAUNCH` (`routed_fused.
-ENV_DENSE_MODULE`) selects the dense identity's launch shape and K split
-model, read per call:
+ENV_DENSE_MODULE`) selects the E4M3 dense launch shape, read per call. Since
+2026-12-04 (#2412) the launch shape, not the setting, selects the K split
+model, so the value family does not move with the setting:
 - **Unset or `0` (the default).** One launch per role, with
   `dense_k_split_bandwidth`. This is the model and range from before
   tessera#778, with the split reduced by `dense_reduce_kernel` and bounded by
   `dense_split_max` (`K / 64`, tessera#805).
   It is the per-role path that ran before, on both families.
 - **`1`.** On the E4M3 libraries, one `dense_forward_roles` launch per
-  module, with the split reduced in the kernel. Every dense launch is priced
-  with `dense_k_split_makespan`, whose range ends at `dense_fixup_split_max`.
+  module, with the split reduced in the kernel and priced with
+  `dense_k_split_makespan`, whose range ends at `dense_fixup_split_max`. The
+  value library keeps its per-role launch and the bandwidth model.
 
 Any other value is refused by name.
 
@@ -7716,14 +7718,17 @@ is the E2M1 launch's bound on the same protocol (tessera#805). It binds on
 few-row, small-K roles only, and on no GLM-5.3 role on GB10. Two runs are
 bitwise equal in both regimes and a captured
 
-one bf16 rounding. `dense_k_split(m, rows, cols, sms)` is the split every
-launch asks for. It dispatches on `TESSERA_DENSE_MODULE_LAUNCH`, read per call:
-- **Unset or `0` (the default).** `dense_k_split_bandwidth`: the integer
+one bf16 rounding. `dense_k_split(m, rows, cols, sms, fixup=)` is the split
+every launch asks for. The launch shape selects the model, because each
+model's range is its own launch's legality bound (#2412):
+- **A split the reduce kernel sums (`fixup=False`: every one-role launch, both
+  families).** `dense_k_split_bandwidth`: the integer
   minimiser of `wire * sms / min(S * items, sms) + 2 S M N 4` over `1 ..
   min(dense_split_max(K), ceil(sms/items))`, with `dense_split_max = K/64`
   (tessera#805), which returns 1 as soon as every SM has an item. This is the
   model from before tessera#778.
-- **`1`.** `dense_k_split_makespan`: the integer minimiser of the launch's
+- **A split the kernel sums itself (`fixup=True`: the E4M3 module launch).**
+  `dense_k_split_makespan`: the integer minimiser of the launch's
   makespan, `ceil(S * items / sms) * sms * (item * ceil(nk / S) / nk + c) +
   2 S M N 4` over `1 .. min(dense_fixup_split_max(K), sms)`.
   - `item` is the wire bytes of one 128-row block over K, and `c =
@@ -7737,7 +7742,7 @@ such item keeps at least three K chunks, because
 the producers run at most `STAGES` = 2 chunks ahead and write an item's
 descriptor and row-scale slot (two slots, alternating) when they claim it, so a
 shorter item two back could still be in its fixup. The library refuses a larger
-split there.
+split there, a forced one included.
 
 The one-role launch, reduced by `dense_reduce_kernel`, takes only the
 `dense_split_max` bound (`K / 64`, tessera#805): two K chunks per item, which
