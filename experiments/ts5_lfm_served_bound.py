@@ -23,11 +23,11 @@ from experiments.ts5_stage_cleanup import cleanup_stage
 
 
 def campaign_stage_paths(stage, attempt):
-    """An explicit retry keeps all prior outputs and container identities."""
+    """An explicit retry keeps prior outputs and student container identities."""
     if attempt < 1:
         raise ValueError("campaign attempt must be positive")
     return (CAMPAIGN / f"{stage}-bound-r{attempt}",
-            f"ts5-lfm-r2-{stage}-bound-r{attempt}",
+            f"ts5-lfm-r2-{stage}-bound-r{attempt}" if stage == "student" else None,
             Path(f"/home/rob/tmp/ts5-lfm-r2-final-{stage}-output-r{attempt}"))
 
 
@@ -99,8 +99,10 @@ monitor = threading.Thread(target=telemetry, daemon=True)
 monitor.start()
 completed = False
 launched = False
+launcher_succeeded = False
 try:
-    assert not capture(["docker", "ps", "-aq", "--filter", f"name=^/{NAME}$"]), "unique container exists"
+    if NAME is not None:
+        assert not capture(["docker", "ps", "-aq", "--filter", f"name=^/{NAME}$"]), "unique container exists"
     assert not gpu_processes(), "previous GPU stage has not finished cleanup"
     seal_path = SEAL
     seal = read_artifact_seal(MODEL, seal_path)
@@ -122,8 +124,7 @@ try:
         local = LOCAL_OUTPUT
         local.mkdir()
         env["IMG"] = IMAGE
-        command = ["experiments/tessera_plugin_run.sh", "--name", NAME,
-                   "--memory=64g", "--memory-swap=64g", "--ipc=host",
+        command = ["experiments/tessera_plugin_run.sh",
                    "-e", "TESSERA_SERVE_MODE=resident", "-v", f"{load_model}:/model:ro",
                    "-v", f"{local}:/census", "--",
                    "python3 tools/tessera_route_census.py /model /census/census.json "
@@ -155,7 +156,18 @@ try:
         command = ["experiments/tessera_plugin_served.sh", str(MODEL), "ts5lfm", "resident"]
     with (OUT / "action.log").open("w") as log:
         launched = True  # Ownership starts only when the launch can begin.
-        subprocess.run(command, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
+        if stage == "census":
+            with subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT) as action:
+                try:
+                    returncode = action.wait()
+                except TimeoutError:
+                    action.terminate()
+                    raise
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, command)
+            launcher_succeeded = True
+        else:
+            subprocess.run(command, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
     post = source_identity(MODEL)
     assert post == pre == seal["checkpoint_identity"], "assembled checkpoint changed across serve"
     assert sha256_file(CORPUS) == evidence["corpus_sha256"], "corpus changed across serve"
@@ -193,7 +205,7 @@ try:
     completed = True
 finally:
     cleanup = cleanup_stage(NAME, launched=launched, completed=completed,
-                            stop=stop, monitor=monitor)
+                            stop=stop, monitor=monitor, launcher_succeeded=launcher_succeeded)
     write("cleanup.json", cleanup)
     if launched:
         assert cleanup["safe_to_release"], "GPU/container cleanup not verified"
