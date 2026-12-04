@@ -3,6 +3,7 @@ from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from shutil import copyfile
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -616,6 +617,77 @@ def test_selected_qwen4_head_requires_qualified_dense_cell(tmp_path, monkeypatch
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
         assert manifest.get("target_platform") == platform
         assert list(manifest["modules"]) == [RUNTIME_HEAD.removesuffix(".weight")]
+
+
+HEAD_LANES = [
+    pytest.param(BF16_CHOICE, "tessera_regdirect_routed", False, id="t16-regdirect"),
+    pytest.param(BF16_CHOICE, "tessera_routed_fused_value", True, id="t16-fused-value"),
+    pytest.param({"grid": "E2M1x2", "q256": 896},
+                 "tessera_routed_fused_e2m1", True, id="t4-fused-e2m1"),
+]
+
+
+@pytest.mark.parametrize(("choice", "lane", "compatible"), HEAD_LANES)
+def test_qwen4_head_export_requires_compatible_lane(tmp_path, monkeypatch, choice, lane, compatible):
+    rows, cols = 248_320, 2048
+    source = config(rows, cols)
+    source["architectures"] = [QWEN4]
+    src = _write(tmp_path, {}, source)
+    size = rows * cols * 2
+    header = json.dumps({HEAD: {"dtype": "BF16", "shape": [rows, cols],
+                                "data_offsets": [0, size]}}).encode()
+    with (src / "model.safetensors").open("wb") as shard:
+        shard.write(len(header).to_bytes(8, "little") + header)
+        shard.truncate(8 + len(header) + size)
+    scales = tmp_path / "scales.safetensors"
+    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
+
+    class Admitted(Exception):
+        pass
+
+    def stop_before_output(*args, **kwargs):
+        raise Admitted
+
+    monkeypatch.setattr(export, "claim_export_outputs", stop_before_output)
+    refusal = pytest.raises(Admitted) if compatible else pytest.raises(
+        SystemExit, match=rf"language_model\.lm_head: .*{lane}.*TESSERA_BF16.*dense")
+    with refusal:
+        run_export(src, monkeypatch, {HEAD: choice}, "--layers", "0", "--target-platform", "sm_121",
+                   "--input-scales", str(scales), "--require-lane", lane)
+
+
+@pytest.mark.parametrize(("choice", "lane", "compatible"), HEAD_LANES)
+def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, choice, lane, compatible):
+    source = config(64, 256)
+    source["architectures"] = [QWEN4]
+    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, source)
+    scales = tmp_path / "scales.safetensors"
+    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
+    part = run_export(src, monkeypatch, {HEAD: choice}, "--layers", "0", "--target-platform", "sm_121",
+                      "--partition", "0/1", "--input-scales", str(scales),
+                      "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+    manifest_path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["requires_lanes"] = manifest["export_partition"]["identity"]["options"]["require_lane"] = [lane]
+    manifest_path.write_text(json.dumps(manifest))
+    spec = spec_from_file_location("standalone_lane_parts", export.__file__.replace(
+        "export_serving.py", "serving_parts.py"))
+    standalone = module_from_spec(spec)
+    merged = tmp_path / "merged"
+    with monkeypatch.context() as patch:
+        for name in tuple(sys.modules):
+            if name == "tessera" or name.startswith("tessera."):
+                patch.setitem(sys.modules, name, None)
+        spec.loader.exec_module(standalone)
+        actions = (partial(standalone.validate_serving_part, part, src, partition=(0, 1)),
+                   partial(standalone.merge_serving_parts, [part], merged, src))
+        for action in actions:
+            if compatible:
+                action()
+            else:
+                with pytest.raises(ValueError, match=rf"language_model\.lm_head: .*{lane}.*TESSERA_BF16.*dense"):
+                    action()
+    assert merged.exists() == compatible
 
 
 @pytest.mark.parametrize("image_scope", ["matching", "mismatched", "omitted"])
