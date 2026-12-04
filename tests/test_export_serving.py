@@ -843,6 +843,7 @@ def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, dest
             assert (reused / name).read_bytes() == (src / name).read_bytes()
         assert (reused / "notes.txt").read_text() == "keep"
         for folder in (out, twin):
+            assert not (folder / ".tessera-export.lock").exists()
             assert not (folder / "config.json").exists()
             assert (folder / index_name).exists() == (folder == reused and index_name in prior_files)
             if folder != reused:
@@ -859,3 +860,49 @@ def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, dest
     if partition:
         assert set(manifest["export_partition"]["output_sha256"]) == written
         parts.merge_serving_parts([out], tmp_path / "merged", src)
+
+
+@pytest.mark.parametrize("contender", ["wire", "stock-twin"])
+def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender):
+    tensor = "model.language_model.layers.0.mlp.down_proj.weight"
+    src = _write(tmp_path, {tensor: _checkpoint(experts=0)[tensor]})
+    _declare_fixture_geometry(monkeypatch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    wire, twin, other = (tmp_path / name for name in ("wire", "twin", "other"))
+    options = ["--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--passthrough-unrouted"]
+    owner = ["export", str(src), str(wire), "--stock-twin", str(twin), *options]
+    second = (["export", str(src), str(wire)] if contender == "wire"
+              else ["export", str(src), str(other), "--stock-twin", str(twin)])
+    save_shard = export.save_serving_shard
+    attempted = []
+
+    def contend(payload, destination):
+        if destination.parent == wire:
+            with monkeypatch.context() as inner:
+                inner.setattr(export, "save_serving_shard", save_shard)
+                inner.setattr(sys, "argv", second + options)
+                with pytest.raises(SystemExit, match="export claim"):
+                    export.main()
+                attempted.append(destination)
+            for dest in (wire, twin, other):
+                assert not (dest / "model.safetensors").exists()
+                assert not (dest / "config.json").exists()
+        save_shard(payload, destination)
+
+    wire.mkdir()
+    note = wire / "notes.txt"
+    note.write_text("keep")
+    monkeypatch.setattr(export, "save_serving_shard", contend)
+    monkeypatch.setattr(sys, "argv", owner)
+    export.main()
+    assert attempted == [wire / "model.safetensors"]
+    assert note.read_text() == "keep"
+    for dest in (wire, twin, other):
+        assert not (dest / ".tessera-export.lock").exists()
+    for dest in (wire, twin):
+        assert (dest / "model.safetensors").is_file()
+    # Both writers released their claims. The next export can replace the single shard.
+    monkeypatch.setattr(export, "save_serving_shard", save_shard)
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(other), "--stock-twin", str(wire), *options])
+    export.main()
+    assert (other / "model.safetensors").is_file()
