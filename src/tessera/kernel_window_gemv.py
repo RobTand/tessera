@@ -326,20 +326,12 @@ def _ensure_toolchain_on_path() -> None:
 
 
 def _window_gemv_cflags(backend: str, token: str, pf: int, verbose: bool) -> list:
-    """The compile flags for one platform, in the order nvcc has always seen.
-
-    ``-lineinfo`` and ``-Xptxas`` are nvcc's alone -- hipcc rejects the first
-    and has no ptxas -- so they are the CUDA branch, and the CUDA list is
-    byte-for-byte what it was before this function existed
-    (``tests/test_serving_backend.py`` pins it).  HIP's verbose twin is
-    ``-Rpass-analysis=kernel-resource-usage``, which is where its register and
-    spill counts come from.
-    """
+    """Set backend diagnostics, prefetch distance, and device architecture."""
     from .serving.backend import offload_flags
 
     cuda = backend == "cuda"
     return [
-        "-O3", *(["-lineinfo"] if cuda else []), "-std=c++17",
+        "-O3", *(["-lineinfo"] if cuda else []),
         *(["-Xptxas", "-v"] if cuda and verbose else []),
         *(["-Rpass-analysis=kernel-resource-usage"] if not cuda and verbose else []),
         f"-DWINDOW_GEMV_PF={pf}",
