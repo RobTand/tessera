@@ -10,6 +10,15 @@
 
 namespace tessera::rdna::a4 {
 
+// gfx12 converts E4M3FN to FP32 in one instruction; FP32 to FP16 is exact for every finite E4M3FN byte.
+__device__ __forceinline__ uint16_t e4m3fn_scale_to_fp16_bits(uint8_t b) {
+#if defined(TESSERA_RDNA_GFX12)
+    return __builtin_bit_cast(uint16_t, _Float16(__builtin_amdgcn_cvt_f32_fp8(int(b), 0)));
+#else
+    return e4m3fn_to_fp16_bits(b);
+#endif
+}
+
 struct Params {
     const int32_t *words, *kperm, *rate_offsets;
     const int64_t* expert_offsets;
@@ -266,7 +275,7 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                         uint64_t bytes; \
                         __builtin_memcpy(&bytes, __builtin_assume_aligned(weights.x + 8 * index, 8), 8); \
                         uint8_t sb = weights.a_scale[index]; \
-                        uint16_t scale = use_scale_table ? scale_table[sb] : e4m3fn_to_fp16_bits(sb); \
+                        uint16_t scale = use_scale_table ? scale_table[sb] : e4m3fn_scale_to_fp16_bits(sb); \
                         return activation_operand(bytes, scale, lane); \
                     }; \
                     constexpr bool stream_acts = !Dump && P == 2 && MT == 4; \
