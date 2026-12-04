@@ -132,9 +132,20 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
     header = ({"model": "bf16-teacher", "model_dtype": "bfloat16", "vocab_size": 2} if explicit
               else {"shape": [2, 2, 2], "stored_dtype": "float64"})
     header.update(windows=records, model_sha256="1" * 64, gate_ids_sha256=digest(gate))
-    if fault.startswith("omit "):
+    if fault == "partial dtype":
+        header["model_dtype"] = "float16"
+    elif fault == "partial bfloat16":
+        header["model_dtype"] = "bfloat16"
+        del header["gate_ids_sha256"]
+        del header["model_sha256"]
+    elif fault == "partial model":
+        header["model"] = "other-teacher"
+    elif fault == "null model float16":
+        header["model"] = None
+        header["model_dtype"] = "float16"
+    elif fault.startswith("omit "):
         del header[fault.split()[1]]
-    if fault.startswith(("empty ", "malformed ")):
+    elif fault.startswith(("empty ", "malformed ")):
         header[fault.split()[1]] = "" if fault.startswith("empty ") else "x" * 64
     manifest.write_text(json.dumps(header))
     capture = {
@@ -297,6 +308,10 @@ def test_all_windows(tmp_path):
     ("overwritten platform", "route platform for linear: gfx1151, expected gfx1201"),
     ("mutate extra.safetensors", "checkpoint changed across model load: extra.safetensors"),
     ("add extra shard", "checkpoint changed across model load: weight shard list"),
+    ("partial dtype", "teacher manifest: partial model metadata"),
+    ("partial bfloat16", "teacher manifest: partial model metadata"),
+    ("partial model", "teacher manifest: partial model metadata"),
+    ("null model float16", "BF16 teacher model and dtype"),
 ])
 def test_refuses_receipt(tmp_path, fault, message):
     with pytest.raises(ValueError, match="^" + message.format(root=re.escape(str(tmp_path))) + "$"):

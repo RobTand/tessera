@@ -136,9 +136,12 @@ def load_corpus(manifest_path, gate_path, gate_sha256=None):
     gate_bytes = gate_path.read_bytes()
     digest = hashlib.sha256(gate_bytes).hexdigest()
     teacher = {"manifest_path": str(manifest_path), "manifest_sha256": identity, "vocab_size": vocab, "windows": []}
-    model, dtype = manifest.get("model"), manifest.get("model_dtype")
+    has_model, has_dtype = "model" in manifest, "model_dtype" in manifest
+    require(has_model == has_dtype, "teacher manifest: partial model metadata")
     bindings = manifest
-    if model is None or dtype is None:
+    if has_model:
+        model, dtype = manifest["model"], manifest["model_dtype"]
+    else:
         companion = manifest_path.with_name("teacher_receipt.json")
         capture, capture_sha = json_identity(companion)
         require(capture.get("teacher_logits_index_sha256") == identity, "teacher receipt identity: teacher_logits_index_sha256")
@@ -146,7 +149,9 @@ def load_corpus(manifest_path, gate_path, gate_sha256=None):
             if key in manifest:
                 require(capture.get(key) == manifest[key], f"teacher receipt identity: {key}")
         bindings = capture
-        model, dtype = capture["model"], capture["engine"]["dtype"]
+        engine = capture.get("engine")
+        model = capture.get("model")
+        dtype = engine.get("dtype") if isinstance(engine, dict) else None
         teacher.update(capture_receipt_path=str(companion), capture_receipt_sha256=capture_sha)
     for key in ("gate_ids_sha256", "model_sha256"):
         value = bindings.get(key)
