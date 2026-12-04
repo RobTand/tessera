@@ -24793,10 +24793,13 @@ ts_py_library(
         "test_serving_image_definition.py",
     ],
     data = [
+        "//:images/serving/Containerfile.qwen4",
         "//:images/serving/Dockerfile",
         "//:images/serving/patches/LICENSE",
         "//:images/serving/patches/LICENSE.MIT",
+        "//:images/serving/patches/check_qwen4_gdn.py",
         "//:images/serving/patches/glm53_sm121.py",
+        "//:images/serving/patches/qwen4_gdn.py",
     ],
 )
 
