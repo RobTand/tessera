@@ -398,7 +398,7 @@ _CENSUS_EVIDENCE = re.compile(r"shipcard\.route-census-[0-9a-f]{64}\.json(?:\.tm
 _WEIGHT_MANIFEST = "weight_content_manifest.json"
 _LOAD_CONFIG_NAMES = ("config.json", "tokenizer_config.json", "generation_config.json",
                       "processor_config.json", "preprocessor_config.json")
-_HASH_METADATA = {*_LOAD_CONFIG_NAMES, "quant_config.json", _WEIGHT_MANIFEST}
+_HASH_METADATA = {"quant_config.json", _WEIGHT_MANIFEST}
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _CENSUS_LOAD_LOCATION = "Set TESSERA_CENSUS_LOAD_VIEW_DIR to a protected writable directory, or use a read-only mount."
@@ -476,7 +476,7 @@ def _copy_load_file(reader, path):
     path.chmod(0o400)
 
 
-def _checkpoint_scan(root, *, hash_files=False, stage=None):
+def _checkpoint_scan(root, *, hash_files=False, stage=None, load_configs=()):
     """Enumerate the load files under a caller-supplied checkpoint directory."""
     stamps, files, metadata = {}, {}, {}
 
@@ -520,10 +520,10 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None):
                             raise ValueError(f"checkpoint file changed while copying: {rel}")
                         continue
                     digest = hashlib.sha256()
-                    if rel in _HASH_METADATA:
+                    if rel in load_configs or rel in _HASH_METADATA:
                         limit = 16 * 1024 * 1024
-                        metadata[rel] = fh.read(limit + 1) if rel in _LOAD_CONFIG_NAMES else fh.read()
-                        if rel in _LOAD_CONFIG_NAMES and len(metadata[rel]) > limit:
+                        metadata[rel] = fh.read(limit + 1) if rel in load_configs else fh.read()
+                        if rel in load_configs and len(metadata[rel]) > limit:
                             raise ValueError(f"checkpoint config exceeds 16 MiB: {rel}")
                         digest.update(metadata[rel])
                     else:
@@ -555,23 +555,21 @@ def _read_checkpoint_json(raw):
                       parse_constant=invalid_constant)
 
 
-def _check_load_config(files, metadata):
+def _check_load_config(files, metadata, load_configs):
     for rel in files:
         name = Path(rel)
         if name.match("config.*.json") or name.match("adapter_config*.json"):
             raise ValueError(f"checkpoint load override is forbidden: {rel}")
 
     def external_class(value):
-        if isinstance(value, dict):
-            value = list(value.values())
-        if isinstance(value, list):
-            return any(map(external_class, value))
+        if isinstance(value, (list, dict)):
+            return any(map(external_class, value.values() if isinstance(value, dict) else value))
         return isinstance(value, str) and "--" in value
 
-    def check(value):
+    def check(value, directory):
         if isinstance(value, list):
             for item in value:
-                check(item)
+                check(item, directory)
         if isinstance(value, dict):
             for key, item in value.items():
                 if (key == "configuration_files"
@@ -580,13 +578,13 @@ def _check_load_config(files, metadata):
                         or key == "auto_map" and external_class(item)):
                     raise ValueError(f"checkpoint load override is forbidden: {key}")
                 if key in {"tokenizer_file", "vocab_file"} and item is not None:
-                    if not isinstance(item, str) or Path(item).as_posix() not in files:
+                    if not isinstance(item, str) or (directory / item).as_posix() not in files:
                         raise ValueError(f"checkpoint load override is forbidden: {key}")
-                check(item)
+                check(item, directory)
 
-    for name in _LOAD_CONFIG_NAMES:
+    for name in load_configs:
         if name in metadata:
-            check(_read_checkpoint_json(metadata[name]))
+            check(_read_checkpoint_json(metadata[name]), Path(name).parent)
 
 
 def parse_census_manifest(raw):
@@ -657,7 +655,7 @@ def parse_census_manifest(raw):
 
 
 @contextmanager
-def open_census_checkpoint(model):
+def open_census_checkpoint(model, *, tokenizer=None):
     """Keep the verified checkpoint load path through collection."""
     source = Path(model).resolve(strict=True)
     with ExitStack() as stack:
@@ -689,7 +687,7 @@ def open_census_checkpoint(model):
         config_raw, manifest_raw = (sidecar_bytes[name] for name in CHECKPOINT_SIDECAR_NAMES)
         manifest = parse_census_manifest(manifest_raw)
         sidecars = checkpoint_sidecar_digests(sidecar_bytes)
-        verify_view = _seal_census_checkpoint(view, sidecars, view_stamps)
+        verify_view = _seal_census_checkpoint(view, sidecars, view_stamps, tokenizer)
         check_load_path()
 
         def verify():
@@ -703,14 +701,17 @@ def open_census_checkpoint(model):
         yield view, config_raw, manifest, sidecars, verify
 
 
-def _seal_census_checkpoint(root, sidecars, expected_stamps):
+def _seal_census_checkpoint(root, sidecars, expected_stamps, tokenizer):
     """Return a check that publishes identity only if the load files stay intact."""
     def canonical_sha(value, *, ascii=True):
         wire = json.dumps(value, sort_keys=True, separators=(",", ":"),
                           ensure_ascii=ascii, allow_nan=ascii)
         return hashlib.sha256(wire.encode("utf-8")).hexdigest()
 
-    stamps, files, metadata = _checkpoint_scan(root, hash_files=True)
+    load_configs = _LOAD_CONFIG_NAMES
+    if tokenizer is not None and tokenizer.parts:
+        load_configs += tuple((tokenizer / name).as_posix() for name in _LOAD_CONFIG_NAMES)
+    stamps, files, metadata = _checkpoint_scan(root, hash_files=True, load_configs=load_configs)
     _require_same_checkpoint(expected_stamps, stamps)
     _require_same_checkpoint(stamps, _checkpoint_scan(root)[0])
     for name, expected in sidecars.items():
@@ -718,7 +719,7 @@ def _seal_census_checkpoint(root, sidecars, expected_stamps):
             raise ValueError(f"checkpoint is missing {name}")
         if files[name]["sha256"] != expected:
             raise ValueError(f"checkpoint sidecar changed before engine load: {name}")
-    _check_load_config(files, metadata)
+    _check_load_config(files, metadata, load_configs)
 
     shards = {name: row for name, row in files.items() if "/" not in name and name.endswith(".safetensors")}
     if not shards:

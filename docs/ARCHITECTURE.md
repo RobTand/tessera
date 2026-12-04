@@ -9762,8 +9762,9 @@ The parent must be outside the checkpoint.
 The census includes every top-level `.safetensors` file and refuses nested
 weight containers and symlink entries. Only the root `shipcard.json` is
 excluded from the load view. Weight suffixes take precedence over evidence names.
-Before load, the census rejects config redirects and maps a local `--tokenizer`
-into the verified view. After load, it checks vLLM's resolved model and
+Before load, the census rejects config redirects in the checkpoint root and
+the selected tokenizer directory. It maps a local `--tokenizer` into the
+verified view. After load, it checks vLLM's resolved model and
 tokenizer paths and any resolved speculative model against that view.
 Each worker must report the same checkpoint directory, boot ID and mount
 namespace as the driver. The census refuses requested multi-node runs
