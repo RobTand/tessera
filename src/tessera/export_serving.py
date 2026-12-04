@@ -1002,7 +1002,7 @@ def unrouted_modules(src_config, modules):
         return {module: ("uncensused", "-") for module in modules}, None
     verdicts = {}
     for module in modules:
-        verdict, pattern = classify_construction(entry, module, selected_only=True)
+        verdict, pattern = classify_construction(entry, module)
         if verdict != "offered":
             verdicts[module] = (verdict, pattern)
     return verdicts, entry

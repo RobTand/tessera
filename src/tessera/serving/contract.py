@@ -3658,7 +3658,7 @@ def vllm_module_name(entry: Mapping[str, Any], checkpoint_module: str) -> str:
     return name
 
 
-def classify_construction(entry: Mapping[str, Any], checkpoint_module: str, *, selected_only=False) -> tuple[str, str]:
+def classify_construction(entry: Mapping[str, Any], checkpoint_module: str) -> tuple[str, str]:
     """``(verdict, vllm module pattern)`` for one checkpoint module name.
 
     ``offered`` -- the runtime builds this module and offers it to the quant
@@ -3694,7 +3694,7 @@ def classify_construction(entry: Mapping[str, Any], checkpoint_module: str, *, s
     if pattern in {row["prefix_pattern"] for row in entry.get("disagreements", ())}:
         return "disagreement", pattern
     if pattern in entry["offered"] or any(pattern == r["prefix_pattern"] for r in entry.get("offered_non_linear", ())):
-        if selected_only and "selected_targets" in entry and runtime_name not in entry["selected_targets"]:
+        if "selected_targets" in entry and runtime_name not in entry["selected_targets"]:
             return "unselected", pattern
         return "offered", pattern
     if pattern in {row["prefix_pattern"] for row in entry["never_offered"]}:

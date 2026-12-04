@@ -453,3 +453,34 @@ def test_qwen4_selected_receipt_covers_the_text_body():
     assert len(indexer["instances"]) == 10
     assert all(i["parameter_dtypes"] == {"weight": "torch.bfloat16"} and
                i["parameter_shapes"] == {"weight": [640, 2048]} for i in indexer["instances"])
+
+
+def test_selected_target_binds_each_layer():
+    entry = dict(construction_entry(["Qwen3ForCausalLM"]))
+    target = "model.layers.0.mlp.down_proj"
+    entry["selected_targets"] = [target]
+    assert classify_construction(entry, target)[0] == "offered"
+    assert classify_construction(entry, "model.layers.1.mlp.down_proj")[0] == "unselected"
+
+
+@pytest.mark.parametrize("targets", [None, [], [""], [0], ["unknown"], ["model.layers.*.mlp.down_proj"],
+                                     ["a", "a"], ["b", "a"]])
+def test_invalid_selected_targets(targets):
+    contract = json.loads(json.dumps(load_serving_contract()))
+    entry = next(e for e in contract["construction"]["architectures"] if e["architecture"] == "Qwen3ForCausalLM")
+    names = {key: f"model.layers.{i}.mlp.down_proj" for i, key in enumerate("ab")}
+    entry["selected_targets"] = list(names.values())
+    validate_serving_contract(contract)
+    entry["selected_targets"] = [names.get(t, t) for t in targets] if isinstance(targets, list) else targets
+    with pytest.raises(ValueError, match="selected_targets"):
+        validate_serving_contract(contract)
+
+
+def test_selected_receipt_requires_live_calls():
+    receipt = _receipt("qwen3-0.6b.json")
+    target = "model.layers.0.mlp.down_proj"
+    receipt["selection"] = {"quantization_config": {}, "targets": [target], "missing_calls": []}
+    construction_entry_from_receipt(receipt)
+    receipt["selection"]["missing_calls"].append(target)
+    with pytest.raises(ValueError, match="must have live quantization calls"):
+        construction_entry_from_receipt(receipt)

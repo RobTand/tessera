@@ -119,5 +119,5 @@ def test_stock_and_selected_construction(runtime_modules, tmp_path, monkeypatch)
         assert entry["runtime"][key] == selected["runtime"][key] == value
     # The indexer was offered, but selecting its method can change the live QKV partitions.
     for target in ("attention.qkv", "mlp.experts"):
-        assert classify_construction(entry, target, selected_only=True) == ("offered", target)
-    assert classify_construction(entry, "attention.indexer", selected_only=True) == ("unselected", "attention.indexer")
+        assert classify_construction(entry, target) == ("offered", target)
+    assert classify_construction(entry, "attention.indexer") == ("unselected", "attention.indexer")
