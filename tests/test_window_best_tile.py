@@ -4,7 +4,7 @@
 so the default can be measured rather than assumed.  That makes two claims a
 test has to hold it to.
 
-The first is about bytes.  ``_step_best`` masks both axes (``li < low``,
+The first is about bytes.  ``_run_best`` masks both axes (``li < low``,
 ``ci < m``), so every legal tile writes the identical states and the identical
 ``sse`` float -- and a screen whose arms do not agree on bytes has measured
 something other than the tile.  Compared here against the reference AND
@@ -138,10 +138,45 @@ def test_every_tile_returns_the_same_bytes(monkeypatch, window_bits, rate,
     assert len(set(seen.values())) == 1, seen
 
 
+def test_the_derived_tile_spreads_a_column_s_classes_over_busy_lanes():
+    """A program carries whole columns through every step, so its lanes are
+    what parallelism a column has.  The tile takes all of a column's classes,
+    a thousand at a time, and gives each lane one or two of them; columns are
+    packed only to fill one warp at a narrow class count."""
+    lanes = GB10.warp_size
+    for low in (1 << k for k in range(15)):
+        for n in (1, 3, 32, 128, 512, 2048):
+            bl, bc, warps = wv._tile_best(low, n, GB10)
+            assert all(v & (v - 1) == 0 for v in (bl, bc, warps)), (low, n)
+            assert bl == min(low, 1024), (low, n, bl)
+            assert bc == 1 or (bc <= n * 2 and bc * low <= lanes), (low, n, bc)
+            assert warps == 1 or warps * lanes <= bl * bc <= 2 * warps * lanes, (low, n, warps)
+
+
+def test_fan_tile_fills_warps_at_narrow_classes_and_yields_to_override(monkeypatch):
+    """At L=14 R=5..8, _fan_tile splits FAN across warps so BL*BF == 1024; R<=4 stays BF=1."""
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    for rate in range(1, 9):
+        low = 1 << (14 - rate)
+        fan = 1 << rate
+        bl, bc, warps = wv._tile_best(low, 128, GB10)
+        bf, fwarps = wv._fan_tile(fan, low, bl, bc, warps, GB10)
+        if rate <= 4:
+            assert (bf, fwarps) == (1, warps)
+        else:
+            assert bf == min(fan, 1024 // bl)
+            assert bl * bf == 1024
+            assert fwarps == 16
+    monkeypatch.setenv(wv._BEST_TILE_ENV, "128,1,2")
+    assert wv._fan_tile(128, 128, 128, 1, 2, GB10) == (1, 2)
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    assert wv._fan_tile(128, 128, 128, 1, 2, GB10, scan_unroll=0) == (1, 2)
+
+
 @cuda
 @pytest.mark.parametrize("rate", [4, 5, 7, 8])
-def test_narrow_grid_supplies_each_sm_with_work(monkeypatch, rate):
-    """Each SM can run a tile when the 32-column input has enough classes."""
+def test_the_grid_is_the_columns(monkeypatch, rate):
+    """Each program owns whole columns: one program per column group."""
     monkeypatch.setenv(wv._GRAPH_ENV, "1")
     wv.window_plan_cache_clear()
     targets, table, weights = _inputs(14, rate, 8, 32, seed=483)
@@ -151,5 +186,4 @@ def test_narrow_grid_supplies_each_sm_with_work(monkeypatch, rate):
     assert torch.equal(states, ref)
     assert sse.hex() == ref_sse.hex()
     plan, = wv._window_maps()[0].values()
-    sm_count = torch.cuda.get_device_properties(targets.device).multi_processor_count
-    assert plan.bgrid[0] * plan.bgrid[1] >= sm_count
+    assert plan.bgrid == (32 // plan.bbc,)
