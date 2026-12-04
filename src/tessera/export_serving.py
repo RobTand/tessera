@@ -179,8 +179,8 @@ from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, classify_construction, construction_entry,
-    format_entry, load_serving_contract, offered_head_owners, output_partitions, require_head_source_names,
-    require_stock_target_names, vllm_module_name)
+    format_entry, load_serving_contract, mapped_head_owner, offered_head_owners, output_partitions,
+    require_head_source_names, require_stock_target_names)
 from tessera.errors import GrammarError
 from tessera.embedding_export import EMBEDDING_WEIGHT, encode_embedding, plan_embedding
 from tessera.serving.head_geometry import require_export_head_geometry
@@ -1149,13 +1149,13 @@ def _selected_head_owners(config, selected, *, passthrough=()):
         if not name.endswith(".weight"):
             continue
         try:
-            target = vllm_module_name(entry, name) if offered else None
+            owner = mapped_head_owner(entry, name, offered)
         except ValueError as exc:
             if _lm_head_weight(name) and name not in passthrough:
                 raise SystemExit(f"{name}: {exc}") from exc
             continue
-        if target and target.endswith(".weight") and module_of(target) in offered:
-            owners[name] = module_of(target)
+        if owner is not None:
+            owners[name] = owner
         elif _lm_head_weight(name) and name not in passthrough:
             raise SystemExit(f"{name}: no offered ParallelLMHead matches this key for architecture {architectures}")
     return owners

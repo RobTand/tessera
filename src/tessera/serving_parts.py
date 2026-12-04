@@ -16,7 +16,7 @@ import subprocess
 from pathlib import Path
 
 if __package__:
-    from .serving.contract import require_part_head_sources
+    from .serving.contract import require_part_runtime_names
     from .vocab_geometry import vocab_parallel_rows
     from . import DISTRIBUTION
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
@@ -71,12 +71,12 @@ else:
     routed_native_library = _metadata.routed_native_library
     vocab_parallel_rows = import_module(".vocab_geometry", _namespace).vocab_parallel_rows
 
-    def require_part_head_sources(config, keys, modules):
+    def require_part_runtime_names(config, output_keys, **kwargs):
         from runpy import run_path
 
         _siblings.__version__ = run_path(str(_init))["__version__"]
         contract = import_module(".serving.contract", _namespace)
-        contract.require_part_head_sources(config, keys, modules)
+        contract.require_part_runtime_names(config, output_keys, **kwargs)
 
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
@@ -839,8 +839,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
                          f"{sorted(part['identity']['source']['files'])[:5]}, read {sorted(read)[:5]}")
     local_map = index["weight_map"]
     modules = manifest["modules"]
-    if modules:
-        require_part_head_sources(source_config, whole["tensors"], modules)
+    require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"], modules=modules)
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
@@ -1013,6 +1012,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             passthrough_bytes += manifest["totals"]["passthrough_bytes"]
     if covered != expected_source:
         raise ValueError("source tensor coverage is incomplete")
+    require_part_runtime_names(source_config, weight_map)
     if ignore & modules.keys():
         raise ValueError("a merged target is also declared ignored")
     validate_explicit_plan(identity["options"].get("plan"), modules, groups,
