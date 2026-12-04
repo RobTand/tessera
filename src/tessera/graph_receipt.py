@@ -17,7 +17,8 @@ paused, 48 choices per pass, two passes per serve.  A graph choice is a
 MEMBER when its token ids and every top-20 list are bit-identical to the same
 choice of some eager run of the same batch. An arm is ``equal`` when every
 choice is a member and every captured FULL graph descriptor has a successful
-host replay in the same rank, process, owner and capture bound.
+host replay in the same rank, process, owner and capture bound, and no owner
+recorded a replay failure.
 
 THE SCOPE.  An arm attests exactly the serve it ran: image, model (by config
 digest), Tessera source digest, ``compilation_config`` as given, speculative
@@ -64,6 +65,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from tessera.graph_equality import CHOICES_PER_PASS
@@ -89,12 +91,14 @@ def _positive_int(value: Any) -> bool:
 def fabric_refusal(fabric: Any, tensor_parallel_size: Any) -> str | None:
     """Why ``fabric`` cannot be this serve's, or None: socket/roce above one rank, none at one."""
     if not _positive_int(tensor_parallel_size):
-        return f"invalid tensor_parallel_size {tensor_parallel_size!r}"
+        return f"invalid tensor_parallel_size ({type(tensor_parallel_size).__name__})"
+    if not isinstance(fabric, str):
+        return f"invalid fabric ({type(fabric).__name__})"
     if tensor_parallel_size == 1:
         return None if fabric == NO_FABRIC else (
             f"fabric {fabric!r} at tensor_parallel_size 1, which reduces across nothing ({NO_FABRIC!r})")
     if fabric not in FABRICS:
-        return (f"fabric {fabric!r} at tensor_parallel_size {tensor_parallel_size}: "
+        return (f"fabric {fabric!r} at tensor_parallel_size > 1: "
                 f"a tensor-parallel serve names one of {list(FABRICS)}")
     return None
 
@@ -190,9 +194,10 @@ def _owner_replayed(owner: Any) -> bool:
         if key not in captured or key in replayed or not _positive_int(record["count"]):
             return False
         replayed.add(key)
-    return replayed == captured and all(
-        _descriptor(record, "count", "error") is not None and _positive_int(record["count"])
-        and isinstance(record.get("error"), str) and record["error"] for record in failures)
+    # Fail closed (tessera#2433): the producer keeps success and failure counts apart with no
+    # order, so a success cannot be shown to follow a failure.  Any recorded failure, of a
+    # captured descriptor or not, disqualifies the attempt.
+    return replayed == captured and not failures
 
 
 def valid_dispatch_attempt(attempt: Any) -> bool:
@@ -258,24 +263,29 @@ def verify(receipt: dict, serve: dict) -> str | None:
     is about to publish.  The receipt's own rule is re-applied, so a receipt
     edited to say ``equal`` without equal arms is refused.
     """
-    if isinstance(receipt, dict) and receipt.get("schema") == SCHEMA_V1:
-        return (f"a {SCHEMA_V1} receipt names no fabric, so it cannot attest a card's serve; "
-                f"produce a {SCHEMA} receipt")
-    if not isinstance(receipt, dict) or receipt.get("schema") != SCHEMA:
-        schema = receipt.get("schema") if isinstance(receipt, dict) else type(receipt).__name__
-        return f"schema {schema!r} is not {SCHEMA}"
-    missing = [f for f in SCOPE_FIELDS if f not in serve]
-    if missing:
-        return f"the serve does not name {missing}"
-    why = fabric_refusal(serve["fabric"], serve["tensor_parallel_size"])
-    if why:
-        return f"the serve's {why}"
     try:
+        if not isinstance(receipt, dict):
+            return f"schema {type(receipt).__name__!r} is not {SCHEMA}"
+        schema = receipt.get("schema")
+        if isinstance(schema, str) and schema == SCHEMA_V1:
+            return (f"a {SCHEMA_V1} receipt names no fabric, so it cannot attest a card's serve; "
+                    f"produce a {SCHEMA} receipt")
+        if not isinstance(schema, str) or schema != SCHEMA:
+            shown = repr(schema) if isinstance(schema, str) else type(schema).__name__
+            return f"schema {shown} is not {SCHEMA}"
+        if not isinstance(serve, Mapping):
+            return f"the serve is a {type(serve).__name__}, not a mapping of {list(SCOPE_FIELDS)}"
+        missing = [f for f in SCOPE_FIELDS if f not in serve]
+        if missing:
+            return f"the serve does not name {missing}"
+        why = fabric_refusal(serve["fabric"], serve["tensor_parallel_size"])
+        if why:
+            return f"the serve's {why}"
         return _verify(receipt, serve)
-    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
-        # A receipt the rule cannot read attests nothing: a reason, never an exception
-        # a caller might not treat as a refusal.
-        return f"malformed receipt ({type(exc).__name__}: {exc})"
+    except Exception as exc:  # noqa: BLE001 -- public boundary refuses every malformed input
+        # A receipt or serve the rule cannot read attests nothing: a reason, never an exception
+        # a caller might not treat as a refusal, and never formatting an untrusted value.
+        return f"malformed receipt ({type(exc).__name__})"
 
 
 def _verify(receipt: dict, serve: dict) -> str | None:
