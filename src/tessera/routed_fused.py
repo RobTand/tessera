@@ -4,7 +4,9 @@ The routed adapter uses one class dispatcher. Every class aliases its exact
 word storage and uses the CUDA body for its declared schedule. Two fixed side
 streams run the class projections. Events fork and join both streams inside
 one opaque native operation. Each replay computes routing prefixes on the
-device and copies each class start into its own projection counter.
+device and copies each class start into its own projection counter. The
+routing tables come from one native launch, ``route_worklist``, which also
+zeroes the uniform launch's two claim counters (``_Routing.claim``).
 
 The adapter retains the existing activation quantizer, SwiGLU arithmetic,
 sorted-route activation boundary, flat down writes and fixed-order token sum.
@@ -1178,7 +1180,6 @@ class _UniformWindowKernel:
     gate: _UniformProjection
     up: _UniformProjection
     down: _UniformProjection
-    counters: tuple
     empty: torch.Tensor
     tile_words_gate_up: int
     tile_words_down: int
@@ -1189,7 +1190,7 @@ class _UniformWindowKernel:
     def routing(self, expert_ids, routing_weights, modes=(0, 2)):
         widths = tuple(dict.fromkeys(superblock_rows(self.library, mode, expert_ids.shape[0]) for mode in modes))
         return _routing_tables(expert_ids, routing_weights, self.down.bundle.experts,
-                               self.down.bundle.device, widths)
+                               self.down.bundle.device, widths, lambda: self.module)
 
     def prepare_input(self, x, a_scale, rows, family, device):
         return quantized_routed_input(x, a_scale, rows, family, device)
@@ -1198,12 +1199,10 @@ class _UniformWindowKernel:
         if mode == 2:
             p0 = p1 = self.down
             tile_words, slot_words = self.tile_words_down, self.slot_words_down
-            seed = self.counters[1]
         else:
             p0, p1 = self.gate, self.up
             tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
-            seed = self.counters[0]
-        counter = seed.clone()
+        counter = routing.claim(1 if mode == 2 else 0)
         bm = superblock_rows(self.library, mode, routing.tokens)
         device = x.device.index if x.device.index is not None else torch.cuda.current_device()
         b0, b1 = p0.bundle, p1.bundle
@@ -1323,7 +1322,7 @@ class FusedRoutedWindowMoE:
                 getattr(c, "table_" + role), getattr(c, "runs_" + role), getattr(c, "bdesc_" + role))
                 for role in ("gate", "up", "down"))
             uniform = _UniformWindowKernel(library, module, *projections,
-                (counters[0, :1], counters[0, 1:2]), torch.empty(0, dtype=torch.float32, device=down.device),
+                torch.empty(0, dtype=torch.float32, device=down.device),
                 c.tile_words_gate_up, c.tile_words_down, c.slot_words_gate_up, c.slot_words_down,
                 down.word_layout != "legacy")
         else:
@@ -1378,7 +1377,8 @@ class FusedRoutedWindowMoE:
         tokens = expert_ids.shape[0] if expert_ids.ndim else 0
         widths = declared_route_widths(self.dispatch_resources.kernel, tokens,
                                        self.class_issue_order, self.operands, modes)
-        return _routing_tables(expert_ids, routing_weights, self.experts, self.device, widths)
+        return _routing_tables(expert_ids, routing_weights, self.experts, self.device, widths,
+                               functools.partial(_ext, self.library))
 
     def _launch(self, mode, x, a_scale, routing, *, a_row_mode, mul_weight, limit, out):
         if self.uniform is not None:
