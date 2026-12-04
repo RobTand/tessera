@@ -572,7 +572,8 @@ def viterbi_columns(
     span: int = 1,
     weights: "torch.Tensor | None" = None,
     impl: str = "auto",
-) -> "tuple[torch.Tensor, torch.Tensor, float]":
+    want_sse: bool = True,
+) -> "tuple[torch.Tensor, torch.Tensor, float | None]":
     """Exact Viterbi down every column at once.
 
     ``targets`` is ``[rows, cols]`` already divided by its group scale.
@@ -604,6 +605,10 @@ def viterbi_columns(
     super-symbol and ``[label | point]`` at the others (``R + 1`` bits); at
     ``L = 1`` every position is ``[select | point]`` and this function is
     bit-identical to the per-position encoder it replaces.
+
+    ``want_sse=False`` returns ``None`` for ``sse``: reading the float waits
+    for the device, and a caller that recomputes the error from the codes
+    has no use for it.
 
     ``impl`` picks the machine, never the answer, exactly as it does on
     ``viterbi_window``.  ``"reference"`` builds a plan for this call alone and
@@ -648,7 +653,7 @@ def viterbi_columns(
         refusal = tcq_fused_refusal(targets, weights, arity)
         if refusal is None:
             return viterbi_columns_fused(targets, weights, forest, code,
-                                         completion, span)
+                                         completion, span, want_sse=want_sse)
         if impl == "fused":
             raise GrammarError(f"the fused TCQ trellis cannot take this call: {refusal}")
 
@@ -679,7 +684,7 @@ def viterbi_columns(
                         span=span, owns_input=False)
         plan.bind(targets, weights)
         plan.run()
-        return plan.anchors, plan.bits, plan.sse()
+        return plan.anchors, plan.bits, plan.sse() if want_sse else None
 
     plan = _tcq_plan(key, device=device, rows=rows, cols=cols,
                      dtype=targets.dtype, weight_dtype=weight_dtype,
@@ -694,9 +699,9 @@ def viterbi_columns(
             # tensors.  The plan is dropped so the next call does not retry.
             _tcq_maps()[0].pop(key, None)
             plan.run()
-            return plan.anchors.clone(), plan.bits.clone(), plan.sse()
+            return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
     plan.replay()
-    return plan.anchors.clone(), plan.bits.clone(), plan.sse()
+    return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
 
 
 @functools.lru_cache(maxsize=64)
@@ -1597,21 +1602,36 @@ def _fit_lut(
         return _fit_lut_exact(targets, weights, global_scale, entries)
     device = targets.device
     grid_values = e4m3_positive_values(device) * global_scale          # [119]
+    if targets.numel() == 0:
+        first_byte = E4M3_NORMAL_BYTES[0]
+        return (
+            torch.arange(first_byte, first_byte + entries, dtype=torch.uint8, device=device),
+            grid_values[:entries],
+        )
     live = weights > 0
-    if not bool(live.any()):
+    # The live targets' range and the grid values below and up to it, read
+    # from the device together.
+    lo = torch.where(live, targets, float("inf")).amin()
+    hi = torch.where(live, targets, float("-inf")).amax()
+    count, below, upto = torch.stack([
+        live.sum(), (grid_values < lo).sum(), (grid_values <= hi).sum(),
+    ]).tolist()
+    if not count:
         # Nothing to fit: a unit of all-zero halves.  Any table decodes it.
         first_byte = E4M3_NORMAL_BYTES[0]
         return (
             torch.arange(first_byte, first_byte + entries, dtype=torch.uint8, device=device),
             grid_values[:entries],
         )
-    s, w = targets[live], weights[live]
-    lo, hi = float(s.min()), float(s.max())
+    # ``targets[live]``, in order, without the device read a boolean index makes.
+    slot = torch.where(live, live.cumsum(0) - 1, count)
+    s = targets.new_empty(count + 1).scatter_(0, slot, targets)[:count]
+    w = weights.new_empty(count + 1).scatter_(0, slot, weights)[:count]
     # The grid values bracketing [lo, hi], one step wider each side, and never
     # fewer than ``entries`` candidates: a unit whose targets span less than
     # two octaves has fewer in-range E4M3 values than the table holds.
-    first = max(int((grid_values < lo).sum()) - 1, 0)
-    last = min(int((grid_values <= hi).sum()) + 1, grid_values.numel())
+    first = max(below - 1, 0)
+    last = min(upto + 1, grid_values.numel())
     while last - first < entries:
         if first > 0:
             first -= 1
@@ -1623,6 +1643,28 @@ def _fit_lut(
     candidate_bytes = torch.arange(first + FIRST, last + FIRST, dtype=torch.long, device=device)
     table = grid_values[first:last]
 
+    kept = _lut_eliminate(s, w, table, entries)
+    table, candidate_bytes = table[kept], candidate_bytes[kept]
+    table, candidate_bytes = _lut_swap_passes(s, w, table, candidate_bytes, grid_values,
+                                              first, last, swaps)
+    order = torch.argsort(candidate_bytes)
+    return candidate_bytes[order].to(torch.uint8), table[order]
+
+
+def _lut_eliminate(s, w, table, entries):
+    """``_fit_lut``'s greedy backward elimination: the indices of ``table`` it keeps."""
+    return _lut_eliminate_reference(s, w, table, entries)
+
+
+def _lut_eliminate_reference(s, w, table, entries):
+    """The elimination as torch ops, one round at a time: the definition.
+
+    Each round removes the entry whose removal costs least, ``loss[k] = sum
+    w (alt^2 - here^2)`` over the targets assigned to ``k``, ties to the
+    lowest index.  Returns the ascending indices of the ``entries`` survivors.
+    """
+    device = s.device
+    kept = torch.arange(table.numel(), device=device)
     while table.numel() > entries:
         assign = _nearest(s, table)
         left = table[(assign - 1).clamp_min(0)]
@@ -1639,12 +1681,8 @@ def _fit_lut(
         drop = int(loss.argmin())
         keep = torch.ones(table.numel(), dtype=torch.bool, device=device)
         keep[drop] = False
-        table, candidate_bytes = table[keep], candidate_bytes[keep]
-
-    table, candidate_bytes = _lut_swap_passes(s, w, table, candidate_bytes, grid_values,
-                                              first, last, swaps)
-    order = torch.argsort(candidate_bytes)
-    return candidate_bytes[order].to(torch.uint8), table[order]
+        table, kept = table[keep], kept[keep]
+    return kept
 
 
 #: The cost the swap passes are defined on.  The fused passes reproduce this
@@ -2176,9 +2214,9 @@ def _refit_scales_lut_metric(
         B = (W.reshape(rows, nb, half) * Ub * h).sum(dim=2)
         target = torch.where(A > 0, B / A.clamp_min(1e-30), S)
 
-        def cost(C: torch.Tensor) -> float:
+        def cost(C: torch.Tensor) -> torch.Tensor:
             q = A * C * C - 2.0 * B * C
-            return float(q.sum() if rw is None else (q * rw).sum())
+            return q.sum() if rw is None else (q * rw).sum()
     else:
         H = metric.to(W.dtype).to(W.device)
         Hd = torch.diagonal(H.reshape(nb, half, nb, half), dim1=0, dim2=2).permute(2, 0, 1)
@@ -2219,10 +2257,10 @@ def _refit_scales_lut_metric(
         t = torch.where(den > 0, num / den.clamp_min(1e-30), torch.zeros_like(num))
         target = S + t.clamp_min(0.0).unsqueeze(1) * step
 
-        def cost(C: torch.Tensor) -> float:
+        def cost(C: torch.Tensor) -> torch.Tensor:
             Ec = W - C.repeat_interleave(half, dim=1) * U
             q = (Ec @ H) * Ec
-            return float(q.sum() if rw is None else (q * rw).sum())
+            return q.sum() if rw is None else (q * rw).sum()
 
     diagnostic = _REFIT_DIAG
     if diagnostic is not None:
@@ -2242,9 +2280,18 @@ def _refit_scales_lut_metric(
 
     flat_t, flat_w = target.reshape(-1), weights.reshape(-1)
 
-    best_bytes, best_index, best_eff = table_bytes, index.long(), S
+    # Each candidate is kept on the device by the same strict accept test the
+    # host comparison made: a float32 cost read as a Python float compares as
+    # the float32 does, NaN included.  ``won`` indexes ``labels``.
+    best_bytes, best_index, best_eff = table_bytes, index.long().reshape(-1), S
     before = best = cost(S)
-    won = "kept"
+    labels = ("kept", "old-table", "new-table", _LUT_LANDING)
+    won = torch.zeros((), dtype=torch.long, device=S.device)
+
+    def keep(here, code):
+        take = here < best
+        return take, torch.where(take, here, best), torch.where(take, code, won)
+
     if _LUT_LANDING == "table":
         old_table = _lut_values(table_bytes, global_scale)
         new_bytes, new_table = _fit_lut(flat_t, flat_w, global_scale, table_bytes.numel(),
@@ -2256,13 +2303,14 @@ def _refit_scales_lut_metric(
         # makes this monotone once the cross-block terms are charged -- under a
         # separable metric it never wins, because re-assignment lands every block
         # on its own minimiser.
-        for label, cand_bytes, cand_table in (("old-table", table_bytes, old_table),
-                                              ("new-table", new_bytes, new_table)):
+        for code, cand_bytes, cand_table in ((1, table_bytes, old_table),
+                                             (2, new_bytes, new_table)):
             idx = _nearest(flat_t, cand_table)
             eff = cand_table[idx].reshape(rows, nb)
-            here = cost(eff)
-            if here < best:
-                best, best_bytes, best_index, best_eff, won = here, cand_bytes, idx, eff, label
+            take, best, won = keep(cost(eff), code)
+            best_bytes = torch.where(take, cand_bytes, best_bytes)
+            best_index = torch.where(take, idx, best_index)
+            best_eff = torch.where(take, eff, best_eff)
     else:
         # The ceiling read (issue #50, ``lut_landing``).  One candidate against
         # the plane the unit has, scored on the same full quadratic and kept
@@ -2278,9 +2326,8 @@ def _refit_scales_lut_metric(
             cand = free[_nearest(flat_t, free)].reshape(rows, nb)
         else:
             cand = target
-        here = cost(cand)
-        if here < best:
-            best, best_eff, won = here, cand, _LUT_LANDING
+        take, best, won = keep(cost(cand), 3)
+        best_eff = torch.where(take, cand, best_eff)
     landed = best
     coupled = None
     if coupled_landing and metric.ndim == 2:
@@ -2301,12 +2348,13 @@ def _refit_scales_lut_metric(
                 f"lut_landing({_LUT_LANDING!r}) removed it, so the two cannot be "
                 "read in one refit"
             )
+        best = float(best)
         c_eff, c_index, c_cost, coupled = _coupled_landing(
             W, U, Ub, H, A, best_eff, best_index.reshape(rows, nb),
             _lut_values(best_bytes, global_scale), half, best, row_weight=rw)
         if c_cost < best:
             best_eff, best_index, best = c_eff, c_index.reshape(-1), c_cost
-            won = won + "+coupled"
+            labels = tuple(label + "+coupled" for label in labels)
         else:
             # The incumbent stands; the record describes the plane returned,
             # which is what the sink's one consumer scores.
@@ -2343,13 +2391,13 @@ def _refit_scales_lut_metric(
             "gauss_seidel_requested": bool(gauss_seidel),
             "metric_ndim": int(metric.ndim),
             "rows": int(rows), "blocks": int(nb),
-            "before": before,
-            "stepped": cost(stepped),
-            "continuous": cost(target),
-            "landed": landed,
+            "before": float(before),
+            "stepped": float(cost(stepped)),
+            "continuous": float(cost(target)),
+            "landed": float(landed),
             "landing": _LUT_LANDING,
             "reverted": int((~valid).sum()),
-            "candidate": won,
+            "candidate": labels[int(won)],
             **({} if coupled is None else {
                 "coupled": coupled["cost"], "coupled_sweeps": coupled["sweeps"],
                 "coupled_moves": coupled["moves"]}),
@@ -2531,20 +2579,20 @@ def _refit_scales_lut(
     # a held half under the new table is charged at its true cost and the
     # step is monotone with no hole: under the old table each valid half
     # lands on its exact minimiser and each held half on the entry it holds.
-    def exact_cost(table: torch.Tensor) -> "tuple[torch.Tensor, float]":
+    def exact_cost(table: torch.Tensor) -> "tuple[torch.Tensor, torch.Tensor]":
         index = _nearest(targets, table)
         c = table[index]
-        return index, float((A * c * c - 2.0 * B * c).sum())
+        return index, (A * c * c - 2.0 * B * c).sum()
 
     old_table = _lut_values(table_bytes, global_scale)
     new_bytes, new_table = _fit_lut(targets, weights, global_scale, table_bytes.numel(),
                                     exact=exact_fit)
     old_index, old_cost = exact_cost(old_table)
     new_index, new_cost = exact_cost(new_table)
-    if new_cost < old_cost:
-        table_bytes, table, index = new_bytes, new_table, new_index
-    else:
-        table, index = old_table, old_index
+    # The strict test a host comparison of the two floats made, NaN included.
+    take = new_cost < old_cost
+    table_bytes = torch.where(take, new_bytes, table_bytes)
+    table, index = torch.where(take, new_table, old_table), torch.where(take, new_index, old_index)
     return table_bytes, index.to(torch.uint8), table[index]
 
 
@@ -3197,17 +3245,21 @@ def _encode_unit_steps(
     # device-to-host sync -- one per LDLQ block per rate per pass, which on
     # the campaign's shapes was several hundred a unit (tessera#385).  The
     # indices are exactly what ``nonzero`` returned: ascending, one per
-    # column whose rate is ``present`` inside the half-open range.
+    # column whose rate is ``present`` inside the half-open range.  Columns
+    # that are one run -- every column of a uniform-rate schedule -- are a
+    # ``slice``: the same columns, read and written as a view, with no index
+    # gather and no index scatter.
     column_index: dict = {}
 
-    def columns_of(lo: int, hi: int, present: int) -> torch.Tensor:
+    def columns_of(lo: int, hi: int, present: int) -> "slice | torch.Tensor":
         key = (lo, hi, present)
         found = column_index.get(key)
         if found is None:
-            picked = torch.tensor(
-                [i for i in range(lo, hi) if rates[i] == present],
-                dtype=torch.long,
-            )
+            listed = [i for i in range(lo, hi) if rates[i] == present]
+            if listed == list(range(listed[0], listed[-1] + 1)):
+                column_index[key] = slice(listed[0], listed[-1] + 1)
+                return column_index[key]
+            picked = torch.tensor(listed, dtype=torch.long)
             if device.type == "cuda":
                 # Through pinned memory, so the upload is enqueued and the
                 # host moves on.  A pageable host tensor copied to the device
@@ -3255,11 +3307,8 @@ def _encode_unit_steps(
             # gathers now all precede the Viterbi calls and the scatters all
             # follow them; every tensor holds the values the one-rate-at-a-time
             # loop gave it.
-            present_cols = []
-            for present in sorted(set(rates)):
-                which = columns_of(lo, hi, present)
-                if which.numel():
-                    present_cols.append((present, which))
+            present_cols = [(present, columns_of(lo, hi, present))
+                            for present in sorted(set(rates[lo:hi]))]
             if not present_cols:
                 return
             states = yield tuple(
@@ -3275,13 +3324,11 @@ def _encode_unit_steps(
                 body_bits[:, which] = (state & ((1 << present) - 1)).to(body_dtype)
                 codes[:, which] = window_index[state]
             return
-        for present in sorted(set(rates)):
+        for present in sorted(set(rates[lo:hi])):
             picked = forests[present]
             depth = picked.cap - present
             level = depth if completion is None else min(completion, depth)
             which = columns_of(lo, hi, present)
-            if which.numel() == 0:
-                continue
             sub = targets[:, which].contiguous()
             sub_w = None if weights is None else weights[:, which].contiguous()
             a, b = yield _TrellisCall(
@@ -3813,6 +3860,7 @@ def _run_joined(calls: "list[_TrellisCall]", nonfinite):
         return [state[:, i * n:(i + 1) * n] for i in range(len(calls))]
     a, b, _ = viterbi_columns(
         joined, lead.forest, lead.code, lead.level, span=lead.span, weights=joined_w,
+        want_sse=False,
     )
     if len(calls) == 1:
         return [(a, b)]

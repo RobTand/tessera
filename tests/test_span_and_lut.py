@@ -97,6 +97,18 @@ def test_span_two_on_the_tuple_grid_equals_the_oracle():
     assert sse == pytest.approx(oracle, rel=1e-6)
 
 
+@pytest.mark.parametrize("impl", ["reference", "auto"])
+def test_want_sse_false_drops_only_the_float(impl):
+    """A caller that recomputes the error from the codes skips the sync, not the answer."""
+    torch.manual_seed(5)
+    targets = torch.randn(32, 3)
+    forest = FORESTS2[7]
+    want = viterbi_columns(targets, forest, CODE, 0, span=2, impl=impl)
+    got = viterbi_columns(targets, forest, CODE, 0, span=2, impl=impl, want_sse=False)
+    assert got[2] is None and isinstance(want[2], float)
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
 def test_replay_lands_on_the_encoders_anchors_at_span_two():
     w = _weights()
     unit = encode_unit(w, FORESTS2, (7,) * 512, CODE, span=2, scale_refit=0)
