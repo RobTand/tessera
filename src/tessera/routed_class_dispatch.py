@@ -154,6 +154,57 @@ def _routing_tables(expert_ids: torch.Tensor, routing_weights: torch.Tensor, exp
                     prefixes=prefixes, tokens=tokens, top_k=top_k)
 
 
+# Superblock widths of the RDNA route prefix plane, in row order.
+RDNA_ROUTE_WIDTHS = (8, 16, 32, 64)
+
+
+def _rdna_route_planes(expert_ids, routing_weights, experts):
+    """Return offsets, flat_sorted, rw_sorted, prefixes [4, E + 1], valid and peak.
+
+    Out-of-range IDs count in a sentinel bin, so they never reach scatter_add_.
+    Peak is -1 when an ID is out of range.
+    """
+    ids = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)
+    index = _routing_tables(ids, routing_weights, experts + 1, ids.device, ())
+    offsets = index.offsets[:-1]
+    counts = offsets.diff().long()  # int64 keeps ceil(count / 64) exact near INT32_MAX routes.
+    valid = offsets[-1] == index.routes
+    prefixes = torch.stack([_item_off(counts, bm) for bm in RDNA_ROUTE_WIDTHS])
+    return offsets, index.flat_sorted, index.rw_sorted, prefixes, valid, torch.where(valid, counts.max(), -1)
+
+
+def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...]) -> _Routing:
+    """Sort the routes once and keep each declared width that the largest live expert needs.
+
+    CPU routes and eager CUDA routes above 16 read the peak once and raise a named
+    GrammarError. Captured and short CUDA routes check IDs with _assert_async and size
+    widths from the route count, so a captured launch keeps its kernel when the IDs change.
+    """
+    if (expert_ids.dim() != 2 or expert_ids.shape[1] < 1 or routing_weights.shape != expert_ids.shape
+            or expert_ids.numel() > 2**31 - 1):
+        raise GrammarError("expert_ids and routing_weights must share [tokens, positive top_k] "
+                           "with at most INT32_MAX routes")
+    if expert_ids.dtype not in (torch.int32, torch.int64):
+        raise GrammarError("expert_ids must be int32 or int64")
+    if not routing_weights.is_floating_point():
+        raise GrammarError("routing_weights must be floating point")
+    tokens, top_k = (int(v) for v in expert_ids.shape)
+    offsets, flat_sorted, rw_sorted, prefixes, valid, peak = _rdna_route_planes(
+        expert_ids, routing_weights, experts)
+    message = f"RDNA expert_ids must satisfy 0 <= expert_ids < {experts}"
+    if expert_ids.is_cuda and (tokens * top_k <= 16 or torch.cuda.is_current_stream_capturing()):
+        torch._assert_async(valid, message)
+        peak = (tokens * top_k + experts - 1) // experts
+    else:
+        peak = int(peak.item())
+        if peak < 0:
+            raise GrammarError(message)
+    planes = dict(zip(RDNA_ROUTE_WIDTHS, prefixes.unbind(0)))
+    kept = {bm: planes[bm] for bm in widths if (peak <= 8 if bm == 8 else bm == 16 or peak > bm // 2)}
+    return _Routing(offsets=offsets, flat_sorted=flat_sorted, rw_sorted=rw_sorted,
+                    prefixes=kept, tokens=tokens, top_k=top_k)
+
+
 @dataclasses.dataclass(frozen=True)
 class _DispatchResources:
     streams: tuple

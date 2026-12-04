@@ -192,8 +192,8 @@ def test_loader_and_input_boundary(rd, monkeypatch):
     )
     assert "-ffp-contract=off" in flags
     monkeypatch.setattr(rd, "_extension", lambda *_: pytest.fail("loaded before validation"))
-    with pytest.raises(GrammarError, match="routing_weights"):
-        rd.route(torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1, dtype=torch.bfloat16), 1)
+    with pytest.raises(GrammarError, match="routing_weights must be floating point"):
+        rd.route(torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1, dtype=torch.int32), 1)
     with pytest.raises(GrammarError, match="kperm"):
         rd.dense(x, replace(wt, wire=replace(wt.wire, kperm=wt.wire.kperm.long())))
     for limit in (-inf, 0, -1., float("nan")):
@@ -214,20 +214,23 @@ def test_read_only_source_staging(rd, monkeypatch, tmp_path):
     assert_stages_and_hashes_transitive_includes(rd, monkeypatch, tmp_path)
 
 
-def test_routing_peak_and_capture(rd):
+def test_routing_peak_and_capture(rd, monkeypatch):
     torch = pytest.importorskip("torch")
     ids = torch.full((64, 1), 2, dtype=torch.int32)
     weights = torch.ones_like(ids, dtype=torch.float32)
     with torch.inference_mode():
-        eager = rd._route_index(ids, weights, 8, capture=False)
+        eager = rd.route(ids, weights, 8)
         assert eager.superblocks(64).tolist() == [0, 0, 0, 1, 1, 1, 1, 1, 1]
         assert eager.superblocks(32)[-1].item() == 2
-        captured = rd._route_index(ids, weights, 8, capture=True)
+        with monkeypatch.context() as capture:
+            capture.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+            capture.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+            captured = rd.route(ids, weights, 8)
         assert set(captured.prefixes) == {16}
         ids[0] = -1
         for n in (4, 64):
-            with pytest.raises(GrammarError, match="expert_ids must lie within the expert stack"):
-                rd._route_index(ids[:n], weights[:n], 8, capture=False)
+            with pytest.raises(GrammarError, match="RDNA expert_ids must satisfy 0 <= expert_ids < 8"):
+                rd.route(ids[:n], weights[:n], 8)
 
 
 def live():
@@ -441,7 +444,7 @@ def test_lazy_negative_views_cpu_and_boundary(rd, monkeypatch):
     monkeypatch.setattr(rd, "_extension", lambda _: SimpleNamespace(
         run=lambda *args: calls.append(args), reduce=lambda *args: calls.append(args)))
     x = torch.tensor([[1., -0.] * 8], dtype=torch.bfloat16)
-    routing = rd._route_index(torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1), 1, capture=False)
+    routing = rd.route(torch.zeros(1, 1, dtype=torch.int32), torch.ones(1, 1), 1)
     rd.routed_down(
         x._neg_view(),
         replace(wt, tables=wt.tables._neg_view(), scales=wt.scales._neg_view()),

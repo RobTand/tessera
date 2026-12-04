@@ -1,7 +1,7 @@
 """Standalone Wave32 BF16 window projections. Pricing uses the standard library."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from math import inf
 from operator import index
 from typing import TYPE_CHECKING
@@ -250,50 +250,14 @@ def dump(weight):
     return out
 
 
-def _route_index(expert_ids, routing_weights, experts, *, capture):
-    import torch
-    from .routed_class_dispatch import _item_off, _routing_tables
-
-    # A sentinel bin keeps invalid indices out of the scatter operation.
-    ids = expert_ids.masked_fill((expert_ids < 0) | (expert_ids >= experts), experts)
-    index = _routing_tables(ids, routing_weights, experts + 1, ids.device, ())
-    offsets = index.offsets[:-1]
-    counts = offsets.diff()
-    valid = offsets[-1] == index.routes
-    message = "expert_ids must lie within the expert stack"
-    if capture:
-        torch._assert_async(valid, message)
-        peak = (index.routes + experts - 1) // experts
-    else:
-        peak = int(torch.where(valid, counts.max(), -1).item())
-        if peak < 0:
-            raise GrammarError(message)
-    if index.routes > 2**31 - 64:
-        counts = counts.long()  # Leave room for the ceiling division in _item_off.
-    prefixes = {bm: _item_off(counts, bm) for bm in (16, 32, 64) if bm == 16 or peak > bm // 2}
-    return replace(index, offsets=offsets, prefixes=prefixes)
-
-
 def route(expert_ids, routing_weights, experts):
     """Sort routes once and choose block widths for both projections."""
-    import torch
-    from .rdna_quant import SUPPORTED_RDNA_ARCHS, probed_platform_token
+    from .routed_class_dispatch import rdna_route
 
     e = _count(experts, "experts")
     if not 0 < e <= 2**31-1:
         raise GrammarError("experts must fit a positive int32")
-    if (expert_ids.ndim != 2 or not expert_ids.shape[1] or expert_ids.numel() > 2**31-1
-            or expert_ids.dtype not in (torch.int64, torch.int32)):
-        raise GrammarError("expert_ids must be int32 or int64 [tokens, positive top_k] with at most INT32_MAX routes")
-    if (routing_weights.dtype != torch.float32 or routing_weights.shape != expert_ids.shape
-            or routing_weights.device != expert_ids.device):
-        raise GrammarError("routing_weights must be FP32 with the expert_ids shape and device")
-    if not expert_ids.is_cuda or not torch.version.hip:
-        raise ValueError("route needs a ROCm device")
-    if probed_platform_token(expert_ids.device, torch) not in SUPPORTED_RDNA_ARCHS:
-        raise ValueError("route needs gfx1151 or gfx1201")
-    with torch.cuda.device(expert_ids.device):
-        return _route_index(expert_ids, routing_weights, e, capture=torch.cuda.is_current_stream_capturing())
+    return rdna_route(expert_ids, routing_weights, e, (16, 32, 64))
 
 
 def _project(x, weight, p, routing, mode, limit, mul_weight):

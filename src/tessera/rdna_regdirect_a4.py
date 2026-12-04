@@ -89,31 +89,11 @@ def _wire(w):
 
 def route(expert_ids, routing_weights, experts):
     """Sort routes and choose tile widths from the eager peak or the capture shape."""
-    from dataclasses import replace
-    import torch
-    from .routed_class_dispatch import _item_off, _routing_tables
+    from .routed_class_dispatch import rdna_route
 
-    if _integer(experts, "experts") < 1 or expert_ids.ndim != 2 or expert_ids.size(1) < 1:
-        raise GrammarError("route requires positive experts and [tokens, top_k] expert_ids")
-    if not routing_weights.is_floating_point():
-        raise GrammarError("routing_weights must be floating point")
-    ids = expert_ids
-    if ids.dtype in (torch.int32, torch.int64):
-        ids = ids.masked_fill((ids < 0) | (ids >= experts), experts)
-    index = _routing_tables(ids, routing_weights, experts + 1, ids.device, ())
-    offsets = index.offsets[:-1]
-    counts = offsets.diff()
-    valid = offsets[-1] == index.routes
-    message = "expert_ids must be in [0, experts)"
-    if ids.is_cuda and torch.cuda.is_current_stream_capturing():
-        torch._assert_async(valid, message)
-        peak = (index.routes + experts - 1) // experts
-    else:
-        peak = int(torch.where(valid, counts.max(), -1).item())
-        if peak < 0:
-            raise GrammarError(message)
-    prefixes = {bm: _item_off(counts, bm) for bm in (16, 32, 64) if bm == 16 or peak > bm // 2}
-    return replace(index, offsets=offsets, prefixes=prefixes)
+    if _integer(experts, "experts") < 1:
+        raise GrammarError("route requires positive experts")
+    return rdna_route(expert_ids, routing_weights, experts, (16, 32, 64))
 
 
 def dump(wire):
