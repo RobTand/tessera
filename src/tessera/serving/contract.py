@@ -126,6 +126,7 @@ from ..metadata import (
     derive_smoke_attribution,
     derive_smoke_status,
     manifest_role_source,
+    module_activation_contract,
     parse_smoke_record,
     require_manifest_roles,
     route_wire_spelling,
@@ -3673,7 +3674,7 @@ def require_head_source_names(entry, keys, owners, text) -> None:
             raise ValueError(f"{sources[owner]}: {key} also targets the selected head {owner}")
 
 
-def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None, plan=None) -> None:
+def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None, plan=None, schemes=None) -> None:
     """Bind part targets and wires to their source owners in the runtime namespace."""
     entry = construction_entry(config.get("architectures"))
     offered = offered_head_owners(entry)
@@ -3705,6 +3706,19 @@ def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=N
                             or type(choice.get("q256")) is not int
                             or (choice.get("grid"), choice["q256"]) != (role.get("grid"), role.get("q256"))):
                         raise ValueError(f"{source}: the sealed plan must select the emitted LM head grid and q256")
+                    scheme = schemes[name]
+                    for field in ("grid", "q256"):
+                        value = scheme.get(field)
+                        if type(value) is not type(choice[field]) or value != choice[field]:
+                            raise ValueError(f"{source}: LM head scheme {field} disagrees with the sealed plan")
+                    family = scheme["family"]
+                    if (choice["grid"] not in ROUTES[family]["grids"]
+                            or family != module["family"] or family != role.get("family", family)):
+                        raise ValueError(f"{source}: LM head scheme family disagrees with the sealed plan or manifest")
+                    operator = module_activation_contract(family, scheme, name)
+                    if (operator != module_activation_contract(family, choice, source)
+                            or operator != role.get("activation_contract", operator)):
+                        raise ValueError(f"{source}: LM head scheme activation_contract disagrees with the sealed plan or role")
                     owners[source] = owner
             if target != owner or wire_owner != owner:
                 raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
