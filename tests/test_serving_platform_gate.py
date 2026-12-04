@@ -545,3 +545,28 @@ def test_fused_e4m3_build_flags():
     with pytest.raises(ValueError, match="^E4M3 MMA requires sm_89 or later, got sm_86$"):
         _cflags("sm_86", fp8=True, mma8=True)
     assert "-DTESSERA_ROUTED_FUSED_MMA8=1" in _cflags("sm_89", fp8=True, mma8=True)
+
+
+@pytest.mark.parametrize("platform", ["sm_80", "sm_86", "sm_89", "sm_120", "sm_121", "gfx1201", None, ""])
+def test_regdirect_t2_platform(platform, monkeypatch):
+    from tessera import routed_fused
+    from tessera.e4m3_operands import decoder_matches_platform
+    from tessera.metadata import FP8_T2, REGDIRECT_LIBRARY
+    from tessera.regdirect_launch import REGDIRECT_T2_PAIR as pair
+    from tessera.serving import dispatch_spec as spec
+
+    allowed = platform in ("sm_121", None, "")
+    assert decoder_matches_platform(pair[1], platform) == allowed
+    options = census_module.platform_expectation("TESSERA_E4M3_K1", platform, {"decode": {pair}})
+    assert (pair in options["decode"]) == allowed
+    scope = dict(structure=spec.STRUCTURE_ROUTED_MOE, platform=platform)
+    launches = spec.route_launches(spec.TESSERA_FP8, include_experimental=True, **scope)
+    assert (pair in {(row["symbol"], row["decoder"]) for row in launches}) == allowed
+    assert pair not in spec.qualification_launch_pairs(spec.TESSERA_FP8, **scope)
+
+    monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
+    if platform == "sm_121":
+        assert routed_fused.regdirect_library_for(platform, "layer") == REGDIRECT_LIBRARY
+    else:
+        with pytest.raises(ValueError, match=f"^layer: {FP8_T2} requires NVIDIA sm_121, got {platform}$"):
+            routed_fused.regdirect_library_for(platform, "layer")

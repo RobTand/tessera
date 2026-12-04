@@ -25420,6 +25420,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:e4m3_operands",
+        "//src/tessera:metadata",
+        "//src/tessera:regdirect_launch",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
@@ -26612,6 +26614,7 @@ ts_py_library(
     deps = [
         "//experiments:step4_route_qualification",
         "//src/tessera:__init__",
+        "//src/tessera:regdirect_launch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/dispatch_spec",
         ":step4_route_qualification_support",
