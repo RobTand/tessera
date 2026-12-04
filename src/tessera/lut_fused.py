@@ -111,8 +111,13 @@ _MAX_TARGETS = 33_333_331
 #: of two.  Unset takes ``_TILE_DEFAULT``.  A measurement knob, never a
 #: correctness one: every program masks its trials and lanes, so every tile
 #: writes the same floats.  Read per fit.
+#:
+#: ``(8, 16)`` keeps ``[T, LANES]`` at 8 fp32 elements per thread at ``LANES=512``
+#: (``89`` regs, ``0`` spills, ``0`` STL/LDL across ``LANES=32..512`` on GB10
+#: ``sm_121a``); the former ``(16, 4)`` spilled 292 regs per thread at ``LANES=512``
+#: (``319`` STL, ``292`` LDL) and ran ``_fit_lut`` 1.77x slower.
 _TILE_ENV = "TESSERA_LUT_FUSED_TILE"
-_TILE_DEFAULT = (16, 4)
+_TILE_DEFAULT = (8, 16)
 #: Targets per ``_suffix`` and ``_prefix`` program.
 _ELEMENTS = 4096
 
