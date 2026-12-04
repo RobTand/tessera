@@ -595,8 +595,7 @@ def test_census_uses_each_owners_declared_activation_and_launch():
             module_schemes=schemes, phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
             runtime_image="example/qwen@sha256:" + "a" * 64, execution_mode="eager", compiled=False,
             cells=[], contract_for={"TESSERA_FP8": t1},
-            expected=lambda family, regime, kind: tool.expected_pairs(
-                family, regime, kind, compiled=False, platform="sm_121"),
+            expected=lambda *_: {t1_pair, REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_T2},
             symbol_for={}, symbol_base=moe_census_symbol_base, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
             policy_prefixes=("TESSERA_FP8:",))["problems"]
 
