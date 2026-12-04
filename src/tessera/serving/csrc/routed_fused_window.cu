@@ -2053,6 +2053,116 @@ __global__ void token_sum_shared_kernel(const uint16_t* __restrict__ routed,
     *reinterpret_cast<uint4*>(out + t * width + c) = o;
 }
 
+// ---------------------------------------------------------------- route worklist
+// One MoE layer's routing tables in one launch (tessera#2412), bit for bit
+// ``routed_class_dispatch._routing_tables``: offsets, the stable expert sort of
+// the routes, their fp32 weights in that order, every declared width's item
+// prefix and the two zeroed claim counters.  One CTA.  Pass 1 counts each
+// expert; one warp scans the offsets and one warp each width's prefix of
+// ceil(count / bm).  Pass 2 takes the routes in chunks of one per thread, in
+// route order: a route's place is its expert's offset, plus that expert's
+// routes in earlier chunks (the cursor), in earlier warps of this chunk and in
+// lower lanes of this warp (``__match_any_sync``).  That is the stable sort.
+constexpr int WORKLIST_THREADS = 1024;
+constexpr int WORKLIST_WARPS = WORKLIST_THREADS / 32;
+constexpr int WORKLIST_WIDTHS_MAX = WORKLIST_WARPS - 1;    // warp 0 scans the offsets
+constexpr unsigned WORKLIST_LANES = 0xffffffffu;
+// Shared memory: count [E] and cursor [E + 1] ints, and one byte per warp per
+// expert (a warp holds at most 32 routes of one chunk).
+__host__ __device__ constexpr int worklist_smem_bytes(int experts) {
+    return 4 * experts + 4 * (experts + 1) + WORKLIST_WARPS * experts;
+}
+// The dynamic shared memory a block takes on every target without an opt-in.
+constexpr int WORKLIST_SMEM_DEFAULT = 48 * 1024;
+constexpr int WORKLIST_EXPERTS_MAX = (WORKLIST_SMEM_DEFAULT - 4) / (8 + WORKLIST_WARPS);
+
+struct WorklistWidths { int n; int bm[WORKLIST_WIDTHS_MAX]; };
+
+// out[i] = sum of value(j < i) for i <= n, by the calling warp.
+template <class F>
+__device__ __forceinline__ void worklist_scan(int n, F value, int32_t* out) {
+    const int lane = threadIdx.x & 31;
+    const int per = (n + 31) / 32;
+    const int lo = min(n, lane * per), hi = min(n, lo + per);
+    int sum = 0;
+    for (int i = lo; i < hi; ++i) sum += value(i);
+    int incl = sum;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int v = __shfl_up_sync(WORKLIST_LANES, incl, d);
+        if (lane >= d) incl += v;
+    }
+    int run = incl - sum;
+    for (int i = lo; i < hi; ++i) {
+        out[i] = run;
+        run += value(i);
+    }
+    if (lane == 31) out[n] = incl;
+}
+
+// The weight's fp32 bits, as ``Tensor.to(torch.float32)`` gives them.
+__device__ __forceinline__ uint32_t worklist_f32(float w) { return __float_as_uint(w); }
+__device__ __forceinline__ uint32_t worklist_f32(__nv_bfloat16 w) {
+    return (uint32_t)__bfloat16_as_ushort(w) << 16;
+}
+__device__ __forceinline__ uint32_t worklist_f32(__half w) { return __float_as_uint(__half2float(w)); }
+
+template <class IdT, class WT>
+__global__ void __launch_bounds__(WORKLIST_THREADS, 1) route_worklist_kernel(
+        const IdT* __restrict__ ids, const WT* __restrict__ weights, int64_t P, int E, WorklistWidths widths,
+        int32_t* __restrict__ offsets, int32_t* __restrict__ flat_sorted, uint32_t* __restrict__ rw_sorted,
+        int32_t* __restrict__ item_off, int32_t* __restrict__ claims) {
+    extern __shared__ __align__(128) uint8_t smem[];   // every kernel here declares it at 128
+    int32_t* count = reinterpret_cast<int32_t*>(smem);
+    int32_t* cursor = count + E;
+    uint8_t* warp_count = reinterpret_cast<uint8_t*>(cursor + E + 1);   // [WORKLIST_WARPS][E]
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    for (int e = tid; e < E; e += WORKLIST_THREADS) count[e] = 0;
+    for (int i = tid; i < WORKLIST_WARPS * E; i += WORKLIST_THREADS) warp_count[i] = 0;
+    if (tid < 2) claims[tid] = 0;
+    __syncthreads();
+    for (int64_t r = tid; r < P; r += WORKLIST_THREADS) {
+        const int64_t e = (int64_t)ids[r];
+        if (e < 0 || e >= E) __trap();   // an expert ID outside [0, E): fail closed before any write
+        atomicAdd(&count[e], 1);
+    }
+    __syncthreads();
+    if (warp == 0) {
+        worklist_scan(E, [&](int e) { return count[e]; }, cursor);
+    } else if (warp <= widths.n) {
+        const int64_t bm = widths.bm[warp - 1];
+        worklist_scan(E, [&](int e) { return (int)(((int64_t)count[e] + bm - 1) / bm); },
+                      item_off + (int64_t)(warp - 1) * (E + 1));
+    }
+    __syncthreads();
+    for (int e = tid; e <= E; e += WORKLIST_THREADS) offsets[e] = cursor[e];
+    for (int64_t base = 0; base < P; base += WORKLIST_THREADS) {
+        const int64_t r = base + tid;
+        const int e = r < P ? (int)ids[r] : -1;      // -1: a lane past the routes, no expert's peer
+        const unsigned peers = __match_any_sync(WORKLIST_LANES, e);
+        const int leader = __ffs(peers) - 1;
+        const int peers_n = __popc(peers);
+        if (e >= 0 && lane == leader) warp_count[warp * E + e] = (uint8_t)peers_n;
+        __syncthreads();
+        int place = 0;
+        if (e >= 0 && lane == leader) {
+            place = cursor[e];
+            for (int w = 0; w < warp; ++w) place += warp_count[w * E + e];
+        }
+        place = __shfl_sync(WORKLIST_LANES, place, leader) + __popc(peers & ((1u << lane) - 1u));
+        if (e >= 0) {
+            flat_sorted[place] = (int32_t)r;
+            rw_sorted[place] = worklist_f32(weights[r]);
+        }
+        __syncthreads();
+        if (e >= 0 && lane == leader) {
+            atomicAdd(&cursor[e], peers_n);           // one leader per warp holding e; the sum is order-free
+            warp_count[warp * E + e] = 0;
+        }
+        __syncthreads();
+    }
+}
+
 int max_dynamic_smem_bytes(int device) {
     int v = 0;
     C10_CUDA_CHECK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
@@ -4097,6 +4207,60 @@ void dense_forward_fp4(
 }
 #endif  // TESSERA_ROUTED_FUSED_FP4
 
+// The routing tables of one MoE layer (route_worklist_kernel).  Returns
+// ``ints`` -- offsets [E + 1], flat_sorted [P], one item prefix [E + 1] per
+// width in ``widths`` order, then the two claim counters (0: gate/up, 1:
+// down), zeroed -- and rw_sorted, fp32 [P].
+std::tuple<torch::Tensor, torch::Tensor> route_worklist(torch::Tensor ids, torch::Tensor weights,
+                                                         int64_t experts, std::vector<int64_t> widths) {
+    TORCH_CHECK(ids.is_cuda() && ids.dim() == 2 && ids.is_contiguous()
+                && (ids.scalar_type() == torch::kInt32 || ids.scalar_type() == torch::kInt64),
+                "expert_ids must be contiguous int32 or int64 CUDA [T, top_k]");
+    TORCH_CHECK(weights.device() == ids.device() && weights.sizes() == ids.sizes() && weights.is_contiguous()
+                && (weights.scalar_type() == torch::kFloat32 || weights.scalar_type() == torch::kBFloat16
+                    || weights.scalar_type() == torch::kFloat16),
+                "routing_weights must be contiguous fp32, bf16 or fp16 [T, top_k] on expert_ids' device");
+    TORCH_CHECK(!ids.is_neg() && !weights.is_neg(), "routing tensors must not be negative views");
+    TORCH_CHECK(experts >= 1 && experts <= WORKLIST_EXPERTS_MAX, "the route worklist serves 1 .. ",
+                WORKLIST_EXPERTS_MAX, " experts in ", WORKLIST_SMEM_DEFAULT, " bytes of shared memory, not ", experts);
+    TORCH_CHECK(widths.size() <= (size_t)WORKLIST_WIDTHS_MAX, "the route worklist derives at most ",
+                WORKLIST_WIDTHS_MAX, " widths");
+    const int64_t P = ids.numel();
+    TORCH_CHECK(P <= CLAIM_MAX, "the route count must fit int32");
+    WorklistWidths w{};
+    w.n = (int)widths.size();
+    for (int i = 0; i < w.n; ++i) {
+        TORCH_CHECK(widths[i] >= 1 && widths[i] <= CLAIM_MAX, "a superblock width must be a positive int32");
+        w.bm[i] = (int)widths[i];
+    }
+    const int64_t E1 = experts + 1;
+    auto ints = at::empty({E1 + P + w.n * E1 + 2}, ids.options().dtype(torch::kInt32));
+    auto rw = at::empty({P}, ids.options().dtype(torch::kFloat32));
+    int32_t* base = ints.data_ptr<int32_t>();
+    const c10::cuda::CUDAGuard guard(ids.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int smem = worklist_smem_bytes((int)experts);
+    auto run = [&](auto id, auto weight) {
+        using IdT = decltype(id);
+        using WT = decltype(weight);
+        route_worklist_kernel<IdT, WT><<<1, WORKLIST_THREADS, smem, stream>>>(
+            reinterpret_cast<const IdT*>(ids.data_ptr()), reinterpret_cast<const WT*>(weights.data_ptr()),
+            P, (int)experts, w, base, base + E1, reinterpret_cast<uint32_t*>(rw.data_ptr<float>()),
+            base + E1 + P, base + E1 + P + w.n * E1);
+    };
+    auto by_weight = [&](auto id) {
+        switch (weights.scalar_type()) {
+            case torch::kFloat32: run(id, float{}); break;
+            case torch::kBFloat16: run(id, __nv_bfloat16{}); break;
+            default: run(id, __half{}); break;
+        }
+    };
+    if (ids.scalar_type() == torch::kInt32) by_weight(int32_t{});
+    else by_weight(int64_t{});
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {ints, rw};
+}
+
 
 torch::Tensor token_sum_input(Operand input, const torch::Tensor& out) {
     const auto& [name, tensor] = input;
@@ -4160,6 +4324,8 @@ void token_sum_shared(torch::Tensor routed, torch::Tensor shared, torch::Tensor 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("token_sum", &token_sum);
     m.def("token_sum_shared", &token_sum_shared);
+    m.def("route_worklist", &route_worklist);
+    m.attr("WORKLIST_EXPERTS_MAX") = WORKLIST_EXPERTS_MAX;
 #if !TESSERA_ROUTED_FUSED_FP4
     m.def("routed_fused_forward", &routed_fused_forward);
     m.def("dense_forward", &dense_forward);
