@@ -3876,7 +3876,8 @@ def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
         for digest in (summary["receipt_sha256"], summary["tool"]["tree_sha256"]):
             if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
                 raise ValueError(f"{at}: receipt and tool need SHA-256 digests")
-        if summary["image_digest"] != cell_runtime_scope(cell)[0]:
+        image, _ = cell_runtime_scope(cell)
+        if summary["image_digest"] != image and not (projected and summary["image_digest"] == image.partition("@")[2]):
             raise ValueError(f"{at}: image_digest differs")
         if not isinstance(summary["records"], list):
             raise ValueError(f"{at}: records must be an array")

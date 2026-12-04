@@ -1079,7 +1079,13 @@ def test_arithmetic_receipt_gate(contract, tmp_path, case):
     if case in ("pass", "by_rule", "routed_pass", "routed_projections"):
         reader.check_arithmetic_receipts(payload, tmp_path, rule, summaries=summaries)
         if case == "routed_projections":
-            for field, bad in (("producer_script_sha256", "short"), ("producer_script_path", "")):
+            digest = summary["image_digest"].split("@")[1]
+            summary["image_digest"] = digest
+            path.write_text(json.dumps(summary))
+            cell["evidence"]["arithmetic"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            reader.check_arithmetic_receipts(payload, tmp_path, rule, summaries=summaries)
+            for field, bad in (("image_digest", "sha256:" + "0" * 64), ("image_digest", "other@" + digest),
+                               ("producer_script_sha256", "short"), ("producer_script_path", "")):
                 valid = summary[field]
                 summary[field] = bad
                 path.write_text(json.dumps(summary))
