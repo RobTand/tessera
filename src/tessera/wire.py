@@ -60,6 +60,14 @@ def field_widths(rate: int, span: int) -> "tuple[int, ...]":
     return (rate,) + (rate + 1,) * (span - 1)
 
 
+def _refuse_out_of_range(values: np.ndarray, width: int) -> None:
+    if values.size and (values.max() >= (1 << width) or values.min() < 0):
+        raise GrammarError(
+            f"value out of range for a {width}-bit field: "
+            f"[{values.min()}, {values.max()}]"
+        )
+
+
 def _to_bits(values: np.ndarray, width: int) -> np.ndarray:
     """MSB-first bit expansion of an integer array."""
     if width < 0:
@@ -76,11 +84,7 @@ def _to_bits(values: np.ndarray, width: int) -> np.ndarray:
                 "holds exactly one value and it is 0"
             )
         return np.zeros(0, dtype=np.uint8)
-    if values.size and (values.max() >= (1 << width) or values.min() < 0):
-        raise GrammarError(
-            f"value out of range for a {width}-bit field: "
-            f"[{values.min()}, {values.max()}]"
-        )
+    _refuse_out_of_range(values, width)
     shifts = np.arange(width - 1, -1, -1, dtype=np.int64)
     return ((values.astype(np.int64)[:, None] >> shifts) & 1).astype(np.uint8).ravel()
 
@@ -152,6 +156,17 @@ def _from_bits(bits: np.ndarray, width: int) -> np.ndarray:
 def pack_uniform(values: torch.Tensor, width: int) -> bytes:
     """Pack a flat integer tensor at a fixed bit width, MSB-first."""
     flat = values.detach().cpu().numpy().ravel()
+    # A width the byte already carries is packed as bytes, not through the
+    # one-byte-per-bit expansion ``unpack_uniform`` also skips: the scale-refine
+    # plane is 65 536 four-bit words per unit.  The range refusal is shared.
+    if width in (4, 8):
+        _refuse_out_of_range(flat, width)
+        narrow = flat.astype(np.uint8)
+        if width == 8:
+            return narrow.tobytes()
+        if narrow.size % 2:
+            narrow = np.append(narrow, np.uint8(0))
+        return ((narrow[0::2] << 4) | narrow[1::2]).tobytes()
     return np.packbits(_to_bits(flat, width), bitorder="big").tobytes()
 
 
