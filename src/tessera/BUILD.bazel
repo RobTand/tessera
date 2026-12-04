@@ -2734,6 +2734,7 @@ ts_py_library(
         ":moe_execution",
         ":resident_pricing",
         ":serving/__init__",
+        ":serving/contract",
         ":serving/scheme",
         ":serving_plan",
         ":shared_candidate",

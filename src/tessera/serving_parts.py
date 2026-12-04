@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 
 if __package__:
+    from .serving.contract import require_part_head_sources
     from .vocab_geometry import vocab_parallel_rows
     from . import DISTRIBUTION
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
@@ -69,6 +70,13 @@ else:
     requires_input_global_scale = _metadata.requires_input_global_scale
     routed_native_library = _metadata.routed_native_library
     vocab_parallel_rows = import_module(".vocab_geometry", _namespace).vocab_parallel_rows
+
+    def require_part_head_sources(config, keys, modules):
+        from runpy import run_path
+
+        _siblings.__version__ = run_path(str(_init))["__version__"]
+        contract = import_module(".serving.contract", _namespace)
+        contract.require_part_head_sources(config, keys, modules)
 
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
@@ -788,9 +796,9 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     whole = source_part_identity(source, stamped_files, digest_cache=source_digest_cache)
     prove_source_part(part["identity"]["source"], whole, f"partition {rank}")
     index = read_serving_manifest(path / "model.safetensors.index.json")
-    _prove_part_contents(rank, count, path, part, manifest, index, whole, sha256_file)
     config = read_serving_manifest(path / "tessera_part_config.json")
     source_config = read_serving_manifest(source / "config.json")
+    _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, sha256_file)
     source_config.pop("quantization_config", None)
     if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
@@ -822,7 +830,7 @@ def consumed_input_content(path, plan, hessian, authority, scales=None):
     return current
 
 
-def _prove_part_contents(rank, count, path, part, manifest, index, whole, hash_file):
+def _prove_part_contents(rank, count, path, part, manifest, index, whole, source_config, hash_file):
     """The single-part ownership and written-payload proof used by assembly."""
     _require_part_carriers(part, manifest)
     owned = set(part["source_tensors"])
@@ -835,7 +843,10 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, hash_f
                          f"its source tensors live in: stamped "
                          f"{sorted(part['identity']['source']['files'])[:5]}, read {sorted(read)[:5]}")
     local_map = index["weight_map"]
-    if set(local_map) != _expected_outputs(owned, manifest["modules"]):
+    modules = manifest["modules"]
+    if modules:
+        require_part_head_sources(source_config, whole["tensors"], modules)
+    if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
     if files != set(part["output_sha256"]):
@@ -965,7 +976,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     with _HashAhead(_output_payloads(loaded)) as hashed:
         for rank, path, part, manifest, config, index in loaded:
             owned, local_map, payloads = _prove_part_contents(
-                rank, count, path, part, manifest, index, whole, hashed.sha256)
+                rank, count, path, part, manifest, index, whole, source_config, hashed.sha256)
             if covered & owned:
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)
