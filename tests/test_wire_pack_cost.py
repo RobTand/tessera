@@ -78,7 +78,7 @@ def _body(rows, rates, span, seed):
 
 
 class _Widest(TorchDispatchMode):
-    """The byte size of the largest tensor any operation produced."""
+    """The byte size of the largest new tensor any operation produced."""
 
     def __init__(self):
         super().__init__()
@@ -86,8 +86,13 @@ class _Widest(TorchDispatchMode):
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         out = func(*args, **(kwargs or {}))
+        held = {
+            t.untyped_storage().data_ptr()
+            for t in tree_flatten((args, kwargs))[0] if isinstance(t, torch.Tensor)
+        }
         for leaf in tree_flatten(out)[0]:
-            if isinstance(leaf, torch.Tensor):
+            # A view of an operand is no new memory, however wide it reads.
+            if isinstance(leaf, torch.Tensor) and leaf.untyped_storage().data_ptr() not in held:
                 self.widest = max(self.widest, leaf.numel() * leaf.element_size())
         return out
 
