@@ -191,6 +191,45 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
             assert len(ov) == 1 and ov[0]["target"] == stack
 
 
+def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():
+    """RDNA routed geometry checks E2M1x2 per-code rates (q256 * grid.arity), not per-weight q256."""
+    from tessera.resident_pricing import RDNA_PRICING_PLATFORMS
+
+    stack = "model.layers.0.mlp.experts"
+    shapes = {
+        f"{stack}.0.{role}.weight": ((256, 128) if role == "down_proj" else (128, 256))
+        for role in export.EXPERT_PROJECTIONS
+    }
+    config = {"hidden_size": 256, "moe_intermediate_size": 128, "num_experts": 1}
+
+    for platform in sorted(RDNA_PRICING_PLATFORMS):
+        # E2M1x2 has arity=2: q256=896 (3.5 bpw) -> 1792 per code -> uniform rate 7 across all columns.
+        # q256=768 (3.0 bpw) -> 1536 per code -> uniform rate 6 across all columns.
+        for rung in (768, 896):
+            plan = export.project_expert_plan(
+                shapes, config,
+                {stack: {"grid": "E2M1x2", "q256": rung, "activation_contract": "e2m1_group16_ue4m3_static"}},
+                target_platform=platform,
+            )
+            assert plan["stacks"][stack]["q256"] == rung
+
+        # E2M1x2 q256=832 (3.25 bpw) -> 1664 per code -> 6.5 bits/code alternating [6,7,...]: refused on RDNA.
+        with pytest.raises(SystemExit, match="RDNA rate changes inside an original K=16 group"):
+            export.project_expert_plan(
+                shapes, config,
+                {stack: {"grid": "E2M1x2", "q256": 832, "activation_contract": "e2m1_group16_ue4m3_static"}},
+                target_platform=platform,
+            )
+
+        # E4M3 (arity=1) q256=896 (3.5 bpw) -> alternating [3,4,...]: still refused on RDNA.
+        with pytest.raises(SystemExit, match="RDNA rate changes inside an original K=16 group"):
+            export.project_expert_plan(
+                shapes, config,
+                {stack: {"grid": "E4M3", "q256": 896, "activation_contract": "fp8_per_token_dynamic"}},
+                target_platform=platform,
+            )
+
+
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])
