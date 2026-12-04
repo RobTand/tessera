@@ -33,11 +33,21 @@ import torch
 
 import functools
 
-from ._encode_tables import (E4M3_NORMAL_BYTES, _descendant_values, _lut_cost,
-                             _subset_table, _transition_tables)
+from ._encode_tables import (
+    E4M3_NORMAL_BYTES,
+    EncodedUnit,
+    _canonical_release_order,
+    _descendant_values,
+    _lut_cost,
+    _subset_table,
+    _transition_tables,
+    e2m1_value_table,
+    grid_value_table,
+    grid_vector_table,
+    require_memory,
+)
 from .alphabet import (
     E2M1_GRID,
-    E2M1_VALUES,
     GAUSSIAN_SOURCE,
     GROUP_SCALED_SOURCE,
     AnchorForest,
@@ -54,7 +64,7 @@ from .diagonals import (
 from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost
-from .grammar import release_quota, require_release_defined, require_scale_groups
+from .grammar import require_release_defined, require_scale_groups
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
 
@@ -72,28 +82,6 @@ __all__ = [
 ]
 
 
-def require_memory(code: ConvCode) -> ConvCode:
-    """Refuse a convolutional code with no memory, at both ends of the wire.
-
-    The encoder reads a super-symbol's select bit as ``state >> (memory - 1)``
-    and the decoder builds its start states as ``1 << (memory - 1)``.  At
-    ``memory = 0`` those are a shift by minus one: torch evaluates the first as
-    zero and raises nothing, so the vectorised trellis reports anchors it did
-    not emit, and the second raises a bare ``ValueError: negative shift count``
-    one layer later.  A code with no memory is not a degenerate case this
-    trellis defines, and a silently wrong encode is worse than a refusal, so
-    both ends refuse it by name.  ``ConvCode`` itself is wire (its memory and
-    generators are bound into the encoder profile id) and is left alone; this
-    is the check the two consumers make.
-    """
-    if code.memory < 1:
-        raise GrammarError(
-            f"a convolutional code needs at least one memory element, got "
-            f"{code.memory}; the select bit is state >> (memory - 1) and the "
-            f"decoder's start states are 1 << (memory - 1)"
-        )
-    return code
-
 #: Entries in the per-unit scale table of a ``ScalePlaneKind.LUT`` plane.  The
 #: SCALE_REFINE plane is four bits per half, so sixteen is what a nibble
 #: indexes; fewer is legal on the wire and wastes index bits.
@@ -101,141 +89,6 @@ LUT_ENTRIES = 16
 
 #: E4M3 scale grid, used for the segment-2b refinement (S6b).
 _E4M3_MAX = 448.0
-
-
-def e2m1_value_table(device=None, dtype=torch.float32) -> torch.Tensor:
-    return torch.tensor(E2M1_VALUES, device=device, dtype=dtype)
-
-
-def grid_value_table(
-    grid: PayloadGrid = E2M1_GRID, device=None, dtype=torch.float32
-) -> torch.Tensor:
-    """``slot -> value`` for any payload grid.
-
-    TESSERA-4 and TESSERA-8 are one construction at two grid widths, so every
-    place that used to reach for the E2M1 table takes the forest's own grid
-    instead.  ``e2m1_value_table`` survives as the TESSERA-4 spelling because
-    the kernel lane and the NVFP4 materialiser are E2M1 by definition.
-    """
-    if grid.arity != 1:
-        raise GrammarError(
-            f"grid {grid.name} has arity {grid.arity}: a code decodes to "
-            f"{grid.arity} values, not one. Use grid_vector_table."
-        )
-    return torch.tensor(grid.values, device=device, dtype=dtype)
-
-
-def grid_vector_table(
-    grid: PayloadGrid = E2M1_GRID, device=None, dtype=torch.float32
-) -> torch.Tensor:
-    """``[size, arity]`` -- every code's reconstruction, whatever its width.
-
-    The scalar table is the ``arity == 1`` column of this one, so the encoder
-    and decoder run the arity-1 path through the same expression: a sum over a
-    length-1 axis is exact in floating point, which is what makes "arity 1 is
-    byte-identical" a property rather than a hope.
-    """
-    return torch.tensor(grid.values, device=device, dtype=dtype).reshape(
-        grid.size, grid.arity
-    )
-
-
-@dataclass
-class EncodedUnit:
-    """One encoded Linear: every plane, plus what the accountant needs."""
-
-    rates: "tuple[int, ...]"
-    anchors: torch.Tensor        # [rows, cols] int64, index into forest anchors
-    codes: torch.Tensor          # [rows, cols] int64, E2M1 nibble after Stage C
-    body_bits: torch.Tensor      # [rows, cols] uint8, the R input bits per position
-    completion_bits: torch.Tensor  # [rows, cols] int64, the c completion bits
-    scale_base: torch.Tensor     # [groups] uint8, E8M0 exponent byte
-    scale_refine: torch.Tensor   # [halves] uint8, 4-bit refinement word
-    release_index: torch.Tensor  # [n_released] int64, flat position indices
-    release_code: torch.Tensor   # [n_released] int64, the override nibble
-    # The unweighted squared error of this unit's reconstruction against the
-    # weight it was built from, in the weight's own units -- ``sum (w - s q)^2``
-    # over the planes and codes the unit carries, computed after release.
-    # Diagnostic, never wire: no plane holds it and ``unit_artifact`` parses one
-    # back as 0.0, so two units with different ``sse`` can be byte-identical.
-    sse: float
-    rotation: RotationState = RotationState.NONE
-    rotation_block: int = 1
-    diagonals: "Diagonals | None" = None   # segment 2a, None when not fitted
-    # The segment-2b block geometry.  Stored because a decoder holding only the
-    # planes cannot otherwise turn ``scale_base``/``scale_refine`` back into a
-    # per-position scale: the byte counts alone do not say which axis they run
-    # along.  These travel in the manifest geometry on the wire.
-    group: int = 32
-    half: int = 16
-    # The completion depth this unit was *encoded* at, or None for "as deep as
-    # each rate allows".  It is not the same as ``3 - R``: the encoder truncates
-    # to ``min(completion, depth)`` (see ``encode_unit``), so a unit written at
-    # completion=0 carries no completion information at all.  The serialiser
-    # needs it to size the COMPLETION plane at the depth that was used rather
-    # than the depth the rate leaves room for -- writing the wider plane is what
-    # made every rung of a family weigh the same.
-    completion_limit: "int | None" = None
-    # How many scale-plane refits the encoder ran (``encode_unit``): that many
-    # trellis passes and that many refits, the last refit trailing.  Not wire:
-    # the bytes decode identically at any value.  Recorded because two units
-    # built at different settings are different renderings of one weight, and
-    # a merge that mixes them should be able to see that it did.
-    scale_refit: int = 0
-    # The super-symbol length L of the trellis (``trellis.py``): one select
-    # bit per L positions, ``L - 1`` stored two-bit labels, ``LR + L - 1``
-    # body bits per super-symbol.  Wire: the reader needs it to slice the body
-    # and to replay the code, so it travels in the manifest and is bound into
-    # the encoder profile id.  ``1`` is the per-position trellis, byte for byte.
-    span: int = 1
-    # The scale plane's *kind*.  ``S6B`` is ``scale_base`` + ``scale_refine``
-    # read by ``scales_from_planes``.  ``LUT`` drops the base plane: the
-    # SCALE_REFINE nibble indexes ``scale_lut`` -- up to sixteen distinct E4M3
-    # bytes chosen per unit -- times ``scale_global``.  Same 4 bits per half,
-    # half the plane's bytes, and the half's scale is still one E4M3 behind an
-    # fp32 global, which is exactly the NVFP4 tile's two-level scale.
-    scale_plane: ScalePlaneKind = ScalePlaneKind.S6B
-    scale_lut: "torch.Tensor | None" = None   # [<=16] uint8 E4M3FN bytes, ascending
-    scale_global: float = 1.0
-    # The BODY plane's *kind* (schema minor 2).  Under ``WINDOW`` the trellis
-    # is the bitshift trellis: ``anchors`` holds the per-position STATE (the
-    # last ``window_bits`` bits of the column's stream), ``body_bits`` the R
-    # new bits per position, ``codes`` is ``window_codes[state]``, and the
-    # completion plane is empty.  ``window_codes`` is the table -- one grid
-    # code per state -- and it travels on the ALPHABET plane.  Wire, all
-    # three: bound into the encoder profile id and read off the manifest.
-    body: BodyKind = BodyKind.TCQ
-    window_bits: int = 0
-    window_codes: "torch.Tensor | None" = None   # [2^window_bits] uint8 grid codes
-    # A CHANNEL scale plane (schema minor 3): one fp16 word per output row,
-    # times ``scale_global``; ``scale_base`` and ``scale_refine`` are empty.
-    # Travels on the DIAG_SV plane (``scale_channel.py``).
-    scale_rows: "torch.Tensor | None" = None     # [rows] fp16
-    # What the window table's spread request actually bought (#84).  A grid
-    # has a largest finite magnitude, so a spread that would place the
-    # outermost quantile past it clamps and the table stops widening; on E4M3
-    # a 4x request delivers 1.167x of the shipped reach and piles a quarter of
-    # the entries onto 448.  Diagnostic, never wire -- like ``sse``, no plane
-    # holds it and ``unit_artifact`` parses a unit back with it unset -- but
-    # the encoder is where the clamp happens, so the encoder is where it is
-    # recorded rather than left for a caller to re-derive.
-    table_reach: "WindowTableReach | None" = None
-    # The reach spellings the encoder was told (schema minor 5): the window
-    # table's seed and spread, and the CHANNEL plane's modelled row spread.
-    # Recorded so the artifact states what cut it -- ``unit_artifact``
-    # binds them into the encoder profile id and onto the manifest, which is
-    # what makes equal ids mean equal reach terms.  The spellings, not the
-    # resolved values: ``None`` is the grid-derived default (the amax-bounded
-    # source under a block plane, ``scale_channel.default_channel_sigma``
-    # under a CHANNEL plane), the same convention the checkpoint config's
-    # ``wire.recipes`` already uses.
-    window_seed: int = 0
-    window_sigma: "float | None" = None
-    channel_sigma: "float | None" = None
-
-    @property
-    def released_positions(self) -> int:
-        return int(self.release_index.numel())
 
 
 @functools.lru_cache(maxsize=32)
@@ -4173,70 +4026,3 @@ def _completion_choice(
     if weights is not None:
         err = err * weights.reshape(steps, arity, -1).permute(0, 2, 1).unsqueeze(2)
     return err.sum(dim=3).argmin(dim=2)
-
-
-def _canonical_release_order(
-    decoded: torch.Tensor, cols: int, superblock: int, total: int
-) -> torch.Tensor:
-    """S9's release placement: which positions get a 4-bit override.
-
-    S9 fixes the order *within* a superblock -- "descending decoded |value|
-    within the superblock, positional tie-break" -- and puts the **count** for
-    each superblock in the manifest ("each plane's per-superblock count
-    vector").  So placement is free but the counts are charged, and this
-    returns the flat indices in the order the decoder will reconstruct them.
-
-    Counts come from ``grammar.release_quota``: the total at a *uniform
-    release density*, so every superblock is within one release of its own
-    exact width-proportional share.  A quality-driven allocation is S9's
-    lambda-greedy pass; this is the uniform baseline it has to beat.
-
-    The partition is ``grammar.superblock_count`` blocks of
-    ``grammar.superblock_widths`` columns -- a **ceiling**, the same one the
-    layout gives a granule to.  The count used to be a floor here and in
-    ``decode.release_order``, which meant the quota ran over one block fewer
-    than ``block_of`` produces and **no release could ever land in a trailing
-    partial superblock**: on a 640-column unit positions 512..639 were
-    unreachable, while the layout allocated the granule for them anyway.  The
-    round trip did not notice, because encoder and decoder floored alike.
-    Ceiling the count then made the *spread* wrong in the other direction --
-    an equal count over unequal blocks -- which is what the quota fixes; see
-    its docstring for why the density, not the count, is the thing to hold
-    equal.
-    """
-    device = decoded.device
-    counts = release_quota(total, cols, superblock)
-
-    flat = decoded.abs().reshape(-1)
-    position = torch.arange(flat.numel(), device=device)
-    block_of = (position % cols) // superblock
-
-    chosen = []
-    for index, count in enumerate(counts):
-        if not count:
-            continue
-        members = position[block_of == index]
-        if count > members.numel():
-            # Unreachable at any *legal* total: ``release_quota`` gives a
-            # superblock at most ``ceil(total * width / cols)`` releases, and
-            # ``total <= rows * cols`` bounds that by ``rows * width``, the
-            # positions the superblock has.  What it still catches is an
-            # illegal one -- more releases than the unit has positions -- and
-            # it catches it here, before ``layout``'s own range check, because
-            # the encoder places before it lays out.  It must never truncate:
-            # the reader regenerates this order from the placed count, so
-            # placing fewer releases than declared makes it respread a
-            # different total and recover a different set, corrupting exactly
-            # the positions release exists to protect.
-            raise GrammarError(
-                f"superblock {index} releases {count} of {members.numel()} "
-                "positions"
-            )
-        magnitude = flat[members]
-        # Stable descending sort: ties fall back to ascending position, which
-        # makes the order total and so reproducible by the decoder.
-        order = torch.argsort(magnitude, descending=True, stable=True)
-        chosen.append(members[order[:count]])
-    if not chosen:
-        return torch.zeros(0, dtype=torch.long, device=device)
-    return torch.cat(chosen)

@@ -26,9 +26,14 @@ import weakref
 
 import torch
 
-from ._encode_tables import _subset_table
+from ._encode_tables import (
+    EncodedUnit,
+    _subset_table,
+    e2m1_value_table,
+    grid_value_table,
+    require_memory,
+)
 from .alphabet import AnchorForest, PayloadGrid, grid_digest, require_hardware_byte_grid
-from .encode import EncodedUnit, e2m1_value_table, grid_value_table, require_memory
 from .errors import GrammarError
 from .grammar import require_column_groups, superblock_count
 from .manifest import BodyKind, RotationState, ScalePlaneKind
@@ -743,7 +748,7 @@ def dequantize(codes: torch.Tensor, scale: torch.Tensor, grid=None) -> torch.Ten
     trellis.
     """
     from .alphabet import E2M1_GRID
-    from .encode import grid_vector_table
+    from ._encode_tables import grid_vector_table
 
     grid = grid or E2M1_GRID
     # ``.int()``: codes are uint8, and a uint8 index tensor is a boolean mask.

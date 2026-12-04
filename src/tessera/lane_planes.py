@@ -550,7 +550,7 @@ def build_window_values(grid, device: str = "cuda") -> torch.Tensor:
     across the model.  That is the ratio that decided the trellis lane's split
     and it decides this one.
     """
-    from .encode import grid_vector_table
+    from ._encode_tables import grid_vector_table
 
     return grid_vector_table(grid, device).reshape(-1).contiguous()
 

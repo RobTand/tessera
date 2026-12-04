@@ -46,7 +46,7 @@ import torch
 
 from .alphabet import BF16_GRID, PayloadGrid
 from .decode import replay_window
-from .encode import EncodedUnit, grid_vector_table
+from ._encode_tables import EncodedUnit, grid_vector_table
 from .errors import GrammarError
 from .lane_planes import pack_window_planes
 from .manifest import BodyKind, RotationState, ScalePlaneKind

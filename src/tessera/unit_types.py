@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import torch
 
 from .alphabet import AnchorForest, PayloadGrid
-from .encode import EncodedUnit
+from ._encode_tables import EncodedUnit
 from .manifest import BodyKind, Manifest
 from .trellis import ConvCode
 
