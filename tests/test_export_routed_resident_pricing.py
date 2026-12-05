@@ -812,6 +812,23 @@ def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
     next(r for r in wrong_group["modules"][STACK]["roles"] if r["role"] == "gate_proj")["group"] = "w2"
     with pytest.raises(ValueError, match="belongs to group 'w13', not 'w2'"):
         export.reprice_routed_tables(wrong_group, wires.__getitem__)
+    short_stride = copy.deepcopy(manifest)
+    short_stride["modules"][STACK]["wire_stride"]["w13"] = len(wires[gate_role["wire"]]) - 1
+    with pytest.raises(ValueError, match="wire_stride"):
+        export.reprice_routed_tables(short_stride, wires.__getitem__)
+    mismatched_schedule = copy.deepcopy(manifest)
+    mismatched_schedule["modules"][STACK]["expert_classes"][0]["q256"]["w13"] = [768, 1024]
+    schedule_wires = dict(wires)
+    for role in mismatched_schedule["modules"][STACK]["roles"]:
+        if role["role"] == "gate_proj":
+            role["q256"] = 768
+            exp_768, _, _ = encode_linear_planes(
+                tensors[role["tensor"]].float().contiguous(), grid=export.grid_for("E4M3"),
+                q256=768, body=BodyKind.WINDOW, scale_plane=ScalePlaneKind.CHANNEL, window_bits=WINDOW_BITS,
+                scale_refit=0, verify=False)
+            schedule_wires[role["wire"]] = pack_fused([(role["role"], exp_768.rows, exp_768.blob)])
+    with pytest.raises(ValueError, match="unservable_gate_up_schedule"):
+        export.reprice_routed_tables(mismatched_schedule, schedule_wires.__getitem__)
 
 
 @pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [

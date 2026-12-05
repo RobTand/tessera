@@ -1752,9 +1752,9 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     read table digests.  It does not write the file: a bound manifest's
     identity is its bytes, so the caller decides.
     """
-    from tessera.expert_classes import normalize_expert_classes
+    from tessera.expert_classes import normalize_expert_classes, validate_gate_up_schedule
     from tessera.resident_pricing import routed_table_keys
-    from tessera.serving.scheme import _parse_compact_container
+    from tessera.serving.scheme import parse_compact_tessera_expert_blob
 
     target = manifest.get("target_platform")
     backend = _pricing_backend(target)
@@ -1768,11 +1768,25 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
             continue
         if not record["roles"]:
             raise ValueError(f"{name}: a routed module with no roles has no wires to price")
+        wire_strides = record.get("wire_stride")
+        if (not isinstance(wire_strides, dict) or set(wire_strides) != set(MOE_GROUPS)
+                or any(type(wire_strides[g]) is not int or wire_strides[g] <= 0 for g in MOE_GROUPS)):
+            raise ValueError(f"{name}: missing or invalid wire_stride {wire_strides!r}")
         grid = grid_for(record["grid"])
         if family_for(grid) != record["family"]:
             raise ValueError(f"{name}: manifest grid {record['grid']!r} belongs to family "
                              f"{family_for(grid)!r}, not {record['family']!r}")
         classes = normalize_expert_classes(record["expert_classes"], record["experts"])
+        if record["family"] in (FP8, BF16):
+            w13_cols = (int(record["hidden_size"]) if "hidden_size" in record
+                        else next((int(r["cols"]) for r in record["roles"] if r["group"] == "w13"), None))
+            if w13_cols is None:
+                raise ValueError(f"{name}: missing w13 hidden_size for gate/up schedule validation")
+            for cls in classes:
+                if served_recipe(grid, int(cls["q256"]["w13"][0]), STRUCTURE_ROUTED_MOE).body.name == "WINDOW":
+                    validate_gate_up_schedule(
+                        *cls["q256"]["w13"], w13_cols,
+                        target=f"{name} class {cls['start']}:{cls['end']}")
         class_of = {e: cls for cls in classes for e in range(cls["start"], cls["end"])}
         layouts = []
         for role in record["roles"]:
@@ -1803,10 +1817,10 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
                 "family": record["family"], "grid": record["grid"],
                 "body": recipe.body.name, "plane": recipe.scale_plane.name,
                 "columns": int(role["cols"]), "roles": [(projection, int(role["rows"]))],
-                "role_q256": [int(role["q256"])],
+                "role_q256": [int(role["q256"])], "wire_stride": wire_strides[group],
             }
-            # The serving reader's full check: framing, role name, rows, columns, grid, body, plane, rung, span.
-            ((_, wire),) = _parse_compact_container(
+            # The serving reader's full check: stride, framing, role name, rows, columns, grid, body, plane, rung, span.
+            ((_, wire),) = parse_compact_tessera_expert_blob(
                 read_wire(role["wire"]), declared_role, f"{name} {role['wire']}", device="cpu")
             meta = wire.metadata
             if meta.has_diagonals or meta.rotation or meta.release_positions:
