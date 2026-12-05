@@ -21,7 +21,9 @@ from contextlib import ExitStack, contextmanager
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
-from .checkpoint_files import _leaf, auxiliary_files, source_inventory as inventory_files, tensor_names
+from .checkpoint_files import (
+    _leaf, auxiliary_files, checkpoint_names, source_inventory as inventory_files, tensor_names,
+)
 
 
 def write_serving_manifest(path: Path, manifest: dict) -> None:
@@ -500,7 +502,7 @@ def _checkpoint_scan(root, *, hash_files=False, stage=None, load_configs=_LOAD_C
 
     def visit(fd, prefix):
         stamps[prefix] = _file_stamp(os.fstat(fd))
-        for name in sorted(os.listdir(fd)):
+        for name in checkpoint_names(fd):
             rel = prefix + name
             suffix = name.removeprefix("shipcard.json.tmp")
             if not prefix and suffix != name and suffix.isalnum() and suffix[-1].isdigit():
