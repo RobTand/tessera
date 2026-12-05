@@ -148,15 +148,6 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
     return None
 
 
-def gather_fake(ids: torch.Tensor, kperm: torch.Tensor) -> torch.Tensor:
-    """Shape, dtype and device of a vocabulary gather: BF16 [*ids.shape, 16 * groups]."""
-    if ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError(f"embedding token IDs require int32 or int64, got {ids.dtype}")
-    if ids.device != kperm.device or kperm.ndim != 2 or kperm.shape[0] != 1:
-        raise ValueError("RDNA gather needs one expert's planes on the ids device")
-    return ids.new_empty((*ids.shape, 16 * kperm.shape[1]), dtype=torch.bfloat16)
-
-
 def require_positive_global(value, name: str) -> float:
     if value is None or isinstance(value, bool):
         raise ValueError(f"{name} must be a finite positive float, got {value!r}")

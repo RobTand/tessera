@@ -254,20 +254,23 @@ def gather(ids, weight):
     """Return BF16 rows ``ids`` of a dense one-projection stack, each table value times its row scale."""
     import torch
     from .rdna_fragment_wire import decode_rdna_fragment
-    from .vocab_gather import gather_rows
+    from .vocab_gather import gather_rows, validate_gather_indices, validate_window_gather_metadata
 
     w = weight.wire
-    e, p, g = _weight_shape(weight)
-    if (e, p) != (1, 1) or weight.tables.shape[:2] != (1, 1) or ids.device != w.words.device:
-        raise GrammarError("gather needs a dense one-expert, one-projection stack on the ids device")
+    tiles, g = validate_window_gather_metadata(
+        ids, *w.planes(), weight.tables, weight.scales, w.rows, w.window_bits, table_dtype=torch.bfloat16,
+    )
     tables, scales = _resolve_neg(weight.tables), _resolve_neg(weight.scales)
+    if w.words.device.type == "cpu":
+        validate_gather_indices(w.words, w.kperm, w.rate_offsets, w.expert_offsets,
+                                tiles, g, words_per_slot_rate=32)
 
     def native(flat, out):
         _extension(flat).gather((*w.planes(), tables), scales, flat, out, w.rows, w.window_bits)
 
-    def reference(tiles, rows):
+    def reference(tile_list, rows):
         octets = tables.view(torch.uint8).reshape(*tables.shape, 2)
-        sub = w.tile_rows(tiles)
+        sub = w.tile_rows(tile_list)
         values = torch.stack([decode_rdna_fragment(sub, octets[..., i].contiguous()) for i in range(2)], -1)
         return values.view(torch.bfloat16)[0, 0, ..., 0].float() * scales[0, 0, rows, None]
 

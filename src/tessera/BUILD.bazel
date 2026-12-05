@@ -1845,7 +1845,6 @@ ts_py_library(
         ":serving/__init__",
         ":serving/scheme",
         ":serving/telemetry",
-        ":vocab_gather",
         ":vocab_geometry",
         ":wire",
     ],
@@ -2390,6 +2389,7 @@ ts_py_library(
         ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
+        ":vocab_gather",
     ],
 )
 
@@ -2453,6 +2453,7 @@ ts_py_library(
         ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
+        ":vocab_gather",
     ],
 )
 

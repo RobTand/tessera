@@ -108,7 +108,13 @@ def _rdna_gather_e2m1(
 @_rdna_gather_e2m1.register_fake
 def _rdna_gather_e2m1_fake(ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut,
                            weight_global, rows, window_bits):
-    return _target.gather_fake(ids, kperm)
+    from ..vocab_gather import validate_a4_gather_metadata
+
+    _, groups = validate_a4_gather_metadata(
+        ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut, weight_global,
+        rows, window_bits,
+    )
+    return ids.new_empty((*ids.shape, 16 * groups), dtype=torch.bfloat16)
 
 
 @torch.library.custom_op(RDNA_ROUTED_A4_PAIR[0], mutates_args=())

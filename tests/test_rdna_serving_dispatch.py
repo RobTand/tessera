@@ -1651,6 +1651,16 @@ def _check_gather_contract(gather, want, device):
         assert _same_bits(gather(ids.to(dtype)), want[ids.cpu()])
     assert _same_bits(gather(torch._neg_view(-ids)), want[ids.cpu()])
     assert _same_bits(gather(ids[:0]), want[:0].reshape(0, 3, want.shape[1]))
+    # Out-of-range IDs zero their rows without reading weight planes on both CPU and GPU.
+    oob = torch.tensor([n - 1, -1, n, 0, 1 << 40], dtype=torch.int64, device=device)
+    expect = want[[n - 1, 0, 0, 0, 0]].clone()
+    expect[1:3] = 0
+    expect[4] = 0
+    assert _same_bits(gather(oob), expect)
+    oob_i32 = torch.tensor([-1, n, n - 1], dtype=torch.int32, device=device)
+    expect_i32 = want[[0, 0, n - 1]].clone()
+    expect_i32[:2] = 0
+    assert _same_bits(gather(oob_i32), expect_i32)
     with pytest.raises(ValueError, match="int32 or int64"):
         gather(ids.float())
 
@@ -1659,19 +1669,20 @@ def _check_gather_contract(gather, want, device):
 def test_rdna_gather_cpu_matches_full_reference_decode(family):
     stack, want, op = _gather_case(family)
     _check_gather_contract(op, want, "cpu")
-    for bad in (-1, want.shape[0]):
-        with pytest.raises(RuntimeError, match="outside vocabulary"):
-            op(torch.tensor([0, bad]))
+    # All-invalid IDs zero the entire output without touching any weight tile.
+    all_bad = torch.tensor([[-1, want.shape[0]], [1 << 40, -7]], dtype=torch.int64)
+    assert _same_bits(op(all_bad), torch.zeros((2, 2, want.shape[1]), dtype=torch.bfloat16))
 
 
-def _gather_module(family, stacks, rows):
+def _gather_module(family, stacks, rows, *, device="cpu", two_term=False):
     from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch
 
     names = [f"role{i}" for i in range(len(stacks))]
-    common = dict(role_rows=[rows] * len(stacks), window_bits=[12] * len(stacks), columns=128, device="cpu")
+    common = dict(role_rows=[rows] * len(stacks), window_bits=[12] * len(stacks), columns=128, device=device)
     if family == "e2m1":
         return rdna_a4_dispatch.PreparedRdnaA4DenseModule(names, stacks, input_global=1.0, **common)
-    return rdna_window_dispatch.PreparedRdnaWindowDenseModule(names, stacks, family=family, **common)
+    return rdna_window_dispatch.PreparedRdnaWindowDenseModule(
+        names, stacks, family=family, two_term=two_term, **common)
 
 
 @pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
@@ -1684,6 +1695,9 @@ def test_rdna_dense_module_gathers_from_the_planes_apply_reads(monkeypatch, fami
     ids = torch.tensor([[129, 0, 64], [5, 5, 128]])
     assert _same_bits(module.gather(ids), want[ids])
     assert module.packed_bytes() == before
+    if family == "e4m3":
+        t2_module = _gather_module(family, [stack], 130, two_term=True)
+        assert _same_bits(t2_module.gather(ids), want[ids])
     owner, name = ((rdna_a4_dispatch, "_rdna_gather_e2m1") if family == "e2m1" else
                    (rdna_window_dispatch, {"value": "_rdna_gather_bf16", "e4m3": "_rdna_gather_e4m3"}[family]))
     seen = []
@@ -1693,6 +1707,59 @@ def test_rdna_dense_module_gathers_from_the_planes_apply_reads(monkeypatch, fami
     assert seen == [t.data_ptr() for _, t in module.named_tensors()]
     with pytest.raises(ValueError, match="one-role module"):
         _gather_module(family, [stack, stack], 130).gather(ids)
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
+def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    stack, _, _ = _gather_case(family)
+    planes = list(stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables, stack.scales))
+    target = {"value": "bf16", "e4m3": "e4m3", "e2m1": "e2m1"}[family]
+    fn = getattr(torch.ops.tessera, f"rdna_regdirect_gather_{target}")
+    empty_ids = torch.empty((0,), dtype=torch.int64)
+    valid_ids = torch.tensor([0], dtype=torch.int64)
+
+    # Empty eager calls must still reject bad metadata and malformed index planes.
+    bad_words = list(planes)
+    bad_words[0] = planes[0].float()
+    with pytest.raises(ValueError):
+        fn(empty_ids, *bad_words, 130, 12)
+    with pytest.raises(ValueError):
+        fn(empty_ids, *planes, 0, 12)
+    with pytest.raises(ValueError):
+        fn(empty_ids, *planes, 130, 9)
+    if family == "e2m1":
+        with pytest.raises(ValueError):
+            fn(empty_ids, *planes, 129, 12)
+
+    # Duplicate kperm, OOB expert_offsets, and bad rate_offsets must all be rejected.
+    for idx, mutator in (
+        (2, lambda t: torch.zeros_like(t)),
+        (3, lambda t: t + 1),
+        (4, lambda t: torch.tensor([0, planes[0].numel() + 64], dtype=torch.int64)),
+    ):
+        bad = list(planes)
+        bad[idx] = mutator(planes[idx])
+        for ids in (empty_ids, valid_ids):
+            with pytest.raises(ValueError):
+                fn(ids, *bad, 130, 12)
+
+    # FakeTensorMode must enforce the exact same metadata checks as eager.
+    with FakeTensorMode() as mode:
+        fake = [mode.from_tensor(t) for t in planes]
+        f_ids = mode.from_tensor(torch.zeros((2, 3), dtype=torch.int64))
+        with pytest.raises(ValueError):
+            fn(f_ids, *fake, 0, 12)
+        with pytest.raises(ValueError):
+            fn(f_ids, *fake, 130, 9)
+        bad_fake = list(fake)
+        bad_fake[0] = fake[0].float()
+        with pytest.raises(ValueError):
+            fn(f_ids, *bad_fake, 130, 12)
+        if family == "e2m1":
+            with pytest.raises(ValueError):
+                fn(f_ids, *fake, 129, 12)
 
 
 def test_rdna_gather_fake_kernels_and_export_preserve_shape_dtype_and_ops():
@@ -1735,20 +1802,52 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
     device = torch.device("cuda:0")
     stack, want, op = _gather_case(family, rows, device)
     _check_gather_contract(op, want, device)
-    module = _gather_module(family, [stack], rows)
+    module = _gather_module(family, [stack], rows, device=device)
     ids = torch.randint(0, rows, (4, 7), generator=torch.Generator().manual_seed(rows)).to(device)
     assert _same_bits(module.gather(ids), want[ids.cpu()])
-    # The kernel itself zeroes out-of-range rows and reads no plane for them.
-    flat = torch.tensor([rows - 1, -1, rows, 0], device=device)
-    out = torch.empty((4, 128), device=device, dtype=torch.bfloat16)
-    if family == "e2m1":
-        rdna_regdirect_a4._extension(flat).gather(stack.planes(), flat, out, rows, 12)
-    else:
-        ext = (rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(flat)
-        ext.gather((*stack.wire.planes(), stack.tables), stack.scales, flat, out, rows, 12)
-    expect = want[[rows - 1, 0, 0, 0]].clone()
-    expect[1:3] = 0
-    assert _same_bits(out, expect)
+    if family == "e4m3" and rows == 130:
+        assert _same_bits(_gather_module(family, [stack], rows, device=device, two_term=True).gather(ids), want[ids.cpu()])
+    # Native bindings refuse malformed index planes, misaligned seeds, and effective word misalignment.
+    if rows == 130:
+        flat = torch.tensor([0, rows - 1], device=device)
+        out = torch.empty((2, 128), device=device, dtype=torch.bfloat16)
+        if family == "e2m1":
+            ext = rdna_regdirect_a4._extension(flat)
+            planes = list(stack.planes())
+            bad_kp = list(planes)
+            bad_kp[2] = torch.zeros_like(planes[2])
+            with pytest.raises(RuntimeError, match="kperm"):
+                ext.gather(bad_kp, flat, out, rows, 12)
+            bad_eo = list(planes)
+            bad_eo[4] = torch.tensor([0, planes[0].numel() + 16], dtype=torch.int64, device=device)
+            with pytest.raises(RuntimeError, match="expert_offsets"):
+                ext.gather(bad_eo, flat, out, rows, 12)
+            # Effective words + expert_offsets[0] misalignment (4-byte shift off 16-byte base).
+            padded_words = torch.cat([torch.zeros(1, dtype=torch.int32, device=device), planes[0]])
+            bad_align = list(planes)
+            bad_align[0] = padded_words
+            bad_align[4] = torch.tensor([1, 1 + planes[0].numel()], dtype=torch.int64, device=device)
+            with pytest.raises(RuntimeError, match="16-byte aligned"):
+                ext.gather(bad_align, flat, out, rows, 12)
+        else:
+            ext = (rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(flat)
+            planes = list((*stack.wire.planes(), stack.tables))
+            bad_kp = list(planes)
+            bad_kp[2] = torch.zeros_like(planes[2])
+            with pytest.raises(RuntimeError, match="kperm"):
+                ext.gather(bad_kp, stack.scales, flat, out, rows, 12)
+            bad_eo = list(planes)
+            bad_eo[4] = torch.tensor([0, planes[0].numel() + 32], dtype=torch.int64, device=device)
+            with pytest.raises(RuntimeError, match="expert_offsets"):
+                ext.gather(bad_eo, stack.scales, flat, out, rows, 12)
+            # Misaligned seeds must be refused without cloning (never hiding overlap with out).
+            raw_buf = torch.empty(planes[1].numel() + 1, dtype=torch.int16, device=device)
+            mis_seeds = raw_buf[1:].view_as(planes[1])
+            mis_seeds.copy_(planes[1])
+            bad_seeds = list(planes)
+            bad_seeds[1] = mis_seeds
+            with pytest.raises(RuntimeError, match="16-byte aligned seeds"):
+                ext.gather(bad_seeds, stack.scales, flat, out, rows, 12)
     static = torch.zeros(9, dtype=torch.int64, device=device)
     module.gather(static)
     torch.cuda.synchronize()
@@ -1758,7 +1857,11 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
     gen = torch.Generator().manual_seed(7)
     for _ in range(3):
         fresh = torch.randint(0, rows, (9,), generator=gen)
+        fresh[0] = -1
+        fresh[1] = rows
         static.copy_(fresh)
         graph.replay()
         torch.cuda.synchronize()
-        assert _same_bits(captured, want[fresh])
+        expect = want[fresh.clamp(0, rows - 1)].clone()
+        expect[:2] = 0
+        assert _same_bits(captured, expect)

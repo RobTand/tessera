@@ -122,23 +122,24 @@ def gather(ids, wire):
     """
     import torch
     from .alphabet import E2M1_VALUES
-    from .vocab_gather import gather_rows
+    from .vocab_gather import gather_rows, validate_a4_gather_metadata, validate_gather_indices
 
-    e, p, g = _wire(wire)
-    if (e, p) != (1, 1) or wire.tables.shape[:2] != (1, 1) or ids.device != wire.words.device:
-        raise GrammarError("gather needs a dense one-expert, one-projection stack on the ids device")
+    tiles, g = validate_a4_gather_metadata(ids, *wire.planes(), wire.rows, wire.window_bits)
+    if wire.words.device.type == "cpu":
+        validate_gather_indices(wire.words, wire.kperm, wire.rate_offsets, wire.expert_offsets,
+                                tiles, g, words_per_slot_rate=16)
 
     def native(flat, out):
         _extension(flat).gather(_resolve_all(wire.planes()), flat, out, wire.rows, wire.window_bits)
 
-    def reference(tiles, rows):
-        sub = wire.tile_rows(tiles)
+    def reference(tile_list, rows):
+        sub = wire.tile_rows(tile_list)
         values = torch.tensor(E2M1_VALUES)[decode_a4_fragment(sub)[0, 0].long()]
         # scale_plane holds one nibble per row pair and sorted slot: even row high.
         local = torch.arange(len(rows))
         nibbles = sub.scale_plane[0, local // 64, 0, :, local % 64 // 2].long()
         nibbles = torch.where((rows % 2 == 0)[:, None], nibbles >> 4, nibbles & 15)
-        scale = wire.scale_lut[0, 0].view(torch.float8_e4m3fn).float() * wire.weight_global[0, 0]
+        scale = wire.scale_lut[0, 0].view(torch.float8_e4m3fn).float() * _resolve_neg(wire.weight_global)[0, 0]
         slot = torch.empty(g, dtype=torch.long)
         slot[wire.kperm[0].long()] = torch.arange(g)
         return (values.reshape(len(rows), g, 16) * scale[nibbles][:, slot, None]).reshape(len(rows), -1)

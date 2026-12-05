@@ -189,7 +189,13 @@ def _rdna_gather_bf16(
 
 @_rdna_gather_bf16.register_fake
 def _rdna_gather_bf16_fake(ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits):
-    return _target.gather_fake(ids, kperm)
+    from ..vocab_gather import validate_window_gather_metadata
+
+    _, groups = validate_window_gather_metadata(
+        ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits,
+        table_dtype=torch.bfloat16,
+    )
+    return ids.new_empty((*ids.shape, 16 * groups), dtype=torch.bfloat16)
 
 
 @torch.library.custom_op("tessera::rdna_regdirect_gather_e4m3", mutates_args=())
@@ -214,7 +220,13 @@ def _rdna_gather_e4m3(
 
 @_rdna_gather_e4m3.register_fake
 def _rdna_gather_e4m3_fake(ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits):
-    return _target.gather_fake(ids, kperm)
+    from ..vocab_gather import validate_window_gather_metadata
+
+    _, groups = validate_window_gather_metadata(
+        ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits,
+        table_dtype=torch.uint8,
+    )
+    return ids.new_empty((*ids.shape, 16 * groups), dtype=torch.bfloat16)
 
 
 def _project_bf16(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
