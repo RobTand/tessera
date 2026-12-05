@@ -51,10 +51,15 @@ E2M1. The projection is `tessera::fused_window_dense`
 same words, table, start state, run pair, descriptors and scales, with no Triton
 planes and no decoded copy. Each gather value is the table entry times the row scale. For E2M1 it is e2m1
 times the UE4M3 group scale times the wire's weight global. The value is rounded once to BF16.
-An ID outside the shard writes a zero row and reads no plane. The gather is designed as one launch
-that reads IDs only on the device, with no host synchronization and no device assertion, so that a
-CUDA graph can capture it. No device has executed it: the `@cuda` parity and graph-replay tests in
-`tests/test_audit_byte_baseline.py` wait for a GB10 run. The tied method quantizes one-term E4M3 with
+An ID outside the shard writes a zero row and reads no plane. The gather runs in one launch
+that reads IDs only on the device, with no host synchronization and no device assertion, and
+replays under CUDA graph capture. Live NVIDIA GB10 (`sm_121`, `torch 2.13.0+cu130`, `--strict-cuda`)
+runs verified 26/26 `@cuda` gather parity (BF16, E4M3 T1/T2/f16, E2M1 one-run and two-run, TP1/TP2),
+CUDA graph capture/replay, and misplaced-operand refusal cases in `tests/test_audit_byte_baseline.py`
+(`ƒ6Z2yc7VEqm`, `sparky`, `cuda_surface.executed=31`, 0 skipped, 0 uncollected) and 23/23 tie, load,
+gather, projection, pricing, and swap tests in `tests/test_tied_vocab_serving.py`
+(`f6ZBpyyzr9d`, `sparklina`, `cuda_surface.executed=5`, 0 skipped, 0 uncollected); end-to-end
+served KL and throughput on a full CUDA checkpoint remain unmeasured (see `tessera#2558`). The tied method quantizes one-term E4M3 with
 the high term of the CUDA two-term quantizer (unfloored per-row E4M3) and passes the codes and scales
 to the role, so the role is admitted as prequantized and the load does not need vLLM's FP8 quantizer.
 The loader refuses a cached library binary without the gather entry.
