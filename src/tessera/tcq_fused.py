@@ -281,9 +281,16 @@ def _build():
                         tk = t < cur
                         cur = tl.where(tk, t, cur)
                         arg = tl.where(tk, v, arg)
+                    if oo > 1:
+                        # All warps must finish reading the previous fold's
+                        # ``accbuf`` before any warp overwrites it in place.
+                        tl.debug_barrier()
                     tl.store(accbuf + c64[:, None] * 4 + lab[None, :], cur, mask=m4)
                     tl.store(fold + ((c64[:, None] * supers + sup) * NFOLD + (oo - 1)) * 4
                              + lab[None, :], arg.to(tl.uint8), mask=m4)
+                    # ``accbuf`` is shared across warps reading ``abase`` (and the
+                    # next fold step); order writes before cross-warp loads.
+                    tl.debug_barrier()
                 abase = accbuf + c64 * 4
             c0 = tl.load(fin + p0[None, :], mask=ms, other=0.0) \
                 + tl.load(abase[:, None] + u0[None, :], mask=ms, other=0.0)
@@ -293,6 +300,8 @@ def _build():
             tl.store(fout + si[None, :], tl.where(take, c1, c0), mask=ms)
             tl.store(choice + (c64[:, None] * supers + sup) * S + si[None, :],
                      take.to(tl.uint8), mask=ms)
+            # ``fout`` becomes the next super-step's ``fin`` across all warps.
+            tl.debug_barrier()
 
     @triton.jit(do_not_specialize=["cols", "steps", "supers"])
     def _traceback(end, choice, fold, point, prev_tab, sub_tab, anchor_tab,
