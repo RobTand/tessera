@@ -3307,6 +3307,7 @@ ts_py_library(
         "test_route_census_regimes.py",
         "test_route_grid_and_census_guard.py",
         "test_route_trace.py",
+        "test_route_worklist.py",
         "test_routed_fused_e2m1.py",
         "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
@@ -12280,6 +12281,7 @@ ts_py_library(
         "test_route_census_regimes.py",
         "test_route_grid_and_census_guard.py",
         "test_route_trace.py",
+        "test_route_worklist.py",
         "test_routed_fused_e2m1.py",
         "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
@@ -21495,6 +21497,41 @@ ts_py_library(
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/source_identity",
         "//src/tessera:serving/telemetry",
+    ],
+)
+
+ts_py_test(
+    name = "test_route_worklist",
+    path = "tests/test_route_worklist.py",
+    library = ":test_route_worklist_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_route_worklist.bytes",
+    path = "tests/test_route_worklist.py",
+    library = ":test_route_worklist_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_route_worklist_lib",
+    srcs = [
+        "test_route_worklist.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:routed_class_dispatch",
+        "//src/tessera:routed_fused",
     ],
 )
 

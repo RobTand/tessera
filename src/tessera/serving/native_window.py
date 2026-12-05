@@ -238,6 +238,7 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
                role_rows, tile_words, slot_words, cols, family_e4m3, *, two_term):
     from .. import routed_fused as rf
 
+    module_launch = rf.dense_module_launch_enabled()
     family = "e4m3" if family_e4m3 else "value"
     m = int(x.shape[0])
     total = int(sum(role_rows))
@@ -251,7 +252,7 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
         for i, rows in enumerate(role_rows)]
     if two_term:
         x, a_scale = rf.quantize_e4m3_two_term_packed(x.contiguous(), library=roles[0].library)
-    if family == "e4m3" and rf.dense_module_launch_enabled():
+    if family == "e4m3" and module_launch:
         # The E4M3 libraries take the module's roles in one launch and reduce
         # a K split in-kernel (tessera#750 WP2): one fill and one kernel.
         # Opt-in until tessera#778's decode measurement: read per call, so a

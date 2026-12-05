@@ -98,11 +98,11 @@ def test_swiglu_preserves_nan_scale_rows(family):
     fused.gate.scale_all[0, 0] = float("nan")
     fused.up.scale_all[0, 1] = float("nan")
     ids = torch.zeros((1, 1), dtype=torch.int32, device="cuda")
-    routing = fused._routing(ids, torch.ones_like(ids, dtype=torch.float32))
     x, scale = fused._quantized(torch.ones(1, HIDDEN, dtype=torch.bfloat16, device="cuda"), None, 1)
     out = torch.empty(1, INTER, dtype=torch.bfloat16, device="cuda")
     expected = torch.arange(INTER, device="cuda") < 2
     for limit in (0.5, float("inf")):
+        routing = fused._routing(ids, torch.ones_like(ids, dtype=torch.float32))
         fused._launch(0, x, scale, routing, a_row_mode=0, mul_weight=False, limit=limit, out=out)
         assert torch.equal(out[0].isnan(), expected), "SwiGLU must preserve both NaN scale rows"
 

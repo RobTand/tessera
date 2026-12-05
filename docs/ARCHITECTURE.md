@@ -1889,7 +1889,7 @@ Each expert supplies its own permutation.
 
 Class projection views alias retained words, scales and initial-state planes.
 Composed tables, run pairs and descriptors are prepared once.
-The adapter retains two int32 zero seeds per class. Each invocation takes private counter storage.
+The adapter retains two int32 zero seeds per class. Each mixed-class invocation takes private counter storage.
 For mixed layers, each replay sets its class counters from the live route prefix.
 No host route-count read occurs. Fixed full-SM grids use two load-time streams, with fork/join events, an empty scale tensor and a per-adapter host lock (`_DispatchResources.lock`).
 `dispatch_class_projection` holds that lock across host submission from the `ready` record through the `finished` caller waits ([issue 1812](https://github.com/RobTand/tessera/issues/1812)).
@@ -1899,7 +1899,16 @@ Gate/up joins precede activation quantization. Down joins precede the fixed-orde
 and routing tables live in `routed_class_dispatch`. The registry retains no weights.
 
 For one class, the loader binds the complete stack to the direct old native launch.
-Each direct launch copies its zero seed on the caller stream. Graph capture records this copy before the kernel.
+Each direct launch takes its claim counter from the routing (`_Routing.claim`), which the native worklist zeroed in the same stream.
+A routing serves one launch per mode. A second claim of a slot is refused by name, because a spent counter claims no items.
+
+**Native route worklist (tessera#2412).** On CUDA, the LUT window, E4M3, value and E2M1 bindings build the routing tables with one launch, `route_worklist` in `routed_fused_window.cu`.
+The launch writes the offsets, the stable expert sort of the routes, their fp32 weights, every declared width's item prefix and two zeroed claim counters.
+It replaces the per-layer chain of fills, `scatter_add_`, CUB scans, the stable sort, gathers and copies, and the two seed copies of the uniform launch.
+One CTA counts each expert, scans the offsets and each width's prefix with one warp each, then places the routes chunk by chunk with `__match_any_sync` ranks.
+The torch body of `_routing_tables` is the bitwise reference: `tests/test_route_worklist.py` compares every plane, `rw_sorted` through its int32 view, in eager and in graph replay.
+CPU routes, HIP and bindings without the entry (register-direct, RDNA) take the torch body. `tessera::routed_window_classes` (the mixed-class custom op) also keeps it.
+The worklist serves up to `WORKLIST_EXPERTS_MAX` = 1228 experts: the shared memory a block takes without an opt-in, at 40 bytes per expert. A layer with more experts takes the torch body.
 The uniform forward does not read class tables or class-prefix starts, and it does not fork dispatch streams.
 The mandatory artifact metadata and inverse remap remain. The decoder and resident byte price do not change.
 
@@ -1919,7 +1928,7 @@ one or several classes, including per-expert rates and absolute word offsets.
 Packing permutations, K-part scratch, sentinel activation rows,
 grid and shared memory belong to kernel code.
 The route builder reads every requested mode and span width from the bound kernel.
-It builds each device prefix from one count vector before the stream fork.
+It builds each device prefix from one count vector before the stream fork (on CUDA, in the native worklist launch).
 The prefix owner has no 64/128 restriction; a BM8 binding needs no routing override.
 
 The common execution registry names the mixed class operation and the uniform Python entry for both WINDOW families.
@@ -3073,16 +3082,18 @@ and defaults are unchanged; no latency or energy improvement is claimed.
 
 Re-stamped 2026-10-01 for the dense module launch as an opt-in setting
 (tessera#778, Refs #750). `TESSERA_DENSE_MODULE_LAUNCH` (`routed_fused.
-ENV_DENSE_MODULE`) selects the dense identity's launch shape and K split
-model, read per call:
+ENV_DENSE_MODULE`) selects the E4M3 dense launch shape, read per call. Since
+2026-12-04 (#2412) the launch shape, not the setting, selects the K split
+model, so the value family does not move with the setting:
 - **Unset or `0` (the default).** One launch per role, with
   `dense_k_split_bandwidth`. This is the model and range from before
   tessera#778, with the split reduced by `dense_reduce_kernel` and bounded by
   `dense_split_max` (`K / 64`, tessera#805).
   It is the per-role path that ran before, on both families.
 - **`1`.** On the E4M3 libraries, one `dense_forward_roles` launch per
-  module, with the split reduced in the kernel. Every dense launch is priced
-  with `dense_k_split_makespan`, whose range ends at `dense_fixup_split_max`.
+  module, with the split reduced in the kernel and priced with
+  `dense_k_split_makespan`, whose range ends at `dense_fixup_split_max`. The
+  value library keeps its per-role launch and the bandwidth model.
 
 Any other value is refused by name.
 
@@ -7859,14 +7870,17 @@ is the E2M1 launch's bound on the same protocol (tessera#805). It binds on
 few-row, small-K roles only, and on no GLM-5.3 role on GB10. Two runs are
 bitwise equal in both regimes and a captured
 
-one bf16 rounding. `dense_k_split(m, rows, cols, sms)` is the split every
-launch asks for. It dispatches on `TESSERA_DENSE_MODULE_LAUNCH`, read per call:
-- **Unset or `0` (the default).** `dense_k_split_bandwidth`: the integer
+one bf16 rounding. `dense_k_split(m, rows, cols, sms, fixup=)` is the split
+every launch asks for. The launch shape selects the model, because each
+model's range is its own launch's legality bound (#2412):
+- **A split the reduce kernel sums (`fixup=False`: every one-role launch, both
+  families).** `dense_k_split_bandwidth`: the integer
   minimiser of `wire * sms / min(S * items, sms) + 2 S M N 4` over `1 ..
   min(dense_split_max(K), ceil(sms/items))`, with `dense_split_max = K/64`
   (tessera#805), which returns 1 as soon as every SM has an item. This is the
   model from before tessera#778.
-- **`1`.** `dense_k_split_makespan`: the integer minimiser of the launch's
+- **A split the kernel sums itself (`fixup=True`: the E4M3 module launch).**
+  `dense_k_split_makespan`: the integer minimiser of the launch's
   makespan, `ceil(S * items / sms) * sms * (item * ceil(nk / S) / nk + c) +
   2 S M N 4` over `1 .. min(dense_fixup_split_max(K), sms)`.
   - `item` is the wire bytes of one 128-row block over K, and `c =
@@ -7880,7 +7894,7 @@ such item keeps at least three K chunks, because
 the producers run at most `STAGES` = 2 chunks ahead and write an item's
 descriptor and row-scale slot (two slots, alternating) when they claim it, so a
 shorter item two back could still be in its fixup. The library refuses a larger
-split there.
+split there, a forced one included.
 
 The one-role launch, reduced by `dense_reduce_kernel`, takes only the
 `dense_split_max` bound (`K / 64`, tessera#805): two K chunks per item, which

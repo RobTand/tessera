@@ -272,10 +272,10 @@ def routed_rows(args, record, target, templates, size, rank):
                         routing_sha256=q.tensor_digest(ids), routing_weights_sha256=q.tensor_digest(rw))
         for kind in KINDS[record["group"]]:
             if kind == "mode0":
-                routing = owner._routing(ids, rw)
-                codes, scales = owner._quantized(x, None, routing.tokens)
-                output = torch.empty(routing.routes, owner.down.cols, dtype=torch.bfloat16, device="cuda")
+                codes, scales = owner._quantized(x, None, ids.shape[0])
+                output = torch.empty(ids.numel(), owner.down.cols, dtype=torch.bfloat16, device=x.device)
                 def fn():
+                    routing = owner._routing(ids, rw)
                     owner._launch(0, codes, scales, routing, a_row_mode=0, mul_weight=False,
                                   limit=float("inf"), out=output)
                     return output
