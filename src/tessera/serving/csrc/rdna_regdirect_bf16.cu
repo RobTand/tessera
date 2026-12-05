@@ -93,6 +93,13 @@ __device__ __forceinline__ unsigned previous(unsigned x) {
     return __builtin_amdgcn_mov_dpp(x, 0x110 + Past, 15, 15, true);
 }
 
+// Prefix doubling: lane u ORs in the rate-R codes of lanes u - 1, u - 2, ... of its 16-lane row.
+template<int R, int T = 1>
+__device__ __forceinline__ unsigned with_history(unsigned state) {
+    if constexpr (T * R >= 14) return state;
+    else return with_history<R, 2 * T>(state | previous<T>(state) << (T * R));
+}
+
 template<int R>
 __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint16_t* table, int lane, int window) {
     unsigned u = lane & 15;
@@ -114,12 +121,7 @@ __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint1
             unsigned byte = j / 2;
             state = __builtin_amdgcn_perm(older[j % 2], pairs[j % 2], 0x0400 + 0x0101 * byte);
         } else {
-            state = (bits >> (j * R)) & ((1u << R) - 1);
-            #pragma unroll
-            for (int t = 1; t * R < 14; t *= 2) {
-                unsigned prev = halfwave16_shfl_up(state, t);
-                if (u >= unsigned(t)) state |= prev << (t * R);
-            }
+            state = with_history<R>((bits >> (j * R)) & ((1u << R) - 1));
         }
         values[j] = table[(state | (unsigned(history[j]) << shift)) & mask];
     }
