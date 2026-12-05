@@ -904,14 +904,20 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
         raise ValueError(f"{source_name}: {exc}") from exc
     require_head_source_shape(source_name, source_shape, source_config)
     options = identity["options"]
+    plane = meta.manifest.scale_plane.kind
+    window_bits = meta.manifest.window_bits
     require_head_admission(
         {**scheme, "rows": meta.rows, "columns": meta.columns, "source_rows": roles[0]["source_rows"],
          "padding_rows": roles[0]["padding_rows"],
          "activation_contract": module_activation_contract(scheme["family"], scheme, target)},
-        target, meta.grid, source_shape, body=meta.body, plane=meta.manifest.scale_plane.kind,
-        span=meta.span, window_bits=meta.manifest.window_bits, fit_tp_size=options.get("fit_tp_size"),
+        target, meta.grid, source_shape, body=meta.body, plane=plane,
+        span=meta.span, window_bits=window_bits, fit_tp_size=options.get("fit_tp_size"),
         target_platform=options.get("target_platform"), runtime_image=identity.get("runtime_image"),
         required_lanes=options.get("require_lane"),
+        wire_facts={"rates": meta.rates, "grid_arity": meta.grid.arity, "window_bits": window_bits,
+                    "body": meta.body.name, "plane": plane.name, "rotation": meta.rotation.name,
+                    "release_overrides": meta.release_positions, "diagonals": meta.has_diagonals,
+                    "start_state": meta.shard_state is not None},
     )
 
 
