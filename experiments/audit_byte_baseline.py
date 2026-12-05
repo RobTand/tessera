@@ -528,14 +528,17 @@ def _release_shard(blob: bytes, label: str, cut, q256: int) -> "dict[str, bytes]
 #: shape matrix (``encode_linear``, one unit) nor the value matrix (also one
 #: unit per case) reaches, so a change that moved only joined-call bytes --
 #: the per-unit mapping split, the shared-schedule application, the batched
-#: verification -- reported "0 changed" here.  Two rungs, both window bodies,
-#: the rungs the routed census actually selects; the exporter's exact call
-#: shape (``per_unit=[{} ...]``, what the fresh branch passes with no
-#: activation) so the corpus reaches what ships.
+#: verification, or batched multi-refit plane allocation and LDLQ updates --
+#: reported "0 changed" here.  Two window rungs match the routed census's fresh
+#: branch (``per_unit=[{} ...]``); the third adds a joined E2M1x2 LUT+TCQ
+#: batch with LDLQ and the default multi-refit schedule so compact block
+#: scales, skipped intermediate plane writes, and final output-plane writes are
+#: covered in the byte-audit matrix.
 def _batch_cases():
     return [
         ("batch-e4m3-896-128c-b4", E4M3_GRID, 896),
         ("batch-bf16-1024-128c-b4", BF16_GRID, 1024),
+        ("batch-e2m1x2-896-64c-b2-ldlq", tuple_grid(E2M1_GRID, 2), 896),
     ]
 
 
@@ -547,17 +550,26 @@ def batch_hashes() -> dict:
     ``encode_linears_planes`` call returned, so a row cannot quietly hash a
     path it did not run.
     """
+    from tessera.compensate import block_ldl
     from tessera.export import encode_linears_planes
 
     out = {}
     for label, grid, q256 in _batch_cases():
         try:
             torch.manual_seed(zlib.crc32(label.encode()) & 0xFFFF)
-            weights = [torch.randn(64, 128) * 0.02 for _ in range(4)]
+            if label.endswith("-ldlq"):
+                weights = [torch.randn(16, 64) * 0.02 for _ in range(2)]
+                a = torch.randn(64, 64)
+                h = (a.T @ a) / 64.0 + 0.1 * torch.eye(64)
+                ldl = block_ldl(h, block=32)
+                per_unit = [{"ldl": ldl, "ldl_block": 32} for _ in weights]
+            else:
+                weights = [torch.randn(64, 128) * 0.02 for _ in range(4)]
+                per_unit = [{} for _ in weights]
             encoded = encode_linears_planes(
                 weights, grid=grid, q256=q256,
-                names=[f"{label}/{i}" for i in range(4)],
-                per_unit=[{} for _ in weights])
+                names=[f"{label}/{i}" for i in range(len(weights))],
+                per_unit=per_unit)
             out[label] = hashlib.sha256(
                 b"".join(exported.blob for exported, _unit, _forests in encoded)).hexdigest()
         except Exception as exc:            # a refusal is part of the baseline

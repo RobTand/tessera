@@ -6925,14 +6925,56 @@ answer are the columns its own call would return, and the blob each unit gets
 out is **byte-identical** to the blob `encode_linear` writes for it alone.
 `encode_unit` is this driver at `B=1`, so there is one implementation and not
 a fast path beside a reference (at `B=1`, `_run_pass` uses zero-copy views
-rather than stacking copies). A window span's rate calls reach
+rather than stacking copies). Intermediate scale-refit passes yield
+`_Pass(need_planes=False)` so `_run_pass` skips allocating, scattering,
+casting, and copying back the full output planes (`anchors`, `body_bits`,
+`codes`, and `completion_bits`); mixed-rate ranges still allocate a temporary
+`block_codes` tensor to gather codes before decoding, final level-0 passes also
+skip `completion_bits` and use `torch.empty` for overwritten planes, and
+uniform level-0 TCQ ranges decode directly via a single composed
+`s.tcq_anchor_vectors(rate)` gather. When the scale block divides `cols`
+(`cols % scale_block == 0`), `_encode_unit_steps` passes compact
+`[rows, cols // sr]` block scales (`_Pass.scale_repeat = sr`); `_drive_in_step`
+refuses unequal `scale_repeat` across a batch via `_Pass.same_pass_as`
+(`GrammarError`), mixed scale or weight dtypes expand per unit with
+`repeat_interleave(sr, dim=1)` before stacking (`encode.py:4059-4065`), and
+when scale and weight dtypes match, `_run_pass` divides aligned LDLQ slices
+(`ldl_block % sr == 0`) by broadcasting a reshaped view of the compact scales
+to produce `targets` without pre-expanding the full scale tensor, or expands
+the stacked tensor once with `repeat_interleave(sr, dim=2)` when
+`ldl_block % sr != 0` (`encode.py:4098-4102`). `_drive_in_step` caches the stacked
+`base` across passes keyed by `(id(p.base), p.base._version)` with strong refs
+so in-place mutations invalidate immediately, bypassing the versioned cache
+whenever any `p.base` is an inference tensor (`is_inference()`) so
+`torch.inference_mode()` and pre-built inference weights stay safe;
+`encode_units` deduplicates identical `ldl` objects in its diagonal check, and
+matching-dtype LDL updates write via
+`torch.sub(..., out=residual[:, :, start:stop])`
+(`tests/test_pass_memory_perf.py`; `experiments/audit_byte_baseline.py` adds
+the joined `batch-e2m1x2-896-64c-b2-ldlq` LUT+TCQ+LDLQ multi-refit matrix row).
+A window span's rate calls reach
 `_run_group` together (tessera#668). At completion level 0 -- every rung at
 its body cap -- each anchor reaches one code, which the pass reads without a
 completion choice. On GB10 interleaved ABBA against `fc7580c91` (Flux `ƒ6TR92Phyq1`, `sparky`,
 bit-exact SHA-256 across all 6 MoE shapes, tessera#2472), `E2M1x2_896`
 `moe_down` drops from `886.1 → 514.9 ms` (`1.72×`, `55.4 → 32.2 ms/u`) at
 `B=16` and from `1719.1 → 927.3 ms` (`1.85×`, `53.7 → 29.0 ms/u`) at `B=32`,
-and `moe_up` drops `412.0 → 385.9 ms` (`1.07×`) at `B=16`. `encoder_fixture_id` does not move.
+and `moe_up` drops `412.0 → 385.9 ms` (`1.07×`) at `B=16`. `encoder_fixture_id`
+does not move. On top of `d983ef2dc`, skipping intermediate full-plane writes,
+caching stacked `base`, and keeping compact block scales (Wave-4 PR 3,
+`7f2c945b2`, Flux `ƒ6WZoH4aXXd`, `sparky`, `131/131` `--strict-cuda` `verified`,
+`encoder_fixture_id` `03bbc5b1c56d55e1...` unchanged and `47/47` cross-commit
+CPU `audit_byte_baseline` rows `0` changed across `encode`/`layout`/`release`/`batch`,
+plus 7-shape interleaved CUDA ABBA with 100% SHA-256 wire parity) further lowers
+`E2M1x2_896` `moe_down` `511.85 → 478.86 ms` (`1.069×`, `_run_pass`:
+`246.32 → 217.28 ms`, `1.134×`) at `B=16`, `930.75 → 872.13 ms` (`1.067×`,
+`_run_pass`: `396.61 → 345.44 ms`, `1.148×`) at `B=32`, `moe_up`
+`385.35 → 357.70 ms` (`1.077×`, `_run_pass`: `170.89 → 143.44 ms`, `1.191×`) at
+`B=16`, `E2M1x2_512` `moe_down B=16` `995.99 → 969.56 ms` (`1.027×`),
+`E2M1x2_896` `dense B=1` `1527.94 → 1513.01 ms` (`1.010×`), `E2M1_768`
+`moe_down B=16` `609.24 → 561.95 ms` (`1.084×`), and `E2M1x2_896` `moe_down
+B=16` `ldl_block=8` `514.16 → 490.78 ms` (`1.048×`); `encoder_fixture_id` does
+not move.
 `tests/test_batched_encode_identity.py` pins blob equality unit by unit at
 BF16_K1@1792, E4M3_K1@1024, E2M1_K2@896, the mixed-rate E4M3@1042 and the
 mixed-rate BF16_K1@1088 with LDLQ on at the default refit schedule, and every
