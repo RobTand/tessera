@@ -638,6 +638,29 @@ def test_explicit_plan_checks_each_emitted_role(tmp_path, field, value):
         parts.merge_serving_parts(paths, tmp_path / "merged", source)
 
 
+@pytest.mark.parametrize(("keys", "value", "reason"), [
+    (("expert_ids", 0), False, "manifest expert metadata differs"),
+    (("experts",), True, "manifest expert count differs"),
+    (("q256",), 1024.0, "manifest baseline rung differs"),
+    (("roles", 0, "source_slice", "expert"), False, "source_slice must retain"),
+    (("roles", 0, "q256"), 1024.0, "manifest unit rung differs"),
+])
+def test_explicit_plan_refuses_manifest_type_drift(tmp_path, keys, value, reason):
+    source, paths, _ = _moe_plan_parts(tmp_path, count=1)
+    parts.merge_serving_parts(paths, tmp_path / "control", source)
+
+    def mutate(manifest):
+        record = next(iter(manifest["modules"].values()))
+        for key in keys[:-1]:
+            record = record[key]
+        record[keys[-1]] = value
+
+    _change(paths[0], mutate)
+    with pytest.raises(ValueError, match=reason):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
+
+
 def test_explicit_plan_checks_declared_group_rungs(tmp_path):
     source, paths, _plan = _moe_plan_parts(tmp_path)
     path = paths[0] / "tessera_part_config.json"
