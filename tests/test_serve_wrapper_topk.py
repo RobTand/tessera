@@ -53,8 +53,11 @@ def test_plugin_wrapper_uses_the_loaded_host_path_for_evidence(tmp_path):
     assert (argv[argv.index("--artifact-path") + 1], argv[-1]) == (str(loaded), str(loaded))
 
 
-@pytest.mark.parametrize(("with_prismaquant", "fail_remove"), [(False, False), (True, False), (False, True)])
-def test_plugin_wrapper_launch_and_cleanup(tmp_path, with_prismaquant, fail_remove):
+@pytest.mark.parametrize(("with_prismaquant", "fail_remove", "forward_host", "override_docker"), [
+    (False, False, False, False), (True, False, False, False), (False, True, False, False),
+    (True, False, True, False), (True, False, True, True),
+])
+def test_plugin_wrapper_launch_and_cleanup(tmp_path, with_prismaquant, fail_remove, forward_host, override_docker):
     import json
     import sys
 
@@ -90,6 +93,7 @@ elif args[0] == "rm":
 elif args[0] == "run":
     state.touch()
     env = os.environ.copy()
+    env.pop("PQ_LOAD_VIEW_DIR", None)
     for i, arg in enumerate(args[:-1]):
         if arg == "-e":
             key, _, val = args[i + 1].partition("=")
@@ -129,6 +133,13 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
     env.pop("PQ_CHECKPOINT_LOAD", None)
     env.pop("PQ_LOAD_VIEW_DIR", None)
     env.pop("PRISMAQUANT_ROOT", None)
+    env.pop("TESSERA_LANE_DOCKER_EXTRA", None)
+    host_view = str(tmp_path / "review-private") if forward_host else None
+    docker_view = str(tmp_path / "docker-private") if override_docker else None
+    if host_view:
+        env["PQ_LOAD_VIEW_DIR"] = host_view
+    if docker_view:
+        env["TESSERA_LANE_DOCKER_EXTRA"] = f"-e PQ_LOAD_VIEW_DIR={docker_view}"
     if with_prismaquant:
         env["PRISMAQUANT_ROOT"] = str(pq)
     (tmp_path / "launch.container").touch()
@@ -140,11 +151,14 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
     argv, binding, view_parent, tmpdir = json.loads((tmp_path / "launch").read_text())
     assert binding == ("stub-engine-binding" if with_prismaquant else None)
     assert tmpdir == "/ext"
-    assert view_parent == ("/var/tmp" if with_prismaquant else None)
+    assert view_parent == (docker_view or host_view or ("/var/tmp" if with_prismaquant else None))
     assert argv[:2] == ["serve", "/model" if with_prismaquant else str(model)]
     assert argv[argv.index("--served-model-name") + 1] == "kl-target"
     if with_prismaquant:
         run = json.loads((tmp_path / "launch.json").read_text())
+        assert [value for flag, value in zip(run, run[1:])
+                if flag == "-e" and value.startswith("PQ_LOAD_VIEW_DIR=")] == [
+                    f"PQ_LOAD_VIEW_DIR={view}" for view in (host_view, docker_view) if view]
         assert f"{pq}:/work/prismaquant:ro" in run
         assert f"{model}:/model:ro" in run
     events = (tmp_path / "launch.events").read_text().splitlines()

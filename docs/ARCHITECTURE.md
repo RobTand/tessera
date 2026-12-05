@@ -9790,8 +9790,10 @@ Set `PRISMAQUANT_ROOT` to a checkout with `prismaquant.serve_checkpoint` when
 running `experiments/tessera_plugin_served.sh` for a PrismaQuant ship gate.
 The container mounts that checkout read-only and mounts the checkpoint at
 `/model:ro`. The launcher uses a private load view for a read-only bind mount
-on a writable filesystem. The wrapper defaults `PQ_LOAD_VIEW_DIR` to the
-container's `/var/tmp` and sets `TMPDIR=/ext` for general temporary files.
+on a writable filesystem. The wrapper forwards a non-empty host
+`PQ_LOAD_VIEW_DIR`. A value in `TESSERA_LANE_DOCKER_EXTRA` takes precedence.
+The container defaults `PQ_LOAD_VIEW_DIR` to `/var/tmp` and uses `TMPDIR=/ext`
+for general temporary files.
 The load-view filesystem needs space for the checkpoint when a reflink is
 unavailable. The launcher sets `PQ_CHECKPOINT_LOAD` for vLLM after it verifies
 the load view. Run ship-gate validation while the serving container is live.

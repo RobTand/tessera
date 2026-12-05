@@ -107,6 +107,7 @@ docker run -d --name "$NAME" --gpus all --ipc=host -p "${PORT}:8000" \
   -e TESSERA_SERVE_MODE="$MODE" \
   -e TESSERA_GPU_MEM_UTIL="${TESSERA_GPU_MEM_UTIL:-0.85}" \
   $(build_identity_docker_env) \
+  ${PQ_LOAD_VIEW_DIR:+-e "PQ_LOAD_VIEW_DIR=${PQ_LOAD_VIEW_DIR}"} \
   ${TESSERA_LANE_DOCKER_EXTRA:-} \
   "${checkpoint_load[@]}" \
   --entrypoint bash "$IMAGE" -c '
