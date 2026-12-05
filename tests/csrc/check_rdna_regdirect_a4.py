@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from _rdna_gather_isa import gather_failures
 from _rdna_sum_routes_isa import sum_routes_failures
 from rdna_route_isa import route_kernel_failures
 
@@ -179,6 +180,7 @@ def main():
             failures.append(f"missing baseline kernels {sorted(baseline)}")
         failures += sum_routes_failures(text, args.target)
         failures += route_kernel_failures(text)
+        failures += gather_failures(text, args.target, set(range(10, 15)), 8)
         if failures:
             raise ValueError("\n".join(failures))
         if args.baseline:

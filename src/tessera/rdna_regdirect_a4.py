@@ -10,7 +10,7 @@ from .rdna_fragment_wire_a4 import (
 )
 from .lazy_neg import resolve_neg_float as _resolve_neg
 
-__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "physical_table_counts",
+__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "gather", "physical_table_counts",
            "prepared_bytes", "repack_a4_stack", "repack_a4_unit", "resident_bytes", "route", "routed_down",
            "routed_down_sum", "routed_gate_up", "routed_gate_up_quant", "token_sum", "token_sum_shared"]
 
@@ -31,14 +31,25 @@ def _resolve_all(tensors):
     return tuple(_resolve_neg(t) for t in tensors)
 
 
+_CHECKED_INDICES = {}
+
+
+def _evict_checked(ref, key):
+    entry = _CHECKED_INDICES.get(key)
+    if entry is not None and entry[0] is ref:
+        _CHECKED_INDICES.pop(key, None)
+
+
 def _check_indices(w, tiles, projections, groups):
     indices = (w.expert_offsets, w.rate_offsets, w.kperm)
     versions = (tiles, projections, w.words.numel(), *(t._version for t in indices))
     if versions == getattr(w, "_checked_indices", None):
         return
-    cached = getattr(w.expert_offsets, "_tessera_a4_checked", None)
-    if (cached is not None and cached[0]() is w.rate_offsets
-            and cached[1]() is w.kperm and cached[2] == versions):
+    key = id(w.expert_offsets)
+    cached = _CHECKED_INDICES.get(key)
+    if (cached is not None and cached[0]() is w.expert_offsets
+            and cached[1]() is w.rate_offsets and cached[2]() is w.kperm
+            and cached[3] == versions):
         object.__setattr__(w, "_checked_indices", versions)
         return
     ends, offsets, permutations = (t.tolist() for t in indices)
@@ -55,10 +66,9 @@ def _check_indices(w, tiles, projections, groups):
             raise GrammarError("kperm must contain every original K group once")
     object.__setattr__(w, "_checked_indices", versions)
     try:
-        w.expert_offsets._tessera_a4_checked = (
-            weakref.ref(w.rate_offsets), weakref.ref(w.kperm), versions,
-        )
-    except (AttributeError, TypeError):
+        ref = weakref.ref(w.expert_offsets, lambda r, k=key: _evict_checked(r, k))
+        _CHECKED_INDICES[key] = (ref, weakref.ref(w.rate_offsets), weakref.ref(w.kperm), versions)
+    except TypeError:
         pass
 
 
@@ -112,6 +122,39 @@ def dump(wire):
     out = wire.words.new_empty((e, p, wire.rows, 16*g), dtype=torch.uint8)
     _extension(wire.words).run(_resolve_all(wire.planes()), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0)
     return out
+
+
+def gather(ids, wire):
+    """Return BF16 rows ``ids`` of a dense one-projection stack.
+
+    Each value is E2M1 times (UE4M3 group scale times weight_global), as ``scales_from_lut`` reads
+    the scale, rounded once to BF16.
+    """
+    import torch
+    from .alphabet import E2M1_VALUES
+    from .vocab_gather import gather_rows, validate_a4_gather_metadata, validate_gather_indices
+
+    tiles, g = validate_a4_gather_metadata(ids, *wire.planes(), wire.rows, wire.window_bits)
+    if wire.words.device.type == "cpu":
+        validate_gather_indices(wire.words, wire.kperm, wire.rate_offsets, wire.expert_offsets,
+                                tiles, g, words_per_slot_rate=16)
+
+    def native(flat, out):
+        _extension(flat).gather(_resolve_all(wire.planes()), flat, out, wire.rows, wire.window_bits)
+
+    def reference(tile_list, rows):
+        sub = wire.tile_rows(tile_list)
+        values = torch.tensor(E2M1_VALUES)[decode_a4_fragment(sub)[0, 0].long()]
+        # scale_plane holds one nibble per row pair and sorted slot: even row high.
+        local = torch.arange(len(rows))
+        nibbles = sub.scale_plane[0, local // 64, 0, :, local % 64 // 2].long()
+        nibbles = torch.where((rows % 2 == 0)[:, None], nibbles >> 4, nibbles & 15)
+        scale = wire.scale_lut[0, 0].view(torch.float8_e4m3fn).float() * _resolve_neg(wire.weight_global)[0, 0]
+        slot = torch.empty(g, dtype=torch.long)
+        slot[wire.kperm[0].long()] = torch.arange(g)
+        return (values.reshape(len(rows), g, 16) * scale[nibbles][:, slot, None]).reshape(len(rows), -1)
+
+    return gather_rows(ids, wire.rows, 16 * g, native, reference)
 
 
 def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit, *,

@@ -4,6 +4,7 @@
 
 namespace tessera::rdna::regdirect {
 
+using tessera::rdna::GatherArgs;
 using tessera::rdna::SplitCostSpec;
 using tessera::rdna::TileRange;
 using tessera::rdna::blocks_per_wgp;
@@ -12,6 +13,8 @@ using tessera::rdna::carry_planes_for;
 using tessera::rdna::choose_splits;
 using tessera::rdna::clamp_grid_x;
 using tessera::rdna::default_llc_bytes;
+using tessera::rdna::gather_seed;
+using tessera::rdna::gather_threads;
 using tessera::rdna::hip_max_x;
 using tessera::rdna::launch_threads;
 using tessera::rdna::make_split_cost_spec;

@@ -143,6 +143,17 @@ class A4Fragment:
             planes = [t.to(device) for t in self.planes()]
         return A4Fragment(*planes, self.rows, self.window_bits)
 
+    def tile_rows(self, tiles):
+        """Keep the given 64-row tiles of a one-expert stack, in order, as complete tiles."""
+        import torch
+
+        index = torch.as_tensor(tiles, dtype=torch.long)
+        t, p = self.seeds.shape[1:3]
+        words = self.words[int(self.expert_offsets[0]):int(self.expert_offsets[1])].reshape(t, p, -1)[index]
+        return A4Fragment(words.reshape(-1), self.seeds[:, index], self.kperm, self.rate_offsets,
+                          torch.tensor([0, words.numel()]), self.tables, self.scale_plane[:, index],
+                          self.scale_lut, self.weight_global, 64 * len(index), self.window_bits)
+
 
 def prepared_bytes(*wires):
     """Count each underlying storage once across all supplied stacks."""
