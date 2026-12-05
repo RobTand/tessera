@@ -621,3 +621,30 @@ def test_window_table_cpu_returns_isolated_copy():
         expected,
     )
     assert window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16) == reach_before
+
+
+def test_window_points_and_table_cpu_ignore_default_dtype_and_device():
+    """Cached CPU window points/tables must not depend on process default dtype or device."""
+    from tessera.alphabet import E2M1_GRID, GAUSSIAN_SOURCE
+    from tessera.encode import _window_points_cpu, _window_table_cpu
+
+    size = 1 << 6
+    q = torch.tensor(GAUSSIAN_SOURCE(size, 1.0), device="cpu", dtype=torch.float32)
+    gen = torch.Generator().manual_seed(102)
+    ref_pts = q[torch.randperm(size, generator=gen, device="cpu")].unsqueeze(1)
+    ref_tbl = torch.cdist(
+        ref_pts, torch.tensor(E2M1_GRID.values, device="cpu", dtype=torch.float32).unsqueeze(1)
+    ).argmin(dim=1).to(torch.uint8)
+
+    old_default = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float16)
+        with torch.device("meta"):
+            pts = _window_points_cpu(E2M1_GRID, 6, 1.0, 102, 16)
+            tbl = _window_table_cpu(E2M1_GRID, 6, 1.0, 102, 16)
+        assert pts.device.type == "cpu" and pts.dtype == torch.float32
+        assert tbl.device.type == "cpu"
+        assert torch.equal(pts, ref_pts)
+        assert torch.equal(tbl, ref_tbl)
+    finally:
+        torch.set_default_dtype(old_default)

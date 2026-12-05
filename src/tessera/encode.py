@@ -579,21 +579,34 @@ def _window_points_cpu(
         # The group-scaled source is built in whole halves, so a table
         # narrower than a half takes order statistics of one half's worth.
         count = max(size, half)
-        sample = torch.tensor(GROUP_SCALED_SOURCE(peak, half, count=count))
+        sample = torch.tensor(
+            GROUP_SCALED_SOURCE(peak, half, count=count),
+            device="cpu",
+            dtype=torch.float32,
+        )
         if sample.numel() != count:
             raise GrammarError(
                 f"the group-scaled source yielded {sample.numel()} values for "
                 f"{count}; half {half} must divide the table size"
             )
-        picks = ((torch.arange(size, dtype=torch.float64) + 0.5) * count / size).long()
+        picks = (
+            (torch.arange(size, device="cpu", dtype=torch.float64) + 0.5) * count / size
+        ).long()
         quantiles = sample[picks]
     else:
-        quantiles = torch.tensor(GAUSSIAN_SOURCE(size, float(sigma)))
+        quantiles = torch.tensor(
+            GAUSSIAN_SOURCE(size, float(sigma)),
+            device="cpu",
+            dtype=torch.float32,
+        )
     generator = torch.Generator().manual_seed(int(seed))
     return torch.stack(
-        [quantiles[torch.randperm(size, generator=generator)] for _ in range(grid.arity)],
+        [
+            quantiles[torch.randperm(size, generator=generator, device="cpu")]
+            for _ in range(grid.arity)
+        ],
         dim=1,
-    ).float()                                                   # [size, arity]
+    )                                                           # [size, arity] float32
 
 
 @functools.lru_cache(maxsize=64)
@@ -601,7 +614,7 @@ def _window_table_cpu(
     grid: PayloadGrid, window_bits: int, sigma: "float | None", seed: int, half: int,
 ) -> torch.Tensor:
     points = _window_points_cpu(grid, window_bits, sigma, seed, half)
-    vectors = grid_vector_table(grid).float()                   # [codes, arity]
+    vectors = grid_vector_table(grid, device="cpu").float()     # [codes, arity]
     # Nearest grid vector, ties to the lower code: E4M3's duplicate slots
     # (the two former NaNs, the negative zero) sit above the legal byte.
     if grid.arity == 1 and grid.size > 256:
@@ -629,13 +642,13 @@ def _nearest_scalar_code(points: torch.Tensor, grid: PayloadGrid) -> torch.Tenso
     bf16 hardware's round-half-to-even; they differ only on exact midpoints
     of the table's Gaussian quantiles, which the receipt counts.
     """
-    values = torch.tensor(grid.values, dtype=torch.float64)
+    values = torch.tensor(grid.values, device="cpu", dtype=torch.float64)
     order = torch.argsort(values, stable=True)
     ordered = values[order]
     # First code of each distinct value, in ascending value order.
-    keep = torch.ones(ordered.numel(), dtype=torch.bool)
+    keep = torch.ones(ordered.numel(), device="cpu", dtype=torch.bool)
     keep[1:] = ordered[1:] != ordered[:-1]
-    uniq, ucode = ordered[keep], torch.zeros(int(keep.sum()), dtype=torch.long)
+    uniq, ucode = ordered[keep], torch.zeros(int(keep.sum()), device="cpu", dtype=torch.long)
     # ``order`` is a stable sort, so among equal values the lowest code comes
     # first -- but only within the sort's own tie order, which is code order.
     ucode.scatter_reduce_(
