@@ -75,15 +75,20 @@ __device__ __forceinline__ Bf16Fragment operand(Half half, int lane) {
     return __builtin_bit_cast(Bf16Fragment, result);
 }
 
+template<bool Stream>
+__device__ __forceinline__ uint32_t wire_word(const uint32_t* word) {
+#if defined(TESSERA_RDNA_GFX12)
+    if constexpr (Stream) return __builtin_nontemporal_load(word);
+#endif
+    return *word;
+}
+
 template<int R, bool Stream>
 __device__ __forceinline__ uint64_t wire_bits(const uint32_t* words, int wave) {
-#if defined(TESSERA_RDNA_GFX12)
-    if constexpr (R == 4 && Stream) return __builtin_nontemporal_load(words);
-#endif
     unsigned offset = (wave * (8 * R)) & 31;
-    uint64_t bits = words[0] >> offset;
-    if (offset + 8 * R > 32) bits |= uint64_t(words[32]) << (32 - offset);
-    if (offset + 8 * R > 64) bits |= uint64_t(words[64]) << (64 - offset);
+    uint64_t bits = wire_word<Stream>(words) >> offset;
+    if (offset + 8 * R > 32) bits |= uint64_t(wire_word<Stream>(words + 32)) << (32 - offset);
+    if (offset + 8 * R > 64) bits |= uint64_t(wire_word<Stream>(words + 64)) << (64 - offset);
     return bits;
 }
 

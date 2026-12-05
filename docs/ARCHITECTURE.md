@@ -1411,7 +1411,7 @@ At the other rates, each column doubles its prefix with DPP row shifts of 1, 2, 
 Byte permutes select each column's codes. The decoder combines these with the incoming wave seed to form the table index.
 At every rate, the compute loop loads the next group before it consumes the current group.
 The 64-row tile prefetches its first activation fragment and loads the other three at use.
-Only the 16-row compute tile on `gfx1201` uses non-temporal rate-four word loads.
+Only the 16-row compute tile on `gfx1201` uses non-temporal word loads, at every rate.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.
