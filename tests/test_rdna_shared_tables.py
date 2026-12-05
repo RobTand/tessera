@@ -240,11 +240,33 @@ def test_qwen4_scale_saving_is_767_tables_per_layer(config):
     assert saving == {2: 1_005_322_240, 1: 502_661_120}[element_bytes]   # 958.75 MiB, 479.375 MiB
 
 
+def test_rdna_routed_price_refuses_a_stack_it_cannot_key():
+    """A layout with no ``table_sha256``, a stack without its down projection, and a call
+    without the plan are refused by name: the price never guesses which tables are held."""
+    export = importlib.import_module("tessera.export_serving")
+    layouts = [{"expert": e, "group": "w2" if role == "down_proj" else "w13", "projection": role, "rows": 64,
+                "cols": 64, "rates": RATES, "window_bits": 14, "table_sha256": "one table"}
+               for e in range(2) for role in ("gate_proj", "up_proj", "down_proj")]
+
+    def price(parts):
+        return export.routed_stack_resident_bytes("TESSERA_FP8", 2, parts, expert_classes=None, native_library=None,
+                                                  activation_contract="fp8_per_token_dynamic", backend="gfx1201")
+
+    assert price([]) == (0, 0)
+    with pytest.raises(ValueError, match="table_sha256"):
+        price([{k: v for k, v in part.items() if k != "table_sha256"} for part in layouts])
+    with pytest.raises(ValueError, match="down_proj has no table key"):
+        price([part for part in layouts if part["group"] == "w13"])
+    with pytest.raises(TypeError, match="table_plan"):
+        rdna_routed_stack_resident_bytes("TESSERA_FP8", 2, layouts, backend="gfx1201")
+
+
 @pytest.mark.parametrize("pattern", ["all_same", "up_differs", "per_expert_shared"])
 @pytest.mark.parametrize("config", CONFIGS)
 def test_live_shared_tables_serve_the_per_expert_tables_bit_for_bit(config, pattern):
     """The shared stack's launch (one LDS table, one table row for every expert) returns the
-    per-expert stack's output bit for bit, across M that change the tile width and the split."""
+    per-expert stack's output bit for bit, from 2 to 512 routes.  Bit-exact on both
+    architectures: the two launches read the same table bytes."""
     live_rdna()
     from tessera import rdna_regdirect_a4
 

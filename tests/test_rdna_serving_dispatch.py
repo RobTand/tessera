@@ -103,7 +103,10 @@ def _make_lut_unit(rows=64, cols=64, *, rates=None, window_bits=12, row_offset=0
 
 
 def _make_packed_moe_bundles(family, *, experts=3, hidden=64, inter=64,
-                             rates_gu=None, rates_dn=None, row_offset=0, device="cpu"):
+                             rates_gu=None, rates_dn=None, row_offset=0, device="cpu", one_table=False):
+    """Packed bundles of random units; ``one_table`` gives every unit the first gate unit's table."""
+    from dataclasses import replace
+
     from tessera.native_window_moe import PackedWindowMoeBundles, WindowUnitAxis
     from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
 
@@ -119,6 +122,10 @@ def _make_packed_moe_bundles(family, *, experts=3, hidden=64, inter=64,
         g = make(inter, hidden, rates=r_gu, row_offset=row_offset, seed=100 + 10 * e, device=device)
         u = make(inter, hidden, rates=r_gu, row_offset=row_offset, seed=101 + 10 * e, device=device)
         d = make(hidden, inter, rates=r_dn, row_offset=row_offset, seed=102 + 10 * e, device=device)
+        if one_table:
+            fields = ("codes",) if family == "e2m1" else ("table", "codes_of_state", "native")
+            ref = gate_units[0] if gate_units else g
+            g, u, d = (replace(v, **{f: getattr(ref, f) for f in fields}) for v in (g, u, d))
         w13.put("gate_proj", e, g)
         w13.put("up_proj", e, u)
         w2.put("down_proj", e, d)
@@ -1096,6 +1103,27 @@ def test_live_rdna_dense_w4a16_w4a8_w4a4_match_reference():
             ], dim=1)
             assert torch.isfinite(got_a4).all()
             assert torch.equal(got_a4, want_a4)
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
+def test_packed_bundles_whose_units_serve_one_table_hold_it_once(monkeypatch, family):
+    """The serving entry: bundle tables are views into ``table_all``/``codes_all``.  When every
+    unit serves one table, the owner holds one [1, 1, 2^L] bank that w2 reads, priced so."""
+    from tessera.resident_pricing import rdna_regdirect_stack_bytes
+    from tessera.serving import rdna_dispatch as rd, rdna_target
+
+    _stub_rdna_device(monkeypatch, "gfx1201")
+    monkeypatch.setattr(rd, "_warm_rdna_extensions", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rd, "require_rdna_device", lambda device, context: "gfx1201")
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, context: "gfx1201")
+    bundles, *_ = _make_packed_moe_bundles(family, one_table=True)
+    owner = rd.prepare_rdna_moe_from_packed(bundles, **({"gs13": 1.25, "gs2": 0.75} if family == "e2m1" else {}))
+    assert tuple(owner.w13.tables.shape) == (1, 1, 1 << 12) and owner.w2.tables is owner.w13.tables
+    published = {"value": "TESSERA_BF16", "e4m3": "TESSERA_FP8", "e2m1": "TESSERA_NVFP4"}[family]
+    assert owner.resident_bytes() == sum(
+        rdna_regdirect_stack_bytes(published, 64, [(4,) * 64] * 3, projection_group=group, window_bits=12,
+                                   experts=3, table_experts=experts, tables_per_expert=1)
+        for group, experts in (("gate_up", 1), ("down", 0)))
 
 
 def test_live_rdna_routed_moe_all_families_match_reference():

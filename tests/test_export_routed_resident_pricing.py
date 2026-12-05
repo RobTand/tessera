@@ -863,24 +863,8 @@ def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
         export.reprice_routed_tables(mismatched_schedule, schedule_wires.__getitem__)
 
 
-@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
-    ("BF16", 1024, "sm_121", "value", 2, 128, 128),
-    ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
-    ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
-    ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
-])
-@pytest.mark.parametrize("tables", ["shared", "distinct"])
-def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
-        tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
-    """Priced == written == served for all four CUDA routed libraries on real
-    exported wires, with both one shared table and heterogeneous per-expert
-    tables (gate/down shared [1, 2^14], up distinct [2, 2^14])."""
-    from tessera import kernel_wire, routed_fused_e2m1 as fp4
-    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
-    from tessera.native_window_moe import WindowUnitAxis
-    from tessera.serving import nvfp4_moe_route
-    from tessera.unit_codec import served_table_sha256
-
+def _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter, tables):
+    """Export two experts' real wires; ``distinct`` gives each expert's up its own window seed."""
     experts = 2
     monkeypatch.setattr(moe_write, "HIDDEN", hidden)
     tensors = moe_write._checkpoint(experts=experts, inter=inter)
@@ -918,6 +902,30 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
     parsed = {(role["group"], role["role"], role["storage_expert"]): parse_compact_expert(
                   wires[role["wire"]], device="cpu")[0]
               for role in record["roles"]}
+    return manifest, record, wires, parsed
+
+
+@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
+    ("BF16", 1024, "sm_121", "value", 2, 128, 128),
+    ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
+    ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
+    ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
+])
+@pytest.mark.parametrize("tables", ["shared", "distinct"])
+def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
+        tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
+    """Priced == written == served for all four CUDA routed libraries on real
+    exported wires, with both one shared table and heterogeneous per-expert
+    tables (gate/down shared [1, 2^14], up distinct [2, 2^14])."""
+    from tessera import kernel_wire, routed_fused_e2m1 as fp4
+    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.serving import nvfp4_moe_route
+    from tessera.unit_codec import served_table_sha256
+
+    experts = 2
+    manifest, record, wires, parsed = _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter,
+                                                          tables)
     digests = {served_table_sha256(wire.metadata) for wire in parsed.values()}
     assert len(digests) == (1 if tables == "shared" else 3)
 
@@ -953,4 +961,42 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
         assert tuple(int(t.shape[0]) for t in held) == (1, 2, 1)
         assert held[0] is held[2] and held[1] is not held[0] and held[1].data_ptr() != held[0].data_ptr()
     assert record["resident_bytes_resident_mode"] == actual
+    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+
+
+@pytest.mark.parametrize("grid,q256,family,hidden,inter", [
+    ("BF16", 1024, "value", 128, 128),
+    ("E4M3", 1024, "e4m3", 128, 128),
+    ("E2M1x2", 896, "e2m1", 256, 256),
+])
+@pytest.mark.parametrize("tables", ["shared", "distinct"])
+def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkeypatch, grid, q256, family, hidden,
+                                                                inter, tables):
+    """Priced == written == served for the three RDNA routed families on real gfx1201 wires.
+    One shared table: one [1, 1, 2^14] bank that w2 reads.  Each expert's up on its own window
+    seed: w13 holds [2, 2, 2^14] and w2 its own [1, 1, 2^14]."""
+    from tessera import kernel_wire
+    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
+    from tessera.serving import rdna_a4_dispatch, rdna_target, rdna_window_dispatch
+
+    experts = 2
+    manifest, record, wires, parsed = _export_two_experts(tmp_path, monkeypatch, grid, q256, "gfx1201", hidden, inter,
+                                                          tables)
+    monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, context="": "gfx1201")
+    prepare = (prepare_window_lut_compact if family == "e2m1"
+               else partial(prepare_window_compact, plan=kg.Plan()))
+    units = [[prepare(parsed["w2" if part == "down_proj" else "w13", part, e], device="cpu") for e in range(experts)]
+             for part in ("gate_proj", "up_proj", "down_proj")]
+    if family == "e2m1":
+        owner = rdna_a4_dispatch.prepare_rdna_a4_moe_from_units(*units, device="cpu", gs13=2.0, gs2=2.0,
+                                                                warm=lambda *_: None)
+    else:
+        owner = rdna_window_dispatch.prepare_rdna_window_moe_from_units(*units, family=family, device="cpu",
+                                                                        warm=lambda *_: None)
+    shared = tables == "shared"
+    assert tuple(owner.w13.tables.shape) == ((1, 1) if shared else (2, 2)) + (1 << WINDOW_BITS,)
+    assert tuple(owner.w2.tables.shape) == (1, 1, 1 << WINDOW_BITS)
+    assert (owner.w2.tables is owner.w13.tables) == shared
+    assert record["resident_bytes_resident_mode"] == owner.resident_bytes() + (0 if family == "e2m1" else 4 * experts)
     assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
