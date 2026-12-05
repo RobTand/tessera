@@ -1871,7 +1871,8 @@ def main() -> int:
             tokenizer = Path(args.tokenizer).resolve(strict=True).relative_to(source)
         except (OSError, ValueError) as exc:
             raise ValueError("--tokenizer must name a path inside the checkpoint") from exc
-    with open_census_checkpoint(source, tokenizer=tokenizer) as checkpoint:
+    with open_census_checkpoint(source, tokenizer=tokenizer,
+                                weight_manifest_schema="prismaquant.weight_content_manifest/1") as checkpoint:
         if tokenizer is not None:
             path = checkpoint[0] / tokenizer
             if not path.exists():

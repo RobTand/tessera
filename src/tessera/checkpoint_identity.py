@@ -675,7 +675,7 @@ def parse_census_manifest(raw):
 
 
 @contextmanager
-def open_census_checkpoint(model, *, tokenizer=None):
+def open_census_checkpoint(model, *, weight_manifest_schema, tokenizer=None):
     """Keep the verified checkpoint load path through collection."""
     source = Path(model).resolve(strict=True)
     with ExitStack() as stack:
@@ -713,7 +713,7 @@ def open_census_checkpoint(model, *, tokenizer=None):
         config_raw, manifest_raw = (sidecar_bytes[name] for name in CHECKPOINT_SIDECAR_NAMES)
         manifest = parse_census_manifest(manifest_raw)
         sidecars = checkpoint_sidecar_digests(sidecar_bytes)
-        verify_view = _seal_census_checkpoint(view, sidecars, view_stamps, load_configs)
+        verify_view = _seal_census_checkpoint(view, sidecars, view_stamps, load_configs, weight_manifest_schema)
         check_load_path()
 
         def verify():
@@ -727,7 +727,7 @@ def open_census_checkpoint(model, *, tokenizer=None):
         yield view, config_raw, manifest, sidecars, verify
 
 
-def _seal_census_checkpoint(root, sidecars, expected_stamps, load_configs):
+def _seal_census_checkpoint(root, sidecars, expected_stamps, load_configs, weight_manifest_schema):
     """Return a check that publishes identity only if the load files stay intact."""
     def canonical_sha(value, *, ascii=True):
         wire = json.dumps(value, sort_keys=True, separators=(",", ":"),
@@ -747,7 +747,7 @@ def _seal_census_checkpoint(root, sidecars, expected_stamps, load_configs):
     shards = {name: row for name, row in files.items() if "/" not in name and name.endswith(".safetensors")}
     if not shards:
         raise ValueError("checkpoint has no top-level .safetensors shards")
-    manifest = {"schema": "prismaquant.weight_content_manifest/1", "algorithm": "sha256", "files": shards}
+    manifest = {"schema": weight_manifest_schema, "algorithm": "sha256", "files": shards}
 
     # PrismaQuant shipcard.open_checkpoint_snapshot, current model scope.
     model = {"config_sha": files["config.json"]["sha256"],

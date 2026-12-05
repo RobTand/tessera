@@ -20,6 +20,7 @@ from ts5_census_check_support import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+_TEST_WEIGHT_MANIFEST_SCHEMA = "tessera.test.weight_manifest/1"
 
 
 def test_census_cli_resolves_its_own_tools_beside_another_repository(tmp_path):
@@ -541,12 +542,16 @@ def test_census_loads_read_only_checkpoint_in_place(census_model, monkeypatch, d
     _mock_read_only_mount(monkeypatch, mountpoint, ismount=not direct)
     monkeypatch.setenv("TESSERA_CENSUS_LOAD_VIEW_DIR", str(census_model.parent / "missing"))
     if direct:
-        with checkpoint_identity.open_census_checkpoint(census_model) as (view, _, _, _, verify):
+        with checkpoint_identity.open_census_checkpoint(
+            census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+        ) as (view, _, _, _, verify):
             assert view == census_model
             assert verify()["model_sha"]
     else:
         with pytest.raises(ValueError, match="cannot create checkpoint load view"):
-            with checkpoint_identity.open_census_checkpoint(census_model):
+            with checkpoint_identity.open_census_checkpoint(
+                census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+            ):
                 pytest.fail("census opened a descendant of a read-only mount in place")
 
 
@@ -573,7 +578,9 @@ def test_census_refuses_oversized_metadata(census_model, monkeypatch, name, limi
         if not staged and name in identity.CHECKPOINT_SIDECAR_NAMES:
             identity.checkpoint_sidecar_bytes(census_model)
         else:
-            with identity.open_census_checkpoint(census_model):
+            with identity.open_census_checkpoint(
+                census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+            ):
                 pytest.fail("census accepted oversized metadata")
 
 
@@ -601,7 +608,9 @@ def test_census_stream_copy_stops_at_recorded_size(census_model, monkeypatch):
     monkeypatch.setattr(fcntl, "ioctl", refuse_clone)
     monkeypatch.setattr(identity, "_copy_load_file", record_copy)
     with pytest.raises(ValueError, match="changed while copying: config.json"):
-        with identity.open_census_checkpoint(census_model):
+        with identity.open_census_checkpoint(
+            census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+        ):
             pytest.fail("census accepted a file that grew during the copy")
     assert copied == [size]
 
@@ -613,7 +622,9 @@ def test_census_refuses_restored_source_write(census_model, monkeypatch, read_on
     if read_only:
         _mock_read_only_mount(monkeypatch, census_model, ismount=True)
     weight = census_model / "w.safetensors"
-    with open_census_checkpoint(census_model) as (view, _, _, _, verify):
+    with open_census_checkpoint(
+        census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+    ) as (view, _, _, _, verify):
         before = weight.stat()
         original = weight.read_bytes()
         weight.write_bytes(b"changed")
@@ -641,7 +652,9 @@ def test_census_refuses_mutable_load_path_ancestor(census_model, monkeypatch, af
     with pytest.raises(ValueError, match="unsafe rename"):
         if not after_load:
             parent.chmod(0o775)
-        with open_census_checkpoint(census_model) as (_, _, _, _, verify):
+        with open_census_checkpoint(
+            census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+        ) as (_, _, _, _, verify):
             if after_load:
                 parent.chmod(0o775)
             verify()
@@ -655,7 +668,9 @@ def test_census_override_uses_external_protected_parent(census_model, checkpoint
     census_model.parent.chmod(0o775)
     monkeypatch.setenv("TESSERA_CENSUS_LOAD_VIEW_DIR", str(stage))
     monkeypatch.setenv("PQ_LOAD_VIEW_DIR", str(census_model))
-    with open_census_checkpoint(census_model) as (view, _, _, _, verify):
+    with open_census_checkpoint(
+        census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+    ) as (view, _, _, _, verify):
         assert view.parent == stage
         assert view.stat().st_mode & 0o777 == 0o700
         assert verify()["model_sha"]
@@ -666,9 +681,13 @@ def test_overlapping_censuses_keep_checkpoint_identity(census_model):
 
     weight = census_model / "w.safetensors"
     before = weight.stat().st_ctime_ns
-    with open_census_checkpoint(census_model) as (_, _, _, _, first):
+    with open_census_checkpoint(
+        census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+    ) as (_, _, _, _, first):
         expected = first()
-        with open_census_checkpoint(census_model) as (_, _, _, _, second):
+        with open_census_checkpoint(
+            census_model, weight_manifest_schema=_TEST_WEIGHT_MANIFEST_SCHEMA,
+        ) as (_, _, _, _, second):
             assert second() == first() == expected
         assert first() == expected
     assert weight.stat().st_ctime_ns == before
@@ -707,7 +726,9 @@ def test_census_identity_includes_shipcard_prefixed_load_files(census_model, nam
             model.setdefault(section, {})[name] = 5 if section == "weights" else entry(b"extra")
         if section == "weights":
             shards[name] = entry(b"extra")
-    with open_census_checkpoint(census_model) as (view, _, _, _, verify):
+    with open_census_checkpoint(
+        census_model, weight_manifest_schema="prismaquant.weight_content_manifest/1",
+    ) as (view, _, _, _, verify):
         if name is not None:
             assert (view / name).is_file(), name
         assert verify() == {
