@@ -200,7 +200,7 @@ from tessera.stock import (  # noqa: E402
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
-    export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
+    canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
     partition_owner, per_rank_fit_items, rdna_group_rates, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
     require_json, require_resident_pricing_backend, routed_fused_unit_bytes,
@@ -2876,7 +2876,7 @@ def _main(resources):
     # a single unit is encoded.
     gate_overrides: list = []
     research_gate_records: list = []
-    required_lanes = list(dict.fromkeys(args.require_lane or ()))
+    required_lanes = canonical_required_lanes(args.require_lane)
     check_recipe(default_grid, args.q256,
                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
     if plan_snapshot is None:

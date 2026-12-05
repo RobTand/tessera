@@ -2,7 +2,7 @@
 from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 import json
-from shutil import copyfile
+from shutil import copyfile, copytree
 import sys
 from types import SimpleNamespace
 
@@ -977,3 +977,42 @@ def test_t16_head_exports_odd_width_and_reads_all_tp4_cuts(tmp_path, monkeypatch
     assert (role, wire.metadata.rows, wire.metadata.columns) == ("lm_head", 64, 31)
     for start in range(0, 64, 16):
         assert require_compact_cut(wire, rows=(start, start + 16)) == ((start, start + 16), (0, 31))
+
+
+FUSED_VALUE_LANE = "tessera_routed_fused_value"
+LANE_PART_ARGS = ("--layers", "0", "--target-platform", "sm_121", "--partition", "0/1",
+                  "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+
+
+@pytest.fixture(scope="module")
+def fused_value_head_part(tmp_path_factory):
+    root = tmp_path_factory.mktemp("fused-value-head")
+    source = config(64, 32)
+    source["architectures"] = [QWEN4]
+    src = _write(root, {HEAD: torch.ones(64, 32, dtype=torch.bfloat16)}, source)
+    with pytest.MonkeyPatch.context() as patch:
+        part = run_export(src, patch, {HEAD: BF16_CHOICE}, *LANE_PART_ARGS,
+                          "--require-lane", FUSED_VALUE_LANE)
+    validate_serving_part(part, src, partition=(0, 1))
+    merged = merge_serving_parts([part], root / "merged", src)
+    assert merged["requires_lanes"] == [FUSED_VALUE_LANE]
+    return src, part
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+def test_part_refuses_unsealed_lane_manifest(tmp_path, fused_value_head_part, merge):
+    src, control = fused_value_head_part
+    part = copytree(control, tmp_path / "part")
+    path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    assert manifest["export_partition"]["identity"]["options"]["require_lane"] == [FUSED_VALUE_LANE]
+    manifest["requires_lanes"] = ["tessera_regdirect_routed"]
+    path.write_text(json.dumps(manifest))
+
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match="requires_lanes.*sealed export identity"):
+        if merge:
+            merge_serving_parts([part], merged, src)
+        else:
+            validate_serving_part(part, src, partition=(0, 1))
+    assert not merged.exists()
