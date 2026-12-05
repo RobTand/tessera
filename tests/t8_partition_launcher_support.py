@@ -97,6 +97,7 @@ def bundle(tmp_path, producer, source_ref):
             'producer_authority_sha256': parts.sha256_file(authority), 'input_scales_sha256': None, 'encode_batch': 1}
     opts["plan_sha256"] = parts.sha256_file(PLAN)
     manifest = {'schema': parts.SCHEMA, 'producer': receipt, 'encode_batch': 1, 'modules': {},
+                'requires_lanes': [],
                 'plan_sha256': parts.sha256_file(PLAN),
                 'totals': {'passthrough_bytes': 2 * len(owned)},
                 'export_partition': {'schema': parts.SCHEMA, 'index': 0, 'count': 8, 'source_tensors': owned,
