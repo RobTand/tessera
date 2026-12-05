@@ -2338,10 +2338,12 @@ def _native_extension(module_name_prefix: str, contract: Mapping[str, Any] | Non
 
 
 def require_lane_route(lane: str, family: str, structure: str, target: str, contract: Mapping, *,
-                       platform: str | None = None, activation_contract: str | None = None) -> None:
+                       platform: str | None = None, activation_contract: str | None = None,
+                       dense_shape: tuple[int, int] | None = None) -> None:
     """Require a lane launch for the module's dispatch scope."""
     from .dispatch_spec import (
-        STRUCTURES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, WINDOW_GEMV_SYMBOL, route_launches,
+        STRUCTURES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, WINDOW_GEMV_SYMBOL, dense_lane_shape_reason,
+        route_launches,
     )
 
     entry = _native_extension(lane, contract)
@@ -2349,8 +2351,16 @@ def require_lane_route(lane: str, family: str, structure: str, target: str, cont
     if family in entry["routes"] and structure in STRUCTURES:
         launches = route_launches(family, structure=structure, platform=platform,
                                   activation_contract=activation_contract, include_experimental=True)
-        if any(row["lane"] == lane or row["decoder"] == entry["lane"]["decoder"] for row in launches):
-            return
+        reasons = []
+        for launch in launches:
+            if launch["lane"] != lane and launch["decoder"] != entry["lane"]["decoder"]:
+                continue
+            reason = None if dense_shape is None else dense_lane_shape_reason(launch["symbol"], *dense_shape)
+            if reason is None:
+                return
+            reasons.append(reason)
+        if reasons:
+            raise ValueError(f"{target}: lane {lane!r}: {reasons[0]}")
         if unscoped and (
             (structure == STRUCTURE_ROUTED_MOE and "column_rates_routed_moe" in entry["lane"].get("requires", {}))
             or (structure == STRUCTURE_DENSE and lane == WINDOW_GEMV_SYMBOL.split("::")[0])

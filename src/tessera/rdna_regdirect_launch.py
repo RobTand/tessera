@@ -33,6 +33,16 @@ RDNA_REGDIRECT_PAIRS = (
 RDNA_REGDIRECT_DECODERS: frozenset[str] = frozenset(decoder for _, decoder in RDNA_REGDIRECT_PAIRS)
 
 
+def rdna_shape_reason(rows: int, columns: int, *, paired: bool = False) -> str | None:
+    if rows <= 0 or columns <= 0:
+        return f"rows ({rows}) and cols ({columns}) must be positive"
+    if columns % 16:
+        return f"columns ({columns}) must be a multiple of 16"
+    if paired and rows % 2:
+        return f"e2m1 rows ({rows}) must be a multiple of 2"
+    return None
+
+
 def is_rdna_regdirect_decoder(decoder: str) -> bool:
     """Return True iff ``decoder`` names an RDNA register-direct serving launch."""
     return decoder in RDNA_REGDIRECT_DECODERS

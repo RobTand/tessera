@@ -1018,10 +1018,42 @@ def test_t16_head_exports_odd_width_and_reads_all_tp4_cuts(tmp_path, monkeypatch
         assert require_compact_cut(wire, rows=(start, start + 16)) == ((start, start + 16), (0, 31))
 
 
+@pytest.fixture(scope="module", params=[
+    pytest.param((32, 1, "32 columns.*multiple of 32 and at least 128"), id="columns"),
+    pytest.param((128, 32, "2 rows.*multiple of 4"), id="rows-per-rank"),
+])
+def fused_value_geometry_control(tmp_path_factory, request):
+    columns, tp, reason = request.param
+    src = qwen4_source(tmp_path_factory.mktemp("fused-value-geometry"), 64, columns)
+    part = head_part(src, BF16_CHOICE, "--fit-tp-size", str(tp))
+    merge_control(part, src)
+    return src, part, tp, reason
+
+
+@pytest.mark.parametrize("entry", ["export", "validate", "merge"])
+def test_qwen4_head_refuses_fused_value_geometry(tmp_path, monkeypatch, fused_value_geometry_control, entry):
+    src, control, tp, reason = fused_value_geometry_control
+    reason = rf"language_model\.lm_head: .*{FUSED_VALUE_LANE}.*{reason}"
+    out = tmp_path / "out"
+    if entry == "export":
+        with pytest.raises(SystemExit, match=reason):
+            run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, "--layers", "0", "--fit-tp-size", str(tp),
+                       "--require-lane", FUSED_VALUE_LANE, out=out)
+    else:
+        part = copytree(control, tmp_path / "part")
+        require_lane_in_part(part, FUSED_VALUE_LANE)
+        with pytest.raises(ValueError, match=reason):
+            if entry == "validate":
+                validate_serving_part(part, src, partition=(0, 1))
+            else:
+                merge_serving_parts([part], out, src)
+    assert not out.exists()
+
+
 @pytest.fixture(scope="module")
 def fused_value_head_part(tmp_path_factory):
     root = tmp_path_factory.mktemp("fused-value-head")
-    src = qwen4_source(root, 64, 32)
+    src = qwen4_source(root, 64, 128)
     part = head_part(src, BF16_CHOICE, "--target-platform", "sm_121", "--require-lane", FUSED_VALUE_LANE)
     merged = merge_control(part, src)
     assert merged["requires_lanes"] == [FUSED_VALUE_LANE]
