@@ -7232,6 +7232,57 @@ legacy-recovery sync and auto-drain, raw `nvcc -Xptxas=-v -Wall -Wextra`
 and `moe_up B=16` `389.01 → 315.30 ms` (`1.234×`, `vc: 106.59 → 33.45 ms`,
 `3.19×`, `7.89 → 6.54 J`, `1.21× work/J`).
 
+**Per-distinct-rate framing, validation, and unpack fast paths (Wave-5 PR 1,
+2026-12-05, tessera#2472).** On valid exact-`int` `tuple`/`list` schedules
+(checked by `grammar._is_exact_int_seq`), `grammar.completion_widths`,
+`grammar.completion_limit_from_elements`, `grammar.completion_level_counts`,
+and `grammar.validate_rate_schedule` evaluate Python-level capacity and rate
+checks once per distinct rate instead of per column (C-level type checks,
+`set`/`Counter` construction, and uniform `min`/`max` scans remain linear over
+columns; on `GrammarError`, the linear scan re-runs so first-offending-element
+diagnostics stay exact, and non-exact-`int` inputs take the linear path);
+`grammar._bresenham_sequence` (`@lru_cache(maxsize=512)`, with
+`(lower,) * n_columns` when `n_upper == 0`) caches the pure-integer Bresenham
+sequence while keeping live validation in `bresenham_rate_schedule`.
+`layout._counts_for`, `layout._superblock_counts`, and
+`layout.build_plane_extents` route default completion widths through
+`completion_widths`, and `layout.build_terminal_extent` evaluates
+`completion_capacity` once per distinct rate on valid exact-`int`
+`(rates, completion_bits)` (checking uniform `min`/`max` or distinct
+`(rate, completion)` pairs and falling back to the single ordered
+`enumerate(zip(...))` refusal loop on any failure or non-exact-`int` input).
+`wire.unpack_body` computes total bits via `trellis.body_bits_total`, checks
+`field_widths` before `torch.device(device or "cpu")` on every schedule (over
+`set(rates)` when `rates` is an exact-`int` `tuple`/`list` and `span` is an
+exact `int`), checks CUDA sign bounds over `set(rates)` on that exact-`int`
+path, and keeps fallback sign checks lazy behind the CUDA dispatch conditions
+(`target.type == "cuda"`, `widest <= 8`, `span == 1`). Wire bytes,
+`encoder_fixture_id()`, `runtime_contract.json`, and the `src/tessera/` import
+graph (`U 13.2% → 13.2%`, `SCC max 1 → 1`) are unchanged. On GB10 (`sm_121a`,
+code commit `f489ff678`, `sparky`, Flux `ƒ6Y5etMes4b`, `waitstatus=0`,
+`payload-exit=0`, `cleanup=absent`; pre-fix REDs for all 3 test functions:
+`PREFIX_BASE_RC=1` on `65c247b3c` 2 failed / 1 passed, and `PREFIX_R1_RC=1` on
+`333020a38`, `PREFIX_R2_RC=1` on `bc3021a72`, and `PREFIX_R3_RC=1` on
+`24d8d3e80` for `test_unpack_body_fallback_preserves_width_device_and_sign_order`;
+`456/456` `--strict-cuda -n 4 --dist worksteal` `verified` with
+`files_verified=2461`, `cuda_surface.executed=64`, `0` skips, `0` uncollected;
+BuildBuddy CPU 14/14 uncached `0e44a653` / `5ad744a5`, `artifact scan: PASS`),
+interleaved ABBA against `65c247b3c` (`ENCODER_FIXTURE_ID_EXACT=True`,
+`ALL_SHA256_EXACT=True` across all 5 shapes) cuts `E2M1x2_896` `moe_down B=16`
+encode `343.52 → 320.51 ms` (`1.072×`, `-23.01 ms`, `20.1 → 20.6 W`,
+`1.04× work/J`; `parse_meta 38.57 → 19.20 ms` `2.01×`,
+`parse_art 51.20 → 24.45 ms` `2.09×`), `moe_down B=32` `658.58 → 606.32 ms`
+(`1.086×`, `-52.26 ms`, `24.1 → 25.4 W`, `1.03× work/J`;
+`parse_meta 77.18 → 38.30 ms` `2.02×`, `parse_art 102.29 → 48.55 ms` `2.11×`),
+`moe_up B=16` `238.31 → 229.19 ms` (`1.040×`, `-9.11 ms`, `17.2 → 18.8 W`,
+`0.95× work/J`; `parse_meta 17.87 → 12.96 ms` `1.38×`,
+`parse_art 24.46 → 17.16 ms` `1.43×`), `E2M1x2_512` `moe_down B=16`
+`940.91 → 924.61 ms` (`1.018×`, `-16.30 ms`, `47.1 → 49.1 W`, `0.98× work/J`;
+`parse_meta 15.20 → 8.49 ms` `1.79×`, `parse_art 26.24 → 12.97 ms` `2.02×`),
+and `E2M1x2_896` `dense B=1` `713.76 → 706.83 ms` (`1.010×`, `-6.93 ms`,
+`20.0 → 20.2 W`, `1.00× work/J`; `parse_meta 8.13 → 5.65 ms` `1.44×`,
+`parse_art 11.00 → 7.91 ms` `1.39×`).
+
 **The fused window body is an NVPTX path, and a ROCm build takes the
 reference (2026-09-13, #472).** `window_viterbi._build`'s `_mul` is
 `tl.inline_asm_elementwise("mul.f32 …")`, written that way so the NVPTX
