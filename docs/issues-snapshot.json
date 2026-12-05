@@ -31908,6 +31908,38 @@
    "999": {
     "state": "CLOSED",
     "title": "[P3] Do not read a function the file defines as a directory enumeration"
+   },
+   "2357": {
+    "state": "CLOSED",
+    "title": "[P2] Swizzle dense T=2 FP8 nb/sb schedule to avoid >24 MB L2 thrash at M2048 wide-K prefill"
+   },
+   "2405": {
+    "state": "OPEN",
+    "title": "[P1] Qwen4-35B-A3B: construction census and GB10 cell qualification on the Qwen4 vLLM image (PrismaQuant #5774)"
+   },
+   "2412": {
+    "state": "OPEN",
+    "title": "[P2] Optimize GB10 decode latency for BF16_R1024 routed & E4M3_R1088 dense kernels (Wave 2C -90 tok/s B8 gap)"
+   },
+   "2451": {
+    "state": "OPEN",
+    "title": "[P2] routed_fused_window.cu: nvcc #549-D on cm_nxt blocks the zero-warning kernel gate"
+   },
+   "2431": {
+    "state": "OPEN",
+    "title": "[P2] Measure GB10 B1 worker and client decode time for Tessera and EXL3 on matched tokens"
+   },
+   "2549": {
+    "state": "OPEN",
+    "title": "[P3] FusedRoutedWindowMoE retains unread 8 B `counters` buffer on one-class uniform adapters after #2412 C1"
+   },
+   "2550": {
+    "state": "OPEN",
+    "title": "[P2] Measure route_worklist single-CTA scaling on GLM-sized high-route chunked prefill (65k-131k routes)"
+   },
+   "2551": {
+    "state": "OPEN",
+    "title": "[P3] Add zero-route (tokens=0 / top_k=0) CUDA test coverage for route_worklist in tests/test_route_worklist.py"
    }
   }
  }
