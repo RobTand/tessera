@@ -33,6 +33,34 @@ RDNA_REGDIRECT_PAIRS = (
 RDNA_REGDIRECT_DECODERS: frozenset[str] = frozenset(decoder for _, decoder in RDNA_REGDIRECT_PAIRS)
 
 
+def rdna_shape_reason(rows: int, columns: int, *, paired: bool = False) -> str | None:
+    if rows <= 0 or columns <= 0:
+        return f"rows ({rows}) and cols ({columns}) must be positive"
+    if columns % 16:
+        return f"columns ({columns}) must be a multiple of 16"
+    if paired and rows % 2:
+        return f"e2m1 rows ({rows}) must be a multiple of 2"
+    return None
+
+
+def rdna_window_layout_reason(rows, cols, window_bits, rates, *, paired):
+    """Check the shape and rate schedule for RDNA register-direct."""
+    reason = rdna_shape_reason(rows, cols, paired=paired)
+    if reason is not None:
+        return reason
+    if type(window_bits) is not int or not 10 <= window_bits <= 14:
+        return f"window_bits must be an integer in 10..14, got {window_bits!r}"
+    if len(rates) != cols:
+        return f"rate schedule length {len(rates)} disagrees with cols {cols}"
+    for group in range(0, cols, 16):
+        r0 = rates[group]
+        if type(r0) is not int or not 1 <= r0 <= 8:
+            return f"rate {r0!r} at column {group} is outside RDNA's supported 1..8 range"
+        if any(r != r0 for r in rates[group:group + 16]):
+            return f"rate changes inside 16-column group {group // 16}"
+    return None
+
+
 def is_rdna_regdirect_decoder(decoder: str) -> bool:
     """Return True iff ``decoder`` names an RDNA register-direct serving launch."""
     return decoder in RDNA_REGDIRECT_DECODERS

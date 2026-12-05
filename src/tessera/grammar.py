@@ -437,6 +437,15 @@ def validate_rate_schedule(
         table[(root, cap, _rates_signature(rates))] = (rates,)
 
 
+def vocab_parallel_rows(rows: int, tp_size: int, *, padding: int = 64) -> int:
+    """Return the rows per rank after vocabulary padding and TP division."""
+    rows, tp_size, padding = int(rows), int(tp_size), int(padding)
+    if rows <= 0 or tp_size <= 0 or padding <= 0:
+        raise ValueError("invalid vocab-parallel geometry")
+    padded = -(-rows // padding) * padding
+    return -(-padded // tp_size)
+
+
 def require_column_groups(cols: int, half: int) -> None:
     """``cols`` must be a whole number of ``half``-sized scale groups.
 
@@ -629,23 +638,12 @@ def release_defined_on(grid: "PayloadGrid") -> bool:
 
 
 def require_release_defined(grid: "PayloadGrid") -> None:
-    """Refuse a released unit on a grid the RELEASE plane cannot name.
-
-    One rule, one home (rule 4): the writer asks this before it does any work,
-    and **both readers ask it before they place a release**, because the two
-    questions are the same question and answering them differently is how an
-    artifact this tree's own encoder calls undefined gets parsed anyway.  Such
-    an artifact does not fail loudly on the read path -- the RELEASE plane is a
-    legal 4-bit field on any grid, so its codes land on positions chosen by the
-    reader's own ranking and decode to values no encoder chose (tessera#180,
-    finding S5).  Refusing at read is the same doctrine ``canonical.Reader.enum``
-    already applies to an ordinal no conforming encoder can produce.
-
-    The message names the grid, the plane's width and the grid's code count, so
-    a reader of it learns *why* release is undefined here rather than that it
-    is; without that the refusal arrives from ``wire.pack_uniform`` at write as
-    "value out of range for a 4-bit field", naming neither release nor the grid.
-    """
+    """Check that RELEASE can name every code for an individual position."""
+    if grid.arity > 1:
+        raise GrammarError(
+            f"release is not defined at arity > 1: grid {grid.name} has {grid.size} tuple codes. "
+            f"Each {RELEASE_BITS}-bit RELEASE code replaces one position."
+        )
     if release_defined_on(grid):
         return
     raise GrammarError(
@@ -654,6 +652,15 @@ def require_release_defined(grid: "PayloadGrid") -> None:
         f"{grid.size} codes, so an override cannot name most of them. "
         f"Release is a {1 << RELEASE_BITS}-code grid's dial."
     )
+
+
+def require_release_counts(counts: tuple[int, ...], rows: int, cols: int, superblock: int) -> None:
+    widths = superblock_widths(cols, superblock)
+    if len(counts) != len(widths):
+        raise GrammarError(f"{len(counts)} release counts for {len(widths)} superblocks")
+    for index, (count, width) in enumerate(zip(counts, widths)):
+        if count > rows * width:
+            raise GrammarError(f"superblock {index} releases {count} of {rows * width} positions")
 
 
 def superblock_quota_ok(

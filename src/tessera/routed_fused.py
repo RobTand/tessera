@@ -56,7 +56,16 @@ import os
 import torch
 
 from .errors import GrammarError
-from .window_geometry import TILE_ROWS
+from .serving.dispatch_spec import (
+    FUSED_DENSE_ROW_QUANTUM as DENSE_ROW_QUANTUM,
+    FUSED_WINDOW_K_BLOCK as BK,
+    FUSED_WINDOW_MIN_COLUMNS as MIN_COLS,
+    fused_dense_shape_reason, routed_class_launch_pair,
+)
+from .window_layout import (
+    DENSE_RATE_MAX, RATE_MIN, TILE_ROWS, WINDOW_GEMM_RATE_MAX as RATE_MAX,
+    run_pair_values, window_column_runs,
+)
 from .routed_class_dispatch import (
     RoutedWindowKernel, _DispatchResources, _make_dispatch_resources,
     _retain_dispatch_resources, _routing_tables, resolve_dispatch_resources as resolve_dispatch_resources,
@@ -186,13 +195,6 @@ BM_T2 = BM // 2
 BM_WIDE = 128
 HALF = 64
 BN = 128
-BK = 32
-#: The dense identity's row quantum: a role's last ``BN`` block may be partial
-#: (the N-tail, tessera#750 WP2), and the epilogue stores at most four columns
-#: at a time, so a role's rows are a multiple of 4.  The wire is padded to
-#: whole 512-row tiles, so the partial block's pad rows read words the repack
-#: wrote (zeros) and are never stored.
-DENSE_ROW_QUANTUM = 4
 #: The dense launch's fixed cost per item, as the wire bytes one SM streams in
 #: that time at its share of the read rate (:func:`dense_k_split`): the
 #: item's claim (one atomic), its first K chunk's latency and its epilogue.
@@ -217,21 +219,11 @@ MAX_ROLES = 8
 #: table (the two rates bracketing its root) is read as the wire lays it out.
 #: ``RATE_MAX`` sizes the routed launches' per-column word slot; the kernel
 #: publishes it as ``ROUTED_RATE_MAX``.
-RATE_MIN = 1
-RATE_MAX = 8
 RATES = tuple(range(RATE_MIN, RATE_MAX + 1))
 SLOT_WORDS_MAX = 2 * RATE_MAX         # the rate-8 word-stage slot, int32 words per (half, column)
-#: The largest rate the DENSE launch decodes, per window family (the kernel's
-#: ``RATE_MAX``).  A code fits its 14-bit window, so the value family's BF16
-#: grid reads rates 1..14 (tessera#750 item 4: rates 15 and 16 widen the
-#: window to 15 and 16 bits, whose 64 KB and 128 KB tables leave the one-table
-#: block one word stage and none); the E4M3 grids' codes are 8 bits.  The
-#: one-table launch fits the rate-14 slot at three word stages (80,144 B).
-DENSE_RATE_MAX = {"value": 14, "e4m3": 8}
 BDESC_INTS = 12                       # int32 words per 32-column block descriptor
 WINDOW_BITS = 14
 TABLE_ENTRIES = 1 << WINDOW_BITS
-MIN_COLS = 4 * BK
 #: The kernel's shared-memory layout, restated for the support predicates (the
 #: library's attributes are checked against these at load): the word stages
 #: come last and are sized per launch by the stack's rates, so the fixed part
@@ -516,11 +508,7 @@ def fused_routed_unit_shape_refusal(family: str, part: str, *, rows: int, cols: 
     rates = tuple(int(r) for r in rates)
     if len(rates) != cols:
         return f"{part} carries {len(rates)} column rates for {cols} columns"
-    table, col0, word0 = [], 0, 0
-    for rate in sorted(set(rates)):
-        count = rates.count(rate)
-        table.append((rate, col0, count, word0))
-        col0, word0 = col0 + count, word0 + chunk_words(rate) * count
+    table, _ = window_column_runs(rates)
     pair, why = run_pair(torch.tensor(table, dtype=torch.int32), cols)
     if pair is None:
         return f"{part} run table: {why}"
@@ -787,47 +775,9 @@ def words_by_expert(bundle) -> torch.Tensor:
 
 def run_pair(runs: torch.Tensor, cols: int, *, rate_max: int = RATE_MAX,
              ) -> "tuple[torch.Tensor | None, str | None]":
-    """One unit's run table as the kernel's run pair, or why it is refused.
-
-    ``runs`` is the wire's ``[R, 4]`` table of ``(rate, col0, ncols, word0)``
-    rows, the packer's stable sort of the columns by (rate, column) into one
-    contiguous run per rate.  The kernel reads one or two runs -- the grammar
-    mixes only the two rates bracketing a stack's root, which are ADJACENT
-    (``grammar.rate_set``) -- as the int32 ``[8]`` pair
-    ``(r_lo, 0, n_lo, 0, r_hi, n_lo, n_hi, w_hi)`` with ``r_hi = r_lo + 1``
-    and ``w_hi = 16 * n_lo * r_lo`` (a one-run table has ``n_hi = 0``).  Each
-    (r_lo, one or two runs) pair is its own kernel instantiation, which the
-    host picks from the launch's ``tile_words`` (``pair_of`` in the kernel
-    source), so a pair of rates further apart -- which no grammar schedule
-    emits -- is refused here by name rather than decoded.  ``rate_max`` is the
-    launch's ceiling: :data:`RATE_MAX` on the routed launches, the family's
-    :data:`DENSE_RATE_MAX` on the dense one.  Returns ``(pair, None)`` or
-    ``(None, reason)``.
-    """
-    rates = range(RATE_MIN, int(rate_max) + 1)
-    runs = runs.reshape(-1, 4)
-    n_runs = int(runs.shape[0])
-    if n_runs not in (1, 2):
-        return None, f"run table has {n_runs} runs; the lane reads one or two (the two rates bracketing the root)"
-    rows = [tuple(int(v) for v in row) for row in runs.tolist()]
-    r_lo, c_lo, n_lo, w_lo = rows[0]
-    if r_lo not in rates or c_lo != 0 or w_lo != 0 or n_lo <= 0:
-        return None, f"first run {rows[0]} is not (rate in {RATE_MIN}..{rate_max}, 0, n, 0)"
-    if n_runs == 1:
-        if n_lo != cols:
-            return None, f"the one run covers {n_lo} of {cols} columns"
-        pair = (r_lo, 0, n_lo, 0, 0, n_lo, 0, 16 * n_lo * r_lo)
-    else:
-        r_hi, c_hi, n_hi, w_hi = rows[1]
-        if r_hi not in rates or r_hi <= r_lo:
-            return None, f"second run rate {r_hi} is not above the first's {r_lo} within {RATE_MIN}..{rate_max}"
-        if r_hi != r_lo + 1:
-            return None, (f"second run rate {r_hi} is not adjacent to the first's {r_lo}: the lane reads the "
-                          "two adjacent rates bracketing a root (grammar.rate_set)")
-        if c_hi != n_lo or n_hi <= 0 or n_lo + n_hi != cols or w_hi != 16 * n_lo * r_lo:
-            return None, f"runs {rows} do not tile {cols} columns as (rate, 0, n_lo, 0), (rate, n_lo, n_hi, 16 * n_lo * rate)"
-        pair = (r_lo, 0, n_lo, 0, r_hi, n_lo, n_hi, w_hi)
-    return torch.tensor(pair, dtype=torch.int32, device=runs.device), None
+    """Check the run table and return the run pair on the same device."""
+    pair, reason = run_pair_values(runs.reshape(-1, 4).tolist(), cols, rate_max=rate_max)
+    return (torch.tensor(pair, dtype=torch.int32, device=runs.device) if pair is not None else None), reason
 
 
 def pair_tile_words(pair: torch.Tensor) -> int:
@@ -1393,7 +1343,6 @@ class FusedRoutedWindowMoE:
 
     @property
     def launch_pair(self):
-        from .serving.scheme import routed_class_launch_pair
         return routed_class_launch_pair(self.library, uniform=self.uniform is not None)
 
     @property
@@ -1583,10 +1532,9 @@ def fused_dense_window_supported(bundle, *, two_term: bool = False) -> "str | No
     if not two_term and fam == "e4m3" and bundle.quantizer != "native":
         return "the role was prepared without the native activation quantizer"
     cols, rows = int(bundle.cols), int(bundle.rows)
-    if cols % BK != 0 or cols < MIN_COLS:
-        return f"{cols} columns; the kernel needs a multiple of {BK} and at least {MIN_COLS}"
-    if rows % DENSE_ROW_QUANTUM != 0:
-        return f"{rows} rows; the dense identity needs a multiple of {DENSE_ROW_QUANTUM}"
+    reason = fused_dense_shape_reason(rows, cols)
+    if reason is not None:
+        return reason
     if bundle.words.dtype != torch.int32 or bundle.words.dim() != 1:
         return "words must be a flat int32 stream"
     pair, why = run_pair(bundle.runs, cols, rate_max=DENSE_RATE_MAX[fam])

@@ -36,8 +36,8 @@ from pathlib import Path
 import pytest
 
 from t8_partition_launcher_support import (
-    _full_stamp, _launch_env, _run_t8, _write_marker, bundle, IMG, PLAN, sha_file,
-    STUB, STUB_SCRIPT, T16_LAUNCHER,
+    _full_stamp, _launch_env, _run_t8, _write_marker, bundle, IMG, part_env,
+    sha_file, STUB, STUB_SCRIPT, T16_LAUNCHER, verified_marker,
 )
 
 CHECKOUT = Path(__file__).resolve().parents[1]
@@ -67,28 +67,6 @@ def qualified_source(tmp_path_factory):
     return source
 
 
-def _manifest_bytes(authority, input_scales_seal=None, hessian_seal=None, index=0, count=8):
-    """Intentionally incomplete stamp-check fixture, never a skip witness."""
-    options = {
-        "plan": json.loads(PLAN.read_text()),
-        "plan_sha256": sha_file(PLAN),
-        "hessian_sha256": hessian_seal,
-        "producer_authority_sha256": sha_file(authority),
-        "input_scales_sha256": input_scales_seal,
-    }
-    return (json.dumps({
-        "schema": "tessera.serving-part.v1",
-        "plan_sha256": sha_file(PLAN),
-        "encode_batch": 1,
-        "export_partition": {
-            "schema": "tessera.serving-part.v1",
-            "index": index, "count": count,
-            "identity": {"options": options},
-            "output_sha256": {},
-        },
-    }, indent=1) + "\n").encode()
-
-
 def _run_t16(tmp_path, env):
     return subprocess.run(
         ["bash", str(T16_LAUNCHER), "D1"],
@@ -115,8 +93,7 @@ def test_t8_refuses_missing_source_reference(tmp_path, producer_python):
     """The source reference is required by name; $PWD is never a fallback."""
     capture = tmp_path / "capture.json"
     capture.write_text("{}\n")
-    mark, _ = _write_marker(tmp_path, _full_stamp(tmp_path, producer_python, Path("/genuine/src/tessera"),
-                                                   hessian=capture))
+    mark, _ = _write_marker(tmp_path, _full_stamp(tmp_path, producer_python, Path("/genuine/src/tessera")))
     before = mark.read_bytes()
     proc = _run_t8(tmp_path, _launch_env(tmp_path, TESSERA_PRODUCER_PYTHON=producer_python,
                                          HESSIAN_CAPTURE=capture))
@@ -205,24 +182,16 @@ def test_t8_refuses_encode_batch_garbage(tmp_path, producer_python, qualified_so
 def test_t8_refuses_same_path_scale_file_mutation(tmp_path, producer_python, qualified_source):
     """A bound file mutated in place is caught by its digest, not its name."""
     scales = tmp_path / "input_scales.safetensors"
-    capture = tmp_path / "capture.json"
-    capture.write_text("{}\n")
-    stamp = _full_stamp(tmp_path, producer_python, qualified_source,
-                        input_scales=scales, input_scales_bytes="scale bytes v1\n",
-                        hessian=capture)
-    mark, _ = _write_marker(tmp_path, stamp, _manifest_bytes(
-        tmp_path / "producer_authority.py", input_scales_seal=sha_file(scales),
-        hessian_seal=sha_file(capture)))
+    scales.write_text("scale bytes v1\n")
+    source, part_out, stamp, manifest = bundle(tmp_path, producer_python, qualified_source, input_scales=scales)
+    env = part_env(tmp_path, producer_python, qualified_source, source, INPUT_SCALES=scales)
+    mark = verified_marker(tmp_path, stamp, manifest, env)
     before = mark.read_bytes()
-    part_out = mark.parent / "part-0"
-    Path(scales).write_text("scale bytes v2\n")
-    proc = _run_t8(tmp_path, _launch_env(
-        tmp_path, TESSERA_PRODUCER_PYTHON=producer_python,
-        TESSERA_PRODUCER_SOURCE=qualified_source, INPUT_SCALES=scales,
-        HESSIAN_CAPTURE=capture))
+    scales.write_text("scale bytes v2\n")
+    proc = _run_t8(tmp_path, env, cwd=tmp_path)
     text = proc.stdout + proc.stderr
     assert proc.returncode == 2, f"expected refusal, got rc={proc.returncode}\n{text}"
-    assert "input_scales_sha256" in text, "refusal must name the changed content digest"
+    assert "content.input_scales_sha256" in text, "refusal must name the changed content digest"
     assert "CENSUS_ROOT" in text, "refusal must direct the operator to a fresh root"
     assert mark.read_bytes() == before, "refusal must not touch the old marker"
     assert (part_out / "tessera_serving_manifest.json").exists(), \
@@ -238,21 +207,16 @@ def test_t8_refuses_mutation_behind_restamped_marker(tmp_path, producer_python, 
     marker and manifest must agree three ways.
     """
     scales = tmp_path / "input_scales.safetensors"
-    open(scales, "w").write("scale bytes v1\n")
-    v1_digest = sha_file(scales)
-    capture = tmp_path / "capture.json"
-    capture.write_text("{}\n")
-    stamp = _full_stamp(tmp_path, producer_python, qualified_source,
-                        input_scales=scales, input_scales_bytes="scale bytes v2\n",
-                        hessian=capture)
-    mark, _ = _write_marker(tmp_path, stamp, _manifest_bytes(
-        tmp_path / "producer_authority.py", input_scales_seal=v1_digest,
-        hessian_seal=sha_file(capture)))
-    before = mark.read_bytes()
-    proc = _run_t8(tmp_path, _launch_env(
-        tmp_path, TESSERA_PRODUCER_PYTHON=producer_python,
-        TESSERA_PRODUCER_SOURCE=qualified_source, INPUT_SCALES=scales,
-        HESSIAN_CAPTURE=capture, PYTHONPATH=CHECKOUT / "src"))
+    scales.write_text("scale bytes v1\n")
+    source, _, stamp, manifest = bundle(tmp_path, producer_python, qualified_source, input_scales=scales)
+    env = part_env(tmp_path, producer_python, qualified_source, source, INPUT_SCALES=scales)
+    mark = verified_marker(tmp_path, stamp, manifest, env)
+    scales.write_text("scale bytes v2\n")
+    restamped = json.loads(mark.read_text())
+    restamped["content"]["input_scales_sha256"] = sha_file(scales)
+    before = json.dumps(restamped).encode()
+    mark.write_bytes(before)
+    proc = _run_t8(tmp_path, env, cwd=tmp_path)
     text = proc.stdout + proc.stderr
     assert proc.returncode == 2, f"expected refusal, got rc={proc.returncode}\n{text}"
     assert "consumed.input_scales_sha256" in text, \
@@ -285,15 +249,8 @@ def test_t8_honors_exact_done_marker(tmp_path, producer_python, qualified_source
     makes this test fail on the old wrapper, which skipped ANY marker with
     no producer, source or content validation at all.
     """
-    source, _out, stamp, manifest = bundle(tmp_path, producer_python, qualified_source)
-    _write_marker(tmp_path, stamp, json.dumps(manifest).encode())
-    proc = _run_t8(tmp_path, _launch_env(
-        tmp_path, TESSERA_PRODUCER_PYTHON=producer_python,
-        TESSERA_PRODUCER_SOURCE=qualified_source, SOURCE_CHECKPOINT=source,
-        PYTHONPATH=CHECKOUT / "src"))
-    text = proc.stdout + proc.stderr
-    assert proc.returncode == 0, f"exact marker must skip cleanly, got rc={proc.returncode}\n{text}"
-    assert "already done and verified" in text
+    source, _, stamp, manifest = bundle(tmp_path, producer_python, qualified_source)
+    verified_marker(tmp_path, stamp, manifest, part_env(tmp_path, producer_python, qualified_source, source))
 
 
 # --- the probe caller (profile_unit_encode.sh, lead-migrated) ----------------

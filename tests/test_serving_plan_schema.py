@@ -129,6 +129,17 @@ def test_a_plan_declaring_another_schema_is_refused():
         _validate(plan)
 
 
+def test_split_serving_plan_refuses_a_null_schema():
+    from tessera.serving_plan import split_serving_plan
+
+    entries = _plan()
+    schema = "tessera.serving_plan.v1"
+    assert split_serving_plan(entries) == (None, entries)
+    assert split_serving_plan({"schema": schema, **entries}) == (schema, entries)
+    with pytest.raises(ValueError, match="invalid 'schema' None"):
+        split_serving_plan({"schema": None, **entries})
+
+
 def test_schema_is_reserved_not_an_entry():
     """An object NAMED ``"schema"`` is read as the declaration, never as a
     tensor entry -- so a mistyped declaration is refused, not planned."""
@@ -203,7 +214,8 @@ def _write_checkpoint(tmp_path: Path) -> Path:
     return src
 
 
-def test_the_supported_entry_point_exports_a_fixture_on_cpu(tmp_path):
+@pytest.mark.parametrize("schema", ["tessera.serving_plan.v1", None], ids=["v1", "null"])
+def test_the_supported_entry_point_exports_a_fixture_on_cpu(tmp_path, schema):
     """``python -m tessera.export_serving`` -- the entry point #687 promotes.
 
     The smallest checkpoint the exporter's own tests use (one 32x32 Linear
@@ -214,8 +226,7 @@ def test_the_supported_entry_point_exports_a_fixture_on_cpu(tmp_path):
     src = _write_checkpoint(tmp_path)
     entries = {TENSOR: {"grid": "E4M3", "q256": 1024}}
     plan_path = tmp_path / "plan.json"
-    plan_path.write_text(json.dumps({"schema": "tessera.serving_plan.v1",
-                                     **entries}))
+    plan_path.write_text(json.dumps({"schema": schema, **entries}))
     out = tmp_path / "out"
     shim = _fixture_geometry_path(tmp_path)
     env = dict(os.environ)
@@ -225,6 +236,11 @@ def test_the_supported_entry_point_exports_a_fixture_on_cpu(tmp_path):
          "--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--no-verify",
          "--plan-json", str(plan_path)],
         cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+    if schema is None:
+        assert proc.returncode != 0
+        assert "invalid 'schema' None" in proc.stderr
+        assert not (out / "tessera_serving_manifest.json").exists()
+        return
     assert proc.returncode == 0, (
         f"python -m tessera.export_serving exited {proc.returncode}.\n"
         f"stderr:\n{proc.stderr[-4000:]}")

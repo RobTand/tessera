@@ -775,6 +775,14 @@ QWEN4_FUSED = (
 SEPARATE_QKV_ARCHITECTURES = frozenset({"Glm5NextForConditionalGeneration"})
 
 
+def glm_mtp_vocab_weights(first_layer: int, layer_count: int, *, head: bool) -> set[str]:
+    """Return exact source keys from Glm5NextMTP._rewrite_spec_layer_name."""
+    module = "shared_head.head" if head else "embed_tokens"
+    return {f"{root}layers.{layer}.{module}.weight"
+            for layer in range(first_layer, first_layer + layer_count)
+            for root in ("model.", "model.language_model.")}
+
+
 # GLM member order follows the current loader's stacked_params_mapping.
 GLM_FUSED = (
     (re.compile(r"^(.*\.self_attn\.)(q_proj|k_proj|v_proj|b_proj|f_a_proj|g_a_proj)\.weight$"),
@@ -837,6 +845,24 @@ def fused_module(tensor_name: str, architecture: str | None = None, *,
         if match:
             return match.group(1) + fused, tuple(match.group(1) + m + ".weight" for m in members)
     return None
+
+
+def require_manifest_roles(module: Mapping, target: str) -> list[dict]:
+    roles = module.get("roles")
+    if not isinstance(roles, list) or not roles:
+        raise ValueError(f"{target}: roles must be a nonempty list")
+    return roles
+
+
+def manifest_role_source(structure: str | None, role: dict) -> str:
+    """Return the physical source key for a serving manifest role."""
+    tensor = role["tensor"]
+    source = role.get("source_tensor", tensor)
+    if structure == STRUCTURE_ROUTED_MOE:
+        return source
+    if source != tensor:
+        raise ValueError(f"{tensor}: dense role source_tensor {source!r} must match tensor")
+    return tensor
 
 
 def role_name(tensor_name: str) -> str:

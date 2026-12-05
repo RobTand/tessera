@@ -223,6 +223,22 @@ def _fitted_unit():
     return weight, forest, code, unit
 
 
+def test_readers_refuse_non_invertible_diagonals(_fitted_unit, monkeypatch):
+    from dataclasses import replace
+
+    from tessera import diagonals
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, parse_unit_metadata
+
+    _, forest, code, unit = _fitted_unit
+    bad = replace(unit, diagonals=replace(unit.diagonals, sv=torch.zeros_like(unit.diagonals.sv)))
+    with monkeypatch.context() as patch:
+        patch.setattr(diagonals, "require_invertible_diagonals", lambda pair: pair)
+        _, _, blob = build_unit_artifact(bad, "u", {3: forest}, 768, code, fixture_id=None)
+    for parse in (parse_unit_artifact, parse_unit_metadata):
+        with pytest.raises(GrammarError, match="DIAG_SV"):
+            parse(blob)
+
+
 @pytest.mark.parametrize("field", ["DIAG_SV", "DIAG_SU"])
 @pytest.mark.parametrize("dtype", _WIDER_THAN_FP16, ids=str)
 @pytest.mark.parametrize("case,value", _FP16_WITNESSES, ids=[c for c, _ in _FP16_WITNESSES])
