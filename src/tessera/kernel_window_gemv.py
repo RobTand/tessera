@@ -650,7 +650,11 @@ def unpack_tile_words(rep: Repacked, *, device=None, dtype=torch.int32) -> torch
     """Read MSB-first codes in original column order. By default, return int32 on the BODY device."""
     if rep.word_layout not in WORD_LAYOUTS:
         raise GrammarError(f"unknown word layout {rep.word_layout!r}")
-    if dtype != torch.int32 and not (dtype == torch.uint8 and max(rep.rates, default=0) <= 8):
+    runs = rep.runs.reshape(-1, 4).tolist()
+    if dtype != torch.int32 and (
+        dtype != torch.uint8 or any(rate > 8 for rate in rep.rates)
+        or any(rate > 8 for rate, _, _, _ in runs)
+    ):
         raise GrammarError("tile codes need int32, or uint8 for rates up to 8")
 
     tiles = rep.words.to(device=device).reshape(rep.n_tiles, rep.tile_words)
@@ -660,7 +664,7 @@ def unpack_tile_words(rep: Repacked, *, device=None, dtype=torch.int32) -> torch
     row = torch.arange(tile_rows, device=tiles.device)
     # Allow 32 MiB for word pairs, extracted int64 fields and the transposed codes.
     tile_columns = (32 << 20) // (tile_rows * 3 * 8)
-    for rate, col0, n, word0 in rep.runs.reshape(-1, 4).tolist():
+    for rate, col0, n, word0 in runs:
         if rep.word_layout == WORD_LAYOUT_PIECE_MAJOR:
             run = tiles.view(rep.n_tiles, PIECES_PER_TILE, n, 2 * rate).transpose(1, 2)
         else:

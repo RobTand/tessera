@@ -26,6 +26,14 @@ def test_unpack_inverts_the_documented_layout(rows, rates):
     assert torch.equal(kg.unpack_tile_words(rep), body.to(torch.int32))
 
 
+def test_uint8_refuses_a_nine_bit_run_with_an_empty_schedule():
+    rep = pack_bitstream(torch.tensor([[511]]), (9,))
+    rep.rates = ()
+    assert kg.unpack_tile_words(rep, dtype=torch.int32).item() == 511
+    with pytest.raises(kg.GrammarError, match="uint8 for rates up to 8"):
+        kg.unpack_tile_words(rep, dtype=torch.uint8)
+
+
 def test_unpack_inverts_repack_window_body_and_piece_major():
     rates = (4,) * 64
     body = _body(1024, rates, 9)
