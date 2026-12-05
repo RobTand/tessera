@@ -314,8 +314,7 @@ def test_rdna_routed_price_refuses_a_stack_it_cannot_key():
 def test_live_shared_tables_serve_the_per_expert_tables_bit_for_bit(config, pattern):
     """The shared stack's launch (one LDS table, one table row for every expert) returns the
     per-expert stack's BF16 output bit for bit (as int16 words, so -0 and NaN are compared by
-    their bits), for 1, 16 and 256 tokens at top-2, with a +0 and a -0 token.  No RDNA device
-    has run this test yet, on gfx1201 or gfx1151."""
+    their bits), for 1, 16 and 256 tokens at top-2, including nonzero, +0 and -0 inputs."""
     live_rdna()
     from tessera import rdna_regdirect_a4
 
@@ -338,9 +337,16 @@ def test_live_shared_tables_serve_the_per_expert_tables_bit_for_bit(config, patt
     gen = torch.Generator().manual_seed(2560)
     for m in (1, 16, 256):
         x = torch.randn((m, hidden), generator=gen).bfloat16()
-        x[0], x[-1] = 0.0, -0.0                                  # a +0 token and a -0 token
+        if m >= 2:
+            x[0], x[-1] = 0.0, -0.0                                  # a +0 token and a -0 token
         x = x.to(device)
         ids = torch.stack([torch.randperm(EXPERTS, generator=gen)[:2] for _ in range(m)]).int().to(device)
         rw = torch.rand((m, 2), generator=gen).to(device)
         got, want = owner(x, ids, rw, swiglu_limit=7.0), reference(x, ids, rw, swiglu_limit=7.0)
         assert torch.equal(got.view(torch.int16), want.view(torch.int16)), m
+    for sign_zero in (0.0, -0.0):
+        x = torch.full((1, hidden), sign_zero, dtype=torch.bfloat16, device=device)
+        ids = torch.tensor([[0, 1]], dtype=torch.int32, device=device)
+        rw = torch.tensor([[0.6, 0.4]], dtype=torch.float32, device=device)
+        got, want = owner(x, ids, rw, swiglu_limit=7.0), reference(x, ids, rw, swiglu_limit=7.0)
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), sign_zero
