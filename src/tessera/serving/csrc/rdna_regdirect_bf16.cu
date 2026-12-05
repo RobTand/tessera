@@ -9,6 +9,9 @@
 
 namespace tessera::rdna::regdirect_bf16 {
 
+using tessera::rdna::gather_launch;
+using tessera::rdna::gather_rows;
+
 struct Params {
     const int32_t *words, *kperm, *rate_offsets;
     const int64_t* expert_offsets;
@@ -378,6 +381,39 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
 #endif
 }
 
+// One wave decodes the 16 rows of the requested row's wave block for one sorted K group. The two
+// lanes of that row scale their eight BF16 values and store them in original column order.
+__global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, GatherArgs g) {
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+    gather_rows(g, [&](int row, int slot, uint16_t* out, int lane) {
+        const int* prefix = p.rate_offsets;
+        const int wave = (row >> 4) & 3, original = p.kperm[slot];
+        const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + p.expert_offsets[0]
+                            + int64_t(row >> 6) * prefix[p.groups] * 32;
+        const int16_t* seed = p.seeds + gather_seed(row, p.groups, slot) + 8 * (lane >> 4);
+        auto decode = [&](auto tag) {
+            constexpr int R = decltype(tag)::value;
+            uint64_t bits = wire_bits<R, false>(plane + (int64_t(prefix[slot]) + wave * (8 * R) / 32) * 32 + lane, wave);
+            Half history{};
+            if (((lane & 15) + 1) * R < p.window)
+                __builtin_memcpy(&history, __builtin_assume_aligned(seed, 16), 16);
+            Half values = decode8<R>(bits, history, p.tables, lane, p.window);
+            if ((lane & 15) != (row & 15) || unsigned(original) >= unsigned(p.groups)) return;
+            const float scale = p.w_scale[row];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) values[j] = round_bf16(__fmul_rn(widen(values[j]), scale));
+            __builtin_memcpy(__builtin_assume_aligned(out + 16 * original + 8 * (lane >> 4), 16), &values, 16);
+        };
+        #define RDNA_RATE(R) case R: decode(std::integral_constant<int, R>{}); break
+        switch (prefix[slot + 1] - prefix[slot]) {
+            RDNA_RATE(1); RDNA_RATE(2); RDNA_RATE(3); RDNA_RATE(4);
+            RDNA_RATE(5); RDNA_RATE(6); RDNA_RATE(7); RDNA_RATE(8);
+        }
+        #undef RDNA_RATE
+    });
+#endif
+}
+
 template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
@@ -612,6 +648,15 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     C10_HIP_CHECK(launch(p, proj, tables.size(1), dump, c10::hip::getCurrentHIPStream(), shape));
 }
 
+// Read rows of a dense E = P = 1 stack with its own planes: no decoded copy and no extra bytes.
+void gather(const Tensors& wire, const at::Tensor& scales, const at::Tensor& ids, at::Tensor out, int rows, int window) {
+    const c10::DeviceGuard guard(out.device());
+    Params p{};
+    GatherArgs g{};
+    const auto seeds = tessera::rdna::gather_window(p, g, wire, scales, ids, out, rows, window, at::kBFloat16);
+    C10_HIP_CHECK(gather_launch(gather_rows_kernel, p, g, c10::hip::getCurrentHIPStream()));
+}
+
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
                 out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
@@ -632,6 +677,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("out"), pybind11::arg("rows"), pybind11::arg("window"), pybind11::arg("top_k"),
           pybind11::arg("a_mode"), pybind11::arg("limit"), pybind11::arg("routed_bm") = 16);
     m.def("reduce", &reduce);
+    m.def("gather", &gather);
     tessera::rdna::def_route_pack(m);
 }
 #endif

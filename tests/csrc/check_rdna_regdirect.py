@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from _rdna_gather_isa import gather_failures
 from _rdna_sum_routes_isa import sum_routes_failures
 
 
@@ -81,7 +82,7 @@ def main():
                 body = text[text.rindex(name + ":", 0, match.start()):match.start()]
                 if width == 4 and not re.search(r"(?:global|flat)_store_(?:b64|dwordx2)\b", body):
                     raise ValueError(f"{name} lacks a four-column BF16 store")
-        if failures := sum_routes_failures(text, args.arch):
+        if failures := sum_routes_failures(text, args.arch) + gather_failures(text, args.arch, set(range(10, 15)), 16):
             raise ValueError("\n".join(failures))
         if not probe:
             raise ValueError(f"missing rdna_wmma_atom hardware probe with {opcode}")

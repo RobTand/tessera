@@ -241,6 +241,31 @@ def dump(wire, tables):
     return out
 
 
+def gather(ids, wire, tables, w_scale):
+    """Return BF16 rows ``ids`` of a dense one-projection stack, each E4M3FN value times its row scale."""
+    import torch
+    from .rdna_fragment_wire import decode_rdna_fragment
+    from .vocab_gather import gather_rows
+
+    tables = _weights(wire, tables)[-1]
+    e, _, p, g = wire.seeds.shape[:4]
+    if ((e, p) != (1, 1) or tables.shape[:2] != (1, 1) or ids.device != wire.words.device
+            or not isinstance(w_scale, torch.Tensor) or w_scale.shape != (1, 1, wire.rows)
+            or w_scale.dtype != torch.float32 or w_scale.device != wire.words.device):
+        raise GrammarError("gather needs a dense one-expert, one-projection stack, FP32 [1, 1, rows] "
+                           "scales and ids on its device")
+    w_scale = _resolve_neg(w_scale)
+
+    def native(flat, out):
+        _extension(flat).gather((*wire.planes(), tables), w_scale, flat, out, wire.rows, wire.window_bits)
+
+    def reference(tiles, rows):
+        codes = decode_rdna_fragment(wire.tile_rows(tiles), tables)[0, 0]
+        return codes.view(torch.float8_e4m3fn).float() * w_scale[0, 0, rows, None]
+
+    return gather_rows(ids, wire.rows, 16 * g, native, reference)
+
+
 def _routed_bm(routing, projections, *, paired=False):
     prefixes = getattr(routing, "prefixes", {})
     if paired:

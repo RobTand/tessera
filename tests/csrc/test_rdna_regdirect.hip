@@ -641,6 +641,34 @@ __global__ void reference_exp(float* values, float limit) {
 
 static constexpr uint8_t palette[] = {0, 0xb8, 0x28, 0x32, 0xb0, 0x38, 0x3c, 0xb5, 0x36, 0x24, 0x40};
 
+// Gather boundary and random rows, repeated rows and both out-of-range IDs through int32 and int64 IDs.
+// Each valid output is the exact E4M3FN value times its FP32 row scale, rounded once to BF16.
+template<class Id>
+static void gather_ids_check(Params a, const std::vector<float>& scales, const std::vector<uint8_t>& decoded,
+                             int N, int K, const std::vector<Id>& ids) {
+    Buffer<float> ws(scales);
+    Buffer<Id> id(ids);
+    Buffer<uint16_t> out(std::vector<uint16_t>(ids.size() * K, 0xad));
+    a.w_scale = ws.ptr;
+    GatherArgs g{id.ptr, out.ptr, int64_t(ids.size()), K / 16, N, sizeof(Id) == 8};
+    check(gather_launch(gather_kernel_for(a.window), a, g, nullptr));
+    check(hipDeviceSynchronize());
+    std::vector<uint16_t> want(ids.size() * K, 0);
+    for (size_t t = 0; t < ids.size(); ++t)
+        if (ids[t] >= 0 && ids[t] < N)
+            for (int k = 0; k < K; ++k) want[t * K + k] = bf16(fp8(decoded[size_t(ids[t]) * K + k]) * scales[ids[t]]);
+    equal("GATHER", out.read(), want);
+}
+
+static void gather_rows_check(const Params& a, const std::vector<float>& scales, const std::vector<uint8_t>& decoded,
+                              int N, int K, std::mt19937& gen) {
+    std::vector<int64_t> ids{0, N - 1, -1, N, N - 1, 0, (N - 1) / 2, int64_t(1) << 40};
+    for (int i = 0; i < 61; ++i) ids.push_back(gen() % N);
+    gather_ids_check(a, scales, decoded, N, K, ids);
+    gather_ids_check(a, scales, decoded, N, K, std::vector<int32_t>(ids.begin(), ids.begin() + 7));
+    gather_ids_check(a, scales, decoded, N, K, std::vector<int32_t>{});
+}
+
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false,
                      bool global_table = false, float limit = 2.117f, int G = 8, int N = 135,
                      bool rate4 = false, int guard = 1, bool positive = false, int budget = 0,
@@ -721,6 +749,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     if (dump_only) {
         check(launch(a, P, NT, true, nullptr, shape, bytes_per_block));
         equal("DUMP", bytes.read(), decoded);
+        if (E == 1 && P == 1) gather_rows_check(a, scales, decoded, N, K, gen);
         return;
     }
 
@@ -1553,6 +1582,10 @@ int main() {
     check_variant(14, 2, 2, 2, false, kernel<14, 2, 2, 2, false>);
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
+    // Gather every window and rate at a partial last tile and at the LFM2.5 vocabulary.
+    for (int L : {10, 11, 12, 13, 14}) for (int N : {130, 135})
+        exercise(L, 1, 1, 1, 0, 0, true, false, INFINITY, 8, N);
+    exercise(14, 1, 1, 1, 0, 0, true, false, INFINITY, 8, 128000);
     for (int M : {0, 1, 5, 16, 17, 33}) {
         exercise(12, 1, 1, 1, M, 0);
         exercise(14, 4, 1, 1, M, 1);

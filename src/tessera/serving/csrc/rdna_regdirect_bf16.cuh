@@ -4,6 +4,7 @@
 
 namespace tessera::rdna::regdirect_bf16 {
 
+using tessera::rdna::GatherArgs;
 using tessera::rdna::SliceBlock;
 using tessera::rdna::blocks_per_wgp;
 using tessera::rdna::canonical_parts;
@@ -11,6 +12,8 @@ using tessera::rdna::carry_planes_folded;
 using tessera::rdna::choose_splits;
 using tessera::rdna::clamp_grid_x;
 using tessera::rdna::default_llc_bytes;
+using tessera::rdna::gather_seed;
+using tessera::rdna::gather_threads;
 using tessera::rdna::hip_max_x;
 using tessera::rdna::is_gfx1151;
 using tessera::rdna::launch_threads;

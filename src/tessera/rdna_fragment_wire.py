@@ -31,6 +31,14 @@ class RDNAFragmentWire:
     def to(self, device) -> RDNAFragmentWire:
         return RDNAFragmentWire(*(x.to(device) for x in self.planes()), self.rows, self.window_bits)
 
+    def tile_rows(self, tiles) -> RDNAFragmentWire:
+        """Keep the given 64-row tiles of a one-expert wire, in order, as complete tiles."""
+        index = torch.as_tensor(tiles, dtype=torch.long)
+        t, p = self.seeds.shape[1:3]
+        words = self.words[int(self.expert_offsets[0]):int(self.expert_offsets[1])].reshape(t, p, -1)[index]
+        return RDNAFragmentWire(words.reshape(-1), self.seeds[:, index], self.kperm, self.rate_offsets,
+                                torch.tensor([0, words.numel()]), 64 * len(index), self.window_bits)
+
 
 def _projection_count(group):
     if group not in ("gate_up", "down"):

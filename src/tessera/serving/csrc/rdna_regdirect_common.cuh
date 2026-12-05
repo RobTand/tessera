@@ -517,6 +517,36 @@ TESSERA_RDNA_HD constexpr int route_rank(unsigned peers, int lane) {
 }
 TESSERA_RDNA_HD constexpr int route_leader(unsigned peers) { return 31 - __builtin_clz(peers); }
 
+// Vocabulary gather for a dense E = P = 1 stack. One Wave32 block owns one (token, sorted K-group
+// slot) item; items fill the X grid and blocks stride over them. Offsets are int64 at every vocabulary.
+constexpr unsigned gather_threads = 32;
+
+struct GatherArgs {
+    const void* ids;  // int32 or int64 [tokens]
+    uint16_t* out;    // BF16 [tokens, 16 * slots]
+    int64_t tokens;
+    int slots, rows;
+    bool ids64;
+};
+
+TESSERA_RDNA_HD constexpr unsigned gather_blocks(int64_t tokens, int slots) {
+    return tokens > 0 && slots > 0 && tokens <= INT64_MAX / slots ? clamp_grid_x(tokens * slots, gather_threads) : 0u;
+}
+
+// Wave32 seed rows [tiles, groups, 4 waves, 16 columns] and A4 slots [tiles, groups] of one row.
+TESSERA_RDNA_HD constexpr int64_t gather_seed(int row, int groups, int slot) {
+    return ((int64_t(row >> 6) * groups + slot) * 4 + ((row >> 4) & 3)) * 16;
+}
+TESSERA_RDNA_HD constexpr int64_t gather_tile_slot(int row, int groups, int slot) {
+    return int64_t(row >> 6) * groups + slot;
+}
+// Last rows of the LFM2.5 (128,000 x 2,048) and Qwen (248,320 x 5,120) vocabularies. Output offsets
+// (tokens x columns) pass 2^31 for a long prefill, and the grid clamps instead of wrapping.
+static_assert(gather_seed(127999, 128, 127) == ((1999LL * 128 + 127) * 4 + 3) * 16);
+static_assert(gather_seed(248319, 320, 319) == ((3879LL * 320 + 319) * 4 + 3) * 16);
+static_assert(gather_tile_slot(248319, 320, 319) == 3879LL * 320 + 319);
+static_assert(gather_blocks(int64_t(1) << 40, 320) == UINT32_MAX / gather_threads && !gather_blocks(0, 128));
+
 #if defined(__HIPCC__)
 // The bin of expert ID id: its storage ID, or the sentinel bin E when either is out of range.
 __device__ __forceinline__ int route_bin(const RoutePack& p, int64_t id) {
@@ -690,6 +720,36 @@ __global__ void sum_routes_kernel(const uint16_t* routed, const uint16_t* shared
 #endif
 }
 
+// decode(row, slot, out_row, lane) runs on all 32 lanes, so DPP decoders see a full wave. An ID
+// outside [0, rows) zeroes its output row and reads no weight plane.
+template<class Decode>
+__device__ __forceinline__ void gather_rows(const GatherArgs& g, Decode decode) {
+    const uint64_t items = uint64_t(g.tokens) * unsigned(g.slots);
+    const int lane = threadIdx.x;
+    for (uint64_t item = blockIdx.x; item < items; item += gridDim.x) {
+        const int64_t token = int64_t(item / unsigned(g.slots));
+        const int slot = int(item % unsigned(g.slots));
+        const int64_t id = g.ids64 ? static_cast<const int64_t*>(g.ids)[token] : static_cast<const int32_t*>(g.ids)[token];
+        const int row = __builtin_amdgcn_readfirstlane(id >= 0 && id < g.rows ? int(id) : -1);
+        uint16_t* out = g.out + token * (int64_t(g.slots) * 16);
+        if (row >= 0) decode(row, slot, out, lane);
+        else if (lane < 2) {
+            const uint4 zero = make_uint4(0, 0, 0, 0);
+            __builtin_memcpy(__builtin_assume_aligned(out + 16 * slot + 8 * lane, 16), &zero, sizeof(zero));
+        }
+    }
+}
+
+template<class Params>
+inline hipError_t gather_launch(void (*kernel)(Params, GatherArgs), const Params& p, const GatherArgs& g,
+                                hipStream_t stream) {
+    if (!g.tokens) return hipSuccess;
+    const unsigned blocks = gather_blocks(g.tokens, g.slots);
+    if (!blocks || g.rows <= 0) return hipErrorInvalidConfiguration;
+    hipLaunchKernelGGL(kernel, dim3(blocks), dim3(gather_threads), 0, stream, p, g);
+    return hipGetLastError();
+}
+
 inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int tokens,
                              int top_k, int width, hipStream_t stream) {
     if (tokens <= 0 || width <= 0) return hipSuccess;
@@ -851,10 +911,12 @@ inline hipError_t topk_route_pack_split(TopkRoute r, RoutePack p, int32_t* ids, 
 #include <c10/core/DeviceGuard.h>
 #include <c10/hip/HIPException.h>
 #include <c10/hip/HIPStream.h>
+#include <initializer_list>
 #include <optional>
 #include <torch/csrc/utils/pybind.h>
 #include <pybind11/stl.h>
 #include <tuple>
+#include <vector>
 
 namespace tessera::rdna {
 using RouteTables = std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>;
@@ -956,6 +1018,63 @@ inline void def_route_pack(pybind11::module_& m) {
           arg("renormalize"), arg("routed_scaling_factor"), arg("bias") = pybind11::none(),
           arg("expert_inverse") = pybind11::none());
     m.attr("route_pack_max_experts") = route_max_experts;
+}
+
+// Refuse every ID, output and plane that the gather kernel cannot read or write by raw pointer.
+inline GatherArgs gather_args(const at::Tensor& ids, const at::Tensor& out, int64_t rows, int64_t groups,
+                              std::initializer_list<at::Tensor> planes) {
+    TORCH_CHECK(ids.is_cuda() && ids.dim() == 1 && ids.is_contiguous() && !ids.is_neg() &&
+                (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong),
+                "RDNA gather ids must be contiguous int32 or int64 [tokens] on a ROCm device, not a lazy negative view");
+    TORCH_CHECK(rows > 0 && rows <= INT32_MAX && groups > 0 && groups <= INT32_MAX / 16,
+                "RDNA gather needs positive int32 rows and groups");
+    TORCH_CHECK(out.device() == ids.device() && out.scalar_type() == at::kBFloat16 && out.is_contiguous() &&
+                !out.is_neg() && out.sizes() == at::IntArrayRef({ids.size(0), 16 * groups}) &&
+                reinterpret_cast<uintptr_t>(out.const_data_ptr()) % 16 == 0,
+                "RDNA gather out must be contiguous, 16-byte aligned BF16 [tokens, 16 * groups] on the ids device, "
+                "not a lazy negative view");
+    const auto begin = reinterpret_cast<uintptr_t>(out.const_data_ptr()), end = begin + out.nbytes();
+    auto disjoint = [&](const at::Tensor& t) {
+        const auto first = reinterpret_cast<uintptr_t>(t.const_data_ptr());
+        TORCH_CHECK(!out.nbytes() || !t.nbytes() || first + t.nbytes() <= begin || end <= first,
+                    "RDNA gather out overlaps its ids or an input plane");
+    };
+    disjoint(ids);
+    for (const auto& t : planes) {
+        TORCH_CHECK(t.device() == out.device() && t.is_contiguous() && !t.is_neg(),
+                    "RDNA gather planes must be contiguous on ", out.device(), ", not lazy negative views");
+        disjoint(t);
+    }
+    return {ids.const_data_ptr(), reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), ids.size(0),
+            int(groups), int(rows), ids.scalar_type() == at::kLong};
+}
+
+// Fill a BF16 or E4M3 Params with the planes of a one-expert, one-projection window stack:
+// words, seeds, kperm, rate_offsets, expert_offsets and one table of `table` entries.
+// Return the 16-byte aligned seeds, which the launch must keep alive.
+template<class Params>
+inline at::Tensor gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor>& wire,
+                                const at::Tensor& scales, const at::Tensor& ids, const at::Tensor& out,
+                                int rows, int window, at::ScalarType table) {
+    TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6, "invalid RDNA wire or tables");
+    const auto& raw = wire[1];
+    const auto seeds = reinterpret_cast<uintptr_t>(raw.const_data_ptr()) % 16 ? raw.clone() : raw;
+    const int64_t groups = seeds.size(3);
+    TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 &&
+                seeds.sizes() == at::IntArrayRef({1, (rows - 1) / 64 + 1, 1, groups, 4, 16}) &&
+                wire[2].numel() == groups && wire[3].numel() == groups + 1 && wire[4].numel() == 2 &&
+                wire[5].sizes() == at::IntArrayRef({1, 1, 1LL << window}) && wire[5].scalar_type() == table &&
+                scales.sizes() == at::IntArrayRef({1, 1, rows}),
+                "RDNA gather needs a one-expert, one-projection stack with one ", table,
+                " table and [1, 1, rows] scales");
+    g = gather_args(ids, out, rows, groups, {wire[0], seeds, wire[2], wire[3], wire[4], wire[5], scales});
+    p.words = wire[0].const_data_ptr<int32_t>(); p.seeds = seeds.const_data_ptr<int16_t>();
+    p.kperm = wire[2].const_data_ptr<int32_t>(); p.rate_offsets = wire[3].const_data_ptr<int32_t>();
+    p.expert_offsets = wire[4].const_data_ptr<int64_t>();
+    p.tables = static_cast<decltype(p.tables)>(wire[5].const_data_ptr());
+    p.w_scale = scales.const_data_ptr<float>();
+    p.experts = p.table_experts = 1; p.rows = rows; p.groups = int(groups); p.window = window;
+    return seeds;
 }
 }  // namespace tessera::rdna
 #endif

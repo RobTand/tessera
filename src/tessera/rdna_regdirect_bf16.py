@@ -250,6 +250,30 @@ def dump(weight):
     return out
 
 
+def gather(ids, weight):
+    """Return BF16 rows ``ids`` of a dense one-projection stack, each table value times its row scale."""
+    import torch
+    from .rdna_fragment_wire import decode_rdna_fragment
+    from .vocab_gather import gather_rows
+
+    w = weight.wire
+    e, p, g = _weight_shape(weight)
+    if (e, p) != (1, 1) or weight.tables.shape[:2] != (1, 1) or ids.device != w.words.device:
+        raise GrammarError("gather needs a dense one-expert, one-projection stack on the ids device")
+    tables, scales = _resolve_neg(weight.tables), _resolve_neg(weight.scales)
+
+    def native(flat, out):
+        _extension(flat).gather((*w.planes(), tables), scales, flat, out, w.rows, w.window_bits)
+
+    def reference(tiles, rows):
+        octets = tables.view(torch.uint8).reshape(*tables.shape, 2)
+        sub = w.tile_rows(tiles)
+        values = torch.stack([decode_rdna_fragment(sub, octets[..., i].contiguous()) for i in range(2)], -1)
+        return values.view(torch.bfloat16)[0, 0, ..., 0].float() * scales[0, 0, rows, None]
+
+    return gather_rows(ids, w.rows, 16 * g, native, reference)
+
+
 def route(expert_ids, routing_weights, experts, expert_inverse=None):
     """Sort routes once and choose block widths for both projections."""
     from .routed_class_dispatch import rdna_route

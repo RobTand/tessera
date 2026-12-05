@@ -10,7 +10,7 @@ from .rdna_fragment_wire_a4 import (
 )
 from .lazy_neg import resolve_neg_float as _resolve_neg
 
-__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "physical_table_counts",
+__all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "gather", "physical_table_counts",
            "prepared_bytes", "repack_a4_stack", "repack_a4_unit", "resident_bytes", "route", "routed_down",
            "routed_down_sum", "routed_gate_up", "routed_gate_up_quant", "token_sum", "token_sum_shared"]
 
@@ -112,6 +112,38 @@ def dump(wire):
     out = wire.words.new_empty((e, p, wire.rows, 16*g), dtype=torch.uint8)
     _extension(wire.words).run(_resolve_all(wire.planes()), (), (), out, wire.rows, wire.window_bits, 1, inf, 1., 0)
     return out
+
+
+def gather(ids, wire):
+    """Return BF16 rows ``ids`` of a dense one-projection stack.
+
+    Each value is E2M1 times (UE4M3 group scale times weight_global), as ``scales_from_lut`` reads
+    the scale, rounded once to BF16.
+    """
+    import torch
+    from .alphabet import E2M1_VALUES
+    from .vocab_gather import gather_rows
+
+    e, p, g = _wire(wire)
+    if (e, p) != (1, 1) or wire.tables.shape[:2] != (1, 1) or ids.device != wire.words.device:
+        raise GrammarError("gather needs a dense one-expert, one-projection stack on the ids device")
+
+    def native(flat, out):
+        _extension(flat).gather(_resolve_all(wire.planes()), flat, out, wire.rows, wire.window_bits)
+
+    def reference(tiles, rows):
+        sub = wire.tile_rows(tiles)
+        values = torch.tensor(E2M1_VALUES)[decode_a4_fragment(sub)[0, 0].long()]
+        # scale_plane holds one nibble per row pair and sorted slot: even row high.
+        local = torch.arange(len(rows))
+        nibbles = sub.scale_plane[0, local // 64, 0, :, local % 64 // 2].long()
+        nibbles = torch.where((rows % 2 == 0)[:, None], nibbles >> 4, nibbles & 15)
+        scale = wire.scale_lut[0, 0].view(torch.float8_e4m3fn).float() * wire.weight_global[0, 0]
+        slot = torch.empty(g, dtype=torch.long)
+        slot[wire.kperm[0].long()] = torch.arange(g)
+        return (values.reshape(len(rows), g, 16) * scale[nibbles][:, slot, None]).reshape(len(rows), -1)
+
+    return gather_rows(ids, wire.rows, 16 * g, native, reference)
 
 
 def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit, *,
