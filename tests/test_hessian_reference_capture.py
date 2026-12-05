@@ -2,6 +2,8 @@
 import json
 import os
 from pathlib import Path
+import struct
+import subprocess
 import sys
 
 import pytest
@@ -68,19 +70,57 @@ def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
         assert torch.equal(kwargs['refit_metric_trailing'], torch.ones(4))
 
 
+def _run_denormal_probe(program, flush_denormal, *args):
+    setup = """
+import sys
+sys.path.insert(0, sys.argv.pop(1))
+import torch
+flush_denormal = sys.argv.pop(1) == "True"
+if not torch.set_flush_denormal(flush_denormal) and flush_denormal:
+    sys.exit(77)
+"""
+    src = Path(__file__).resolve().parents[1] / 'src'
+    child = subprocess.run([sys.executable, '-c', setup + program, str(src),
+                            str(flush_denormal), *map(str, args)],
+                           capture_output=True, text=True, timeout=60)
+    if child.returncode == 77:
+        pytest.skip("torch.set_flush_denormal(True) unsupported on this platform")
+    assert child.returncode == 0, child.stdout + child.stderr
+
+
 @pytest.mark.parametrize('flush_denormal', [False, True], ids=['preserve', 'flush'])
 def test_diagonal_refit_preserves_subnormal_hessian(flush_denormal):
-    H = torch.diag(torch.tensor([1, 0, 0, 0], dtype=torch.int32)).view(torch.float32)
-    provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64, fit_tokens=8)
-    source = ActivationSource({'a': H}, provenance, ldlq_sigma=None)
-    try:
-        flushing = torch.set_flush_denormal(flush_denormal) and flush_denormal
-        metric = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)['refit_metric']
-    finally:
-        torch.set_flush_denormal(False)
-    first = float('nan') if flushing else float('inf')
-    expected = torch.tensor([first, float('nan'), float('nan'), float('nan')])
-    torch.testing.assert_close(metric, expected, rtol=0, atol=0, equal_nan=True)
+    _run_denormal_probe("""
+from tessera.export import ActivationSource
+from tessera.manifest import ScalePlaneKind
+
+H = torch.diag(torch.tensor([1, 0, 0, 0], dtype=torch.int32)).view(torch.float32)
+provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64, fit_tokens=8)
+source = ActivationSource({'a': H}, provenance, ldlq_sigma=None)
+metric = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)['refit_metric']
+first = float('nan') if flush_denormal else float('inf')
+expected = torch.tensor([first, float('nan'), float('nan'), float('nan')])
+torch.testing.assert_close(metric, expected, rtol=0, atol=0, equal_nan=True)
+""", flush_denormal)
+
+
+def test_zero_count_refuses_subnormal_max_abs_with_flush_denormal(zero_count):
+    value = struct.unpack('>d', struct.pack('>Q', 1))[0]
+    handoff, *_ = zero_count(census_a={'max_abs': value})
+    _run_denormal_probe("""
+import struct
+from tessera.errors import GrammarError
+from tessera.hessian_capture import ReferenceHessians, _zero_max_abs
+
+try:
+    with ReferenceHessians(sys.argv[1], canonical_capture=tuple(sys.argv[2:])) as owner:
+        raise AssertionError("zero-count census accepted a subnormal max_abs")
+except GrammarError as error:
+    assert "census max_abs" in str(error), error
+
+value = struct.unpack('>d', struct.pack('>Q', 1))[0]
+assert not _zero_max_abs(value), "zero check accepted a binary64 subnormal"
+""", True, handoff, *CANONICAL_CAPTURE)
 
 
 @pytest.mark.parametrize('resident', [False, True], ids=['streaming', 'resident'])

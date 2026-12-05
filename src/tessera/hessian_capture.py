@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import stat
+import struct
 import threading
 from types import MappingProxyType
 
@@ -91,7 +92,21 @@ def _nonnegative(value):
 
 
 def _zero_max_abs(value):
-    return type(value) in (int, float) and value == 0.0
+    if type(value) is int:
+        return value == 0
+    return (type(value) is float and
+            (struct.unpack('>Q', struct.pack('>d', value))[0] & 0x7FFFFFFFFFFFFFFF) == 0)
+
+
+class _RoundedZero(float):
+    """A nonzero census number that decoded to zero."""
+
+
+def _census_float(token):
+    value = float(token)
+    if _zero_max_abs(value) and any(digit in '123456789' for digit in token.lower().partition('e')[0]):
+        return _RoundedZero(value)
+    return value
 
 
 def _require_hessian_values(name, H, count, source):
@@ -277,18 +292,18 @@ class ReferenceHessians(Mapping):
             self._canonical, _ = self._metadata(p['canonical_capture']['path'],
                 policy['max_metadata_bytes'], p['canonical_capture']['sha256'])
             self._census, _ = self._metadata(p['census']['path'],
-                policy['max_metadata_bytes'], p['census']['sha256'])
+                policy['max_metadata_bytes'], p['census']['sha256'], parse_float=_census_float)
             self._validate()
         except BaseException:
             self.close()
             raise
 
-    def _metadata(self, path, cap, expected=None):
+    def _metadata(self, path, cap, expected=None, *, parse_float=None):
         owned = _HeldFile(path, cap=cap)
         self._held.append(owned)
         raw, digest = owned.read(expected=expected, keep=True)
         try:
-            return json.loads(raw, object_pairs_hook=_pairs), digest
+            return json.loads(raw, object_pairs_hook=_pairs, parse_float=parse_float), digest
         except (ValueError, UnicodeError) as error:
             raise GrammarError(f'invalid Hessian reference metadata: {error}') from error
 
