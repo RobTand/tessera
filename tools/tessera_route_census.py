@@ -1388,7 +1388,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     graph-only run keeps concrete shapes and states capture time only.
     """
     from tessera.metadata import module_activation_contract
-    from tessera.serving.dispatch_spec import launch_pairs
+    from tessera.serving.dispatch_spec import STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, launch_pairs
     from tessera.serving.census import join_rank_histograms, lane_engagement, phase_histogram, routed_group_problems
     from tessera.serving.scheme import eager_regime_problem
 
@@ -1451,9 +1451,10 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # comparison would read either half as a refusal on every module
                 # that legitimately took the other launch.
                 want = expected(family, phase_regimes[phase], r.get("kind"))
-                if scheme and not trace:
+                structure = scheme.get("structure", STRUCTURE_DENSE) if scheme else None
+                if not trace and structure in (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE):
                     want = want & launch_pairs(
-                        family, structure=scheme.get("structure", "dense"), regime=phase_regimes[phase],
+                        family, structure=structure, regime=phase_regimes[phase],
                         mode=mode, platform=platform, activation_contract=operator, include_experimental=True)
                 # The expert route's symbol carries the backend the RUNTIME picked
                 # (``...modular_kernel:TRITON``), which no expectation of ours may

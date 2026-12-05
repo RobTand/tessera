@@ -605,3 +605,29 @@ def test_census_uses_each_owners_declared_activation_and_launch():
     assert any("contract=" in p and "two.routed_experts" in p for p in check())
     record.update(contract=t2, symbol=t1_pair[0], decoder=t1_pair[1])
     assert any("(symbol, decoder)" in p and "two.routed_experts" in p for p in check())
+
+
+def test_eager_census_returns_problems_for_embedding_gather():
+    from tessera.serving.scheme import ROUTES, TESSERA_FP8, moe_census_symbol_base
+
+    tool = _tool()
+    module = "model.embed_tokens"
+    route = ROUTES[TESSERA_FP8]
+    record = _record("", kind="embedding_gather", symbol="EmbeddingShard.forward",
+                     decoder="packed_window_gather", contract="", shape="")
+    phases = {phase: [{module: record}] for phase in CENSUS_PHASE_REGIMES}
+    result = tool.validate_census_observations(
+        phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+        declared={module: TESSERA_FP8}, declared_rungs={module: 1024},
+        module_schemes={module: {"family": TESSERA_FP8, "structure": "embedding_gather"}},
+        phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
+        runtime_image=None, execution_mode="eager", compiled=False, cells=[],
+        contract_for={TESSERA_FP8: route["activation_contract"]},
+        expected=lambda family, regime, kind: tool.expected_pairs(
+            family, regime, kind, compiled=False, platform="sm_121"),
+        symbol_for={TESSERA_FP8: route["gemm_symbol"]}, symbol_base=moe_census_symbol_base,
+        families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=(f"{TESSERA_FP8}:",))
+    assert result["records"] == {phase: rows[0] for phase, rows in phases.items()}
+    for phase in phases:
+        assert any(problem.startswith(f"{phase}: {module} (symbol, decoder)=")
+                   for problem in result["problems"])
