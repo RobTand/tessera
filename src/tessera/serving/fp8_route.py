@@ -437,9 +437,12 @@ def build_tessera_fp8_method(scheme, prefix: str, mode: str):
                     f"the route publishes {DENSE_LAUNCHES!r}")
             # Decode-once (explicit 1) adds a resident copy; a compiled
             # forward refuses it here, at load.
-            if e4m3_prefill.enabled() and prepared.lane == LANE_RDNA_REGDIRECT:
+            from .rdna_target import is_rdna_device
+
+            if e4m3_prefill.enabled() and (
+                    prepared.lane == LANE_RDNA_REGDIRECT or is_rdna_device(prepared.device)):
                 raise RuntimeError(
-                    f"{prefix}: {e4m3_prefill.FLAG}=1 is not supported with RDNA register-direct")
+                    f"{prefix}: {e4m3_prefill.FLAG}=1 is not supported on RDNA")
             if e4m3_prefill.enabled() and layer.tessera_mode == "resident":
                 if declared_forward_is_compiled():
                     raise RuntimeError(

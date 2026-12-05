@@ -368,6 +368,10 @@ class PreparedDenseNativeModule:
         Once per module, E4M3 family only, shape-checked against the module;
         the route decides whether to attach (``e4m3_prefill.enabled`` and the
         resident mode; default off, explicit ``TESSERA_E4M3_DECODE_ONCE=1``)."""
+        from .rdna_target import is_rdna_device
+
+        if is_rdna_device(self.__device):
+            raise ValueError("decode-once E4M3 prefill is not supported on RDNA")
         if self.__two_term:
             raise ValueError("two-term dense FP8 cannot attach a decode-once copy")
         if self.__family != "e4m3":

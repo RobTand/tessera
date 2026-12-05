@@ -224,10 +224,14 @@ def test_the_packaged_contract_validates_at_v33(contract):
     moves and a v10 reader fails closed on the name.
     """
     assert int(contract["contract_version"]) >= 45
+    from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
+
     fused = "tessera.routed_fused.FusedRoutedWindowMoE.__call__"
     for cell in contract["lane_eligibility"]["cells"]:
+        # The fused window MoE is the CUDA routed launch; RDNA cells name their own (v82).
         window_routed = (cell["structure"] == "routed_moe"
                          and cell["family"] in {"TESSERA_E4M3_K1", "TESSERA_BF16_K1"}
+                         and cell["platform"] not in RDNA_REGDIRECT_PLATFORMS
                          and cell["activation_contract"] == ROUTES[_FAMILY_TO_ROUTE[cell["family"]]]["activation_contract"])
         assert "TESSERA_ROUTED_FUSED=0" not in cell["requires_serve_flags"], cell["id"]
         assert any(e["symbol"] == fused for e in cell["executes"]) == window_routed, cell["id"]
@@ -263,6 +267,8 @@ def test_historical_e4m3_cells_retain_their_instruction_pairs(contract):
     assert not EXPERIMENTAL_LAUNCHES & {
         ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_fused_window_e4m3mma"),
         ("tessera::fused_window_dense", "native_fused_window_dense_e4m3mma")}
+    from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_DECODERS, RDNA_REGDIRECT_PLATFORMS
+
     dense_mma = "native_fused_window_dense_e4m3mma"
     routed_mma = "native_routed_fused_window_e4m3mma"
     historical = {
@@ -278,6 +284,10 @@ def test_historical_e4m3_cells_retain_their_instruction_pairs(contract):
     named = {}
     for cell in contract["lane_eligibility"]["cells"]:
         decoders = {e["decoder"] for e in cell["executes"]}
+        if cell["platform"] in RDNA_REGDIRECT_PLATFORMS:
+            # The e4m3mma instruction is CUDA's; an RDNA cell names only register-direct pairs.
+            assert decoders <= RDNA_REGDIRECT_DECODERS, cell["id"]
+            continue
         if cell["family"] != "TESSERA_E4M3_K1":
             assert not decoders & {dense_mma, routed_mma}, cell["id"]
             continue
@@ -320,58 +330,44 @@ def test_a_non_null_executes_value_is_its_route_s_own_constant(contract):
             assert value == ROUTES[_FAMILY_TO_ROUTE[family]]["activation_contract"], (key, family)
 
 
-def test_tessera_16_is_the_amd_lane_and_the_quantized_families_are_unbacked(contract):
-    """Rob's ruling, as the document now states it.
-
-    RDNA3.5 and RDNA4 serve ``TESSERA_BF16_K1`` (W16A16) and nothing else:
-    E4M3 and E2M1 have no native route on those devices under the pinned
-    runtime, and ``null`` is how that is said. It is a claim somebody looked,
-    which is what makes it different from a platform the table omits.
-    """
+def test_an_amd_platform_names_its_own_backend_and_arch(contract):
+    """``hip`` and the ``gcn_arch`` the key spells; BF16 (W16A16) is backed on both."""
     platforms = contract["lane_eligibility"]["platforms"]
     for key in ("gfx1151", "gfx1201"):
         entry = platforms[key]
         assert entry["backend"] == "hip", key
         assert entry["gcn_arch"] == key, key
         assert entry["executes"]["TESSERA_BF16_K1"] == "bf16_unquantized", key
-        assert entry["executes"]["TESSERA_E4M3_K1"] is None, key
-        assert entry["executes"]["TESSERA_E2M1_K2"] is None, key
+        # Rob's ruling: BF16 (W16A16) is the AMD lane. A quantized family is backed on an
+        # AMD platform only where a served cell on that platform attests it (gfx1201 at v82);
+        # elsewhere (gfx1151) null says somebody looked and found no native route.
+        for family in ("TESSERA_E4M3_K1", "TESSERA_E2M1_K2"):
+            attested = any(c["platform"] == key and c["family"] == family
+                           for c in contract["lane_eligibility"]["cells"])
+            assert (entry["executes"][family] is not None) == attested, (key, family)
 
 
-def test_neither_amd_platform_carries_a_cell_and_both_say_so(contract):
-    """A cell is a device receipt, and gfx1201's was withdrawn at v31.
+def test_a_platform_serves_an_image_iff_a_cell_on_it_attests_one(contract):
+    """v10's rule, read off the cells rather than off a roster of platforms.
 
-    gfx1201 carried two BF16 cells from #460 -- an RX 9070 XT under WSL2, the
-    2026-09-13 receipt -- and they named ``torch.mm``/``torch_window``, the
-    retired dense window-GEMV dispatch.  The receipt was taken three days
-    before ``1b767a207`` retired it, so there is nothing on that platform that
-    covers what the build launches today (tessera#538).  Nobody here owns a
-    Strix Halo part, so gfx1151 never had one.
-
-    Both entries therefore read the way v10 defines for a platform with no
-    receipts -- ``serve_image: null`` -- which is not a gap: each entry still
-    says BF16 is backed there and the quantized families are not.  That is the
-    sentence the platform table exists to be able to form.
+    gfx1201's #460 cells were withdrawn at v31 and v82 (#2422) minted its
+    register-direct cells; gfx1151 has never had a receipt. Whichever platforms
+    those are on the day this runs, a platform's ``serve_image`` is null exactly
+    when no cell names it, and otherwise is an image one of its own cells attests.
     """
     block = contract["lane_eligibility"]
-    served = {cell["platform"] for cell in block["cells"]}
-    assert served == {"sm_121"}
-    for platform in ("gfx1151", "gfx1201"):
-        assert block["platforms"][platform]["serve_image"] is None, platform
-        assert block["platforms"][platform]["executes"]["TESSERA_BF16_K1"] == (
-            "bf16_unquantized"), platform
+    for key, entry in block["platforms"].items():
+        images = {c["runtime"]["image"] for c in block["cells"] if c["platform"] == key}
+        assert (entry["serve_image"] is None) == (not images), key
+        assert entry["serve_image"] is None or entry["serve_image"] in images, key
 
 
 def test_a_platform_with_no_cells_may_not_name_a_serve_image(contract):
-    """v10's rule, driven on the platform the withdrawal emptied.
-
-    It used to be checked the other way round -- gfx1201 had cells, so its
-    ``serve_image`` had to be one of them.  With the cells gone the live half
-    of the rule is the refusal, so it is driven rather than asserted about a
-    state: put the ROCm digest back on a platform no cell attests and the
-    document must refuse.
-    """
-    payload = _mutated(contract, lambda c: c["lane_eligibility"]["platforms"]["gfx1201"]
+    """v10's rule, driven: name a digest on a platform no cell attests and the
+    document must refuse."""
+    bare = next(key for key in contract["lane_eligibility"]["platforms"]
+                if not any(c["platform"] == key for c in contract["lane_eligibility"]["cells"]))
+    payload = _mutated(contract, lambda c: c["lane_eligibility"]["platforms"][bare]
                        .__setitem__("serve_image", "example.invalid/rocm@sha256:" + "0" * 64))
     with pytest.raises(ValueError, match="no cell on this platform attests any image"):
         validate_serving_contract(payload)
@@ -390,7 +386,7 @@ def test_the_withdrawn_gfx1201_receipt_is_still_on_the_tree(contract):
     assert "sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000" in (
         receipt.read_text(encoding="utf-8"))
     assert not [c for c in contract["lane_eligibility"]["cells"]
-                if c["platform"] == "gfx1201"]
+                if any(e["symbol"] == "torch.mm" for e in c["executes"])]
 
 
 # --------------------------------------------------------------------------
@@ -580,5 +576,6 @@ def test_t16_cutover_withdraws_the_bf16_cells_and_their_attestation(contract):
     from tessera.serving.scheme import STRUCTURES, TESSERA_BF16, launch_pairs
 
     for structure in STRUCTURES:
-        assert not launch_pairs(TESSERA_BF16, structure=structure)
-        assert launch_pairs(TESSERA_BF16, structure=structure, include_experimental=True)
+        # The withdrawal is CUDA's; v82 qualified the RDNA register-direct BF16 pairs on gfx1201.
+        assert not launch_pairs(TESSERA_BF16, structure=structure, platform="sm_121")
+        assert launch_pairs(TESSERA_BF16, structure=structure, platform="sm_121", include_experimental=True)

@@ -179,11 +179,11 @@ def test_the_packaged_contract_refuses_only_where_it_attests_an_absence():
 
     At ``contract_version`` 22 this test read the other way: no platform
     entry carried an ``executes`` key, every family on every platform was
-    ``unstated``, and the answer was "refuses nothing". v23 is exactly the
-    release it was written to catch -- the platform axis lands and two
-    platforms publish a null. So the assertion is now per platform, and the
-    half that matters for the CUDA path is unchanged: ``sm_121`` is backed
-    for all three families, so nothing on an NVIDIA box refuses here.
+    ``unstated``, and the answer was "refuses nothing". v23 added the platform
+    axis, and v82 (#2422) admitted ``gfx1201`` for all three families while
+    ``gfx1151`` keeps ``TESSERA_E2M1_K2`` and ``TESSERA_E4M3_K1`` unbacked. So
+    the assertion is per platform: ``sm_121`` and ``gfx1201`` are backed for
+    all three families, and ``gfx1151`` refuses only the two unbacked families.
     """
     shipped = contract_module.cached_serving_contract()
     families = ("TESSERA_E2M1_K2", "TESSERA_E4M3_K1", "TESSERA_BF16_K1")
@@ -193,14 +193,14 @@ def test_the_packaged_contract_refuses_only_where_it_attests_an_absence():
         for platform in shipped["lane_eligibility"]["platforms"]
         for family in families
     }
-    for family in families:
-        assert states[("sm_121", family)] == contract_module.PLATFORM_BACKED, family
-        assert contract_module.platform_backs(family, "sm_121", shipped)
-    for platform in ("gfx1151", "gfx1201"):
-        assert states[(platform, "TESSERA_BF16_K1")] == contract_module.PLATFORM_BACKED
-        for family in ("TESSERA_E2M1_K2", "TESSERA_E4M3_K1"):
-            assert states[(platform, family)] == contract_module.PLATFORM_UNBACKED
-            assert not contract_module.platform_backs(family, platform, shipped)
+    for platform in ("sm_121", "gfx1201"):
+        for family in families:
+            assert states[(platform, family)] == contract_module.PLATFORM_BACKED, (platform, family)
+            assert contract_module.platform_backs(family, platform, shipped), (platform, family)
+    assert states[("gfx1151", "TESSERA_BF16_K1")] == contract_module.PLATFORM_BACKED
+    for family in ("TESSERA_E2M1_K2", "TESSERA_E4M3_K1"):
+        assert states[("gfx1151", family)] == contract_module.PLATFORM_UNBACKED
+        assert not contract_module.platform_backs(family, "gfx1151", shipped)
 
 
 def test_an_undeclared_platform_is_unstated_against_the_shipped_document():

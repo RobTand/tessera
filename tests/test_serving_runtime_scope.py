@@ -70,8 +70,13 @@ def test_every_published_cell_names_its_measured_runtime_and_toolchain():
         vllm, torch = runtime_contract.cell_runtime_versions(cell)
         assert image and modes and vllm and torch
         runtime = cell["runtime"]
-        required = runtime_contract.RUNTIME_SCOPE_KEYS | runtime_contract.RUNTIME_VERSION_KEYS | {"kernel_build"}
+        required = runtime_contract.RUNTIME_SCOPE_KEYS | runtime_contract.RUNTIME_VERSION_KEYS
         assert required <= runtime.keys()
+        if cell["platform"] == "gfx1201":
+            assert "kernel_build" not in runtime
+            assert runtime_contract.cell_kernel_build(cell) == "legacy:" + cell["id"]
+        else:
+            assert runtime_contract.cell_kernel_build(cell) == runtime["kernel_build"]
         if runtime.get("exact_image_only"):
             assert runtime["exact_image_only"] is True
             assert "exact_image_only" in runtime["must_understand"]

@@ -466,7 +466,8 @@ def test_a_compile_only_cell_is_not_a_serve_the_export_gate_can_read(monkeypatch
     validate_serving_contract(downgraded)
 
     for cell in routed:
-        assert attested_cells(cell["family"], STRUCTURE_ROUTED_MOE, downgraded) == []
+        platforms = frozenset([cell["platform"]])
+        assert attested_cells(cell["family"], STRUCTURE_ROUTED_MOE, downgraded, platforms=platforms) == []
         grid_name, rung = _routed_cell_plan(cell)
         recipe = served_recipe(GRIDS[grid_name], rung, STRUCTURE_ROUTED_MOE)
         if cell["family"] == "TESSERA_E2M1_K2":
@@ -474,13 +475,13 @@ def test_a_compile_only_cell_is_not_a_serve_the_export_gate_can_read(monkeypatch
             assert refuse_unserveable_wire(
                 grid_name, rung, recipe.body.name, recipe.scale_plane.name,
                 family=route_for_grid(grid_name), span=recipe.span, target="stack.probe",
-                structure=STRUCTURE_ROUTED_MOE, contract=downgraded) == "TESSERA_NVFP4"
+                structure=STRUCTURE_ROUTED_MOE, contract=downgraded, platforms=platforms) == "TESSERA_NVFP4"
             continue
         with pytest.raises(ValueError) as caught:
             refuse_unserveable_wire(grid_name, rung, recipe.body.name, recipe.scale_plane.name,
                                     family=route_for_grid(grid_name), span=recipe.span,
                                     target="stack.probe", structure=STRUCTURE_ROUTED_MOE,
-                                    contract=downgraded)
+                                    contract=downgraded, platforms=platforms)
         assert cell["id"] in str(caught.value), str(caught.value)
         assert "compile_only" in str(caught.value), str(caught.value)
 
@@ -528,14 +529,14 @@ def test_only_the_device_backed_cells_rungs_admit_a_routed_stack():
             row["attested_wire"] = [dict(stamp) for stamp in row["attested_wire"]] + (
                 [] if compiled_rung in stamped
                 else [{**row["attested_wire"][0], "q256": compiled_rung}])
-    # Keep one historical image's decode and batch pair in this fixture.
+    # Move only the historical CUDA pair to the synthetic rung.
     doc["lane_eligibility"]["cells"] = [
         cell for cell in doc["lane_eligibility"]["cells"]
         if not ((cell["family"], cell["structure"]) == ("TESSERA_E4M3_K1", STRUCTURE_ROUTED_MOE)
                 and (cell["runtime"]["image"] == NIGHTLY_IMAGE or cell["runtime"].get("exact_image_only")))]
     moved = False
     for cell in doc["lane_eligibility"]["cells"]:
-        if (cell["family"], cell["structure"]) != ("TESSERA_E4M3_K1", STRUCTURE_ROUTED_MOE):
+        if (cell["family"], cell["structure"], cell["platform"]) != ("TESSERA_E4M3_K1", STRUCTURE_ROUTED_MOE, "sm_121"):
             continue
         if cell["regime"] == "batch":
             cell["rungs_q256"] = [compiled_rung]
@@ -590,13 +591,13 @@ def test_the_packaged_table_still_admits_every_device_qualified_rung():
     from tessera.serving.scheme import STRUCTURE_ROUTED_MOE, attested_cells
 
     packaged = load_serving_contract()
-    for family in sorted({cell["family"] for cell in packaged["lane_eligibility"]["cells"]
-                          if cell["structure"] == "routed_moe"}):
-        declared = [cell for cell in packaged["lane_eligibility"]["cells"]
-                    if (cell["family"], cell["structure"]) == (family, STRUCTURE_ROUTED_MOE)]
+    routed = [cell for cell in packaged["lane_eligibility"]["cells"] if cell["structure"] == STRUCTURE_ROUTED_MOE]
+    for family, platform in sorted({(cell["family"], cell["platform"]) for cell in routed}):
+        declared = [cell for cell in routed if (cell["family"], cell["platform"]) == (family, platform)]
+        platforms = frozenset([platform])
         assert declared and all(cell["qualification"] == "device_qualified"
                                 for cell in declared), declared
-        assert attested_cells(family, STRUCTURE_ROUTED_MOE, packaged) == declared, family
+        assert attested_cells(family, STRUCTURE_ROUTED_MOE, packaged, platforms=platforms) == declared, family
         for cell in declared:
             grid_name, rung = _routed_cell_plan(cell)
             served = EXPORT.served_recipe(GRIDS[grid_name], rung,
@@ -604,7 +605,7 @@ def test_the_packaged_table_still_admits_every_device_qualified_rung():
             assert refuse_unserveable_wire(
                 grid_name, rung, served.body.name, served.scale_plane.name,
                 family=route_for_grid(grid_name), span=served.span, target="stack.probe",
-                structure=STRUCTURE_ROUTED_MOE, contract=packaged) == \
+                structure=STRUCTURE_ROUTED_MOE, contract=packaged, platforms=platforms) == \
                 route_for_grid(grid_name)
 
 

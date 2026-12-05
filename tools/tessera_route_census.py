@@ -216,13 +216,17 @@ def rank_identity(model, load_path=None):
         rank, world_size = 0, 1
     if local_rank is None:
         local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    current_device = torch.cuda.current_device() if torch.cuda.is_available() else None
     return {
         "rank": rank,
         "local_rank": local_rank,
         "world_size": world_size,
         "node": socket.gethostname(),
-        "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-        "platform_token": platform_of_this_process(torch),
+        "device": torch.cuda.get_device_name(current_device) if current_device is not None else None,
+        "platform_token": (
+            platform_of_this_process(torch, device=current_device)
+            if current_device is not None else None
+        ),
         "runtime_image": os.environ.get(CENSUS_IMAGE_ENV),
         **({"load_view_binding": _load_view_binding(load_path)} if load_path is not None else {}),
     }
@@ -484,6 +488,14 @@ def draft_forward_observer_problems(rows, *, arm):
     return problems
 
 
+def checkpoint_operators(groups):
+    """Read the operator for each target before the body and draft names are mapped."""
+    from tessera.metadata import module_activation_contract
+
+    return {target: module_activation_contract(group["scheme"]["family"], group["scheme"], target)
+            for group in groups for target in group.get("targets", ())}
+
+
 def partition_glm_mtp_targets(config, declared):
     """Split original checkpoint declarations by the GLM model's spec range."""
     if (config.get("model_type") != "glm5_next"
@@ -681,7 +693,8 @@ def projection_structure_problem(structure, kind, *, exact_name):
 def validate_draft_route_records(observations_by_phase, *, source_to_module,
                                  draft_declared, draft_structures, target_identities, phase_regimes,
                                  mode, policy_prefixes, contract_for, expected,
-                                 symbol_base, shape_problem, phase_plan=None):
+                                 symbol_base, shape_problem, phase_plan=None,
+                                 declared_contracts=None):
     """Validate compact draft RPC observations without an engine or device.
 
     The output keeps original source ownership and actual draft module names
@@ -697,7 +710,7 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
     rank_refusals = {rank: {} for rank in range(world)}
     rank_identity = {}
     phase_records, phase_owners, problems = {}, {}, []
-    invalid_structure = False
+    invalid_credit = False
     for phase, observations in observations_by_phase.items():
         phase_records[phase], phase_owners[phase] = {}, {}
         if (not isinstance(observations, list) or len(observations) != world
@@ -707,10 +720,12 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                        or type(row["identity"].get("world_size")) is not int
                        for row in observations)):
             problems.append(f"draft {phase}: incomplete, duplicate or invalid rank identities")
+            invalid_credit = True
             continue
         ranks = [row["identity"]["rank"] for row in observations]
         if sorted(ranks) != list(range(world)):
             problems.append(f"draft {phase}: incomplete or duplicate rank identities {ranks!r}")
+            invalid_credit = True
             continue
         by_rank = {row["identity"]["rank"]: row for row in observations}
         for rank in range(world):
@@ -719,12 +734,22 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
             identity = row["identity"]
             if identity["world_size"] != world:
                 problems.append(f"{tag}: world size differs from target TP{world}")
+                invalid_credit = True
             if rank in rank_identity and identity != rank_identity[rank]:
                 problems.append(f"{tag}: worker identity changed between draft phases")
+                invalid_credit = True
             rank_identity[rank] = identity
-            for field in ("node", "device", "platform_token", "runtime_image"):
-                if identity.get(field) != target_identities[rank].get(field):
-                    problems.append(f"{tag}: {field} differs from the target worker")
+            target_row = target_identities[rank] if isinstance(target_identities[rank], dict) else None
+            if target_row is None:
+                problems.append(f"{tag}: target worker identity is missing or invalid")
+                invalid_credit = True
+            else:
+                for field in ("local_rank", "node", "device", "platform_token", "runtime_image"):
+                    in_draft, in_target = field in identity, field in target_row
+                    got, want = identity.get(field), target_row.get(field)
+                    if in_draft != in_target or got != want or type(got) is not type(want):
+                        problems.append(f"{tag}: {field} differs from the target worker")
+                        invalid_credit = True
             if row.get("name_mapping") != source_to_module:
                 problems.append(f"{tag}: source-to-module mapping differs across ranks")
             refusals = row.get("lane_refusals")
@@ -757,13 +782,14 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                 if problem := projection_structure_problem(
                         structures[source_module], kind, exact_name=name == source_module):
                     problems.append(f"{tag}: {name} {problem}")
-                    invalid_structure = True
+                    invalid_credit = True
                     del owner[name]
                     continue
                 phase_owners[phase][qualified] = source_module
                 if record.get("state") != "served":
                     problems.append(f"{tag}: {name} state={record.get('state')!r}")
-                if record.get("contract") != contract_for[family]:
+                want_contract = (declared_contracts or {}).get(source_module, contract_for[family])
+                if record.get("contract") != want_contract:
                     problems.append(f"{tag}: {name} activation contract disagrees")
                 if record.get("policy") != f"{family}:{mode}":
                     problems.append(f"{tag}: {name} residency/family policy disagrees")
@@ -773,7 +799,7 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                            or shape_problem(record.get("shape"), phase_regimes[phase]))
                 if problem is not None:
                     problems.append(f"{tag}: {name}: {problem}")
-                wanted = expected(family, phase_regimes[phase], kind)
+                wanted = expected(family, phase_regimes[phase], kind, want_contract)
                 symbol = (symbol_base(record.get("symbol", ""))
                           if kind == "moe" else record.get("symbol"))
                 if (symbol, record.get("decoder")) not in wanted:
@@ -782,7 +808,7 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
             if missing:
                 problems.append(f"{tag}: {len(missing)} MTP declarations report no fresh route")
     return (phase_records, phase_owners, rank_records, rank_identity, problems, rank_refusals,
-            invalid_structure)
+            invalid_credit)
 
 
 def required_draft_native_decoders(families_by_module, *, native_decoder,
@@ -1110,7 +1136,8 @@ def _capability_or_none(torch):
 
 def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
                             declared_rungs, record_owners, families_by_route,
-                            runtime_image=None, execution_mode=None, kernel_build=None):
+                            runtime_image=None, execution_mode=None, kernel_build=None,
+                            world_size: int = 1):
     """Check each observed structure against its own cells, using declared owners.
 
     This aggregates existing per-structure checks; it publishes no new cells.
@@ -1121,12 +1148,16 @@ def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
         CELL_AGREEMENT_SCHEMA, STRUCTURE_BY_RECORD_KIND, cell_launch_agreement)
     from tessera.serving.scheme import moe_census_symbol_base as census_symbol_base
 
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError(f"world_size must be a positive integer, got {world_size!r}")
     structures = sorted({STRUCTURE_BY_RECORD_KIND.get(str(record.get("kind")), "unknown")
                          for records in records_by_phase.values()
                          for record in records.values()})
     runtime = {"image": runtime_image, "execution_mode": execution_mode}
     if kernel_build is not None:
         runtime["kernel_build"] = kernel_build
+    if world_size != 1:
+        runtime["world_size"] = world_size
     blocks, problems = {}, []
     for structure in structures:
         phases, verdicts, unsupported_reasons = {}, [], set()
@@ -1141,6 +1172,7 @@ def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
                 platform=platform, structure=structure, rungs_by_module=rungs,
                 families_by_route=families_by_route,
                 runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
+                world_size=world_size,
                 symbol_alias=census_symbol_base if structure == "routed_moe" else None)
             phases.update(block["phases"])
             verdicts.append(block["agrees"])
@@ -1356,7 +1388,7 @@ def required_decoder_coverage(tessera_by_phase, required):
     return block, problems
 
 
-def expected_pairs(family, regime, kind, *, compiled, platform):
+def expected_pairs(family, regime, kind, activation_contract=None, *, compiled, platform):
     """The ``(symbol, decoder)`` pairs a module of ``family`` may report.
 
     Module level so the census's own tests can read it without driving a
@@ -1370,21 +1402,88 @@ def expected_pairs(family, regime, kind, *, compiled, platform):
         bf16_route, fp8_gemv, moe_route, nvfp4_moe_route, nvfp4_route)
     from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
 
+    from tessera.serving.scheme import launch_pairs
+
     if kind == "moe":
-        if family == TESSERA_NVFP4:
-            return nvfp4_moe_route.census_expected(compiled=compiled, platform=platform)[regime]
-        return moe_route.census_expected(compiled=compiled, platform=platform,
-                                         family=family)[regime]
-    if family == TESSERA_FP8:
-        return fp8_gemv.census_expected(compiled=compiled, platform=platform)[regime]
-    if family == TESSERA_BF16:
-        return bf16_route.census_expected(compiled=compiled, platform=platform)[regime]
-    if family == TESSERA_NVFP4:
-        return nvfp4_route.census_expected(compiled=compiled, platform=platform)[regime]
-    raise KeyError(
-        f"this census has no expectation for {family!r}; a family the plugin serves and "
-        "the census does not know would be counted as a mismatch on every module. Add "
-        "its route above rather than widening the comparison.")
+        pairs = (nvfp4_moe_route.census_expected(compiled=compiled, platform=platform)
+                 if family == TESSERA_NVFP4 else
+                 moe_route.census_expected(compiled=compiled, platform=platform, family=family))
+    else:
+        route = {TESSERA_FP8: fp8_gemv, TESSERA_BF16: bf16_route, TESSERA_NVFP4: nvfp4_route}[family]
+        pairs = route.census_expected(compiled=compiled, platform=platform)
+    return pairs[regime] & launch_pairs(
+        family, structure="routed_moe" if kind == "moe" else "dense", regime=regime,
+        activation_contract=activation_contract, platform=platform, include_experimental=True)
+
+
+def identity_topology_problems(identities, *, require_world_size=False, ordered=False,
+                               platform=None, runtime_image=None, require_runtime_image=False):
+    """Require complete, consistent rank identities before trusting world_size or crediting cells."""
+    if not isinstance(identities, (list, tuple)) or not identities or any(
+            not isinstance(row, dict) for row in identities):
+        return ["worker identities must be a non-empty list of rank objects"]
+    world_size = len(identities)
+    ranks = []
+    for row in identities:
+        rank = row.get("rank")
+        if type(rank) is not int:
+            return [f"worker identity rank must be an integer, got {rank!r}"]
+        ranks.append(rank)
+    expected_ranks = list(range(world_size))
+    if (ranks if ordered else sorted(ranks)) != expected_ranks:
+        return [
+            f"{world_size} worker(s) answered and they call themselves {ranks if ordered else sorted(ranks)}; a joined "
+            "census must cover each rank of the world exactly once"]
+    problems = []
+    present = ["world_size" in row for row in identities]
+    if require_world_size and not all(present):
+        problems.append("every worker identity must report integer world_size")
+    elif any(present):
+        if not all(present):
+            problems.append("worker identities disagree on whether world_size is reported")
+        else:
+            invalid_world = False
+            for row in identities:
+                declared = row["world_size"]
+                if type(declared) is not int or declared < 1:
+                    problems.append(f"worker rank {row['rank']} reported invalid world_size {declared!r}")
+                    invalid_world = True
+            if not invalid_world:
+                declared_world = {row["world_size"] for row in identities}
+                if declared_world != {world_size}:
+                    problems.append(
+                        f"{world_size} worker(s) answered but they report world size(s) {sorted(declared_world)}; "
+                        "a receipt must not name a world only part of it served")
+    if require_runtime_image and (not isinstance(runtime_image, str) or not runtime_image):
+        problems.append("census runtime_image must be a non-empty string before crediting contract cells")
+    for row in identities:
+        rank = row["rank"]
+        if "local_rank" in row and (type(row["local_rank"]) is not int or row["local_rank"] < 0):
+            problems.append(f"worker rank {rank} reported invalid local_rank {row['local_rank']!r}")
+        if platform is not None:
+            got_platform = row.get("platform_token")
+            if not isinstance(got_platform, str) or not got_platform or got_platform != platform:
+                problems.append(f"worker rank {rank} reported platform_token {got_platform!r} != {platform!r}")
+        if require_runtime_image or runtime_image is not None:
+            got_image = row.get("runtime_image")
+            if not isinstance(got_image, str) or not got_image:
+                problems.append(f"worker rank {rank} reported missing or invalid runtime_image {got_image!r}")
+            elif isinstance(runtime_image, str) and runtime_image and got_image != runtime_image:
+                problems.append(f"worker rank {rank} reported runtime_image {got_image!r} != {runtime_image!r}")
+    return problems
+
+
+def reply_count_problems(world_size, phases_by_rank, refusals_by_rank):
+    """Require every phase and refusal reply list to match the observed world_size."""
+    problems = []
+    if len(refusals_by_rank) != world_size:
+        problems.append(
+            f"refusals_by_rank has {len(refusals_by_rank)} entries for {world_size} worker(s)")
+    for phase, per_rank in phases_by_rank.items():
+        if len(per_rank) != world_size:
+            problems.append(
+                f"{phase}: observed {len(per_rank)} rank record map(s) for {world_size} worker(s)")
+    return problems
 
 
 def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank, declared,
@@ -1394,7 +1493,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                                  symbol_for, symbol_base, families_by_route, policy_prefixes,
                                  allow_fallback_decoder=False, expect_modules=None,
                                  required_lanes=(), lane_decoders=None, manifest_lanes=(),
-                                 require_decoder=(), draft=None, kernel_build=None, module_schemes=None):
+                                 require_decoder=(), draft=None, kernel_build=None, module_schemes=None,
+                                 declared_contracts=None):
     """Every check a census makes on what its forwards recorded, without an engine or device.
 
     ``main`` gathers the observations -- per-rank route records per phase,
@@ -1420,8 +1520,18 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         draft_by_phase, draft_phase_sources, draft_expected_m, observer_problems = (
             draft_observations_by_phase(draft["arms"], plan=phase_plan))
         problems.extend(observer_problems)
-    world_size = len(identities)
-    phases = {phase: per_rank[0] for phase, per_rank in phases_by_rank.items()}
+    topology_problems = identity_topology_problems(
+        identities, require_world_size=True, ordered=True,
+        platform=platform, runtime_image=runtime_image,
+        require_runtime_image=bool(cells))
+    world_size = len(identities) if isinstance(identities, (list, tuple)) else 0
+    if world_size > 0:
+        topology_problems.extend(reply_count_problems(world_size, phases_by_rank, refusals_by_rank))
+    invalid_topology = bool(topology_problems)
+    problems.extend(topology_problems)
+    rank_count = (min([world_size, len(refusals_by_rank), *(len(p) for p in phases_by_rank.values())])
+                  if world_size > 0 else 0)
+    phases = {phase: (per_rank[0] if per_rank else {}) for phase, per_rank in phases_by_rank.items()}
     # THE PER-MODULE CHECKS RUN ON EVERY RANK.  Each rank serves its own shard
     # of every module and writes its own route record, so a check run on the
     # head alone would pass a world in which rank 1 fell back on every unit.
@@ -1434,7 +1544,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     tessera_by_rank = []
     invalid_structure = False
     trace = torch_trace_active(compiled=compiled, compilation_config=compilation_config)
-    for rank in range(world_size):
+    for rank in range(rank_count):
         tag = "" if world_size == 1 else f"rank {rank} "
         rank_histogram = {}
         rank_owner = {}
@@ -1467,7 +1577,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                     problems.append(
                         f"{tag}{phase}: {name} took a Tessera route but the checkpoint declares none for it")
                     continue
-                operator = module_activation_contract(family, scheme, target) if scheme else contract_for[family]
+                operator = module_activation_contract(family, scheme, target) if scheme else (declared_contracts or {}).get(target, contract_for[family])
                 problems.extend(f"{tag}{phase}: {name} {p}" for p in routed_group_problems(r, scheme, world_size))
                 if r["state"] != "served":
                     problems.append(f"{tag}{phase}: {name} state={r['state']!r} reason={r.get('reason')!r}")
@@ -1481,7 +1591,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # (``fp8_gemv.census_expected`` owns the sets), and a half-wise
                 # comparison would read either half as a refusal on every module
                 # that legitimately took the other launch.
-                want = expected(family, phase_regimes[phase], kind)
+                want = expected(family, phase_regimes[phase], kind, operator)
                 if not trace and scheme:
                     want = want & launch_pairs(
                         family, structure=structure, regime=phase_regimes[phase],
@@ -1492,7 +1602,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # above keeps every exact string, backend and all.
                 got_symbol = symbol_base(r["symbol"]) if kind == "moe" else r["symbol"]
                 if ((got_symbol, r.get("decoder")) not in want
-                        and not (allow_fallback_decoder and r["symbol"] == symbol_for[family])):
+                        and not (allow_fallback_decoder and operator == contract_for[family]
+                                 and r["symbol"] == symbol_for[family])):
                     problems.append(
                         f"{tag}{phase}: {name} (symbol, decoder)={(r['symbol'], r.get('decoder'))!r} "
                         f"not in {sorted(want)!r}; without --allow-fallback-decoder a serve must "
@@ -1517,8 +1628,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         tessera_by_rank.append(rank_tessera)
     # THE JOINED HISTOGRAM IS THE SUM OVER RANKS, and it is what the
     # attestation reads.  At one rank it is that rank's histogram unchanged.
-    histogram = join_rank_histograms(histogram_by_rank)
-    record_owner = record_owner_by_rank[0]
+    histogram = join_rank_histograms(histogram_by_rank) if histogram_by_rank else {}
+    record_owner = record_owner_by_rank[0] if record_owner_by_rank else {}
     # THE TESSERA RECORDS ARE WHAT THIS RECEIPT ATTESTS, so they are what the
     # shape and agreement checks below read: a record from another quant
     # method's route is observed and counted, never used as evidence for a
@@ -1579,14 +1690,16 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     # the join is made here, per module, in both phases, under the actual
     # image and execution mode. Compiled dense records retain an explicit
     # unsupported result; a routed single-launch observation can be checked.
+    agreement_world = max(world_size, 1)
     agreement, agreement_problems = all_structure_agreement(
-        tessera_by_phase, cells=cells,
+        tessera_by_phase, cells=() if invalid_topology else cells,
         phase_regimes=phase_regimes,
         platform=platform,
         declared_rungs=declared_rungs, record_owners=record_owner_world,
         families_by_route=families_by_route,
-        runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build)
-    if invalid_structure:
+        runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
+        world_size=agreement_world)
+    if invalid_structure or invalid_topology:
         agreement["agrees"] = False
     problems.extend(agreement_problems)
     draft_receipt = None
@@ -1598,8 +1711,13 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                           for name, family in draft_declared.items()}
         draft_module_rungs = {source_to_module[name]: draft_rungs[name]
                               for name in draft_declared}
+        draft_module_contracts = (
+            {source_to_module[name]: draft["contracts"][name]
+             for name in draft_declared if name in draft["contracts"]}
+            if draft.get("contracts") else None
+        )
         (draft_phase_records, draft_phase_owners, draft_rank_records,
-         draft_rank_identity, draft_problems, draft_rank_refusals, draft_invalid_structure) = (
+         draft_rank_identity, draft_problems, draft_rank_refusals, draft_invalid_credit) = (
             validate_draft_route_records(
                 draft_by_phase, source_to_module=source_to_module,
                 draft_declared=draft_declared, draft_structures=draft["structures"],
@@ -1608,15 +1726,17 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 policy_prefixes=policy_prefixes, contract_for=contract_for,
                 expected=expected, symbol_base=symbol_base,
                 shape_problem=eager_regime_problem,
-                phase_plan=dict(phase_plan, expected_m=draft_expected_m)))
+                phase_plan=dict(phase_plan, expected_m=draft_expected_m),
+                declared_contracts=draft_module_contracts))
         problems.extend(draft_problems)
         draft_agreement, draft_agreement_problems = all_structure_agreement(
-            draft_phase_records, cells=cells,
+            draft_phase_records, cells=() if (invalid_topology or draft_invalid_credit) else cells,
             phase_regimes=phase_regimes, platform=platform,
             declared_rungs=draft_module_rungs, record_owners=draft_phase_owners,
             families_by_route=families_by_route,
-            runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build)
-        if draft_invalid_structure:
+            runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
+            world_size=agreement_world)
+        if draft_invalid_credit or invalid_topology:
             draft_agreement["agrees"] = False
         problems.extend(f"draft: {message}" for message in draft_agreement_problems)
         required_draft_decoder = required_draft_native_decoders(
@@ -2001,8 +2121,8 @@ def _run_census(args, checkpoint):
     # without the runtime's backend suffix and why no contract cell publishes
     # the native pairs yet.  ``expected_pairs`` (module level, tested) holds
     # this routing; the closure below only binds this serve's arguments.
-    def _expected(family, regime, kind):
-        return expected_pairs(family, regime, kind,
+    def _expected(family, regime, kind, operator):
+        return expected_pairs(family, regime, kind, operator,
                               compiled=torch_trace_active(
                                   compiled=args.compiled,
                                   compilation_config=args.compilation_config),
@@ -2074,11 +2194,14 @@ def _run_census(args, checkpoint):
     # rung, so its modules land in the honest ``unattested`` bucket rather than
     # borrowing one member's cell.
     declared_rungs = {t: declared_rung(scheme) for t, scheme in module_schemes.items()}
+    declared_contracts = checkpoint_operators(tessera_groups.values())
     if args.draft_routes:
         body_declared, draft_declared = partition_glm_mtp_targets(cfg, declared)
         draft_rungs = {name: declared_rungs[name] for name in draft_declared}
         draft_structures = draft_declared_structures(module_schemes, draft_declared)
+        draft_contracts = {name: declared_contracts[name] for name in draft_declared}
         declared_rungs = {name: declared_rungs[name] for name in body_declared}
+        declared_contracts = {name: declared_contracts[name] for name in body_declared}
         declared = body_declared
 
     problems = []
@@ -2121,6 +2244,7 @@ def _run_census(args, checkpoint):
         declared = {name_map[t] or t: f for t, f in declared.items()}
         declared_rungs = {name_map[t] or t: r for t, r in declared_rungs.items()}
         module_schemes = {name_map[t] or t: s for t, s in module_schemes.items() if t in name_map}
+        declared_contracts = {name_map[t] or t: c for t, c in declared_contracts.items()}
     draft_names = None
     if args.draft_routes:
         # ``apply_model`` calls WorkerBase.apply_model -> get_model(): target
@@ -2183,27 +2307,25 @@ def _run_census(args, checkpoint):
     # to prepare, and why.  Same for every phase by construction.
     refusals_by_rank = llm.collective_rpc(on_every_rank_model(lane_refusals))
     identities = llm.collective_rpc(on_every_rank_model(rank_identity, str(load_path)))
+    topo_problems = identity_topology_problems(
+        identities, require_world_size=True, platform=served_platform,
+        runtime_image=args.runtime_image, require_runtime_image=True)
+    if topo_problems:
+        raise SystemExit(topo_problems[0])
     for identity in identities:
         if (identity.get("node") != os.uname().nodename
                 or identity.get("load_view_binding") != checkpoint_binding):
             raise ValueError(f"worker checkpoint attestation failed for rank {identity.get('rank')}")
     world_size = len(identities)
-    ranks_seen = sorted(int(identity["rank"]) for identity in identities)
-    if ranks_seen != list(range(world_size)):
-        raise SystemExit(
-            f"{world_size} worker(s) answered and they call themselves {ranks_seen}; a joined "
-            "census must cover each rank of the world exactly once")
-    declared_world = {int(identity["world_size"]) for identity in identities}
-    if declared_world != {world_size}:
-        raise SystemExit(
-            f"{world_size} worker(s) answered but they report world size(s) {sorted(declared_world)}; "
-            "a receipt must not name a world only part of it served")
     requested_world = topology_kwargs(args)["tensor_parallel_size"]
     if world_size != requested_world:
         raise SystemExit(
             f"--tensor-parallel-size {requested_world} was asked for and {world_size} worker(s) "
             "answered; pipeline, data and context parallel stay 1 here, so the world this census "
             "observed must be the world it requested")
+    reply_problems = reply_count_problems(world_size, phases_by_rank, refusals_by_rank)
+    if reply_problems:
+        raise SystemExit(reply_problems[0])
     # Ordered by rank, never by the order the executor happened to answer in.
     order = sorted(range(world_size), key=lambda i: int(identities[i]["rank"]))
     identities = [identities[i] for i in order]
@@ -2216,7 +2338,8 @@ def _run_census(args, checkpoint):
     mode = os.environ.get(TESSERA_MODE_ENV, "")
     checked = validate_census_observations(
         phases_by_rank=phases_by_rank, identities=identities,
-        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs, module_schemes=module_schemes,
+        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs,
+        declared_contracts=declared_contracts, module_schemes=module_schemes,
         phase_plan=phase_plan, mode=mode, platform=served_platform,
         runtime_image=args.runtime_image, execution_mode=args.execution_mode,
         kernel_build=args.kernel_build,
@@ -2230,7 +2353,7 @@ def _run_census(args, checkpoint):
         lane_decoders=lane_decoders, manifest_lanes=manifest_lanes,
         require_decoder=list(args.require_decoder or ()),
         draft=({"arms": draft_observer_arms, "declared": draft_declared,
-                "rungs": draft_rungs, "structures": draft_structures, "source_to_module": draft_names[0],
+                "rungs": draft_rungs, "contracts": draft_contracts, "structures": draft_structures, "source_to_module": draft_names[0],
                 "speculative_config": args.speculative_config,
                 "batch_prompts": args.draft_batch_prompts,
                 "native_decoder": lambda family: moe_route.native_decoder(family, token=served_platform),
@@ -2303,7 +2426,8 @@ def _run_census(args, checkpoint):
         # The token is the KEY; the capability is kept beside it as a
         # diagnostic and is no longer the key, because on HIP it is not one
         # (gfx1201 and sm_120 both answer (12, 0)).
-        "device": {"name": torch.cuda.get_device_name(0),
+        "device": {"name": identities[0].get("device") or torch.cuda.get_device_name(
+                       torch.cuda.current_device() if torch.cuda.is_available() else 0),
                    "platform_token": served_platform,
                    "capability": list(_capability_or_none(torch))},
         "elapsed_s": round(time.time() - t0, 1),

@@ -377,15 +377,17 @@ def test_compiled_validator_checks_each_rank_and_phase_only_child(bad_rank, bad_
     def validate():
         return tool.validate_census_observations(
             phases_by_rank=phases_by_rank,
-            identities=[{"rank": 0}, {"rank": 1}], refusals_by_rank=[{}, {}],
+            identities=[{"rank": r, "world_size": 2, "platform_token": "sm_121",
+                         "runtime_image": cell["runtime"]["image"]} for r in range(2)],
+            refusals_by_rank=[{}, {}],
             declared={"owner": family}, declared_rungs={"owner": 768},
             phase_plan=tool.census_phase_plan(None), mode="resident", platform="sm_121",
             runtime_image=cell["runtime"]["image"],
             kernel_build=cell["runtime"]["kernel_build"],
             execution_mode="compiled", compiled=True, compilation_config={"mode": 3},
             cells=cells, contract_for={family: moe_route.ACTIVATION_CONTRACT},
-            expected=lambda fam, regime, kind: tool.expected_pairs(
-                fam, regime, kind, compiled=True, platform="sm_121"),
+            expected=lambda fam, regime, kind, op: tool.expected_pairs(
+                fam, regime, kind, op, compiled=True, platform="sm_121"),
             symbol_for={fam: ROUTES[fam]["gemm_symbol"] for fam in TESSERA_FAMILIES},
             symbol_base=moe_census_symbol_base, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
             policy_prefixes=tuple(f"{fam}:" for fam in TESSERA_FAMILIES))
@@ -590,7 +592,10 @@ def test_census_uses_each_owners_declared_activation_and_launch():
 
     def check():
         return tool.validate_census_observations(
-            phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+            phases_by_rank=phases,
+            identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121",
+                         "runtime_image": "example/qwen@sha256:" + "a" * 64}],
+            refusals_by_rank=[{}],
             declared=dict.fromkeys(schemes, "TESSERA_FP8"), declared_rungs=dict.fromkeys(schemes, 1024),
             module_schemes=schemes, phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
             runtime_image="example/qwen@sha256:" + "a" * 64, execution_mode="eager", compiled=False,
@@ -618,13 +623,14 @@ def test_eager_census_returns_problems_for_embedding_gather():
                      decoder="packed_window_gather", contract="", shape="")
     phases = {phase: [{module: record}] for phase in CENSUS_PHASE_REGIMES}
     result = tool.validate_census_observations(
-        phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+        phases_by_rank=phases, identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121"}],
+        refusals_by_rank=[{}],
         declared={module: TESSERA_FP8}, declared_rungs={module: 1024},
         module_schemes={module: {"family": TESSERA_FP8, "structure": "embedding_gather"}},
         phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
         runtime_image=None, execution_mode="eager", compiled=False, cells=[],
         contract_for={TESSERA_FP8: route["activation_contract"]},
-        expected=lambda family, regime, kind: launch_pairs(
+        expected=lambda family, regime, kind, op: launch_pairs(
             family, structure="dense", regime=regime, platform="sm_121", include_experimental=True),
         symbol_for={TESSERA_FP8: route["gemm_symbol"]}, symbol_base=moe_census_symbol_base,
         families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=(f"{TESSERA_FP8}:",))
@@ -655,12 +661,14 @@ def test_eager_census_refuses_dense_launch_with_embedding_structure(structure, k
             1 if regime == "decode" else 8, kind=record_kind, policy=f"{family}:resident",
             symbol=symbol, decoder=decoder, contract=operator)}] for phase, regime in CENSUS_PHASE_REGIMES.items()}
         return tool.validate_census_observations(
-            phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+            phases_by_rank=phases,
+            identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121", "runtime_image": image}],
+            refusals_by_rank=[{}],
             declared={_MODULE: family}, declared_rungs={_MODULE: 1024},
             module_schemes={_MODULE: {"structure": declared_structure}},
             phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
             runtime_image=image, execution_mode="eager", compiled=False, cells=cells,
-            contract_for={family: operator}, expected=lambda route, regime, _: launch_pairs(
+            contract_for={family: operator}, expected=lambda route, regime, _, op: launch_pairs(
                 route, structure="dense", regime=regime, platform="sm_121", include_experimental=True),
             allow_fallback_decoder=fallback, symbol_for={family: symbol}, symbol_base=moe_census_symbol_base,
             families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=(f"{family}:",))

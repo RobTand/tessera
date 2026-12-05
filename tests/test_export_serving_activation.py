@@ -87,6 +87,37 @@ def test_routed_fp8_t2_export_admission(monkeypatch):
         export.project_expert_plan(shapes, config, {stack: choice})
 
 
+def test_attestation_reads_only_the_platforms_an_export_is_priced_for():
+    """A cell on another platform attests nothing for this export.
+
+    An RDNA copy of a shipped CUDA routed cell is planted. The default reader
+    (what a caller that names no platform gets) and a CUDA-priced export read the
+    CUDA cells only; a gfx1201-priced export reads the gfx1201 copy only.
+    """
+    import copy
+
+    from tessera.serving.contract import load_serving_contract
+    from tessera.serving.scheme import attested_cells
+
+    payload = copy.deepcopy(load_serving_contract())
+    family, structure = "TESSERA_E4M3_K1", "routed_moe"
+    shipped = attested_cells(family, structure, payload)
+    planted = {**copy.deepcopy(shipped[0]), "id": "planted_gfx1201_twin", "platform": "gfx1201"}
+    payload["lane_eligibility"]["cells"].append(planted)
+
+    assert [c["id"] for c in attested_cells(family, structure, payload)] == [c["id"] for c in shipped]
+    cuda = export.priced_platforms(None, payload)
+    assert cuda == export.priced_platforms("sm_121", payload) == frozenset(
+        key for key, entry in payload["lane_eligibility"]["platforms"].items() if entry["backend"] == "cuda")
+    assert "planted_gfx1201_twin" not in {
+        c["id"] for c in attested_cells(family, structure, payload, platforms=cuda)}
+    rdna = export.priced_platforms("gfx1201", payload)
+    assert rdna == {"gfx1201"}
+    read = attested_cells(family, structure, payload, platforms=rdna)
+    assert "planted_gfx1201_twin" in {c["id"] for c in read}
+    assert {c["platform"] for c in read} == {"gfx1201"}
+
+
 def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
     from tessera.resident_pricing import RDNA_PRICING_PLATFORMS, rdna_regdirect_stack_bytes
     from tessera.routed_fused import ENV_E4M3_MMA
@@ -179,16 +210,65 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
             export._pricing_backend(bad_target)
     assert export._pricing_backend(None) == "cuda"
     assert export._pricing_backend("sm_121") == "cuda"
+    from tessera.serving.backend import platform_backs
+
+    payloads = {"TESSERA_BF16": "TESSERA_BF16_K1", "TESSERA_FP8": "TESSERA_E4M3_K1",
+                "TESSERA_NVFP4": "TESSERA_E2M1_K2"}
+    refused = 0
     for platform in sorted(RDNA_PRICING_PLATFORMS):
         assert export._pricing_backend(platform) == platform
-        # Contract-unbacked families on RDNA refuse without allow_unserveable, and record override with it.
-        export._check_target_platform_backing(platform, "TESSERA_BF16", stack, allow_unserveable=False)
-        for unbacked in ("TESSERA_FP8", "TESSERA_NVFP4"):
+        # A family the contract backs on the platform exports; an unbacked one refuses without
+        # allow_unserveable and records the override with it.
+        for family, payload in payloads.items():
+            if platform_backs(payload, platform):
+                export._check_target_platform_backing(platform, family, stack, allow_unserveable=False)
+                continue
+            refused += 1
             with pytest.raises(SystemExit, match=rf"{platform}.*does not back"):
-                export._check_target_platform_backing(platform, unbacked, stack, allow_unserveable=False)
+                export._check_target_platform_backing(platform, family, stack, allow_unserveable=False)
             ov = []
-            export._check_target_platform_backing(platform, unbacked, stack, allow_unserveable=True, overrides=ov)
+            export._check_target_platform_backing(platform, family, stack, allow_unserveable=True, overrides=ov)
             assert len(ov) == 1 and ov[0]["target"] == stack
+    assert refused, "no RDNA platform leaves a family unbacked, so the refusal went undriven"
+
+
+def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():
+    """RDNA routed geometry checks E2M1x2 per-code rates (q256 * grid.arity), not per-weight q256."""
+    from tessera.resident_pricing import RDNA_PRICING_PLATFORMS
+
+    stack = "model.layers.0.mlp.experts"
+    shapes = {
+        f"{stack}.0.{role}.weight": ((256, 128) if role == "down_proj" else (128, 256))
+        for role in export.EXPERT_PROJECTIONS
+    }
+    config = {"hidden_size": 256, "moe_intermediate_size": 128, "num_experts": 1}
+
+    for platform in sorted(RDNA_PRICING_PLATFORMS):
+        # E2M1x2 has arity=2: q256=896 (3.5 bpw) -> 1792 per code -> uniform rate 7 across all columns.
+        # q256=768 (3.0 bpw) -> 1536 per code -> uniform rate 6 across all columns.
+        for rung in (768, 896):
+            plan = export.project_expert_plan(
+                shapes, config,
+                {stack: {"grid": "E2M1x2", "q256": rung, "activation_contract": "e2m1_group16_ue4m3_static"}},
+                target_platform=platform,
+            )
+            assert plan["stacks"][stack]["q256"] == rung
+
+        # E2M1x2 q256=832 (3.25 bpw) -> 1664 per code -> 6.5 bits/code alternating [6,7,...]: refused on RDNA.
+        with pytest.raises(SystemExit, match="RDNA rate changes inside an original K=16 group"):
+            export.project_expert_plan(
+                shapes, config,
+                {stack: {"grid": "E2M1x2", "q256": 832, "activation_contract": "e2m1_group16_ue4m3_static"}},
+                target_platform=platform,
+            )
+
+        # E4M3 (arity=1) q256=896 (3.5 bpw) -> alternating [3,4,...]: still refused on RDNA.
+        with pytest.raises(SystemExit, match="RDNA rate changes inside an original K=16 group"):
+            export.project_expert_plan(
+                shapes, config,
+                {stack: {"grid": "E4M3", "q256": 896, "activation_contract": "fp8_per_token_dynamic"}},
+                target_platform=platform,
+            )
 
 
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])

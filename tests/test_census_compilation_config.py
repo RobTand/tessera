@@ -139,16 +139,23 @@ def _replay(receipt, *, compilation_config, shapes=None):
     ranks = receipt.get("ranks") or []
     world = (receipt.get("topology") or {}).get("observed_world_size", 1) or 1
     phases = sorted(receipt["records"])
+    platform = receipt["device"]["platform_token"]
+    runtime_image = receipt["runtime"]["image"]
     if ranks:
         assert len(ranks) == world
         phases_by_rank = {phase: [rank["records"][phase] for rank in ranks]
                           for phase in phases}
         refusals = [rank.get("lane_refusals", {}) for rank in ranks]
-        identities = [{"rank": rank.get("rank", i)} for i, rank in enumerate(ranks)]
+        identities = [
+            {"rank": rank.get("rank", i), "world_size": world,
+             "platform_token": rank.get("platform_token", platform),
+             "runtime_image": rank.get("runtime_image", runtime_image)}
+            for i, rank in enumerate(ranks)
+        ]
     else:
         phases_by_rank = {phase: [receipt["records"][phase]] for phase in phases}
         refusals = [receipt.get("lane_refusals", {})]
-        identities = [{"rank": 0}]
+        identities = [{"rank": 0, "world_size": 1, "platform_token": platform, "runtime_image": runtime_image}]
     if shapes is not None:
         phases_by_rank = {
             phase: [{name: {**record, "shape": shapes[phase]}
@@ -176,7 +183,7 @@ def _replay(receipt, *, compilation_config, shapes=None):
         compiled=receipt["compiled"], compilation_config=compilation_config,
         cells=[],
         contract_for={family: first["contract"]},
-        expected=lambda fam, regime, kind: set(pairs),
+        expected=lambda fam, regime, kind, op: set(pairs),
         symbol_for={family: first["symbol"]},
         symbol_base=lambda symbol: symbol,
         families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
