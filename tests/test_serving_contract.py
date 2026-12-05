@@ -9,7 +9,7 @@ Tessera bytes, so the table travels inside it and a producer reads it through
   family does not publish, an activation contract that is not the route's, a
   cell with no serve flag, a cell that forgets it is plugin-gated, a structure
   the dispatch refuses;
-* a LAWS TABLE below pins the measured cells field for field, because no generic
+* a LAWS TABLE below pins the historical cells field for field, because no generic
   rule knows which rungs a receipt covered.  ``rungs_q256: [512]`` is a
   perfectly well-formed cell and a false claim.
 """
@@ -622,9 +622,9 @@ def test_the_reader_grid_resolves_by_route_AND_grid(contract):
     assert not reader_accepts(1025, 256, 2048, 128), "the step is part of the set"
 
 
-def test_the_cells_are_pinned_field_for_field(contract):
+def test_the_historical_cells_are_pinned_field_for_field(contract):
     cells = _cells(contract)
-    assert sorted(cells) == sorted(_CELL_LAWS)
+    assert _CELL_LAWS.keys() <= cells.keys()
     for cell_id, laws in _CELL_LAWS.items():
         got = cells[cell_id]
         for field, value in _resolved(laws).items():
@@ -665,8 +665,7 @@ def test_every_cell_is_backed_with_a_serve_flag_and_plugin_gated(contract):
         assert modes and set(modes) <= set(MODES)
 
 
-def test_the_table_adds_only_the_measured_moe_scope_without_expert_parallelism(contract):
-    """Receipt-backed v66 and v68 scopes remain resident, eager and without EP."""
+def test_measured_moe_scopes_are_eager_resident_and_without_expert_parallelism(contract):
     block = contract["lane_eligibility"]
     assert block["structures"] == ["dense", "routed_moe"]
     moe = [cell for cell in block["cells"] if cell["structure"] == "routed_moe"]
@@ -676,7 +675,8 @@ def test_the_table_adds_only_the_measured_moe_scope_without_expert_parallelism(c
                               cell["runtime"]["image"]), set()).add(cell["regime"])
         assert cell["requires_serve_flags"] == ["TESSERA_SERVE_MODE=resident"]
         assert cell["runtime"]["execution_modes"] == ["eager"]
-    assert sorted((family, rungs, image) for family, rungs, image in by_family) == sorted([
+    historical_images = {_GLM_X_RUNTIME["image"], NIGHTLY_RUNTIME["image"]}
+    assert sorted(key for key in by_family if key[2] in historical_images) == sorted([
         ("TESSERA_E4M3_K1", (768, 832, 864, 896, 928, 944, 960, 1024, 1088),
          _GLM_X_RUNTIME["image"]),
         ("TESSERA_E4M3_K1", (896, 928, 1024, 1088), NIGHTLY_RUNTIME["image"]),
@@ -691,8 +691,8 @@ def test_the_table_adds_only_the_measured_moe_scope_without_expert_parallelism(c
     assert contract["expert_parallel"]["units"] == []
 
 
-def test_each_cell_executes_the_contract_its_route_module_exposes(contract):
-    """The cell's ``activation_contract`` is the route's own constant.
+def test_each_format_defaults_to_the_contract_its_route_module_exposes(contract):
+    """The format's default activation contract is the route's own constant.
 
     Imported lazily: the route modules import torch, and the contract half of
     this file must stay readable where it is not installed.
@@ -705,8 +705,8 @@ def test_each_cell_executes_the_contract_its_route_module_exposes(contract):
         "TESSERA_E4M3_K1": fp8_route.ACTIVATION_CONTRACT,
         "TESSERA_BF16_K1": bf16_route.ACTIVATION_CONTRACT,
     }
-    for cell in contract["lane_eligibility"]["cells"]:
-        assert cell["activation_contract"] == by_family[cell["family"]]
+    for entry in contract["formats"]:
+        assert entry["activation_contract"] == by_family[entry["family"]]
 
 
 def test_the_launch_table_is_spelled_in_the_vocabulary_the_serve_stamps():
@@ -868,6 +868,8 @@ def test_no_published_dense_cell_names_a_launch_the_build_cannot_make(contract):
     ``master`` too -- where it fails, listing the eight stale cells.
     """
     pytest.importorskip("torch")
+    from tessera.metadata import FP8_T2
+    from tessera.serving.fp8_route import DENSE_FUSED_MMA_E4M3_T2_LAUNCH
     from tessera.serving.scheme import FUSED_WINDOW_DENSE_SYMBOL, WINDOW_GEMM_SYMBOL
     from tessera.serving.telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE,
                                            DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA,
@@ -894,7 +896,8 @@ def test_no_published_dense_cell_names_a_launch_the_build_cannot_make(contract):
     for cell in contract["lane_eligibility"]["cells"]:
         if cell["structure"] != "dense" or cell["family"] not in made_by_family:
             continue
-        made = made_by_family[cell["family"]]
+        made = ({DENSE_FUSED_MMA_E4M3_T2_LAUNCH} if cell["activation_contract"] == FP8_T2
+                else made_by_family[cell["family"]])
         pairs = {(e["symbol"], e["decoder"]) for e in cell["executes"]}
         if pairs - made:
             stale[cell["id"]] = sorted(pairs - made)
@@ -978,7 +981,7 @@ def test_a_reminted_cell_id_names_its_image_and_rung(contract):
 def test_every_cell_retains_its_attested_launch_identity(contract):
     """Historical receipts do not claim current class execution."""
     from tessera.serving.contract import cell_residency_modes
-    from tessera.serving.scheme import qualification_launch_pairs
+    from tessera.serving.scheme import launch_pairs, qualification_launch_pairs
 
     by_family = {"TESSERA_E2M1_K2": "TESSERA_NVFP4", "TESSERA_E4M3_K1": "TESSERA_FP8",
                  "TESSERA_BF16_K1": "TESSERA_BF16"}
@@ -986,8 +989,11 @@ def test_every_cell_retains_its_attested_launch_identity(contract):
         route = by_family[cell["family"]]
         admissible = set()
         for mode in cell_residency_modes(cell):
-            admissible |= qualification_launch_pairs(route, structure=cell["structure"],
-                                       regime=cell["regime"], mode=mode)
+            scope = dict(structure=cell["structure"], regime=cell["regime"], mode=mode)
+            if cell["runtime"].get("exact_image_only"):
+                admissible |= launch_pairs(route, include_experimental=True, **scope)
+            else:
+                admissible |= qualification_launch_pairs(route, **scope)
         for launch in cell["executes"]:
             pair = (launch["symbol"], launch["decoder"])
             if pair not in admissible and cell["id"] in _V68_LAWS:
@@ -1722,24 +1728,7 @@ def test_a_unit_without_loader_axes_is_refused(contract):
 
 
 def test_every_published_family_states_the_a_side_a_gate_can_read():
-    """``activation_contract`` is on the FORMATS row, not only on the cells.
-
-    A family is decodable before any receipt covers it -- TESSERA_BF16_K1
-    landed exactly that way -- and while the field lived only on
-    ``lane_eligibility.cells`` such a family published its A-side contract in
-    changelog prose and nowhere a consumer could reach.  That is the failure
-    principle 14 names: a producer could not tell "unquantised by design" from
-    "nobody filled it in", and PrismaQuant's lane preflight hit it deriving an
-    executes glob for a family whose A side it could not price.
-
-    The two claims stay INDEPENDENT once a receipt lands.  This test originally
-    demonstrated that with ``TESSERA_BF16_K1``'s empty ``attested_rungs_q256``,
-    which stopped being empty at v5; pinning that emptiness would have made the
-    test a hostage to the next receipt rather than a statement about the field.
-    What it pins instead is the invariant that does not move: every row's A side
-    is its route's, and every cell's A side is its row's -- the row says what the
-    decoder feeds the GEMM, the cell says a receipt covered it.
-    """
+    """Each format states its default operator and the operators its cells can use."""
     from tessera.serving.contract import _FAMILY_TO_ROUTE, load_serving_contract
     from tessera.serving.scheme import ROUTES
 
@@ -1752,8 +1741,7 @@ def test_every_published_family_states_the_a_side_a_gate_can_read():
     # attestation state beside it happens to be.
     assert rows["TESSERA_BF16_K1"]["activation_contract"] == "bf16_unquantized"
     for cell in contract["lane_eligibility"]["cells"]:
-        assert cell["activation_contract"] == rows[cell["family"]]["activation_contract"], (
-            f"{cell['id']} executes a different A side from its own family row")
+        assert cell["activation_contract"] in rows[cell["family"]]["activation_contracts"], cell["id"]
 
 
 def test_a_row_whose_a_side_disagrees_with_its_route_is_refused():

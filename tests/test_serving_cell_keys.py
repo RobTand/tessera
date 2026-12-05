@@ -151,9 +151,13 @@ def test_v72_operator_scope_and_overlap(monkeypatch):
     lane = payload["lane_eligibility"]
     cell = copy.deepcopy(next(c for c in lane["cells"] if c["family"] == "TESSERA_E4M3_K1"
                               and "_runtime_" not in c["id"]))
+    operator = "e4m3_per_row_unfloored_t2"
+    lane["cells"] = [c for c in lane["cells"] if
+                     (c["platform"], c["activation_contract"]) != (cell["platform"], operator)]
     ops = lane["platforms"][cell["platform"]]["activation_contracts"][cell["family"]]
-    assert ops == ["fp8_per_token_dynamic"]
-    cell["activation_contract"] = "e4m3_per_row_unfloored_t2"
+    ops[:] = [op for op in ops if op != operator]
+    contract.validate_serving_contract(payload)
+    cell["activation_contract"] = operator
     cell["id"] += "_" + cell["activation_contract"]
     lane["cells"].append(cell)
     with pytest.raises(ValueError, match="activation_contract"):
@@ -246,6 +250,10 @@ def test_activation_fields_name_bad_values_when_present(version, block):
     from tessera.serving.ext import native_extensions_for_version
     payload["native_extensions"] = native_extensions_for_version(payload["contract_version"])
     if version == 71:
+        defaults = {row["family"]: row["activation_contract"] for row in payload["formats"]}
+        lane = payload["lane_eligibility"]
+        lane["cells"] = [cell for cell in lane["cells"]
+                         if cell["activation_contract"] == defaults[cell["family"]]]
         for key in ("supported_quant_methods", "activation_operators", "stock_activation_overrides"):
             if key != block:
                 del payload[key]

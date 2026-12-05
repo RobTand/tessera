@@ -12339,7 +12339,18 @@ For receipts with explicit targets, the dense and routed construction checks req
 The GLM output head check maps the checkpoint key and checks the offered class and prefix pattern.
 All forty routed stacks use 256 experts. The packed source stores gate before up along the output axis.
 PLE replicates its key/value projection at layer 1.
-The census loaded no weights and executed no forward pass.
+The v80 construction census loaded no weights and executed no forward pass.
+
+Contract v81 qualifies the Qwen4-35B-A3B text body at TP1 on GB10.
+The qualification uses the exact image in the [census scope](measurements/census/qwen4-35b-a3b-v81/scope.json).
+It covers resident weights, eager execution, expert parallelism off, and graph mode `none`.
+Seven censuses loaded the checkpoints and observed 191 dense owners and 40 routed stacks in both prefill and decode.
+The cells record the measured activation contracts, launch pairs, and run tables with evidence grade `route_only`.
+
+The serving image initializes the standard CUDA GDN attention output with `torch.zeros` before the core call (#2503).
+The output buffer starts at zero for warmup and padding rows.
+The core writes the active rows before the output projection.
+The image records the GDN attention change and the name mapper change in separate diffs under `/opt/tessera`.
 
 The constructor census records stock and selected views separately.
 The census accepts a checkpoint's quantization configuration through `--selection-json`.

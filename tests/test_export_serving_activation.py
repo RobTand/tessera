@@ -9,7 +9,7 @@ from safetensors.torch import load_file, save_file
 
 from tessera import cached_unit, export_serving as export
 from tessera.metadata import ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_T2, NVFP4_T2
-from tessera.serving import telemetry
+from tessera.serving import contract, telemetry
 from tessera.serving.dispatch_spec import FUSED_MODULE_FIELDS
 from tessera.serving_parts import dense_resident_bytes_resident_mode, merge_serving_parts, source_identity
 from tessera.serving_plan import module_scheme_key, validate_serving_plan
@@ -195,6 +195,15 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])
 def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator, routed, override):
+    payload = contract.load_serving_contract()
+    lane = payload["lane_eligibility"]
+    lane["cells"] = [cell for cell in lane["cells"] if cell["activation_contract"] != operator]
+    for platform in lane["platforms"].values():
+        for operators in platform["activation_contracts"].values():
+            operators[:] = [supported for supported in operators if supported != operator]
+    path = tmp_path / "runtime-contract.json"
+    path.write_text(json.dumps(payload))
+    monkeypatch.setattr(contract, "contract_path", lambda: path)
     module, out = activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override)
     if override:
         export.main()
@@ -295,7 +304,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
         partition = ["--partition", "0/1", "--partition-runtime-image", "test/image@sha256:" + "c" * 64]
         monkeypatch.setattr("sys.argv", ["export", str(src), str(destination), "--device", "cpu",
                             "--plan-json", str(plan), "--cached-units", str(cache),
-                            "--allow-unrouted", *(["--allow-unserveable"] if mixed else []), "--input-scales", str(scales),
+                            "--allow-unrouted", "--input-scales", str(scales),
                             "--fit-tp-size", "2", "--hessian", str(capture), "--ldlq-sigma", "-1",
                             *(partition if mixed else [])])
         export.main()
@@ -311,11 +320,7 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
             assert legacy_registry[method]
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
         assert manifest["vllm_fp4_predicate"]["quant_method"] == method
-        refusals = manifest["serving_gate"]["unserveable_overrides"]
-        assert {row["target"] for row in refusals if NVFP4_T2 in row["refusal"]} == (
-            {stack, dense + ".w2"} if mixed else set())
-        if not mixed:
-            assert refusals == []
+        assert manifest["serving_gate"]["unserveable_overrides"] == []
         captures.append(manifest["activation_aware"])
         ranks.append([entry["items"]["routed_moe_resident_mode_bytes"]
                       for entry in manifest["totals"]["per_rank"]["ranks"]])
