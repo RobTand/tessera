@@ -49,21 +49,10 @@ from .manifest import (
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
 from .shard_geometry import require_compact_cut
 from .unit_codec import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
-from .window_geometry import TILE_ROWS, require_window_geometry
-
-#: The highest column rate :func:`prepare_window_compact` admits unless its
-#: caller names another: the routed-expert lanes' 1..8.  The documented window
-#: tile-word layout is exact for every integer rate -- a column's 512-code tile
-#: is ``512 * rate`` bits = ``16 * rate`` int32 words -- so this is a lane
-#: bound, not the layout's, and not the CUDA GEMV roster's (1, 2, 4), which
-#: keeps its own refusal where it belongs.
-WINDOW_GEMM_RATE_MAX = 8
-#: The dense lanes' bound (tessera#750 item 4): every rate a 14-bit window
-#: holds.  The Triton dense window GEMM reads a state as the window's bits
-#: ending at ``(row + 1) * rate`` for any such rate, the fused dense identity
-#: decodes 1..14 on the value family (``routed_fused.DENSE_RATE_MAX``), and
-#: the window GEMM's own reference packs them (``tests/window_pack_reference.py``).
-DENSE_WINDOW_RATE_MAX = 14
+from .window_geometry import require_window_geometry
+from .window_layout import (
+    DENSE_WINDOW_RATE_MAX, TILE_ROWS, WINDOW_GEMM_RATE_MAX, require_window_rates, window_column_runs,
+)
 
 __all__ = [
     "parse_compact_expert",
@@ -559,24 +548,7 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     rates_local = rates_all[c0:c1]
     wind = int(metadata.manifest.window_bits)
     require_window_geometry(wind, rates_local)
-    # The bound is the caller's lane's, not the CUDA GEMV's roster: a column
-    # chunk is ``512 * rate`` bits = ``16 * rate`` int32 words for every
-    # integer rate (``tests/window_pack_reference.py``, the window GEMM's own
-    # reference).  Routed stacks stop at WINDOW_GEMM_RATE_MAX (the fused
-    # gate/up launch's 1..8); dense units pass DENSE_WINDOW_RATE_MAX.
-    # ``SUPPORTED_RATES`` = (1, 2, 4) is that GEMV's admission and it keeps its
-    # own refusal; inheriting it here rejected grammar-valid 3/5/6/7 streams
-    # the GEMM serves.
-    if not 1 <= rate_max <= DENSE_WINDOW_RATE_MAX:
-        raise ValueError(f"rate_max {rate_max} is outside 1..{DENSE_WINDOW_RATE_MAX}")
-    bad = sorted({int(r) for r in rates_local} - set(range(1, rate_max + 1)))
-    if bad:
-        raise GrammarError(
-            f"rates {bad} are outside this lane's window GEMM rates 1.."
-            f"{rate_max}: a column chunk is 16 * rate int32 words for every "
-            "integer rate, and the caller's lane bounds the rates it serves "
-            "(the CUDA GEMV roster is not this bound)"
-        )
+    require_window_rates(rates_local, rate_max=rate_max)
     rows_total = metadata.rows // arity
     # The parent's bit prefix before this cut's first column (see
     # ``_window_cut_state``): offsets are into the parent's packed stream.
@@ -590,32 +562,22 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     perm = torch.tensor(order, dtype=torch.int32, device=device)
     rows_p = -(-rows_local // TILE_ROWS) * TILE_ROWS
     n_tiles = rows_p // TILE_ROWS
-    groups = {}
-    for present in sorted(set(rates_local)):
-        groups[present] = [c for c in order if rates_local[c] == present]
-    tile_bytes = sum(len(which) * 64 * present for present, which in groups.items())
+    runs, tile_words = window_column_runs(rates_local)
+    tile_bytes = tile_words * 4
     flat = _repack_destination(n_tiles * tile_bytes, device, scratch, **_staging_inputs(metadata, scratch))
     body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
-    runs, word0, group_col0, group_byte0 = [], 0, 0, 0
-    for present in sorted(groups):
-        which = groups[present]
-        n = len(which)
-        chunk_bytes = 64 * present
+    for present, col0, count, word0 in runs:
         # Each rate group writes its own disjoint slice of every tile, in
         # place; the slices' union is the whole buffer (tessera#724).
         kw.window_repack_stream_cuda(
             body, col_starts=col_starts, perm=perm, row0=r0,
-            rows_local=rows_local, rate=present, group_col0=group_col0,
-            group_byte0=group_byte0, n_cols=n, n_tiles=n_tiles,
-            chunk_bytes=chunk_bytes, tile_bytes=tile_bytes, device=device,
+            rows_local=rows_local, rate=present, group_col0=col0,
+            group_byte0=word0 * 4, n_cols=count, n_tiles=n_tiles,
+            chunk_bytes=(TILE_ROWS // 8) * present, tile_bytes=tile_bytes, device=device,
             tile_rows=TILE_ROWS, scratch=scratch, out=flat)
-        runs.append((present, group_col0, n, word0))
-        word0 += n * 16 * present
-        group_col0 += n
-        group_byte0 += n * chunk_bytes
     words = flat.view(torch.int32)
     return Repacked(
-        words=words, tile_words=word0, n_tiles=n_tiles, rows=rows_local,
+        words=words, tile_words=tile_words, n_tiles=n_tiles, rows=rows_local,
         cols=cols_local, rows_p=rows_p, perm=perm,
         runs=torch.tensor(runs, dtype=torch.int32, device=device).reshape(-1, 4),
         rates=rates_local,
