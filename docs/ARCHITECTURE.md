@@ -4739,8 +4739,8 @@ compiles the Triton `_blocks` at every `LANES` that `sum_plan` gives an admitted
 fit (32 to 512), and `_stage` at every `LANES` that splits a sum across blocks,
 at `_TILE_DEFAULT`, with 16-byte-aligned and unaligned pointers, for `sm_121a`
 on a CPU (`triton.compile` with `GPUTarget("cuda", 121, 32)`,
-`ptxas-blackwell -v --fmad=false`, `cuobjdump --dump-sass`). It refuses any stack frame, spill, `LDL`, `STL` or
-`FFMA`. The `@cuda` launch test it replaces read only Triton's spill count, did
+`ptxas-blackwell -v --fmad=false`, `cuobjdump --dump-sass`). It refuses any
+stack frame, spill, `LDL`, `STL` or `FFMA`. The `@cuda` launch test it replaces read only Triton's spill count, did
 not reach `LANES=256` or `_stage`, and skipped on the CPU gate.
 `lut_fused.cu`'s `require_disjoint` sorts a call's operand spans once, where it
 checked every pair: an output must still miss every other output and every
@@ -4749,13 +4749,17 @@ CPU, one check over the operands of a 16-unit pass took 459.8 us before and
 5.6 us after, and of a 32-unit pass 1830.8 us and 10.8 us.
 Each position's distance `min_{j != pos} |s - tab_j|` is one batched kernel,
 `dist_batched_kernel`, over the table as it stands; `position_costs_cuda` uses
-it too. Before a position, the entries ahead of it are the ones the pass has
-settled and those after it are untouched, so the set is the one the
+it too. At a position, the entries below it are the ones the pass has
+settled and those above it are untouched, so the set is the one the
 `suffix`/`prefix` kernels read, and a minimum's value does not depend on its
 order. Those two kernels and their `entries * n` and `n` scratch buffers per
 unit are gone. Per pass and unit that is one launch less, and the distance
 moves `2n` floats a position where it moved `5n` a position plus `entries * n`
-once: a third as much at 16 entries.
+once: a third as much at 16 entries. The arithmetic goes the other way: a pass
+now takes `entries * (entries - 1)` subtract-abs-min steps an element, where
+`suffix` and `prefix` took about `3 * entries` (240 against 48 at 16 entries,
+and quadratic up to 128). Whether the traffic saved outweighs that on GB10 is a
+measurement, not yet taken.
 The host still sums torch's own `_lut_cost` of every unit's table at the start
 of each pass, and hands those floats to `swap_pass_batched_cuda`.
 `validate_pass_batched_kernel` makes each one the pass's base and, after an
@@ -4766,6 +4770,39 @@ unchanged. GB10 timing and GPU parity of the three `lut_fused.cu` changes:
 Not measured yet. The tests that hold them bit-exact
 (`tests/test_lut_fused_cuda.py`, the `@cuda` tests in `tests/test_lut_fused.py`)
 skip on the CPU gate.
+Receipts, 2026-12-05. The pre-fix arm `c2dced3b5` (this test with
+`_TILE_DEFAULT = (16, 4)`) failed uncached on BuildBuddy (parent
+`7f50869b-9dff-4c4d-ae5c-3c1f434f62ac`, child
+`d1f0bb06-5eba-42b0-a1ea-c1b3903f1afc`): `_blocks` at `LANES=512` had a
+1168 B stack frame, 1660/1452 B of spill stores/loads, 292 `LDL` and 319 `STL`
+with aligned pointers, and 728 B, 1160/1056 B, 255 `LDL` and 277 `STL`
+unaligned (the numbers #2475 reported). At `6aff2d8db` the uncached run (parent
+`7a51306b-7f3a-421c-b40d-6001fdbe3c43`, child
+`95f0d8d7-1a7e-44c7-868a-ead52f93c1a5`) passed 8 of 8 targets
+(`test_lut_fused`, `test_lut_fused_cuda`, their `.bytes` lanes,
+`test_audit_byte_baseline.bytes`, `test_bazel_gate`,
+`test_directory_read_census`, `test_graph_impact`) with `artifact scan: PASS`.
+Its population is CPU only: `torch 2.11.0+cpu`, 83 `test_lut_fused.py` tests
+skipped ("the fused LUT swap passes are a CUDA path and need triton"), all 16
+`test_lut_fused_cuda.py` tests skipped ("requires CUDA and Triton"), and each
+`.bytes` lane collected no module (no torch). The new test took 36.9 s of its
+80 s budget. On dl380g10 (Flux `ƒ6cJrXR2Vkj`, Triton 3.8.0, `ptxas` 13.3) the
+12 default-tile compiles have at most 89 registers (`_blocks`, `LANES=512`) and
+0 stack, spill, `LDL`, `STL` and `FFMA`. Flux `ƒ6cY18mMQTZ` held the sorted
+overlap check to the pairwise one on 20,000 random operand sets: both refused
+the same 9,108, with 0 disagreements. The timings above are Flux
+`ƒ6cHSPJnPDR`; `ƒ6cY18mMQTZ` measured 861.2 to 9.1 us and 3231.0 to 11.5 us on
+a busier host. `nvcc` 13.0 with the JIT's flags plus `-Wall -Wextra`, for
+`sm_121a` and `sm_121`, built every kernel in `lut_fused.cu` with 0 stack,
+spill, `LDL`, `STL` and `FFMA` and no warning master's build lacks, at the
+sorting commit `70d654645` (Flux `ƒ6cYvQZvc3y`: all 16 kernels' SASS identical
+to master's), the distance commit `1e7d08db8` (`ƒ6cYvQbQbLK`) and `6aff2d8db`
+(`ƒ6cYvQYScmd`). At `6aff2d8db` each of the 12 kernels it keeps from master
+(`blocks_batched_kernel` and `stage_batched_kernel` at five widths,
+`init_unused_batched_kernel`, `accept_batched_kernel`) has master's register
+count, instruction count and opcode sequence; only operands moved, with the
+descriptor's layout. `dist_batched_kernel` takes 28 registers and the new
+`validate_pass_batched_kernel` 21 (20 before).
 
 Re-stamped 2026-09-15 for contract v29's tensor-parallel attestation
 (tessera#506, tessera#514). `tensor_parallel.units[].max_world_size` is 2 for
