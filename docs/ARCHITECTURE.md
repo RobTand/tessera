@@ -8777,13 +8777,14 @@ which used to skip unknown fields. The block is read on both sides:
 
 - **Plan time.** `tessera.export_serving --require-lane LANE` checks each
   selected recipe before encoding. The extension must back the family and
-  structure. The wire check uses the recipe's grid arity and per-code column
-  rates. A default recipe that no planned wire uses does not affect an
-  explicit plan. The manifest records the flag as `requires_lanes`.
+  structure. For an LM head, a dispatch launch must also match the activation
+  contract and, if specified, the target platform. The wire check uses the
+  recipe's grid arity and per-code column rates. An explicit plan checks only
+  the recipes it uses. The manifest records the flag as `requires_lanes`.
 - **Part validation.** Validation and assembly require each part's
   `requires_lanes` list to match the sealed `require_lane` option after
   removal of duplicate names. Assembly writes that verified list.
-  Both check the sealed option against the parsed head wire. The lane
+  Both apply the same dispatch check and verify the parsed head wire. The lane
   predicate uses the wire's actual rates, window width, body, scale plane,
   grid arity, release overrides, diagonals, start state, and rotation.
 - **Serve time.** `tools/tessera_route_census.py --require-lane` (or the
