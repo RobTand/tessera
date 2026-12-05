@@ -21122,6 +21122,9 @@ ts_py_library(
         "test_route_census_module_space.py",
     ],
     deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/dispatch_spec",
         "//tools:tessera_route_census",
     ],
 )

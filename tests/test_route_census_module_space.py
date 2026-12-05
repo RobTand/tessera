@@ -278,6 +278,17 @@ def test_validate_census_observations_honors_declared_activation_contract():
     rec_decode = {
         k: dict(v, shape="M1:" + v["shape"].split(":", 1)[1]) for k, v in rec_prefill.items()
     }
+    def expected(family, regime, kind, operator):
+        from tessera.serving.dispatch_spec import launch_pairs
+
+        pairs = launch_pairs(family, structure="routed_moe" if kind == "moe" else "dense",
+                             regime=regime, activation_contract=operator,
+                             platform="gfx1201", include_experimental=True)
+        if importlib.util.find_spec("torch") is not None:
+            assert tool.expected_pairs(family, regime, kind, operator,
+                                       compiled=False, platform="gfx1201") == pairs
+        return pairs
+
     base_kwargs = dict(
         phases_by_rank={"prefill": [rec_prefill], "decode": [rec_decode]},
         identities=[{"rank": 0, "world_size": 1, "node": "celestia", "device": "cuda:0",
@@ -290,8 +301,7 @@ def test_validate_census_observations_honors_declared_activation_contract():
         mode="resident", platform="gfx1201", runtime_image=image, execution_mode="eager",
         compiled=False, cells=[],
         contract_for={"TESSERA_FP8": t1},
-        expected=lambda fam, reg, kind, op: tool.expected_pairs(
-            fam, reg, kind, op, compiled=False, platform="gfx1201"),
+        expected=expected,
         symbol_for={"TESSERA_FP8": "torch._scaled_mm"},
         symbol_base=lambda s: s.split(":")[0] if "::" not in s else s,
         families_by_route={"TESSERA_FP8": "TESSERA_E4M3_K1"},
@@ -306,7 +316,6 @@ def test_validate_census_observations_honors_declared_activation_contract():
         **{**base_kwargs, "phases_by_rank": {"prefill": [rec_prefill], "decode": [wrong_decode]}}
     )
     assert any(f"contract={t1!r} != {t2!r}" in p for p in bad["problems"]), bad["problems"]
-
 
     wrong_decode[DENSE] = dict(rec_decode[DENSE], symbol="tessera::rdna_regdirect_dense_e4m3",
                                decoder="native_rdna_regdirect_dense_e4m3")
