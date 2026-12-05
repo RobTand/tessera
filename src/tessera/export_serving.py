@@ -142,6 +142,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -175,7 +176,7 @@ from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, encode_linear_planes, encode_linears_planes, served_recipe)
-from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
+from tessera.fused import pack_fused, parse_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung,
@@ -199,6 +200,7 @@ from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
+from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, unique_json_pairs  # noqa: E402
 from tessera.resident_pricing import pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
@@ -1722,12 +1724,137 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     if native_library is None:
         raise ValueError("native WINDOW residency requires its selected library")
     from tessera.resident_pricing import lut_stack_resident_bytes
-    from tessera.routed_fused import library_mma8
+    from tessera.routed_fused import library_mma8, routed_table_plan
     from tessera.window_geometry import TILE_ROWS
 
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
     return lut_stack_resident_bytes(family, experts, cuts, class_count=len(classes), tile_rows=TILE_ROWS,
-                                    table_element_bytes=1 if library_mma8(native_library) else 2, backend=backend)
+                                    table_element_bytes=1 if library_mma8(native_library) else 2,
+                                    table_plan=routed_table_plan, backend=backend)
+
+
+def reprice_routed_tables(manifest: dict, read_wire) -> dict:
+    """A copy of ``manifest`` with each routed stack priced by its held tables.
+
+    A manifest written before tessera#2560 charges one decode table per expert
+    and projection, and the runtime now holds equal tables once.  This reads
+    each role's written wire (``read_wire(name) -> bytes``), keys it by
+    ``served_table_sha256`` and prices the stack as the exporter does now:
+    each routed module's ``resident_bytes_resident_mode``, the totals and each
+    rank's ``routed_moe_resident_mode_bytes``, and moves each repriced
+    module's ``shared_candidate_resident_pricing`` private price by the same
+    amount.  Only a CUDA manifest is repriced: the accountant is the one its
+    declared ``target_platform`` selects, and the RDNA accountant does not
+    read table digests.  It does not write the file: a bound manifest's
+    identity is its bytes, so the caller decides.
+    """
+    from tessera.expert_classes import normalize_expert_classes, validate_gate_up_schedule
+    from tessera.resident_pricing import routed_table_keys
+    from tessera.serving.scheme import parse_compact_tessera_expert_blob
+
+    target = manifest.get("target_platform")
+    backend = _pricing_backend(target)
+    if backend != "cuda":
+        raise ValueError(f"target_platform {target!r} prices routed stacks with the {backend} accountant, "
+                         "which this CUDA held-table repricer does not change")
+    out = copy.deepcopy(manifest)
+    prices, moved = [], {}
+    for name, record in out["modules"].items():
+        if record.get("structure") != STRUCTURE_ROUTED_MOE:
+            continue
+        if not record["roles"]:
+            raise ValueError(f"{name}: a routed module with no roles has no wires to price")
+        wire_strides = record.get("wire_stride")
+        if (not isinstance(wire_strides, dict) or set(wire_strides) != set(MOE_GROUPS)
+                or any(type(wire_strides[g]) is not int or wire_strides[g] <= 0 for g in MOE_GROUPS)):
+            raise ValueError(f"{name}: missing or invalid wire_stride {wire_strides!r}")
+        grid = grid_for(record["grid"])
+        if family_for(grid) != record["family"]:
+            raise ValueError(f"{name}: manifest grid {record['grid']!r} belongs to family "
+                             f"{family_for(grid)!r}, not {record['family']!r}")
+        classes = normalize_expert_classes(record["expert_classes"], record["experts"])
+        if record["family"] in (FP8, BF16):
+            w13_cols = (int(record["hidden_size"]) if "hidden_size" in record
+                        else next((int(r["cols"]) for r in record["roles"] if r["group"] == "w13"), None))
+            if w13_cols is None:
+                raise ValueError(f"{name}: missing w13 hidden_size for gate/up schedule validation")
+            for cls in classes:
+                if served_recipe(grid, int(cls["q256"]["w13"][0]), STRUCTURE_ROUTED_MOE).body.name == "WINDOW":
+                    validate_gate_up_schedule(
+                        *cls["q256"]["w13"], w13_cols,
+                        target=f"{name} class {cls['start']}:{cls['end']}")
+        class_of = {e: cls for cls in classes for e in range(cls["start"], cls["end"])}
+        layouts = []
+        for role in record["roles"]:
+            projection, group = role["role"], role["group"]
+            expected_group = next((g for g, ps in MOE_GROUP_PROJECTIONS.items() if projection in ps), None)
+            if expected_group is None or group != expected_group:
+                raise ValueError(f"{name} {role['wire']}: role {projection!r} belongs to group "
+                                 f"{expected_group!r}, not {group!r}")
+            if role.get("family", record["family"]) != record["family"] or role.get("grid", record["grid"]) != record["grid"]:
+                raise ValueError(f"{name} {role['wire']}: role family/grid disagrees with manifest module "
+                                 f"({record['family']}, {record['grid']})")
+            if "hidden_size" in record and "intermediate_size" in record:
+                want_shape = ((int(record["intermediate_size"]), int(record["hidden_size"])) if group == "w13"
+                              else (int(record["hidden_size"]), int(record["intermediate_size"])))
+                if (int(role["rows"]), int(role["cols"])) != want_shape:
+                    raise ValueError(f"{name} {role['wire']}: role shape {(int(role['rows']), int(role['cols']))} "
+                                     f"disagrees with manifest {group} geometry {want_shape}")
+            storage_expert = role["storage_expert"]
+            if type(storage_expert) is not int or not 0 <= storage_expert < record["experts"]:
+                raise ValueError(f"{name} {role['wire']}: storage_expert {storage_expert!r} is outside "
+                                 f"0..{record['experts'] - 1}")
+            expected_q256 = int(class_of[storage_expert]["q256"][group][MOE_GROUP_PROJECTIONS[group].index(projection)])
+            if int(role["q256"]) != expected_q256:
+                raise ValueError(f"{name} {role['wire']}: role q256={role['q256']} disagrees with "
+                                 f"expert_classes q256={expected_q256}")
+            recipe = served_recipe(grid, int(role["q256"]), STRUCTURE_ROUTED_MOE)
+            declared_role = {
+                "family": record["family"], "grid": record["grid"],
+                "body": recipe.body.name, "plane": recipe.scale_plane.name,
+                "columns": int(role["cols"]), "roles": [(projection, int(role["rows"]))],
+                "role_q256": [int(role["q256"])], "wire_stride": wire_strides[group],
+            }
+            # The serving reader's full check: stride, framing, role name, rows, columns, grid, body, plane, rung, span.
+            ((_, wire),) = parse_compact_tessera_expert_blob(
+                read_wire(role["wire"]), declared_role, f"{name} {role['wire']}", device="cpu")
+            meta = wire.metadata
+            if meta.has_diagonals or meta.rotation or meta.release_positions:
+                raise ValueError(f"{name} {role['wire']}: routed WINDOW wires cannot carry post-decode transforms")
+            layouts.append({"expert": storage_expert, "group": group, "projection": projection,
+                            "rows": int(meta.rows), "cols": int(meta.columns),
+                            "rates": tuple(int(r) for r in meta.rates),
+                            "window_bits": int(meta.manifest.window_bits), "table_sha256": served_table_sha256(meta)})
+        routed_table_keys(layouts, record["experts"])   # every projection and expert, exactly once
+        price = functools.partial(
+            routed_stack_resident_bytes, record["family"], record["experts"], layouts,
+            expert_classes=record["expert_classes"], native_library=record["native_library"],
+            activation_contract=record["activation_contract"], backend=backend)
+        old = record["resident_bytes_resident_mode"]
+        record["resident_bytes_resident_mode"] = sum(price())
+        moved[name] = record["resident_bytes_resident_mode"] - old
+        prices.append(price)
+    totals = out["totals"]
+    out["totals"] = {**totals, **summarize_modules(out["modules"], totals["passthrough_bytes"],
+                                                     totals["checkpoint_bytes"])}
+    fit = totals["per_rank"]
+    for row in fit["ranks"]:
+        row["items"]["routed_moe_resident_mode_bytes"] = sum(
+            sum(price(tp_size=fit["tp_size"], tp_rank=row["rank"])) for price in prices)
+        row["total_bytes"] = sum(row["items"].values())
+    pricing = out.get("shared_candidate_resident_pricing")
+    if pricing is not None:
+        from tessera.shared_candidate import validate_pricing
+
+        validate_pricing(pricing)
+        missing = sorted(name for name in moved if name not in pricing["private_resident_bytes"])
+        if missing:
+            raise ValueError(f"shared_candidate_resident_pricing is missing repriced routed module(s) {missing}")
+        for name, delta in moved.items():
+            pricing["private_resident_bytes"][name] += delta
+            pricing["resident_bytes"] += delta
+        validate_pricing(pricing)
+    return out
 
 
 def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
@@ -1738,6 +1865,10 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     Both modes retain run pairs, descriptors and per-part run offsets.
     T1 also retains three FP32 ratios per expert and two static input scales per stack.
     """
+    from tessera.resident_pricing import held_table_bytes
+    from tessera.routed_fused import routed_table_plan
+
+    layouts = list(layouts)
     units_total, parts, refused, fused_total = 0, set(), False, 0
     schedules = {}
     for layout in layouts:
@@ -1761,7 +1892,8 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     if refused:
         raise SystemExit("the fused E2M1 stack has unequal expert schedules or gate/up strides")
     stack_total = len(parts) * routed_window_part_resident_bytes(experts)
-    return units_total, stack_total + fused_total + 2 * static_input_scale_bytes(NVFP4, activation_contract)
+    codes = held_table_bytes(layouts, experts, element_bytes=1, table_plan=routed_table_plan)
+    return units_total, stack_total + codes + fused_total + 2 * static_input_scale_bytes(NVFP4, activation_contract)
 
 
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None,
@@ -3999,7 +4131,8 @@ def _main(resources):
                             "rows": int(unit_manifest.geometry.rows),
                             "cols": int(unit_manifest.geometry.columns),
                             "rates": tuple(int(r) for r in unit_manifest.rates),
-                            "window_bits": int(unit_manifest.window_bits)}
+                            "window_bits": int(unit_manifest.window_bits),
+                            "table_sha256": served_table_sha256(parse_unit_metadata(exported.blob))}
                         if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
                                 raise SystemExit(

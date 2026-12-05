@@ -401,10 +401,12 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
                             activation_contract: str | None = None) -> int:
     """Price native launch tables beside one projection bundle.
 
-    FP8 and BF16: what ``FusedRoutedWindowMoE.resident_bytes`` publishes per
-    expert projection, the selected composed table
-    (:func:`routed_fused_table_bytes` at ``table_element_bytes``), the run
-    pair and the block descriptors (``routed_fused.projection_tables``).
+    FP8 and BF16: one composed table (:func:`routed_fused_table_bytes` at
+    ``table_element_bytes``), the run pair and the block descriptors
+    (``routed_fused.projection_tables``).  The table makes it an upper bound:
+    the runtime holds equal tables once, and the exporter prices them by
+    ``resident_pricing.held_table_bytes`` (tessera#2560).  ``residency_plan``,
+    which has no wire digests, reads this bound.
     ``cols`` is the rank-local column count, which sets the descriptor count.
     E2M1 uses the bundle code table directly. It adds a run pair, one
     descriptor per 64 columns and, for static activation, one FP32 ratio.

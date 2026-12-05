@@ -96,14 +96,15 @@ def test_metadata_and_native_aliases_are_charged_once(monkeypatch):
     # runs, offsets, permutations, codes, and native tables do not survive.
     experts, rows, cols = 4, 128, 128
     words = (2 * (16 * 3 * cols) + 2 * (16 * 4 * cols)) * 4
-    tables = experts * (1 << 14) * 2
+    # Gate, up and down serve one zero table: one [1, 2^14] bf16 tensor (tessera#2560).
+    table = (1 << 14) * 2
     scales = experts * rows * 4
     init = experts * cols * 4
     has_init = experts * 4
     pairs = experts * 8 * 4
     descriptors_bytes = experts * (cols // 32) * 12 * 4
     counters = 2 * 2 * 4
-    assert owner.resident_bytes() == 3 * (words + tables + scales + init + has_init + pairs + descriptors_bytes) + counters
+    assert owner.resident_bytes() == 3 * (words + scales + init + has_init + pairs + descriptors_bytes) + table + counters
     names = dict(owner.named_tensors())
     assert names["routed_classes.counters"] is adapter.counters
     assert adapter.counters.numel() == 4

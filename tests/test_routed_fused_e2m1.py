@@ -133,7 +133,7 @@ def extension_boundary(monkeypatch):
     fields = dict(BM=rf.BM, BM_T2=fe.BM_T2, BN=fe.BN, HALF_ROWS=fe.HALF_ROWS, BK=fe.BK,
                   RATE_MIN=rf.RATE_MIN, RATE_MAX=rf.RATE_MAX, SLOT_WORDS_MAX=rf.SLOT_WORDS_MAX,
                   WORD_STAGES=fe.WORD_STAGES, DESC_WORDS=fe.DESC_WORDS, WINDOW_BITS=rf.WINDOW_BITS,
-                  SMEM_FIXED_GATE_UP=fe.SMEM_FIXED[0], SMEM_FIXED_DOWN=fe.SMEM_FIXED[2],
+                  SMEM_FIXED_GATE_UP=fe.SMEM_FIXED[0], SMEM_FIXED_DOWN=fe.SMEM_FIXED[2], SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT,
                   FAMILY_FP8=False, FAMILY_MMA8=False, FAMILY_FP4=True, A_PREFETCH=0)
     compiled = SimpleNamespace(**fields)
     builds, loads = [], []
@@ -1130,15 +1130,15 @@ def test_shared_memory_opt_in_follows_the_device(tmp_path):
 int device = 0, calls[2] = {};
 namespace c10::cuda { int current_device() { return device; } int device_count() { return 2; } }
 using cudaStream_t = int;
-struct Params { int slot_words, rows_x, dense_sb_group; };
+struct Params { int slot_words, rows_x, dense_sb_group, gate_up_shared; };
 constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 0;
 template <auto...> void routed_fused_kernel() {}
 template <auto...> void routed_fused_fp4_kernel() {}
 int cudaFuncSetAttribute(void(*)(), int, int) { ++calls[device]; return 0; }
 #define C10_CUDA_CHECK(call) (void)(call)
 #define C10_CUDA_KERNEL_LAUNCH_CHECK()
-int launch_smem_bytes(int, int, int, bool) { return 65536; }
-int smem_bytes(int, int) { return 65536; }
+int launch_smem_bytes(int, int, int, bool, bool = false) { return 65536; }
+int smem_bytes(int, int, bool = false) { return 65536; }
 """ + ceil_blocks + "\n" + launchers + r"""
 int main() {
     for (int d : {0, 1, 0, 1}) {
@@ -1158,3 +1158,47 @@ int main() {
                    input=program, text=True, check=True)
     calls = subprocess.check_output([str(binary)], text=True)
     assert calls == "4 4", f"expected all four kernels to opt in once on each device, got {calls}"
+
+
+# ----------------------------------------------------------------------------- held code tables (tessera#2560)
+
+@gpu
+@pytest.mark.parametrize("layout,rows", [("shared", (1, 1, 1)), ("per_expert_up", (1, E, 1)),
+                                         ("gate_up", (E, E, E)), ("natural", None)])
+def test_held_code_tables_serve_the_bits_of_distinct_tables(layout, rows, monkeypatch):
+    """The held code tables (one ``[1, 2^L]`` row, gate and up one tensor)
+    give the bits of the same tables passed as three distinct ``[E, 2^L]``
+    copies, in all three modes (the forward is modes 0 and 2, ``gate_up`` is
+    mode 1), compared as int16 so a signed zero counts.  The held owner
+    launches first, so a shared launch opts its specialization in before the
+    distinct one (8e08af566)."""
+    (gate, up, down), _ = _stack(512)
+    if layout != "natural":
+        row = gate.codes_all[0]
+        shifts = {"shared": ((0,) * E,) * 3, "per_expert_up": ((0,) * E, tuple(range(E)), (0,) * E),
+                  "gate_up": (tuple(range(E)), tuple(range(E)), tuple(range(7, 7 + E)))}[layout]
+        gate, up, down = (_replace(b, codes_all=torch.stack([torch.roll(row, k) for k in s]).contiguous())
+                          for b, s in zip((gate, up, down), shifts))
+    held = fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=1.0, gs2=1.0)
+    if rows is not None:
+        assert tuple(int(b.codes_all.shape[0]) for b in (held.gate, held.up, held.down)) == rows
+    ids, rw = _routing(61)
+    x = _x(ids.size(0), H, "random", 62)
+    first = (held(x, ids, rw), held.gate_up(x, ids, rw))
+    monkeypatch.setattr(fe, "shared_tables", lambda tables, experts: tuple(t.expand(experts, -1).clone() for t in tables))
+    distinct = fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=1.0, gs2=1.0)
+    assert all(b.codes_all.shape[0] == E for b in (distinct.gate, distinct.up, distinct.down))
+    for got, want in zip(first, (distinct(x, ids, rw), distinct.gate_up(x, ids, rw))):
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+@gpu
+def test_codes_aliased_with_another_shape_are_refused():
+    """The host reads gate/up sharing from tensor identity; one storage seen
+    at two shapes is refused by name rather than read as shared."""
+    held = _moe(512)
+    whole = held.gate.codes_all.expand(E, -1).contiguous()
+    bad = _replace(held, gate=_replace(held.gate, codes_all=whole), up=_replace(held.up, codes_all=whole[:1]))
+    ids, rw = _routing(63)
+    with pytest.raises(RuntimeError, match="codes1 shares codes0's storage with another shape"):
+        bad.gate_up(_x(ids.size(0), H, "random", 64), ids, rw)

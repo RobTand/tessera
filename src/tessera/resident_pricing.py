@@ -365,7 +365,8 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
             raise ValueError("invalid paired LUT window layout")
         padded = -(-(rows // 2) // tile) * tile
         words = padded * sum(rates) // 8
-        return (words + (1 << bits) + rows * cols // 32 + 16 + 4
+        # The 2^bits code table is the stack's (held_table_bytes, tessera#2560).
+        return (words + rows * cols // 32 + 16 + 4
                 + len(set(rates)) * 16 + cols * 8 + 16)
     padded = -(-rows // tile) * tile
     words = padded * sum(rates) // 8
@@ -386,22 +387,76 @@ ROUTED_FUSED_BLOCK_COLS = 32
 ROUTED_FUSED_BDESC_INTS = 12
 
 
-def lut_launch_bytes(window_bits, cols, table_element_bytes, backend):
+def _lut_descriptor_bytes(cols) -> int:
+    """The run pair and block descriptors of one projection."""
     cols = int(cols)
     if cols <= 0 or cols % ROUTED_FUSED_BLOCK_COLS:
         raise ValueError(f"the fused routed lane reads whole {ROUTED_FUSED_BLOCK_COLS}-column "
                          f"blocks; {cols} columns are not")
-    return (routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes, backend=backend)
-            + 4 * ROUTED_FUSED_RUN_PAIR_INTS
-            + 4 * ROUTED_FUSED_BDESC_INTS * (cols // ROUTED_FUSED_BLOCK_COLS))
+    return 4 * ROUTED_FUSED_RUN_PAIR_INTS + 4 * ROUTED_FUSED_BDESC_INTS * (cols // ROUTED_FUSED_BLOCK_COLS)
 
 
-def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows, table_element_bytes, backend="cuda"):
-    """Price the rank-local projections, inverse expert map and class counters."""
+def lut_launch_bytes(window_bits, cols, table_element_bytes, backend):
+    return (_lut_descriptor_bytes(cols)
+            + routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes, backend=backend))
+
+
+ROUTED_LUT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+
+
+def routed_table_keys(layouts, experts: int) -> list[tuple]:
+    """``keys[p][e]``: the ``table_sha256`` of projection ``p`` (gate, up,
+    down) of expert ``e``.  Every projection and every expert ``0 ..
+    experts - 1`` appears exactly once; anything else is refused by name."""
+    keys: dict = {projection: {} for projection in ROUTED_LUT_PROJECTIONS}
+    for part in layouts:
+        try:
+            projection, expert, key = part["projection"], _exact_int(part["expert"], "expert"), part["table_sha256"]
+        except KeyError as exc:
+            raise ValueError(f"a routed LUT layout needs its projection, expert and table_sha256 ({exc})") from None
+        if projection not in keys:
+            raise ValueError(f"routed LUT projection {projection!r} is not one of {ROUTED_LUT_PROJECTIONS}")
+        if not 0 <= expert < experts:
+            raise ValueError(f"{projection} expert {expert} is outside 0..{experts - 1}")
+        if expert in keys[projection]:
+            raise ValueError(f"{projection} expert {expert} is priced twice")
+        keys[projection][expert] = key
+    for projection, row in keys.items():
+        missing = sorted(set(range(experts)) - row.keys())
+        if missing:
+            raise ValueError(f"{projection} has no table key for expert(s) {missing}")
+    return [tuple(row[e] for e in range(experts)) for row in keys.values()]
+
+
+def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backend="cuda") -> int:
+    """The bytes of the routed decode tables a stack holds: each table the
+    runtime's ``table_plan`` (``routed_fused.routed_table_plan``) keeps, over
+    each layout's ``table_sha256`` (tessera#2560).  ``element_bytes`` is 2
+    for the 16-bit LUT libraries and 1 for the E4M3 instruction and E2M1."""
+    table = routed_fused_table_bytes(NATIVE_WINDOW_BITS, element_bytes=element_bytes, backend=backend)
+    plan = table_plan(routed_table_keys(layouts, _exact_int(experts, "experts")))
+    return table * sum(rows for p, (rows, owner) in enumerate(plan) if owner == p)
+
+
+def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows, table_element_bytes, table_plan,
+                             backend="cuda"):
+    """Price the rank-local projections, their held tables, inverse expert map and class counters.
+
+    ``table_plan`` is the runtime's rule (``routed_fused.routed_table_plan``,
+    passed down so this module stays a leaf) applied to each layout's
+    ``table_sha256``: a table every expert of a projection shares is one row,
+    and projections with equal tables share one allocation (tessera#2560).
+    """
     require_resident_pricing_backend(backend)
-    units = tables = 0
+    layouts = list(layouts)
+    experts = _exact_int(experts, "experts")
+    units = launch = 0
     for part in layouts:
         units += routed_window_unit_resident_bytes(family, part["rows"], part["cols"], part["rates"],
                                                    window_bits=part["window_bits"], tile_rows=tile_rows, backend=backend)
-        tables += lut_launch_bytes(part["window_bits"], part["cols"], table_element_bytes, backend)
-    return units, (tables + 4 * experts + 8 * class_count if units else 0)
+        launch += _lut_descriptor_bytes(part["cols"])
+    if not units:
+        return 0, 0
+    tables = held_table_bytes(layouts, experts, element_bytes=table_element_bytes, table_plan=table_plan,
+                              backend=backend)
+    return units, tables + launch + 4 * experts + 8 * class_count

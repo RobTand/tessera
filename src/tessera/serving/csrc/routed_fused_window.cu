@@ -320,13 +320,18 @@ constexpr int BM_WIDE = 128;
 constexpr int A_RING_STAGES = MMA8_A_RING ? WORD_STAGES : 0;
 __host__ __device__ constexpr int a_region_bytes(int bmt) { return (STAGES + A_RING_STAGES) * bmt * BK * ELEM_BYTES; }
 static_assert(a_region_bytes(BM) == (STAGES + A_RING_STAGES) * A_STAGE_BYTES, "the 64-route layout is the published one");
+// THE SECOND TABLE (tessera#2560).  The first table is at offset 0.  The
+// gate/up launch's up table comes after the word stages, where its offset is
+// a constant of the instantiation.  When gate and up read one table (the host
+// passes the same tensor twice), the launch omits it and needs TABLE_BYTES
+// less (``launch_smem_bytes(..., shared)``).  The word stages are sized at the
+// two-table figure either way, so sharing changes no pipeline depth.
 template <int MODE, int BMT = BM, bool PAIRED = false> struct Layout {
     static constexpr int MICROS = PAIRED ? 2 : 1;
-    static constexpr int TABLES = (MODE == 2) ? 1 : 2;
     static constexpr int PROJ = (MODE == 2) ? 1 : 2;             // projections per item
     static constexpr int DRING_STAGE = PROJ * BDESC_INTS;        // int32 per ring slot
     static constexpr int OFF_TABLES = 0;
-    static constexpr int OFF_B = OFF_TABLES + TABLES * TABLE_BYTES;
+    static constexpr int OFF_B = OFF_TABLES + TABLE_BYTES;
     static constexpr int OFF_A = OFF_B + STAGES * MICROS * B_STAGE_BYTES;
     static constexpr int OFF_WSCALE = OFF_A + MICROS * a_region_bytes(BMT);
     static constexpr int OFF_DESC = OFF_WSCALE + WSCALE_FLOATS * 4;
@@ -334,15 +339,20 @@ template <int MODE, int BMT = BM, bool PAIRED = false> struct Layout {
     static constexpr int OFF_DRING = OFF_CLAIM + 16;
     // The staged stream history (PREV_STAGED; empty on the 16-bit libraries).
     static constexpr int OFF_PREV = OFF_DRING + DRING_STAGES * DRING_STAGE * 4;
-    // 91,600 (two tables) / 58,640 (one); 47,312 / 30,736 on the E4M3 instruction
+    // 58,832 / 58,640; 30,928 / 30,736 on the E4M3 instruction
     static constexpr int OFF_W = OFF_PREV + (PAIRED ? STAGES * MICROS * PREV_STAGE_INTS * 4 : PREV_REGION_BYTES);
     static_assert(OFF_W % 16 == 0, "the word stages take 16-byte copies");
     static_assert(OFF_DRING % 16 == 0, "the descriptor ring takes 16-byte copies");
 };
 constexpr int SLOT_WORDS_MAX = 2 * RATE_MAX;                    // the RATE_MAX slot: 28 (value), 16 (E4M3)
 __host__ __device__ constexpr int w_stage_ints(int slot_words) { return 2 * BK * slot_words; }
+// The fixed part with every table the launch can hold: 91,600 (gate/up) /
+// 58,640 (down); 47,312 / 30,736 on the E4M3 instruction.
+__host__ __device__ constexpr int smem_fixed(int mode) {
+    return mode == 2 ? Layout<2>::OFF_W : Layout<0>::OFF_W + TABLE_BYTES;
+}
 __host__ __device__ constexpr int smem_bytes_ws(int mode, int slot_words, int word_stages) {
-    return (mode == 2 ? Layout<2>::OFF_W : Layout<0>::OFF_W) + word_stages * w_stage_ints(slot_words) * 4;
+    return smem_fixed(mode) + word_stages * w_stage_ints(slot_words) * 4;
 }
 // The per-block dynamic shared memory sm_121 (GB10, the contract's target)
 // lets a kernel opt in to.  It bounds which pairs are INSTANTIATED, and at how
@@ -386,14 +396,17 @@ __host__ __device__ constexpr int pair_slot_words(int r_lo, bool two) {
 }
 // The dynamic shared memory a launch at ``slot_words``-word slots and
 // ``bmt``-route superblocks takes.
-__host__ __device__ constexpr int launch_smem_bytes(int mode, int slot_words, int bmt = BM, bool paired = false) {
+// ``shared``: gate and up read one table, so the second table is omitted.
+__host__ __device__ constexpr int launch_smem_bytes(int mode, int slot_words, int bmt = BM, bool paired = false,
+                                                    bool shared = false) {
+    const int second = (mode != 2 && shared) ? TABLE_BYTES : 0;
     if (paired) {
         // Paired is admitted only at the R4/BMT128 geometry. Keep the reserved
         // descriptor ring; only word/history and decoded stage multiplicity move.
-        return (mode == 2 ? Layout<2, BM_WIDE, true>::OFF_W : Layout<0, BM_WIDE, true>::OFF_W)
-             + STAGES * 2 * w_stage_ints(slot_words) * 4;
+        return (mode == 2 ? Layout<2, BM_WIDE, true>::OFF_W : Layout<0, BM_WIDE, true>::OFF_W + TABLE_BYTES)
+             + STAGES * 2 * w_stage_ints(slot_words) * 4 - second;
     }
-    return smem_bytes_at(mode, slot_words, bmt);
+    return smem_bytes_at(mode, slot_words, bmt) - second;
 }
 // Runtime shape rule shared by the entry's live-device guard and dispatch.
 // Three paired quanta per item are REQUIRED: wscale is read in the epilogue
@@ -825,7 +838,7 @@ struct Params {
     const float* a_scale;          // [rows_x] fp32 (fp8) or nullptr
     const int32_t* words0;         // [E, words_stride] gate (mode 0/1) or down (mode 2)
     const int32_t* words1;         // [E, words_stride] up (mode 0/1) or nullptr
-    const void* table0;            // [E, 16384] TabT (16-bit, or E4M3 bytes on FAMILY_MMA8)
+    const void* table0;            // [1 or E, 16384] TabT (16-bit, or E4M3 bytes on FAMILY_MMA8)
     const void* table1;
     const int32_t* init0;          // [E, K]
     const int32_t* init1;
@@ -868,6 +881,12 @@ struct Params {
     int32_t* tile_sem;             // MULTI && SPLIT && fixup: [n_blocks * superblocks] arrivals
     DenseRoles roles;              // MULTI: the module's roles (N = the module's total rows)
     unsigned long long* executed;
+    // ---- appended (tessera#2560): the routed tables' expert strides, in
+    // entries (0: one [1, 16384] table every expert reads; TABLE_ENTRIES: one
+    // row per expert), and whether gate and up read one table (MODE 0/1).
+    long table_stride0;
+    long table_stride1;
+    int gate_up_shared;
 };
 
 __device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo, float weight,
@@ -925,6 +944,11 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
     static_assert(launch_smem_bytes(MODE, pair_slot_words(RL, TWO), BMT, PAIRED) <= SM121_SMEM_OPTIN,
                   "the pair fits the target's block at this width");
     using L = Layout<MODE, BMT, PAIRED>;
+    // The up table's offset in entries: the end of the word stages (Layout).
+    constexpr int T1_OFF = (launch_smem_bytes(MODE, pair_slot_words(RL, TWO), BMT, PAIRED) - TABLE_BYTES) / ELEM_BYTES;
+    static_assert(MODE == 2 || T1_OFF * ELEM_BYTES == L::OFF_W + (PAIRED ? STAGES * 2 : word_stages(MODE, pair_slot_words(RL, TWO)))
+                  * w_stage_ints(pair_slot_words(RL, TWO)) * 4, "the up table starts where the word stages end");
+    static_assert(T1_OFF * ELEM_BYTES % 16 == 0, "the up table takes 16-byte copies");
     constexpr int PREFETCH_DISTANCE = FAMILY_MMA8 ? A_PREFETCH
         : (!FAMILY_FP8 && !FAMILY_FP4 ? VALUE_A_PREFETCH : 0);
     // The activation ring (MMA8_A_RING): the routed two-run launches.
@@ -1065,19 +1089,24 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 }
                 wsc[slot * BN + c] = v;
             }
-            // Reload the tables when this CTA changes expert or dense role.
+            // Load each table on this CTA's first item.  Reload a table when
+            // the CTA changes dense role, or changes expert and that table has
+            // one row per expert; a table every expert reads stays loaded.
             // A grouped multi-role launch visits each role once per superblock group.
             // All producers passed the barrier after their last lookup. Consumers never read the tables.
-            if (e != last_e) {
+            {
                 constexpr int PER16 = 16 / ELEM_BYTES;   // table entries per 16-byte copy
-                const TabT* t0 = MULTI ? static_cast<const TabT*>(role_pick(p.roles.table, e))
-                                       : static_cast<const TabT*>(p.table0) + (long)e * TABLE_ENTRIES;
-                for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
-                    cp_async16(tab + i * PER16, t0 + i * PER16);
-                if (MODE != 2) {
-                    const TabT* t1 = static_cast<const TabT*>(p.table1) + (long)e * TABLE_ENTRIES;
+                const bool moved = e != last_e;
+                if (last_e < 0 || (moved && (MULTI || p.table_stride0 != 0))) {
+                    const TabT* t0 = MULTI ? static_cast<const TabT*>(role_pick(p.roles.table, e))
+                                           : static_cast<const TabT*>(p.table0) + e * p.table_stride0;
                     for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
-                        cp_async16(tab + TABLE_ENTRIES + i * PER16, t1 + i * PER16);
+                        cp_async16(tab + i * PER16, t0 + i * PER16);
+                }
+                if (MODE != 2 && !p.gate_up_shared && (last_e < 0 || (moved && p.table_stride1 != 0))) {
+                    const TabT* t1 = static_cast<const TabT*>(p.table1) + e * p.table_stride1;
+                    for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
+                        cp_async16(tab + T1_OFF + i * PER16, t1 + i * PER16);
                 }
                 last_e = e;
             }
@@ -1517,7 +1546,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                             pv[h] = prev_cur[h];
                     }
                     const TabT* T0 = tab;
-                    const TabT* T1 = tab + ((MODE == 2) ? 0 : TABLE_ENTRIES);
+                    const TabT* T1 = tab + ((MODE == 2 || p.gate_up_shared) ? 0 : T1_OFF);
                     uint32_t packed[2][4];
                     if constexpr (!TWO) {
                         decode_two<FP8, RL, RL>(Wc, pv, j, T0, T1, packed);
@@ -2187,8 +2216,11 @@ void launch_variant(const Params& p, int grid, cudaStream_t stream) {
             return;
         }
     }
-    const int smem = launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED);
-    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED>>(smem);
+    // One specialization serves shared and distinct gate/up tables, and the
+    // attribute is set once per device: opt in at the two-table size.
+    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED>>(
+        launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED));
+    const int smem = launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED, p.gate_up_shared);
     routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED><<<grid, THREADS, smem, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -2477,6 +2509,14 @@ const float* f32_ptr(const torch::Tensor& t) { return t.data_ptr<float>(); }
 // (the E4M3 byte) on the E4M3 instruction.
 constexpr c10::ScalarType TABLE_DTYPE = FAMILY_MMA8 ? torch::kUInt8 : torch::kInt16;
 constexpr const char* TABLE_DTYPE_NAME = FAMILY_MMA8 ? "uint8" : "int16";
+#if !TESSERA_ROUTED_FUSED_FP4
+// A routed decode table: one row every expert reads, or one row per expert.
+void check_table(const torch::Tensor& table, int64_t E, const char* name) {
+    TORCH_CHECK(table.dim() == 2 && (table.size(0) == 1 || table.size(0) == E) && table.size(1) == TABLE_ENTRIES
+                && table.scalar_type() == TABLE_DTYPE && table.is_contiguous(),
+                name, " must be ", TABLE_DTYPE_NAME, " [1 or E, 16384]");
+}
+#endif
 // The host checks each run and descriptor table before its vector loads.
 // The kernel checks the run pair for each expert. The Python owner checks the stack.
 void check_run_tables(const torch::Tensor& runs, const torch::Tensor& bdesc, int64_t E, int64_t K,
@@ -2571,11 +2611,12 @@ __host__ __device__ constexpr int slot_stride(int sw) { return sw + SLOT_PAD; }
 __host__ __device__ constexpr int group_ints(int sw) { return 16 * slot_stride(sw) + GROUP_PAD; }
 __host__ __device__ constexpr int w_stage_ints(int sw) { return 2 * (BK / 16) * group_ints(sw); }
 
+// The up code table follows the word stages, as in the LUT families'
+// ``Layout``; a launch whose gate and up read one table omits it.
 template <int MODE> struct Layout {
-    static constexpr int TABLES = (MODE == 2) ? 1 : 2;
-    static constexpr int PROJ = TABLES;
+    static constexpr int PROJ = (MODE == 2) ? 1 : 2;
     static constexpr int OFF_TABLES = 0;
-    static constexpr int OFF_B = OFF_TABLES + TABLES * TABLE_BYTES;
+    static constexpr int OFF_B = OFF_TABLES + TABLE_BYTES;
     static constexpr int OFF_SFB = OFF_B + STAGES * B_STAGE;
     static constexpr int OFF_A = OFF_SFB + STAGES * SFB_STAGE;
     static constexpr int OFF_DESC = OFF_A + A_SLOTS * A_SLOT;
@@ -2583,12 +2624,17 @@ template <int MODE> struct Layout {
     static constexpr int OFF_DRING = OFF_CLAIM + 16;
     static constexpr int DRING_STAGE = PROJ * DESC_WORDS;         // int32 per ring slot
     static constexpr int OFF_PLANE = OFF_DRING + DRING_STAGES * DRING_STAGE * 4;
-    static constexpr int OFF_W = OFF_PLANE + WSTAGES * PLANE_STAGE;  // 62,160 (two tables) / 45,712 (one)
+    static constexpr int OFF_W = OFF_PLANE + WSTAGES * PLANE_STAGE;  // 45,776 (gate/up) / 45,712 (down)
     static_assert(OFF_A % 16 == 0 && OFF_DRING % 16 == 0 && OFF_PLANE % 16 == 0 && OFF_W % 16 == 0,
                   "the staged regions take 16-byte copies");
 };
-__host__ __device__ constexpr int smem_bytes(int mode, int slot_words) {
-    return (mode == 2 ? Layout<2>::OFF_W : Layout<0>::OFF_W) + WSTAGES * w_stage_ints(slot_words) * 4;
+// The fixed part with every table: 62,160 (gate/up) / 45,712 (down).
+__host__ __device__ constexpr int smem_fixed(int mode) {
+    return mode == 2 ? Layout<2>::OFF_W : Layout<0>::OFF_W + TABLE_BYTES;
+}
+// ``shared``: gate and up read one code table, so the second is omitted.
+__host__ __device__ constexpr int smem_bytes(int mode, int slot_words, bool shared = false) {
+    return smem_fixed(mode) + WSTAGES * w_stage_ints(slot_words) * 4 - (mode != 2 && shared ? TABLE_BYTES : 0);
 }
 // Every pair of rates 1..8 fits sm_121's block at three word stages
 // (93,648 B for gate/up at the 16-word slot of rates 7 and 8).
@@ -2806,6 +2852,12 @@ struct Params {
     int rows_x;                    // DENSE: M
     int k_split;                   // DENSE: S
     float* partial;                // DENSE && SPLIT: fp32 [S, M, N]
+    // ---- appended (tessera#2560): the code tables' expert strides in bytes
+    // (0: one [1, 16384] table every expert reads), and whether gate and up
+    // read one table (MODE 0/1).
+    long codes_stride0;
+    long codes_stride1;
+    int gate_up_shared;
 };
 
 __device__ __forceinline__ int input_row(int pos, int flat, const Params& p) {
@@ -2836,6 +2888,10 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
     constexpr int SS = slot_stride(SW);
     constexpr int GI = group_ints(SW);
     constexpr int W_STAGE = w_stage_ints(SW);
+    // The up code table's byte offset: the end of the word stages (Layout).
+    constexpr int T1_OFF = L::OFF_W + WSTAGES * W_STAGE * 4;
+    static_assert(MODE == 2 || T1_OFF + TABLE_BYTES == smem_bytes(MODE, SW), "the up table ends the layout");
+    static_assert(T1_OFF % 16 == 0, "the up table takes 16-byte copies");
     constexpr int WROWS = BM / 2;                  // rows per consumer warp row
     constexpr int MI = WROWS / 16;
     extern __shared__ __align__(128) uint8_t smem[];
@@ -2926,15 +2982,19 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 desc[slot * 8 + 6] = nkc;
                 desc[slot * 8 + 7] = ks;
             }
-            // The expert's code table(s), 16 KB each, unless shared memory holds them.
-            if (e != last_e) {
-                const uint8_t* t0 = p.codes0 + (long)e * TABLE_BYTES;
-                for (int i = tid; i < TABLE_BYTES / 16; i += PRODUCER_THREADS)
-                    cp_async16(smem + L::OFF_TABLES + 16 * i, t0 + 16 * i);
-                if (MODE != 2) {
-                    const uint8_t* t1 = p.codes1 + (long)e * TABLE_BYTES;
+            // Each code table, 16 KB: on the CTA's first item, and on an
+            // expert change when that table has one row per expert.
+            {
+                const bool moved = e != last_e;
+                if (last_e < 0 || (moved && p.codes_stride0 != 0)) {
+                    const uint8_t* t0 = p.codes0 + e * p.codes_stride0;
                     for (int i = tid; i < TABLE_BYTES / 16; i += PRODUCER_THREADS)
-                        cp_async16(smem + L::OFF_TABLES + TABLE_BYTES + 16 * i, t1 + 16 * i);
+                        cp_async16(smem + L::OFF_TABLES + 16 * i, t0 + 16 * i);
+                }
+                if (MODE != 2 && !p.gate_up_shared && (last_e < 0 || (moved && p.codes_stride1 != 0))) {
+                    const uint8_t* t1 = p.codes1 + e * p.codes_stride1;
+                    for (int i = tid; i < TABLE_BYTES / 16; i += PRODUCER_THREADS)
+                        cp_async16(smem + T1_OFF + 16 * i, t1 + 16 * i);
                 }
                 last_e = e;
             }
@@ -3173,8 +3233,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                     SF[brow_of(4 * s2 + 3) * 4 + kg] = (uint8_t)lut_byte(lut, (pn >> 8) & 15u);
                 };
                 auto decode_chunk = [&](int kc, int stage, uint32_t m16) {
-                    if (MODE != 2 && dh)
-                        decode(std::integral_constant<int, TABLE_BYTES>{}, kc, stage, m16);
+                    if (MODE != 2 && dh && !p.gate_up_shared)
+                        decode(std::integral_constant<int, T1_OFF - L::OFF_TABLES>{}, kc, stage, m16);
                     else
                         decode(std::integral_constant<int, 0>{}, kc, stage, m16);
                 };
@@ -3479,10 +3539,11 @@ __global__ void dense_reduce_t2(Params p) {
 
 template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>
 void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms = false) {
-    const int smem = smem_bytes(MODE, p.slot_words);
+    const int smem = smem_bytes(MODE, p.slot_words, p.gate_up_shared);
     auto submit = [&](auto terms) {
         constexpr bool t2 = decltype(terms)::value;
-        opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>>(smem);
+        // Opt in at the two-table size, as the LUT launcher does.
+        opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>>(smem_bytes(MODE, p.slot_words));
         routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2><<<grid, THREADS, smem, stream>>>(p);
     };
     if (two_terms) submit(std::true_type{}); else submit(std::false_type{});
@@ -3522,10 +3583,10 @@ void check_projection(const torch::Tensor& words, const torch::Tensor& codes, co
                       int64_t E, int64_t K, int64_t N, int64_t tile_words, const char* name) {
     check_words(words, name, N, TILE_WROWS, tile_words);
     TORCH_CHECK(words.size(0) == E, name, ": words must be [E, W]");
-    TORCH_CHECK(codes.is_cuda() && codes.dim() == 2 && codes.size(0) == E && codes.size(1) == TABLE_BYTES
-                && codes.scalar_type() == torch::kUInt8 && codes.is_contiguous()
+    TORCH_CHECK(codes.is_cuda() && codes.dim() == 2 && (codes.size(0) == 1 || codes.size(0) == E)
+                && codes.size(1) == TABLE_BYTES && codes.scalar_type() == torch::kUInt8 && codes.is_contiguous()
                 && reinterpret_cast<uintptr_t>(codes.data_ptr()) % 16 == 0,
-                name, ": codes must be a 16-byte aligned uint8 [E, ", TABLE_BYTES, "]");
+                name, ": codes must be a 16-byte aligned uint8 [1 or E, ", TABLE_BYTES, "]");
     TORCH_CHECK(init.dim() == 2 && init.size(0) == E && init.size(1) == K && init.scalar_type() == torch::kInt32
                 && init.is_contiguous(), name, ": init must be int32 [E, K]");
     TORCH_CHECK(has_init.numel() == E && has_init.is_contiguous() && has_init.scalar_type() == torch::kInt32,
@@ -3870,9 +3931,7 @@ void routed_fused_forward(
     check_wire(K, tile_words, slot_words, ROUTED_RATE_MAX);
     check_words(words0, "words0", N, TILE_ROWS, tile_words);
     TORCH_CHECK(words0.size(0) == E, "words0 must be int32 [E, W]");
-    TORCH_CHECK(table0.dim() == 2 && table0.size(0) == E && table0.size(1) == TABLE_ENTRIES
-                && table0.scalar_type() == TABLE_DTYPE && table0.is_contiguous(),
-                "table0 must be ", TABLE_DTYPE_NAME, " [E, 16384]");
+    check_table(table0, E, "table0");
     TORCH_CHECK(init0.dim() == 2 && init0.size(0) == E && init0.size(1) == K
                 && init0.scalar_type() == torch::kInt32 && init0.is_contiguous(), "init0 must be int32 [E, K]");
     TORCH_CHECK(has_init0.numel() == E && has_init0.is_contiguous() && has_init0.scalar_type() == torch::kInt32,
@@ -3882,8 +3941,9 @@ void routed_fused_forward(
         check_words(words1, "words1", N, TILE_ROWS, tile_words);
         TORCH_CHECK(words1.sizes() == words0.sizes(),
                     "words1 must match words0");
-        TORCH_CHECK(table1.sizes() == table0.sizes() && table1.scalar_type() == TABLE_DTYPE && table1.is_contiguous(),
-                    "table1 must match table0");
+        check_table(table1, E, "table1");
+        TORCH_CHECK(table1.data_ptr() != table0.data_ptr() || table1.sizes() == table0.sizes(),
+                    "table1 shares table0's storage with another shape");
         TORCH_CHECK(init1.sizes() == init0.sizes() && init1.scalar_type() == torch::kInt32 && init1.is_contiguous(),
                     "init1 must match init0");
         TORCH_CHECK(has_init1.numel() == E && has_init1.is_contiguous() && has_init1.scalar_type() == torch::kInt32,
@@ -3911,6 +3971,9 @@ void routed_fused_forward(
     p.words1 = two ? i32_ptr(words1) : nullptr;
     p.table0 = table0.data_ptr();
     p.table1 = two ? table1.data_ptr() : nullptr;
+    p.table_stride0 = table0.size(0) == 1 ? 0 : TABLE_ENTRIES;
+    p.table_stride1 = two && table1.size(0) != 1 ? TABLE_ENTRIES : 0;
+    p.gate_up_shared = two && table1.data_ptr() == table0.data_ptr();
     p.init0 = i32_ptr(init0);
     p.init1 = two ? i32_ptr(init1) : nullptr;
     p.has_init0 = i32_ptr(has_init0);
@@ -4267,7 +4330,10 @@ void routed_fused_forward_fp4(
         fp4::check_projection(words1, codes1, init1, has_init1, plane1, lut1, ratio1, runs1, desc1, E, K, N, tile_words, "projection 1");
         TORCH_CHECK(words1.sizes() == words0.sizes() && plane1.sizes() == plane0.sizes(),
                     "gate and up must carry one word and plane layout");
+        TORCH_CHECK(codes1.data_ptr() != codes0.data_ptr() || codes1.sizes() == codes0.sizes(),
+                    "codes1 shares codes0's storage with another shape");
     }
+    const bool shared = two && codes1.data_ptr() == codes0.data_ptr();
     const int64_t blocks = two ? N / fp4::HALF_ROWS : N / fp4::BN;
     check_routing(mode, hi, offsets, flat_sorted, rw_sorted, item_off, counter, out, E, N, top_k,
                   a_row_mode, blocks, grid);
@@ -4290,6 +4356,9 @@ void routed_fused_forward_fp4(
     p.words1 = two ? i32_ptr(words1) : nullptr;
     p.codes0 = codes0.data_ptr<uint8_t>();
     p.codes1 = two ? codes1.data_ptr<uint8_t>() : nullptr;
+    p.codes_stride0 = codes0.size(0) == 1 ? 0 : fp4::TABLE_BYTES;
+    p.codes_stride1 = two && codes1.size(0) != 1 ? fp4::TABLE_BYTES : 0;
+    p.gate_up_shared = shared;
     p.init0 = i32_ptr(init0);
     p.init1 = two ? i32_ptr(init1) : nullptr;
     p.has_init0 = i32_ptr(has_init0);
@@ -4578,20 +4647,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("MMA8_GATE_UP_B_PREFETCH") = MMA8_GATE_UP_B_PREFETCH;
     m.attr("MMA8_A_RING") = MMA8_A_RING;
     m.attr("GATE_UP_RATE_MAX") = gate_up_rate_max();
-    m.attr("SMEM_FIXED_GATE_UP") = Layout<0>::OFF_W;
-    m.attr("SMEM_FIXED_DOWN") = Layout<2>::OFF_W;
+    m.attr("SMEM_FIXED_GATE_UP") = smem_fixed(0);
+    m.attr("SMEM_FIXED_DOWN") = smem_fixed(2);
+    m.attr("SHARED_TABLE_LAYOUT") = 1;   // routed_fused.SHARED_TABLE_LAYOUT (tessera#2560)
     m.attr("BM_WIDE") = BM_WIDE;
     m.attr("HAS_WIDE_GATE_UP") = has_width(FAMILY_FP8, FAMILY_MMA8, 0, BM_WIDE);
     m.attr("HAS_WIDE_DOWN") = has_width(FAMILY_FP8, FAMILY_MMA8, 2, BM_WIDE);
     m.attr("A_REGION_BYTES_WIDE") = a_region_bytes(BM_WIDE);
     m.attr("PAIRED_K32_BUILD") = PAIRED_K32_BUILD;
     m.def("paired_k32_scope", &paired_k32_scope);
-    m.def("launch_smem_bytes", [](int64_t mode, int64_t slot_words, int64_t bm, bool paired) {
+    m.def("launch_smem_bytes", [](int64_t mode, int64_t slot_words, int64_t bm, bool paired, bool shared) {
               TORCH_CHECK(!paired || (FAMILY_MMA8 && (mode == 0 || mode == 2) && slot_words == 8 && bm == BM_WIDE),
                           "paired shared memory requires E4M3 MMA, mode0/2, R4 slot8, BMT128");
-              return (int64_t)launch_smem_bytes((int)mode, (int)slot_words, (int)bm, paired); },
+              return (int64_t)launch_smem_bytes((int)mode, (int)slot_words, (int)bm, paired, shared); },
           pybind11::arg("mode"), pybind11::arg("slot_words"), pybind11::arg("bm"), pybind11::arg("paired") = false,
-          "dynamic shared memory for the original or paired launch at the declared geometry");
+          pybind11::arg("shared") = false,
+          "dynamic shared memory for the original or paired launch at the declared geometry; shared: gate and up read one table");
     m.attr("BDESC_INTS") = BDESC_INTS;
     m.attr("WINDOW_BITS") = WINDOW_BITS;
     m.def("smem_bytes", [](int64_t mode, int64_t slot_words) { return (int64_t)smem_bytes((int)mode, (int)slot_words); },
@@ -4624,11 +4695,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("WORD_STAGES") = fp4::WSTAGES;
     m.attr("DESC_WORDS") = fp4::DESC_WORDS;
     m.attr("WINDOW_BITS") = WINDOW_BITS;
-    m.attr("SMEM_FIXED_GATE_UP") = fp4::Layout<0>::OFF_W;
-    m.attr("SMEM_FIXED_DOWN") = fp4::Layout<2>::OFF_W;
-    m.def("smem_bytes", [](int64_t mode, int64_t slot_words) {
-              return (int64_t)fp4::smem_bytes((int)mode, (int)slot_words); },
-          "dynamic shared memory the launch of ``mode`` needs at ``slot_words``-word slots");
+    m.attr("SMEM_FIXED_GATE_UP") = fp4::smem_fixed(0);
+    m.attr("SMEM_FIXED_DOWN") = fp4::smem_fixed(2);
+    m.attr("SHARED_TABLE_LAYOUT") = 1;   // routed_fused.SHARED_TABLE_LAYOUT (tessera#2560)
+    m.def("smem_bytes", [](int64_t mode, int64_t slot_words, bool shared) {
+              return (int64_t)fp4::smem_bytes((int)mode, (int)slot_words, shared); },
+          pybind11::arg("mode"), pybind11::arg("slot_words"), pybind11::arg("shared") = false,
+          "dynamic shared memory the launch of ``mode`` needs at ``slot_words``-word slots; shared: gate and up read one table");
     m.def("launch_decodes", [](int64_t mode, int64_t r_lo, bool two) {
               return fp4::launch_decodes((int)mode, (int)r_lo, two); },
           "whether the launch of ``mode`` instantiates the run pair (r_lo; two: a second run at r_lo + 1)");

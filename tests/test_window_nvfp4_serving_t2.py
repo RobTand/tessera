@@ -106,9 +106,14 @@ def test_t2_routed_serving_bytes_and_replay(monkeypatch):
     _register_runtime_fp4_op()
     install_moe_protocol(monkeypatch)
     wires, scheme, _ = _stack()
-    layouts = [dict(rows=INTER, cols=HIDDEN, rates=[7] * HIDDEN, window_bits=14,
-                    projection=part, group="w2" if part == "down_proj" else "w13")
-               for _ in range(EXPERTS) for part in PARTS]
+    from tessera.compact_prep import parse_compact_expert
+    from tessera.unit_codec import served_table_sha256
+
+    layouts = [dict(rows=INTER, cols=HIDDEN, rates=[7] * HIDDEN, window_bits=14, expert=expert,
+                    projection=part, group="w2" if part == "down_proj" else "w13",
+                    table_sha256=served_table_sha256(
+                        parse_compact_expert(wires[expert, shard], device="cpu")[0].metadata))
+               for expert in range(EXPERTS) for shard, part in zip(SHARDS, PARTS)]
     measured, weight_tables = [], []
     for operator in (route.ACTIVATION_CONTRACT, NVFP4_T2):
         t2 = operator == NVFP4_T2
