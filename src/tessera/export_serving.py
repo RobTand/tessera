@@ -4323,9 +4323,8 @@ def _main(resources):
     # known demotion path explicit before the encode; this holds whatever is
     # actually about to be published to the plan, so no path -- present or
     # future -- can publish a config.json that does not implement it.  A
-    # partitioned export carries the full plan but emits only its owned
-    # layers; its validation belongs to merge_serving_parts, which already
-    # runs this call on the assembled whole.
+    # partitioned export carries the full plan and emits only its owned layers.
+    # Part validation checks the owned entries, and merge checks the full plan.
     if not args.partition:
         try:
             validate_explicit_plan(
