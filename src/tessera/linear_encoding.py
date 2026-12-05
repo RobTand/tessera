@@ -259,14 +259,16 @@ def _pipeline(prepare, finish, items):
     yield ``(item, result)`` in item order.
 
     At most ``workers`` prepared items are in flight at once, where
-    ``workers = min(len(os.sched_getaffinity(0)), len(items), _FRAMING_WORKERS)``.
+    ``workers = min(cpus, len(items), _FRAMING_WORKERS)``, ``cpus`` being
+    the process's CPU affinity (``os.cpu_count()`` where there is none).
     One worker or fewer runs inline.  A ``prepare`` failure is queued at its own
     item's slot rather than raised ahead of an earlier item that has not yet
     finished or been verified by the caller, so the first failing item in order
     always wins.
     """
     items = list(items)
-    workers = min(len(os.sched_getaffinity(0)), len(items), _FRAMING_WORKERS)
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    workers = min(cpus, len(items), _FRAMING_WORKERS)
     if workers <= 1:
         for item in items:
             yield item, finish(prepare(item))

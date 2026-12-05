@@ -18,7 +18,7 @@ from tessera.manifest import RotationState
 
 
 def _cpus(monkeypatch, count):
-    monkeypatch.setattr(linear_encoding.os, "sched_getaffinity", lambda _pid: set(range(count)))
+    monkeypatch.setattr(linear_encoding.os, "sched_getaffinity", lambda _pid: set(range(count)), raising=False)
 
 
 def test_units_run_off_the_calling_thread_and_come_back_in_order(monkeypatch):
@@ -185,3 +185,22 @@ def test_encode_linears_planes_stamps_on_calling_thread_under_fixture_build(monk
     for exported, _, _ in out:
         parsed = unit_codec.parse_unit_metadata(exported.blob)
         assert parsed.manifest.encoder_fixture_id is None
+
+
+def test_a_platform_without_sched_getaffinity_sizes_the_pool_by_cpu_count(monkeypatch):
+    """macOS has no ``os.sched_getaffinity``; the pool falls back to the CPU count."""
+    monkeypatch.delattr(linear_encoding.os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(linear_encoding.os, "cpu_count", lambda: 4)
+    me = threading.get_ident()
+    second_done = threading.Event()
+
+    def finish(item):
+        if item == 1:
+            assert second_done.wait(timeout=60), "item 2 never ran beside item 1"
+        elif item == 2:
+            second_done.set()
+        return item + 1, threading.get_ident()
+
+    results = list(_pipeline(lambda item: item, finish, [1, 2, 3]))
+    assert [(item, val) for item, (val, _) in results] == [(1, 2), (2, 3), (3, 4)]
+    assert all(ident != me for _, (_, ident) in results)

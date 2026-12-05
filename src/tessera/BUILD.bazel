@@ -269,6 +269,7 @@ ts_py_library(
         ":unit_codec",
         ":window_geometry",
         ":window_layout",
+        ":window_repack_cpu",
         ":wire",
     ],
 )
@@ -3162,6 +3163,17 @@ ts_py_library(
     name = "window_layout",
     srcs = [
         "window_layout.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "window_repack_cpu",
+    srcs = [
+        "window_repack_cpu.py",
     ],
     deps = [
         ":__init__",

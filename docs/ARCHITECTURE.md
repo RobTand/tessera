@@ -7603,7 +7603,16 @@ compact reader (`unit_artifact.parse_unit_metadata`) validates structure,
 digests, canonical padding, sub-byte slack, profile, rates, geometry, plane
 ranges and the shard record, and `compact_prep` repacks the rank-local planes
 from the packed bits -- no expanded parent, no `materialize_*` call.  The
-reference decoders stay in the tree and are the **test oracle**: the dense
+window BODY repack (`compact_prep._repack_window_compact`) has two executors of
+the documented tile-word layout: `kernel_wire.window_repack_stream_cuda` on
+CUDA (held against the bit-level oracle at `tests/test_compact_loader.py`'s
+rates) and, on `device="cpu"`, the torch-free NumPy
+`window_repack_cpu.repack_window_stream_cpu` (tessera#2567, held against an
+independent bit-level oracle across rates 1..14 in
+`tests/test_window_repack_cpu.py`), so `prepare_window_compact` and
+`prepare_window_lut_compact` run on any CPU host with torch and NumPy without
+importing `triton` or `vllm`.  The reference decoders stay in the tree and are the
+**test oracle**: the dense
 lane's equivalence (decoded codes/scales, both families, M tails, TP cuts
 with history, actual wires) is held by PB-run tests
 (`tests/test_window_gemm.py`, `tests/test_compact_loader.py`,
