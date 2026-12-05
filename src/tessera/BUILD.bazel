@@ -570,6 +570,11 @@ filegroup(
 )
 
 filegroup(
+    name = "files/csrc",
+    srcs = glob(["csrc/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+filegroup(
     name = "files/serving",
     srcs = glob(["serving/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
@@ -978,6 +983,9 @@ ts_py_library(
     name = "lut_fused",
     srcs = [
         "lut_fused.py",
+    ],
+    data = [
+        "csrc/lut_fused.cu",
     ],
     deps = [
         ":__init__",
