@@ -7763,6 +7763,7 @@ ts_py_library(
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
+        "//src/tessera:shared_candidate",
         "//src/tessera:unit_codec",
         "//src/tessera:window_gemm_grouped",
         "//src/tessera:window_geometry",

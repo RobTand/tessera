@@ -1737,7 +1737,7 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
                                     table_plan=routed_table_plan, backend=backend)
 
 
-def reprice_routed_tables(manifest: dict, read_wire, *, backend: str = "cuda") -> dict:
+def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     """A copy of ``manifest`` with each routed stack priced by its held tables.
 
     A manifest written before tessera#2560 charges one decode table per expert
@@ -1745,14 +1745,23 @@ def reprice_routed_tables(manifest: dict, read_wire, *, backend: str = "cuda") -
     each role's written wire (``read_wire(name) -> bytes``), keys it by
     ``served_table_sha256`` and prices the stack as the exporter does now:
     each routed module's ``resident_bytes_resident_mode``, the totals and each
-    rank's ``routed_moe_resident_mode_bytes``.  It does not write the file: a
-    bound manifest's identity is its bytes, so the caller decides.
+    rank's ``routed_moe_resident_mode_bytes``, and moves each repriced
+    module's ``shared_candidate_resident_pricing`` private price by the same
+    amount.  Only a CUDA manifest is repriced: the accountant is the one its
+    declared ``target_platform`` selects, and the RDNA accountant does not
+    read table digests.  It does not write the file: a bound manifest's
+    identity is its bytes, so the caller decides.
     """
     from tessera.resident_pricing import routed_table_keys
     from tessera.serving.scheme import _declared_members
 
+    target = manifest.get("target_platform")
+    backend = _pricing_backend(target)
+    if backend != "cuda":
+        raise ValueError(f"target_platform {target!r} prices routed stacks with the {backend} accountant, "
+                         "which this CUDA held-table repricer does not change")
     out = copy.deepcopy(manifest)
-    prices = []
+    prices, moved = [], {}
     for name, record in out["modules"].items():
         if record.get("structure") != STRUCTURE_ROUTED_MOE:
             continue
@@ -1776,7 +1785,9 @@ def reprice_routed_tables(manifest: dict, read_wire, *, backend: str = "cuda") -
             routed_stack_resident_bytes, record["family"], record["experts"], layouts,
             expert_classes=record["expert_classes"], native_library=record["native_library"],
             activation_contract=record["activation_contract"], backend=backend)
+        old = record["resident_bytes_resident_mode"]
         record["resident_bytes_resident_mode"] = sum(price())
+        moved[name] = record["resident_bytes_resident_mode"] - old
         prices.append(price)
     totals = out["totals"]
     out["totals"] = {**totals, **summarize_modules(out["modules"], totals["passthrough_bytes"],
@@ -1786,6 +1797,15 @@ def reprice_routed_tables(manifest: dict, read_wire, *, backend: str = "cuda") -
         row["items"]["routed_moe_resident_mode_bytes"] = sum(
             sum(price(tp_size=fit["tp_size"], tp_rank=row["rank"])) for price in prices)
         row["total_bytes"] = sum(row["items"].values())
+    pricing = out.get("shared_candidate_resident_pricing")
+    if pricing is not None:
+        from tessera.shared_candidate import validate_pricing
+
+        for name, delta in moved.items():
+            if name in pricing["private_resident_bytes"]:
+                pricing["private_resident_bytes"][name] += delta
+                pricing["resident_bytes"] += delta
+        validate_pricing(pricing)
     return out
 
 

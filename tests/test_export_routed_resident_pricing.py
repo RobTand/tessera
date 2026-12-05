@@ -699,3 +699,48 @@ def test_the_repricer_reads_each_role_as_the_serving_reader_does(exported):
     empty["modules"][STACK]["roles"] = []
     with pytest.raises(ValueError, match="no roles has no wires to price"):
         export.reprice_routed_tables(empty, wires.__getitem__)
+
+
+def _stale(manifest, extra):
+    """``manifest`` as written before tessera#2560: ``extra`` more routed bytes."""
+    import copy
+
+    stale = copy.deepcopy(manifest)
+    record = stale["modules"][STACK]
+    record["resident_bytes_resident_mode"] += extra
+    stale["totals"]["resident_mode_bytes"] += extra
+    stale["totals"]["by_family"][record["family"]]["resident_mode_bytes"] += extra
+    for row in stale["totals"]["per_rank"]["ranks"]:
+        row["items"]["routed_moe_resident_mode_bytes"] += extra
+        row["total_bytes"] += extra
+    pricing = stale.get("shared_candidate_resident_pricing")
+    if pricing is not None:
+        pricing["private_resident_bytes"][STACK] += extra
+        pricing["resident_bytes"] += extra
+    return stale
+
+
+def test_the_repricer_prices_by_the_declared_platform_and_moves_shared_candidate_prices(exported):
+    """A manifest declaring an RDNA target is refused by name (its routed
+    stacks are the RDNA accountant's), and a repriced module's private price
+    in ``shared_candidate_resident_pricing`` moves with it, so the block's
+    private plus shared composition still adds up."""
+    import copy
+
+    from tessera import shared_candidate as sc
+
+    manifest, wires, _tensors = exported
+    rdna = dict(manifest, target_platform="gfx1201")
+    with pytest.raises(ValueError, match="target_platform 'gfx1201' prices routed stacks with the gfx1201"):
+        export.reprice_routed_tables(rdna, wires.__getitem__)
+    components = [{"name": name, "shape": [4 if i == 0 else 2, 8], "dtype": "int64", "layout": "contiguous",
+                   "bytes": (4 if i == 0 else 2) * 8 * 8} for i, name in enumerate(sc.COMPONENT_NAMES)]
+    private = manifest["modules"][STACK]["resident_bytes_resident_mode"]
+    priced = copy.deepcopy(manifest)
+    priced["shared_candidate_resident_pricing"] = sc.validate_pricing({
+        "schema": sc.PRICING_SCHEMA, "scope": "per_process_rank_device",
+        "private_resident_bytes": {STACK: private},
+        "groups": [{"group_id": "a" * 64, "members": [STACK], "components": components}],
+        "resident_bytes": private + sum(c["bytes"] for c in components)})
+    assert export.reprice_routed_tables(priced, wires.__getitem__) == priced
+    assert export.reprice_routed_tables(_stale(priced, 12345), wires.__getitem__) == priced

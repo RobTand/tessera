@@ -569,6 +569,7 @@ ts_py_library(
         ":serving/scheme",
         ":serving_parts",
         ":serving_plan",
+        ":shared_candidate",
         ":slicing",
         ":source_digest_cache",
         ":source_profiles",
