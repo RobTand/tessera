@@ -156,7 +156,8 @@ def _fixture(experts, projections):
     palette = torch.tensor([.5, 1., 1.5, 2.]).to(torch.float8_e4m3fn).view(torch.uint8)
     table = palette[torch.randint(4, (1 << WINDOW,), generator=rng)]
     w = decode_rdna_fragment(wire, table).view(torch.float8_e4m3fn).float()
-    sw = .5 + torch.rand(experts, projections, ROWS, generator=rng)
+    # Dots lie in [256, 2048]. Row scales near 2**-10 keep most SwiGLU inputs inside LIMIT.
+    sw = (.5 + torch.rand(experts, projections, ROWS, generator=rng)) / 1024
     return wire, table, sw, w
 
 
@@ -177,6 +178,19 @@ def _expected(dots, scales, sw, weight, projections):
     gate = scaled[:, 0].bfloat16().float().cuda().clamp(max=LIMIT)
     up = scaled[:, 1].bfloat16().float().cuda().clamp(-LIMIT, LIMIT)
     return ((gate / (1 + (-gate).exp())) * up).bfloat16().cpu()
+
+
+@pytest.mark.parametrize("projections", [1, 2])
+def test_exact_fixture_premises(projections):
+    """The device fixture's premises, checked on CPU: the stack takes per-expert rates, every
+    weight is positive, FP32 dots equal FP64 dots, and most SwiGLU inputs lie inside LIMIT."""
+    _, _, sw, w = _fixture(1, projections)
+    assert (w > 0).all()
+    x, sa = _activations(40, len(RATES), 47)
+    dot = torch.einsum("rk,pnk->rpn", x.float(), w[0])
+    assert torch.equal(dot, torch.einsum("rk,pnk->rpn", x.double(), w[0].double()).float())
+    scaled = dot * sa[:, None, None] * sw[0]
+    assert (scaled.abs() < LIMIT).float().mean() > .5 and scaled.unique().numel() > 100
 
 
 def _same(got, want):
