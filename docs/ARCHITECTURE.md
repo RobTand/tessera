@@ -9247,7 +9247,11 @@ Both export wrappers require `PART_BOUND_S` in 1..2700; zero refuses rather
 than disabling GNU timeout. Completion and verified skip call the source-aware
 `serving_parts.validate_serving_part`, reusing assembly's single
 `_prove_part_contents` owner for exact source ownership/stamped shards, complete
-index, actual tensor headers and output seals/shards. Missing sealed payloads
+index, actual tensor headers and output seals/shards. The same proof matches
+the model config to the source and the research MoE metadata to the sealed
+identity. It requires `quantization_config.format` and a list of strings in
+`quantization_config.ignore`. A part cannot ignore a target it declares.
+Assembly also checks for conflicts between parts. Missing sealed payloads
 retain the serial file-open refusal; extra/unindexed shards still refuse
 directory coverage before publication. Integer partition/batch
 carriers must agree across the top-level and sealed identity records.
