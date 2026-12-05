@@ -53,7 +53,7 @@ import dataclasses
 import os
 import re
 
-from .errors import KernelSourceError
+from .errors import GrammarError, KernelSourceError
 
 __all__ = [
     "WINDOW_GEMV_SOURCE",
@@ -152,3 +152,10 @@ SUPPORTED_RATES = _ROSTER.rates
 
 #: Window widths this build instantiates.
 WINDOW_BITS_SUPPORTED = _ROSTER.window_bits
+
+
+def require_gemv_window_bits(window_bits: int) -> None:
+    if int(window_bits) not in WINDOW_BITS_SUPPORTED:
+        raise GrammarError(
+            f"window_bits {window_bits}: this build instantiates {WINDOW_BITS_SUPPORTED}"
+        )

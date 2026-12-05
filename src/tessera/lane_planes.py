@@ -16,7 +16,7 @@ import torch
 from .alphabet import AnchorForest
 from .decode import _replay_tables_ready
 from .errors import GrammarError
-from .manifest import RotationState
+from .shard_geometry import require_no_post_decode_transforms
 from .trellis import ConvCode, SUBSET_COUNT
 from . import window_geometry
 
@@ -586,40 +586,6 @@ def _require_no_post_decode_transforms(unit) -> None:
         diagonals=unit.diagonals is not None,
         rotation=unit.rotation,
     )
-
-
-def require_no_post_decode_transforms(*, release_positions: int, diagonals: bool,
-                                      rotation) -> None:
-    """Refuse the three operations no GEMV on this lane applies.
-
-    A released position is overwritten from the RELEASE plane, diagonals are
-    a rank-1 factor outside the dot product and a rotation is a basis change
-    -- none of which any kernel here reads, on either body.  Accepting one
-    serves the transformed quantisation space as if it were
-    ``reconstruct_unit(unit) @ x``: a plausible, wrong answer with no error.
-
-    One rule, one home: the window branch stated these first and the TCQ
-    branch did not state them at all, which is how a span-2 unit with a
-    rotation packed and served silently.  The facts are named rather than
-    read off a unit so the compact preparer (``tessera.compact_prep``), which
-    holds verified bytes and no expanded unit, refuses exactly these bytes
-    with exactly these words.
-    """
-    if release_positions:
-        raise GrammarError(
-            "this unit has released positions, which overwrite decoded codes "
-            "from the RELEASE plane; the kernel lane reads no such plane"
-        )
-    if diagonals:
-        raise GrammarError(
-            "this unit carries diagonals; undoing them is a rank-1 factor "
-            "outside the GEMV, which the kernel lane does not apply"
-        )
-    if RotationState(rotation) is not RotationState.NONE:
-        raise GrammarError(
-            f"this unit is rotated ({RotationState(rotation).name}); undoing the "
-            "rotation is a basis change the kernel lane does not apply"
-        )
 
 
 def _require_no_completion_plane(unit, forest: AnchorForest) -> None:

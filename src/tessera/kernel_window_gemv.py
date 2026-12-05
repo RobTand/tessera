@@ -81,7 +81,7 @@ from . import window_geometry
 from .alphabet import require_hardware_byte_grid
 from .errors import GrammarError
 from .kernel_buffers import require_kernel_buffers
-from .kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED, WINDOW_GEMV_SOURCE
+from .kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED, WINDOW_GEMV_SOURCE, require_gemv_window_bits
 
 __all__ = [
     "WINDOW_GEMV_SOURCE",
@@ -998,13 +998,6 @@ def lane_refusal_for_parsed(parsed) -> "str | None":
     return "; ".join(refusals) + " -- this lane does not read the unit and the route's materialised path serves it"
 
 
-def _check_window_bits(window_bits: int) -> None:
-    if int(window_bits) not in WINDOW_BITS_SUPPORTED:
-        raise GrammarError(
-            f"window_bits {window_bits}: this build instantiates {WINDOW_BITS_SUPPORTED}"
-        )
-
-
 def prepare_from_parsed(parsed, *, plan: "Plan | None" = None, M: int = 1,
                         table_dtype: torch.dtype = torch.bfloat16) -> WindowGemvUnit:
     """A parsed E4M3 window unit over a CHANNEL plane -> the GEMV's unit.
@@ -1032,7 +1025,7 @@ def prepare_from_parsed(parsed, *, plan: "Plan | None" = None, M: int = 1,
     require_hardware_byte_grid(grid, purpose="the window GEMV")
     if unit.window_codes is None:
         raise GrammarError("a window body needs the unit's table")
-    _check_window_bits(unit.window_bits)
+    require_gemv_window_bits(unit.window_bits)
     if unit.scale_rows is None:
         raise GrammarError("a CHANNEL plane needs scale_rows")
     device = unit.body_bits.device

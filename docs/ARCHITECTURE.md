@@ -3153,8 +3153,19 @@ The fd4a15126 MTP draft shares the prepared target head object. The dense
 method must declare at least one resident tensor, and every declared tensor
 must be on the input embedding's device.
 
-The GLM producer still selects only explicit T8 heads. PrismaQuant's head
-allocation decision remains with the owner of #750. The T16 and T4 head tests
+The exporter accepts an explicit T8, T16, or T4 plan for a censused untied
+head. PrismaQuant's head allocation decision remains with the owner of #750.
+The exporter, part validator and assembler check head geometry against the family's reader rules.
+The base T16 reader accepts any positive column count.
+Each required lane must also support the head's columns and the output rows on each rank.
+For a head with required lanes, one qualified dense cell must cover the rung.
+The cell's platform must support all required lanes for the head's activation contract.
+Partition validation and assembly map the source, target and emitted wire to their runtime owners.
+All three owners must agree. The manifest and config must name the canonical LM head target.
+Validation and assembly also reject tensor keys that map to the same runtime parameter.
+Both operations check each selected head with the compact reader, even when the part requires no lanes.
+The compact and reference readers check grid compatibility and RELEASE counts in the shared metadata parser.
+The T16 and T4 head tests
 check sampled-row logits on both TP2 ranks. T16 uses decoded weights as its
 reference. T4 uses the stock W4A4 product with vLLM's FP4 activation quantizer.
 Performance qualification requires the 77440 × 4096 TP2 rank shape, eager and graph replay,
@@ -3863,11 +3874,17 @@ that takes it. One validator owns the plan entry shape:
 `serving_parts.validate_explicit_plan` and `export_serving.project_expert_plan`
 route through `tessera.serving_plan.validate_serving_plan` (the probe's
 accepted-here/refused-there sidecar disagreement is gone). Plans may declare
-`"schema": "tessera.serving_plan.v1"` under a reserved top-level key,
-recorded as `plan_schema` in the manifest beside the published plan; the
-`prismaquant_*` annotation names are retired for a neutral
-`producer_annotations` object, copied through and never read. The exporter
-derives its code root instead of counting parents (installed-wheel
+`"schema": "tessera.serving_plan.v1"` at the top level. The validator
+accepts omission and rejects all other values, including `null`. The
+exporter records the declaration as `plan_schema` beside the published
+plan. For an explicit plan, the part manifest and sealed options must carry the same
+`plan_sha256` string of 64 lowercase hexadecimal digits or both omit the field.
+Legacy explicit-plan parts can declare `tessera.serving_plan.v1` in the manifest
+when the sealed options omit `plan_schema`. Without a plan, `plan_sha256` and
+`plan_schema` must be absent or `null` in both records.
+The `producer_annotations` object replaces the `prismaquant_*`
+annotation names. The exporter copies the object without reading it.
+The exporter derives its code root instead of counting parents (installed-wheel
 `export_identity` digests the package) and stamps the install's
 `direct_url.json` commit when git cannot, refusing instead of `unknown` when
 neither answers. `experiments/moe_plan_baseline.py` drives the real module,
@@ -5861,7 +5878,9 @@ older shard-split wire exports. Before creating its output it requires every
 partition exactly once, exact source-tensor ownership and coverage, identical
 source/config/tokenizer hashes, encoder source and behavior fixture hashes, full plan/options and
 dispatch-pinned runtime digest, and an index matching the hashed output files.
-It copies the containers unchanged under unique shard names, unions the schemes
+Partition validation and assembly require a nonempty `roles` list for each
+dense module and routed expert stack before they accept its wire outputs.
+Assembly copies the containers unchanged under unique shard names, unions the schemes
 and ignores, derives totals from the combined module records, and writes the
 final `config.json` last. Each assembled weight shard gains owner/group/other
 read bits so a root-squashed serving container can read it; no write or execute
@@ -5869,14 +5888,13 @@ bits are added. Default copy assembly leaves the private source-part modes and
 all payload bytes unchanged. The runtime digest here names what the dispatch was
 asked to run; PrismaBuild's campaign receipt supplies the execution evidence.
 
-Source coverage alone does not prove that a plan was fulfilled: an omitted
-expert stack can remain internally consistent BF16. Before publication the
-merger therefore reads the sealed `identity.options.plan` and requires every
-explicit quantized target to have its emitted roles at the requested grid and
-rung. Planned expert-stack names must equal both manifest and config stack
-sets, including each stack's complete expert/projection population and source
-projection coverage. Implicit dense defaults have no complete plan roster and
-are outside this additional check. `ts5_sidecar_check.py` repeats the same
+Part validation checks the owned entries in the sealed `identity.options.plan`
+against the emitted roles and config groups. It also compares any published
+`plan` with the sealed plan by JSON type and value. Assembly checks the full
+plan against the complete source inventory. Planned expert-stack names must
+match the manifest and config stack names. Each stack must cover every expert
+and every source projection. Implicit dense defaults have no complete plan
+roster. `ts5_sidecar_check.py` repeats the same
 validator before serving, using the merged `export_identity.options.plan` or
 an explicit `--plan-json` that must agree with it; its routed-MoE summary must
 name the same population too. Existing version-one parts remain readable and
@@ -8288,7 +8306,9 @@ the cutter, not in the exporter's comment. Both keys go into
 `tessera_config.json` (`export._write_config`) and into the loader-visible
 `quantization_config` (`tessera.export_serving`,
 `serving_parts.merge_serving_parts`), because those are two different configs
-and only the second is what vLLM hands the plugin.
+and only the second is what vLLM hands the plugin. Part validation and assembly
+require a Boolean `tp_agnostic` and a non-negative integer `schema_minor` when
+the keys are present. Assembly requires all parts to agree on these declarations.
 
 `TesseraConfig._require_a_cutter` now asks two questions, not one:
 `sharding.require_a_cutter` (does this **build** carry `slicing.slice_unit`?) and
@@ -8796,17 +8816,23 @@ loader agree by construction, and a requirement the contract grows is
 *refused* by any gate that has not learned it -- on the plan side too,
 which used to skip unknown fields. The block is read on both sides:
 
-- **Plan time.** `tessera.export_serving --require-lane LANE`
-  calls `scheme.refuse_unreachable_lane` at argument time, beside
-  `check_recipe`, for the default rung and every plan override. It needs no
-  shape -- reachability is a function of the rung alone (`grammar.rate_set`)
-  -- so it refuses before a unit is encoded and names the offending rates.
-  The decoration classes are decided from the plan's own statement: the
-  keyword defaults state the exporter's pinned plan (whole, undecorated
-  units on a scalar grid), and a caller planning a rotated, diagonal- or
-  release-carrying wire, or one to be sliced into shards, says so and is
-  refused by name. The flag is stamped into the manifest as
-  `requires_lanes`.
+- **Plan time.** `tessera.export_serving --require-lane LANE` checks each
+  selected recipe before encoding. The extension must back the family and
+  structure. For an LM head, a dispatch launch must also match the activation
+  contract and, if specified, the target platform. The wire check uses the
+  recipe's grid arity and per-code column rates. An explicit plan checks only
+  the recipes it uses. The manifest records the flag as `requires_lanes`.
+- **Part validation.** Validation and assembly require each part's
+  `requires_lanes` list to match the sealed `require_lane` option after
+  removal of duplicate names. Assembly writes that verified list.
+  Both check the parsed head wire against its declared scheme and dense reader.
+  They apply the reader's cut check to every rank at the recorded TP size.
+  They check the stored rates even when the required lane list is empty.
+  The fused CUDA readers require one run or two adjacent rate runs.
+  The Triton T8 and T16 readers accept every run that their compact repack supports.
+  The mandatory RDNA readers require a constant rate in each 16-column group.
+  The lane predicate uses the wire's actual rates, window width, body, scale
+  plane, grid arity, release overrides, diagonals, start state, and rotation.
 - **Serve time.** `tools/tessera_route_census.py --require-lane` (or the
   artifact's own `requires_lanes`) makes an arm in which the lane took zero
   modules in every phase a REFUSAL, and writes a `lane_engagement` block
@@ -9230,7 +9256,15 @@ Both export wrappers require `PART_BOUND_S` in 1..2700; zero refuses rather
 than disabling GNU timeout. Completion and verified skip call the source-aware
 `serving_parts.validate_serving_part`, reusing assembly's single
 `_prove_part_contents` owner for exact source ownership/stamped shards, complete
-index, actual tensor headers and output seals/shards. Missing sealed payloads
+index, actual tensor headers and output seals/shards. Both paths reject duplicate
+keys in the part manifest and in the part and source configs and indexes. The proof
+compares JSON values by type and value, including nested values. It matches the
+model config to the source and the research MoE metadata to the sealed identity.
+The direct exporter also rejects duplicate keys in the source config, source
+index, and input plan.
+It requires a nonblank string in `quantization_config.format` and a list of
+strings in `quantization_config.ignore`. A part cannot ignore a target it declares.
+Assembly also checks for conflicts between parts. Missing sealed payloads
 retain the serial file-open refusal; extra/unindexed shards still refuse
 directory coverage before publication. Integer partition/batch
 carriers must agree across the top-level and sealed identity records.
@@ -9239,13 +9273,15 @@ exporter's consumed identities before
 an exclusive atomic marker publication; validation/publication failure is
 nonzero even when the exporter returned zero. Reused source digests retain
 the existing cache's explicit proof receipt, never an empty-seal completion.
-The plan's raw SHA-256 is over the same single `read_bytes` snapshot parsed
-as UTF-8, preserving CRLF and every original byte, and is reused from the
-PlanSnapshot that drove the
-encode, published in the manifest and part identity options, and checked at
-completion. Equal parsed allocations with different raw bytes are different
-consumed snapshots: they cannot be restamped as the file the exporter read,
-and the existing exact part-identity comparison refuses their join.
+The exporter computes the raw plan SHA-256 from the same `read_bytes`
+snapshot it parses as UTF-8. It records the digest and schema declaration
+in the manifest and the part identity options. Part validation and assembly
+check those fields against the sealed values by JSON type and value. If an
+older part lacks a sealed schema, the manifest may omit it or declare the
+supported schema. Assembly requires agreement on the schema and shared
+identity across parts. Completion also checks the current digest, schema,
+and plan entries against the consumed values. Two plans with equal
+allocations and different bytes have different identities.
 
 The default unit-profile driver authenticates and records this receipt in its
 own process before source or CUDA access. Provisioning constrains environment
@@ -12406,14 +12442,50 @@ BF16 passthrough keeps every original tensor and bias unchanged.
 An explicit plan can select the router and vision Linear units without a default change.
 The selected vision qkv target keeps the stock prefix.
 
-For GLM (`Glm5NextForConditionalGeneration`), `quantizable(src, selected={"lm_head.weight"})` includes the independent output head and its checkpoint shape.
-A plan can select the E4M3 grid (`TESSERA_FP8`) and a supported dense rung for this tensor.
-The exporter refuses missing or true `tie_word_embeddings`, padded vocabularies, unsupported families or architectures (delegating family/padding checks to `head_route.require_head_geometry`), and does not let `--allow-unserveable` bypass head recipe validation.
-Because GLM's weight mapper requires the dot after `lm_head.`, the exporter writes `language_model.lm_head.wire_bytes` and declares the target `language_model.lm_head` in the runtime namespace in `config_groups`.
-Its manifest records the source name, shape, grid, rung, and container bytes, while MTP draft accounting still counts a planned head at its source precision size.
-When `--stock-twin` is requested with a quantized head, the exporter refuses before encoding because IMG-N has not attested `ParallelLMHead` stock quantization and bare `lm_head` has no dotted checkpoint path.
-Decoder `--layers` limits apply independently of this head selection.
+## Explicit output head selection
+
+The plan names the exact source weight of a `ParallelLMHead` from the construction receipt.
+The exporter maps the full weight key to the offered runtime owner.
+For a head, the exporter uses the offered class and prefix.
+For a decoder Linear or MoE module, it also checks the receipt's selected targets.
+For GLM and Qwen4, `lm_head.weight` maps to `language_model.lm_head.weight`.
+The exporter writes `language_model.lm_head.wire_bytes` and uses the runtime owner in `config_groups`.
+The manifest records the source name, shape, grid, rung, and container bytes.
+MTP draft accounting uses the source precision size.
+
+Export, part validation, and merge require explicit `tie_word_embeddings: false` and one shard for the selected source weight.
+All three reject other source keys that map to the selected head's parameters.
+This includes a source activation scale that maps to the same parameter as the T4 scale from the donor.
+The exporter and partition validator also reject GLM MTP draft weights that share the selected head.
+The partition validator uses `tensor` as the source key for each dense role and rejects a different `source_tensor`.
+At validation and merge, the sealed plan must select the emitted grid and rung under the head's exact source key.
+Part validation checks that every head selected by the sealed plan has its exact source key in the whole checkpoint.
+Each part must emit exactly one role for each selected head that it owns.
+The source key must map to the offered head's ".weight" parameter.
+Part validation and merge use the compact runtime reader to check the head scheme against the written container.
+They check the ordered roles, geometry, and byte counts against the manifest before creating the merge directory.
+For a T4 head with a static input scale, both read `trellis_input_global_scale` from its indexed shard.
+The tensor must have dtype `F32`, shape `[1]`, and a finite positive value equal to the numeric manifest `input_global_scale`.
+Export, part validation, and merge divide each role's wire weight global by the static input scale in FP32.
+The ratio must be finite and positive, as required by the static E2M1 loader.
+The manifest must declare a dense head. If it omits `structure`, validation uses `dense`.
+The head scheme must also match the sealed selection and manifest role for the grid, rung, family, and activation contract.
+Routed expert roles can use `source_tensor` to name the packed source tensor.
+The shared admission rule checks the source header against the config's vocabulary and hidden sizes.
+It checks that the planned or parsed wire has the full source shape and no vocabulary padding.
+It applies the reader's shape rules to the full hidden width and the rank-local rows at `fit_tp_size`.
+The rule checks the dense recipe, requested lanes, and runtime qualification before encoding or creating the merge directory.
+Admission requires a qualified dense cell for the head's family, rung, and activation contract.
+If you set `--target-platform`, the cell must match that platform.
+An `exact_image_only` cell qualifies a head only when `--partition-runtime-image` equals the cell's digest-pinned image reference.
+`--allow-unserveable` cannot override these checks for a head.
+Decoder `--layers` limits apply independently of the head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
+A T16 stock twin writes the decoded BF16 weight under the source key.
+The exporter refuses T8 and T4 stock twins for heads before encoding because IMG-N lacks stock quantization attestation.
+Issue #2448 tests producer admission, export, part validation, and merge on CPU. Live Qwen4 head qualification on GB10 is pending.
+
+## Direct weight consumers
 
 The direct consumer byte rule belongs to tessera.metadata.
 The DSA head tail uses its stock FP32 cache.
@@ -12447,7 +12519,6 @@ The shared expert uses the dense gate/up and down owners.
 Contract v80 records Qwen4 text-only construction at TP1 on GB10.
 Stock QSA merges the indexer into QKV (`vllm/models/qwen4_exp/nvidia/qsa.py:919-932`). E4M3 QKV with a BF16 indexer keeps separate owners in all ten indexed-attention layers.
 For receipts with explicit targets, the dense and routed construction checks require the exact runtime name.
-The GLM output head check maps the checkpoint key and checks the offered class and prefix pattern.
 All forty routed stacks use 256 experts. The packed source stores gate before up along the output axis.
 PLE replicates its key/value projection at layer 1.
 The v80 construction census loaded no weights and executed no forward pass.

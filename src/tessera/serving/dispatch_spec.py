@@ -10,6 +10,7 @@ from ..rdna_regdirect_launch import (
     RDNA_REGDIRECT_A4_MODULE_PREFIX, RDNA_REGDIRECT_BF16_MODULE_PREFIX,
     RDNA_REGDIRECT_E4M3_MODULE_PREFIX, RDNA_REGDIRECT_PAIRS, RDNA_ROUTED_A4_PAIR,
     RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
+    rdna_shape_reason,
 )
 from ..regdirect_launch import REGDIRECT_T2_PAIR
 from ..metadata import (
@@ -97,6 +98,23 @@ MOE_BUILDERS: dict[str, tuple[str, str]] = {
     TESSERA_BF16: ("tessera.serving.moe_route", "build_tessera_moe_method"),
 }
 
+
+# The fused WINDOW kernel reads 32 columns per K block and needs four blocks.
+# The dense epilogue stores up to four output rows at a time.
+FUSED_WINDOW_K_BLOCK = 32
+FUSED_WINDOW_MIN_COLUMNS = 4 * FUSED_WINDOW_K_BLOCK
+FUSED_DENSE_ROW_QUANTUM = 4
+
+
+def fused_dense_shape_reason(rows: int, columns: int) -> str | None:
+    if columns % FUSED_WINDOW_K_BLOCK or columns < FUSED_WINDOW_MIN_COLUMNS:
+        return (f"{columns} columns; the kernel needs a multiple of "
+                f"{FUSED_WINDOW_K_BLOCK} and at least {FUSED_WINDOW_MIN_COLUMNS}")
+    if rows % FUSED_DENSE_ROW_QUANTUM:
+        return f"{rows} rows; the dense identity needs a multiple of {FUSED_DENSE_ROW_QUANTUM}"
+    return None
+
+
 def e2m1_shape_reason(rows: int, columns: int, *, structure: str = STRUCTURE_DENSE,
                        projection: "str | None" = None) -> "str | None":
     """Metadata-only native FP4 shape rule, shared by writer and reader."""
@@ -113,6 +131,13 @@ def e2m1_shape_reason(rows: int, columns: int, *, structure: str = STRUCTURE_DEN
         return f"no native E2M1 geometry for structure {structure!r}, projection {projection!r}"
     if rows <= 0 or rows % multiple:
         return f"{rows} rows; the native E2M1 {projection or structure} launch needs a positive multiple of {multiple}"
+    return None
+
+
+def mainloop_column_reason(family: str, columns: int) -> str | None:
+    multiple = ROUTES[family]["columns_multiple"]
+    if columns % multiple:
+        return f"the {family} mainloop needs K % {multiple} == 0, got {columns}"
     return None
 
 
@@ -340,6 +365,19 @@ DENSE_WINDOW_FP8_T2 = (FUSED_WINDOW_DENSE_T2_SYMBOL, _DECODER_NATIVE_FUSED_WINDO
 DENSE_WINDOW_FP8_E4M3MMA_T2 = (FUSED_WINDOW_DENSE_T2_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA_T2)
 DENSE_WINDOW_NVFP4_T2 = ("tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2")
 ROUTED_WINDOW_NVFP4_T2 = ("tessera::routed_fused_window_e2m1_t2", "native_routed_fused_window_e2m1_t2")
+
+
+def dense_lane_shape_reason(symbol: str, rows: int, columns: int) -> str | None:
+    """Check the rank-local dimensions for a dense native launch."""
+    if symbol in (FUSED_WINDOW_DENSE_SYMBOL, FUSED_WINDOW_DENSE_T2_SYMBOL):
+        return fused_dense_shape_reason(rows, columns)
+    if symbol in (FUSED_WINDOW_DENSE_E2M1_SYMBOL, DENSE_WINDOW_NVFP4_T2[0]):
+        return e2m1_shape_reason(rows, columns)
+    if symbol in (RDNA_DENSE_BF16_PAIR[0], RDNA_DENSE_FP8_PAIR[0],
+                  RDNA_DENSE_FP8_T2_PAIR[0], RDNA_DENSE_A4_PAIR[0]):
+        return rdna_shape_reason(rows, columns, paired=symbol == RDNA_DENSE_A4_PAIR[0])
+    return f"no dense geometry rule for {symbol!r}"
+
 
 _ALL_REGIMES = ("batch", "decode")
 _ALL_MODES = ("resident", "streamed")
