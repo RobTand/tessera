@@ -834,13 +834,18 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
 
 def consumed_input_content(path, plan, hessian, authority, scales=None):
     """Current input snapshots must equal the identities consumed by this part."""
+    from .serving_plan import split_serving_plan
+
     manifest = read_serving_manifest(Path(path) / "tessera_serving_manifest.json")
     options = manifest["export_partition"]["identity"]["options"]
     plan_bytes = Path(plan).read_bytes()
     plan_sha256 = hashlib.sha256(plan_bytes).hexdigest()
     if manifest.get("plan_sha256") != plan_sha256 or options.get("plan_sha256") != plan_sha256:
         raise ValueError("consumed.plan_sha256: current bytes differ from the manifest's consumed plan snapshot")
-    if not _same_json(json.loads(plan_bytes, object_pairs_hook=unique_json_pairs), options.get("plan")):
+    schema, entries = split_serving_plan(json.loads(plan_bytes.decode("utf-8"), object_pairs_hook=unique_json_pairs))
+    if not _same_json(schema, manifest.get("plan_schema")):
+        raise ValueError("consumed.plan_schema: current declaration differs from the manifest's plan_schema")
+    if not _same_json(entries, options.get("plan")):
         raise ValueError("consumed.plan: current allocation differs from the manifest's consumed plan")
     current = {"plan_sha256": plan_sha256,
                "hessian_sha256": sha256_file(Path(hessian)),
@@ -1000,14 +1005,14 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     local_map = index["weight_map"]
     modules = manifest["modules"]
     options = part["identity"]["options"]
+    plan = options.get("plan")
+    if "plan" in manifest and ("plan" not in options or not _same_json(manifest["plan"], plan)):
+        raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
     qconfig = config["quantization_config"]
     if not _same_json({k: v for k, v in config.items() if k != "quantization_config"}, source_config):
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
     format_name = qconfig.get("format")
     if type(format_name) is not str or not format_name.strip():
-    plan = options.get("plan")
-    if "plan" in manifest and ("plan" not in options or not _same_json(manifest["plan"], plan)):
-        raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
         raise ValueError(f"partition {rank}: quantization_config.format must be a non-empty string")
     if "tp_agnostic" in qconfig and type(qconfig["tp_agnostic"]) is not bool:
         raise ValueError(f"partition {rank}: quantization_config.tp_agnostic must be a boolean")
@@ -1055,12 +1060,12 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         _prove_head_container(path / local_map[wire], schemes[target], module, target,
                               source / whole["tensors"][source_name], source_name, source_config, part["identity"],
                               input_global=input_global)
+    validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
 
     field = "research_selected_moe"
     execution = None
     if field in options or field in qconfig or field in manifest:
         # The runtime-name check above loads the serving package for file-path callers.
-    validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
         from .moe_execution import ResearchSelectedMoeInput
 
         execution = ResearchSelectedMoeInput.from_record(options[field]) if field in options else None

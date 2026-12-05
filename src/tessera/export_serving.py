@@ -199,6 +199,7 @@ from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
+from tessera.checkpoint_identity import read_serving_manifest, unique_json_pairs  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
@@ -209,7 +210,7 @@ from tessera.serving_parts import (  # noqa: E402
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     wire_input_scale_key, write_serving_manifest)
 from tessera.serving_plan import (  # noqa: E402
-    SERVING_PLAN_SCHEMA, family_for, module_scheme_key, validate_serving_plan)
+    SERVING_PLAN_SCHEMA, family_for, module_scheme_key, split_serving_plan, validate_serving_plan)
 
 WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
 STOCK_TWIN_MANIFEST_NAME = "tessera_stock_twin_manifest.json"
@@ -838,26 +839,15 @@ class PlanSnapshot:
         self.path = Path(path)
         self.sha256 = hashlib.sha256(raw).hexdigest()
         try:
-            entries = json.loads(raw.decode("utf-8"))
+            document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_pairs)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"--plan-json {self.path} is not valid JSON: {exc}") from exc
-        if not isinstance(entries, dict):
-            raise SystemExit(
-                f"--plan-json {self.path} must be a JSON object mapping tensor or "
-                "stack names to entries")
-        # The published schema (``tessera.serving_plan``, #687), asked at
-        # ARGUMENT time: a malformed entry is a typo in the run's
-        # instructions, and finding it after the first encode costs
-        # the encode.  The reserved schema key (#691 item 5) is popped
-        # before the entry loop: it declares the object, it is not an
-        # entry, and the manifest records the declaration beside the
-        # published plan.
-        try:
-            validate_serving_plan(entries)
         except ValueError as exc:
             raise SystemExit(f"--plan-json {self.path}: {exc}") from exc
-        self.schema = entries.pop("schema", None)
-        self.entries = entries
+        try:
+            self.schema, self.entries = split_serving_plan(document)
+        except ValueError as exc:
+            raise SystemExit(f"--plan-json {self.path}: {exc}") from exc
 
     @classmethod
     def read(cls, path: Path) -> "PlanSnapshot":
@@ -1192,7 +1182,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
     if index.exists():
         if snapshot is not None:
             snapshot.watch(index)
-        weight_map = json.loads(index.read_text())["weight_map"]
+        weight_map = read_serving_manifest(index)["weight_map"]
         shards: dict[str, list[str]] = {}
         for tensor, shard in weight_map.items():
             shards.setdefault(shard, []).append(tensor)
@@ -1209,7 +1199,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
     shapes, expert_shapes, routed_shapes = {}, {}, {}
     if selected:
         if config is None:
-            config = json.loads((src / "config.json").read_text())
+            config = read_serving_manifest(src / "config.json")
         if head_owners is None:
             head_owners = _selected_head_owners(config, selected)
     head_files = {}
@@ -2896,7 +2886,7 @@ def _main(resources):
         source_snapshot = SourceSnapshot(args.src, SourceDigestCache.fingerprint)
         source_snapshot.watch(args.src / "config.json")
     src_config_bytes = (args.src / "config.json").read_bytes()
-    src_config = json.loads(src_config_bytes)
+    src_config = json.loads(src_config_bytes, object_pairs_hook=unique_json_pairs)
     if args.stock_twin is not None:
         require_stock_target_names(src_config.get("architectures"))
     # The HF architecture name keys the dense-owner rule's per-architecture
