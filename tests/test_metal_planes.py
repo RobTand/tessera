@@ -225,6 +225,24 @@ def test_a_fused_container_with_no_member_or_mismatched_rows_is_refused():
         mp.prepare_metal_fused(bad, mp.MetalTableBank())
 
 
+@pytest.mark.parametrize("other_family, other_cols", [("TESSERA_E4M3_K1", 32), ("TESSERA_BF16_K1", 64)],
+                         ids=["family", "cols"])
+def test_a_fused_container_whose_roles_differ_in_family_or_width_is_refused(other_family, other_cols):
+    """A fused module's roles share a family and an input width (``FUSED_MODULE_FIELDS``)."""
+    from tessera.fused_frame import pack_fused
+
+    q = fx.encoded("TESSERA_BF16_K1", 16, 32, fx.rung("TESSERA_BF16_K1", "uniform"), 7)[0]
+    k = fx.encoded(other_family, 16, other_cols, fx.rung(other_family, "uniform"), 8)[0]
+    with pytest.raises(GrammarError, match=r"fused roles disagree on \(family, cols\)"):
+        mp.prepare_metal_fused(pack_fused([("q_proj", 16, q), ("k_proj", 16, k)]), mp.MetalTableBank())
+
+
+def test_a_fused_unit_with_duplicate_role_names_is_refused():
+    planes, _ = _prepared("TESSERA_BF16_K1")
+    with pytest.raises(GrammarError, match="duplicate name"):
+        mp.MetalFusedUnit((("q_proj", planes), ("q_proj", planes)))
+
+
 @pytest.mark.parametrize("family", fx.FAMILIES)
 def test_a_routed_stack_holds_one_table_per_shared_projection(family):
     blobs, _ = fx.routed_experts(family)

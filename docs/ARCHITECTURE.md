@@ -12944,6 +12944,7 @@ Its experts' words are one allocation per projection, each expert on a 16-byte b
 A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 `validate_metal_planes` and `validate_metal_routed_stack` refuse, by field, a wrong dtype, rank, contiguity, alignment, extent, permutation, run table, incoming state, table key or table shape.
 `validate_metal_routed_stack` also refuses a stack whose gate, up and down differ in family, matching the CUDA lane's `routed_fused.fused_routed_window_supported` (`FUSED_MODULE_FIELDS` makes family a module fact).
+`MetalFusedUnit` refuses duplicate role names or roles that differ in family or `cols`, which `FUSED_MODULE_FIELDS` also makes shared. Each role keeps its own rows and rung.
 `metal_resident_bytes` counts each distinct byte of storage once; it is a count of what the arrays hold, not the exporter's price.
 
 `metal_reference` is the oracle for a kernel. It shares no arithmetic with `decode`, `compact_prep` or the repack.

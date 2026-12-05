@@ -203,13 +203,20 @@ class MetalPlanes:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class MetalFusedUnit:
-    """A ``tessera.fused`` container's members, in container order."""
+    """A ``tessera.fused`` container's members, in container order: one family and width, a rung each."""
 
     roles: "tuple[tuple[str, MetalPlanes], ...]"
 
     def __post_init__(self) -> None:
         if not self.roles:
             raise GrammarError("a fused unit holds at least one role")
+        names = [name for name, _ in self.roles]
+        if len(set(names)) != len(names):
+            raise GrammarError(f"fused roles duplicate name(s): {names}")
+        if len({(planes.family, planes.cols) for _, planes in self.roles}) != 1:
+            raise GrammarError(
+                f"fused roles disagree on (family, cols): {[(n, p.family, p.cols) for n, p in self.roles]}; "
+                "a fused module's roles share both (FUSED_MODULE_FIELDS)")
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
