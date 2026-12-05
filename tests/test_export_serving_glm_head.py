@@ -277,6 +277,25 @@ def test_part_rejects_consumed_plan_type_drift(tmp_path, bf16_head_control):
         consumed_input_content(part, plan, plan, plan)
 
 
+def test_part_rejects_duplicate_source_index_keys(tmp_path, bf16_head_control):
+    src, control, _ = bf16_head_control
+    src = copytree(src, tmp_path / "source")
+    part = copytree(control, tmp_path / "part")
+    path = src / "model.safetensors.index.json"
+    path.write_text(json.dumps({"weight_map": {HEAD: "model.safetensors"}}))
+    manifest_path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    auxiliary = manifest["export_partition"]["identity"]["source"]["auxiliary_sha256"]
+    auxiliary[path.name] = sha256_file(path)
+    manifest_path.write_text(json.dumps(manifest))
+    merge_control(part, src)
+
+    path.write_text('{"weight_map":{},"weight_map":{"lm_head.weight":"model.safetensors"}}')
+    auxiliary[path.name] = sha256_file(path)
+    manifest_path.write_text(json.dumps(manifest))
+    assert_part_refused([part], src, tmp_path / "merged", "duplicate JSON object key: weight_map")
+
+
 @pytest.fixture(scope="module")
 def t4_head_control(tmp_path_factory):
     src = qwen4_source(tmp_path_factory.mktemp("t4-head"), 128, 256)
