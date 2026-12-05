@@ -12371,6 +12371,7 @@ Contract v82 mints the first served `gfx1201` cells since v31 (#2422).
 There are sixteen cells: four activation arms times two structures times two regimes.
 The arms are `TESSERA_BF16_K1` (`bf16_unquantized`, q256 1024), `TESSERA_E4M3_K1` (`fp8_per_token_dynamic` and `e4m3_per_row_unfloored_t2`, q256 1024), and `TESSERA_E2M1_K2` (`e2m1_group16_ue4m3_static`, q256 896).
 All cells require the measured ROCm image manifest, TP1, resident mode, eager execution and `graph_mode` none.
+Cell launch agreement binds credit to observed `world_size` against platform-scoped `tensor_parallel.world_size_receipts`, leaving TP2+ unattested on TP1-only cells.
 The validator requires each scoped receipt and its cell to declare the same kernel build or both omit it.
 Census plans validate the platform token and omit incompatible decoders and unbacked families.
 The census checks the launch against the checkpoint operator for each body and draft target, including rungs without cells.

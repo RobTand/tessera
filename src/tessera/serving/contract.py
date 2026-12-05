@@ -208,6 +208,8 @@ __all__ = [
     "cell_key_compatibility",
     "platform_arithmetic_identities",
     "cell_matches_runtime",
+    "cell_max_world_size",
+    "cell_covers_world_size",
     "cell_residency_modes",
     "cell_runtime_scope",
     "cell_runtime_id_suffix",
@@ -599,6 +601,44 @@ def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None,
     if kernel_build is not None:
         return cell["runtime"].get("kernel_build") == kernel_build
     return recorded_image == image
+
+
+def cell_max_world_size(cell: Mapping[str, Any],
+                        tensor_parallel: Mapping[str, Any] | None = None) -> int:
+    """Largest serving tensor-parallel world size attested for this cell.
+
+    TP2+ credit requires a ``tensor_parallel.world_size_receipts`` entry on the
+    cell's own platform that executed the cell's family, under the legacy eager
+    scope (and matching image when ``exact_image_only`` is set). Separate
+    arithmetic cut receipts never widen serving topology.
+    """
+    tp = cached_serving_contract().get("tensor_parallel", {}) if tensor_parallel is None else tensor_parallel
+    family = cell.get("family")
+    unit = next((row for row in tp.get("units", ()) if row.get("unit") == family), None)
+    if unit is None or int(unit.get("max_world_size", 1)) <= 1:
+        return 1
+    receipt_id = unit.get("world_size_receipt")
+    receipt = next((row for row in tp.get("world_size_receipts", ()) if row.get("id") == receipt_id), None)
+    runtime = cell.get("runtime") or {}
+    if (receipt is None
+            or receipt.get("platform") != cell.get("platform")
+            or family not in receipt.get("executed_units", ())
+            or cell_activation_contract(cell) != _legacy_activation(family)
+            or runtime.get("graph_mode", "none") != "none"):
+        return 1
+    if runtime.get("exact_image_only"):
+        served_images = {serve.get("image") for serve in receipt.get("serves", ())}
+        if runtime.get("image") not in served_images:
+            return 1
+    return min(int(unit["max_world_size"]), int(receipt["world_size"]))
+
+
+def cell_covers_world_size(cell: Mapping[str, Any], world_size: int,
+                           tensor_parallel: Mapping[str, Any] | None = None) -> bool:
+    """Return True iff ``cell`` attests serving at ``world_size`` ranks."""
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError(f"world_size must be a positive integer, got {world_size!r}")
+    return world_size == 1 or world_size <= cell_max_world_size(cell, tensor_parallel)
 
 
 def _cell_runtime(cell, at, required):

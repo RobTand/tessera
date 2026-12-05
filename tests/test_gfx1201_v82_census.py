@@ -65,6 +65,7 @@ def _check_receipt(path, receipt, contract):
     image = {row["image"] for row in rows}.pop()
     assert receipt["verdict"] == "served" and receipt["problems"] == []
     assert receipt["runtime"] == {"image": image, "execution_mode": "eager"}
+    assert (receipt.get("topology") or {}).get("observed_world_size", 1) == 1 and "ranks" not in receipt
     assert receipt["device"]["platform_token"] == "gfx1201" and receipt["lane_refusals"] == {}
     assert receipt["env"]["TESSERA_SERVE_MODE"] == "resident"
     # The cells' toolchain is the one the census reported, not a transcription.
@@ -170,3 +171,66 @@ def test_manifest_only_receipt_refuses_a_cell_build(contract):
     cell["runtime"]["kernel_build"] = "legacy-toolchain/0.30.0.dev0/2.11.0+rocm7.2.4.git5fbd98f3"
     with pytest.raises(ValueError, match="qualification records admit"):
         validate_serving_contract(payload)
+
+
+def test_tp2_serving_does_not_credit_tp1_only_gfx1201_cells(contract):
+    """Measured gfx1201 cells are TP1-only; TP2 replays must stay unattested."""
+    from tessera.serving.dispatch_spec import launch_pairs
+
+    path = "experiments/results/lfm25_gfx1201_fp8_t1_r1024_eager_census.json"
+    receipt = json.loads((ROOT / path).read_text())
+    image = receipt["runtime"]["image"]
+    target = next(name for name, rec in receipt["records"]["decode"].items() if rec["kind"] == "dense")
+    phase_one = {phase: {target: copy.deepcopy(receipt["records"][phase][target])} for phase in CENSUS_PHASE_REGIMES}
+
+    def run(world_size):
+        phases_by_rank = {
+            phase: [copy.deepcopy(phase_one[phase]) for _ in range(world_size)]
+            for phase in CENSUS_PHASE_REGIMES
+        }
+        identities = [
+            {"rank": r, "world_size": world_size, "node": "celestia", "device": f"cuda:{r}",
+             "local_rank": r, "platform_token": "gfx1201", "runtime_image": image}
+            for r in range(world_size)
+        ]
+        return TOOL.validate_census_observations(
+            phases_by_rank=phases_by_rank, identities=identities,
+            refusals_by_rank=[{} for _ in range(world_size)],
+            declared={target: "TESSERA_FP8"}, declared_rungs={target: 1024},
+            declared_contracts={target: "fp8_per_token_dynamic"},
+            phase_plan={"phase_regimes": dict(CENSUS_PHASE_REGIMES), "expected_m": {}},
+            mode="resident", platform="gfx1201", runtime_image=image, execution_mode="eager",
+            compiled=False, cells=contract["lane_eligibility"]["cells"],
+            contract_for={"TESSERA_FP8": "fp8_per_token_dynamic"},
+            expected=lambda fam, regime, kind, op: launch_pairs(
+                fam, structure="routed_moe" if kind == "moe" else "dense", regime=regime,
+                activation_contract=op, platform="gfx1201", include_experimental=True),
+            symbol_for={"TESSERA_FP8": "torch._scaled_mm"},
+            symbol_base=lambda s: s, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+            policy_prefixes=("TESSERA_FP8:",),
+        )
+
+    tp1 = run(1)
+    assert tp1["problems"] == [] and tp1["cell_launch_agreement"]["agrees"] is True
+    for phase in CENSUS_PHASE_REGIMES:
+        row = tp1["cell_launch_agreement"]["structures"]["dense"]["phases"][phase]
+        assert row["covered_by_cell"] == 1 and row["unattested"] == 0
+
+    tp2 = run(2)
+    assert tp2["problems"] == [] and tp2["cell_launch_agreement"]["agrees"] is None
+    for phase in CENSUS_PHASE_REGIMES:
+        row = tp2["cell_launch_agreement"]["structures"]["dense"]["phases"][phase]
+        assert row["modules"] == 2 and row["covered_by_cell"] == 0 and row["unattested"] == 2 and row["cells"] == {}
+
+    # Platform-scoped TP2 receipts still credit sm_121 legacy TESSERA_E4M3_K1, not exact-image Qwen4 or gfx1201.
+    from tessera.serving.contract import cell_covers_world_size
+
+    cells = contract["lane_eligibility"]["cells"]
+    sm_tp2 = next(c for c in cells if c["id"] == "tessera_e4m3_k1_routed_moe_sm121_decode_resident")
+    qwen4_fp8 = next(c for c in cells if c["platform"] == "sm_121" and c["family"] == "TESSERA_E4M3_K1"
+                     and c["runtime"].get("exact_image_only"))
+    gfx_fp8 = next(c for c in cells if c["platform"] == "gfx1201" and c["family"] == "TESSERA_E4M3_K1")
+    assert cell_covers_world_size(sm_tp2, 2, contract["tensor_parallel"]) is True
+    assert cell_covers_world_size(qwen4_fp8, 2, contract["tensor_parallel"]) is False
+    assert cell_covers_world_size(gfx_fp8, 2, contract["tensor_parallel"]) is False
+    assert cell_covers_world_size(gfx_fp8, 1, contract["tensor_parallel"]) is True

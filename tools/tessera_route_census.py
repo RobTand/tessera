@@ -1115,7 +1115,8 @@ def _capability_or_none(torch):
 
 def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
                             declared_rungs, record_owners, families_by_route,
-                            runtime_image=None, execution_mode=None, kernel_build=None):
+                            runtime_image=None, execution_mode=None, kernel_build=None,
+                            world_size: int = 1):
     """Check each observed structure against its own cells, using declared owners.
 
     This aggregates existing per-structure checks; it publishes no new cells.
@@ -1126,12 +1127,16 @@ def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
         CELL_AGREEMENT_SCHEMA, STRUCTURE_BY_RECORD_KIND, cell_launch_agreement)
     from tessera.serving.scheme import moe_census_symbol_base as census_symbol_base
 
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError(f"world_size must be a positive integer, got {world_size!r}")
     structures = sorted({STRUCTURE_BY_RECORD_KIND.get(str(record.get("kind")), "unknown")
                          for records in records_by_phase.values()
                          for record in records.values()})
     runtime = {"image": runtime_image, "execution_mode": execution_mode}
     if kernel_build is not None:
         runtime["kernel_build"] = kernel_build
+    if world_size != 1:
+        runtime["world_size"] = world_size
     blocks, problems = {}, []
     for structure in structures:
         phases, verdicts, unsupported_reasons = {}, [], set()
@@ -1146,6 +1151,7 @@ def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
                 platform=platform, structure=structure, rungs_by_module=rungs,
                 families_by_route=families_by_route,
                 runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
+                world_size=world_size,
                 symbol_alias=census_symbol_base if structure == "routed_moe" else None)
             phases.update(block["phases"])
             verdicts.append(block["agrees"])
@@ -1589,7 +1595,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         platform=platform,
         declared_rungs=declared_rungs, record_owners=record_owner_world,
         families_by_route=families_by_route,
-        runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build)
+        runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
+        world_size=world_size)
     if invalid_structure:
         agreement["agrees"] = False
     problems.extend(agreement_problems)
@@ -1625,7 +1632,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
             phase_regimes=phase_regimes, platform=platform,
             declared_rungs=draft_module_rungs, record_owners=draft_phase_owners,
             families_by_route=families_by_route,
-            runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build)
+            runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
+            world_size=world_size)
         if draft_invalid_structure:
             draft_agreement["agrees"] = False
         problems.extend(f"draft: {message}" for message in draft_agreement_problems)
