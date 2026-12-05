@@ -31,14 +31,25 @@ def _resolve_all(tensors):
     return tuple(_resolve_neg(t) for t in tensors)
 
 
+_CHECKED_INDICES = {}
+
+
+def _evict_checked(ref, key):
+    entry = _CHECKED_INDICES.get(key)
+    if entry is not None and entry[0] is ref:
+        _CHECKED_INDICES.pop(key, None)
+
+
 def _check_indices(w, tiles, projections, groups):
     indices = (w.expert_offsets, w.rate_offsets, w.kperm)
     versions = (tiles, projections, w.words.numel(), *(t._version for t in indices))
     if versions == getattr(w, "_checked_indices", None):
         return
-    cached = getattr(w.expert_offsets, "_tessera_a4_checked", None)
-    if (cached is not None and cached[0]() is w.rate_offsets
-            and cached[1]() is w.kperm and cached[2] == versions):
+    key = id(w.expert_offsets)
+    cached = _CHECKED_INDICES.get(key)
+    if (cached is not None and cached[0]() is w.expert_offsets
+            and cached[1]() is w.rate_offsets and cached[2]() is w.kperm
+            and cached[3] == versions):
         object.__setattr__(w, "_checked_indices", versions)
         return
     ends, offsets, permutations = (t.tolist() for t in indices)
@@ -55,10 +66,9 @@ def _check_indices(w, tiles, projections, groups):
             raise GrammarError("kperm must contain every original K group once")
     object.__setattr__(w, "_checked_indices", versions)
     try:
-        w.expert_offsets._tessera_a4_checked = (
-            weakref.ref(w.rate_offsets), weakref.ref(w.kperm), versions,
-        )
-    except (AttributeError, TypeError):
+        ref = weakref.ref(w.expert_offsets, lambda r, k=key: _evict_checked(r, k))
+        _CHECKED_INDICES[key] = (ref, weakref.ref(w.rate_offsets), weakref.ref(w.kperm), versions)
+    except TypeError:
         pass
 
 

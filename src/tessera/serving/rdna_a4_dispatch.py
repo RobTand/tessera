@@ -100,7 +100,12 @@ def _rdna_gather_e2m1(
 ) -> torch.Tensor:
     from ..rdna_fragment_wire_a4 import A4Fragment
     from ..rdna_regdirect_a4 import gather
+    from ..vocab_gather import validate_a4_gather_metadata
 
+    validate_a4_gather_metadata(
+        ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut, weight_global,
+        rows, window_bits,
+    )
     return gather(ids, A4Fragment(words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane,
                                   scale_lut, weight_global, int(rows), int(window_bits)))
 
@@ -183,13 +188,16 @@ class PreparedRdnaA4DenseModule:
             from ..rdna_fragment_wire_a4 import A4Fragment
             s = stacks[0]
             if isinstance(s, A4Fragment):
-                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime.
+                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime,
+                # and validate the final owned planes so the first apply() inside HIP graph capture
+                # performs zero .tolist() host syncs.
                 with torch.inference_mode(False), torch.no_grad():
                     owned = A4Fragment(
                         s.words, s.seeds, s.kperm.clone(), s.rate_offsets.clone(),
                         s.expert_offsets.clone(), s.tables, s.scale_plane, s.scale_lut,
                         s.weight_global, s.rows, s.window_bits,
                     )
+                    rdna_regdirect_a4._wire(owned)
                 self.__stacks = (owned,)
             else:
                 self.__stacks = tuple(stacks)
@@ -308,11 +316,10 @@ def prepare_rdna_a4_dense(
         wbits.append(int(unit.window_bits))
 
     (_warm_a4_extensions if warm is None else warm)(dev)
-    stacks = []
-    for _name, unit in role_units:
-        frag = rdna_regdirect_a4.repack_a4_unit(unit, device=dev)
-        rdna_regdirect_a4._wire(frag)
-        stacks.append(frag)
+    stacks = [rdna_regdirect_a4.repack_a4_unit(unit, device=dev) for _name, unit in role_units]
+    if len(stacks) > 1:
+        for frag in stacks:
+            rdna_regdirect_a4._wire(frag)
     return PreparedRdnaA4DenseModule(
         names, stacks, role_rows=role_rows, window_bits=wbits,
         columns=columns, device=dev, input_global=gs,

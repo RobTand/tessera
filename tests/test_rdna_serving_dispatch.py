@@ -1758,16 +1758,54 @@ def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
     with pytest.raises(ValueError, match="expert_offsets"):
         fn(valid_ids, *alias_planes, 130, 12)
 
-    # Owners built and gathered under torch.inference_mode() must work and stay torch.save-pickleable.
+    # Owners built and gathered under torch.inference_mode() must work and stay torch.save-pickleable,
+    # and single-role A4 owners must pre-validate their final owned index planes so reconstructing
+    # A4Fragment for the first apply() performs zero .tolist() host syncs while remaining pickleable.
     with torch.inference_mode():
         inf_stack, inf_want, _ = _gather_case(family)
         inf_owner = _gather_module(family, [inf_stack], 130)
         assert _same_bits(inf_owner.gather(valid_ids), inf_want[valid_ids])
+    if family == "e2m1":
+        from tessera import rdna_regdirect_a4 as a4
+        from tessera.rdna_fragment_wire_a4 import A4Fragment
+
+        owned_planes = [t for _, t in inf_owner.named_tensors()]
+        rebuilt = A4Fragment(*owned_planes, inf_owner.rows, 12)
+        orig_tolist = torch.Tensor.tolist
+        tolist_calls = []
+
+        def _counting_tolist(self):
+            tolist_calls.append(tuple(self.shape))
+            return orig_tolist(self)
+
+        torch.Tensor.tolist = _counting_tolist
+        try:
+            assert a4._wire(rebuilt) == (1, 1, 8)
+        finally:
+            torch.Tensor.tolist = orig_tolist
+        assert tolist_calls == [], f"rebuilt A4Fragment triggered host .tolist() syncs: {tolist_calls}"
     buf = io.BytesIO()
     torch.save(inf_owner, buf)
     buf.seek(0)
     reloaded = torch.load(buf, weights_only=False)
     assert _same_bits(reloaded.gather(valid_ids), inf_want[valid_ids])
+
+    # Non-contiguous inference kperm must be rejected identically by eager and FakeTensorMode
+    # (never silently contiguized by a dataclass inference clone before metadata validation).
+    with torch.inference_mode():
+        wide_kp = torch.empty((1, 2 * planes[2].shape[1]), dtype=torch.int32)
+        wide_kp[:, ::2] = planes[2]
+        noncontig_inf_kp = wide_kp[:, ::2]
+        assert noncontig_inf_kp.is_inference() and not noncontig_inf_kp.is_contiguous()
+        nc_planes = list(planes)
+        nc_planes[2] = noncontig_inf_kp
+        with pytest.raises(ValueError, match="contiguous"):
+            fn(valid_ids, *nc_planes, 130, 12)
+        with FakeTensorMode() as nc_mode:
+            nc_fake = [nc_mode.from_tensor(t) for t in nc_planes]
+            nc_f_ids = nc_mode.from_tensor(valid_ids)
+            with pytest.raises(ValueError, match="contiguous"):
+                fn(nc_f_ids, *nc_fake, 130, 12)
 
     # Owner isolates its private index planes from external mutations to the input stack.
     iso_stack, iso_want, _ = _gather_case(family)
@@ -1935,6 +1973,22 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
             g2.replay()
             torch.cuda.synchronize()
             assert _same_bits(inf_captured, inf_expect)
+        if family == "e2m1":
+            # First nonempty apply() on a freshly prepared single-role A4 owner directly inside
+            # HIP graph capture (with NO prior eager apply()) must perform zero DtoH syncs.
+            from tessera.serving.rdna_a4_dispatch import prepare_rdna_a4_dense
+
+            unit = _make_lut_unit(rows, 128, rates=(3,) * 32 + (5,) * 32 + (4,) * 32 + (2,) * 32, seed=93)
+            fresh_a4 = prepare_rdna_a4_dense([("vocab", unit)], device=device, input_global=1.0)
+            x_cap = torch.randn((4, 128), device=device, dtype=torch.bfloat16)
+            torch.cuda.synchronize()
+            g_first_apply = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_first_apply):
+                cap_apply_out = fresh_a4.apply(x_cap)
+            g_first_apply.replay()
+            torch.cuda.synchronize()
+            eager_apply_out = fresh_a4.apply(x_cap)
+            assert _same_bits(cap_apply_out, eager_apply_out)
         # Direct native binding must catch temporary expired storage-alias mutations (after del alias)
         # on both expert_offsets and duplicate kperm, and captured graph replay must zero any invalid
         # column slice rather than leaving unwritten output memory if planes are mutated post-capture.
