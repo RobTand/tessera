@@ -5,17 +5,152 @@ remain checked by wire.unpack_body before this module receives the plane.
 """
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
 from .errors import GrammarError
 from .tensor_storage import require_disjoint, require_physical, word_scratch
+from .trellis import require_body_super_symbols
 from .kernel_bits import _plane_words, _span_of, padded_word_count
 
 #: Public name for the prepared word view a caller can compute once per plane
 #: and hand to several packers (``_plane_words`` is the same function).
 plane_words = _plane_words
+
+
+@functools.lru_cache(maxsize=64)
+def _unpack_schedule_entry(rates: tuple[int, ...], rows: int, span: int,
+                           device_str: str) -> tuple[torch.Tensor, torch.cuda.Event]:
+    """Cached ``([2, cols] schedule, ready_event)`` for CUDA BODY unpack."""
+    device = torch.device(device_str)
+    supers = rows // span
+    with torch.inference_mode(False), torch.no_grad(), torch.cuda.device(device):
+        if rates and len(set(rates)) == 1:
+            rate = rates[0]
+            per_col = (span * rate + span - 1) * supers
+            r = torch.full((len(rates),), rate, dtype=torch.int64, device=device)
+            o = torch.arange(len(rates), dtype=torch.int64, device=device) * per_col
+            schedule = torch.stack((r, o), dim=0).contiguous()
+        else:
+            offsets = []
+            cursor = 0
+            for rate in rates:
+                offsets.append(cursor)
+                cursor += (span * rate + span - 1) * supers
+            schedule = torch.tensor((rates, tuple(offsets)), dtype=torch.int64, device=device)
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(device))
+        return schedule, ready
+
+
+def _unpack_schedule(rates: tuple[int, ...], rows: int, span: int,
+                     device: torch.device) -> torch.Tensor:
+    device_str = (f"cuda:{torch.cuda.current_device()}"
+                  if device.type == "cuda" and device.index is None else str(device))
+    schedule, ready = _unpack_schedule_entry(tuple(rates), rows, span, device_str)
+    stream = torch.cuda.current_stream(device)
+    if not ready.query():
+        stream.wait_event(ready)
+    schedule.record_stream(stream)
+    return schedule
+
+
+@triton.jit
+def _pack_body_uniform_kernel(
+    values_ptr, out_ptr, bad_ptr,
+    cols, col_bits, total_bits, total_bytes,
+    RATE: tl.constexpr, SPAN: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Pack a uniform-rate BODY plane directly to MSB-first wire bytes on CUDA.
+
+    Each thread owns one output byte and validates every source field whose bits
+    it reads.  Because ``RATE >= 1``, every ``(row, col)`` position contributes
+    at least one bit inside ``[0, total_bits)`` and is therefore range-checked;
+    out-of-range values set ``bad_ptr[0]`` atomically so the host can route into
+    the exact per-column refusal path with one D2H transfer.
+    """
+    byte_idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+    bmask = byte_idx < total_bytes
+    acc = tl.zeros([BLOCK], dtype=tl.int32)
+    any_bad = tl.zeros([BLOCK], dtype=tl.int32)
+    per: tl.constexpr = SPAN * RATE + SPAN - 1
+    w0: tl.constexpr = RATE
+    w1: tl.constexpr = RATE + 1
+    lim0: tl.constexpr = 1 << RATE
+    lim1: tl.constexpr = 1 << (RATE + 1)
+    for k in tl.static_range(8):
+        g = byte_idx * 8 + k
+        gmask = bmask & (g < total_bits)
+        col = g // col_bits
+        rem = g - col * col_bits
+        if SPAN == 1:
+            row = rem // RATE
+            bit_in = rem - row * RATE
+            w = w0
+            lim = lim0
+        else:
+            sup = rem // per
+            in_sup = rem - sup * per
+            is_first = in_sup < RATE
+            off1 = tl.maximum(in_sup - RATE, 0)
+            pos = tl.where(is_first, 0, 1 + off1 // w1)
+            row = sup * SPAN + pos
+            bit_in = tl.where(is_first, in_sup, off1 % w1)
+            w = tl.where(is_first, w0, w1)
+            lim = tl.where(is_first, lim0, lim1)
+        val = tl.load(values_ptr + row * cols + col, mask=gmask, other=0).to(tl.int64)
+        bad = gmask & ((val < 0) | (val >= lim))
+        any_bad = any_bad | bad.to(tl.int32)
+        bit = ((val >> (w - 1 - bit_in)) & 1).to(tl.int32)
+        acc = acc | (tl.where(gmask, bit, 0) << (7 - k))
+    tl.store(out_ptr + byte_idx, acc.to(tl.uint8), mask=bmask)
+    if tl.sum(any_bad, axis=0) > 0:
+        tl.atomic_or(bad_ptr, 1)
+
+
+def pack_body_uniform_cuda(values: torch.Tensor, rate: int, span: int) -> "bytes | None":
+    """Pack a uniform-rate CUDA BODY plane in one kernel and one D2H transfer.
+
+    Returns ``None`` if any element is out of range so ``wire.pack_body`` can
+    raise its exact per-column ``GrammarError``.
+    """
+    if not values.is_cuda:
+        raise GrammarError(f"pack_body_uniform_cuda requires a CUDA tensor, got {values.device}")
+    if values.dim() != 2:
+        raise GrammarError(f"pack_body_uniform_cuda requires a 2D tensor, got shape {tuple(values.shape)}")
+    rows, cols = values.shape
+    supers = require_body_super_symbols(rows, span)
+    if rate < 1 or rate + (1 if span > 1 else 0) > 8:
+        raise GrammarError(
+            f"pack_body_uniform_cuda requires 1 <= rate and max field width <= 8, got rate={rate} span={span}"
+        )
+    if rows == 0 or cols == 0:
+        return b""
+    per = span * rate + span - 1
+    col_bits = supers * per
+    total_bits = cols * col_bits
+    total_bytes = (total_bits + 7) // 8
+    device = values.device
+    src = values.detach()
+    if src.dtype not in (torch.uint8, torch.int64):
+        src = src.to(torch.int64)
+    src = src.resolve_neg().contiguous()
+    aligned = (total_bytes + 3) & ~3
+    buf = torch.empty(aligned + 4, dtype=torch.uint8, device=device)
+    buf[aligned:].zero_()
+    bad_view = buf[aligned:].view(torch.int32)
+    with torch.cuda.device(device):
+        _pack_body_uniform_kernel[(triton.cdiv(total_bytes, 256),)](
+            src, buf, bad_view, cols, col_bits, total_bits, total_bytes,
+            RATE=rate, SPAN=span, BLOCK=256,
+        )
+    host = buf.cpu().numpy()
+    if host[aligned:].any():
+        return None
+    return host[:total_bytes].tobytes()
 
 
 @triton.jit
@@ -49,12 +184,7 @@ def unpack_body_cuda(data: bytes, rates: tuple[int, ...], rows: int,
     if not out.numel():
         word_scratch(scratch)
         return out
-    offsets = []
-    cursor = 0
-    for rate in rates:
-        offsets.append(cursor)
-        cursor += (span * rate + span - 1) * (rows // span)
-    schedule = torch.tensor((rates, tuple(offsets)), dtype=torch.int64, device=device)
+    schedule = _unpack_schedule(rates, rows, span, device)
     plane = (torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device)
              if data else torch.empty(0, dtype=torch.uint8, device=device))
     words = _plane_words(plane, scratch)

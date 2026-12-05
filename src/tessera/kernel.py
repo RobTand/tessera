@@ -27,7 +27,7 @@ import triton
 import triton.language as tl
 
 from .alphabet import AnchorForest
-from .decode import _replay_tables
+from .decode import _replay_tables_ready
 from .errors import GrammarError
 from .tensor_storage import require_physical
 from .grammar import require_column_groups as _require_column_groups
@@ -175,7 +175,7 @@ def build_code_lut(
             "Lower rates carry completion bits, which is a second plane the kernel "
             "does not read yet."
         )
-    subsets, _table_next, table_sub = _replay_tables(forest, code, device)
+    subsets, _table_next, table_sub = _replay_tables_ready(forest, code, device)
     blocks = torch.tensor(forest.blocks, device=device, dtype=torch.uint8)
     points = subsets.shape[1]
     states = code.states
@@ -814,7 +814,7 @@ def build_tuple_index_lut(
     never on what a block reconstructs to -- so every unit built at the same
     rate with the same code shares one copy of it, whatever grid it carries.
     """
-    subsets, _table_next, table_sub = _replay_tables(forest, code, device)
+    subsets, _table_next, table_sub = _replay_tables_ready(forest, code, device)
     points = subsets.shape[1]
     subsets_cpu = subsets.tolist()
     sub_cpu = table_sub.tolist()

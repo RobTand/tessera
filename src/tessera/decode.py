@@ -38,7 +38,7 @@ from .errors import GrammarError
 from .grammar import require_column_groups, superblock_count
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .shared_candidate import COMPONENT_NAMES, validate_pricing
-from .trellis import SUBSET_COUNT, ConvCode, TCQ, _ODS_GENERATORS  # noqa: F401
+from .trellis import SUBSET_COUNT, ConvCode, TCQ, _ODS_GENERATORS, require_body_super_symbols  # noqa: F401
 from .trellis import ConvCode as _ConvCode
 
 __all__ = [
@@ -199,20 +199,30 @@ def _replay_span(
     Position 0 of a super-symbol carries ``[select | point]``; positions
     ``1..L-1`` carry ``[label | point]``.  The code's output for the select
     bit is the super-label; position 0's subset is the super-label minus the
-    stored labels mod 4 (``trellis.py``).  Int64 throughout -- the fused uint8
-    chain is the per-position path's; this one is correct first and the
-    kernel lane is where the bandwidth question is answered.
+    stored labels mod 4 (``trellis.py``).  When the body and state register fit
+    in a byte (``memory <= 8`` and ``body.dtype == torch.uint8``), the shift
+    register runs in ``uint8`` just like :func:`_replay_core`.
     """
     steps, cols = body.shape
     points = subsets.shape[1]
     shift = points.bit_length() - 1
     mask = (1 << shift) - 1
-    fields = body.long().reshape(steps // span, span, cols)
-    select = (fields[:, 0] >> shift) & 1                        # [T, cols]
-    stored = (fields[:, 1:] >> shift) & (SUBSET_COUNT - 1)     # [T, L-1, cols]
-    point = fields & mask                                        # [T, L, cols]
+    supers = steps // span
+    if body.dtype == torch.uint8 and memory <= 8:
+        fields_u8 = body.reshape(supers, span, cols)
+        select = (fields_u8[:, 0] >> shift) & 1
+        stored = ((fields_u8[:, 1:] >> shift) & (SUBSET_COUNT - 1)).long()
+        point = (fields_u8 & mask).long()
+    else:
+        fields = body.long().reshape(supers, span, cols)
+        select = (fields[:, 0] >> shift) & 1                    # [T, cols]
+        stored = (fields[:, 1:] >> shift) & (SUBSET_COUNT - 1)  # [T, L-1, cols]
+        point = fields & mask                                   # [T, L, cols]
     super_label = _window_subset(select, table_sub.reshape(-1), memory, init).long()
-    first = (super_label - stored.sum(dim=1)) % SUBSET_COUNT
+    if span == 2:
+        first = (super_label - stored[:, 0]) & (SUBSET_COUNT - 1)
+    else:
+        first = (super_label - stored.sum(dim=1)) & (SUBSET_COUNT - 1)
     labels = torch.cat([first.unsqueeze(1), stored], dim=1)     # [T, L, cols]
     return subsets[labels, point].reshape(steps, cols)
 
@@ -340,6 +350,7 @@ def _run_fused(run, args, chain: str):
 # Weak observation index: never retains tensors or changes cache lifetime.
 # More than one live generation under one identity is deliberately ambiguous.
 _replay_resident_entries: dict[tuple[str, str], list[tuple[weakref.ReferenceType[torch.Tensor], ...]]] = {}
+_replay_table_ready: dict[int, tuple[weakref.ReferenceType[torch.Tensor], torch.cuda.Event]] = {}
 _replay_resident_lock = threading.RLock()
 
 
@@ -412,17 +423,30 @@ def _replay_tables(
     admits the explicit shared-candidate pricing contract. Legacy prices remain
     conservative per unit.
     """
-    subsets = _subset_table(TCQ(forest, code), device)
-    table_next = torch.zeros(2, code.states, dtype=torch.long, device=device)
-    table_sub = torch.zeros(2, code.states, dtype=torch.long, device=device)
-    for value in range(code.states):
-        for bit in (0, 1):
-            nxt, sub = code.step(value, bit)
-            table_next[bit, value] = nxt
-            table_sub[bit, value] = sub
+    with torch.inference_mode(False), torch.no_grad():
+        subsets = _subset_table(TCQ(forest, code), device)
+        next_rows = [[0] * code.states, [0] * code.states]
+        sub_rows = [[0] * code.states, [0] * code.states]
+        for value in range(code.states):
+            for bit in (0, 1):
+                nxt, sub = code.step(value, bit)
+                next_rows[bit][value] = nxt
+                sub_rows[bit][value] = sub
+        table_next = torch.tensor(next_rows, dtype=torch.long, device=device)
+        table_sub = torch.tensor(sub_rows, dtype=torch.long, device=device)
+        ready = None
+        if subsets.is_cuda:
+            with torch.cuda.device(subsets.device):
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(subsets.device))
     tables = (subsets, table_next, table_sub)
     group_key = (_replay_group_id(forest, code), str(subsets.device))
     with _replay_resident_lock:
+        for tid in list(_replay_table_ready):
+            if _replay_table_ready[tid][0]() is None:
+                del _replay_table_ready[tid]
+        if ready is not None:
+            _replay_table_ready[id(table_sub)] = (weakref.ref(table_sub), ready)
         for key in list(_replay_resident_entries):
             retained = [entry for entry in _replay_resident_entries[key] if all(ref() is not None for ref in entry)]
             if retained:
@@ -462,6 +486,133 @@ def replay_table_bytes(forest: AnchorForest, code: ConvCode) -> int:
                for table in (subsets, table_next, table_sub))
 
 
+@functools.lru_cache(maxsize=64)
+def _is_shift_register_code(code: ConvCode) -> bool:
+    """Whether ``code.step(state, bit)`` is a pure shift register ``(bit << (m-1)) | (state >> 1)``."""
+    top = 1 << (code.memory - 1)
+    for value in range(code.states):
+        half = value >> 1
+        if code.step(value, 0)[0] != half or code.step(value, 1)[0] != (half | top):
+            return False
+    return True
+
+
+def _constant_stride_slice(indices: list[int]) -> "slice | None":
+    if not indices:
+        return slice(0, 0)
+    if len(indices) == 1:
+        return slice(indices[0], indices[0] + 1, 1)
+    step = indices[1] - indices[0]
+    if step > 0 and all(indices[k + 1] - indices[k] == step for k in range(1, len(indices) - 1)):
+        return slice(indices[0], indices[-1] + step, step)
+    return None
+
+
+@functools.lru_cache(maxsize=64)
+def _rate_columns_entry(
+    rates: "tuple[int, ...]", device_str: str
+) -> "tuple[tuple[tuple[int, slice | torch.Tensor], ...], torch.cuda.Event | None]":
+    if not rates:
+        return (), None
+    present = sorted(set(rates))
+    if len(present) == 1:
+        return ((present[0], slice(None)),), None
+    by_rate: dict[int, list[int]] = {r: [] for r in present}
+    for idx, rate in enumerate(rates):
+        by_rate[rate].append(idx)
+    device = torch.device(device_str)
+    out: list[tuple[int, slice | torch.Tensor]] = []
+    has_cuda_tensor = False
+    with torch.inference_mode(False), torch.no_grad():
+        for rate in present:
+            listed = by_rate[rate]
+            slc = _constant_stride_slice(listed)
+            if slc is not None:
+                out.append((rate, slc))
+            else:
+                out.append((rate, torch.tensor(listed, dtype=torch.long, device=device)))
+                has_cuda_tensor = has_cuda_tensor or device.type == "cuda"
+        ready = None
+        if has_cuda_tensor:
+            with torch.cuda.device(device):
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(device))
+    return tuple(out), ready
+
+
+def _canonical_device_str(dev: torch.device) -> str:
+    return (f"cuda:{torch.cuda.current_device()}"
+            if dev.type == "cuda" and dev.index is None else str(dev))
+
+
+def _record_cached_cuda_ready(
+    ready: "torch.cuda.Event | None", dev: torch.device, tensors
+) -> None:
+    if ready is None:
+        return
+    stream = torch.cuda.current_stream(dev)
+    if not ready.query():
+        stream.wait_event(ready)
+    for tensor in tensors:
+        tensor.record_stream(stream)
+
+
+def _rate_columns(
+    rates: "tuple[int, ...]", device: torch.device | str
+) -> "tuple[tuple[int, slice | torch.Tensor], ...]":
+    """Partition ``rates`` into ``(rate, selector)`` pairs without device-to-host syncs.
+
+    Uniform-rate schedules map to ``slice(None)`` and constant-stride mixed
+    schedules map to a ``slice``; irregular schedules cache their ``int64``
+    index tensors under ``inference_mode(False)`` with stream-order tracking.
+    """
+    dev = torch.device(device)
+    groups, ready = _rate_columns_entry(tuple(rates), _canonical_device_str(dev))
+    _record_cached_cuda_ready(
+        ready, dev, (sel for _, sel in groups if isinstance(sel, torch.Tensor))
+    )
+    return groups
+
+
+@functools.lru_cache(maxsize=64)
+def _forest_blocks_entry(
+    forest: AnchorForest, device_str: str, dtype: torch.dtype
+) -> "tuple[torch.Tensor, torch.cuda.Event | None]":
+    dev = torch.device(device_str)
+    with torch.inference_mode(False), torch.no_grad():
+        blocks = torch.tensor(forest.blocks, device=dev, dtype=dtype)
+        ready = None
+        if dev.type == "cuda":
+            with torch.cuda.device(dev):
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(dev))
+        return blocks, ready
+
+
+def _forest_blocks_tensor(
+    forest: AnchorForest, device: torch.device | str, dtype: torch.dtype
+) -> torch.Tensor:
+    """Cached ``[n_anchors, 2^depth]`` descendant-block table with stream-order tracking."""
+    dev = torch.device(device)
+    blocks, ready = _forest_blocks_entry(forest, _canonical_device_str(dev), dtype)
+    _record_cached_cuda_ready(ready, dev, (blocks,))
+    return blocks
+
+
+def _replay_tables_ready(
+    forest: AnchorForest, code: ConvCode, device: torch.device | str
+) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
+    """Cached replay tables with CUDA cross-stream readiness and lifetime tracking."""
+    dev = torch.device(device)
+    tables = _replay_tables(forest, code, _canonical_device_str(dev))
+    if dev.type == "cuda":
+        with _replay_resident_lock:
+            entry = _replay_table_ready.get(id(tables[2]))
+            ready = entry[1] if entry is not None and entry[0]() is tables[2] else None
+        _record_cached_cuda_ready(ready, dev, tables)
+    return tables
+
+
 def replay_body(
     body_bits: torch.Tensor,
     forest: AnchorForest,
@@ -482,14 +633,11 @@ def replay_body(
     require_memory(code)
     device = body_bits.device
     rows, cols = body_bits.shape
-    subsets, table_next, table_sub = _replay_tables(forest, code, str(device))
+    require_body_super_symbols(rows, span)
+    subsets, table_next, table_sub = _replay_tables_ready(forest, code, device)
     points = subsets.shape[1]
     shift = points.bit_length() - 1
     mask = (1 << shift) - 1
-    if span < 1 or rows % span:
-        raise GrammarError(
-            f"{rows} positions is not a whole number of span-{span} super-symbols"
-        )
 
     # The recursion looks sequential -- state_r feeds state_{r+1} -- but
     # ConvCode.step is ``register >> 1`` over ``(bit << memory) | state``, a
@@ -500,15 +648,19 @@ def replay_body(
     # of load-time decode on a 355B body.  Principle 1 -- that was the
     # measurement being wrong about the problem, not a price serving pays.
     #
-    # The property is checked against the tables built from ``code.step``, never
-    # assumed: a code that failed it would decode to garbage in silence.
-    shifted = bool(
-        torch.equal(
-            table_next,
-            (torch.arange(code.states, device=device) >> 1).expand(2, -1)
-            | (torch.tensor([[0], [1 << (code.memory - 1)]], device=device)),
+    # The property is checked against ``code.step``, never assumed: a code that
+    # failed it would decode to garbage in silence.  Checking on CPU once per
+    # ``ConvCode`` avoids a per-call GPU-to-host sync and H2D constant upload.
+    if type(code) is ConvCode:
+        shifted = _is_shift_register_code(code)
+    else:
+        shifted = bool(
+            torch.equal(
+                table_next,
+                (torch.arange(code.states, device=device) >> 1).expand(2, -1)
+                | (torch.tensor([[0], [1 << (code.memory - 1)]], device=device)),
+            )
         )
-    )
     if shifted and span > 1:
         return _replay_span(
             body_bits, subsets, table_sub, code.memory, span, initial_state
@@ -688,16 +840,25 @@ def _decode_window(unit: "EncodedUnit", grid: PayloadGrid, code_dtype) -> torch.
             f"the window table names code {int(table.max())} outside the "
             f"{grid.size}-code {grid.name} grid"
         )
-    rates = torch.tensor(unit.rates, device=device)
-    codes = torch.zeros(rows, cols, dtype=code_dtype, device=device)
+    groups = _rate_columns(tuple(unit.rates), device)
     start = getattr(unit, "initial_state", None)
-    for present in sorted(set(unit.rates)):
-        which = torch.nonzero(rates == present).squeeze(1)
+    if len(groups) == 1 and groups[0][1] == slice(None):
+        present = groups[0][0]
+        states = replay_window(
+            unit.body_bits,
+            unit.window_bits,
+            present,
+            None if start is None else start.to(device),
+        )
+        return table[states].to(code_dtype).contiguous()
+    codes = torch.zeros(rows, cols, dtype=code_dtype, device=device)
+    start_dev = None if start is None else start.to(device)
+    for present, which in groups:
         states = replay_window(
             unit.body_bits[:, which],
             unit.window_bits,
             present,
-            None if start is None else start.to(device)[which],
+            None if start_dev is None else start_dev[which],
         )
         codes[:, which] = table[states].to(code_dtype)
     return codes
@@ -1051,7 +1212,6 @@ def decode_codes_mixed(
     grid, forests = _grid_and_forests(forest)
     device = unit.body_bits.device
     rows, cols = unit.body_bits.shape
-    rates = torch.tensor(unit.rates, device=device)
     # uint8, not int64: a code is a 4-bit nibble.  Carrying the decoder's whole
     # output at eight bytes a nibble made the completion lookup cost more than
     # the trellis replay it followed.
@@ -1063,9 +1223,12 @@ def decode_codes_mixed(
     if getattr(unit, "body", BodyKind.TCQ) is BodyKind.WINDOW:
         codes = _decode_window(unit, grid, code_dtype)
         if apply_release and unit.release_index.numel():
+            codes = codes.contiguous()
             codes.reshape(-1)[unit.release_index] = unit.release_code.to(code_dtype)
         return codes
-    codes = torch.zeros(rows, cols, dtype=code_dtype, device=device)
+    groups = _rate_columns(tuple(unit.rates), device)
+    single_full = len(groups) == 1 and groups[0][1] == slice(None)
+    codes = None if single_full else torch.zeros(rows, cols, dtype=code_dtype, device=device)
     span = getattr(unit, "span", 1)
     # A shard's start state is per column, so it is sliced by the same
     # ``which`` the body is: a rate group's columns carry their own states.
@@ -1087,15 +1250,14 @@ def decode_codes_mixed(
     # plane's recorded element count), so a reader holding only bytes has it.
     # An explicit ``completion`` argument still truncates -- but it can only
     # truncate, never reach past what was written.
-    for present in sorted(set(unit.rates)):
+    for present, which in groups:
         picked = forests[present]
         depth = picked.cap - picked.rate
         limit = getattr(unit, "completion_limit", None)
         written = depth if limit is None else min(limit, depth)
         level = written if completion is None else min(completion, written)
-        which = torch.nonzero(rates == present).squeeze(1)
-        body = unit.body_bits[:, which].contiguous()
-        comp = unit.completion_bits[:, which].contiguous()
+        body = unit.body_bits.contiguous() if single_full else unit.body_bits[:, which].contiguous()
+        comp = unit.completion_bits.contiguous() if single_full else unit.completion_bits[:, which].contiguous()
         # A truncating read must narrow the completion WORD as well as the
         # descendant table.  ``reachable`` keeps 2^level columns, but the
         # stored word still holds the full 2^written-wide index, so indexing
@@ -1107,8 +1269,8 @@ def decode_codes_mixed(
         # -- they all decode at the level they encoded.
         if level < written:
             comp = comp >> (written - level)
-        subsets, table_next, table_sub = _replay_tables(picked, code, str(device))
-        blocks = torch.tensor(picked.blocks, device=device, dtype=code_dtype)
+        subsets, table_next, table_sub = _replay_tables_ready(picked, code, device)
+        blocks = _forest_blocks_tensor(picked, device, code_dtype)
         reachable = blocks[:, :: 1 << (depth - level)].contiguous()
         points = subsets.shape[1]
         shift = points.bit_length() - 1
@@ -1136,6 +1298,7 @@ def decode_codes_mixed(
             is None
             else None
         )
+        start_slice = None if start is None else (start if single_full else start[which])
         args = (
             body if run is None or body.dtype == torch.uint8 else body.to(torch.uint8),
             subsets.reshape(-1).to(torch.uint8),
@@ -1147,18 +1310,26 @@ def decode_codes_mixed(
             code.memory,
             points,
             reachable.shape[1],
-            None if start is None else start[which],
+            start_slice,
         )
         if run is not None:
             fused = _run_fused(run, args, "decode")
             if fused is not None:
-                codes[:, which] = fused
+                if single_full:
+                    codes = fused
+                else:
+                    codes[:, which] = fused
                 continue
         anchors = replay_body(
-            body, picked, code, span, None if start is None else start[which]
+            body, picked, code, span, start_slice
         )
-        codes[:, which] = reachable.long()[anchors, comp.long()].to(code_dtype)
+        decoded = reachable.long()[anchors, comp.long()].to(code_dtype)
+        if single_full:
+            codes = decoded
+        else:
+            codes[:, which] = decoded
     if apply_release and unit.release_index.numel():
+        codes = codes.contiguous()
         codes.reshape(-1)[unit.release_index] = unit.release_code.to(code_dtype)
     return codes
 

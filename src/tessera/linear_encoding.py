@@ -483,22 +483,57 @@ def encode_linears_planes(
     def finish_one(frame):
         return _frame_and_parse(frame, verify)
 
+    verify_memo: dict = {}
+    pending_checks: list[tuple[str, torch.Tensor | bool]] = []
+
+    def _mismatch(unit_name: str) -> GrammarError:
+        return GrammarError(
+            f"{unit_name}: the bytes do not decode to the encoder's own "
+            "reconstruction -- refusing to write a unit whose surrogate "
+            "and payload disagree"
+        )
+
+    def _flush_checks(*, suppress_context: bool = False) -> None:
+        if not pending_checks:
+            return
+        tensor_idx = [i for i, (_, ok) in enumerate(pending_checks) if isinstance(ok, torch.Tensor)]
+        results = [ok for _, ok in pending_checks]
+        if tensor_idx:
+            resolved = torch.stack([pending_checks[i][1] for i in tensor_idx]).tolist()
+            for i, val in zip(tensor_idx, resolved):
+                results[i] = bool(val)
+        names_checked = [n for n, _ in pending_checks]
+        pending_checks.clear()
+        for unit_name, ok in zip(names_checked, results):
+            if not ok:
+                err = _mismatch(unit_name)
+                if suppress_context:
+                    raise err from None
+                raise err
+
     out = []
-    for (name, weight, unit), (region, blob, parsed) in _pipeline(
-            prepare_one, finish_one, zip(names, weights, units)):
-        if verify:
-            recovered = _read_container_artifact(parsed, device=weight.device)
-            reference = reconstruct_unit(unit, forests, code)
-            if not torch.equal(recovered, reference):
-                raise GrammarError(
-                    f"{name}: the bytes do not decode to the encoder's own "
-                    "reconstruction -- refusing to write a unit whose surrogate "
-                    "and payload disagree"
-                )
-        out.append((ExportedUnit(
-            name=name, blob=blob, rows=int(weight.shape[0]), columns=columns,
-            q256=q256, exact_bytes=len(region),
-        ), unit, forests))
+    try:
+        for (name, weight, unit), (region, blob, parsed) in _pipeline(
+                prepare_one, finish_one, zip(names, weights, units)):
+            if verify:
+                recovered = _read_container_artifact(parsed, device=weight.device, memo=verify_memo)
+                reference = reconstruct_unit(unit, forests, code)
+                if (count > 1 and recovered.is_cuda and reference.is_cuda
+                        and recovered.device == reference.device
+                        and recovered.dtype == reference.dtype
+                        and recovered.shape == reference.shape):
+                    pending_checks.append((name, (recovered == reference).all()))
+                elif not torch.equal(recovered, reference):
+                    _flush_checks()
+                    raise _mismatch(name)
+            out.append((ExportedUnit(
+                name=name, blob=blob, rows=int(weight.shape[0]), columns=columns,
+                q256=q256, exact_bytes=len(region),
+            ), unit, forests))
+    except BaseException:
+        _flush_checks(suppress_context=True)
+        raise
+    _flush_checks()
     return out
 
 

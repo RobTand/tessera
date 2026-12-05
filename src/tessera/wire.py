@@ -26,7 +26,7 @@ import torch
 
 from .errors import GrammarError, ScaleCodecError
 from .fp8 import E8M0_NAN_BYTE
-from .trellis import body_bits as _body_bits
+from .trellis import body_bits as _body_bits, require_body_super_symbols
 
 __all__ = [
     "refuse_dirty_slack",
@@ -153,8 +153,35 @@ def _from_bits(bits: np.ndarray, width: int) -> np.ndarray:
     return (rows << shifts).sum(axis=1)
 
 
+_CUDA_PACK_UNIFORM_DTYPES = (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+
+
 def pack_uniform(values: torch.Tensor, width: int) -> bytes:
     """Pack a flat integer tensor at a fixed bit width, MSB-first."""
+    if values.is_cuda and width in (4, 8) and values.dtype in _CUDA_PACK_UNIFORM_DTYPES:
+        flat_t = values.detach().resolve_neg().reshape(-1)
+        if flat_t.numel() == 0:
+            return b""
+        if width == 8 and flat_t.dtype == torch.uint8:
+            return flat_t.contiguous().cpu().numpy().tobytes()
+        cap = 1 << width
+        if width == 8 and flat_t.dtype == torch.int8:
+            bad = (flat_t < 0).any()
+        elif width == 4 and flat_t.dtype == torch.uint8:
+            bad = (flat_t >= cap).any()
+        else:
+            bad = ((flat_t < 0) | (flat_t >= cap)).any()
+        narrow_t = flat_t.to(torch.uint8)
+        if width == 4:
+            if narrow_t.numel() % 2:
+                narrow_t = torch.cat((narrow_t, narrow_t.new_zeros(1)))
+            packed_t = (narrow_t[0::2] << 4) | narrow_t[1::2]
+        else:
+            packed_t = narrow_t
+        raw = torch.cat((packed_t, bad.to(torch.uint8).reshape(1))).cpu().numpy()
+        if raw[-1]:
+            _refuse_out_of_range(flat_t.cpu().numpy(), width)
+        return raw[:-1].tobytes()
     flat = values.detach().cpu().numpy().ravel()
     # A width the byte already carries is packed as bytes, not through the
     # one-byte-per-bit expansion ``unpack_uniform`` also skips: the scale-refine
@@ -179,6 +206,15 @@ def unpack_uniform(data: bytes, count: int, width: int, device=None) -> torch.Te
             f"the plane holds {packed.size * 8}"
         )
     _refuse_packed_slack(packed, total, "plane")
+    target = torch.device(device or "cpu")
+    if target.type == "cuda" and width in (4, 8):
+        if count == 0:
+            return torch.empty(0, dtype=torch.int64, device=target)
+        used_bytes = (total + 7) // 8
+        p = torch.frombuffer(bytearray(packed[:used_bytes]), dtype=torch.uint8).to(target)
+        if width == 8:
+            return p[:count].to(torch.int64)
+        return torch.stack((p >> 4, p & 0xF), dim=1).reshape(-1)[:count].to(torch.int64)
     # A width the packed byte already carries is read off that byte instead of
     # through an eight-bytes-per-bit expansion and back (the scale plane is
     # the largest such field on a routed load: 524 288 four-bit refinement
@@ -193,7 +229,7 @@ def unpack_uniform(data: bytes, count: int, width: int, device=None) -> torch.Te
     else:
         bits = np.unpackbits(packed, bitorder="big")[:total]
         values = _from_bits(bits, width)
-    return torch.from_numpy(values).to(device or "cpu")
+    return torch.from_numpy(values).to(target)
 
 
 def _column_to_bits(column: np.ndarray, rate: int, span: int) -> np.ndarray:
@@ -235,10 +271,21 @@ def pack_body(
     rows, cols = body_bits.shape
     if len(rates) != cols:
         raise GrammarError(f"{len(rates)} rates for {cols} columns")
-    if span < 1 or rows % span:
-        raise GrammarError(
-            f"{rows} positions is not a whole number of span-{span} super-symbols"
-        )
+    require_body_super_symbols(rows, span)
+    if rows * cols > 0 and body_bits.is_cuda and len(set(rates)) == 1:
+        r0 = int(rates[0])
+        if r0 < 0:
+            raise GrammarError(f"negative field width: {r0}")
+        if r0 > 0 and r0 + (1 if span > 1 else 0) <= 8:
+            try:
+                from .kernel_wire import pack_body_uniform_cuda
+            except ModuleNotFoundError as exc:
+                if exc.name != "triton":
+                    raise
+            else:
+                packed_cuda = pack_body_uniform_cuda(body_bits, r0, span)
+                if packed_cuda is not None:
+                    return packed_cuda
     # One expression over the plane, on the device the plane lives on, not
     # one ``_column_to_bits`` per column on the host.  The per-column loop
     # cost the encode thread ~0.8 s per eight-unit census batch after the
@@ -353,6 +400,9 @@ def _field_table(rates: "tuple[int, ...]", span: int) -> np.ndarray:
     rate_row = np.asarray(rates, dtype=np.int64)
     if rate_row.size and rate_row.min() < 0:
         raise GrammarError(f"negative field width: {int(rate_row.min())}")
+    if rate_row.size and len(set(rates)) == 1:
+        row_w = np.asarray(field_widths(int(rates[0]), span), dtype=np.int64)
+        return np.broadcast_to(row_w, (rate_row.size, span)).copy()
     return np.asarray(
         [field_widths(int(r), span) for r in rate_row.tolist()], dtype=np.int64
     ).reshape(rate_row.size, span)
@@ -361,10 +411,7 @@ def _field_table(rates: "tuple[int, ...]", span: int) -> np.ndarray:
 def unpack_body(
     data: bytes, rates: "tuple[int, ...]", rows: int, device=None, span: int = 1
 ) -> torch.Tensor:
-    if span < 1 or rows % span:
-        raise GrammarError(
-            f"{rows} positions is not a whole number of span-{span} super-symbols"
-        )
+    require_body_super_symbols(rows, span)
     total = sum(_body_bits(rate, rows, span) for rate in rates)
     # The size and canonical-slack refusals read the PACKED plane, for both
     # paths: the CUDA kernel takes these bytes directly and expands them on
@@ -514,13 +561,16 @@ def unpack_levels(
     if width.size and width.min() < 0:
         raise GrammarError(f"negative completion width in {widths}")
     total = int(width.sum()) * steps if width.size else 0
-    raw = np.unpackbits(np.frombuffer(data, dtype=np.uint8), bitorder="big")
-    bits = raw[:total]
-    if bits.size != total:
+    packed = np.frombuffer(data, dtype=np.uint8)
+    if packed.size * 8 < total:
         raise GrammarError(
-            f"COMPLETION needs {total} bits, the plane holds {bits.size}"
+            f"COMPLETION needs {total} bits, the plane holds {packed.size * 8}"
         )
-    refuse_dirty_slack(raw, total, "COMPLETION")
+    _refuse_packed_slack(packed, total, "COMPLETION")
+    if total == 0:
+        return torch.zeros((steps, len(widths)), dtype=torch.int64, device=device or "cpu")
+    raw = np.unpackbits(packed, bitorder="big")
+    bits = raw[:total]
     out = np.zeros((steps, len(widths)), dtype=np.int64)
     cursor = 0
     for level in range(1, int(width.max()) + 1 if width.size else 1):
@@ -568,6 +618,8 @@ def require_legal_scale_base(scale_base: torch.Tensor, where: str) -> None:
     already on disk are accepted; the legal domain is the scalar codec's, not
     a restatement of it.
     """
+    if scale_base.numel() == 0:
+        return
     reserved = scale_base == E8M0_NAN_BYTE
     if bool(reserved.any()):
         raise ScaleCodecError(
