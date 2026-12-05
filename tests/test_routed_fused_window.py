@@ -1225,8 +1225,9 @@ def _table_layout(bundles, family, layout):
     """The stack with its decode tables rewritten from expert 0's gate table
     (rolled by a per-expert shift): ``shared`` (one table for every expert
     and projection), ``gate_up`` (gate and up read one table per expert, down
-    another), ``uniform_up`` (one table per projection, up's differs), or
-    the stack's own (``natural``)."""
+    another), ``uniform_up`` (one table per projection, up's differs),
+    ``per_expert_up`` (up one row per expert, gate and down one table: each
+    table reloads on its own stride), or the stack's own (``natural``)."""
     if layout == "natural":
         return bundles
     e = bundles.gate.experts
@@ -1234,7 +1235,8 @@ def _table_layout(bundles, family, layout):
     row = getattr(bundles.gate, name)[0]
     shifts = {"shared": ((0,) * e,) * 3,
               "gate_up": (tuple(range(e)), tuple(range(e)), tuple(range(7, 7 + e))),
-              "uniform_up": ((0,) * e, (3,) * e, (0,) * e)}[layout]
+              "uniform_up": ((0,) * e, (3,) * e, (0,) * e),
+              "per_expert_up": ((0,) * e, tuple(range(e)), (0,) * e)}[layout]
     native = {} if family == "value" else {
         "native_all": bundles.gate.native_all[:1].expand(e, -1).contiguous()}
     new = [dataclasses.replace(b, **{name: torch.stack([torch.roll(row, k) for k in s]).contiguous()}, **native)
@@ -1246,7 +1248,8 @@ def _table_layout(bundles, family, layout):
 @pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
 @pytest.mark.parametrize("q256", [1024, 960])
 @pytest.mark.parametrize("layout,rows", [("shared", (1, 1, 1)), ("gate_up", (EXPERTS,) * 3),
-                                         ("uniform_up", (1, 1, 1)), ("natural", None)])
+                                         ("uniform_up", (1, 1, 1)), ("per_expert_up", (1, EXPERTS, 1)),
+                                         ("natural", None)])
 def test_shared_tables_serve_the_bits_of_distinct_tables(family, q256, layout, rows, monkeypatch):
     """The held tables (one ``[1, 2^L]`` row, gate and up one tensor, one
     shared-memory table, loaded once per CTA) give the same output bits as
@@ -1258,7 +1261,7 @@ def test_shared_tables_serve_the_bits_of_distinct_tables(family, q256, layout, r
     if rows is not None:
         assert tuple(int(t.shape[0]) for t in held) == rows
     if layout != "natural":
-        assert (fused.table_gate is fused.table_up) == (layout != "uniform_up")
+        assert (fused.table_gate is fused.table_up) == (layout in ("shared", "gate_up"))
         assert (fused.table_down is fused.table_gate) == (layout != "gate_up")
     monkeypatch.setattr(rf, "shared_tables", lambda tables: tuple(t.clone() for t in tables))
     distinct = _fused(bundles)

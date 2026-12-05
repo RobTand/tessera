@@ -1089,18 +1089,21 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 }
                 wsc[slot * BN + c] = v;
             }
-            // Load the tables on this CTA's first item.  Reload them when the
-            // CTA changes dense role, or changes expert and a table has one
-            // row per expert; a table every expert reads stays loaded.
+            // Load each table on this CTA's first item.  Reload a table when
+            // the CTA changes dense role, or changes expert and that table has
+            // one row per expert; a table every expert reads stays loaded.
             // A grouped multi-role launch visits each role once per superblock group.
             // All producers passed the barrier after their last lookup. Consumers never read the tables.
-            if (last_e < 0 || (e != last_e && (MULTI || (p.table_stride0 | p.table_stride1) != 0))) {
+            {
                 constexpr int PER16 = 16 / ELEM_BYTES;   // table entries per 16-byte copy
-                const TabT* t0 = MULTI ? static_cast<const TabT*>(role_pick(p.roles.table, e))
-                                       : static_cast<const TabT*>(p.table0) + e * p.table_stride0;
-                for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
-                    cp_async16(tab + i * PER16, t0 + i * PER16);
-                if (MODE != 2 && !p.gate_up_shared) {
+                const bool moved = e != last_e;
+                if (last_e < 0 || (moved && (MULTI || p.table_stride0 != 0))) {
+                    const TabT* t0 = MULTI ? static_cast<const TabT*>(role_pick(p.roles.table, e))
+                                           : static_cast<const TabT*>(p.table0) + e * p.table_stride0;
+                    for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
+                        cp_async16(tab + i * PER16, t0 + i * PER16);
+                }
+                if (MODE != 2 && !p.gate_up_shared && (last_e < 0 || (moved && p.table_stride1 != 0))) {
                     const TabT* t1 = static_cast<const TabT*>(p.table1) + e * p.table_stride1;
                     for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
                         cp_async16(tab + T1_OFF + i * PER16, t1 + i * PER16);
@@ -2980,13 +2983,16 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 desc[slot * 8 + 6] = nkc;
                 desc[slot * 8 + 7] = ks;
             }
-            // The code table(s), 16 KB each: on the CTA's first item, and on an
-            // expert change when a table has one row per expert.
-            if (last_e < 0 || (e != last_e && (p.codes_stride0 | p.codes_stride1) != 0)) {
-                const uint8_t* t0 = p.codes0 + e * p.codes_stride0;
-                for (int i = tid; i < TABLE_BYTES / 16; i += PRODUCER_THREADS)
-                    cp_async16(smem + L::OFF_TABLES + 16 * i, t0 + 16 * i);
-                if (MODE != 2 && !p.gate_up_shared) {
+            // Each code table, 16 KB: on the CTA's first item, and on an
+            // expert change when that table has one row per expert.
+            {
+                const bool moved = e != last_e;
+                if (last_e < 0 || (moved && p.codes_stride0 != 0)) {
+                    const uint8_t* t0 = p.codes0 + e * p.codes_stride0;
+                    for (int i = tid; i < TABLE_BYTES / 16; i += PRODUCER_THREADS)
+                        cp_async16(smem + L::OFF_TABLES + 16 * i, t0 + 16 * i);
+                }
+                if (MODE != 2 && !p.gate_up_shared && (last_e < 0 || (moved && p.codes_stride1 != 0))) {
                     const uint8_t* t1 = p.codes1 + e * p.codes_stride1;
                     for (int i = tid; i < TABLE_BYTES / 16; i += PRODUCER_THREADS)
                         cp_async16(smem + T1_OFF + 16 * i, t1 + 16 * i);
