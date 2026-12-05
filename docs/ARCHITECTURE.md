@@ -20,6 +20,8 @@ Resident tensors hold the packed columns, bit offsets, rates, lookup values and 
 The endpoint receipt lists each buffer on a populated rank. A padding-only rank holds zero gather bytes.
 The stock twin stores the dequantized embedding under its original weight name.
 Gather has its own route record. The census checks declared structure against observed kind before launch lookup or fallback for body and MTP draft records.
+An omitted structure defaults to dense. Dense records must match the declaration name exactly.
+A `routed_experts` child gets credit from a `routed_moe` declaration only when the record kind is `moe`.
 A mismatch or unsupported structure gives the record zero cell coverage and makes launch agreement false.
 
 ## Standalone RDNA window projections

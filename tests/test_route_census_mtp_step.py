@@ -157,23 +157,31 @@ def test_a_collapsed_table_names_its_phases_through_the_contract():
 # --- the served records -----------------------------------------------------
 
 
-@pytest.mark.parametrize(("structure", "kind"), [
-    pytest.param("routed_moe", "moe", id="matching"),
-    pytest.param("dense", "moe", id="dense-declaration"),
-    pytest.param("embedding_gather", "moe", id="embedding-declaration"),
-    pytest.param("routed_moe", "embedding_gather", id="embedding-record"),
-    pytest.param("routed_moe", "dense", id="dense-record"),
+@pytest.mark.parametrize(("fields", "kind", "child", "agrees"), [
+    pytest.param({"structure": "routed_moe"}, "moe", True, True, id="matching"),
+    pytest.param({"structure": "dense"}, "moe", True, False, id="dense-declaration"),
+    pytest.param({"structure": "embedding_gather"}, "moe", True, False, id="embedding-declaration"),
+    pytest.param({"structure": "routed_moe"}, "embedding_gather", True, False, id="embedding-record"),
+    pytest.param({"structure": "routed_moe"}, "dense", True, False, id="dense-record"),
+    pytest.param({"structure": "dense"}, "dense", True, False, id="dense-child"),
+    pytest.param({}, "dense", False, True, id="omitted-structure"),
+    pytest.param({"structure": None}, "dense", False, False, id="null-structure"),
+    pytest.param({"structure": "invalid"}, "dense", False, False, id="invalid-structure"),
 ])
-def test_draft_census_checks_declared_structure(structure, kind):
+def test_draft_census_checks_declared_structure(fields, kind, child, agrees):
     tool = _tool()
     fixture = _fixture()
     plan = _k1_plan(tool, fixture)
     family, operator = "TESSERA_BF16", "bf16_unquantized"
     source, module = next(iter(fixture["draft"]["source_to_module"].items()))
-    name = module + ".routed_experts"
+    if kind == "dense":
+        source, module = (name.removesuffix("experts") + "down_proj" for name in (source, module))
+    name = module + ".routed_experts" if child else module
+    structure = fields.get("structure", "dense")
+    cell_structure = {"moe": "routed_moe", "dense": "dense"}.get(kind, "routed_moe")
     cell = next(c for c in load_serving_contract()["lane_eligibility"]["cells"]
                 if c["family"] == PAYLOAD_FAMILY_BY_ROUTE[family] and c["regime"] == "batch"
-                and c["structure"] == "routed_moe" and c["platform"] == "sm_121"
+                and c["structure"] == cell_structure and c["platform"] == "sm_121"
                 and "eager" in c["runtime"]["execution_modes"]
                 and c["activation_contract"] == operator and "5be13705" in c["runtime"]["image"])
     symbol, decoder = (cell["executes"][0][k] for k in ("symbol", "decoder"))
@@ -191,31 +199,44 @@ def test_draft_census_checks_declared_structure(structure, kind):
            "by_regime": {"batch": {"calls": 2, "first_m": prefill_m, "latest_m": generation_m,
                                     "first": records(name, prefill_m, kind),
                                     "latest": records(name, generation_m, kind)}}}
+    check_body = (structure, kind) == ("dense", "dense")
+    body_name = "body.routed_experts" if check_body and child else "body"
+    body_kind = "dense" if cell_structure == "dense" else "moe"
     result = tool.validate_census_observations(
-        phases_by_rank={p: [records("body", m, "moe")] for p, m in plan["expected_m"].items()},
+        phases_by_rank={p: [records(body_name, m, body_kind)] for p, m in plan["expected_m"].items()},
         identities=[identity], refusals_by_rank=[{}], declared={"body": family},
-        declared_rungs={"body": 1024}, phase_plan=plan, mode="resident", platform=cell["platform"],
+        declared_rungs={"body": 1024},
+        module_schemes={"body": dict(fields, family=family)} if check_body else None,
+        phase_plan=plan, mode="resident", platform=cell["platform"],
         runtime_image=cell["runtime"]["image"], execution_mode="eager", compiled=False, cells=[cell],
         contract_for={family: operator}, expected=lambda *_: {(symbol, decoder)},
         symbol_for={}, symbol_base=lambda value: value, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
         policy_prefixes=(f"{family}:",),
         draft={"arms": {"decode_arm": [row]}, "declared": {source: family}, "rungs": {source: 1024},
-               "structures": {source: structure}, "source_to_module": mapping,
+               "structures": tool.draft_declared_structures({source: fields}, mapping),
+               "source_to_module": mapping,
                "batch_prompts": 0, "speculative_config": fixture["draft"]["speculative_config"],
                "native_decoder": lambda _: decoder, "supported_families": {family}})
     agreement = result["draft"]["cell_launch_agreement"]
-    if (structure, kind) == ("routed_moe", "moe"):
-        assert result["problems"] == [] and agreement["agrees"] is True
-        expected_coverage = 1
+    (block,) = agreement["structures"].values()
+    coverage = dict.fromkeys(CENSUS_PHASE_REGIMES, int(agrees))
+    assert {p: row["covered_by_cell"] for p, row in block["phases"].items()} == coverage
+    assert agreement["agrees"] is agrees
+    if agrees:
+        assert result["problems"] == []
     else:
         for phase in CENSUS_PHASE_REGIMES:
             assert any(p.startswith(f"draft rank 0 {phase}: {name} structure={structure!r} kind={kind!r}")
                        for p in result["problems"]), result["problems"]
-        assert agreement["agrees"] is False
-        expected_coverage = 0
-    (block,) = agreement["structures"].values()
-    assert {p: entry["covered_by_cell"] for p, entry in block["phases"].items()} == {
-        p: expected_coverage for p in CENSUS_PHASE_REGIMES}
+    if check_body:
+        body_agreement = result["cell_launch_agreement"]
+        assert body_agreement["agrees"] is agrees
+        assert {p: row["covered_by_cell"]
+                for p, row in body_agreement["structures"]["dense"]["phases"].items()} == coverage
+        if not agrees:
+            for phase in CENSUS_PHASE_REGIMES:
+                assert any(p.startswith(f"{phase}: {body_name} structure='dense' kind='dense'")
+                           for p in result["problems"])
 
 
 def test_the_r5_records_replay_clean_under_the_k1_plan():
