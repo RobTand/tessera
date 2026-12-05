@@ -3918,9 +3918,12 @@ def _main(resources):
                     vocab_tensors[name] = (*tensor.shape, tensor.element_size())
                 if name == EMBEDDING_WEIGHT and embedding is not None:
                     module = module_of(name)
-                    blob, scheme, record, reference = encode_embedding(
-                        tensor.to(args.device), embedding, verify=not args.no_verify,
-                        fit_tp=args.fit_tp_size, stock_twin=twin is not None)
+                    try:
+                        blob, scheme, record, reference = encode_embedding(
+                            tensor.to(args.device), embedding, verify=not args.no_verify,
+                            fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale)
+                    except GrammarError as exc:
+                        raise SystemExit(f"{EMBEDDING_WEIGHT}: {exc}") from exc
                     shard_payload[module + ".wire_bytes"] = blob
                     if embedding_scale is not None:
                         shard_payload[module + ".trellis_input_global_scale"] = torch.tensor(embedding_scale, dtype=torch.float32)

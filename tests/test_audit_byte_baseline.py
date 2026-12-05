@@ -14,7 +14,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from _tied_vocab import CHOICES
+from torch._subclasses.fake_tensor import FakeTensorMode
+from _tied_vocab import CHOICES, CONFIG, CUDA_CONFIG, KEY, TWO_RUN, cpu_repack, source
+
+from tessera import embedding_export
 
 import tessera.export as export_module
 import tessera.scale_channel
@@ -653,24 +656,263 @@ def test_mixed_dense_partitions_preserve_source_wire_bytes(tmp_path, monkeypatch
     assert blob == pack_fused(expected)
 
 
-@pytest.mark.parametrize("choice", CHOICES)
-def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice):
-    from _tied_vocab import CONFIG, KEY, OWNER, cpu_repack, source
+def w4a4_scale(choice):
+    """The calibrated input global scale a W4A4 vocabulary is written with."""
+    return {"input_global_scale": 1.0} if choice["grid"] == "E2M1x2" else {}
+
+
+@pytest.mark.parametrize("platform,choice", [(p, c) for p in ("gfx1201", "sm_121") for c in CHOICES]
+                         + [("sm_121", c) for c in TWO_RUN])
+def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice, platform):
     from tessera.embedding_export import plan_embedding, encode_embedding
+    from tessera.fused import parse_fused
     from tessera.serving.tied_vocab import prepare_tied_vocab
     from tessera.serving.residency import resident_storage_bytes
+    from tessera.unit_artifact import parse_unit_metadata
 
-    weight = source(tmp_path)
-    plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CONFIG, choice, 2, platform="gfx1201")
-    data, scheme, record, ref = encode_embedding(weight, plan, verify=True, fit_tp=2, stock_twin=True)
+    config = CONFIG if platform.startswith("gfx") else CUDA_CONFIG
+    weight = source(tmp_path, config)
+    plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, config, choice, 2, platform=platform)
+    data, scheme, record, ref = encode_embedding(weight, plan, verify=True, fit_tp=2, stock_twin=True,
+                                                 **w4a4_scale(choice))
     blob = data.numpy().tobytes()
     assert len(blob) == scheme["wire_bytes"] == record["container_bytes"]
     assert scheme["structure"] == record["structure"] == "tied_vocab"
-    cpu_repack(monkeypatch)
+    rates = parse_unit_metadata(parse_fused(blob)[0].blob).rates
+    assert (choice in TWO_RUN) == (len(set(rates)) == 2)
+    cpu_repack(monkeypatch, platform)
     for tp, rank in ((1, 0), (2, 0), (2, 1)):
         width = 128 // tp
         cut = (rank * width, (rank + 1) * width)
         prepared = prepare_tied_vocab(blob, scheme, cut, weight.device, 1.0 if choice["grid"] == "E2M1x2" else None)
         price = record["resident_bytes_resident_mode"] if tp == 1 else record["resident_bytes_by_rank"][rank]
         assert resident_storage_bytes(prepared.named_tensors()) == price
-        assert torch.equal(prepared.gather(torch.arange(width)), ref[slice(*cut)])
+        rows = prepared.gather(torch.cat([torch.arange(width), torch.tensor([-1, width])]))
+        assert torch.equal(rows[:width], ref[slice(*cut)])
+        assert not rows[width:].view(torch.int16).any()
+
+
+# The CUDA fused-window vocabulary gather (tessera#2434): metadata refusals and kernel parity.
+NVIDIA = torch.cuda.is_available() and torch.version.hip is None
+cuda = pytest.mark.skipif(not NVIDIA, reason="the gather is an NVIDIA CUDA kernel")
+UNIQUE = CHOICES[:3] + TWO_RUN[1:]  # BF16, E4M3 and E2M1 planes; a two-run E4M3 descriptor
+#: 1152 rows cross a 512-row tile (BF16, E4M3) and a 512-tuple tile (E2M1) at TP1; the TP2 rank-1 cut
+#: starts at row 576 from the wire's carried history.
+LARGE = dict(CUDA_CONFIG, vocab_size=1152)
+CUTS = [(1, 0), (2, 1)]
+
+
+def device_platform(choice):
+    """The live NVIDIA device's platform token; skip a family its fused library cannot build for."""
+    from tessera.e4m3_operands import E2M1_MMA_PLATFORMS
+    from tessera.serving.backend import probed_platform_token
+
+    token = probed_platform_token(torch.device("cuda"), torch)
+    if choice["grid"] == "E2M1x2" and token not in E2M1_MMA_PLATFORMS:
+        pytest.skip(f"the E2M1 library needs {E2M1_MMA_PLATFORMS}, this device is {token}")
+    return token
+
+
+def encoded_vocab(tmp_path, monkeypatch, choice, config=CUDA_CONFIG, platform="sm_121"):
+    """One CUDA tied vocabulary written for TP2: its container, scheme, record and stock twin."""
+    from tessera.embedding_export import encode_embedding, plan_embedding
+
+    weight = source(tmp_path, config)
+    encode = embedding_export.encode_linear
+    monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: encode(*a, **dict(kw, scale_refit=0)))
+    plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, config, choice, 2, platform=platform)
+    data, scheme, record, ref = encode_embedding(weight, plan, verify=False, fit_tp=2, stock_twin=True,
+                                                 **w4a4_scale(choice))
+    return data.numpy().tobytes(), scheme, record, ref
+
+
+def prepared_cut(encoded, choice, device, monkeypatch, tp=1, rank=0):
+    """One shard of ``encoded`` prepared on ``device``: the owner, its stock-twin rows and its price."""
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+
+    blob, scheme, record, ref = encoded
+    if device.type == "cpu":
+        cpu_repack(monkeypatch, "sm_121")
+    width = len(ref) // tp
+    cut = (rank * width, (rank + 1) * width)
+    prepared = prepare_tied_vocab(blob, scheme, cut, device, 1.0 if choice["grid"] == "E2M1x2" else None)
+    price = record["resident_bytes_resident_mode"] if tp == 1 else record["resident_bytes_by_rank"][rank]
+    return prepared, ref[slice(*cut)], price
+
+
+def prepared_vocab(tmp_path, monkeypatch, choice, device):
+    """One TP1 CUDA tied vocabulary prepared on ``device``."""
+    platform = device_platform(choice) if device.type == "cuda" else "sm_121"
+    return prepared_cut(encoded_vocab(tmp_path, monkeypatch, choice, platform=platform), choice, device, monkeypatch)
+
+
+def boundary_ids(width):
+    """Each row beside a 512-row and a 1024-row tile edge that the shard holds, and its ends."""
+    return torch.tensor(sorted({i for i in (0, 1, 511, 512, 513, 1023, 1024, 1025, width - 1) if i < width}))
+
+
+def operands(prepared):
+    """The gather op and its arguments, read from the owner's own planes."""
+    r = prepared.role
+    if prepared.gather_pair[0].endswith("e2m1"):
+        return torch.ops.tessera.fused_window_gather_e2m1, [
+            r.words, r.codes, r.init, r.has_init, r.plane, r.lut, prepared.weight_global, r.runs, r.desc,
+            r.rows, r.tile_words]
+    return torch.ops.tessera.fused_window_gather, [
+        r.words, r.table16, r.init, r.has_init, r.wscale, r.runs, r.bdesc, r.rows, r.tile_words, r.library]
+
+
+def mutations(args):
+    """Each operand broken in one way the kernel cannot read: the refusal names the operand."""
+    runs = 5 if len(args) == 10 else 7
+    for name, index, broken in (("words", 0, args[0][:, :8]), ("init", 2, args[2].long()),
+                                ("has_init", 3, args[3].float()), ("runs", runs, args[runs][:, :4])):
+        yield name, [*args[:index], broken, *args[index + 1:]]
+
+
+@pytest.mark.parametrize("choice", UNIQUE)
+def test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake(tmp_path, monkeypatch, choice):
+    prepared, ref, _ = prepared_vocab(tmp_path, monkeypatch, choice, torch.device("cpu"))
+    op, args = operands(prepared)
+    ids = torch.tensor([[3, -1], [127, 128]])
+    assert torch.equal(op(ids, *args)[0, 0], ref[3]) and not op(ids, *args)[1, 1].view(torch.int16).any()
+    with FakeTensorMode() as mode:
+        fake = [mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in args]
+        out = op(mode.from_tensor(ids), *fake)
+        assert out.shape == (2, 2, 256) and out.dtype == torch.bfloat16
+    empty = ids[:0]
+    for name, bad in mutations(args):
+        for call in (lambda: op(ids, *bad), lambda: op(empty, *bad)):
+            with pytest.raises(ValueError, match=name):
+                call()
+        with FakeTensorMode() as mode, pytest.raises(ValueError, match=name):
+            op(mode.from_tensor(empty), *(mode.from_tensor(a) if isinstance(a, torch.Tensor) else a for a in bad))
+    with pytest.raises(ValueError, match="token IDs"):
+        op(ids.float(), *args)
+
+
+@pytest.mark.parametrize("choice,library", [(c, None) for c in UNIQUE] + [(CHOICES[3], "f16")])
+def test_cpu_gather_reads_tile_history_and_the_cut_start_state(tmp_path, monkeypatch, choice, library):
+    from tessera.e4m3_operands import ENV_E4M3_MMA
+    from tessera.serving.residency import resident_storage_bytes
+
+    if library:
+        monkeypatch.setenv(ENV_E4M3_MMA, library)
+    encoded = encoded_vocab(tmp_path, monkeypatch, choice, LARGE)
+    for tp, rank in CUTS:
+        prepared, ref, price = prepared_cut(encoded, choice, torch.device("cpu"), monkeypatch, tp, rank)
+        assert resident_storage_bytes(prepared.named_tensors()) == price
+        assert library is None or prepared.role.library == "e4m3"
+        ids = boundary_ids(len(ref))
+        assert torch.equal(prepared.gather(ids).view(torch.int16), ref[ids].view(torch.int16))
+
+
+def test_tied_vocab_refuses_cuda_shapes_and_the_other_platform_price(tmp_path, monkeypatch):
+    from tessera.embedding_export import encode_embedding, plan_embedding
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+
+    source(tmp_path)
+    for choice in CHOICES:
+        with pytest.raises(ValueError, match="CUDA tied_vocab cannot serve"):
+            plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CONFIG, choice, 1, platform="sm_121")
+    source(tmp_path, CUDA_CONFIG)
+    for platform in ("sm_89", "sm_90"):
+        with pytest.raises(ValueError, match="E2M1 library"):
+            plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CUDA_CONFIG, CHOICES[2], 1, platform=platform)
+    for priced, served in (("gfx1201", "sm_121"), ("sm_121", "gfx1201")):
+        config = CONFIG if priced.startswith("gfx") else CUDA_CONFIG
+        weight = source(tmp_path, config)
+        plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, config, CHOICES[0], 1, platform=priced)
+        data, scheme, _, _ = encode_embedding(weight, plan, verify=False, fit_tp=1, stock_twin=False)
+        with monkeypatch.context() as patch:
+            cpu_repack(patch, served)
+            with pytest.raises(ValueError, match="priced for"):
+                prepare_tied_vocab(data.numpy().tobytes(), scheme, (0, 128), weight.device, None)
+
+
+def test_one_term_e4m3_tied_role_needs_no_vllm_quantizer(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tessera import routed_fused as rf
+    from tessera.serving import native_ops
+
+    role = SimpleNamespace(family="e4m3", device=torch.device("cuda"), window_bits=rf.WINDOW_BITS, quantizer=None,
+                           rows=3, cols=256)
+    assert "native activation quantizer" in rf.fused_dense_window_supported(role)
+    assert "3 rows" in rf.fused_dense_window_supported(role, prequantized=True)
+
+    def absent(*args):
+        raise RuntimeError("dynamic_per_token_scaled_fp8_quant is not registered")
+
+    monkeypatch.setattr(native_ops, "require_native_fp8_quant", absent)
+    prepared, ref, _ = prepared_vocab(tmp_path, monkeypatch, CHOICES[3], torch.device("cpu"))
+    assert torch.equal(prepared.gather(torch.tensor([5])), ref[5:6])
+
+
+@pytest.mark.parametrize("choice,entry", [(CHOICES[0], "dense_gather"), (CHOICES[2], "dense_gather_fp4")])
+def test_tied_vocab_refuses_a_cached_library_without_its_gather(tmp_path, monkeypatch, choice, entry):
+    from types import SimpleNamespace
+    from tessera import routed_fused, routed_fused_e2m1
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+
+    blob, scheme, _, _ = encoded_vocab(tmp_path, monkeypatch, choice)
+    cpu_repack(monkeypatch, "sm_121")
+    for module in (routed_fused, routed_fused_e2m1):
+        monkeypatch.setattr(module, "_ext", lambda *args: SimpleNamespace())
+    with pytest.raises(ValueError, match=f"no {entry};"):
+        prepare_tied_vocab(blob, scheme, (0, 128), torch.device("cpu"), 1.0 if choice["grid"] == "E2M1x2" else None)
+
+
+@cuda
+@pytest.mark.parametrize("tp,rank", CUTS)
+@pytest.mark.parametrize("choice,library", [(c, None) for c in CHOICES + TWO_RUN] + [(CHOICES[3], "f16")])
+def test_cuda_gather_matches_the_stock_twin_and_the_reference_decode(tmp_path, monkeypatch, choice, library, tp, rank):
+    from tessera.e4m3_operands import ENV_E4M3_MMA
+    from tessera.serving.residency import resident_storage_bytes
+
+    if library:
+        monkeypatch.setenv(ENV_E4M3_MMA, library)
+    encoded = encoded_vocab(tmp_path, monkeypatch, choice, LARGE, device_platform(choice))
+    prepared, ref, price = prepared_cut(encoded, choice, torch.device("cuda"), monkeypatch, tp, rank)
+    assert resident_storage_bytes(prepared.named_tensors()) == price
+    op, args = operands(prepared)
+    width = len(ref)
+    local = boundary_ids(width).cuda()
+    for dtype in (torch.int32, torch.int64):
+        far = 2**31 - 1 if dtype == torch.int32 else 2**40
+        ids = torch.cat([local, torch.tensor([-1, width, far], device="cuda")]).to(dtype).reshape(-1, 1)
+        rows = prepared.gather(ids)
+        assert rows.shape == (len(ids), 1, 256)
+        valid = ((ids >= 0) & (ids < width)).cpu()
+        expected = torch.where(valid[..., None], ref[ids.cpu().clamp(0, width - 1)], torch.zeros(()).bfloat16())
+        assert torch.equal(rows.cpu().view(torch.int16), expected.view(torch.int16))
+        cpu = op(ids.cpu(), *(a.cpu() if isinstance(a, torch.Tensor) else a for a in args))
+        assert torch.equal(rows.cpu().view(torch.int16), cpu.view(torch.int16))
+    assert prepared.gather(torch.empty(0, dtype=torch.int64, device="cuda")).shape == (0, 256)
+
+
+@cuda
+@pytest.mark.parametrize("choice", UNIQUE)
+def test_cuda_gather_replays_under_graph_capture(tmp_path, monkeypatch, choice):
+    prepared, ref, _ = prepared_vocab(tmp_path, monkeypatch, choice, torch.device("cuda"))
+    ids = torch.tensor([1, 2, 3], device="cuda")
+    prepared.gather(ids)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        rows = prepared.gather(ids)
+    ids.copy_(torch.tensor([127, -5, 9]))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(rows[0].cpu(), ref[127]) and torch.equal(rows[2].cpu(), ref[9])
+    assert not rows[1].view(torch.int16).any()
+
+
+@cuda
+@pytest.mark.parametrize("choice", UNIQUE)
+def test_cuda_gather_refuses_misplaced_operands(tmp_path, monkeypatch, choice):
+    prepared, _, _ = prepared_vocab(tmp_path, monkeypatch, choice, torch.device("cuda"))
+    op, args = operands(prepared)
+    ids = torch.tensor([0], device="cuda")
+    with pytest.raises(ValueError, match="words"):
+        op(ids, args[0].cpu(), *args[1:])
+    with pytest.raises(ValueError, match="on cpu"):
+        op(ids.cpu(), *args)

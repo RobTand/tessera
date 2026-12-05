@@ -25,6 +25,9 @@ E4M3_MMA_DEFAULT = "auto"
 
 def library_for(family: str, token: str | None = None) -> str:
     """Select the fused window library for the device token or the optional offline --target-platform."""
+    if family == "e2m1" and token is not None and token not in E2M1_MMA_PLATFORMS:
+        raise ValueError(f"the E2M1 library's block-scaled mma.sync needs {' or '.join(E2M1_MMA_PLATFORMS)}, "
+                         f"got {token}")
     if family != "e4m3":
         return family
     choice = os.environ.get(ENV_E4M3_MMA, E4M3_MMA_DEFAULT)

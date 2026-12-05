@@ -1473,7 +1473,7 @@ def quantize_e4m3_two_term_packed(x: torch.Tensor, *, library=None, pad_zero_row
     return _ext(library).quantize_t2_packed(x, pad_zero_row)
 
 
-def fused_dense_window_supported(bundle, *, two_term: bool = False) -> "str | None":
+def fused_dense_window_supported(bundle, *, two_term: bool = False, prequantized: bool = False) -> "str | None":
     """Why the dense identity refuses a prepared role, or ``None`` when it serves it.
 
     ``bundle`` is a ``window_gemm.PreparedWindowGemm`` (the frozen role the
@@ -1507,7 +1507,7 @@ def fused_dense_window_supported(bundle, *, two_term: bool = False) -> "str | No
         return f"window_bits {bundle.window_bits} != {WINDOW_BITS}"
     if two_term and bundle.quantizer is not None:
         return "two-term FP8 requires a role prepared without a one-term quantizer"
-    if not two_term and fam == "e4m3" and bundle.quantizer != "native":
+    if not two_term and not prequantized and fam == "e4m3" and bundle.quantizer != "native":
         return "the role was prepared without the native activation quantizer"
     cols, rows = int(bundle.cols), int(bundle.rows)
     reason = fused_dense_shape_reason(rows, cols)
@@ -1613,9 +1613,13 @@ class FusedDenseWindowRole:
         yield "fused_bdesc", self.bdesc
 
 
-def prepare_dense_role(bundle, *, two_term: bool = False) -> FusedDenseWindowRole:
-    """The kernel inputs for an admitted role; builds the family's library first."""
-    reason = fused_dense_window_supported(bundle, two_term=True) if two_term else fused_dense_window_supported(bundle)
+def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = False) -> FusedDenseWindowRole:
+    """The kernel inputs for an admitted role; builds the family's library first.
+
+    ``prequantized`` admits a one-term E4M3 role whose caller passes its own E4M3 codes and scales,
+    so the role needs no activation quantizer of its own."""
+    options = {name: True for name, on in (("two_term", two_term), ("prequantized", prequantized)) if on}
+    reason = fused_dense_window_supported(bundle, **options)
     if reason is not None:
         raise GrammarError(f"the fused dense identity refuses this role: {reason}")
     library = library_for_device(bundle.family, bundle.device)

@@ -343,6 +343,10 @@ def rdna_routed_stack_resident_bytes(
     return units_bytes, stack_bytes
 
 
+#: The column rates the fused routed and tied-vocabulary window launches read.
+FUSED_RATE_MAX = 8
+
+
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
                                       *, window_bits: int, tile_rows: int, backend: str = "cuda") -> int:
     """Price packed words, weight scales, init and has_init for one rank-local projection."""
@@ -354,7 +358,7 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     if rows <= 0 or cols <= 0 or len(rates) != cols or tile <= 0 or tile % 8:
         raise ValueError("invalid native routed unit geometry")
     bits = _require_native_window_bits(window_bits, "invalid native routed window layout")
-    if any(rate < 1 or rate > 8 for rate in rates):
+    if any(rate < 1 or rate > FUSED_RATE_MAX for rate in rates):
         raise ValueError("invalid native routed window layout")
     if family == "TESSERA_NVFP4":
         if tile != 512 or rows % 2 or cols % 16:

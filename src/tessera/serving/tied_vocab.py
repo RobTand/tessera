@@ -11,6 +11,7 @@ from ..compact_prep import prepare_window_compact, prepare_window_lut_compact
 from ..rdna_regdirect_launch import gather_pair
 from ..lane_planes import require_no_post_decode_transforms
 from ..metadata import FP8_T1_UNFLOORED, FP8_T2, requires_input_global_scale
+from ..vocab_gather import fused_window_states, gather_rows, validate_fused_gather_metadata
 from ..vocab_geometry import VOCAB_OWNER, require_tied_vocab, require_vocab_keys, tied_partition
 from .embedding import check_global_ids
 from . import rdna_target
@@ -21,15 +22,215 @@ from .telemetry import emit_route
 
 @torch.library.custom_op("tessera::tied_vocab_unfloored_fp8", mutates_args=())
 def _unfloored_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    from ..rdna_quant import e4m3_per_row_unfloored_t2
+    x = x.resolve_neg().contiguous()
+    if torch.version.hip:
+        from ..rdna_quant import e4m3_per_row_unfloored_t2
 
-    high, scale, _, _ = e4m3_per_row_unfloored_t2(x.resolve_neg().contiguous())
-    return high, scale
+        high, scale, _, _ = e4m3_per_row_unfloored_t2(x)
+        return high, scale
+    from ..routed_fused import quantize_e4m3_two_term_packed
+
+    codes, scales = quantize_e4m3_two_term_packed(x)
+    return codes[0], scales[0]
 
 
 @_unfloored_fp8.register_fake
 def _unfloored_fp8_fake(x):
     return x.new_empty(x.shape, dtype=torch.float8_e4m3fn), x.new_empty(x.shape[:1], dtype=torch.float32)
+
+
+def _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library):
+    from ..routed_fused import LIBRARIES, TABLE_ENTRIES, library_mma8
+
+    if library not in LIBRARIES:
+        raise ValueError(f"CUDA gather library must be one of {sorted(LIBRARIES)}, got {library!r}")
+    table_dtype = torch.uint8 if library_mma8(library) else torch.int16
+    return validate_fused_gather_metadata(
+        ids, rows, tile_words, words, init, has_init, runs, bdesc,
+        lambda cols: [("table", table, (1, TABLE_ENTRIES), table_dtype), ("wscale", wscale, (1, rows), torch.float32)])
+
+
+@torch.library.custom_op("tessera::fused_window_gather", mutates_args=())
+def _fused_gather(ids: torch.Tensor, words: torch.Tensor, table: torch.Tensor, init: torch.Tensor,
+                  has_init: torch.Tensor, wscale: torch.Tensor, runs: torch.Tensor, bdesc: torch.Tensor,
+                  rows: int, tile_words: int, library: str) -> torch.Tensor:
+    """BF16 rows ``ids`` of one dense role from the planes ``routed_fused.dense_forward`` reads.
+
+    Each value is the table entry times the row scale, rounded once to BF16; an ID outside
+    ``[0, rows)`` gives a zero row and reads no plane.  One launch, no host synchronisation.
+    """
+    from ..routed_fused import _ext, library_mma8
+
+    cols = _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library)
+
+    def native(flat, out):
+        _ext(library).dense_gather(flat, out, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words)
+
+    def reference(_tiles, index):
+        view = torch.float8_e4m3fn if library_mma8(library) else torch.float16 if library == "e4m3" else torch.bfloat16
+        states = fused_window_states(words, init, has_init, runs, bdesc, tile_words, index)
+        return table.reshape(-1).view(view).float()[states] * wscale.reshape(-1)[index, None]
+
+    return gather_rows(ids, rows, cols, native, reference)
+
+
+@_fused_gather.register_fake
+def _fused_gather_fake(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library):
+    cols = _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows, tile_words, library)
+    return ids.new_empty((*ids.shape, cols), dtype=torch.bfloat16)
+
+
+def _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc, rows, tile_words):
+    from ..routed_fused import TABLE_ENTRIES
+
+    return validate_fused_gather_metadata(
+        ids, rows, tile_words, words, init, has_init, runs, desc,
+        lambda cols: [("codes", codes, (1, TABLE_ENTRIES), torch.uint8),
+                      ("plane", plane, (1, rows * cols // 32), torch.uint8), ("lut", lut, (1, 16), torch.uint8),
+                      ("weight_global", weight_global, (1,), torch.float32)], e2m1=True)
+
+
+@torch.library.custom_op("tessera::fused_window_gather_e2m1", mutates_args=())
+def _fused_gather_e2m1(ids: torch.Tensor, words: torch.Tensor, codes: torch.Tensor, init: torch.Tensor,
+                       has_init: torch.Tensor, plane: torch.Tensor, lut: torch.Tensor, weight_global: torch.Tensor,
+                       runs: torch.Tensor, desc: torch.Tensor, rows: int, tile_words: int) -> torch.Tensor:
+    """BF16 rows ``ids`` of one dense E2M1 role from the planes ``routed_fused_e2m1.dense_forward`` reads.
+
+    Each value is e2m1 times (UE4M3 group scale times ``weight_global``), rounded once to BF16; an
+    ID outside ``[0, rows)`` gives a zero row and reads no plane.
+    """
+    from ..alphabet import E2M1_VALUES
+    from ..routed_fused_e2m1 import _ext
+
+    cols = _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
+                                rows, tile_words)
+
+    def native(flat, out):
+        _ext().dense_gather_fp4(flat, out, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
+                                rows, tile_words)
+
+    def reference(_tiles, index):
+        odd = (index % 2 == 1)[:, None]
+        code = codes.reshape(-1)[fused_window_states(words, init, has_init, runs, desc, tile_words, index // 2)].long()
+        group = plane.reshape(-1)[(torch.arange(cols) // 16) * (rows // 2) + index[:, None] // 2].long()
+        scale = lut.reshape(-1).view(torch.float8_e4m3fn).float() * weight_global.reshape(())
+        nibble = torch.where(odd, code & 15, code >> 4)
+        return torch.tensor(E2M1_VALUES)[nibble] * scale[torch.where(odd, group & 15, group >> 4)]
+
+    return gather_rows(ids, rows, cols, native, reference)
+
+
+@_fused_gather_e2m1.register_fake
+def _fused_gather_e2m1_fake(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc, rows, tile_words):
+    cols = _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_global, runs, desc,
+                                rows, tile_words)
+    return ids.new_empty((*ids.shape, cols), dtype=torch.bfloat16)
+
+
+class FusedVocabulary:
+    """One shard of a tied BF16 or E4M3 vocabulary on CUDA: one fused dense role, one allocation.
+
+    ``apply`` is ``tessera::fused_window_dense`` (``_t2`` for two-term FP8) and ``gather`` reads the
+    same planes.  The role keeps no Triton plane and the module no second row scale.
+    """
+
+    def __init__(self, role, *, two_term: bool):
+        self.role, self.two_term = role, two_term
+
+    @property
+    def device(self):
+        return self.role.words.device
+
+    @property
+    def launch_pair(self):
+        from .native_window import (FUSED_WINDOW_DENSE_LIBRARY_DECODER, FUSED_WINDOW_DENSE_SYMBOL,
+                                    FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER, FUSED_WINDOW_DENSE_T2_SYMBOL)
+
+        if self.two_term:
+            return FUSED_WINDOW_DENSE_T2_SYMBOL, FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER[self.role.library]
+        return FUSED_WINDOW_DENSE_SYMBOL, FUSED_WINDOW_DENSE_LIBRARY_DECODER[self.role.library]
+
+    @property
+    def gather_pair(self):
+        return "tessera::fused_window_gather", "native_fused_window_gather_" + self.role.library
+
+    def named_tensors(self):
+        r = self.role
+        yield from (("words", r.words), ("init", r.init), ("wscale", r.wscale), *r.named_tables())
+
+    def packed_bytes(self):
+        return sum(t.numel() * t.element_size() for _, t in self.named_tensors())
+
+    def gather(self, ids):
+        r = self.role
+        return _fused_gather(ids, r.words, r.table16, r.init, r.has_init, r.wscale, r.runs, r.bdesc,
+                             r.rows, r.tile_words, r.library)
+
+    def apply(self, x, a_scale=None):
+        from .native_window import _fused_window_dense, _fused_window_dense_t2
+
+        r = self.role
+        quantized = a_scale is not None
+        if (x.ndim != 2 or int(x.shape[1]) != r.cols or x.device != self.device
+                or x.dtype != (torch.float8_e4m3fn if quantized else torch.bfloat16)
+                or (quantized and (not r.fp8 or self.two_term or a_scale.dtype != torch.float32
+                                   or a_scale.numel() != x.shape[0]))):
+            raise ValueError(f"{VOCAB_OWNER} {r.library} projection expects BF16 x (one-term E4M3: E4M3 x and "
+                             f"FP32 [M] a_scale) [M, {r.cols}] on {self.device}, got {x.dtype} {tuple(x.shape)}")
+        if not x.shape[0]:
+            return x.new_empty((0, r.rows), dtype=torch.bfloat16)
+        if quantized != (r.fp8 and not self.two_term):
+            raise ValueError(f"{VOCAB_OWNER} one-term E4M3 projection takes the tied method's E4M3 codes and scales")
+        planes = ([r.words], [r.table16], [r.init], [r.has_init], [r.wscale], [r.runs], [r.bdesc],
+                  [r.rows], [r.tile_words], [r.slot_words], r.cols)
+        if self.two_term:
+            return _fused_window_dense_t2(x, *planes)
+        return _fused_window_dense(x, a_scale, *planes, r.fp8)
+
+
+class E2M1Vocabulary:
+    """One shard of a tied E2M1 vocabulary on CUDA: one dense E2M1 role and the wire's weight global.
+
+    ``apply`` is ``tessera::fused_window_dense_e2m1``; ``gather`` reads the same planes and scales
+    each value by the weight global, which the role keeps only as a ratio to the activation global.
+    """
+
+    def __init__(self, role, weight_global):
+        self.role, self.weight_global = role, weight_global
+
+    @property
+    def device(self):
+        return self.role.words.device
+
+    @property
+    def launch_pair(self):
+        from .nvfp4_route import GEMM_SYMBOL
+        from .telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
+
+        return GEMM_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
+
+    gather_pair = ("tessera::fused_window_gather_e2m1", "native_fused_window_gather_e2m1")
+
+    def named_tensors(self):
+        yield from (*self.role.named_tensors(), ("weight_global", self.weight_global))
+
+    def packed_bytes(self):
+        return sum(t.numel() * t.element_size() for _, t in self.named_tensors())
+
+    def gather(self, ids):
+        r = self.role
+        return _fused_gather_e2m1(ids, r.words, r.codes, r.init, r.has_init, r.plane, r.lut, self.weight_global,
+                                  r.runs, r.desc, r.rows, r.tile_words)
+
+    def apply(self, x):
+        from .nvfp4_route import _dense
+
+        r = self.role
+        if x.ndim != 2 or int(x.shape[1]) != r.cols or x.dtype != torch.bfloat16 or x.device != self.device:
+            raise ValueError(f"{VOCAB_OWNER} E2M1 projection expects BF16 [M, {r.cols}] on {self.device}, "
+                             f"got {x.dtype} {tuple(x.shape)} on {x.device}")
+        return _dense(x, r.gs, [r.rows], [r.tile_words], [r.slot_words], [r.words], [r.codes], [r.init],
+                      [r.has_init], [r.plane], [r.lut], [r.ratio], [r.runs], [r.desc])
 
 
 def require_tied_runtime(mode):
@@ -45,20 +246,59 @@ def require_tied_runtime(mode):
     return model
 
 
+def _require_gather_entry(lib, entry, library):
+    """Refuse at load a cached library binary built before its gather entry existed."""
+    if not hasattr(lib, entry):
+        raise ValueError(f"{VOCAB_OWNER}: the loaded {library!r} fused window library has no {entry}; "
+                         "rebuild it from this source (a TESSERA_LOAD_BUILT binary predates tessera#2434)")
+
+
 def prepare_tied_vocab(blob, scheme, cut, device, scale):
-    rdna_target.require_rdna_device(device, VOCAB_OWNER)
+    on_rdna = rdna_target.is_rdna_device(device)
+    priced = scheme.get("native_library")
+    if on_rdna == (priced is not None):
+        raise ValueError(f"{VOCAB_OWNER}: tied_vocab is priced for {'CUDA' if priced else 'RDNA'}, "
+                         f"but the device is {'RDNA' if on_rdna else 'not RDNA'}; re-export for this platform")
+    if on_rdna:
+        rdna_target.require_rdna_device(device, VOCAB_OWNER)
     (name, wire), = parse_compact_blob_for_scheme(blob, scheme, VOCAB_OWNER, device=device)
     meta = wire.metadata
     require_no_post_decode_transforms(release_positions=meta.release_positions,
                                       diagonals=meta.has_diagonals, rotation=meta.rotation)
     if requires_input_global_scale(scheme["activation_contract"]):
-        from .rdna_a4_dispatch import prepare_rdna_a4_dense
         unit = prepare_window_lut_compact(wire, rows=cut, device=device)
+        if not on_rdna:
+            from ..routed_fused_e2m1 import prepare_dense_role
+            from .native_ops import require_native_fp4_quant
+
+            from ..routed_fused_e2m1 import _ext
+
+            if priced != "e2m1":
+                raise ValueError(f"{VOCAB_OWNER}: E2M1 tied_vocab needs native_library 'e2m1', got {priced!r}")
+            require_native_fp4_quant(f"{VOCAB_OWNER}: the tied vocabulary's A side")
+            weight = torch.tensor([unit.global_scale], dtype=torch.float32, device=device)
+            owner = E2M1Vocabulary(prepare_dense_role(unit, scale), weight)
+            _require_gather_entry(_ext(), "dense_gather_fp4", "e2m1")
+            return owner
+        from .rdna_a4_dispatch import prepare_rdna_a4_dense
         return prepare_rdna_a4_dense([(name, unit)], device=device, input_global=scale, context=VOCAB_OWNER)
+    two_term = scheme["activation_contract"] == FP8_T2
+    if not on_rdna:
+        from .. import routed_fused as rf
+        from ..window_gemm import prepare_window_gemm
+
+        family = "value" if scheme["family"] == "TESSERA_BF16" else "e4m3"
+        rf.library_for_device(family, device, native_library=priced, target=VOCAB_OWNER)
+        unit = prepare_window_compact(wire, rows=cut, device=device, family=family)
+        # One-term E4M3 takes the tied method's own codes and scales (_unfloored_fp8), not vLLM's quantizer.
+        role = rf.prepare_dense_role(prepare_window_gemm(unit, quantizer=None), two_term=two_term,
+                                     prequantized=not two_term)
+        _require_gather_entry(rf._ext(role.library), "dense_gather", role.library)
+        return FusedVocabulary(role, two_term=two_term)
     from .rdna_window_dispatch import prepare_rdna_window_dense
     unit = prepare_window_compact(wire, rows=cut, device=device)
     return prepare_rdna_window_dense([(name, unit)], device=device, family=unit.family,
-                                     two_term=scheme["activation_contract"] == FP8_T2, context=VOCAB_OWNER)
+                                     two_term=two_term, context=VOCAB_OWNER)
 
 
 def build_tied_method(scheme, head, model):
@@ -161,7 +401,9 @@ def build_tied_method(scheme, head, model):
             prepared = layer.prepared
             result = prepared.gather(input_)
             if input_.numel():
-                self.record(layer, prepared, "tied_vocab_gather", gather_pair(scheme["grid"]))
+                cuda = isinstance(prepared, (FusedVocabulary, E2M1Vocabulary))
+                pair = prepared.gather_pair if cuda else gather_pair(scheme["grid"])
+                self.record(layer, prepared, "tied_vocab_gather", pair)
             return result
 
         def apply(self, layer, x, bias=None):

@@ -7,7 +7,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from _tied_vocab import CHOICES, CONFIG, KEY, OWNER, SCALE, WIRE, cpu_repack, fp8_logits, source
+from _tied_vocab import CHOICES, CONFIG, CUDA_CONFIG, KEY, OWNER, SCALE, WIRE, cpu_repack, fp8_logits, source
 from serving_dispatch_support import runtime_modules
 from tessera import embedding_export, export_serving
 from tessera.fused import parse_fused
@@ -15,25 +15,34 @@ from tessera.serving import lane
 from tessera.unit_artifact import read_unit_artifact
 
 
-@pytest.fixture
-def exported(tmp_path, monkeypatch, request):
-    spec = CHOICES[request.param % len(CHOICES)]
+def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_scale=1.0):
+    """Export a source tied vocabulary for TP2 at ``platform``; return the source and output directories."""
     src, out = tmp_path / "source", tmp_path / "out"
     src.mkdir()
-    source(src)
+    weight = source(src, CONFIG if platform.startswith("gfx") else CUDA_CONFIG)
+    if weight_scale != 1.0:
+        save_file({KEY: (weight.float() * weight_scale).bfloat16(), "model.norm.weight": weight[0].clone()},
+                  src / "model.safetensors")
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({KEY: spec}))
-    args = ["export", str(src), str(out), "--device", "cpu", "--layers", "0",
-            "--allow-unserveable", "--target-platform", "gfx1201", "--plan-json", str(plan)]
+    args = ["export", str(src), str(out), "--device", "cpu", "--layers", "0", "--fit-tp-size", "2",
+            "--allow-unserveable", "--target-platform", platform, "--plan-json", str(plan)]
     if spec["grid"] == "E2M1x2":
-        scale = tmp_path / "scale.safetensors"
-        save_file({OWNER + ".input_global_scale": torch.tensor(1.)}, scale)
-        args.extend(["--input-scales", str(scale)])
+        scales = tmp_path / "scale.safetensors"
+        save_file({OWNER + ".input_global_scale": torch.tensor(scale)}, scales)
+        args.extend(["--input-scales", str(scales)])
     encode = embedding_export.encode_linear
     monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: encode(*a, **dict(kw, scale_refit=0)))
     monkeypatch.setattr(sys, "argv", args)
     export_serving.main()
-    if request.param == len(CHOICES):
+    return src, out
+
+
+@pytest.fixture
+def exported(tmp_path, monkeypatch, request):
+    index, platform = request.param if isinstance(request.param, tuple) else (request.param, "gfx1201")
+    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[index % len(CHOICES)], platform)
+    if index == len(CHOICES):
         from tessera.vocab_swap import swap_vocab
         swapped = tmp_path / "swapped"
         swap_vocab(out, src / "model.safetensors", swapped, CHOICES[1], device="cpu")
@@ -41,32 +50,58 @@ def exported(tmp_path, monkeypatch, request):
     return out
 
 
-@pytest.mark.parametrize("exported", range(len(CHOICES) + 1), indirect=True)
+def cuda_tied_pairs(spec):
+    """The (gather, projection) launch pairs a CUDA tied vocabulary publishes for its scheme."""
+    from tessera.serving import native_window as nw
+    from tessera.serving.scheme import FUSED_WINDOW_DENSE_E2M1_SYMBOL
+    from tessera.serving.telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
+
+    library = spec["native_library"]
+    if library == "e2m1":
+        return (("tessera::fused_window_gather_e2m1", "native_fused_window_gather_e2m1"),
+                (FUSED_WINDOW_DENSE_E2M1_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
+    projection = ((nw.FUSED_WINDOW_DENSE_T2_SYMBOL, nw.FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER[library])
+                  if spec["activation_contract"] == "e4m3_per_row_unfloored_t2"
+                  else (nw.FUSED_WINDOW_DENSE_SYMBOL, nw.FUSED_WINDOW_DENSE_LIBRARY_DECODER[library]))
+    return ("tessera::fused_window_gather", "native_fused_window_gather_" + library), projection
+
+
+@pytest.mark.parametrize("exported", [(i, p) for p in ("gfx1201", "sm_121") for i in range(len(CHOICES) + 1)],
+                         indirect=True)
 def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     from vllm import config
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
     from tessera.serving.endpoint_runtime import storage_observation
     from tessera.serving.telemetry import observe_routes
+    from tessera.serving.backend import probed_platform_token
     from tessera.serving.rdna_target import is_rdna_device
+    from tessera.serving.storage import storage_identity
 
     side = json.loads((exported / "config.json").read_text())["quantization_config"]
     payload = load_file(exported / "model.safetensors")
     manifest = json.loads((exported / "tessera_serving_manifest.json").read_text())
+    cfg = json.loads((exported / "config.json").read_text())
+    platform, cols = manifest["target_platform"], cfg["hidden_size"]
+    for row in manifest["totals"]["per_rank"]["ranks"]:
+        assert row["items"]["tied_vocab_bytes"] == manifest["modules"][OWNER]["resident_bytes_by_rank"][row["rank"]]
+        assert row["items"]["dense_static_input_scale_bytes"] == 0
     expected_disk = sum(t.nbytes for k, t in payload.items() if k.startswith(OWNER + "."))
     assert manifest["modules"][OWNER]["checkpoint_tensor_bytes"] == expected_disk
     assert manifest["totals"]["on_disk_bytes"] == expected_disk
     unit_blob = parse_fused(payload[WIRE].numpy().tobytes())[0].blob
     decoded = read_unit_artifact(unit_blob)
     ref = decoded.bfloat16()
-    hf = SimpleNamespace(**CONFIG)
+    hf = SimpleNamespace(**dict(CONFIG, hidden_size=cols))
     model = SimpleNamespace(hf_config=hf, hf_text_config=hf, model=str(exported))
     current = SimpleNamespace(model_config=model, parallel_config=SimpleNamespace(pipeline_parallel_size=1))
     monkeypatch.setattr(config, "get_current_vllm_config_or_none", lambda: current)
     lane.reset_for_tests()
     monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
-    device = torch.device("cuda:0" if torch.cuda.is_available() and is_rdna_device("cuda:0") else "cpu")
+    rdna = platform.startswith("gfx")
+    live = torch.cuda.is_available() and (is_rdna_device("cuda:0") if rdna else probed_platform_token(0, torch) == platform)
+    device = torch.device("cuda:0" if live else "cpu")
     if device.type == "cpu":
-        cpu_repack(monkeypatch)
+        cpu_repack(monkeypatch, platform)
 
     class Embed(torch.nn.Module, VocabParallelEmbedding):
         def forward(self, input_):
@@ -83,7 +118,7 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     if device.type == "cuda":
         operator = manifest["modules"][OWNER]["activation_contract"]
         magnitude = 2**-22 if operator == "e4m3_per_row_unfloored" else (6 if SCALE in payload else 1)
-        basis = (torch.eye(64, dtype=torch.bfloat16, device=device) * magnitude)[::7]
+        basis = (torch.eye(cols, dtype=torch.bfloat16, device=device) * magnitude)[::7]
         if operator.startswith("e4m3_"):
             basis[:, 1] = magnitude * 0.13
             logits = fp8_logits(unit_blob, basis, terms=2 if operator.endswith("_t2") else 1)
@@ -100,16 +135,16 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
             width = 128 // tp
             for obj in (head, embed):
                 obj.num_embeddings = obj.org_vocab_size = obj.num_embeddings_padded = 128
-                obj.embedding_dim = 64
+                obj.embedding_dim = cols
                 obj.tp_size, obj.tp_rank = tp, rank
                 obj.shard_indices = SimpleNamespace(org_vocab_start_index=rank * width,
                                                     org_vocab_end_index=(rank + 1) * width)
             head.quant_method = dispatch.get_quant_method(head, "lm_head")
             for obj in (head, embed):
                 obj.num_embeddings_per_partition = width
-            head.quant_method.create_weights(head, 64, [width], 64, 128, torch.bfloat16, torch.Tensor.copy_)
+            head.quant_method.create_weights(head, cols, [width], cols, 128, torch.bfloat16, torch.Tensor.copy_)
             assert not list(head.parameters())
-            embed.weight = torch.nn.Parameter(torch.empty(width, 64, dtype=torch.bfloat16, device=device))
+            embed.weight = torch.nn.Parameter(torch.empty(width, cols, dtype=torch.bfloat16, device=device))
             root.lm_head = head.tie_weights(embed)
             assert root.lm_head is embed and not hasattr(embed, "weight")
             with pytest.raises(ValueError, match="bound"):
@@ -141,17 +176,14 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
             from tools.tessera_served_kl import audit_pricing, audit_routes
 
             spec = side["config_groups"]["tessera_model_embed_tokens"]["scheme"]
-            priced_bytes = (
-                manifest["modules"][OWNER]["resident_bytes_resident_mode"]
-                if tp == 1
-                else embed.prepared.packed_bytes()
-            )
+            module = manifest["modules"][OWNER]
+            priced_bytes = module["resident_bytes_resident_mode"] if tp == 1 else module["resident_bytes_by_rank"][rank]
             rank_spec = dict(spec, resident_bytes_resident_mode=priced_bytes)
             audit_pricing({embed: (OWNER, rank_spec)}, priced_bytes)
 
             # Finding 1: both a retained full BF16 weight parameter and a 1-row BF16 view backed by
             # the full table must fail BOTH audit_pricing and storage_observation.
-            full_bf16 = torch.empty(width, 64, dtype=torch.bfloat16, device=device)
+            full_bf16 = torch.empty(width, cols, dtype=torch.bfloat16, device=device)
             embed.register_parameter("weight", torch.nn.Parameter(full_bf16, requires_grad=False))
             try:
                 with pytest.raises(ValueError):
@@ -172,15 +204,15 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
             # Finding 4: empty apply must validate width & dtype (on both tied method and underlying
             # prepared dense op) and MUST NOT emit a served route event.
             for bad_empty in (
-                torch.empty((0, 48), dtype=torch.bfloat16, device=device),
-                torch.empty((0, 64), dtype=torch.float32, device=device),
+                torch.empty((0, cols - 16), dtype=torch.bfloat16, device=device),
+                torch.empty((0, cols), dtype=torch.float32, device=device),
             ):
                 with pytest.raises(ValueError):
                     embed.quant_method.apply(embed, bad_empty)
                 with pytest.raises(ValueError):
                     embed.prepared.apply(bad_empty)
             with observe_routes() as empty_events:
-                assert embed(ids[:0]).shape == (0, 64)
+                assert embed(ids[:0]).shape == (0, cols)
                 assert embed.quant_method.apply(embed, ref[:0].to(device)).shape == (0, width)
             assert empty_events == []
 
@@ -191,7 +223,17 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
             routes = {"tied_vocab": dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})}
             def audit(records):
                 audit_routes(records, {embed: (OWNER, spec)}, events[0][1]["platform"], routes)
-            if device.type == "cuda":
+            if not rdna:
+                # tools/tessera_served_kl audits RDNA routes only (#2558); read the CUDA pairs off the tables.
+                gather, projection = cuda_tied_pairs(spec)
+                assert (embed.prepared.gather_pair, embed.prepared.launch_pair) == (gather, projection)
+                expected = {("tied_vocab_gather", *gather)}
+                if device.type == "cuda":
+                    expected.add(("tied_vocab_projection", *projection))
+                assert {(e["kind"], e["symbol"], e["decoder"]) for _, e in events} == expected
+                assert {(e["owner_id"], e["storage_id"]) for _, e in events} == {
+                    (id(embed), storage_identity(embed.prepared.named_tensors()))}
+            elif device.type == "cuda":
                 assert {event["kind"] for _, event in events} == {"tied_vocab_gather", "tied_vocab_projection"}
                 audit(events)
                 for mutation in ({"storage_id": "wrong"}, {"owner_id": 0}, {"symbol": "fallback"}):
@@ -212,6 +254,14 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
         if projections:
             assert torch.equal(torch.cat(projections, dim=1).cpu().view(torch.int16), logits.view(torch.int16))
     lane.reset_for_tests()
+
+
+@pytest.mark.parametrize("scale,weight_scale", [(1e-45, 1.0), (3e38, 1e-6)])
+def test_cuda_w4a4_tied_vocab_refuses_an_unrepresentable_global_ratio(tmp_path, monkeypatch, scale, weight_scale):
+    """The CUDA E2M1 role serves weight_global / input_global_scale as one FP32 ratio: overflow and
+    underflow are refused where the bytes are written, as the independent head exporter does."""
+    with pytest.raises(SystemExit, match="ratio"):
+        export_checkpoint(tmp_path, monkeypatch, CHOICES[2], "sm_121", scale, weight_scale)
 
 
 @pytest.mark.parametrize("exported", [0], indirect=True)
@@ -445,3 +495,14 @@ def test_served_kl_score_accepts_tied_only_source_precision_body_and_rejects_ret
     experts.quant_method = SimpleNamespace(resident_tensors=lambda m: [("w", prepared_plane)])
     routed_spec = {"structure": "routed_moe", "resident_bytes_resident_mode": priced}
     assert audit_pricing({experts: ("experts", routed_spec)}, priced)["total_served_bytes"] == priced
+
+
+def test_every_library_entry_the_tied_owners_call_is_registered():
+    """The CPU tests stub the fused libraries, so only the source shows a missing pybind entry."""
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "src" / "tessera"
+    called = set(re.findall(r"_ext\([^)]*\)\.(\w+)\(", (root / "serving" / "tied_vocab.py").read_text()))
+    defined = set(re.findall(r'm\.def\("(\w+)"', (root / "serving" / "csrc" / "routed_fused_window.cu").read_text()))
+    assert len(called) == 2 and called <= defined, sorted(called - defined)
