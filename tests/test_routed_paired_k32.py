@@ -362,7 +362,7 @@ LAUNCH_HARNESS = r'''
 #include <stdexcept>
 #include <array>
 using cudaStream_t = int;
-struct Params { int K, slot_words, tile_words; long rows_x; bool piece_major; };
+struct Params { int K, slot_words, tile_words; long rows_x; bool piece_major; int gate_up_shared = 0; };
 namespace torch {
 struct Device { int index() const { return 7; } };
 struct Tensor {
@@ -453,8 +453,8 @@ def _native_launch_source(text, enabled, fp8, mma8):
     slot_start = text.index('void check_slot(')
     slot_end = _function_end(text, text.index('{', slot_start))
     entry_start = text.index('const PairKey schedule_pair =')
-    entry_end = text.index('check_slot((int)mode, slot_words, x, (int)bm, paired);', entry_start)
-    entry_end += len('check_slot((int)mode, slot_words, x, (int)bm, paired);')
+    entry_call = 'check_slot((int)mode, slot_words, x, (int)bm, paired, p.gate_up_shared);'
+    entry_end = text.index(entry_call, entry_start) + len(entry_call)
     cases = '\n'.join(
         f'case {i}: run_case<{",".join(str(int(v)) for v in geometry)}>(K,rows,slot_words); break;'
         for i, geometry in enumerate(LAUNCH_CASES))
@@ -487,8 +487,8 @@ def native_launch(tmp_path_factory):
             elif mutation == 'piece-major-dispatch':
                 text = _mutate(text, 'if constexpr (!PM && PAIRED_K32_BUILD', 'if constexpr (PAIRED_K32_BUILD')
             elif mutation == 'allocation':
-                text = _mutate(text, 'launch_smem_bytes(mode, (int)slot_words, bmt, paired);',
-                               'launch_smem_bytes(mode, (int)slot_words, bmt, false);')
+                text = _mutate(text, 'launch_smem_bytes(mode, (int)slot_words, bmt, paired, shared);',
+                               'launch_smem_bytes(mode, (int)slot_words, bmt, false, shared);')
             binaries[key] = _compile_cpp(root, f'launch{len(binaries)}',
                                         _native_launch_source(text, enabled, fp8, mma8))
         return binaries[key]
