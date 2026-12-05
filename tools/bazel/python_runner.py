@@ -229,7 +229,9 @@ def install_tl3b_outcomes(config, snapshot):
                 kind = 'skipped' if xfail is None else 'xfailed'
             else:
                 kind = 'xpassed'
-            reasons.append([node, phase, kind, text])
+            # xdist relays a failed collection from each worker; an equal row adds nothing.
+            if (row := [node, phase, kind, text]) not in reasons:
+                reasons.append(row)
 
         @pytest.hookimpl(optionalhook=True)
         def pytest_testnodedown(self, node, error):

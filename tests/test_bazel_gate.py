@@ -1255,6 +1255,19 @@ def test_tl3b_collection_failure(tl3b_run):
     assert doc['reasons'][0][:3] == [path + '::<collection>', 'collect', 'error']
 
 
+@pytest.mark.parametrize('detail,workers', [('', ['']), (" + os.environ['PYTEST_XDIST_WORKER']", ['gw0', 'gw1'])],
+                         ids=['equal', 'distinct'])
+def test_tl3b_xdist_records_each_distinct_collection_error_once(tl3b_run, detail, workers):
+    path, receipt, run = tl3b_run
+    run(f"import os\nraise RuntimeError('broken import '{detail})", '-pxdist.plugin', '-n2', '--dist=worksteal')
+    doc = json.loads(receipt.read_text())
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['session_complete'] is False
+    node = path + '::<collection>'
+    assert doc['outcomes'] == {node: 'error'}
+    assert sorted(row[:3] + [row[3].rpartition('broken import')[2].strip()] for row in doc['reasons']) == [
+        [node, 'collect', 'error', worker] for worker in workers]
+
+
 def test_tl3b_uses_the_report_published_after_a_gate_retry(tl3b_run, tmp_path):
     path, receipt, run = tl3b_run
     node = path + '::test_retry'
