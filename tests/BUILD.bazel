@@ -3031,6 +3031,7 @@ ts_py_library(
         "test_box_power_window.py",
         "test_cached_cohort_composition.py",
         "test_cached_producer.py",
+        "test_cached_unit_identity_reuse.py",
         "test_cached_unit_reader_gamut.py",
         "test_calculator.py",
         "test_capture_role.py",
@@ -3750,6 +3751,55 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:unit_codec",
         ":cached_producer_support",
+        ":hessian_reference_support",
+        ":reuse_authority_fixture",
+    ],
+)
+
+ts_py_test(
+    name = "test_cached_unit_identity_reuse",
+    path = "tests/test_cached_unit_identity_reuse.py",
+    library = ":test_cached_unit_identity_reuse_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_cached_unit_identity_reuse.bytes",
+    path = "tests/test_cached_unit_identity_reuse.py",
+    library = ":test_cached_unit_identity_reuse_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_cached_unit_identity_reuse_lib",
+    srcs = [
+        "test_cached_unit_identity_reuse.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:activation_source",
+        "//src/tessera:alphabet",
+        "//src/tessera:cached_unit",
+        "//src/tessera:errors",
+        "//src/tessera:hessian_capture",
+        "//src/tessera:tensor_digest",
+        "//src/tessera:wire_recipes",
         ":hessian_reference_support",
         ":reuse_authority_fixture",
     ],
@@ -12087,6 +12137,7 @@ ts_py_library(
         "test_box_power_window.py",
         "test_cached_cohort_composition.py",
         "test_cached_producer.py",
+        "test_cached_unit_identity_reuse.py",
         "test_cached_unit_reader_gamut.py",
         "test_calculator.py",
         "test_capture_role.py",
