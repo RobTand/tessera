@@ -244,12 +244,13 @@ ts_py_library(
         ":fused",
         ":kernel_a4",
         ":kernel_a4_wire",
+        ":kernel_roster",
         ":kernel_window_gemv",
         ":kernel_wire",
         ":lane_planes",
         ":manifest",
         ":planes",
-        ":slicing",
+        ":shard_geometry",
         ":stock",
         ":tensor_storage",
         ":unit_codec",
@@ -892,6 +893,7 @@ ts_py_library(
         ":grammar",
         ":manifest",
         ":scale_channel",
+        ":shard_geometry",
         ":stock",
         ":trellis",
         ":window_geometry",
@@ -2636,6 +2638,7 @@ ts_py_library(
         ":checkpoint_identity",
         ":errors",
         ":expert_classes",
+        ":kernel_roster",
         ":metadata",
         ":moe_execution",
         ":resident_pricing",
@@ -2643,6 +2646,7 @@ ts_py_library(
         ":serving/contract",
         ":serving/scheme",
         ":serving_plan",
+        ":shard_geometry",
         ":shared_candidate",
         ":vocab_geometry",
     ],
@@ -2664,6 +2668,22 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "shard_geometry",
+    srcs = [
+        "shard_geometry.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":diagonals",
+        ":errors",
+        ":manifest",
+        ":planes",
+        ":trellis",
+    ],
+)
+
+ts_py_library(
     name = "shared_candidate",
     srcs = [
         "shared_candidate.py",
@@ -2681,14 +2701,13 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":alphabet",
         ":decode",
         ":diagonals",
         ":encode",
         ":errors",
         ":grammar",
         ":manifest",
-        ":planes",
+        ":shard_geometry",
         ":trellis",
         ":unit_types",
     ],

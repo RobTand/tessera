@@ -32,7 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-from math import gcd
+from math import lcm
 
 import torch
 
@@ -40,7 +40,10 @@ from .encode import EncodedUnit
 from .errors import GrammarError
 from .grammar import superblock_count
 from .manifest import BodyKind, Manifest, RotationState, ScalePlaneKind, scale_block_columns
-from .planes import PlaneKind
+from .shard_geometry import (
+    manifest_block_columns, manifest_granularity, manifest_releases,
+    unsliceable_reason as _unsliceable_reason,
+)
 from .trellis import ConvCode
 from .unit_types import ParsedUnit, SlicedUnit
 
@@ -90,92 +93,10 @@ def tp_agnostic_at_minor(schema_minor: int) -> bool:
     return int(schema_minor) >= SLICEABLE_SCHEMA_MINOR
 
 
-def _lcm(a: int, b: int) -> int:
-    return a * b // gcd(a, b)
-
-
 def _scale_columns_per_row(unit) -> "int | None":
     """The column stride of the block scale planes, or ``None`` if there are none."""
     kind = ScalePlaneKind(getattr(unit, "scale_plane", ScalePlaneKind.S6B))
     return scale_block_columns(kind, unit.group, unit.half)
-
-
-def _block_straddles_rows(block: "int | None", columns: int) -> bool:
-    """Does a block of this scale plane span two output rows?
-
-    The block planes are indexed ``(row * cols + col) // block``, so when the
-    block does not divide the column count a block begins in one output row
-    and ends in the next.  **No rectangle of such a unit is a run of the
-    plane** -- not even the whole of it -- so every cut is refused, the
-    identity slice included, and ``can_shard`` has to say so rather than
-    report a granularity.  This is the one home of that *geometric* question;
-    ``_unsliceable_reason`` is where it meets the other structure that refuses
-    every cut (rotation) and where the cutter and the predicate both read it,
-    because the two answering separately is what let a loader be told "yes"
-    and then handed a ``GrammarError`` (tessera#235, tessera#304).
-
-    No Tessera *encoder* produces such a unit, and since tessera#260 no Tessera
-    *writer* accepts one either: ``encode._pack_scales`` and
-    ``unit_artifact.build_unit_artifact`` refuse an S6b width that is not a
-    whole number of 32-weight groups from one ``grammar.require_scale_groups``
-    -- a group's two halves share one base exponent within one octave, so a
-    group spanning two rows would couple unrelated magnitudes (tessera#57) --
-    and the writer refuses the weaker ``half``-group rule on the other block
-    plane (tessera#56).  A cutter is nonetheless handed an ``EncodedUnit`` and
-    not an artifact, and a unit restricted by hand passes no writer at all, so
-    the question is still asked here and still has to be answered.
-    """
-    return block is not None and bool(columns % block)
-
-
-def _unsliceable_reason(rotation, block, columns) -> "str | None":
-    """Why no cut of this unit is expressible -- the ONE home of that question.
-
-    Two structures refuse **every** cut, the identity slice included, and
-    neither is a property of the cut being asked for, so neither belongs in a
-    granularity:
-
-    * **Rotation.**  An ``R_in``-only unit's codes are the rotated tensor's,
-      and the rotation is a block structure across the input axis: a column cut
-      lands inside a rotation block, and the pieces then decode to plausible
-      wrong weights rather than to a window of the parent's decode.  A row cut
-      is refused with it because a shard is a whole artifact -- a rank writes
-      it back out and the wire carries no way to say "half a rotation" -- and
-      because rotated slicing, if it is ever implemented, has to be implemented
-      in the cutter and the predicate together with its reconstruction
-      semantics proved.
-    * **A straddling scale block.**  ``_block_straddles_rows``: the block
-      planes are indexed ``(row * cols + col) // block``, so when the block does
-      not divide the width no rectangle of the weight is a run of the plane.
-
-    ``can_shard`` returns ``False`` when this returns a sentence and
-    ``slice_unit`` raises exactly that sentence, so the capability API cannot
-    promise a cut the cutter refuses.  That is the whole content of tessera#235
-    -- and tessera#304, which found rotation still answered in only one of the
-    two places: ``can_shard`` reported a rotated unit cuttable on both axes
-    while ``slice_unit`` had always refused it.  The arguments are the three
-    facts every view carries -- an ``EncodedUnit``, a ``ParsedUnit`` and a
-    ``Manifest`` all yield a rotation state, a block width and a column count
-    -- so one predicate serves all three.
-    """
-    from .diagonals import rotation_block_for
-
-    state = RotationState(rotation)
-    if state is not RotationState.NONE:
-        return (
-            f"refusing to slice a rotated unit: {state.name} rotation is a "
-            f"{rotation_block_for(state, columns)}-column block structure a "
-            "column cut would break, and the pieces would decode to plausible "
-            "wrong weights"
-        )
-    if _block_straddles_rows(block, columns):
-        return (
-            f"a {block}-weight block does not divide this unit's {columns} "
-            "columns, so a block spans two output rows and no cut of it -- the "
-            "identity slice included -- is a run of the plane. No encoder "
-            "writes such a unit (tessera#57)"
-        )
-    return None
 
 
 def shard_granularity(unit, superblock: int = 256, arity: int = 1,
@@ -215,7 +136,7 @@ def shard_granularity(unit, superblock: int = 256, arity: int = 1,
     """
 
     if isinstance(unit, Manifest):
-        return _manifest_granularity(unit, memo)
+        return manifest_granularity(unit, memo)
     unit, superblock, arity = _unwrap(unit, superblock, arity)
     steps, cols = unit.body_bits.shape
     span = int(getattr(unit, "span", 1))
@@ -225,95 +146,8 @@ def shard_granularity(unit, superblock: int = 256, arity: int = 1,
     col = 1 if block is None else block
     mixed = len(set(unit.rates)) > 1
     if mixed or unit.released_positions:
-        col = _lcm(col, superblock)
+        col = lcm(col, superblock)
     return row, col
-
-
-def _manifest_granularity(manifest, memo: "dict | None" = None):
-    """``shard_granularity`` for a manifest -- what a reader holding bytes has."""
-
-    geometry = manifest.geometry
-    block = scale_block_columns(
-        manifest.scale_plane.kind, geometry.group_weights, geometry.half_weights
-    )
-    arity = geometry.rows * geometry.columns // (
-        geometry.columns * _steps_of(manifest, memo))
-    row = arity * (manifest.span if manifest.body is BodyKind.TCQ else 1)
-    col = 1 if block is None else block
-    if len(set(manifest.rates)) > 1 or _released_positions(manifest):
-        col = _lcm(col, geometry.superblock_columns)
-    return row, col
-
-
-def _released_positions(unit) -> int:
-    """The release extent used by the capability checks, from either view."""
-
-    if isinstance(unit, Manifest):
-        index = unit.plane_order.index(PlaneKind.RELEASE)
-        return max(terminal.plane_elements[index] for terminal in unit.terminals)
-    return unit.released_positions
-
-
-def _steps_of(manifest, memo: "dict | None" = None) -> int:
-    """Trellis steps per column, from the BODY plane's declared element count.
-
-    The arity is not on the wire, so it is recovered by trying the ones a
-    readable artifact can carry: the arities held by
-    ``alphabet.SERIALISABLE_GRIDS``, which this loop derives rather than
-    restates.  A non-power-of-two tuple -- ``k = 3`` over E2M1 is legal to
-    *build* (``alphabet.tuple_grid``) -- would not be found, and cannot arrive
-    either: a grid outside ``SERIALISABLE_GRIDS`` is refused at
-    ``build_unit_artifact`` and no reader can resolve its digest, so no
-    manifest reaches here holding one.  The refusal below says which set it
-    searched rather than claiming no arity works -- and it says so by
-    *formatting the set it searched*, because the two were typed separately
-    until 2026-09-03 and drifted the moment the loop narrowed: the docstring
-    still promised 4 and 8, and the refusal still named them, three commits
-    after the loop stopped trying them.
-    """
-    from .alphabet import SERIALISABLE_GRIDS as _GRIDS
-    from .trellis import body_bits as _bits
-
-    wire = manifest.plane_order
-    elements = max(
-        terminal.plane_elements[wire.index(PlaneKind.BODY)]
-        for terminal in manifest.terminals
-    )
-    if memo is not None:
-        table = memo.get("__steps_of")
-        if table is not None:
-            rates = manifest.rates
-            key = (elements, manifest.geometry.rows, manifest.span,
-                   len(rates), hash(rates))
-            stored = table.get(key)
-            if stored is not None and stored[1] == rates:
-                return stored[0]
-    # The arities a reader can meet are the tuple orders the registry commits
-    # to: ``arity`` is the grid's tuple order, and a grid outside the registry
-    # has no identity a reader can resolve.  A wider tuple is refused twice
-    # over -- by that registry, and by the 256-code ceiling on the byte-wide
-    # ALPHABET/DESCENDANT planes, which E2M1^3's 4096 codes already break.  The
-    # 4 and 8 this loop used to try could only mis-attribute a body-bit count
-    # the registry arities had already failed to explain; refusing is the
-    # honest answer.
-    searched = tuple(sorted({grid.arity for grid in _GRIDS.values()}))
-    for arity in searched:
-        if manifest.geometry.rows % arity:
-            continue
-        steps = manifest.geometry.rows // arity
-        if steps % manifest.span:
-            continue
-        if sum(_bits(rate, steps, manifest.span) for rate in manifest.rates) == elements:
-            if memo is not None:
-                table = memo.setdefault("__steps_of", {})
-                table[(elements, manifest.geometry.rows, manifest.span,
-                       len(manifest.rates), hash(manifest.rates))] = (
-                    steps, manifest.rates)
-            return steps
-    raise GrammarError(
-        f"the BODY plane declares {elements} bits, which no arity in "
-        f"{searched} over this rate schedule produces"
-    )
 
 
 def _require_shard_request(tp: int, axis: str) -> None:
@@ -340,7 +174,8 @@ def shard_cut_reason(
     width = cols if axis == "row" else cols // tp
     # RELEASE granularity aligns all equal-column offsets, so one window
     # covers every rank. Row shards retain the entire column width.
-    return _release_cut_reason(_released_positions(unit), 0, width, superblock)
+    released = manifest_releases(unit) if isinstance(unit, Manifest) else unit.released_positions
+    return _release_cut_reason(released, 0, width, superblock)
 
 
 def can_shard(unit, tp: int, axis: str, superblock: int = 256, arity: int = 1) -> bool:
@@ -392,11 +227,7 @@ def _slicing_facts(unit, superblock: int, arity: int):
     if isinstance(unit, Manifest):
         rows, cols = unit.geometry.rows, unit.geometry.columns
         superblock = unit.geometry.superblock_columns
-        block = scale_block_columns(
-            unit.scale_plane.kind,
-            unit.geometry.group_weights,
-            unit.geometry.half_weights,
-        )
+        block = manifest_block_columns(unit)
         rotation = unit.branch.rotation
     else:
         unit, superblock, arity = _unwrap(unit, superblock, arity)

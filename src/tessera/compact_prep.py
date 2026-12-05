@@ -37,16 +37,17 @@ the superseded paths are a separate assignment.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from fractions import Fraction
 
 import torch
 
 from .errors import GrammarError
+from .kernel_roster import require_gemv_window_bits
 from .tensor_storage import require_disjoint, require_physical, views_overlap, word_scratch
 from .manifest import (
     BodyKind, E2M1X2_SERVED_WINDOW_BITS, E2M1X2_SUBCAP_WINDOW_BITS, RotationState, ScalePlaneKind,
 )
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
+from .shard_geometry import require_compact_cut
 from .unit_codec import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
 from .window_geometry import TILE_ROWS, require_window_geometry
 
@@ -93,69 +94,6 @@ def parse_compact_expert(blob: bytes, device="cuda",
         out.append(CompactWire(name=member.name, rows=int(member.rows),
                                metadata=metadata, blob_len=len(member.blob)))
     return out
-
-
-def require_compact_cut(wire: CompactWire, rows=None, cols=None,
-                       memo: "dict | None" = None):
-    """Validate a rank cut with the *same* predicates ``slice_unit`` applies.
-
-    Returns ``((r0, r1), (c0, c1))`` -- half-open, in weight space.  Bounds,
-    the whole-unit obstructions (rotation, a straddling scale block), the
-    granularity, the mixed-rate quota and the super-symbol boundary are all
-    ``tessera.slicing``'s own functions, so a cut this admits is one
-    ``slice_unit`` would have made and a cut it refuses is refused with
-    ``slice_unit``'s words.
-    """
-    from . import slicing
-
-    metadata = wire.metadata
-    n_rows, n_cols = metadata.rows, metadata.columns
-    r0, r1 = (0, n_rows) if rows is None else (int(rows[0]), int(rows[1]))
-    c0, c1 = (0, n_cols) if cols is None else (int(cols[0]), int(cols[1]))
-    if not (0 <= r0 < r1 <= n_rows) or not (0 <= c0 < c1 <= n_cols):
-        raise GrammarError(
-            f"slice rows [{r0}, {r1}) x cols [{c0}, {c1}) is not inside a "
-            f"{n_rows}x{n_cols} unit"
-        )
-    reason = slicing.unsliceable_reason(metadata.manifest)
-    if reason is not None:
-        raise GrammarError(reason)
-    row_gran, col_gran = slicing.shard_granularity(metadata.manifest,
-                                                   memo=memo)
-    for offset, name, granularity in ((r0, "row", row_gran), (c0, "column", col_gran)):
-        if offset % granularity:
-            raise GrammarError(
-                f"{name} offset {offset} is not a multiple of this unit's "
-                f"{name} granularity {granularity}"
-            )
-    if r1 % row_gran and r1 != n_rows:
-        raise GrammarError(
-            f"row {r1} is not a multiple of the row granularity {row_gran}")
-    if c1 % col_gran and c1 != n_cols:
-        raise GrammarError(
-            f"column {c1} is not a multiple of the column granularity {col_gran}")
-    rates = tuple(metadata.rates[c0:c1])
-    if len(set(metadata.rates)) > 1:
-        # The rate quota is exact per whole superblock, so a slice on
-        # superblock boundaries keeps it -- but the check is the arithmetic,
-        # never the boundary rule that is supposed to imply it.
-        root = Fraction(sum(metadata.rates), len(metadata.rates))
-        want = root * (c1 - c0)
-        if want.denominator != 1 or sum(rates) != int(want):
-            raise GrammarError(
-                f"columns [{c0}, {c1}) carry {sum(rates)} rate bits; the root "
-                f"{root} over {c1 - c0} columns requires {want}. This cut does "
-                "not keep the rate quota exact"
-            )
-    arity = metadata.grid.arity
-    span = metadata.span
-    s0, s1 = r0 // arity, r1 // arity
-    if r0 % arity or r1 % arity or s0 % span or (s1 - s0) % span:
-        raise GrammarError(
-            f"rows [{r0}, {r1}) is not a whole number of span-{span} "
-            f"super-symbols at arity {arity}"
-        )
-    return (r0, r1), (c0, c1)
 
 
 # ---------------------------------------------------------------------------
@@ -734,7 +672,7 @@ def prepare_window_compact(wire: CompactWire, *, rows=None, cols=None,
             f"output row); this unit carries an {plane_kind.name} plane, whose "
             "per-group scale the WindowGemvUnit does not express")
     (r0, r1), (c0, c1) = require_compact_cut(wire, rows, cols)
-    kg._check_window_bits(int(metadata.manifest.window_bits))
+    require_gemv_window_bits(metadata.manifest.window_bits)
     rows_local, cols_local = r1 - r0, c1 - c0
     grid = metadata.grid
     if family is None:
