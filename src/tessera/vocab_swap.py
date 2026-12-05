@@ -74,7 +74,7 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
     tp = manifest["totals"]["per_rank"]["tp_size"]
     with safe_open(str(bf16), framework="pt") as handle:
         plan = plan_embedding(bf16.parent, {bf16.name: handle.keys()}, cfg, spec, tp,
-                              backend=manifest["target_platform"])
+                              platform=manifest["target_platform"])
         if plan.structure != "tied_vocab":
             raise ValueError("vocabulary swap requires a tied vocabulary")
         scale = None

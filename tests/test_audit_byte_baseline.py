@@ -661,7 +661,7 @@ def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice):
     from tessera.serving.residency import resident_storage_bytes
 
     weight = source(tmp_path)
-    plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CONFIG, choice, 2, backend="gfx1201")
+    plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CONFIG, choice, 2, platform="gfx1201")
     data, scheme, record, ref = encode_embedding(weight, plan, verify=True, fit_tp=2, stock_twin=True)
     blob = data.numpy().tobytes()
     assert len(blob) == scheme["wire_bytes"] == record["container_bytes"]

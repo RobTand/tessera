@@ -10,7 +10,7 @@ from .alphabet import PayloadGrid, grid_for_name
 from .wire_recipes import WireRecipe
 from .embedding_layout import EmbeddingLayout
 from .metadata import module_activation_contract, requires_input_global_scale
-from .resident_pricing import rdna_dense_resident_bytes, rdna_group_rates, require_rdna_pricing_backend
+from .resident_pricing import pricing_backend, rdna_dense_resident_bytes, rdna_group_rates, require_rdna_pricing_backend
 from .structure import STRUCTURE_TIED_VOCAB
 from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_partition, require_tied_vocab,
                              require_untied_embedding, require_vocab_keys, tied_partition)
@@ -34,7 +34,8 @@ class EmbeddingPlan:
     backend: str
 
 
-def plan_embedding(src, shards, config, spec, fit_tp, *, backend="cuda"):
+def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None):
+    backend = pricing_backend(platform)
     text = config.get("text_config", config)
     ties = [scope["tie_word_embeddings"] for scope in (config, text) if "tie_word_embeddings" in scope]
     tied = any(v is True for v in ties)

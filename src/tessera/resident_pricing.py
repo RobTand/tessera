@@ -40,6 +40,18 @@ def require_rdna_pricing_backend(backend: str) -> None:
         )
 
 
+def pricing_backend(target_platform: str | None) -> str:
+    """The pricing backend of a ``--target-platform`` token: ``"cuda"`` for none or ``sm_*``, else RDNA."""
+    if target_platform is None or (type(target_platform) is str and target_platform.startswith("sm_")):
+        return "cuda"
+    if is_rdna_pricing_backend(target_platform):
+        return target_platform
+    raise ValueError(
+        f"--target-platform {target_platform!r} has no resident byte pricing "
+        f"(supported: sm_* for CUDA, or {', '.join(sorted(RDNA_PRICING_PLATFORMS))} for RDNA)"
+    )
+
+
 def require_resident_pricing_backend(backend: str, *, allow_rdna: bool = False) -> None:
     if type(backend) is str and backend == "cuda":
         return
