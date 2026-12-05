@@ -1,0 +1,278 @@
+"""A default window Viterbi chunk keeps its scratch in a byte budget (tessera#2566).
+
+A weights-only export gives ``viterbi_window`` all columns of a tensor in one
+call. At ``lm_head [248320, 2048]`` the old default of 512 columns asked for a
+65.1 GB traceback. ``chunk=None`` is now ``window_cost.window_chunk``: 512
+columns, or the most columns whose scratch on the path that runs fits
+``WINDOW_CHUNK_BYTES``. The code uses an explicit ``chunk`` as given.
+
+The CPU tests read the chunk where each entry point gives it to its trellis,
+and run the real chunk policy. A column's scratch, counted from the allocation
+sites, is its traceback (``steps * low`` predecessors: a nibble in the CUDA a1
+kernel to R = 4, else ``uint8`` to R = 8 and ``int32`` above), its int64 state
+column and one fp32 cost front of ``2^L``. The CUDA tests run only on a GPU box.
+"""
+from __future__ import annotations
+
+import pytest
+import torch
+
+from tessera import encode, window_cost
+from tessera import window_viterbi as wv
+from tessera.errors import NonFiniteWindowCost
+
+LM_HEAD_ROWS = 248320
+BUDGET = 1 << 32
+L = 14
+
+
+class _Stop(Exception):
+    pass
+
+
+def _column_bytes(steps, window_bits, rate, nibble=False):
+    low = 1 << (window_bits - rate)
+    back = low // 2 if nibble else low * (1 if rate <= 8 else 4)
+    return steps * back + steps * 8 + 4 * (1 << window_bits)
+
+
+def _chunk_of(entry, monkeypatch, targets, vectors, rate, kind=None, **kwargs):
+    """The chunk ``entry`` hands its trellis; ``kind`` is the fused kernel. The trellis does not run."""
+    seen = []
+
+    def stop(chunk):
+        seen.append(chunk)
+        raise _Stop
+
+    if entry == "encode":
+        monkeypatch.setattr(encode, "_viterbi_window_cpu",
+                            lambda *args, **kw: stop(args[6]))
+        call = lambda: encode.viterbi_window(targets, vectors, L, rate, **kwargs)
+    else:
+        monkeypatch.setattr(wv, "_select_cuda_kind", lambda *args: kind)
+        monkeypatch.setattr(wv, "_plan_for_call", lambda **kw: stop(kw["chunk"]))
+        call = lambda: wv.viterbi_window_fused(targets, vectors, L, rate, **kwargs)
+    with pytest.raises(_Stop):
+        call()
+    return seen[0]
+
+
+# (arity, rate, chunk) for a byte traceback at every L = 14 rate the issue names.
+# For example A = 1, R = 5: a column is 248320 * (512 + 8) + 4 * 16384 =
+# 129,191,936 bytes, and 2^32 // 129,191,936 = 33.
+LM_HEAD_CHUNKS = [
+    (1, 3, 8), (1, 4, 16), (1, 5, 33), (1, 6, 65), (1, 7, 126), (1, 8, 239),
+    (2, 4, 33), (2, 5, 66), (2, 6, 130), (2, 7, 253), (2, 8, 476),
+]
+# (entry, fused kernel, arity, rate, chunk): the reference and Triton store a
+# byte; the a1 kernel packs R <= 4 in nibbles, so at R = 4 a column is
+# 248320 * (512 + 8) + 4 * 16384 bytes and the chunk is 33.
+PATHS = ([("encode", None, *case) for case in LM_HEAD_CHUNKS]
+         + [("fused", None, *case) for case in LM_HEAD_CHUNKS]
+         + [("fused", "a1", 1, 3, 16), ("fused", "a1", 1, 4, 33),
+            ("fused", "a1", 1, 5, 33), ("fused", "r7_u8", 2, 7, 253)])
+
+
+@pytest.mark.parametrize("entry,kind,arity,rate,expected", PATHS)
+def test_a_default_lm_head_call_keeps_its_scratch_in_the_budget(monkeypatch, entry, kind,
+                                                               arity, rate, expected):
+    targets = torch.zeros(LM_HEAD_ROWS, 2)
+    vectors = torch.zeros(1 << L, arity)
+    chunk = _chunk_of(entry, monkeypatch, targets, vectors, rate, kind, want_sse=False)
+    column = _column_bytes(LM_HEAD_ROWS // arity, L, rate, kind == "a1" and rate <= 4)
+    assert chunk * column <= BUDGET < (chunk + 1) * column
+    assert chunk == expected
+
+
+@pytest.mark.parametrize("entry", ["encode", "fused"])
+def test_an_explicit_chunk_is_used_as_given(monkeypatch, entry):
+    tall = torch.zeros(LM_HEAD_ROWS, 2)
+    small = torch.zeros(64, 40)
+    vectors = torch.zeros(1 << L, 1)
+    assert _chunk_of(entry, monkeypatch, small, vectors, 4) == 512
+    assert _chunk_of(entry, monkeypatch, small, vectors, 4, chunk=7) == 7
+    assert _chunk_of(entry, monkeypatch, tall, vectors, 5, chunk=512) == 512
+    assert _chunk_of(entry, monkeypatch, tall, vectors, 5, chunk=None) == 33
+
+
+@pytest.mark.parametrize("window_bits", [8, 12, 14, 16])
+def test_the_default_chunk_is_the_most_columns_the_budget_holds(window_bits):
+    for rate in range(1, window_bits + 1):
+        low = 1 << (window_bits - rate)
+        for nibble in (False, True) if rate <= 4 else (False,):
+            back = low // 2 if nibble else low * (1 if rate <= 8 else 4)
+            for steps in (1, 2, 4096, LM_HEAD_ROWS, 1 << 26, 1 << 31):
+                chunk = window_cost.window_chunk(steps, 1 << window_bits, back)
+                column = _column_bytes(steps, window_bits, rate, nibble)
+                assert 1 <= chunk <= 512
+                assert chunk == 1 or chunk * column <= BUDGET
+                assert chunk == 512 or (chunk + 1) * column > BUDGET
+
+
+@pytest.mark.parametrize("entry,kind,arity,rate,expected",
+                         [path for path in PATHS if path[0] == "fused"])
+def test_every_fused_plan_layout_of_lm_head_fits_the_budget(monkeypatch, entry, kind,
+                                                           arity, rate, expected):
+    """``_WindowPlan`` sizes its buffers from ``_layout``'s ``nmax``."""
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)   # GB10: a sixth of 24 MB
+    steps, cols, low = LM_HEAD_ROWS // arity, 2048, 1 << (L - rate)
+    chunk = window_cost.window_chunk(steps, 1 << L, wv._back_row_bytes(kind, 1 << rate, low))
+    nmax, width, descs = wv._layout(torch.device("cpu"), low, cols, chunk)
+    assert nmax == chunk == expected and 1 <= width <= nmax
+    covered = 0
+    for goff, loff, m in descs:
+        assert goff == covered and 1 <= m <= width
+        assert goff - loff == goff // chunk * chunk and loff + m <= nmax
+        covered += m
+    assert covered == cols
+    if kind is None:                                  # Triton: back + front_all
+        assert nmax * steps * low + nmax * 4 * (1 << L) <= BUDGET
+    else:                                             # CUDA: back + states_buf
+        row = low // 2 if kind == "a1" and rate <= 4 else low
+        assert nmax * steps * row + nmax * steps * 8 <= BUDGET
+
+
+def test_a_weights_only_lm_head_pass_fits_a_24_gb_board():
+    """Two rate calls at once, beside fp32 targets, int64 states and a plan's fp32 input copy."""
+    assert 2 * window_cost.WINDOW_CHUNK_BYTES + LM_HEAD_ROWS * 2048 * (4 + 8 + 4) <= 24 * 10**9
+
+
+#: (arity, bytes of one column at L = 8, R = 3 over 24 rows): 24 * (32 + 8) + 4 * 256
+#: at arity 1, and 12 * (32 + 8) + 4 * 256 at arity 2.
+SMALL = [(1, 1984), (2, 1504)]
+
+
+def _small(arity, seed):
+    g = torch.Generator().manual_seed(seed)
+    targets = torch.randn(24, 11, generator=g)
+    vectors = torch.randn(256, arity, generator=g)
+    weights = torch.rand(24, 11, generator=g) + 0.5
+    return targets, vectors, weights
+
+
+@pytest.fixture(params=["cpu", "chain"])
+def path(request):
+    """``cpu`` is ``_viterbi_window_cpu``; ``chain`` is the torch reference chain."""
+    previous = torch.get_default_dtype()
+    if request.param == "chain":
+        torch.set_default_dtype(torch.float64)
+    yield request.param
+    torch.set_default_dtype(previous)
+
+
+@pytest.mark.parametrize("arity,column", SMALL)
+def test_a_capped_default_chunk_returns_the_same_states(monkeypatch, path, arity, column):
+    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 4 * column - 1)   # three columns
+    targets, vectors, weights = _small(arity, 2566 + arity)
+    whole, _ = encode.viterbi_window(targets, vectors, 8, 3, weights, chunk=11)
+    states, sse = encode.viterbi_window(targets, vectors, 8, 3, weights)
+    threes, sse3 = encode.viterbi_window(targets, vectors, 8, 3, weights, chunk=3)
+    assert torch.equal(states, whole) and torch.equal(states, threes)
+    assert sse.hex() == sse3.hex()
+    costs = [encode.viterbi_window(x, vectors, 8, 3, w)[1]
+             for x, w in zip(targets.split(1, 1), weights.split(1, 1))]
+    expected = sum(float(part.sum()) for part in torch.tensor(costs).split(3))
+    assert sse.hex() == expected.hex()
+    quiet, none = encode.viterbi_window(targets, vectors, 8, 3, weights, want_sse=False)
+    assert torch.equal(quiet, whole) and none is None
+
+
+@pytest.mark.parametrize("arity,column", SMALL)
+def test_a_non_finite_column_stays_invalid_across_capped_chunks(monkeypatch, path,
+                                                                 arity, column):
+    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 4 * column - 1)   # three columns
+    targets, vectors, weights = _small(arity, 2566 + arity)
+    clean, _ = encode.viterbi_window(targets, vectors, 8, 3, weights, chunk=11)
+    targets[2, 0] = float("nan")       # the first chunk
+    weights[5, 7] = float("inf")       # the third chunk
+    with pytest.raises(NonFiniteWindowCost):
+        encode.viterbi_window(targets, vectors, 8, 3, weights)
+    flag = torch.zeros((), dtype=torch.bool)
+    states, sse = encode.viterbi_window(targets, vectors, 8, 3, weights,
+                                        want_sse=False, nonfinite=flag)
+    clean[:, [0, 7]] = -1
+    assert torch.equal(states, clean) and sse is None and bool(flag)
+
+
+def _cuda_ext():
+    if not wv.fused_available():
+        pytest.skip("the fused window Viterbi is a CUDA path")
+    status, payload = wv._cuda_ext_status(torch.device("cuda"))
+    if status == "no_toolchain":
+        pytest.skip(f"CUDA C++ window_viterbi toolchain unavailable: {payload}")
+    assert status == "loaded", payload
+
+
+def _record_chunks(monkeypatch):
+    """Record each fused call's chunk; the real ``_plan_for_call`` still runs."""
+    seen, real = [], wv._plan_for_call
+    monkeypatch.setattr(wv, "_plan_for_call", lambda **kw: (seen.append(kw["chunk"]), real(**kw))[1])
+    return seen
+
+
+#: (arity, rate, bytes of a reference column at L = 14 over 64 rows, the fused
+#: chunk under a budget of three reference columns, CUDA kind). The a1 kernel
+#: stores a nibble at R = 4: its column is 64 * (512 + 8) + 65536 = 98,816
+#: bytes, and (4 * 131,584 - 1) // 98,816 = 5.
+CUDA = [
+    (1, 4, 64 * (1024 + 8) + 65536, 5, "a1"),
+    (1, 5, 64 * (512 + 8) + 65536, 3, "a1"),
+    (1, 6, 64 * (256 + 8) + 65536, 3, None),          # Triton
+    (2, 7, 32 * (128 + 8) + 65536, 3, "r7_u8"),
+]
+
+
+@pytest.mark.parametrize("graph", ["0", "1"])
+@pytest.mark.parametrize("arity,rate,column,fused_chunk,kind", CUDA)
+def test_cuda_capped_default_chunk_is_the_reference_bit_for_bit(monkeypatch, graph, arity, rate,
+                                                                 column, fused_chunk, kind):
+    _cuda_ext()
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setenv(wv._GRAPH_ENV, graph)
+    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 4 * column - 1)   # three columns
+    wv.window_plan_cache_clear()
+    g = torch.Generator().manual_seed(2566 + rate)
+    targets = torch.randn(64, 11, generator=g).cuda()
+    weights = (torch.rand(64, 11, generator=g) + 0.5).cuda()
+    if kind == "r7_u8":
+        vectors = wv.IndexedWindowTable.from_codes(
+            torch.randint(0, 256, (1 << L,), generator=g, dtype=torch.uint8).cuda(),
+            torch.randn(256, 2, generator=g).cuda())
+    else:
+        vectors = torch.randn(1 << L, arity, generator=g).cuda()
+    assert wv._select_cuda_kind(targets.device, L, rate, arity, kind == "r7_u8") == kind
+    ref, _ = encode.viterbi_window(targets, vectors, L, rate, weights, impl="reference")
+    _, ref_sse = encode.viterbi_window(targets, vectors, L, rate, weights, chunk=fused_chunk,
+                                       impl="reference")
+    whole, _ = encode.viterbi_window(targets, vectors, L, rate, weights, chunk=11, impl="fused")
+    seen = _record_chunks(monkeypatch)
+    for _ in range(2):                              # the second call may replay a graph
+        got, sse = encode.viterbi_window(targets, vectors, L, rate, weights, impl="fused")
+        assert torch.equal(got, ref) and torch.equal(got, whole)
+        assert sse.hex() == ref_sse.hex()
+    assert seen == [fused_chunk, fused_chunk]
+    wv.window_plan_cache_clear()
+
+
+@pytest.mark.parametrize("rate,chunk", [(3, 16), (4, 33), (5, 33)])
+def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate, chunk):
+    """The issue's rows at 40 columns: the old default took all 40 at 127-254 MB each."""
+    _cuda_ext()
+    monkeypatch.setenv(wv._GRAPH_ENV, "0")
+    wv.window_plan_cache_clear()
+    g = torch.Generator().manual_seed(rate)
+    targets = torch.randn(LM_HEAD_ROWS, 40, generator=g).cuda()
+    vectors = torch.randn(1 << L, 1, generator=g).cuda()
+    seen = _record_chunks(monkeypatch)
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    states, _ = encode.viterbi_window(targets, vectors, L, rate, want_sse=False)
+    torch.cuda.synchronize()
+    out = states.numel() * states.element_size()
+    assert torch.cuda.max_memory_allocated() - base <= BUDGET + out + (16 << 20)
+    assert seen == [chunk]                          # the a1 kernel's nibble or byte traceback
+    whole, _ = encode.viterbi_window(targets, vectors, L, rate, chunk=40, want_sse=False)
+    assert torch.equal(states, whole) and (states >= 0).all()
+    wv.window_plan_cache_clear()
