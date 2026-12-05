@@ -177,11 +177,16 @@ def test_roles_write_their_own_columns_of_one_output():
         codes, scales = rdna_quant.e2m1_group16_ue4m3_static(x[:m], .75)
         got = _rdna_dense_e2m1(x[:m], *a4_planes, [rows] * 3, [WINDOW] * 3, .75)
         assert torch.equal(got, torch.cat([a4.dense(w, codes, scales, input_global=.75) for w in e2m1_roles], 1)), m
+    # 2048 rows store through the Split-K reducer at M = 1. 16384 rows hold one canonical part, so the
+    # producer stores every row itself. Either way a role writes only its third of the wider output.
     codes, scales = rdna_quant.e2m1_group16_ue4m3_static(x, .75)
-    for project, alone in ((lambda out: dense(x, bf16[1], out=out), dense(x, bf16[1])),
-                           (lambda out: a4.dense(e2m1_roles[1], codes, scales, input_global=.75, out=out),
-                            a4.dense(e2m1_roles[1], codes, scales, input_global=.75))):
-        wide = torch.full((len(x), 3 * rows), float("nan"), dtype=torch.bfloat16, device="cuda")
-        project(wide[:, rows:2 * rows])
-        assert torch.equal(wide[:, rows:2 * rows], alone)
-        assert wide[:, :rows].isnan().all() and wide[:, 2 * rows:].isnan().all()
+    for n in (rows, 16384):
+        b, w = bf16_role(torch, g, n, rate), a4_role(torch, g, n, rate)
+        for m in (1, max(BATCHES)):
+            for project, alone in ((lambda out: dense(x[:m], b, out=out), dense(x[:m], b)),
+                                   (lambda out: a4.dense(w, codes[:m], scales[:m], input_global=.75, out=out),
+                                    a4.dense(w, codes[:m], scales[:m], input_global=.75))):
+                wide = torch.full((m, 3 * n), float("nan"), dtype=torch.bfloat16, device="cuda")
+                project(wide[:, n:2 * n])
+                assert torch.equal(wide[:, n:2 * n], alone), (n, m)
+                assert wide[:, :n].isnan().all() and wide[:, 2 * n:].isnan().all(), (n, m)
