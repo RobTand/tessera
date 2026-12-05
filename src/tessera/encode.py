@@ -2926,11 +2926,12 @@ def encode_units(
             )
         ):
             _m = cols // ldl_block
+            _unique_ldls = list({id(l): l for l in ldl_}.values())
             _diags = torch.stack([
                 torch.diagonal(
                     l.reshape(_m, ldl_block, _m, ldl_block), dim1=0, dim2=2
                 )
-                for l in ldl_
+                for l in _unique_ldls
             ])
             _eye = torch.eye(
                 ldl_block, dtype=first_ldl.dtype, device=first_ldl.device
@@ -3287,10 +3288,10 @@ def _encode_unit_steps(
     # 1024-code k-tuple grid runs at R=9 and wrapped silently here, decoding
     # to weights worse than zero (rel_err 1.55) with nothing raising.
     body_dtype = torch.uint8 if max(rates) + (1 if span > 1 else 0) <= 8 else torch.int32
-    anchors = torch.zeros(steps, cols, dtype=torch.long, device=device)
-    body_bits = torch.zeros(steps, cols, dtype=body_dtype, device=device)
+    anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
+    body_bits = torch.empty(steps, cols, dtype=body_dtype, device=device)
     completion_bits = torch.zeros(steps, cols, dtype=torch.long, device=device)
-    codes = torch.zeros(steps, cols, dtype=torch.long, device=device)
+    codes = torch.empty(steps, cols, dtype=torch.long, device=device)
     if _shared_tables is not None:
         vkey = ("vectors", id(grid), device)
         vectors = _shared_tables.get(vkey)
@@ -3607,6 +3608,17 @@ def _encode_unit_steps(
     ldlq_target = None
     units = None
     ldlq_base = work.float() if ldl is not None else None
+    def current_scale_compact() -> "tuple[torch.Tensor, int]":
+        # The per-position scale in its compact block representation when each
+        # block sits inside one row (``cols % scale_block == 0``), avoiding a
+        # full ``[rows, cols]`` expansion across the pass.
+        if scale_plane is ScalePlaneKind.CHANNEL:
+            return (channel_rows.float() * float(global_scale)).view(rows, 1), 1
+        scale_block = group if scale_plane is ScalePlaneKind.MX else half
+        if cols > 0 and scale_block > 1 and cols % scale_block == 0 and effective.numel() == rows * (cols // scale_block):
+            return effective.reshape(rows, cols // scale_block), scale_block
+        return current_scale(), 1
+
     passes = max(scale_refit, 1)
     for p in range(passes):
         # The schedule (issue #75): inner refits minimise ``refit_metric``,
@@ -3616,23 +3628,24 @@ def _encode_unit_steps(
         metric_now = (refit_metric_trailing if last and refit_metric_trailing is not None
                       else refit_metric)
         # The scale the trellis quantises against: a CHANNEL plane's ``[rows,
-        # 1]`` row scale, or a block plane's ``[rows, cols]`` position scale.
-        if scale_plane is ScalePlaneKind.CHANNEL:
-            scale = (channel_rows.float() * float(global_scale)).view(rows, 1)
-        else:
-            scale = current_scale()
+        # 1]`` row scale, or a block plane's compact ``[rows, cols // sr]``
+        # scale (or full ``[rows, cols]`` when a block straddles rows).
+        scale, scale_repeat = current_scale_compact()
         # One trellis weight per scale entry, normalised to the column's
         # loudest position so the fp32 path costs stay O(1); a per-column
         # constant moves no argmin.  Under CHANNEL every column shares the
-        # row scale, so the weights are per row and broadcast along a call.
+        # row scale; under a compact block plane every column in a block
+        # shares the block's scale, so normalising the compact table is
+        # bit-identical to normalising the expanded ``[rows, cols]`` matrix.
         weights = ((scale / scale.amax(dim=0, keepdim=True)) ** 2
                    if trellis_weighting == "scale" else None)
-        # The pass writes ``planes`` and returns this pass's decoded ``units``
-        # and, under a reach floor, the LDLQ target the trellis saw.  The
-        # trellis's cost is discarded; the unit's ``sse`` is computed once at
-        # the end, from the planes and codes the unit returns.
+        # The pass writes ``planes`` on the final pass only; earlier passes
+        # are immediately overwritten after the scale refit and need only
+        # ``units`` (and ``ldlq_target`` under a reach floor).
+        need_planes = p == passes - 1
         units, ldlq_target = yield _Pass(
             schedule, work if ldl is None else ldlq_base, scale, weights, ldl_factor, planes,
+            need_planes=need_planes, scale_repeat=scale_repeat,
         )
         if scale_refit == 0:
             break
@@ -3682,16 +3695,10 @@ def _encode_unit_steps(
     # The plane may have moved after the last pass, and release below may still
     # move codes.  ``sse`` is computed once, at the end, from the planes and
     # codes the unit actually returns.
-    scale = current_scale()
-
-    # Stage B: release, in S9's canonical order -- descending |decoded value|
-    # within the superblock, on the PRE-release decode so the decoder can
-    # reproduce the order from bytes it already has.
-    # Both of release's refusals -- arity, and a grid wider than the plane --
-    # were made at the top, before any of the work above ran.
     release_index = torch.zeros(0, dtype=torch.long, device=device)
     release_code = torch.zeros(0, dtype=torch.long, device=device)
     if released_positions:
+        scale = current_scale()
         values = grid_value_table(grid, device)
         decoded = values[codes] * scale
         release_index = _canonical_release_order(
@@ -3703,6 +3710,9 @@ def _encode_unit_steps(
         release_code = best.argmin(dim=1)
         codes.reshape(-1)[release_index] = release_code
         units = None
+        final_scale, final_scale_repeat = scale, 1
+    else:
+        final_scale, final_scale_repeat = current_scale_compact()
 
     # ``sse``, and it means ONE thing: the unweighted squared error of this
     # unit's reconstruction against the weight it was built from, in the
@@ -3736,7 +3746,14 @@ def _encode_unit_steps(
             vectors_1d[codes] if arity == 1
             else vectors[codes].permute(0, 2, 1).reshape(rows, cols)
         )
-    error = work - units * scale
+    if final_scale_repeat > 1:
+        reconstructed = (
+            units.reshape(rows, cols // final_scale_repeat, final_scale_repeat)
+            * final_scale.unsqueeze(-1)
+        ).reshape(rows, cols)
+    else:
+        reconstructed = units * final_scale
+    error = work - reconstructed
     if fitted is not None:
         error = undo_diagonals(error, fitted)
     squared_error = (error ** 2).sum()
@@ -3760,7 +3777,7 @@ def _encode_unit_steps(
         # before any ceiling arm is believed.
         _LUT_LANDING_SINK["mode"] = _LUT_LANDING
         _LUT_LANDING_SINK["serialisable"] = _LUT_LANDING == "table"
-        _LUT_LANDING_SINK["work_reconstruction"] = (units * scale).detach().clone()
+        _LUT_LANDING_SINK["work_reconstruction"] = reconstructed.detach().clone()
 
     return EncodedUnit(
         rates=rates,
@@ -3932,6 +3949,16 @@ class _Schedule:
             found = self._tcq[present] = (picked, level, reachable)
         return found
 
+    def tcq_anchor_vectors(self, present: int) -> torch.Tensor:
+        """Composed ``vectors[reachable]`` for a level-0 rate (one gather instead of two)."""
+        key = ("av", present)
+        found = self._tcq.get(key)
+        if found is None:
+            _, _, reachable = self.tcq_rate(present)
+            av = self.vectors[reachable]
+            found = self._tcq[key] = av.squeeze(1) if self.arity == 1 else av
+        return found
+
 
 @dataclass(frozen=True, eq=False)
 class _Pass:
@@ -3939,10 +3966,12 @@ class _Pass:
 
     ``base`` is the ``[rows, cols]`` matrix the pass quantises: the working
     weight, or its fp32 copy under LDLQ.  ``scale`` is a CHANNEL plane's
-    ``[rows, 1]`` row scale or a block plane's ``[rows, cols]`` position
-    scale, and ``weights`` (the trellis weighting, or ``None``) has its shape.
-    ``ldl`` is the fp32 LDL factor or ``None``.  ``planes`` are the unit's own
-    ``(anchors, body_bits, completion_bits, codes)``, which the pass rewrites.
+    ``[rows, 1]`` row scale, a compact block plane's ``[rows, cols // scale_repeat]``
+    scale, or a full ``[rows, cols]`` position scale, and ``weights`` (the
+    trellis weighting, or ``None``) has its shape.  ``ldl`` is the fp32 LDL
+    factor or ``None``.  ``planes`` are the unit's own ``(anchors, body_bits,
+    completion_bits, codes)``, which the pass rewrites when ``need_planes`` is
+    True.
     """
 
     schedule: _Schedule
@@ -3951,6 +3980,8 @@ class _Pass:
     weights: "torch.Tensor | None"
     ldl: "torch.Tensor | None"
     planes: tuple
+    need_planes: bool = True
+    scale_repeat: int = 1
 
     def same_pass_as(self, other: "_Pass") -> bool:
         return (
@@ -3960,6 +3991,8 @@ class _Pass:
             and self.scale.shape == other.scale.shape
             and (self.weights is None) == (other.weights is None)
             and (self.ldl is None) == (other.ldl is None)
+            and self.need_planes == other.need_planes
+            and self.scale_repeat == other.scale_repeat
         )
 
 
@@ -3982,7 +4015,7 @@ def _pitched(count: int, rows: int, cols: int, device) -> torch.Tensor:
         (count, rows, cols), (pitch, cols, 1))
 
 
-def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
+def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None) -> list:
     """Run one trellis pass for a batch of units, the units stacked on a leading axis.
 
     This is the per-unit pass -- LDLQ blocks last to first, each block's
@@ -4010,7 +4043,14 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
     count, rows, cols, arity = len(passes), s.rows, len(s.rates), s.arity
     device = passes[0].base.device
     steps = rows // arity
-    per_unit = list(zip(*(p.planes for p in passes)))
+    need_planes = passes[0].need_planes
+    sr = passes[0].scale_repeat
+    per_unit = list(zip(*(p.planes for p in passes))) if need_planes else ()
+    writes_completion = (
+        need_planes
+        and s.body is BodyKind.TCQ
+        and any(s.tcq_rate(r)[2].ndim > 1 for r in set(s.rates))
+    )
     with torch.no_grad():
         bases = [p.base.detach() for p in passes]
         scales = [p.scale.detach() for p in passes]
@@ -4018,17 +4058,48 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
         weights_list = None if passes[0].weights is None else [p.weights.detach() for p in passes]
         mixed_scale = count > 1 and len({sc.dtype for sc in scales}) > 1
         mixed_weights = count > 1 and weights_list is not None and len({w.dtype for w in weights_list}) > 1
+        if sr > 1 and (mixed_scale or mixed_weights):
+            scales = [sc.repeat_interleave(sr, dim=1) for sc in scales]
+            if weights_list is not None:
+                weights_list = [w.repeat_interleave(sr, dim=1) for w in weights_list]
+            sr = 1
         if count == 1:
             base = bases[0].unsqueeze(0)
             scale = scales[0].unsqueeze(0)
             weights = None if weights_list is None else weights_list[0].unsqueeze(0)
-            anchors, body_bits, completion_bits, codes = (pl.unsqueeze(0) for pl in passes[0].planes)
+            if need_planes:
+                anchors, body_bits, completion_bits, codes = (pl.unsqueeze(0) for pl in passes[0].planes)
+            else:
+                anchors = body_bits = completion_bits = codes = None
         else:
             mixed_base = ldls is None and len({b.dtype for b in bases}) > 1
-            base = None if mixed_base else torch.stack(bases)
+            if mixed_base:
+                base = None
+            elif _cache is not None and not any(p.base.is_inference() for p in passes):
+                base_key = tuple((id(p.base), p.base._version) for p in passes)
+                if _cache.get("base_key") == base_key:
+                    base = _cache["base"]
+                else:
+                    base = torch.stack(bases)
+                    _cache["base_key"] = base_key
+                    _cache["base_refs"] = tuple(p.base for p in passes)
+                    _cache["base"] = base
+            else:
+                base = torch.stack(bases)
             scale = None if mixed_scale else torch.stack(scales)
             weights = None if weights_list is None else torch.stack(weights_list)
-            anchors, body_bits, completion_bits, codes = (torch.stack(plane) for plane in per_unit)
+            if need_planes:
+                anchors = torch.empty((count, steps, cols), dtype=per_unit[0][0].dtype, device=device)
+                body_bits = torch.empty((count, steps, cols), dtype=per_unit[1][0].dtype, device=device)
+                completion_bits = torch.stack(per_unit[2]) if writes_completion else None
+                codes = torch.empty((count, steps, cols), dtype=per_unit[3][0].dtype, device=device)
+            else:
+                anchors = body_bits = completion_bits = codes = None
+        if sr > 1 and ldls is not None and s.ldl_block % sr != 0:
+            scale = scale.repeat_interleave(sr, dim=2)
+            if weights is not None:
+                weights = weights.repeat_interleave(sr, dim=2)
+            sr = 1
         row_weights: dict = {}
 
         def join(x):            # [B, rows, n] -> [rows, B * n], unit-major columns
@@ -4040,6 +4111,28 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
         def joined_weights(which, width):
             if weights is None:
                 return None
+            if sr > 1:
+                if isinstance(which, slice):
+                    w_start, w_stop, step_s = which.indices(cols)
+                    if step_s == 1 and w_start % sr == 0 and w_stop % sr == 0:
+                        b0, b1 = w_start // sr, w_stop // sr
+                        return (
+                            weights[:, :, b0:b1]
+                            .permute(1, 0, 2)
+                            .unsqueeze(-1)
+                            .expand(rows, count, b1 - b0, sr)
+                            .reshape(rows, count * width)
+                            .contiguous()
+                        )
+                    if width == 0:
+                        return weights.new_empty(rows, 0)
+                    lo_blk = w_start // sr
+                    hi_blk = (w_stop - 1) // sr + 1
+                    off_start = w_start - lo_blk * sr
+                    off_stop = w_stop - lo_blk * sr
+                    expanded = weights[:, :, lo_blk:hi_blk].repeat_interleave(sr, dim=2)
+                    return join(expanded[:, :, off_start:off_stop:step_s])
+                return join(weights[:, :, which // sr])
             if weights.shape[2] > 1:
                 return join(weights[:, :, which])
             # A row weight depends only on the call's width.
@@ -4053,12 +4146,19 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
                 return s.vectors.squeeze(1)[c]
             return s.vectors[c].permute(0, 1, 3, 2).reshape(count, rows, c.shape[2])
 
+        def decode_anchors(a, rate, width):
+            av = s.tcq_anchor_vectors(rate)
+            if arity == 1:
+                return av[a].reshape(steps, count, width).permute(1, 0, 2)
+            return av[a].reshape(steps, count, width, arity).permute(1, 0, 3, 2).reshape(count, rows, width)
+
         def trellis(targets, lo, hi, unit_targets=None):
             # One Viterbi per rate on ``targets``, the ``[B, rows, hi - lo]``
             # columns ``[lo, hi)``: a mixed-rate schedule is a partition of
             # columns and not a harder problem.  Encoding a range is
             # bit-identical to the same columns of a full pass, which is all
-            # LDLQ needs from the trellis.
+            # LDLQ needs from the trellis.  Returns the decoded ``[B, rows,
+            # hi - lo]`` grid units for this range.
             present_cols = [(rate, *s.columns_of(lo, hi, rate)) for rate in sorted(set(s.rates[lo:hi]))]
 
             def joined(local):
@@ -4070,24 +4170,55 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
                      for rate, which, local, width in present_cols],
                     s, nonfinite,
                 )
-                for (rate, which, _, _), state in zip(present_cols, states):
-                    state = split(state)
-                    anchors[:, :, which] = state
-                    body_bits[:, :, which] = (state & ((1 << rate) - 1)).to(s.body_dtype)
-                    codes[:, :, which] = s.window_index[state]
-                return
+                if need_planes:
+                    for (rate, which, _, _), state in zip(present_cols, states):
+                        state = split(state)
+                        anchors[:, :, which] = state
+                        body_bits[:, :, which] = (state & ((1 << rate) - 1)).to(s.body_dtype)
+                        codes[:, :, which] = s.window_index[state]
+                    return decode(codes[:, :, lo:hi])
+                if len(present_cols) == 1 and present_cols[0][2] is None:
+                    return decode(split(s.window_index[states[0]]))
+                block_codes = torch.empty((count, steps, hi - lo), dtype=torch.long, device=device)
+                for (_, _, local, _), state in zip(present_cols, states):
+                    dst = slice(None) if local is None else local
+                    block_codes[:, :, dst] = split(s.window_index[state])
+                return decode(block_codes)
+
+            if not need_planes and len(present_cols) == 1 and present_cols[0][2] is None:
+                rate, which, local, width = present_cols[0]
+                forest, level, reachable = s.tcq_rate(rate)
+                if reachable.ndim == 1:
+                    sub, sub_w = joined(local), joined_weights(which, width)
+                    a, _, _ = viterbi_columns(
+                        sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False,
+                    )
+                    return decode_anchors(a, rate, width)
+
+            block_codes = (
+                None if need_planes
+                else torch.empty((count, steps, hi - lo), dtype=torch.long, device=device)
+            )
+            uniform_decoded = None
             for rate, which, local, width in present_cols:
                 forest, level, reachable = s.tcq_rate(rate)
                 sub, sub_w = joined(local), joined_weights(which, width)
                 a, b, _ = viterbi_columns(
                     sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False,
                 )
-                anchors[:, :, which] = split(a)
-                body_bits[:, :, which] = split(b.to(s.body_dtype))
+                if need_planes:
+                    anchors[:, :, which] = split(a)
+                    body_bits[:, :, which] = split(b.to(s.body_dtype))
                 if reachable.ndim == 1:
                     # One reachable descendant: the choice is index 0 whatever
                     # the metric says, and ``completion_bits`` stays zero.
-                    codes[:, :, which] = split(reachable[a])
+                    if need_planes:
+                        codes[:, :, which] = split(reachable[a])
+                        if len(present_cols) == 1 and local is None:
+                            uniform_decoded = decode_anchors(a, rate, width)
+                    else:
+                        dst = slice(None) if local is None else local
+                        block_codes[:, :, dst] = split(reachable[a])
                     continue
                 per_code = s.vectors[reachable]               # [n_anchors, D, arity]
                 c_bits = torch.cat([
@@ -4111,8 +4242,15 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
                     )
                     for i in range(count)
                 ], dim=1)
-                completion_bits[:, :, which] = split(c_bits)
-                codes[:, :, which] = split(reachable[a, c_bits])
+                if need_planes:
+                    completion_bits[:, :, which] = split(c_bits)
+                    codes[:, :, which] = split(reachable[a, c_bits])
+                else:
+                    dst = slice(None) if local is None else local
+                    block_codes[:, :, dst] = split(reachable[a, c_bits])
+            if uniform_decoded is not None:
+                return uniform_decoded
+            return decode(codes[:, :, lo:hi] if need_planes else block_codes)
 
         # What each unit gets back starts on a granule too: its refit reduces
         # over it, and a reduction may vectorise its loads by alignment.
@@ -4120,13 +4258,18 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
         if ldls is None:
             units = _pitched(count, rows, cols, device)
             if base is None or scale is None:
-                unit_targets = [b / sc for b, sc in zip(bases, scales)]
+                unit_targets = [
+                    (b / sc) if sr == 1 else (b.reshape(rows, cols // sr, sr) / sc.unsqueeze(-1)).reshape(rows, cols)
+                    for b, sc in zip(bases, scales)
+                ]
                 targets = torch.stack(unit_targets)
+            elif sr > 1:
+                unit_targets = None
+                targets = (base.reshape(count, rows, cols // sr, sr) / scale.unsqueeze(-1)).reshape(count, rows, cols)
             else:
                 unit_targets = None
                 targets = base / scale
-            trellis(targets, 0, cols, unit_targets=unit_targets)
-            units.copy_(decode(codes))
+            units.copy_(trellis(targets, 0, cols, unit_targets=unit_targets))
         else:
             block = s.ldl_block
             contiguous_base = all(b.is_contiguous() for b in bases)
@@ -4166,15 +4309,19 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
                         for i in range(count):
                             ldlq_target[i][:, start:stop] = block_target[i]
                 if scale is not None:
-                    block_scale = scale if scale.shape[2] == 1 else scale[:, :, start:stop]
                     unit_targets = None
-                    targets = block_target / block_scale
+                    if sr > 1:
+                        nb_blk = block // sr
+                        sc_c = scale[:, :, start // sr : stop // sr].unsqueeze(-1)
+                        targets = (block_target.reshape(count, rows, nb_blk, sr) / sc_c).reshape(count, rows, block)
+                    else:
+                        block_scale = scale if scale.shape[2] == 1 else scale[:, :, start:stop]
+                        targets = block_target / block_scale
                 else:
                     block_scales = [sc if sc.shape[1] == 1 else sc[:, start:stop] for sc in scales]
                     unit_targets = [block_target[i] / block_scales[i] for i in range(count)]
                     targets = torch.stack(unit_targets)
-                trellis(targets, start, stop, unit_targets=unit_targets)
-                block_units = decode(codes[:, :, start:stop])
+                block_units = trellis(targets, start, stop, unit_targets=unit_targets)
                 if contiguous_base:
                     units[:, :, start:stop] = block_units
                 else:
@@ -4182,17 +4329,37 @@ def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
                         units[i][:, start:stop] = block_units[i]
                 if start > 0:
                     if scale is not None and contiguous_base:
-                        residual[:, :, start:stop] = base[:, :, start:stop] - block_units * block_scale
+                        if sr > 1:
+                            scaled_u = (block_units.reshape(count, rows, nb_blk, sr) * sc_c).reshape(count, rows, block)
+                        else:
+                            scaled_u = block_units * block_scale
+                        if scaled_u.dtype == residual.dtype and base.dtype == residual.dtype:
+                            torch.sub(base[:, :, start:stop], scaled_u, out=residual[:, :, start:stop])
+                        else:
+                            residual[:, :, start:stop] = base[:, :, start:stop] - scaled_u
                     else:
                         for i in range(count):
-                            sc_i = scales[i] if scales[i].shape[1] == 1 else scales[i][:, start:stop]
-                            r_val = bases[i][:, start:stop] - block_units[i] * sc_i
+                            sc_src = scales[i] if scale is None else scale[i]
+                            if sr > 1:
+                                sc_i = sc_src[:, start // sr : stop // sr].unsqueeze(-1)
+                                scaled_i = (block_units[i].reshape(rows, nb_blk, sr) * sc_i).reshape(rows, block)
+                            else:
+                                sc_i = sc_src if sc_src.shape[1] == 1 else sc_src[:, start:stop]
+                                scaled_i = block_units[i] * sc_i
+                            r_val = bases[i][:, start:stop] - scaled_i
                             if contiguous_base:
                                 residual[i, :, start:stop] = r_val
                             else:
                                 residual[i][:, start:stop] = r_val
-        if count > 1:
-            for planes, stacked in zip(per_unit, (anchors, body_bits, completion_bits, codes)):
+        if count > 1 and need_planes:
+            plane_pairs = [
+                (per_unit[0], anchors),
+                (per_unit[1], body_bits),
+                (per_unit[3], codes),
+            ]
+            if writes_completion:
+                plane_pairs.append((per_unit[2], completion_bits))
+            for planes, stacked in plane_pairs:
                 for plane, value in zip(planes, stacked):
                     plane.copy_(value)
         return [(units[i], None if ldlq_target is None else ldlq_target[i]) for i in range(count)]
@@ -4293,6 +4460,7 @@ def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
 
     for i in range(count):
         advance(i, None)
+    pass_cache: dict = {}
     while True:
         live = [i for i in range(count) if pending[i] is not None]
         if not live:
@@ -4308,7 +4476,10 @@ def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
                     f"batch fell out of step: unit {i} asked for a different "
                     "trellis pass than unit 0 at the same point of the schedule"
                 )
-        for i, answer in zip(live, _run_pass([pending[i] for i in live], nonfinite)):
+        for i, answer in zip(
+            live,
+            _run_pass([pending[i] for i in live], nonfinite, _cache=pass_cache),
+        ):
             advance(i, answer)
     return results
 
