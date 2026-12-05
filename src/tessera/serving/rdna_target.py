@@ -17,6 +17,7 @@ from ..rdna_regdirect_launch import (
     RDNA_ROUTED_BF16_PAIR,
     RDNA_ROUTED_FP8_PAIR,
     RDNA_ROUTED_FP8_T2_PAIR,
+    rdna_shape_reason,
 )
 from . import backend as _backend
 
@@ -98,10 +99,9 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
         return f"unsupported RDNA family {family!r}"
     rows = int(getattr(unit, "rows", 0))
     cols = int(getattr(unit, "cols", 0))
-    if rows <= 0 or cols <= 0:
-        return f"rows ({rows}) and cols ({cols}) must be positive"
-    if cols % 16:
-        return f"columns ({cols}) must be a multiple of 16"
+    reason = rdna_shape_reason(rows, cols, paired=family == "e2m1")
+    if reason is not None:
+        return reason
     window_bits = getattr(unit, "window_bits", None)
     if type(window_bits) is not int or not 10 <= window_bits <= 14:
         return f"window_bits must be an integer in 10..14, got {window_bits!r}"
@@ -129,8 +129,6 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
                 f"e2m1 requires arity=2 and half=16, got arity={getattr(unit, 'arity', None)!r} "
                 f"half={getattr(unit, 'half', None)!r}"
             )
-        if rows % 2:
-            return f"e2m1 rows ({rows}) must be a multiple of 2"
         gs = float(getattr(unit, "global_scale", 0.0))
         if not (isfinite(gs) and gs > 0.0):
             return f"e2m1 weight global_scale must be finite positive, got {gs!r}"

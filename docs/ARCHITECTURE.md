@@ -3077,8 +3077,9 @@ must be on the input embedding's device.
 
 The exporter accepts an explicit T8, T16, or T4 plan for a censused untied
 head. PrismaQuant's head allocation decision remains with the owner of #750.
-The exporter checks head geometry against the family's reader rules.
-T16 accepts any positive column count.
+The exporter, part validator and assembler check head geometry against the family's reader rules.
+The base T16 reader accepts any positive column count.
+Each required lane must also support the head's columns and the output rows on each rank.
 For a head with required lanes, one qualified dense cell must cover the rung.
 The cell's platform must support all required lanes for the head's activation contract.
 Partition validation and assembly map the source, target and emitted wire to their runtime owners.

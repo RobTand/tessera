@@ -56,6 +56,12 @@ import os
 import torch
 
 from .errors import GrammarError
+from .serving.dispatch_spec import (
+    FUSED_DENSE_ROW_QUANTUM as DENSE_ROW_QUANTUM,
+    FUSED_WINDOW_K_BLOCK as BK,
+    FUSED_WINDOW_MIN_COLUMNS as MIN_COLS,
+    fused_dense_shape_reason, routed_class_launch_pair,
+)
 from .window_geometry import TILE_ROWS
 from .routed_class_dispatch import (
     RoutedWindowKernel, _DispatchResources, _make_dispatch_resources,
@@ -186,13 +192,6 @@ BM_T2 = BM // 2
 BM_WIDE = 128
 HALF = 64
 BN = 128
-BK = 32
-#: The dense identity's row quantum: a role's last ``BN`` block may be partial
-#: (the N-tail, tessera#750 WP2), and the epilogue stores at most four columns
-#: at a time, so a role's rows are a multiple of 4.  The wire is padded to
-#: whole 512-row tiles, so the partial block's pad rows read words the repack
-#: wrote (zeros) and are never stored.
-DENSE_ROW_QUANTUM = 4
 #: The dense launch's fixed cost per item, as the wire bytes one SM streams in
 #: that time at its share of the read rate (:func:`dense_k_split`): the
 #: item's claim (one atomic), its first K chunk's latency and its epilogue.
@@ -231,7 +230,6 @@ DENSE_RATE_MAX = {"value": 14, "e4m3": 8}
 BDESC_INTS = 12                       # int32 words per 32-column block descriptor
 WINDOW_BITS = 14
 TABLE_ENTRIES = 1 << WINDOW_BITS
-MIN_COLS = 4 * BK
 #: The kernel's shared-memory layout, restated for the support predicates (the
 #: library's attributes are checked against these at load): the word stages
 #: come last and are sized per launch by the stack's rates, so the fixed part
@@ -1393,7 +1391,6 @@ class FusedRoutedWindowMoE:
 
     @property
     def launch_pair(self):
-        from .serving.scheme import routed_class_launch_pair
         return routed_class_launch_pair(self.library, uniform=self.uniform is not None)
 
     @property
@@ -1583,10 +1580,9 @@ def fused_dense_window_supported(bundle, *, two_term: bool = False) -> "str | No
     if not two_term and fam == "e4m3" and bundle.quantizer != "native":
         return "the role was prepared without the native activation quantizer"
     cols, rows = int(bundle.cols), int(bundle.rows)
-    if cols % BK != 0 or cols < MIN_COLS:
-        return f"{cols} columns; the kernel needs a multiple of {BK} and at least {MIN_COLS}"
-    if rows % DENSE_ROW_QUANTUM != 0:
-        return f"{rows} rows; the dense identity needs a multiple of {DENSE_ROW_QUANTUM}"
+    reason = fused_dense_shape_reason(rows, cols)
+    if reason is not None:
+        return reason
     if bundle.words.dtype != torch.int32 or bundle.words.dim() != 1:
         return "words must be a flat int32 stream"
     pair, why = run_pair(bundle.runs, cols, rate_max=DENSE_RATE_MAX[fam])
