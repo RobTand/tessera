@@ -5,6 +5,7 @@ Pure-stdlib module (no torch or numpy imports) shared by ``serving_parts``,
 """
 from __future__ import annotations
 
+import re
 from operator import index as _index
 
 
@@ -363,18 +364,23 @@ def lut_launch_bytes(window_bits, cols, table_element_bytes, backend):
 
 
 ROUTED_LUT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+_SHA256_HEX = re.compile("[0-9a-f]{64}")
 
 
 def routed_table_keys(layouts, experts: int) -> list[tuple]:
     """``keys[p][e]``: the ``table_sha256`` of projection ``p`` (gate, up,
     down) of expert ``e``.  Every projection and every expert ``0 ..
-    experts - 1`` appears exactly once; anything else is refused by name."""
+    experts - 1`` appears exactly once, keyed by a SHA-256 hex digest; anything
+    else is refused by name."""
     keys: dict = {projection: {} for projection in ROUTED_LUT_PROJECTIONS}
     for part in layouts:
         try:
             projection, expert, key = part["projection"], _exact_int(part["expert"], "expert"), part["table_sha256"]
         except KeyError as exc:
             raise ValueError(f"a routed LUT layout needs its projection, expert and table_sha256 ({exc})") from None
+        if type(key) is not str or not _SHA256_HEX.fullmatch(key):
+            raise ValueError(f"{projection} expert {expert}: table_sha256 {key!r} is not a lowercase SHA-256 "
+                             "hex digest (unit_codec.served_table_sha256)")
         if projection not in keys:
             raise ValueError(f"routed LUT projection {projection!r} is not one of {ROUTED_LUT_PROJECTIONS}")
         if not 0 <= expert < experts:

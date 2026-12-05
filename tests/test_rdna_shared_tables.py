@@ -9,6 +9,7 @@ the per-expert one bit for bit.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import os
 import shutil
@@ -49,6 +50,10 @@ PATTERNS = {
     "all_distinct": (("abc", "def", "ghi"), (3, 2, 3, False)),
     "down_one_bit": (("aaa", "aaa", "aaA"), (1, 1, 3, False)),
 }
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _tables(family, symbols, size=SIZE):
@@ -235,18 +240,19 @@ def test_qwen4_scale_saving_is_767_tables_per_layer(config):
                                                       native_library=None, activation_contract=contract,
                                                       backend="gfx1201"))
 
-    saving = layers * (price(lambda e, role: f"{e}.{role}") - price(lambda e, role: "one table"))
+    saving = layers * (price(lambda e, role: _sha(f"{e}.{role}")) - price(lambda e, role: _sha("one table")))
     element_bytes = 2 if published == "TESSERA_BF16" else 1
     assert saving == layers * (3 * experts - 1) * element_bytes * SIZE
     assert saving == {2: 1_005_322_240, 1: 502_661_120}[element_bytes]   # 958.75 MiB, 479.375 MiB
 
 
 def test_rdna_routed_price_refuses_a_stack_it_cannot_key():
-    """A layout with no ``table_sha256``, a stack without its down projection, and a call
-    without the plan are refused by name: the price never guesses which tables are held."""
+    """A layout with no ``table_sha256`` or with a key that is not a SHA-256 hex digest, a stack
+    without its down projection, and a call without the plan are refused by name: the price
+    never guesses which tables are held."""
     export = importlib.import_module("tessera.export_serving")
     layouts = [{"expert": e, "group": "w2" if role == "down_proj" else "w13", "projection": role, "rows": 64,
-                "cols": 64, "rates": RATES, "window_bits": 14, "table_sha256": "one table"}
+                "cols": 64, "rates": RATES, "window_bits": 14, "table_sha256": _sha("one table")}
                for e in range(2) for role in ("gate_proj", "up_proj", "down_proj")]
 
     def price(parts):
@@ -258,6 +264,9 @@ def test_rdna_routed_price_refuses_a_stack_it_cannot_key():
         price([{k: v for k, v in part.items() if k != "table_sha256"} for part in layouts])
     with pytest.raises(ValueError, match="down_proj has no table key"):
         price([part for part in layouts if part["group"] == "w13"])
+    for key in (None, "", 7, True, b"\x00" * 32, "one table", _sha("one table").upper(), _sha("one table")[:63]):
+        with pytest.raises(ValueError, match="table_sha256"):
+            price([dict(part, table_sha256=key) for part in layouts])
     with pytest.raises(TypeError, match="table_plan"):
         rdna_routed_stack_resident_bytes("TESSERA_FP8", 2, layouts, backend="gfx1201")
 

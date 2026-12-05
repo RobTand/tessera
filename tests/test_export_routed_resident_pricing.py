@@ -411,7 +411,7 @@ def _single_profile_stack_layouts(rates_w13, rates_w2) -> list:
             for expert in range(EXPERTS):
                 layouts.append({"group": group, "projection": part, "expert": expert,
                                 "rows": INTER if group == "w13" else HIDDEN, "cols": len(rates), "rates": rates,
-                                "window_bits": WINDOW_BITS, "table_sha256": "one table"})
+                                "window_bits": WINDOW_BITS, "table_sha256": hashlib.sha256(b"one table").hexdigest()})
     return layouts
 
 
