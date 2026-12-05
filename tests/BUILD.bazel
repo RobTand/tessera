@@ -2019,6 +2019,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
+        "//src/tessera:compensate",
         "//src/tessera:encode",
         "//src/tessera:encoder_identity",
         "//src/tessera:errors",

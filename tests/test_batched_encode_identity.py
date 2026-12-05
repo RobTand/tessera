@@ -269,3 +269,60 @@ def test_batched_rank1_weight_with_ldl_keeps_grammar_error_precedence():
             scale_plane=ScalePlaneKind.CHANNEL, ldl=[eye, eye], ldl_block=8,
             scale_refit=0,
         )
+
+
+# --- CPU fixtures: the trellises have torch reference paths ------------------
+
+CPU_ROWS, CPU_COLS, CPU_BLOCK = 16, 64, 16
+
+
+def _cpu_weights(seed, rows=CPU_ROWS, cols=CPU_COLS):
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    w = torch.randn(rows, cols, generator=g) * 0.02
+    w[3, 7] = 0.6
+    return w
+
+
+def _cpu_ldl(seed, cols=CPU_COLS, block=CPU_BLOCK):
+    from tessera.compensate import block_ldl, regularize_hessian
+
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    x = torch.randn(4 * cols, cols, generator=g)
+    x[:, ::7] *= 4.0
+    return block_ldl(regularize_hessian(x.T @ x, sigma_reg=1.0), block)
+
+
+@pytest.mark.parametrize("grid,rate", [(E2M1_GRID, 3), (K2, 7)], ids=["E2M1", "E2M1x2"])
+def test_a_rung_at_its_cap_reads_its_codes_without_a_completion_choice(monkeypatch, grid, rate):
+    """At ``completion=0`` every anchor reaches one code, so the code IS the
+    anchor's first descendant and the completion bits are zero; no argmin
+    over a one-element axis may run (tessera#2472).
+
+    Pre-fix: ``AssertionError: _completion_choice ran on a one-code
+    reachable set``, raised from ``trellis_pass`` once per rate per LDLQ
+    block per pass.
+    """
+    import tessera.encode as encode_mod
+    from tessera.alphabet import build_forest
+    from tessera.manifest import ScalePlaneKind
+
+    def refused(*args, **kwargs):
+        raise AssertionError("_completion_choice ran on a one-code reachable set")
+
+    monkeypatch.setattr(encode_mod, "_completion_choice", refused)
+    forest = build_forest(rate, grid=grid)
+    rates = (rate,) * CPU_COLS
+    kw = dict(completion=0, scale_plane=ScalePlaneKind.LUT, trellis_weighting="scale",
+              ldl_block=CPU_BLOCK, scale_refit=2)
+    weights = [_cpu_weights(s) for s in (1, 2)]
+    ldl = [_cpu_ldl(s) for s in (3, 4)]
+    alone = [encode_unit(w, forest, rates, DEFAULT_CODE, ldl=l, **kw)
+             for w, l in zip(weights, ldl)]
+    together = encode_units(weights, forest, rates, DEFAULT_CODE, ldl=ldl, **kw)
+    # Independent of the encoder: the forest's own table, column 0.
+    first = torch.tensor(forest.blocks, dtype=torch.long)[:, 0]
+    for one, batched in zip(alone, together):
+        assert torch.equal(one.codes, first[one.anchors])
+        assert not bool(one.completion_bits.any())
+        for plane in ("codes", "anchors", "body_bits", "completion_bits", "scale_refine"):
+            assert torch.equal(getattr(batched, plane), getattr(one, plane)), plane

@@ -3373,6 +3373,23 @@ def _encode_unit_steps(
             column_index[key] = found
         return found
 
+    tcq_rates: dict = {}
+
+    def tcq_rate(present: int) -> "tuple[AnchorForest, int, torch.Tensor]":
+        # A rate's forest, completion level and reachable codes, once per
+        # unit rather than once per LDLQ block per pass.  At level 0 -- every
+        # rung at its body cap -- each anchor reaches one code, kept as the
+        # 1-D ``[n_anchors]`` table the codes are read from directly.
+        found = tcq_rates.get(present)
+        if found is None:
+            picked = forests[present]
+            depth = picked.cap - present
+            level = depth if completion is None else min(completion, depth)
+            blocks = _anchor_block_table(picked, device)
+            reachable = blocks[:, 0].contiguous() if level == 0 else blocks[:, :: 1 << (depth - level)]
+            found = tcq_rates[present] = (picked, level, reachable)
+        return found
+
     def trellis_pass(
         targets: torch.Tensor,
         weights: "torch.Tensor | None" = None,
@@ -3444,9 +3461,7 @@ def _encode_unit_steps(
                 codes[:, which] = window_index[state]
             return
         for present in sorted(set(rates[lo:hi])):
-            picked = forests[present]
-            depth = picked.cap - present
-            level = depth if completion is None else min(completion, depth)
+            picked, level, reachable = tcq_rate(present)
             which, local_which, width = columns_of(lo, hi, present)
             sub = slice_targets(which, local_which)
             sub_w = slice_weights(which, width)
@@ -3454,13 +3469,17 @@ def _encode_unit_steps(
                 body=body, rate=present, targets=sub, weights=sub_w,
                 forest=picked, code=code, level=level, span=span,
             )
-            blocks = _anchor_block_table(picked, device)
-            reachable = blocks[:, :: 1 << (depth - level)]
+            anchors[:, which] = a
+            body_bits[:, which] = b.to(body_dtype)
+            if reachable.ndim == 1:
+                # One reachable descendant: the choice is index 0 whatever
+                # the metric says, and ``completion_bits`` stays the zeros
+                # it was allocated as.
+                codes[:, which] = reachable[a]
+                continue
             per_pos = vectors[reachable][a]              # [steps, n, D, arity]
             want = sub.reshape(steps, arity, -1).permute(0, 2, 1).unsqueeze(2)
             c_bits = _completion_choice(want, per_pos, sub_w, steps, arity)
-            anchors[:, which] = a
-            body_bits[:, which] = b.to(body_dtype)
             completion_bits[:, which] = c_bits
             codes[:, which] = reachable[a, c_bits]
 
@@ -4186,9 +4205,9 @@ def _completion_choice(
 
     ``per_pos`` is ``[steps, n, D, arity]`` and ``D`` is the reachable set.  At
     ``completion=0`` -- the exporter's default, and every rung at its body cap
-    -- ``D`` is 1 and this returns zeros whatever the metric says, which is the
-    reason a fixture at a rung with headroom is the only thing that watches it
-    (tessera#143).
+    -- ``D`` is 1, the answer is zeros whatever the metric says, and the
+    encoder does not call this (tessera#2472).  A fixture at a rung with
+    headroom is the only thing that watches it (tessera#143).
     """
     err = (want - per_pos) ** 2
     if weights is not None:

@@ -561,8 +561,9 @@ def fixtures() -> "tuple[Fixture, ...]":
         # The completion axis (tessera#143).  Every case above spends the
         # exporter's default of zero completion bits, and so does every rung
         # sitting at its body cap -- E2M1 at 768 and E2M1x2 at 896 both have
-        # ``cap - R == 0`` -- so ``encode._completion_choice`` was offered one
-        # descendant and could not choose wrongly.  This is the one case at a
+        # ``cap - R == 0`` -- so each anchor reaches one descendant, which the
+        # encoder reads without calling ``encode._completion_choice``, and no
+        # choice can go wrong.  This is the one case at a
         # rung with headroom: 256 leaves two bits of it, which is what puts
         # bytes on the COMPLETION plane at all.  The rung is the declared input
         # here, exactly as it is for every case above.
