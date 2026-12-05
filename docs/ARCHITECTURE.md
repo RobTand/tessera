@@ -3872,11 +3872,12 @@ that takes it. One validator owns the plan entry shape:
 `serving_parts.validate_explicit_plan` and `export_serving.project_expert_plan`
 route through `tessera.serving_plan.validate_serving_plan` (the probe's
 accepted-here/refused-there sidecar disagreement is gone). Plans may declare
-`"schema": "tessera.serving_plan.v1"` under a reserved top-level key,
-recorded as `plan_schema` in the manifest beside the published plan; the
-`prismaquant_*` annotation names are retired for a neutral
-`producer_annotations` object, copied through and never read. The exporter
-derives its code root instead of counting parents (installed-wheel
+`"schema": "tessera.serving_plan.v1"` at the top level. The validator
+accepts omission and rejects all other values, including `null`. The
+exporter records the declaration as `plan_schema` beside the published
+plan. The `producer_annotations` object replaces the `prismaquant_*`
+annotation names. The exporter copies the object without reading it.
+The exporter derives its code root instead of counting parents (installed-wheel
 `export_identity` digests the package) and stamps the install's
 `direct_url.json` commit when git cannot, refusing instead of `unknown` when
 neither answers. `experiments/moe_plan_baseline.py` drives the real module,
