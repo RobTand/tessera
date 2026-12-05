@@ -5742,14 +5742,13 @@ bits are added. Default copy assembly leaves the private source-part modes and
 all payload bytes unchanged. The runtime digest here names what the dispatch was
 asked to run; PrismaBuild's campaign receipt supplies the execution evidence.
 
-Source coverage alone does not prove that a plan was fulfilled: an omitted
-expert stack can remain internally consistent BF16. Before publication the
-merger therefore reads the sealed `identity.options.plan` and requires every
-explicit quantized target to have its emitted roles at the requested grid and
-rung. Planned expert-stack names must equal both manifest and config stack
-sets, including each stack's complete expert/projection population and source
-projection coverage. Implicit dense defaults have no complete plan roster and
-are outside this additional check. `ts5_sidecar_check.py` repeats the same
+Part validation checks the owned entries in the sealed `identity.options.plan`
+against the emitted roles and config groups. It also compares any published
+`plan` with the sealed plan by JSON type and value. Assembly checks the full
+plan against the complete source inventory. Planned expert-stack names must
+match the manifest and config stack names. Each stack must cover every expert
+and every source projection. Implicit dense defaults have no complete plan
+roster. `ts5_sidecar_check.py` repeats the same
 validator before serving, using the merged `export_identity.options.plan` or
 an explicit `--plan-json` that must agree with it; its routed-MoE summary must
 name the same population too. Existing version-one parts remain readable and

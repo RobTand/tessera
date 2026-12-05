@@ -572,7 +572,8 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     return (owned - consumed) | outputs
 
 
-def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None) -> None:
+def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None,
+                           partition: tuple[int, int] | None = None) -> None:
     """An explicit rung is an obligation, including a whole expert population.
 
     Implicit/default dense planning has no complete plan roster to compare.
@@ -604,7 +605,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
         raise ValueError(f"explicit export plan {exc}") from exc
     requested, passthrough = {}, set()
     for name, spec in plan.items():
-        if name == SCHEMA_KEY:
+        if name == SCHEMA_KEY or (partition is not None and partition_owner(name, partition[1]) != partition[0]):
             continue
         if spec in ("PASSTHROUGH", "BF16"):
             passthrough.add(name)
@@ -999,6 +1000,9 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
     format_name = qconfig.get("format")
     if type(format_name) is not str or not format_name.strip():
+    plan = options.get("plan")
+    if "plan" in manifest and ("plan" not in options or not _same_json(manifest["plan"], plan)):
+        raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
         raise ValueError(f"partition {rank}: quantization_config.format must be a non-empty string")
     if "tp_agnostic" in qconfig and type(qconfig["tp_agnostic"]) is not bool:
         raise ValueError(f"partition {rank}: quantization_config.tp_agnostic must be a boolean")
@@ -1013,7 +1017,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         raise ValueError(f"partition {rank}: quantization_config.ignore contains declared targets {sorted(overlap)}")
     schemes = _validate_part_schemes(qconfig, modules, rank, options)
     heads = require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"],
-                                       modules=modules, plan=options.get("plan"), schemes=schemes,
+                                       modules=modules, plan=plan, schemes=schemes,
                                        owned_source_keys=owned)
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
@@ -1051,6 +1055,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     execution = None
     if field in options or field in qconfig or field in manifest:
         # The runtime-name check above loads the serving package for file-path callers.
+    validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
         from .moe_execution import ResearchSelectedMoeInput
 
         execution = ResearchSelectedMoeInput.from_record(options[field]) if field in options else None
