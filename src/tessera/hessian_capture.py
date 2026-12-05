@@ -8,6 +8,7 @@ change. Commitments are not reported as verification of unconsumed payloads.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import closing
 import copy
 import hashlib
 import json
@@ -362,6 +363,10 @@ class ReferenceHessians(Mapping):
             if path in paths:
                 raise GrammarError('two Hessian units name one canonical source file')
             paths.add(path)
+            if counts[name] == 0:
+                with closing(_HeldFile(path, cap=self._policy['max_file_bytes'])) as source_file:
+                    if 4*shape[1]**2 > source_file.stat.st_size:
+                        raise GrammarError(f'{name}: zero-count Hessian width exceeds its canonical file size')
         commitments = {name: item['sha256'] for name,item in hessians.items()}
         if not _sha(p['capture_sha256']) or capture_sha256_from_units(provenance, commitments) != p['capture_sha256']:
             raise GrammarError('Hessian reference commitments disagree with the capture seal')

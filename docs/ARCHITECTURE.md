@@ -5193,9 +5193,10 @@ source file must hold contiguous float32 tensors of shapes `[0, columns]` for
 inputs and `[columns, columns]` for the Hessian. Each Hessian element must be
 `+0.0` exactly. The reader checks each zero-count commitment against the
 digest of that tensor before it supplies the commitment to the capture seal
-or cached-wire intake. LDLQ regularizes the all-zero Hessian to
-`(1 + sigma_reg) * I`. The diagonal-power refit uses uniform weights for an
-all-zero Hessian.
+or cached-wire intake. When the reader opens the reference, it checks that the
+number of bytes to hash fits in the canonical regular file. LDLQ regularizes the
+all-zero Hessian to `(1 + sigma_reg) * I`. The diagonal-power refit uses uniform
+weights for an all-zero Hessian.
 
 Re-stamped 2026-09-26 for disjoint reference composition (tessera#625).
 `ReferenceHessianCollection` opens and holds each existing reference owner,
@@ -5246,9 +5247,8 @@ re-read on the device (`activation_source.device_fingerprint`, one pass and one 
 trip) and the memo is accepted only when signature and fingerprint both
 match; otherwise the unit is digested inline as before. Either way the
 comparison against the commitment is the same comparison. Sealing a bound
-source reads `committed_units()` and digests nothing on the sealing thread,
-which is the point: a producer that computed those commitments from tensors
-it still holds would otherwise pay the whole population twice.
+source reads `committed_units()`. On a cache miss for a zero-count shape,
+the sealing thread hashes synthetic zero bytes for that shape.
 `receipt()` reports `resident_bound` and `resident_units_observed` separately
 from `verified_units`, because observed-after-checks and read-and-compared are
 two claims. `close()` drops the owner's references to the population as well as

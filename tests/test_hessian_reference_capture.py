@@ -16,6 +16,7 @@ from tessera.cached_unit import CachedUnitIdentity, encoding_input_identity, ten
 from tessera.export import ActivationSource
 from tessera.errors import GrammarError
 from tessera.compensate import regularize_hessian
+from tessera import hessian_capture
 from tessera.hessian_capture import capture_sha256_from_units
 from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
@@ -61,43 +62,92 @@ def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
     assert inputs.storage_offset() == inputs.untyped_storage().nbytes() == 0
     source = ActivationSource.from_capture(
         handoff, canonical_capture=CANONICAL_CAPTURE, resident_hessians=H if resident else None,
-        ldlq_sigma=0.25, ldlq_block=2, refit_objective_trailing='h^0.5')
+        ldlq_sigma=0.25, ldlq_block=2,
+        refit_objective_trailing={'channel': 'hessian', 'lut16': 'h^0.5'})
     with source.hessians as owner:
         actual = owner['a']
         assert (actual is H['a']) == resident
         assert torch.equal(actual, torch.zeros(4, 4))
         assert torch.equal(regularize_hessian(actual, count=owner.counts['a'], sigma_reg=0.25),
                            1.25 * torch.eye(4))
+        channel = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.CHANNEL)
+        assert torch.equal(channel['refit_metric'], actual)
         kwargs = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)
         assert torch.equal(kwargs['ldl'], torch.eye(4))
         assert torch.equal(kwargs['refit_metric'], torch.ones(4))
         assert torch.equal(kwargs['refit_metric_trailing'], torch.ones(4))
 
 
-def test_cached_intake_refuses_nonzero_zero_count_commitment(zero_count):
+@pytest.fixture
+def zero_count_commitments(zero_count):
     handoff, document, H, _, _ = zero_count()
-    weight = torch.ones(4, 4)
-
-    def derive(weight, name, _unit, grid, rate, *, activation):
-        return encoding_input_identity(weight, name, grid, rate, activation=activation)
-
-    def cached_hessian():
-        source = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE,
-                                               resident_hessians=H)
-        with source.hessians:
-            identity = CachedUnitIdentity(derive, source)
-            identity(weight, 'b.weight', None, E4M3_GRID, 1024)
-            assert identity.record()['witness'] == {'unit': 'b', 'agreed': True}
-            return identity(weight, 'a.weight', None, E4M3_GRID, 1024)['calibration']['hessian']
-
-    assert cached_hessian() == tensor_identity(torch.zeros(4, 4))
     document['hessians']['a'] = tensor_identity(torch.eye(4))
     digest = capture_sha256_from_units(
         document['provenance'], {name: item['sha256'] for name, item in document['hessians'].items()})
     document['capture_sha256'] = document['rows'][0]['capture_sha256'] = digest
+    forged = handoff.with_name('forged.references.json')
+    write_json(forged, document)
+    return handoff, forged, H
+
+
+def test_cached_intake_refuses_nonzero_zero_count_commitment(zero_count_commitments):
+    handoff, forged, H = zero_count_commitments
+    weight = torch.ones(4, 4)
+
+    def derive(weight, name, _unit, _grid, _rate, *, activation):
+        name = ActivationSource.unit_name(name)
+        identity = dict(unit=name, source=tensor_identity(weight))
+        if activation is not None:
+            identity['calibration'] = {'settings': {'ldlq_sigma': activation.ldlq_sigma},
+                                       'hessian': tensor_identity(activation.hessians[name])}
+        return identity
+
+    for path in (handoff, forged):
+        source = ActivationSource.from_capture(path, canonical_capture=CANONICAL_CAPTURE,
+                                              resident_hessians=H)
+        with source.hessians as owner:
+            identity = CachedUnitIdentity(derive, source)
+            witness = identity(weight, 'b.weight', None, E4M3_GRID, 1024)
+            assert witness['calibration']['hessian'] == tensor_identity(H['b'])
+            assert owner.receipt()['committed_units_served'] == ['b']
+            if path == handoff:
+                cached = identity(weight, 'a.weight', None, E4M3_GRID, 1024)
+                assert cached['calibration']['hessian'] == tensor_identity(H['a'])
+            else:
+                with pytest.raises(GrammarError, match='a: zero-count Hessian commitment'):
+                    identity(weight, 'a.weight', None, E4M3_GRID, 1024)
+                assert owner.receipt()['committed_units_served'] == ['b']
+
+
+def test_capture_seal_refuses_nonzero_zero_count_commitment(zero_count_commitments):
+    handoff, forged, _ = zero_count_commitments
+    source = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE)
+    with source.hessians:
+        assert source.capture_sha256() == json.loads(handoff.read_text())['capture_sha256']
+    source = ActivationSource.from_capture(forged, canonical_capture=CANONICAL_CAPTURE)
+    with source.hessians, pytest.raises(GrammarError, match='a: zero-count Hessian commitment'):
+        source.capture_sha256()
+
+
+def test_reference_refuses_oversized_zero_count_width_before_hashing(zero_count, monkeypatch):
+    handoff, document, _, canonical, manifest = zero_count()
+    columns = (canonical.parent/'inputs/a.pt').stat().st_size + 1
+    max_bytes = 4 * columns**2
+    census_path = Path(document['census']['path'])
+    census = json.loads(census_path.read_text())
+    census['unit_shapes']['a'][1] = columns
+    census_sha = write_json(census_path, census)
+    document['census']['sha256'] = manifest['identity']['census_sha256'] = census_sha
+    manifest['identity']['units'] = census['unit_shapes']
+    document['canonical_capture']['sha256'] = write_json(canonical, manifest)
+    document['hessians']['a']['shape'] = [columns, columns]
+    document['load_policy'].update(max_file_bytes=max_bytes, max_hessian_bytes=max_bytes)
     write_json(handoff, document)
-    with pytest.raises(GrammarError, match='a: zero-count Hessian commitment'):
-        cached_hessian()
+    monkeypatch.setattr(hessian_capture, 'zero_float32_square_digest',
+                        lambda _: pytest.fail('oversized shape reached the zero hash'))
+    with pytest.raises(GrammarError, match='a: zero-count Hessian width exceeds its canonical file size'):
+        with hessian_capture.ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE) as owner:
+            owner.commitment('a')
 
 
 @pytest.mark.parametrize('H, expected_shapes, expected_weights', [
