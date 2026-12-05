@@ -9,6 +9,7 @@ from operator import index
 from struct import pack, unpack
 
 from .errors import GrammarError
+from .table_plan import physical_table_counts as _physical_table_counts
 
 
 def _integer(value, name):
@@ -53,17 +54,13 @@ def _geometry(rows, window_bits):
     return (rows + 63) // 64
 
 
+def _same_table(a, b):
+    return a is b or (a.equal(b.to(a.device)) if hasattr(a, "equal") else a == b)
+
+
 def physical_table_counts(tables):
     """Return the smallest (Et, Pt) for a rectangular [expert][projection] table matrix."""
-    if not len(tables) or len(tables[0]) not in (1, 2) or any(len(row) != len(tables[0]) for row in tables):
-        raise GrammarError("tables need one or two projections per expert")
-
-    def equal(a, b):
-        return a is b or (a.equal(b.to(a.device)) if hasattr(a, "equal") else a == b)
-
-    shared_e = all(equal(a, b) for row in tables[1:] for a, b in zip(row, tables[0]))
-    shared_p = all(equal(a, row[0]) for row in tables for a in row[1:])
-    return (1 if shared_e else len(tables), 1 if shared_p else len(tables[0]))
+    return _physical_table_counts(tables, equal=_same_table)
 
 
 def _table_axes(e, p, table_experts, tables_per_expert, bank_shape=None, *, external=False):

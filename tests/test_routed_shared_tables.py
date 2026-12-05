@@ -145,20 +145,6 @@ int main() {
 
 # ----------------------------------------------------------------------------- one table, held once
 
-def test_table_plan_holds_equal_rows_once_and_keeps_every_difference():
-    from tessera.errors import GrammarError
-
-    routed_table_plan = rf.routed_table_plan
-    same = ("t",) * 4
-    assert routed_table_plan([same, same, same]) == ((1, 0), (1, 0), (1, 0))
-    assert routed_table_plan([same, ("u",) * 4, same]) == ((1, 0), (1, 1), (1, 0))
-    one_off = ("t", "t", "u", "t")
-    assert routed_table_plan([one_off, same, one_off]) == ((4, 0), (1, 1), (4, 0))
-    assert routed_table_plan([same, one_off, ("t", "u", "t", "t")]) == ((1, 0), (4, 1), (4, 2))
-    with pytest.raises(GrammarError, match="one key per expert"):
-        routed_table_plan([same, ()])
-
-
 def _flip(packed, role, expert, family):
     """Change one table entry of ``expert`` in ``role``: the bf16 sign bit
     (+0 becomes -0, which a float compare calls equal) or one code byte."""

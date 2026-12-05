@@ -1,0 +1,51 @@
+"""tessera.table_plan: the one table-sharing rule, pure stdlib (tessera#2567).
+
+Runs in both the torch lane and the no-torch ``.bytes`` lane (which installs no
+torch or numpy, proving the leaf's pure-stdlib import closure at import time).
+"""
+import operator
+
+import pytest
+
+from tessera.errors import GrammarError
+from tessera.table_plan import physical_table_counts, routed_table_plan
+
+SAME, ONE_OFF = ("t",) * 4, ("t", "t", "u", "t")
+
+
+def test_routed_table_plan_shares_what_is_equal():
+    assert routed_table_plan([SAME, SAME, SAME]) == ((1, 0), (1, 0), (1, 0))
+    assert routed_table_plan([SAME, ("u",) * 4, SAME]) == ((1, 0), (1, 1), (1, 0))
+    assert routed_table_plan([ONE_OFF, SAME, ONE_OFF]) == ((4, 0), (1, 1), (4, 0))
+    assert routed_table_plan([SAME, ONE_OFF, ("t", "u", "t", "t")]) == ((1, 0), (4, 1), (4, 2))
+
+
+@pytest.mark.parametrize("keys", [[], [()], [SAME, ()]])
+def test_routed_table_plan_refuses_a_projection_without_experts(keys):
+    with pytest.raises(GrammarError, match="one key per expert"):
+        routed_table_plan(keys)
+
+
+@pytest.mark.parametrize("tables, counts", [
+    ([(b"a",)] * 3, (1, 1)),
+    ([(b"a", b"a")] * 3, (1, 1)),
+    ([(b"a", b"b")] * 3, (1, 2)),
+    ([(b"a",), (b"b",), (b"a",)], (3, 1)),
+    ([(b"a", b"a"), (b"b", b"b")], (2, 1)),
+    ([(b"a", b"b"), (b"c", b"d")], (2, 2)),
+])
+def test_physical_table_counts(tables, counts):
+    assert physical_table_counts(tables, equal=operator.eq) == counts
+
+
+def test_physical_table_counts_asks_the_given_comparator():
+    tables = [(1, -1), (1, -1)]
+    assert physical_table_counts(tables, equal=lambda a, b: a == b) == (1, 2)
+    assert physical_table_counts(tables, equal=lambda a, b: abs(a) == abs(b)) == (1, 1)
+    assert physical_table_counts([(1,), (-1,)], equal=lambda a, b: abs(a) == abs(b)) == (1, 1)
+
+
+@pytest.mark.parametrize("tables", [[], [()], [(1, 2, 3)], [(1,), (1, 2)]])
+def test_physical_table_counts_refuses_a_bad_rectangle(tables):
+    with pytest.raises(GrammarError, match="one table or a gate/up table pair"):
+        physical_table_counts(tables, equal=operator.eq)

@@ -7,6 +7,7 @@ from operator import index
 from typing import TYPE_CHECKING
 
 from .errors import GrammarError
+from .table_plan import physical_table_counts as _physical_table_counts
 from .lazy_neg import resolve_neg_float as _resolve_neg
 
 if TYPE_CHECKING:
@@ -57,12 +58,7 @@ def _same_words(a, b):
 
 def physical_table_counts(tables):
     """Smallest (Et, Pt) for a rectangle of BF16 tables given as byte strings or tensors."""
-    if not tables or len(tables[0]) not in (1, 2) or any(len(row) != len(tables[0]) for row in tables):
-        raise GrammarError("provide one table or a gate/up table pair per expert")
-    first = tables[0]
-    et = 1 if all(_same_words(t, ref) for row in tables[1:] for t, ref in zip(row, first)) else len(tables)
-    pt = 1 if all(_same_words(t, row[0]) for row in tables[:et] for t in row[1:]) else len(first)
-    return et, pt
+    return _physical_table_counts(tables, equal=_same_words)
 
 
 def _table_axes(e, p, table_experts, tables_per_expert):
