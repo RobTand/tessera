@@ -1,0 +1,9 @@
+all_scopes: false
+checking_base_sha: 07a719ac7e3906d4327bda3fce3a4cc5a4260f7b
+previous_check_retries: []
+previous_failed_batches: []
+pull_requests:
+  - number: 2554
+    scopes: []
+queue_base_sha: 16f481d2bdab7ba823f5fa72a4031af598597da7
+scopes: []
