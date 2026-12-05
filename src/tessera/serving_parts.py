@@ -172,7 +172,7 @@ def _installed_commit_id() -> "str | None":
         if not text:
             continue
         try:
-            info = json.loads(text)
+            info = json.loads(text, object_pairs_hook=unique_json_pairs)
         except ValueError:
             continue
         vcs = info.get("vcs_info") or {}
@@ -511,7 +511,7 @@ def checkpoint_quant_method(config_groups):
 def _validate_part_schemes(qconfig, modules, rank, options):
     groups = qconfig["config_groups"]
     method = checkpoint_quant_method(groups)
-    if qconfig["quant_method"] != method:
+    if qconfig.get("quant_method") != method:
         raise ValueError(f"partition {rank}: activation_contract selections require quant_method {method!r}")
     declared = {}
     for group in groups.values():
@@ -766,13 +766,25 @@ def canonical_required_lanes(lanes):
     return list(dict.fromkeys(lanes))
 
 
+def _same_json(left, right):
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return left.keys() == right.keys() and all(_same_json(value, right[key]) for key, value in left.items())
+    if type(left) is list:
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    if type(left) is float and left == right == 0.0:
+        return math.copysign(1.0, left) == math.copysign(1.0, right)
+    return left == right
+
+
 def _require_part_carriers(part, manifest):
     rank, count = part.get("index"), part.get("count")
     if type(rank) is not int or type(count) is not int or count < 1 or not 0 <= rank < count:
         raise ValueError("partition index/count must be integer carriers with 0 <= INDEX < COUNT")
     identity = part["identity"]
     if "producer" in manifest or "producer" in identity:
-        if not isinstance(identity.get("producer"), dict) or manifest.get("producer") != identity["producer"]:
+        if not isinstance(identity.get("producer"), dict) or not _same_json(manifest.get("producer"), identity["producer"]):
             raise ValueError(f"partition {rank}: producer disagrees with sealed export identity")
     options = identity["options"]
     if manifest.get("requires_lanes") != canonical_required_lanes(options.get("require_lane")):
@@ -802,7 +814,7 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     rank, count = part["index"], part["count"]
     if partition is not None and (rank, count) != partition:
         raise ValueError("manifest membership differs from requested partition")
-    if producer is not None and manifest.get("producer") != producer:
+    if producer is not None and not _same_json(manifest.get("producer"), producer):
         raise ValueError("manifest producer receipt differs from fresh authentication")
     if encode_batch is not None and manifest.get("encode_batch") != encode_batch:
         raise ValueError("manifest encode_batch differs from requested batch")
@@ -827,7 +839,7 @@ def consumed_input_content(path, plan, hessian, authority, scales=None):
     plan_sha256 = hashlib.sha256(plan_bytes).hexdigest()
     if manifest.get("plan_sha256") != plan_sha256 or options.get("plan_sha256") != plan_sha256:
         raise ValueError("consumed.plan_sha256: current bytes differ from the manifest's consumed plan snapshot")
-    if json.loads(plan_bytes, object_pairs_hook=unique_json_pairs) != options.get("plan"):
+    if not _same_json(json.loads(plan_bytes, object_pairs_hook=unique_json_pairs), options.get("plan")):
         raise ValueError("consumed.plan: current allocation differs from the manifest's consumed plan")
     current = {"plan_sha256": plan_sha256,
                "hessian_sha256": sha256_file(Path(hessian)),
@@ -988,10 +1000,17 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     modules = manifest["modules"]
     options = part["identity"]["options"]
     qconfig = config["quantization_config"]
-    if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
+    if not _same_json({k: v for k, v in config.items() if k != "quantization_config"}, source_config):
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
-    if "format" not in qconfig:
-        raise ValueError(f"partition {rank}: quantization_config.format is required")
+    format_name = qconfig.get("format")
+    if type(format_name) is not str or not format_name.strip():
+        raise ValueError(f"partition {rank}: quantization_config.format must be a non-empty string")
+    if "tp_agnostic" in qconfig and type(qconfig["tp_agnostic"]) is not bool:
+        raise ValueError(f"partition {rank}: quantization_config.tp_agnostic must be a boolean")
+    if "schema_minor" in qconfig:
+        minor = qconfig["schema_minor"]
+        if type(minor) is not int or minor < 0:
+            raise ValueError(f"partition {rank}: quantization_config.schema_minor must be a non-negative integer")
     ignore = qconfig.get("ignore")
     if not isinstance(ignore, list) or any(not isinstance(target, str) for target in ignore):
         raise ValueError(f"partition {rank}: quantization_config.ignore must be a list of strings")
@@ -1037,12 +1056,11 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     execution = None
     if field in options or field in qconfig or field in manifest:
         # The runtime-name check above loads the serving package for file-path callers.
-        from .moe_execution import ResearchSelectedMoeConfig, ResearchSelectedMoeInput
+        from .moe_execution import ResearchSelectedMoeInput
 
         execution = ResearchSelectedMoeInput.from_record(options[field]) if field in options else None
-        declared = ResearchSelectedMoeConfig.from_checkpoint(qconfig[field]) if field in qconfig else None
-        recorded = ResearchSelectedMoeInput.from_record(manifest[field]) if field in manifest else None
-        if declared != (execution.config if execution else None) or recorded != execution:
+        if (execution is None or not _same_json(qconfig.get(field), execution.config.as_checkpoint())
+                or not _same_json(manifest.get(field), execution.record())):
             raise ValueError(f"partition {rank}: {field} disagrees with sealed export identity")
     return owned, local_map, payloads, execution
 
@@ -1099,8 +1117,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         part = manifest.get("export_partition", {})
         if part.get("schema") != SCHEMA:
             raise ValueError(f"{path}: unsupported serving partition schema")
-        config = json.loads((path / "tessera_part_config.json").read_text())
-        index = json.loads((path / "model.safetensors.index.json").read_text())
+        config = read_serving_manifest(path / "tessera_part_config.json")
+        index = read_serving_manifest(path / "model.safetensors.index.json")
         loaded.append((part["index"], path, part, manifest, config, index))
     if not loaded:
         raise ValueError("no serving partitions supplied")
@@ -1115,14 +1133,15 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # in the identity must be equal.
     shared = lambda ident: {k: v for k, v in ident.items() if k != "source"}
     identity = loaded[0][2]["identity"]
-    if any(shared(row[2]["identity"]) != shared(identity) for row in loaded[1:]):
+    shared_identity = shared(identity)
+    if any(not _same_json(shared(row[2]["identity"]), shared_identity) for row in loaded[1:]):
         raise ValueError("serving partition identity mismatch (plan, encoder or runtime)")
     # The one pass over the whole source; every part's stamp is held to it.
     whole = source_part_identity(source, digest_cache=source_digest_cache)
     for rank, path, part, *_ in loaded:
         prove_source_part(part["identity"].get("source"), whole, f"partition {rank}")
     expected_source = set(whole["tensors"])
-    source_config = json.loads((source / "config.json").read_text())
+    source_config = read_serving_manifest(source / "config.json")
     source_config.pop("quantization_config", None)
     # What the merged artifact says about slicing is what every part said, and
     # a part that says nothing is not overridden into saying something: the
@@ -1150,7 +1169,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                 base_format, base_slicing = qconfig["format"], slicing
             if qconfig["format"] != base_format:
                 raise ValueError("partition quantization config disagrees")
-            if slicing != base_slicing:
+            if not _same_json(slicing, base_slicing):
                 raise ValueError(
                     f"partition {rank}: the parts disagree about what their bytes admit at load "
                     "(schema_minor / tp_agnostic) -- they were written by different exporters, "
