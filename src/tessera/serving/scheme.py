@@ -893,8 +893,8 @@ def require_head_source_shape(name, shape, config) -> None:
 
 
 def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, span, window_bits,
-                           fit_tp_size, target_platform, runtime_image, required_lanes, wire_facts) -> None:
-    """Apply the same rule to a planned head and to a parsed head wire."""
+                           fit_tp_size, target_platform, runtime_image, required_lanes, wire_facts) -> int:
+    """Check the planned or parsed head and return its row count per rank."""
     from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract, cell_activation_contract,
                            cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs,
                            require_lane_route)
@@ -945,7 +945,7 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
                                        dense_shape=(local_rows, columns))
             except ValueError:
                 continue
-        return
+        return local_rows
     scope = f" on {target_platform}" if target_platform is not None else ""
     lanes = f" and required lanes {list(required_lanes)!r}" if required_lanes else ""
     raise ValueError(f"{prefix}: no qualified dense cell{scope} in runtime_contract.json admits "
