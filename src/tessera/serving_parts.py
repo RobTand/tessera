@@ -85,6 +85,8 @@ else:
         contract = import_module(".serving.contract", _namespace)
         return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
+from .window_layout import DENSE_WINDOW_RATE_MAX as NATIVE_DENSE_WINDOW_RATE_MAX
+
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
 
@@ -375,13 +377,6 @@ def routed_window_part_resident_bytes(experts: int, *, backend: str = "cuda") ->
     if int(experts) <= 0:
         raise ValueError("a routed stack needs at least one expert")
     return 8 * (int(experts) + 1)
-
-
-#: The dense loader's column-rate bound (tessera#750 item 4: every rate a
-#: 14-bit window holds), restated from ``compact_prep.DENSE_WINDOW_RATE_MAX``
-#: so this module stays torch-free (``tests/test_export_routed_resident_
-#: pricing.py`` pins them equal).  The routed stacks' bound stays 8.
-NATIVE_DENSE_WINDOW_RATE_MAX = 14
 
 
 def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSERA_FP8",
@@ -865,11 +860,50 @@ def _prove_head_input_scale(shard, key, declared):
         raise ValueError(f"{key}: manifest input_global_scale={declared!r} must equal stored F32 scale {stored!r}")
 
 
+def _require_dense_head_layout(meta, local_rows, family, operator, options):
+    from .errors import GrammarError
+    from .kernel_roster import require_gemv_window_bits
+    from .rdna_regdirect_launch import (
+        RDNA_REGDIRECT_PLATFORMS, is_rdna_regdirect_decoder, rdna_window_layout_reason,
+    )
+    from .serving.dispatch_spec import (
+        FUSED_WINDOW_DENSE_SYMBOL, TESSERA_BF16, TESSERA_NVFP4, fused_dense_shape_reason, route_launches,
+    )
+    from .window_layout import (
+        DENSE_RATE_MAX, WINDOW_GEMM_RATE_MAX, require_window_rates, run_pair_values, window_column_runs,
+    )
+
+    fp4 = family == TESSERA_NVFP4
+    window_bits = meta.manifest.window_bits
+    require_window_rates(meta.rates, rate_max=WINDOW_GEMM_RATE_MAX if fp4 else NATIVE_DENSE_WINDOW_RATE_MAX)
+    if not fp4:
+        require_gemv_window_bits(window_bits)
+    platform = options.get("target_platform")
+    lanes = options.get("require_lane") or ()
+    required = route_launches(family, platform=platform, activation_contract=operator,
+                              lanes=lanes, include_experimental=True) if lanes else ()
+    native_only = fp4 or operator == FP8_T2
+    if (native_only and platform in RDNA_REGDIRECT_PLATFORMS
+            or any(is_rdna_regdirect_decoder(launch["decoder"]) for launch in required)):
+        reason = rdna_window_layout_reason(local_rows, meta.columns, window_bits, meta.rates, paired=fp4)
+    elif native_only or any(launch["symbol"] == FUSED_WINDOW_DENSE_SYMBOL for launch in required):
+        # The scheme and head admission already check E2M1 geometry.
+        reason = None if fp4 else fused_dense_shape_reason(local_rows, meta.columns)
+        if reason is None:
+            runs, _ = window_column_runs(meta.rates)
+            native_family = "value" if family == TESSERA_BF16 else "e4m3"
+            _, reason = run_pair_values(runs, meta.columns,
+                                        rate_max=WINDOW_GEMM_RATE_MAX if fp4 else DENSE_RATE_MAX[native_family])
+    else:
+        return  # The Triton loader reads every run the compact repack builds.
+    if reason is not None:
+        raise GrammarError(reason)
+
+
 def _prove_head_container(shard, scheme, module, target, source_shard, source_name, source_config, identity):
     from safetensors import SafetensorError, safe_open
 
     from .errors import TesseraError
-    from .kernel_roster import require_gemv_window_bits
     from .serving.scheme import (TESSERA_NVFP4, parse_compact_blob_for_scheme, require_head_admission,
                                  require_head_source_shape)
     from .shard_geometry import require_compact_cut, require_no_post_decode_transforms
@@ -909,10 +943,11 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
     options = identity["options"]
     plane = meta.manifest.scale_plane.kind
     window_bits = meta.manifest.window_bits
+    operator = module_activation_contract(scheme["family"], scheme, target)
     local_rows = require_head_admission(
         {**scheme, "rows": meta.rows, "columns": meta.columns, "source_rows": roles[0]["source_rows"],
          "padding_rows": roles[0]["padding_rows"],
-         "activation_contract": module_activation_contract(scheme["family"], scheme, target)},
+         "activation_contract": operator},
         target, meta.grid, source_shape, body=meta.body, plane=plane,
         span=meta.span, window_bits=window_bits, fit_tp_size=options.get("fit_tp_size"),
         target_platform=options.get("target_platform"), runtime_image=identity.get("runtime_image"),
@@ -923,14 +958,13 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
                     "start_state": meta.shard_state is not None},
     )
     try:
+        _require_dense_head_layout(meta, local_rows, scheme["family"], operator, options)
         memo = {}
         for start in range(0, meta.rows, local_rows):
             require_compact_cut(wire, rows=(start, start + local_rows), memo=memo)
         if scheme["family"] == TESSERA_NVFP4:
             require_no_post_decode_transforms(release_positions=meta.release_positions,
                                              diagonals=meta.has_diagonals, rotation=meta.rotation)
-        else:
-            require_gemv_window_bits(window_bits)
     except TesseraError as exc:
         raise ValueError(f"{key}: {exc}") from exc
 

@@ -11483,6 +11483,7 @@ ts_py_library(
         "//src/tessera:window_gemm.py",
         "//src/tessera:window_gemm_grouped.py",
         "//src/tessera:window_geometry.py",
+        "//src/tessera:window_layout.py",
         "//src/tessera:window_viterbi.py",
         "//src/tessera:wire.py",
         "//src/tessera:wire_recipes.py",
