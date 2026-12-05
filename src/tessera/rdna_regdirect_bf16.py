@@ -250,14 +250,21 @@ def dump(weight):
     return out
 
 
-def route(expert_ids, routing_weights, experts):
+def route(expert_ids, routing_weights, experts, expert_inverse=None):
     """Sort routes once and choose block widths for both projections."""
     from .routed_class_dispatch import rdna_route
 
     e = _count(experts, "experts")
     if not 0 < e <= 2**31-1:
         raise GrammarError("experts must fit a positive int32")
-    return rdna_route(expert_ids, routing_weights, e, (16, 32, 64), _extension)
+    return rdna_route(expert_ids, routing_weights, e, (16, 32, 64), _extension, expert_inverse=expert_inverse)
+
+
+def topk_route(router_logits, **options):
+    """Pick each token's top_k experts and sort the routes; see rdna_topk_route for options."""
+    from .routed_class_dispatch import rdna_topk_route
+
+    return rdna_topk_route(router_logits, (16, 32, 64), load=_extension, **options)
 
 
 def _project(x, weight, p, routing, mode, limit, mul_weight):

@@ -83,7 +83,7 @@ def prepare_rdna_dense_module(
     context: str = "RDNA dense",
 ):
     """Pack compact per-role units into a resident RDNA register-direct dense module."""
-    dev = torch.device("cuda" if device is None else device)
+    dev = _target.canonical_device(device)
     require_rdna_device(dev, context)
     if family == "e2m1":
         if two_term:
@@ -113,7 +113,7 @@ def prepare_rdna_moe_from_units(
     context: str = "RDNA routed MoE",
 ):
     """Pack per-expert gate/up/down compact units into a resident RDNA MoE owner."""
-    dev = torch.device("cuda" if device is None else device)
+    dev = _target.canonical_device(device)
     require_rdna_device(dev, context)
     if family == "e2m1":
         if two_term:

@@ -666,3 +666,14 @@ def test_route_pack_matches_torch_tables(rd):
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip("requires a ROCm device")
     _rdna_route_checks.matches_torch_tables(rd)
+
+
+def test_topk_route_builds_tables_with_one_native_launch_on_rocm(rd, monkeypatch):
+    _rdna_route_checks.topk_native_wiring(rd, monkeypatch, {16})
+
+
+def test_topk_route_pack_matches_reference(rd):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm device")
+    _rdna_route_checks.topk_matches_reference(rd)

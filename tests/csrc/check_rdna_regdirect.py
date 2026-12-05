@@ -30,6 +30,7 @@ def main():
     here = Path(__file__).resolve().parent
     sys.path.insert(0, str(here.parents[1] / "src"))
     from tessera import rdna_regdirect
+    from rdna_route_isa import route_kernel_failures
 
     common = ["hipcc", f"--offload-arch={args.arch}", "-std=c++17", "-O2", "-fno-fast-math", "-ffp-contract=off",
               "-I" + str(here.parents[1] / "src/tessera/serving/csrc"), str(here / "test_rdna_regdirect.hip")]
@@ -84,6 +85,8 @@ def main():
             raise ValueError("\n".join(failures))
         if not probe:
             raise ValueError(f"missing rdna_wmma_atom hardware probe with {opcode}")
+        if failures := route_kernel_failures(text):
+            raise ValueError("\n".join(failures))
         if reducers != {(p, width) for p in (1, 2) for width in (1, 4)}:
             raise ValueError(f"missing split reduction widths: found {sorted(reducers)}")
         if paired_reducers != {(p, width) for p in (1, 2) for width in (1, 4)}:

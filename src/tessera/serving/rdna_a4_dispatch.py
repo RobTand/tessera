@@ -6,7 +6,7 @@ from typing import List, Optional, Sequence
 
 import torch
 
-from ..errors import GrammarError
+from .. import rdna_regdirect_a4
 from ..rdna_regdirect_launch import (
     LANE_RDNA_REGDIRECT,
     RDNA_DENSE_A4_PAIR,
@@ -14,6 +14,7 @@ from ..rdna_regdirect_launch import (
 )
 from . import rdna_target as _target
 from .residency import resident_storage_bytes
+from .rdna_routing import ResidentRdnaMoE, modular_dtypes, routed_fake, run_routed
 
 __all__ = [
     "PreparedRdnaA4DenseModule",
@@ -32,7 +33,7 @@ _A4_PLANE_NAMES = (
 
 
 def _warm_a4_extensions(device: torch.device) -> None:
-    from .. import rdna_quant, rdna_regdirect_a4
+    from .. import rdna_quant
 
     probe = torch.empty(1, device=device, dtype=torch.bfloat16)
     rdna_quant._extension(probe)
@@ -55,7 +56,7 @@ def _rdna_dense_e2m1(
     window_bits: List[int],
     input_global: float,
 ) -> torch.Tensor:
-    from .. import rdna_quant, rdna_regdirect_a4
+    from .. import rdna_quant
     from ..rdna_fragment_wire_a4 import A4Fragment
 
     total = int(sum(role_rows))
@@ -83,48 +84,44 @@ def _rdna_dense_e2m1_fake(
 
 @torch.library.custom_op(RDNA_ROUTED_A4_PAIR[0], mutates_args=())
 def _rdna_routed_e2m1(
-    x: torch.Tensor,
-    expert_ids: torch.Tensor,
-    routing_weights: torch.Tensor,
-    shared: Optional[torch.Tensor],
-    w13_planes: List[torch.Tensor],
-    w2_planes: List[torch.Tensor],
-    inter: int,
-    hidden: int,
-    w13_window_bits: int,
-    w2_window_bits: int,
-    gs13: float,
-    gs2: float,
-    input_weight: bool,
-    swiglu_limit: float,
+    x: torch.Tensor, expert_ids: Optional[torch.Tensor], routing_weights: Optional[torch.Tensor],
+    shared: Optional[torch.Tensor], w13_planes: List[torch.Tensor], w2_planes: List[torch.Tensor],
+    inter: int, hidden: int, w13_window_bits: int, w2_window_bits: int,
+    gs13: float, gs2: float, input_weight: bool, swiglu_limit: float,
+    router_logits: Optional[torch.Tensor] = None, top_k: int = 0, scoring_func: str = "sigmoid",
+    renormalize: bool = True, routed_scaling_factor: float = 1.0, bias: Optional[torch.Tensor] = None,
+    expert_inverse: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    from .. import rdna_quant, rdna_regdirect_a4
+    return run_routed(rdna_regdirect_a4, _project_e2m1, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
+                      inter, hidden, w13_window_bits, w2_window_bits, (gs13, gs2), input_weight, swiglu_limit,
+                      router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
+                      modular_dtypes("e2m1"))
+
+
+@_rdna_routed_e2m1.register_fake
+def _rdna_routed_e2m1_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
+                           w13_window_bits, w2_window_bits, gs13, gs2, input_weight, swiglu_limit,
+                           router_logits=None, top_k=0, scoring_func="sigmoid", renormalize=True,
+                           routed_scaling_factor=1.0, bias=None, expert_inverse=None):
+    return routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
+                       w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits,
+                       top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
+                       dtypes=modular_dtypes("e2m1"))
+
+
+def _project_e2m1(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
+                  w13_window_bits, w2_window_bits, gs13, gs2, input_weight, swiglu_limit):
+    from .. import rdna_quant
     from ..rdna_fragment_wire_a4 import A4Fragment
 
-    if int(x.shape[0]) == 0:
-        return torch.empty((0, int(hidden)), dtype=torch.bfloat16, device=x.device)
-    if input_weight and int(expert_ids.shape[1]) != 1:
-        raise GrammarError("apply_router_weight_on_input requires top_k == 1")
     w13 = A4Fragment(*w13_planes, int(inter), int(w13_window_bits))
     w2 = A4Fragment(*w2_planes, int(hidden), int(w2_window_bits))
-    experts = int(w13.seeds.shape[0])
-    x_in = (x * routing_weights.float().reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
-    rt = rdna_regdirect_a4.route(expert_ids, torch.ones_like(routing_weights) if input_weight else routing_weights,
-                                 experts)
     ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x_in, float(gs13))
     lim = None if float(swiglu_limit) == inf else float(swiglu_limit)
     hc, hsc = rdna_regdirect_a4.routed_gate_up_quant(
         w13, ac, asc, rt, input_global=float(gs13), output_global=float(gs2), limit=lim,
     )
     return rdna_regdirect_a4.routed_down_sum(w2, hc, hsc, rt, input_global=float(gs2), shared=shared)
-
-
-@_rdna_routed_e2m1.register_fake
-def _rdna_routed_e2m1_fake(
-    x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
-    inter, hidden, w13_window_bits, w2_window_bits, gs13, gs2, input_weight, swiglu_limit,
-):
-    return torch.empty((x.shape[0], int(hidden)), dtype=torch.bfloat16, device=x.device)
 
 
 class PreparedRdnaA4DenseModule:
@@ -233,9 +230,8 @@ def prepare_rdna_a4_dense(
     warm=None,
 ) -> PreparedRdnaA4DenseModule:
     """Pack compact per-role LUT units into a resident RDNA W4A4 dense module."""
-    from .. import rdna_regdirect_a4
 
-    dev = torch.device("cuda" if device is None else device)
+    dev = _target.canonical_device(device)
     _target.require_rdna_device(dev, context)
     gs = _target.require_positive_global(input_global, f"{context}: input_global")
     if not role_units:
@@ -267,10 +263,8 @@ def prepare_rdna_a4_dense(
     )
 
 
-class ResidentRdnaA4MoE:
+class ResidentRdnaA4MoE(ResidentRdnaMoE):
     """Resident routed MoE owner over Wave32 RDNA A4 fragment planes."""
-
-    supports_shared_fold = False
 
     def __init__(
         self,
@@ -309,36 +303,12 @@ class ResidentRdnaA4MoE:
     def resident_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())
 
-    def __call__(
-        self,
-        x: torch.Tensor,
-        expert_ids: torch.Tensor,
-        routing_weights: torch.Tensor,
-        *,
-        shared: Optional[torch.Tensor] = None,
-        apply_router_weight_on_input: bool = False,
-        swiglu_limit: float | None = None,
-    ) -> torch.Tensor:
-        from ..moe_activation import checked_swiglu_limit
+    @property
+    def _input_globals(self):
+        return (self.gs13, self.gs2)
 
-        if x.ndim != 2 or int(x.shape[1]) != self.hidden:
-            raise ValueError(f"RDNA MoE input must be [tokens, {self.hidden}], got {tuple(x.shape)}")
-        if (expert_ids.ndim != 2 or tuple(routing_weights.shape) != tuple(expert_ids.shape)
-                or int(expert_ids.shape[0]) != int(x.shape[0])):
-            raise ValueError("expert_ids and routing_weights must share [tokens, top_k]")
-        if apply_router_weight_on_input and int(expert_ids.shape[1]) != 1:
-            raise ValueError("apply_router_weight_on_input requires top_k == 1")
-        limit = checked_swiglu_limit(None if swiglu_limit == inf else swiglu_limit)
-        lim = inf if limit is None else float(limit)
-        if int(x.shape[0]) == 0:
-            return torch.empty((0, self.hidden), dtype=torch.bfloat16, device=x.device)
-        sh = None if shared is None else shared.contiguous()
-        return _rdna_routed_e2m1(
-            x.contiguous(), expert_ids, routing_weights, sh,
-            list(self.w13.planes()), list(self.w2.planes()),
-            self.inter, self.hidden, self.w13_window_bits, self.w2_window_bits,
-            float(self.gs13), float(self.gs2), bool(apply_router_weight_on_input), lim,
-        )
+    def _planes(self):
+        return list(self.w13.planes()), list(self.w2.planes())
 
 
 def prepare_rdna_a4_moe_from_units(
@@ -353,9 +323,8 @@ def prepare_rdna_a4_moe_from_units(
     warm=None,
 ) -> ResidentRdnaA4MoE:
     """Pack per-expert gate/up/down LUT units into a resident RDNA W4A4 MoE owner."""
-    from .. import rdna_regdirect_a4
 
-    dev = torch.device("cuda" if device is None else device)
+    dev = _target.canonical_device(device)
     _target.require_rdna_device(dev, context)
     gs13_val = _target.require_positive_global(gs13, f"{context}: gs13")
     gs2_val = _target.require_positive_global(gs2, f"{context}: gs2")

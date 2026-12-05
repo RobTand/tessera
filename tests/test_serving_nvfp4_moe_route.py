@@ -112,7 +112,7 @@ def test_static_input_global_preserves_existing_checkpoint_reduction():
                        (1.0 / (1.0 / values[:, 0]).max()).reshape(()))
 
 
-def test_native_method_remains_modular_and_shared_experts_stay_with_runner(stack, runtime):
+def test_unprepared_non_rdna_method_uses_runner_routing_and_shared_experts(stack, runtime):
     _wires, scheme, _ = stack
     layer = _layer()
     method = _build(scheme, layer)
@@ -121,7 +121,8 @@ def test_native_method_remains_modular_and_shared_experts_stay_with_runner(stack
     assert method.topk_indices_dtype is None
     assert not method.mk_can_overlap_shared_experts and not method.supports_eplb
     assert not hasattr(method, "experts_cls")
-    assert "apply_monolithic" not in type(method).__dict__
+    with pytest.raises(ValueError, match="external top-k"):
+        method.apply_monolithic(layer, torch.empty(0, HIDDEN), torch.empty(0, EXPERTS))
 
 
 @pytest.mark.parametrize("kind", ["streamed", "ep", "nongated", "rank"])

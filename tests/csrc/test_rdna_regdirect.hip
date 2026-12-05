@@ -443,6 +443,27 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("route_rank", rt::route_rank(0b10110110u, 7), 4);
     check_eq("route_leader", rt::route_leader(0b10110110u), 7);
     check_eq("route_leader lane 31", rt::route_leader(0x80000001u), 31);
+    // Fused top-k plan, E=32 top_k=4: 4 W bins + 6 routes bytes, one wave per token up to 32,
+    // and the split path from the first token count whose keys and weights leave no cursor row.
+    static_assert(rt::topk_route_lds_bytes(1, 4, 33) == 156 && rt::topk_route_lds_bytes(32, 128, 33) == 4992 &&
+                  rt::topk_route_lds_bytes(32, 4096, 33) == 28800);
+    static_assert(rt::topk_route_waves(0, 0, 33) == 1 && rt::topk_route_waves(1, 4, 33) == 1 &&
+                  rt::topk_route_waves(4, 16, 33) == 4 && rt::topk_route_waves(32, 128, 33) == 32 &&
+                  rt::topk_route_waves(1024, 4096, 33) == 32);
+    static_assert(rt::topk_route_waves(2725, 10900, 33) == 1 && rt::topk_route_waves(2726, 10904, 33) == 0);
+    static_assert(rt::topk_route_waves(1, 1, rt::route_lds_words) == 0 && rt::topk_route_waves(1, 1, 1) == 0 &&
+                  rt::topk_route_waves(1, 16, 8192) == 1);
+    for (int bins : {2, 33, 257, 4097, rt::route_lds_words})
+        for (int64_t tokens : {int64_t(0), int64_t(1), int64_t(5), int64_t(33), int64_t(2725), int64_t(1) << 20})
+            for (int top_k : {1, 4, 16}) {
+                const int64_t routes = tokens * top_k;
+                const int waves = rt::topk_route_waves(tokens, routes, bins);
+                const bool fits = rt::topk_route_lds_bytes(waves, routes, bins) <= rt::route_lds_bytes;
+                check_eq("topk_route_waves fits", waves == 0 || (fits && waves <= rt::route_max_waves &&
+                                                                 waves <= (tokens > 1 ? tokens : 1)), 1);
+                check_eq("topk_route_waves most", waves == rt::route_max_waves || waves == (tokens > 1 ? tokens : 1) ||
+                         rt::topk_route_lds_bytes(waves + 1, routes, bins) > rt::route_lds_bytes, 1);
+            }
     if (out && cap && used < cap) out[used] = '\0';
     return failures;
 }
@@ -1017,6 +1038,164 @@ static void exercise_paired_collapse(PairedCollapseCase c) {
     equal("paired output and canaries", got, expected, gfx1151 ? &bounds : nullptr);
 }
 
+// Device scores, one wave per token, through the kernels' own helpers; the host does the rest.
+__global__ void route_scores(tessera::rdna::TopkRoute r, float* scores) {
+    const int64_t row = int64_t(blockIdx.x) * r.experts;
+    const auto softmax = tessera::rdna::route_softmax(r, row);
+    for (int e = threadIdx.x; e < r.experts; e += 32) scores[row + e] = tessera::rdna::route_score(r, softmax, row, e);
+}
+
+static bool same_float(float a, float b) {
+    return (a != a && b != b) || __builtin_bit_cast(uint32_t, a) == __builtin_bit_cast(uint32_t, b);
+}
+
+// Host oracle for topk_route_pack: a number beats NaN, a larger selection score wins, then the
+// lower expert (+0 == -0). Scores sum in rank order, then renormalize and scale; one stable sort.
+static void topk_route_case(int dtype, int score, int tokens, int experts, int top_k, bool bias, bool renormalize,
+                            float scale, int inverse, int pattern, uint32_t seed) {
+    namespace rt = tessera::rdna;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.f, 2.f);
+    std::vector<float> logits(size_t(tokens) * experts);
+    for (size_t i = 0; i < logits.size(); ++i) {
+        float x = normal(rng);
+        if (pattern == 1) x = std::round(x) * 0.25f;                       // many exact ties
+        if (pattern == 2) x = (i % 3 == 0) ? -0.f : (i % 3 == 1) ? 0.f : x;  // signed zeros
+        if (pattern == 3) {
+            const float special[] = {NAN, -INFINITY, INFINITY, -NAN};
+            if (i % 5 == 1) x = special[i / 5 % 4];
+            if (i / experts == 0) x = NAN;  // an all-NaN token
+        }
+        logits[i] = x;
+    }
+    std::vector<uint16_t> narrow(logits.size());
+    for (size_t i = 0; i < logits.size(); ++i)
+        narrow[i] = dtype == rt::route_bf16 ? bf16(logits[i]) : __builtin_bit_cast(uint16_t, _Float16(logits[i]));
+    std::vector<float> host_bias(experts);
+    for (float& b : host_bias) b = normal(rng) * 0.125f;
+    std::vector<int32_t> host_inverse(experts);
+    std::iota(host_inverse.begin(), host_inverse.end(), 0);
+    if (inverse >= 1) std::shuffle(host_inverse.begin(), host_inverse.end(), rng);
+    if (inverse == 2) host_inverse[experts / 2] = experts;  // out of range
+    if (inverse == 3) host_inverse[experts - 1] = -1;
+
+    Buffer<float> d_logits32(dtype == rt::route_fp32 ? logits : std::vector<float>());
+    Buffer<uint16_t> d_logits16(dtype == rt::route_fp32 ? std::vector<uint16_t>() : narrow);
+    Buffer<float> d_bias(host_bias), d_scores(std::vector<float>(logits.size(), 0.f));
+    Buffer<int32_t> d_inverse(host_inverse);
+    rt::TopkRoute r{};
+    r.logits = dtype == rt::route_fp32 ? static_cast<const void*>(d_logits32.ptr) : d_logits16.ptr;
+    r.bias = bias ? d_bias.ptr : nullptr;
+    r.tokens = tokens; r.experts = experts; r.top_k = top_k; r.logit = dtype; r.score = score;
+    r.renormalize = renormalize; r.scale = scale;
+    if (tokens) {
+        hipLaunchKernelGGL(route_scores, dim3(tokens), dim3(32), 0, nullptr, r, d_scores.ptr);
+        check(hipGetLastError());
+    }
+    const std::vector<float> scores = d_scores.read();
+
+    const int routes = tokens * top_k, bins = experts + 1;
+    std::vector<int> keys(routes);
+    std::vector<float> weights(routes);
+    std::vector<int> order(experts);
+    for (int t = 0; t < tokens; ++t) {
+        const float* row = &scores[size_t(t) * experts];
+        auto select = [&](int e) { return bias ? row[e] + host_bias[e] : row[e]; };
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            const float sa = select(a), sb = select(b);
+            if ((sa != sa) != (sb != sb)) return sb != sb;
+            return sa == sa && sa > sb;
+        });
+        float sum = 0.f;
+        for (int k = 0; k < top_k; ++k) sum += row[order[k]];
+        for (int k = 0; k < top_k; ++k) {
+            float w = row[order[k]];
+            if (renormalize) w /= sum;
+            if (scale != 1.f) w *= scale;
+            const int id = order[k], stored = inverse ? host_inverse[id] : id;
+            keys[t * top_k + k] = stored >= 0 && stored < experts ? stored : experts;
+            weights[t * top_k + k] = w;
+        }
+    }
+    std::vector<int32_t> count(bins, 0), offsets(bins), sorted(routes), prefixes(rt::route_widths * bins);
+    std::vector<float> rw(routes);
+    for (int key : keys) ++count[key];
+    for (int b = 0, at = 0; b < bins; at += count[b++]) offsets[b] = at;
+    for (int row = 0; row < rt::route_widths; ++row)
+        for (int b = 0, at = 0; b < bins; at += (count[b++] + (8 << row) - 1) >> (row + 3)) prefixes[row * bins + b] = at;
+    std::vector<int32_t> cursor = offsets;
+    for (int i = 0; i < routes; ++i) {
+        sorted[cursor[keys[i]]] = i;
+        rw[cursor[keys[i]]++] = weights[i];
+    }
+    const bool valid = count[experts] == 0;
+    const int peak = valid ? *std::max_element(count.begin(), count.end() - 1) : -1;
+
+    const int fused_waves = rt::topk_route_waves(tokens, routes, bins);
+    for (bool fused : {true, false}) {
+        if (fused && !fused_waves) continue;
+        Buffer<int32_t> d_offsets(std::vector<int32_t>(bins, -7)), d_sorted(std::vector<int32_t>(routes, -7)),
+                        d_prefixes(std::vector<int32_t>(prefixes.size(), -7)), d_peak({-7}),
+                        d_ids(std::vector<int32_t>(routes, -7));
+        Buffer<float> d_rw(std::vector<float>(routes, -7.f)), d_tmp(std::vector<float>(routes, -7.f));
+        Buffer<uint8_t> d_valid({7});
+        rt::RoutePack p{};
+        p.inverse = inverse ? d_inverse.ptr : nullptr;
+        p.offsets = d_offsets.ptr; p.sorted = d_sorted.ptr; p.rw = d_rw.ptr; p.prefixes = d_prefixes.ptr;
+        p.valid = reinterpret_cast<bool*>(d_valid.ptr); p.peak = d_peak.ptr;
+        p.routes = routes; p.bins = bins; p.key_bits = 32 - __builtin_clz(unsigned(experts));
+        check(fused ? rt::topk_route_pack_fused(r, p, nullptr)
+                    : rt::topk_route_pack_split(r, p, d_ids.ptr, d_tmp.ptr, nullptr));
+        check(hipDeviceSynchronize());
+        char name[160];
+        std::snprintf(name, sizeof(name), "topk_route %s dtype=%d score=%d T=%d E=%d k=%d bias=%d renorm=%d scale=%g "
+                      "inverse=%d pattern=%d", fused ? "fused" : "split", dtype, score, tokens, experts, top_k, bias,
+                      renormalize, scale, inverse, pattern);
+        equal(name, d_offsets.read(), offsets);
+        equal(name, d_sorted.read(), sorted);
+        equal(name, d_prefixes.read(), prefixes);
+        equal(name, d_valid.read(), {uint8_t(valid)});
+        equal(name, d_peak.read(), {peak});
+        const std::vector<float> got = d_rw.read();
+        for (int i = 0; i < routes; ++i)
+            if (!same_float(got[i], rw[i])) {
+                std::fprintf(stderr, "%s rw_sorted[%d] got %#x expected %#x\n", name, i,
+                             __builtin_bit_cast(uint32_t, got[i]), __builtin_bit_cast(uint32_t, rw[i]));
+                std::exit(1);
+            }
+        exact_comparisons += size_t(routes);
+    }
+}
+
+static void topk_routes() {
+    namespace rt = tessera::rdna;
+    uint32_t seed = 2492;
+    for (int score : {rt::route_score_sigmoid, rt::route_score_softmax})
+        for (int tokens : {0, 1, 4, 8, 32, 64})
+            for (bool bias : {false, true})
+                for (bool renormalize : {false, true})
+                    for (float scale : {1.f, 2.5f})
+                        topk_route_case(rt::route_bf16, score, tokens, 32, 4, bias, renormalize, scale, 0, 0, seed++);
+    for (int dtype : {rt::route_fp32, rt::route_bf16, rt::route_fp16})
+        for (int score : {rt::route_score_sigmoid, rt::route_score_softmax})
+            for (int experts : {1, 5, 32, 33, 64, 128, 300})
+                for (int top_k : {1, 2, 8, 16})
+                    for (int pattern : {0, 1, 2, 3}) {
+                        const int k = top_k < experts ? top_k : experts;
+                        topk_route_case(dtype, score, 9, experts, k, pattern & 1, true, 1.f, (pattern + experts) % 4,
+                                        pattern, seed++);
+                    }
+    topk_route_case(rt::route_bf16, rt::route_score_sigmoid, 1, 5, 5, true, true, 2.5f, 1, 1, seed++);  // top_k == E
+    for (int inverse : {0, 1, 2, 3}) topk_route_case(rt::route_fp32, rt::route_score_softmax, 33, 64, 6, true, true,
+                                                     2.5f, inverse, 0, seed++);
+    // The largest fused table, the first split one, and multi-block split grids.
+    topk_route_case(rt::route_bf16, rt::route_score_sigmoid, 2725, 32, 4, true, true, 2.5f, 1, 1, seed++);
+    topk_route_case(rt::route_bf16, rt::route_score_sigmoid, 2726, 32, 4, true, true, 2.5f, 1, 1, seed++);
+    topk_route_case(rt::route_fp16, rt::route_score_softmax, 4096, 256, 8, true, true, 2.5f, 2, 0, seed++);
+    topk_route_case(rt::route_fp32, rt::route_score_sigmoid, 3, 16383, 16, true, true, 1.f, 1, 1, seed++);
+}
+
 __global__ void expand_bytes(const uint32_t* bytes, uint64_t* result) {
 #if defined(TESSERA_RDNA_GFX11)
     result[threadIdx.x] = expand4(bytes[threadIdx.x]);
@@ -1421,6 +1600,7 @@ int main() {
     sums();
     refuse_grid_overflow();
     exercise_deterministic_split_order();
+    topk_routes();
     std::printf("PASS exact_comparisons=%zu banded_comparisons=%zu peak_bf16_ulps=%d\n",
                 exact_comparisons, banded_comparisons, peak_bf16_ulps);
 }
