@@ -104,10 +104,8 @@ def isa(args):
             report += [dict(harness=family, target=args.target, **row) for row in audit(asm.read_text())]
     bad = [r["kernel"] for r in report if r["wavefront"] != 32 or r["scratch_bytes"] or r["vgpr_spills"]
            or r["sgpr_spills"]]
-    source = {name: sha256((root / "src/tessera/serving/csrc" / name).read_bytes()).hexdigest()
-              for name in ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh", "rdna_regdirect_a4.cu",
-                           "rdna_regdirect_a4.cuh", "rdna_regdirect_common.cuh", "rdna_wmma.cuh")}
-    out = dict(schema="tessera.rdna4-shortconv-lmhead-isa.v1", target=args.target, root=str(root), sources=source,
+    out = dict(schema="tessera.rdna4-shortconv-lmhead-isa.v1", target=args.target, root=str(root),
+               sources=digests(root / "src/tessera/serving/csrc"),
                hipcc=subprocess.run([args.hipcc, "--version"], capture_output=True, text=True).stdout,
                spilling_or_scratch=bad, kernels=report)
     args.json_out.write_text(json.dumps(out, indent=1) + "\n")
@@ -117,6 +115,15 @@ def isa(args):
               "bpermute", r["body"]["ds_bpermute"], "row_shr", r["body"]["dpp_row_shr"], "nt", r["body"]["nt_load"])
     if bad:
         raise SystemExit(f"kernels with scratch or spills: {bad}")
+
+
+def digests(csrc):
+    """SHA-256 of the native sources a run compiled or imported: the receipt names code, not a checkout."""
+    return {name: sha256((csrc / name).read_bytes()).hexdigest() for name in SOURCES}
+
+
+SOURCES = ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh", "rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh",
+           "rdna_regdirect_common.cuh", "rdna_quant.cuh", "rdna_wmma.cuh")
 
 
 def codes(torch, rows, cols, rate, seed):
@@ -201,6 +208,7 @@ def timed(torch, call, warmup, iters, graph_calls):
 
 def bench(args):
     import torch
+    import tessera
     from tessera.rdna_quant import SUPPORTED_RDNA_ARCHS, probed_platform_token
 
     if not torch.version.hip or not torch.cuda.is_available():
@@ -233,9 +241,11 @@ def bench(args):
                     del planes, roles
                     torch.cuda.empty_cache()
     props = torch.cuda.get_device_properties(0)
-    head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    package = Path(tessera.__file__).resolve().parent
+    head = subprocess.run(["git", "-C", str(package), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     report = dict(schema="tessera.rdna4-shortconv-lmhead-bench.v1", arch=arch, device=props.name,
-                  wgps=props.multi_processor_count, torch=torch.__version__, hip=torch.version.hip, commit=head,
+                  wgps=props.multi_processor_count, torch=torch.__version__, hip=torch.version.hip,
+                  tessera=str(package), commit=head, sources=digests(package / "serving/csrc"),
                   warmup=args.warmup, iters=args.iters, graph_calls=args.graph_calls, rows=rows)
     args.json_out.write_text(json.dumps(report, indent=1) + "\n")
 
