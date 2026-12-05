@@ -4702,7 +4702,7 @@ ranks/dtypes/devices, and validate device-side `inuse`/`cand`/`unused` tables
 before running pass kernels (writing quiet `NaN` to `first_cost[0]` when
 validation flags a unit so first-pass checks never read unwritten memory).
 `swap_passes_fused_batched` groups admitted CUDA units by
-`(device, plan.lanes, ext)`, executes each pass's suffix, prefix, block/stage
+`(device, plan.lanes, ext)`, executes each pass's per-position distance, block/stage
 reductions, and float64 accept across active units in `swap_pass_batched_cuda`
 with 1 stacked host flag read per pass (plus 1 final-check read for units
 reaching `swaps`), and preserves the per-unit first-trial and running-cost
@@ -4747,6 +4747,15 @@ checked every pair: an output must still miss every other output and every
 input, inputs may share, and a refusal still names both spans. On dl380g10's
 CPU, one check over the operands of a 16-unit pass took 459.8 us before and
 5.6 us after, and of a 32-unit pass 1830.8 us and 10.8 us.
+Each position's distance `min_{j != pos} |s - tab_j|` is one batched kernel,
+`dist_batched_kernel`, over the table as it stands; `position_costs_cuda` uses
+it too. Before a position, the entries ahead of it are the ones the pass has
+settled and those after it are untouched, so the set is the one the
+`suffix`/`prefix` kernels read, and a minimum's value does not depend on its
+order. Those two kernels and their `entries * n` and `n` scratch buffers per
+unit are gone. Per pass and unit that is one launch less, and the distance
+moves `2n` floats a position where it moved `5n` a position plus `entries * n`
+once: a third as much at 16 entries.
 
 Re-stamped 2026-09-15 for contract v29's tensor-parallel attestation
 (tessera#506, tessera#514). `tensor_parallel.units[].max_world_size` is 2 for

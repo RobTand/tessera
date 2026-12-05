@@ -880,8 +880,6 @@ class _SwapState:
     inuse: torch.Tensor
     unused: torch.Tensor
     vals: torch.Tensor
-    suf: torch.Tensor
-    pre: torch.Tensor
     dist: torch.Tensor
     cost: torch.Tensor
     blk: torch.Tensor
@@ -921,8 +919,6 @@ def _swap_passes_cuda_group(ext, states: "list[_SwapState]", lanes: int,
         ext.swap_pass_batched_cuda(
             [st.s for st in active],
             [st.w for st in active],
-            [st.suf for st in active],
-            [st.pre for st in active],
             [st.dist for st in active],
             [st.tab for st in active],
             [st.cand for st in active],
@@ -1013,8 +1009,6 @@ def swap_passes_fused_batched(items: "list[tuple]") -> list:
             inuse.index_fill_(0, cand.to(torch.long), 1)
             unused = torch.empty(trials, dtype=torch.int32, device=device)
             vals = torch.empty(trials, dtype=torch.float32, device=device)
-            suf = torch.empty(entries * n, dtype=torch.float32, device=device)
-            pre = torch.empty(n, dtype=torch.float32, device=device)
             dist = torch.empty(n, dtype=torch.float32, device=device)
             cost = torch.empty(trials, dtype=torch.float32, device=device)
             blk = (torch.empty(trials * plan.blocks, dtype=torch.float32, device=device)
@@ -1026,7 +1020,7 @@ def swap_passes_fused_batched(items: "list[tuple]") -> list:
         st = _SwapState(
             idx=idx, s=s, w=w, plan=plan, first=first, swaps=swaps,
             grid=grid, tab=tab, cand=cand, inuse=inuse, unused=unused,
-            vals=vals, suf=suf, pre=pre, dist=dist, cost=cost, blk=blk,
+            vals=vals, dist=dist, cost=cost, blk=blk,
             base=base, flags=flags, first_cost=first_cost,
         )
         by_group.setdefault((device, plan.lanes, ext), []).append(st)
