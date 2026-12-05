@@ -13,7 +13,7 @@ STUB = "T8R2"  # plan-T8R2.json ships in the checkout, so no repo writes
 IMG = "localhost/prismaquant/spark-vllm-nccl230@sha256:" + "ab" * 32
 STUB_SHA = "b770" * 16
 STUB_HEAD = "5" * 40
-PLAN = CHECKOUT / "experiments/t8_census/plan-T8R2.json"
+PLAN_PATH = Path("experiments/t8_census/plan-T8R2.json")
 #: The receipt the stub producer answers with; source_root comes from the
 #: TESSERA_PRODUCER_SOURCE the launcher passes through, so receipt equality
 #: across a re-run proves the reference travelled unchanged.
@@ -74,17 +74,19 @@ def tensor_file(path, names):
     path.write_bytes(struct.pack('<Q', len(raw)) + raw + b'\0\0' * len(names))
 
 
-def bundle(tmp_path, producer, source_ref, *, plan_path=PLAN):
+def bundle(tmp_path, producer, source_ref, *, input_scales=None):
     source = tmp_path / 'checkpoint'
     source.mkdir()
     names = ['model.layers.0.norm.weight', 'model.layers.1.norm.weight', 'lm_head.weight']
     tensor_file(source / 'model.safetensors', names)
     (source / 'config.json').write_text(json.dumps({'architectures': ['Example']}))
     authority = tmp_path / 'producer_authority.py'
-    authority.write_text('authority-placeholder\n')
     capture = tmp_path / 'capture.json'
     capture.write_text('{}\n')
-    stamp = _full_stamp(tmp_path, producer, source_ref, plan_path=plan_path)
+    plan_path = tmp_path / PLAN_PATH
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_text(json.dumps({names[0]: 'PASSTHROUGH'}))
+    stamp = _full_stamp(tmp_path, producer, source_ref, input_scales=input_scales, plan_path=plan_path)
     out = tmp_path / 'census' / 'stubs' / f'parts-{STUB}' / 'part-0'
     out.mkdir(parents=True)
     owned = [n for n in names if parts.partition_owner(n, 8) == 0]
@@ -94,7 +96,8 @@ def bundle(tmp_path, producer, source_ref, *, plan_path=PLAN):
         'quant_method': 'tessera', 'format': 'mixed-precision', 'config_groups': {}, 'ignore': []}}))
     receipt = stamp['producer_receipt']
     opts = {'plan': json.loads(plan_path.read_text()), 'hessian_sha256': parts.sha256_file(capture),
-            'producer_authority_sha256': parts.sha256_file(authority), 'input_scales_sha256': None, 'encode_batch': 1}
+            'producer_authority_sha256': parts.sha256_file(authority),
+            'input_scales_sha256': stamp['content']['input_scales_sha256'], 'encode_batch': 1}
     opts['plan_sha256'] = stamp['content']['plan_sha256']
     manifest = {'schema': parts.SCHEMA, 'producer': receipt, 'encode_batch': 1, 'modules': {},
                 'requires_lanes': [],
@@ -129,28 +132,23 @@ def _launch_env(tmp_path, **over):
     return env
 
 
-def _full_stamp(tmp_path, producer, source, input_scales=None,
-                input_scales_bytes=None, hessian=None, *, plan_path=PLAN):
+def _full_stamp(tmp_path, producer, source, *, input_scales=None, plan_path=CHECKOUT / PLAN_PATH):
     """Read the stamp inputs from this test directory."""
     authority = tmp_path / "producer_authority.py"
     # The authority file the launcher will be handed; same bytes _launch_env
     # writes, created here so the stamp's digest is over a real file.
     authority.write_text("authority-placeholder\n")
-    scales = None
-    if input_scales is not None:
-        Path(input_scales).write_text(input_scales_bytes)
-        scales = str(input_scales)
     stamp = {
         "stub": STUB, "partition": "0/8",
         "producer_python": str(producer),
         "producer_source": str(source),
         "image": IMG, "encode_batch": 1, "window_best_form": None,
-        "input_scales": scales,
+        "input_scales": str(input_scales) if input_scales else None,
         "content": {
             "plan_sha256": sha_file(plan_path),
-            "hessian_sha256": sha_file(hessian if hessian is not None else tmp_path / "capture.json"),
+            "hessian_sha256": sha_file(tmp_path / "capture.json"),
             "authority_sha256": sha_file(authority),
-            "input_scales_sha256": sha_file(input_scales) if scales else None,
+            "input_scales_sha256": sha_file(input_scales) if input_scales else None,
         },
         "producer_receipt": _receipt(producer, source),
     }
@@ -175,3 +173,18 @@ def _run_t8(tmp_path, env, *, cwd=CHECKOUT):
     return subprocess.run(
         ["bash", str(T8_LAUNCHER), STUB, "0", "8"],
         env=env, cwd=cwd, capture_output=True, text=True, timeout=900)
+
+
+def part_env(tmp_path, producer, source_ref, source, **over):
+    return _launch_env(tmp_path, TESSERA_PRODUCER_PYTHON=producer,
+                       TESSERA_PRODUCER_SOURCE=source_ref, SOURCE_CHECKPOINT=source,
+                       PYTHONPATH=CHECKOUT / 'src', **over)
+
+
+def verified_marker(tmp_path, stamp, manifest, env):
+    mark, _ = _write_marker(tmp_path, stamp, json.dumps(manifest).encode())
+    proc = _run_t8(tmp_path, env, cwd=tmp_path)
+    text = proc.stdout + proc.stderr
+    assert proc.returncode == 0, f"expected verified marker, got rc={proc.returncode}\n{text}"
+    assert 'already done and verified' in proc.stdout, text
+    return mark
