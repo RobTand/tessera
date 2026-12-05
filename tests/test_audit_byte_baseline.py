@@ -436,8 +436,8 @@ def test_resident_fragment_matrix_preserves_served_bytes():
 
 
 def test_rdna_routed_stacks_hold_each_table_once_at_the_exporters_price():
-    """Real encoded units: one shared table, or two when one down table differs by one bit,
-    and the bytes held are the bytes the exporter prices over its own table keys."""
+    """Real encoded units: one shared table, or two when one down wire's table differs by one
+    bit, and the bytes held are the bytes the exporter prices over its own table keys."""
     result = _load().rdna_routed_table_hashes()
     for family in ("value", "e4m3", "e2m1"):
         shared, one_bit = (f"rdna-routed-{family}-{condition}/" for condition in ("shared", "one_bit"))
@@ -448,6 +448,8 @@ def test_rdna_routed_stacks_hold_each_table_once_at_the_exporters_price():
         assert not result[one_bit + "w2_reads_w13"]
         assert result[one_bit + "resident_bytes"] - result[shared + "resident_bytes"] == (
             2 if family == "value" else 1) * 2 * (1 << 14)
+        # Each down unit is read from a serialized wire: one wire twice, or two wires.
+        assert len(set(result[shared + "down_wires"])) == 1 and len(set(result[one_bit + "down_wires"])) == 2
 
 
 def test_the_batch_matrix_joins_the_exporter_shape():

@@ -916,15 +916,18 @@ def fragment_a4_hashes() -> dict:
 def rdna_routed_table_hashes() -> dict:
     """RDNA routed stacks hold each decode table once, priced by the exporter's keys (tessera#2560).
 
-    One real encoded unit per family serves the table ``served_table_sha256`` keys; the runtime
-    table of that unit must hash to the same key.  A two-expert stack of that unit is packed by
-    ``rdna_target.pack_routed_stacks`` and priced by ``rdna_routed_stack_resident_bytes`` over the
-    keys: ``shared`` holds one table, ``one_bit`` flips one bit of one down table and holds two.
+    One real encoded unit per family serves the table ``served_table_sha256`` keys; a second
+    real wire is the same unit with one bit of one window code flipped, serialized and parsed
+    again.  The runtime table of each wire must hash to that wire's key.  A two-expert stack is
+    packed by ``rdna_target.pack_routed_stacks`` and priced by ``rdna_routed_stack_resident_bytes``
+    over the keys: ``shared`` reads the first wire for every unit and holds one table;
+    ``one_bit`` reads the second wire for one down unit and holds two.
     """
     from dataclasses import replace
     from tessera import rdna_fragment_wire_a4, rdna_regdirect, rdna_regdirect_bf16
     from tessera.bf16_route import window_table_values
     from tessera.compact_prep import WindowLutUnit
+    from tessera.container import parse
     from tessera.decode import materialize_bf16
     from tessera.export import served_recipe
     from tessera.kernel_window_gemv import Plan, WindowGemvUnit, repack_window_body
@@ -932,10 +935,37 @@ def rdna_routed_table_hashes() -> dict:
     from tessera.resident_pricing import rdna_routed_stack_resident_bytes
     from tessera.serving.rdna_target import pack_routed_stacks
     from tessera.table_plan import rdna_routed_table_plan
-    from tessera.unit_artifact import parse_unit_artifact, parse_unit_metadata
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, parse_unit_metadata
     from tessera.unit_codec import served_table_sha256
 
     rows = cols = 64
+
+    def runtime_unit(family, grid, blob):
+        """The unit the dispatcher packs from one wire, and that wire's table key."""
+        parsed = parse_unit_artifact(blob)
+        u, rep = parsed.unit, repack_window_body(parsed.unit.body_bits, parsed.unit.rates)
+        if family == "value":
+            unit = WindowGemvUnit(rep, window_table_values(u.window_codes),
+                                  materialize_bf16(u, parsed.forests, parsed.code)[1], u.window_bits, Plan(),
+                                  family="value")
+            served = unit.table
+        elif family == "e4m3":
+            native = torch.zeros(256, dtype=torch.uint8)
+            native[:grid.size] = torch.tensor(grid.native, dtype=torch.uint8)
+            unit = WindowGemvUnit(rep, torch.zeros(1 << u.window_bits, dtype=torch.bfloat16),
+                                  (u.scale_rows.float() * u.scale_global).contiguous(), u.window_bits, Plan(),
+                                  codes_of_state=u.window_codes.byte(), native=native, family="e4m3")
+            served = native[unit.codes_of_state.long()]
+        else:
+            unit = WindowLutUnit(rep, u.window_codes.byte(), pack_scale_nibbles(u.scale_refine, rows, cols),
+                                 lut_scale_bytes(u.scale_lut, "cpu"), u.scale_global, u.window_bits, rows, cols,
+                                 grid.arity, u.half, None, 0)
+            served = unit.codes
+        key = served_table_sha256(parse_unit_metadata(blob))
+        if hashlib.sha256(served.contiguous().view(torch.uint8).numpy()).hexdigest() != key:
+            raise AssertionError(f"{family}: the runtime table is not the bytes served_table_sha256 keys")
+        return unit, key
+
     result = {}
     for family, grid, q256, module, repack, table in (
             ("value", BF16_GRID, 1024, rdna_regdirect_bf16, "repack_bf16_stack", lambda v: v.table),
@@ -947,40 +977,27 @@ def rdna_routed_table_hashes() -> dict:
                              span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
                              window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
                              channel_sigma=recipe.channel_sigma).blob
-        parsed, key = parse_unit_artifact(blob), served_table_sha256(parse_unit_metadata(blob))
-        u, rep = parsed.unit, repack_window_body(parsed.unit.body_bits, parsed.unit.rates)
-        if family == "value":
-            unit = WindowGemvUnit(rep, window_table_values(u.window_codes), materialize_bf16(u, parsed.forests, parsed.code)[1],
-                                  u.window_bits, Plan(), family="value")
-        elif family == "e4m3":
-            native = torch.zeros(256, dtype=torch.uint8)
-            native[:grid.size] = torch.tensor(grid.native, dtype=torch.uint8)
-            unit = WindowGemvUnit(rep, torch.zeros(1 << u.window_bits, dtype=torch.bfloat16),
-                                  (u.scale_rows.float() * u.scale_global).contiguous(), u.window_bits, Plan(),
-                                  codes_of_state=u.window_codes.byte(), native=native, family="e4m3")
-        else:
-            unit = WindowLutUnit(rep, u.window_codes.byte(), pack_scale_nibbles(u.scale_refine, rows, cols),
-                                 lut_scale_bytes(u.scale_lut, "cpu"), u.scale_global, u.window_bits, rows, cols,
-                                 grid.arity, u.half, None, 0)
-        field = {"value": "table", "e4m3": "native", "e2m1": "codes"}[family]
-
-        def served(v):
-            row = v.native[v.codes_of_state.long()] if family == "e4m3" else getattr(v, field)
-            return hashlib.sha256(row.contiguous().view(torch.uint8).numpy()).hexdigest()
-
-        if served(unit) != key:
-            raise AssertionError(f"{family}: the runtime table is not the bytes served_table_sha256 keys")
-        bit = getattr(unit, field).clone()
-        bit.view(torch.uint8)[int(unit.codes_of_state[0]) if family == "e4m3" else 0] ^= 1
-        other = replace(unit, **{field: bit})
-        other_key = served(other)
-        for condition, down in (("shared", (unit, unit)), ("one_bit", (unit, other))):
+        parsed = parse_unit_artifact(blob)
+        unit, key = runtime_unit(family, grid, blob)
+        for bit in range(16):        # the lowest bit of the first window code that moves its served bytes
+            codes = parsed.unit.window_codes.clone()
+            codes[0] ^= 1 << bit
+            if int(codes[0]) >= grid.size:
+                continue
+            other_blob = build_unit_artifact(replace(parsed.unit, window_codes=codes), f"rdna-routed-{family}-bit",
+                                             parsed.forests, parse(blob).manifest.branch.root_q256, parsed.code,
+                                             fixture_id=None)[2]
+            other, other_key = runtime_unit(family, grid, other_blob)
+            if other_key != key:
+                break
+        for condition, (down, wires) in (("shared", ((unit, unit), (blob, blob))),
+                                         ("one_bit", ((unit, other), (blob, other_blob)))):
             label = f"rdna-routed-{family}-{condition}/"
             w13, w2 = pack_routed_stacks([unit, unit], [unit, unit], list(down), table=table,
                                          repack=getattr(module, repack))
             layouts = [{"expert": e, "group": "w2" if role == "down_proj" else "w13", "projection": role,
-                        "rows": rows, "cols": cols, "rates": tuple(int(r) for r in u.rates),
-                        "window_bits": u.window_bits, "table_sha256": other_key if d is other else key}
+                        "rows": rows, "cols": cols, "rates": tuple(int(r) for r in parsed.unit.rates),
+                        "window_bits": parsed.unit.window_bits, "table_sha256": other_key if d is other else key}
                        for role, row in (("gate_proj", (unit, unit)), ("up_proj", (unit, unit)), ("down_proj", down))
                        for e, d in enumerate(row)]
             published = {"value": "TESSERA_BF16", "e4m3": "TESSERA_FP8", "e2m1": "TESSERA_NVFP4"}[family]
@@ -991,7 +1008,8 @@ def rdna_routed_table_hashes() -> dict:
                 raise AssertionError(f"{label} holds {actual} RDNA bytes, priced {priced}")
             result.update({label + "resident_bytes": actual, label + "priced_bytes": priced,
                            label + "tables": [list(w13.tables.shape), list(w2.tables.shape)],
-                           label + "w2_reads_w13": w2.tables is w13.tables})
+                           label + "w2_reads_w13": w2.tables is w13.tables,
+                           label + "down_wires": [hashlib.sha256(wire).hexdigest() for wire in wires]})
     return result
 
 
