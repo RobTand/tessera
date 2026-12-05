@@ -44,7 +44,6 @@ import collections
 import fcntl
 import functools
 import hashlib
-from importlib import resources as importlib_resources
 import os
 from pathlib import Path
 import shutil
@@ -124,7 +123,7 @@ _CUDA_EXT_CACHE: dict[tuple[int, int], tuple[str, object]] = {}
 
 
 def _cuda_source_path() -> Path:
-    return Path(str(importlib_resources.files("tessera").joinpath(_CUDA_SOURCE_REL)))
+    return Path(__file__).resolve().parent / _CUDA_SOURCE_REL
 
 
 def _cuda_tool_dirs() -> tuple[str | None, str | None, list[str]]:
