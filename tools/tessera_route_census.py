@@ -662,8 +662,19 @@ def draft_observations_by_phase(arms, *, plan):
     return by_phase, sources, draft_expected, problems
 
 
+def projection_structure_problem(structure, kind, *, exact_name):
+    from tessera.serving.census import STRUCTURE_BY_RECORD_KIND
+    from tessera.serving.dispatch_spec import STRUCTURES
+
+    if structure not in STRUCTURES or STRUCTURE_BY_RECORD_KIND.get(str(kind)) != structure:
+        return f"structure={structure!r} kind={kind!r} must identify the same supported projection"
+    if not exact_name and kind != "moe":
+        return f"structure={structure!r} kind={kind!r} requires an exact declaration name"
+    return None
+
+
 def validate_draft_route_records(observations_by_phase, *, source_to_module,
-                                 draft_declared, target_identities, phase_regimes,
+                                 draft_declared, draft_structures, target_identities, phase_regimes,
                                  mode, policy_prefixes, contract_for, expected,
                                  symbol_base, shape_problem, phase_plan=None):
     """Validate compact draft RPC observations without an engine or device.
@@ -676,10 +687,12 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
     world = len(target_identities)
     families = {source_to_module[source]: family
                 for source, family in draft_declared.items()}
+    structures = {source_to_module[source]: draft_structures[source] for source in draft_declared}
     rank_records = {rank: {} for rank in range(world)}
     rank_refusals = {rank: {} for rank in range(world)}
     rank_identity = {}
     phase_records, phase_owners, problems = {}, {}, []
+    invalid_structure = False
     for phase, observations in observations_by_phase.items():
         phase_records[phase], phase_owners[phase] = {}, {}
         if (not isinstance(observations, list) or len(observations) != world
@@ -728,11 +741,21 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
             owner, join_problems = join_records_to_declared(tess, families)
             problems.extend(f"{tag}: {message}" for message in join_problems)
             for name, record in tess.items():
+                qualified = name if world == 1 else f"rank{rank}/{name}"
+                phase_records[phase][qualified] = record
                 source_module = owner.get(name)
                 family = families.get(source_module)
                 if family is None:
                     problems.append(f"{tag}: {name} has no original checkpoint declaration")
                     continue
+                kind = record.get("kind")
+                if problem := projection_structure_problem(
+                        structures[source_module], kind, exact_name=name == source_module):
+                    problems.append(f"{tag}: {name} {problem}")
+                    invalid_structure = True
+                    del owner[name]
+                    continue
+                phase_owners[phase][qualified] = source_module
                 if record.get("state") != "served":
                     problems.append(f"{tag}: {name} state={record.get('state')!r}")
                 if record.get("contract") != contract_for[family]:
@@ -745,20 +768,16 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                            or shape_problem(record.get("shape"), phase_regimes[phase]))
                 if problem is not None:
                     problems.append(f"{tag}: {name}: {problem}")
-                wanted = expected(family, phase_regimes[phase], record.get("kind"))
+                wanted = expected(family, phase_regimes[phase], kind)
                 symbol = (symbol_base(record.get("symbol", ""))
-                          if record.get("kind") == "moe" else record.get("symbol"))
+                          if kind == "moe" else record.get("symbol"))
                 if (symbol, record.get("decoder")) not in wanted:
                     problems.append(f"{tag}: {name} did not take its declared launch pair")
             missing = sorted(set(families) - set(owner.values()))
             if missing:
                 problems.append(f"{tag}: {len(missing)} MTP declarations report no fresh route")
-            for name, record in tess.items():
-                qualified = name if world == 1 else f"rank{rank}/{name}"
-                phase_records[phase][qualified] = record
-                if name in owner:
-                    phase_owners[phase][qualified] = owner[name]
-    return phase_records, phase_owners, rank_records, rank_identity, problems, rank_refusals
+    return (phase_records, phase_owners, rank_records, rank_identity, problems, rank_refusals,
+            invalid_structure)
 
 
 def required_draft_native_decoders(families_by_module, *, native_decoder,
@@ -772,40 +791,37 @@ def required_draft_native_decoders(families_by_module, *, native_decoder,
 
 
 def join_records_to_declared(records, declared):
-    """Which declared target each route record belongs to, and what is ambiguous.
+    """Find candidate declarations for structure and name validation.
 
-    A dense module carries its record where the checkpoint names it, so the
-    join is the identity.  A ROUTED EXPERT STACK does not: vLLM builds one
-    quant method for the stack's prefix and attaches it to the
-    ``RoutedExperts`` child it constructs underneath, so the record is read at
-    ``<declared>.routed_experts`` and an exact-name join reports the same
-    served stack TWICE -- once as a route the checkpoint declares nothing for,
-    once as a declaration nothing served.  That is what the first routed-MoE
-    census said: eight dense modules clean, three expert stacks served, and
-    ``REFUSED`` on six problems that were one name.
-
-    The join is by containment and only for an expert record: a record whose
-    ``kind`` is ``moe`` and whose module path lies under exactly one declared
-    target belongs to that target.  ``kind`` is the record's own word for what
-    it served, so the rule reads the runtime's statement rather than matching
-    the child's name. A record under two declared targets is ambiguous and
-    reported; this join does not require a declaration to own only one record.
+    vLLM attaches the stack's quant method to its ``routed_experts`` child.
+    A MoE record can join to its sole declared ancestor. A ``routed_experts``
+    record needs its direct parent. For other kinds, use that parent only to
+    diagnose a mismatch.
     """
     owner, problems = {}, []
     for name, record in records.items():
         if name in declared:
             owner[name] = name
             continue
+        parent = name.removesuffix(".routed_experts")
         if record.get("kind") != "moe":
+            if parent in declared:
+                owner[name] = parent
             continue
         parents = sorted(d for d in declared if name.startswith(d + "."))
-        if len(parents) == 1:
+        if len(parents) == 1 and (parent == name or parent in declared):
             owner[name] = parents[0]
-        elif parents:
+        elif len(parents) > 1:
             problems.append(
                 f"{name} is an expert record under {len(parents)} declared targets "
                 f"{parents}; a stack belongs to one declaration or to none")
     return owner, problems
+
+
+def draft_declared_structures(module_schemes, draft_declared):
+    from tessera.serving.dispatch_spec import STRUCTURE_DENSE
+
+    return {name: module_schemes[name].get("structure", STRUCTURE_DENSE) for name in draft_declared}
 
 
 def declared_rung(scheme):
@@ -1276,7 +1292,8 @@ def engine_backend_kwargs(args):
     command line written before these arguments builds the engine it always
     did.
     """
-    kwargs = {}
+    kwargs = {key: getattr(args, key) for key in ("tokenizer", "tokenizer_mode", "engram_config")
+              if getattr(args, key) is not None}
     if args.attention_backend:
         kwargs["attention_backend"] = args.attention_backend
     if args.kv_cache_dtype:
@@ -1372,7 +1389,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                                  symbol_for, symbol_base, families_by_route, policy_prefixes,
                                  allow_fallback_decoder=False, expect_modules=None,
                                  required_lanes=(), lane_decoders=None, manifest_lanes=(),
-                                 require_decoder=(), draft=None, kernel_build=None, routed_schemes=None):
+                                 require_decoder=(), draft=None, kernel_build=None, module_schemes=None):
     """Every check a census makes on what its forwards recorded, without an engine or device.
 
     ``main`` gathers the observations -- per-rank route records per phase,
@@ -1386,7 +1403,10 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     capture: only a real trace takes the shape-polymorphic arm, while a
     graph-only run keeps concrete shapes and states capture time only.
     """
-    from tessera.serving.census import join_rank_histograms, lane_engagement, phase_histogram, routed_group_problems
+    from tessera.metadata import module_activation_contract
+    from tessera.serving.dispatch_spec import STRUCTURE_DENSE, launch_pairs
+    from tessera.serving.census import (
+        STRUCTURE_BY_RECORD_KIND, join_rank_histograms, lane_engagement, phase_histogram, routed_group_problems)
     from tessera.serving.scheme import eager_regime_problem
 
     phase_regimes = phase_plan["phase_regimes"]
@@ -1407,6 +1427,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     histogram_by_rank = []
     record_owner_by_rank = []
     tessera_by_rank = []
+    invalid_structure = False
     trace = torch_trace_active(compiled=compiled, compilation_config=compilation_config)
     for rank in range(world_size):
         tag = "" if world_size == 1 else f"rank {rank} "
@@ -1426,17 +1447,27 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
             rank_owner[phase] = owner
             problems.extend(f"{tag}{phase}: {m}" for m in join_problems)
             for name, r in tess.items():
-                family = declared.get(owner.get(name, name))
+                target = owner.get(name, name)
+                scheme = (module_schemes or {}).get(target)
+                kind = r.get("kind")
+                structure = (scheme.get("structure", STRUCTURE_DENSE) if scheme is not None
+                             else STRUCTURE_BY_RECORD_KIND.get(str(kind)))
+                if problem := projection_structure_problem(structure, kind, exact_name=name == target):
+                    problems.append(f"{tag}{phase}: {name} {problem}")
+                    invalid_structure = True
+                    owner.pop(name, None)
+                    continue
+                family = declared.get(target)
                 if family is None:
                     problems.append(
                         f"{tag}{phase}: {name} took a Tessera route but the checkpoint declares none for it")
                     continue
-                scheme = (routed_schemes or {}).get(owner.get(name, name))
+                operator = module_activation_contract(family, scheme, target) if scheme else contract_for[family]
                 problems.extend(f"{tag}{phase}: {name} {p}" for p in routed_group_problems(r, scheme, world_size))
                 if r["state"] != "served":
                     problems.append(f"{tag}{phase}: {name} state={r['state']!r} reason={r.get('reason')!r}")
-                if r["contract"] != contract_for[family]:
-                    problems.append(f"{tag}{phase}: {name} contract={r['contract']!r} != {contract_for[family]!r}")
+                if r["contract"] != operator:
+                    problems.append(f"{tag}{phase}: {name} contract={r['contract']!r} != {operator!r}")
                 if r["policy"] != f"{family}:{mode}":
                     problems.append(f"{tag}{phase}: {name} policy={r['policy']!r} != declared {family}:{mode}")
                 # The (symbol, decoder) pair, not each half alone: the streamed FP8
@@ -1445,13 +1476,16 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # (``fp8_gemv.census_expected`` owns the sets), and a half-wise
                 # comparison would read either half as a refusal on every module
                 # that legitimately took the other launch.
-                want = expected(family, phase_regimes[phase], r.get("kind"))
+                want = expected(family, phase_regimes[phase], kind)
+                if not trace and scheme:
+                    want = want & launch_pairs(
+                        family, structure=structure, regime=phase_regimes[phase],
+                        mode=mode, platform=platform, activation_contract=operator, include_experimental=True)
                 # The expert route's symbol carries the backend the RUNTIME picked
                 # (``...modular_kernel:TRITON``), which no expectation of ours may
                 # pin; the entry point is what this compares and the histogram
                 # above keeps every exact string, backend and all.
-                got_symbol = (symbol_base(r["symbol"])
-                              if r.get("kind") == "moe" else r["symbol"])
+                got_symbol = symbol_base(r["symbol"]) if kind == "moe" else r["symbol"]
                 if ((got_symbol, r.get("decoder")) not in want
                         and not (allow_fallback_decoder and r["symbol"] == symbol_for[family])):
                     problems.append(
@@ -1547,6 +1581,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         declared_rungs=declared_rungs, record_owners=record_owner_world,
         families_by_route=families_by_route,
         runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build)
+    if invalid_structure:
+        agreement["agrees"] = False
     problems.extend(agreement_problems)
     draft_receipt = None
     if draft is not None:
@@ -1558,10 +1594,11 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         draft_module_rungs = {source_to_module[name]: draft_rungs[name]
                               for name in draft_declared}
         (draft_phase_records, draft_phase_owners, draft_rank_records,
-         draft_rank_identity, draft_problems, draft_rank_refusals) = (
+         draft_rank_identity, draft_problems, draft_rank_refusals, draft_invalid_structure) = (
             validate_draft_route_records(
                 draft_by_phase, source_to_module=source_to_module,
-                draft_declared=draft_declared, target_identities=identities,
+                draft_declared=draft_declared, draft_structures=draft["structures"],
+                target_identities=identities,
                 phase_regimes=phase_regimes, mode=mode,
                 policy_prefixes=policy_prefixes, contract_for=contract_for,
                 expected=expected, symbol_base=symbol_base,
@@ -1574,6 +1611,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
             declared_rungs=draft_module_rungs, record_owners=draft_phase_owners,
             families_by_route=families_by_route,
             runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build)
+        if draft_invalid_structure:
+            draft_agreement["agrees"] = False
         problems.extend(f"draft: {message}" for message in draft_agreement_problems)
         required_draft_decoder = required_draft_native_decoders(
             draft_families, native_decoder=draft["native_decoder"],
@@ -1708,6 +1747,10 @@ def parse_args(argv=None, env=None):
     ap.add_argument("--kv-cache-dtype", default=None, metavar="DTYPE",
                     help="vLLM's kv_cache_dtype engine argument, passed unchanged (the GLM53 "
                          "NoPE backend accepts only fp8_ds_mla); unset leaves vLLM's default")
+    ap.add_argument("--tokenizer", help="Tokenizer path or repository for the serving engine.")
+    ap.add_argument("--tokenizer-mode", help="Tokenizer mode for the serving engine.")
+    ap.add_argument("--engram-config", type=_json_object, metavar="JSON",
+                    help="Engram configuration object for the serving engine.")
     ap.add_argument("--moe-backend", default=None, metavar="NAME",
                     help="vLLM's moe_backend engine argument, passed unchanged; unset leaves "
                          "vLLM's choice")
@@ -1958,22 +2001,19 @@ def main() -> int:
                       if g.get("scheme", {}).get("family") in TESSERA_FAMILIES}
     # Which family the checkpoint declares for each module: the route the serve
     # must have taken, module by module (a mixed checkpoint has both).
-    declared = {t: g["scheme"]["family"] for g in tessera_groups.values() for t in g.get("targets", [])}
+    module_schemes = {t: g["scheme"] for g in tessera_groups.values() for t in g.get("targets", [])}
+    declared = {t: scheme["family"] for t, scheme in module_schemes.items()}
 
     # THE RUNG PER MODULE, the one fact a route record does not carry and the
     # last key a cell is resolved by.  A fused module's ``q256`` is a per-role
     # LIST since contract v6; a group whose members disagree resolves to no
     # rung, so its modules land in the honest ``unattested`` bucket rather than
     # borrowing one member's cell.
-    declared_rungs = {t: declared_rung(g["scheme"])
-                      for g in tessera_groups.values() for t in g.get("targets", [])}
-    routed_schemes = {t: g["scheme"] for g in tessera_groups.values() if g["scheme"].get("structure") == "routed_moe"
-                      for t in g.get("targets", [])}
-    draft_declared = {}
-    draft_rungs = {}
+    declared_rungs = {t: declared_rung(scheme) for t, scheme in module_schemes.items()}
     if args.draft_routes:
         body_declared, draft_declared = partition_glm_mtp_targets(cfg, declared)
         draft_rungs = {name: declared_rungs[name] for name in draft_declared}
+        draft_structures = draft_declared_structures(module_schemes, draft_declared)
         declared_rungs = {name: declared_rungs[name] for name in body_declared}
         declared = body_declared
 
@@ -2013,7 +2053,7 @@ def main() -> int:
                 f"e.g. {dropped[:3]}; the runtime builds no module for them")
         declared = {name_map[t] or t: f for t, f in declared.items()}
         declared_rungs = {name_map[t] or t: r for t, r in declared_rungs.items()}
-        routed_schemes = {name_map[t] or t: s for t, s in routed_schemes.items() if t in name_map}
+        module_schemes = {name_map[t] or t: s for t, s in module_schemes.items() if t in name_map}
     draft_names = None
     if args.draft_routes:
         # ``apply_model`` calls WorkerBase.apply_model -> get_model(): target
@@ -2105,7 +2145,7 @@ def main() -> int:
     mode = os.environ.get(TESSERA_MODE_ENV, "")
     checked = validate_census_observations(
         phases_by_rank=phases_by_rank, identities=identities,
-        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs, routed_schemes=routed_schemes,
+        refusals_by_rank=refusals_by_rank, declared=declared, declared_rungs=declared_rungs, module_schemes=module_schemes,
         phase_plan=phase_plan, mode=mode, platform=served_platform,
         runtime_image=args.runtime_image, execution_mode=args.execution_mode,
         kernel_build=args.kernel_build,
@@ -2119,7 +2159,7 @@ def main() -> int:
         lane_decoders=lane_decoders, manifest_lanes=manifest_lanes,
         require_decoder=list(args.require_decoder or ()),
         draft=({"arms": draft_observer_arms, "declared": draft_declared,
-                "rungs": draft_rungs, "source_to_module": draft_names[0],
+                "rungs": draft_rungs, "structures": draft_structures, "source_to_module": draft_names[0],
                 "speculative_config": args.speculative_config,
                 "batch_prompts": args.draft_batch_prompts,
                 "native_decoder": lambda family: moe_route.native_decoder(family, token=served_platform),

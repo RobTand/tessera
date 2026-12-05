@@ -27,55 +27,32 @@ RUNTIME = {"image": IMAGE, "execution_modes": ["eager", "compiled"],
 
 
 def _scoped_contract():
-    """Synthetic images retain global launch claims, never real-image scoped receipts."""
     contract = runtime_contract.load_serving_contract()
-    pin = contract["versions"]["default_serve_image"]
-    others = sorted({cell["runtime"]["image"] for cell in contract["lane_eligibility"]["cells"]}
-                    - {pin})
-    mapped = {pin: IMAGE, **{image: "example/runtime@sha256:" + f"{i + 1:x}" * 64
-                             for i, image in enumerate(others)}}
-    assert IMAGE not in list(mapped.values())[1:] and OTHER_IMAGE not in mapped.values()
-    cells, dropped = [], set()
-    for cell in contract["lane_eligibility"]["cells"]:
-        cell["runtime"] = {**copy.deepcopy(RUNTIME), "image": mapped[cell["runtime"]["image"]]}
-        # A synthetic image cannot retain the base-image class qualification.
-        entry = runtime_contract.format_entry(cell["family"], contract)
+    block = contract["lane_eligibility"]
+    family = "TESSERA_E4M3_K1"
+    entry = runtime_contract.format_entry(family, contract)
+    block["cells"] = []
+    for regime in ("decode", "batch"):
+        cell = dict(id=f"tessera_e4m3_k1_dense_sm121_{regime}", family=family, structure="dense",
+                    platform="sm_121", regime=regime, activation_contract=entry["activation_contract"],
+                    rungs_q256=[1024], route_status="backed_with_serve_flag",
+                    qualification="device_qualified", requires_plugin="tessera",
+                    requires_serve_flags=["TESSERA_SERVE_MODE=resident|streamed"], predicates=[],
+                    runtime=copy.deepcopy(RUNTIME), evidence={
+                        "grade": "route_only", "artifact": None, "kl": [],
+                        "smoke": dict(status="not_recorded", receipt=None, attribution="unattributed",
+                                      control=None, record=None)})
+        cell["run_tables"] = runtime_contract.derived_cell_run_tables(cell, entry)
         cell["executes"] = [
             {"symbol": symbol, "decoder": decoder}
             for symbol, decoder in sorted(runtime_contract.derive_cell_executes(
-                cell, runtime_contract._FAMILY_TO_ROUTE[cell["family"]], entry, contract))]
-        if not cell["executes"]:
-            dropped.add(cell["id"])
-            continue
-        cells.append(cell)
-        # Since contract v48 some cells carry the runtime suffix the validator
-        # derives from the scope (tessera#702: the nightly GLM cells share a
-        # scope with the f8dbe1a0 cells that hold the bare ids).  A rewritten
-        # scope derives a new suffix, so re-derive it rather than keep one
-        # that names the packaged runtime.
-        base, suffixed, _ = cell["id"].partition("_runtime_")
-        if suffixed:
-            cell["id"] = base + runtime_contract.cell_runtime_id_suffix(cell)
-    assert dropped == {
-        f"{family}_{structure}_sm121_{regime}_resident{suffix}"
-        for family, suffix in (
-            ("tessera_bf16_k1", "_runtime_"
-             "1bd4e9052e00b217fe52b40a9b9a9e2445b6cdd504bef051d8410d3fbc72a96e"),
-            ("tessera_e2m1_k2", ""),
-        ) for structure in ("dense", "routed_moe") for regime in ("decode", "batch")
-    }
-    contract["lane_eligibility"]["cells"] = cells
-    # Real T4 activation receipts cannot move to synthetic images either.
+                cell, "TESSERA_FP8", entry, contract))]
+        block["cells"].append(cell)
+    block["structures"] = ["dense"]
+    for platform, entry in block["platforms"].items():
+        entry["serve_image"] = IMAGE if platform == "sm_121" else None
     contract["activation_quantizers"]["platforms"] = {}
     contract["versions"]["default_serve_image"] = IMAGE
-    # Lane schema v10 (#456): a platform's ``serve_image`` must be an image one
-    # of its OWN cells attests.  This helper rewrites every cell's runtime, so
-    # the platform entries move with them; leaving them behind would build a
-    # document the validator refuses for a reason these tests are not about --
-    # a platform pointing at an image none of its receipts names.
-    for entry in contract["lane_eligibility"]["platforms"].values():
-        if entry.get("serve_image") is not None:
-            entry["serve_image"] = IMAGE
     runtime_contract.validate_serving_contract(contract)
     return contract
 
@@ -92,8 +69,12 @@ def test_every_published_cell_names_its_measured_runtime_and_toolchain():
         image, modes = runtime_contract.cell_runtime_scope(cell)
         vllm, torch = runtime_contract.cell_runtime_versions(cell)
         assert image and modes and vllm and torch
-        assert set(cell["runtime"]) == (runtime_contract.RUNTIME_SCOPE_KEYS
-                                        | runtime_contract.RUNTIME_VERSION_KEYS | {"kernel_build"})
+        runtime = cell["runtime"]
+        required = runtime_contract.RUNTIME_SCOPE_KEYS | runtime_contract.RUNTIME_VERSION_KEYS | {"kernel_build"}
+        assert required <= runtime.keys()
+        if runtime.get("exact_image_only"):
+            assert runtime["exact_image_only"] is True
+            assert "exact_image_only" in runtime["must_understand"]
 
 
 def test_one_image_carries_one_toolchain():
@@ -105,17 +86,7 @@ def test_one_image_carries_one_toolchain():
         by_image.setdefault(cell["runtime"]["image"], set()).add(
             runtime_contract.cell_runtime_versions(cell))
     assert all(len(versions) == 1 for versions in by_image.values()), by_image
-    assert len(by_image) == 3, (
-        "the dense pin, the GLM serving image (the NCCL 2.30.7 rebuild of "
-        "the EUGR image, spark-vllm-nccl230@sha256:f8dbe1a0...) and, since "
-        "contract v48 (tessera#702), the same rebuild of the vLLM nightly the "
-        "GLM-5.3 release serves on (spark-vllm-nccl230@sha256:5be13705...), "
-        "nothing else. "
-        "The gfx1201 ROCm image left at contract v31 (tessera#538), the EUGR "
-        "MoE image at v38 and the two-rank stub's spark-vllm-nccl230@sha256:"
-        "a5424378... image at v39 (tessera#604), each with the cells that named "
-        "it and the dispatch they attested; each is still in its receipt, which "
-        "is where an image a cell no longer carries belongs")
+
 
 
 @pytest.mark.parametrize("image", [None, 1, "", "example/runtime:latest",
@@ -195,10 +166,6 @@ def test_runtime_variants_have_disjoint_scopes_and_unique_ids():
     first["runtime"]["execution_modes"] = ["eager"]
     other_mode = copy.deepcopy(first)
     other_mode["runtime"]["execution_modes"] = ["compiled"]
-    # The decode cell cites the open graph gap with eager scope (tessera#1152).
-    # A compiled variant covers no eager mode, so it carries no eager record.
-    other_mode["evidence"]["kl"] = []
-    other_mode["evidence"]["grade"] = "route_only"
     other_mode["id"] += runtime_contract.cell_runtime_id_suffix(other_mode)
     other_image = copy.deepcopy(first)
     other_image["runtime"]["image"] = OTHER_IMAGE

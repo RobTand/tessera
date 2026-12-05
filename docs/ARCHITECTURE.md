@@ -19,7 +19,10 @@ Before allocation, the loader checks the live model's tie setting, padded vocabu
 Resident tensors hold the packed columns, bit offsets, rates, lookup values and scales.
 The endpoint receipt lists each buffer on a populated rank. A padding-only rank holds zero gather bytes.
 The stock twin stores the dequantized embedding under its original weight name.
-Gather has its own route record. No published dense projection cell qualifies a gather.
+Gather has its own route record. The census checks declared structure against observed kind before launch lookup or fallback for body and MTP draft records.
+An omitted structure defaults to dense. Dense records must match the declaration name exactly.
+A `routed_experts` child gets credit from a `routed_moe` declaration only when the record kind is `moe`.
+A mismatch or unsupported structure gives the record zero cell coverage and makes launch agreement false.
 
 ## Tied RDNA vocabulary
 
@@ -594,12 +597,31 @@ Direct buffer assertions use the recorded source rows and columns, not an incide
 
 Re-stamped 2026-10-07 for issue #1036.
 The repository owns the serving Dockerfile, image job and source patch files under `images/serving`.
+The Qwen4 image patch matches GDN constituent names at the parameter separator.
+An already fused QKVZ or BA parameter keeps its checkpoint name and carries no constituent shard ID.
+The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
+An exporter holds an exclusive claim in each output directory until it finishes.
+An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
+It refuses a manifest for the opposite export role, an existing index, or a shard outside the single-file replacement case.
+The exporter writes each destination's role manifest and skips both role manifests when it copies auxiliary files.
+An unindexed single-shard export can replace its matching shard by atomic rename.
+Local routed methods require one expert-ID row per token, including empty batches.
+Each row has `experts_per_token` IDs and one weight per ID.
+They zero padded inputs, IDs, and weights before the native expert lookup.
+vLLM supplies the row mask. Active rows retain their router IDs.
 The image job prints its job description; `--submit` submits through `tools/_suite_flux.py`.
 The job requests central processors only. This change starts no image build.
 Cells use kernel build and module kind for portable lookup.
 The compatibility map preserves historical cell identifiers and image-only calls.
 Legacy build names identify recorded toolchain scopes. They do not prove native binary equivalence.
-An explicit build context selects the portable key. The image remains provenance.
+By default, a supplied build selects the portable key. An image-only query requires the recorded image.
+Cells qualified on a patched Qwen4 image must set `runtime.exact_image_only` to `true`
+and `runtime.must_understand` to `["exact_image_only"]` in lane schema v12.
+These cells require the recorded manifest for every lookup. A supplied build must also match.
+Exact-image cells on different manifests can share a build within the same execution scope.
+A portable cell in that scope reserves its build across all images.
+Registry ports use decimal integers from 1 through 65535 without leading zeros.
+Readers must refuse a runtime that marks a field they do not understand.
 Existing defaults, pins, wire bytes, rungs, evidence and paired-rank checks remain unchanged.
 No new device qualification or performance claim accompanies this change.
 Both validators reject overlapping image-only and kernel-build scopes.
@@ -9169,6 +9191,10 @@ on, pinned by the dispatch command -- never a claim about the process that
 wrote the part; a selected host producer executes its own venv, and its
 environment is the receipt, not the image.
 
+A fused module can consume weights from two source shards and write its wire to one output shard.
+The exporter writes only shards with output tensors.
+It derives each checkpoint's byte total and each partition's shard hashes from the output index.
+
 The staged action also refuses an exhausted remaining deadline before
 starting either correctness or probe work; zero is never passed to GNU timeout.
 Both export wrappers require `PART_BOUND_S` in 1..2700; zero refuses rather
@@ -9898,7 +9924,7 @@ The following are rules rather than measured values:
   it does not move attestation.
   The census reads the platform from `backend.platform_of_this_process()`.
   The earlier capability-based key mislabeled gfx1201 as NVIDIA `sm_120`.
-  `census.platform_expectation` returns no launches for a family the contract marks as unbacked on the stated platform.
+  `contract.platform_expectation` returns no launches for a family the contract marks as unbacked on the stated platform.
   It also removes Triton E4M3 launches whose decoder stamp the operand predicate does not select for the stated platform.
   It excludes fused `e4m3mma` launches below `sm_89`.
   It excludes `native_routed_regdirect_e4m3_t2` on every stated platform except `sm_121`.
@@ -10256,15 +10282,10 @@ qualified under the receipt's own scope line -- gfx1201 under WSL2 proves the
 HIP code path, says nothing about gfx1151 numerics, and makes no performance
 claim. No routed-MoE cell: the BF16 MoE builder path was not exercised on HIP.
 
-**A second image, and why it is spelled without a port.**
-`image_metadata._DIGEST_REFERENCE`, also available through `runtime_image`, accepts `repository@sha256:<64 hex>`, and a
-repository component may not carry a colon, so a private registry reached as
-`host:5000/...` is unpinnable by this grammar. Docker's own `RepoDigests` for
-the pulled image carries the port-less spelling beside the ported one, so the
-contract records the daemon's answer rather than a re-spelling of it and the
-grammar is left alone. `versions.default_serve_image` does not move: v10 only
-requires it to equal **some** platform's `serve_image`, and it is still
-sm_121's.
+The gfx1201 receipt uses the registry alias without a port from the daemon's `RepoDigests`.
+The image parser also accepts a numeric registry port in an exact reference such as `host:5000/team/image@sha256:<64 lowercase hex>`.
+The launcher checks the requested reference against the local image's `RepoDigests`.
+The sm_121 image is the default.
 
 **Byte-identity.** A version bump may add a cell; it may not edit a
 receipt. `tests/fixtures/lane_eligibility_cells_v22.json` records the
@@ -12347,11 +12368,23 @@ GDN packs B before A. PLE packs key before value.
 The shared expert uses the dense gate/up and down owners.
 
 Contract v80 records Qwen4 text-only construction at TP1 on GB10.
-Stock QSA merges the indexer into QKV (`qsa.py:919-932`). E4M3 QKV with a BF16 indexer keeps separate owners in all ten indexed-attention layers.
-For receipts with explicit targets, all construction checks require the exact runtime name before they admit an offered module.
+Stock QSA merges the indexer into QKV (`vllm/models/qwen4_exp/nvidia/qsa.py:919-932`). E4M3 QKV with a BF16 indexer keeps separate owners in all ten indexed-attention layers.
+For receipts with explicit targets, the dense and routed construction checks require the exact runtime name.
+The GLM output head check maps the checkpoint key and checks the offered class and prefix pattern.
 All forty routed stacks use 256 experts. The packed source stores gate before up along the output axis.
 PLE replicates its key/value projection at layer 1.
-The census loaded no weights and executed no forward pass.
+The v80 construction census loaded no weights and executed no forward pass.
+
+Contract v81 qualifies the Qwen4-35B-A3B text body at TP1 on GB10.
+The qualification uses the exact image in the [census scope](measurements/census/qwen4-35b-a3b-v81/scope.json).
+It covers resident weights, eager execution, expert parallelism off, and graph mode `none`.
+Seven censuses loaded the checkpoints and observed 191 dense owners and 40 routed stacks in both prefill and decode.
+The cells record the measured activation contracts, launch pairs, and run tables with evidence grade `route_only`.
+
+The serving image initializes the standard CUDA GDN attention output with `torch.zeros` before the core call (#2503).
+The output buffer starts at zero for warmup and padding rows.
+The core writes the active rows before the output projection.
+The image records the GDN attention change and the name mapper change in separate diffs under `/opt/tessera`.
 
 The constructor census records stock and selected views separately.
 The census accepts a checkpoint's quantization configuration through `--selection-json`.

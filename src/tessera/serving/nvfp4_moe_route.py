@@ -23,8 +23,8 @@ from typing import Mapping
 
 import torch
 
+from .padding_mask import local_routed_inputs, require_routing_shape
 from .rdna_routing import RdnaRoutingMethod, routing_model_config
-from .padding_mask import local_t2_rows, runtime_padding_mask
 from .short_conv_profile import install_short_conv_profile_output
 from ..errors import GrammarError
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
@@ -83,7 +83,7 @@ def census_expected(*, compiled: bool = False, platform=None) -> dict:
              | experimental_launch_pairs(TESSERA_NVFP4, structure=STRUCTURE_ROUTED_MOE,
                                          regime=regime, mode=MODE_RESIDENT)
              for regime in regimes}
-    from .census import platform_expectation
+    from .contract import platform_expectation
 
     return platform_expectation(PAYLOAD_FAMILY, platform, pairs)
 
@@ -219,7 +219,6 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
         def __init__(self, moe) -> None:
             super().__init__(moe)
             self._routing_config = routing_model_config()
-            self._local_rows = local_t2_rows(moe)
             parallel = moe.moe_parallel_config
             if not moe.is_act_and_mul:
                 raise ValueError(
@@ -565,17 +564,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 raise ValueError(
                     f"tessera target {prefix!r}: the routed activation must be "
                     f"[tokens, {hidden}], got {tuple(x.shape)}")
-            top_k = int(self.moe.experts_per_token)
-            if tuple(topk_ids.shape) != (x.shape[0], top_k):
-                raise ValueError(
-                    f"tessera target {prefix!r}: routing must be [tokens, {top_k}], "
-                    f"got {tuple(topk_ids.shape)}")
-            padding = runtime_padding_mask(x.shape[0], x.device, local_rows=two_term and self._local_rows)
-            if padding is not None:
-                pad = padding[:, None]
-                x = x.masked_fill(pad, 0)
-                topk_ids = topk_ids.masked_fill(pad, 0)
-                topk_weights = topk_weights.masked_fill(pad, 0)
+            require_routing_shape(self.moe, x, topk_ids, topk_weights)
+            x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             out = layer.tessera_routed_fused(
                 x, topk_ids, topk_weights,
                 apply_router_weight_on_input=bool(getattr(layer, "apply_router_weight_on_input", False)),

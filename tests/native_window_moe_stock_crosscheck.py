@@ -518,6 +518,7 @@ def canonical_execution(fixture, layers=(3, 4), experts=(0, 1), clamp=10.0):
                     w_wi = weights[:, :1].contiguous()
                 else:
                     ids_wi, w_wi = ids, weights
+                method.moe.experts_per_token = ids_wi.shape[1]
                 layer_stub.apply_router_weight_on_input = weight_input
                 native = method.apply(layer_stub, x, w_wi, ids_wi, None, None)
                 if u["family"] == "TESSERA_FP8":

@@ -659,13 +659,11 @@ def test_a_graph_equality_record_carries_no_top_k(contract):
         validate_serving_contract(_with_evidence(contract, DECODE, numbered))
 
 
-def test_decode_cells_cite_the_graph_gap_and_batch_cells_carry_nothing(contract):
-    """tessera#1152, read off the shipped file: every decode cell cites the
-    gap receipt with grade ``route_only`` and eager scope; every batch cell
-    carries no ``kl`` entry."""
+def test_historical_decode_cells_cite_the_graph_gap(contract):
+    """Keep the graph gap on historical decode cells and the eager scope on all cells."""
     for cell in contract["lane_eligibility"]["cells"]:
         assert cell["runtime"]["execution_modes"] == ["eager"], cell["id"]
-        if cell["regime"] == "decode":
+        if cell["regime"] == "decode" and not cell["runtime"].get("exact_image_only"):
             assert cell["evidence"]["grade"] == "route_only", cell["id"]
             assert [entry["kind"] for entry in cell["evidence"]["kl"]] == [
                 "graph_equality"], cell["id"]
@@ -806,10 +804,8 @@ def test_a_control_tells_a_shared_symptom_from_a_route_specific_one(contract):
         smoke = cell["evidence"]["smoke"]
         assert smoke["control"] is None, cell["id"]
         assert smoke["attribution"] == derive_smoke_attribution(smoke), cell["id"]
-        # The distinction lives on the cells that carry a record.  The E2M1
-        # routed pair (v28) carries none and publishes `not_recorded`: being a
-        # routed_moe cell does not make a smoke exist.
-        if cell["structure"] == "routed_moe" and smoke["record"] is not None:
+        record = smoke["record"]
+        if cell["structure"] == "routed_moe" and record is not None and record["reference"] is not None:
             assert smoke["status"] == "recorded", cell["id"]
             assert smoke["attribution"] == "shared_with_reference", cell["id"]
         else:

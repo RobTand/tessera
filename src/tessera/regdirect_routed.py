@@ -363,7 +363,7 @@ def _ext():
     root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.expanduser("~/tmp/torch-ext-routed-fused")
     build = os.path.join(root, f"tessera_regdirect_routed_{token}") + GUARDED_BUILD_SUFFIX
     pin_build_arch(token, torch)
-    flags = ["-O3", "-lineinfo", "-std=c++17", *offload_flags(token)]
+    flags = ["-O3", "-lineinfo", *offload_flags(token)]
     with jit_build_directory(build) as build:
         return load(name="tessera_regdirect_routed", sources=[src], build_directory=build,
                     extra_cuda_cflags=flags, verbose=bool(os.environ.get("TESSERA_ROUTED_FUSED_VERBOSE")))

@@ -25,6 +25,7 @@ from ..metadata import FP8_T2
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .glm53_shared_fold import native_call
+from .padding_mask import local_routed_inputs, require_routing_shape
 from .rdna_routing import RdnaRoutingMethod, ResidentRdnaMoE, routing_model_config
 from .residency import named_resident_tensors
 from .scheme import (MODE_RESIDENT, MODES, MOE_GROUP_SHARDS, MOE_GROUPS, ROUTES, TESSERA_BF16, TESSERA_FP8,
@@ -69,7 +70,7 @@ ACTIVATION_CONTRACT = ROUTES[TESSERA_FP8]["activation_contract"]
 
 #: The payload family each window expert route's census expectation is read
 #: under, keyed by route: the contract's ``executes`` table and
-#: ``census.platform_expectation`` speak payload families.
+#: ``contract.platform_expectation`` speak payload families.
 _CENSUS_PAYLOAD_FAMILY = {TESSERA_FP8: "TESSERA_E4M3_K1", TESSERA_BF16: "TESSERA_BF16_K1"}
 
 
@@ -93,7 +94,7 @@ def census_expected(*, compiled: bool = False, platform=None,
                     family: str = TESSERA_FP8) -> dict:
     """Expected actual execution pair, not a serving-cell qualification."""
     from .scheme import launch_pairs, route_launches
-    from .census import platform_expectation
+    from .contract import platform_expectation
 
     del compiled
     if family not in _CENSUS_PAYLOAD_FAMILY:
@@ -1008,14 +1009,13 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
                 raise RuntimeError(f"{prefix}: routed class weights have not finished loading")
             if x.ndim != 2 or x.shape[1] != int(declared['hidden_size']):
                 raise ValueError(f"{prefix}: native input must be [tokens, {declared['hidden_size']}]")
-            if (tuple(topk_ids.shape) != tuple(topk_weights.shape)
-                    or topk_ids.ndim != 2 or topk_ids.shape[0] != x.shape[0]):
-                raise ValueError(f"{prefix}: native routing must be [tokens, top_k]")
             if topk_ids.dtype not in (torch.int32, torch.int64) or not topk_weights.is_floating_point():
                 raise ValueError(f"{prefix}: native routing needs integer IDs and floating weights")
             if any(t.device != self._packed.device for t in (x, topk_ids, topk_weights)):
                 raise ValueError(f"{prefix}: routing and packed classes must share one device")
             limit = self._forward_limit(layer)
+            require_routing_shape(self.moe, x, topk_ids, topk_weights)
+            x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
             if x.shape[0] == 0:
                 return x.new_empty((0, int(declared['hidden_size'])))
             stored_ids = (topk_ids if isinstance(self._native, ResidentRdnaMoE) and self._identity_inverse

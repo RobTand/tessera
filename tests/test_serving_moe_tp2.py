@@ -275,12 +275,14 @@ def test_native_loader_shape_produces_rank_local_packed_tiles(wires, rank):
     with pytest.raises(GrammarError, match="only implemented for topk=1"):
         method.apply(layer, x, weights, routing, _SharedSpy(), None)
     routing_wi, weights_wi = routing[:, :1].contiguous(), weights[:, :1].contiguous()
+    method.moe.experts_per_token = 1
     got_wi = method.apply(layer, x, weights_wi, routing_wi, _SharedSpy(), None)
     expected_wi = _fp8_reference_weight_on_input(wires[3], x, routing_wi, weights_wi,
                                                  tp_rank=rank, tp_size=2)
     diff = (got_wi.float() - expected_wi.float()).abs()
     assert float(diff.max()) < 5e-3 + 1e-2 * float(expected_wi.float().abs().max())
     layer.apply_router_weight_on_input = False
+    method.moe.experts_per_token = 2
     empty = method.apply(layer, x[:0], weights[:0], routing[:0], None, None)
     assert tuple(empty.shape) == (0, H)
     owner_bytes = method.research_resident_bytes()

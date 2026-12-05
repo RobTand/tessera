@@ -542,3 +542,136 @@ def test_rank_census_checks_both_routed_groups_against_the_checkpoint():
     problems = routed_group_problems(record, scheme, 2)
     assert any("w2" in problem for problem in problems)
     assert any("w13" in problem for problem in problems)
+
+
+def test_qwen4_tokenizer_and_engram_reach_the_engine(capsys):
+    from tessera.serving.runtime_image import container_env, resolve
+
+    image = "registry.test:5000/test/qwen4@sha256:" + "1" * 64
+    env = container_env(resolve(image, inspector=lambda _: {
+        "present": True, "local_id": "sha256:" + "2" * 64, "repo_digests": [image],
+    }))
+    census = _tool()
+    argv = ["/model", "/out.json", "--runtime-image", image, "--tokenizer",
+            "/model/tokenizer-compat", "--tokenizer-mode", "hf", "--engram-config"]
+    args = census.parse_args([*argv, '{"disk_offload":true}'], env=env)
+    assert census.engine_backend_kwargs(args) == {
+        "tokenizer": "/model/tokenizer-compat", "tokenizer_mode": "hf",
+        "engram_config": {"disk_offload": True},
+    }
+    for value, message in [("null", "must be a JSON object"), ("[]", "must be a JSON object"),
+                           ("{", "not valid JSON")]:
+        with pytest.raises(SystemExit) as error:
+            census.parse_args([*argv, value], env=env)
+        assert error.value.code == 2
+        assert f"--engram-config: {message}" in capsys.readouterr().err
+
+
+def test_census_uses_each_owners_declared_activation_and_launch():
+    from tessera.regdirect_launch import REGDIRECT_T2_PAIR
+    from tessera.serving.dispatch_spec import DENSE_WINDOW_FP8_T2
+    from tessera.serving.scheme import moe_census_symbol_base
+
+    tool = _tool()
+    t1, t2 = "fp8_per_token_dynamic", "e4m3_per_row_unfloored_t2"
+    t1_pair = ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma")
+    schemes = {"one": {"structure": "routed_moe", "activation_contract": t1},
+               "two": {"structure": "routed_moe", "activation_contract": t2},
+               "linear": {"activation_contract": t2}}
+    phases = {}
+    for phase, regime in CENSUS_PHASE_REGIMES.items():
+        m = 8 if regime == "batch" else 1
+        phases[phase] = [{k + ".routed_experts": _record(
+            m, kind="moe", symbol=pair[0], decoder=pair[1], contract=operator)
+            for k, pair, operator in (("one", t1_pair, t1), ("two", REGDIRECT_T2_PAIR, t2))}]
+
+        phases[phase][0]["linear"] = _record(
+            m, symbol=DENSE_WINDOW_FP8_T2[0], decoder=DENSE_WINDOW_FP8_T2[1], contract=t2)
+
+    def check():
+        return tool.validate_census_observations(
+            phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+            declared=dict.fromkeys(schemes, "TESSERA_FP8"), declared_rungs=dict.fromkeys(schemes, 1024),
+            module_schemes=schemes, phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
+            runtime_image="example/qwen@sha256:" + "a" * 64, execution_mode="eager", compiled=False,
+            cells=[], contract_for={"TESSERA_FP8": t1},
+            expected=lambda *_: {t1_pair, REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_T2},
+            symbol_for={}, symbol_base=moe_census_symbol_base, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+            policy_prefixes=("TESSERA_FP8:",))["problems"]
+
+    assert check() == []
+    record = next(iter(phases.values()))[0]["two.routed_experts"]
+    record["contract"] = t1
+    assert any("contract=" in p and "two.routed_experts" in p for p in check())
+    record.update(contract=t2, symbol=t1_pair[0], decoder=t1_pair[1])
+    assert any("(symbol, decoder)" in p and "two.routed_experts" in p for p in check())
+
+
+def test_eager_census_returns_problems_for_embedding_gather():
+    from tessera.serving.dispatch_spec import launch_pairs
+    from tessera.serving.scheme import ROUTES, TESSERA_FP8, moe_census_symbol_base
+
+    tool = _tool()
+    module = "model.embed_tokens"
+    route = ROUTES[TESSERA_FP8]
+    record = _record("", kind="embedding_gather", symbol="EmbeddingShard.forward",
+                     decoder="packed_window_gather", contract="", shape="")
+    phases = {phase: [{module: record}] for phase in CENSUS_PHASE_REGIMES}
+    result = tool.validate_census_observations(
+        phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+        declared={module: TESSERA_FP8}, declared_rungs={module: 1024},
+        module_schemes={module: {"family": TESSERA_FP8, "structure": "embedding_gather"}},
+        phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
+        runtime_image=None, execution_mode="eager", compiled=False, cells=[],
+        contract_for={TESSERA_FP8: route["activation_contract"]},
+        expected=lambda family, regime, kind: launch_pairs(
+            family, structure="dense", regime=regime, platform="sm_121", include_experimental=True),
+        symbol_for={TESSERA_FP8: route["gemm_symbol"]}, symbol_base=moe_census_symbol_base,
+        families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=(f"{TESSERA_FP8}:",))
+    assert result["records"] == {phase: rows[0] for phase, rows in phases.items()}
+    for phase in phases:
+        assert any(problem.startswith(f"{phase}: {module} structure='embedding_gather' kind='embedding_gather'")
+                   for problem in result["problems"])
+
+
+@pytest.mark.parametrize(("structure", "kind"), [
+    pytest.param("embedding_gather", "dense", id="embedding-declaration"),
+    pytest.param("dense", "embedding_gather", id="embedding-record"),
+])
+def test_eager_census_refuses_dense_launch_with_embedding_structure(structure, kind):
+    from tessera.serving.dispatch_spec import launch_pairs
+    from tessera.serving.scheme import moe_census_symbol_base
+
+    tool = _tool()
+    family, operator = "TESSERA_BF16", "bf16_unquantized"
+    symbol, decoder = "tessera::fused_window_dense", "native_fused_window_dense_bf16"
+    cells = load_serving_contract()["lane_eligibility"]["cells"]
+    image = next(c["runtime"]["image"] for c in cells if c["platform"] == "sm_121"
+                 and c["family"] == PAYLOAD_FAMILY_BY_ROUTE[family] and c["structure"] == "dense"
+                 and any(x["symbol"] == symbol for x in c["executes"]))
+
+    def check(declared_structure, record_kind, *, fallback=False):
+        phases = {phase: [{_MODULE: _record(
+            1 if regime == "decode" else 8, kind=record_kind, policy=f"{family}:resident",
+            symbol=symbol, decoder=decoder, contract=operator)}] for phase, regime in CENSUS_PHASE_REGIMES.items()}
+        return tool.validate_census_observations(
+            phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+            declared={_MODULE: family}, declared_rungs={_MODULE: 1024},
+            module_schemes={_MODULE: {"structure": declared_structure}},
+            phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
+            runtime_image=image, execution_mode="eager", compiled=False, cells=cells,
+            contract_for={family: operator}, expected=lambda route, regime, _: launch_pairs(
+                route, structure="dense", regime=regime, platform="sm_121", include_experimental=True),
+            allow_fallback_decoder=fallback, symbol_for={family: symbol}, symbol_base=moe_census_symbol_base,
+            families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=(f"{family}:",))
+
+    control = check("dense", "dense")
+    assert (control["problems"], control["cell_launch_agreement"]["agrees"]) == ([], True)
+    result = check(structure, kind, fallback=True)
+    agreement = result["cell_launch_agreement"]
+    problems, agrees = result["problems"], agreement["agrees"]
+    assert problems and agrees is not True, (problems, agrees)
+    for phase in CENSUS_PHASE_REGIMES:
+        assert any(p.startswith(f"{phase}: {_MODULE} structure={structure!r} kind={kind!r}") for p in problems)
+    assert all(p["covered_by_cell"] == 0 for block in agreement["structures"].values()
+               for p in block["phases"].values())

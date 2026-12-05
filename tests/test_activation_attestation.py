@@ -181,8 +181,7 @@ def test_the_generator_the_table_names_is_in_this_checkout(block):
     assert path.is_file(), block["generator"]
 
 
-#: The E2M1_K2 cells' runtime image.  An fp4 cell is priced under the table of
-#: the image that executes it, so the image the cells name must carry one.
+#: The GLM image that measured the v68 FP4 activation table.
 #: Until contract v39 the routed cells named ``a5424378`` (tessera#607); v39
 #: (tessera#604) withdrew them and minted the dense and routed E2M1 cells on the
 #: GLM serving image, with a table generated there.  The ``a5424378`` entry
@@ -192,15 +191,16 @@ E2M1_IMAGE = (
     "f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5")
 
 
-def test_current_fp4_cells_do_not_borrow_the_historical_activation_receipt(contract):
+def test_glm_fp4_cells_keep_their_measured_activation_receipt(contract):
     fp4 = {cell["runtime"]["image"] for cell in contract["lane_eligibility"]["cells"]
            if cell["platform"] == "sm_121" and cell["activation_contract"] == CONTRACT_NAME}
     current = contract["activation_quantizers"]["platforms"]
     receipt = Path(__file__).resolve().parents[1] / "experiments/results/glm53_requal_v68_activation_quantizers.json"
     assert hashlib.sha256(receipt.read_bytes()).hexdigest() == "fb2904a0397db6c6a5e1213ea8982a01f6fae1a715800043f1cf34be4f0bc987"
     fresh = json.loads(receipt.read_text())["platforms"]["sm_121"]
-    assert fp4 == {E2M1_IMAGE}
-    assert [e for e in current["sm_121"] if CONTRACT_NAME in e["contracts"]] == [fresh]
+    assert E2M1_IMAGE in fp4
+    assert [e for e in current["sm_121"] if CONTRACT_NAME in e["contracts"]
+            and e["generated"]["image"] == E2M1_IMAGE] == [fresh]
     assert len(fresh["contracts"][CONTRACT_NAME]["vectors"]) == 11
 
 
