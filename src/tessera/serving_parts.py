@@ -807,11 +807,9 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     index = read_serving_manifest(path / "model.safetensors.index.json")
     config = read_serving_manifest(path / "tessera_part_config.json")
     source_config = read_serving_manifest(source / "config.json")
-    _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, sha256_file,
-                         qconfig=config["quantization_config"])
     source_config.pop("quantization_config", None)
-    if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
-        raise ValueError(f"partition {rank}: model config disagrees with source identity")
+    _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, sha256_file,
+                         config=config)
     return {"manifest_sha256": sha256_file(path / "tessera_serving_manifest.json"),
             "source_proof": source_digest_cache.receipt() if source_digest_cache is not None else None}
 
@@ -969,7 +967,7 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
         raise ValueError(f"{key}: {exc}") from exc
 
 
-def _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, hash_file, *, qconfig):
+def _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, hash_file, *, config):
     """The single-part ownership and written-payload proof used by assembly."""
     _require_part_carriers(part, manifest)
     owned = set(part["source_tensors"])
@@ -984,6 +982,16 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     local_map = index["weight_map"]
     modules = manifest["modules"]
     options = part["identity"]["options"]
+    qconfig = config["quantization_config"]
+    if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
+        raise ValueError(f"partition {rank}: model config disagrees with source identity")
+    if "format" not in qconfig:
+        raise ValueError(f"partition {rank}: quantization_config.format is required")
+    ignore = qconfig.get("ignore")
+    if not isinstance(ignore, list) or any(not isinstance(target, str) for target in ignore):
+        raise ValueError(f"partition {rank}: quantization_config.ignore must be a list of strings")
+    if overlap := modules.keys() & ignore:
+        raise ValueError(f"partition {rank}: quantization_config.ignore contains declared targets {sorted(overlap)}")
     schemes = _validate_part_schemes(qconfig, modules, rank, options)
     heads = require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"],
                                        modules=modules, plan=options.get("plan"), schemes=schemes,
@@ -1019,7 +1027,19 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         _prove_head_container(path / local_map[wire], schemes[target], module, target,
                               source / whole["tensors"][source_name], source_name, source_config, part["identity"],
                               input_global=input_global)
-    return owned, local_map, payloads
+
+    field = "research_selected_moe"
+    execution = None
+    if field in options or field in qconfig or field in manifest:
+        # The runtime-name check above loads the serving package for file-path callers.
+        from .moe_execution import ResearchSelectedMoeConfig, ResearchSelectedMoeInput
+
+        execution = ResearchSelectedMoeInput.from_record(options[field]) if field in options else None
+        declared = ResearchSelectedMoeConfig.from_checkpoint(qconfig[field]) if field in qconfig else None
+        recorded = ResearchSelectedMoeInput.from_record(manifest[field]) if field in manifest else None
+        if declared != (execution.config if execution else None) or recorded != execution:
+            raise ValueError(f"partition {rank}: {field} disagrees with sealed export identity")
+    return owned, local_map, payloads, execution
 
 
 
@@ -1065,8 +1085,6 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     reused. Without it the pass hashes every shard and no ``source_proof`` is
     written. Output shards are always hashed.
     """
-    from .moe_execution import ResearchSelectedMoeConfig, ResearchSelectedMoeInput
-
     out, source = Path(out), Path(source)
     if out.exists():
         raise ValueError(f"merge output already exists: {out}")
@@ -1094,14 +1112,6 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     identity = loaded[0][2]["identity"]
     if any(shared(row[2]["identity"]) != shared(identity) for row in loaded[1:]):
         raise ValueError("serving partition identity mismatch (plan, encoder or runtime)")
-    research_execution = None
-    if "research_selected_moe" in identity["options"]:
-        research_execution = ResearchSelectedMoeInput.from_record(
-            identity["options"]["research_selected_moe"])
-    execution_config = ({"research_selected_moe": research_execution.config.as_checkpoint()}
-                        if research_execution is not None else {})
-    execution_record = ({"research_selected_moe": research_execution.record()}
-                        if research_execution is not None else {})
     # The one pass over the whole source; every part's stamp is held to it.
     whole = source_part_identity(source, digest_cache=source_digest_cache)
     for rank, path, part, *_ in loaded:
@@ -1109,16 +1119,13 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     expected_source = set(whole["tensors"])
     source_config = json.loads((source / "config.json").read_text())
     source_config.pop("quantization_config", None)
-    base_format = loaded[0][4]["quantization_config"]["format"]
     # What the merged artifact says about slicing is what every part said, and
     # a part that says nothing is not overridden into saying something: the
     # keys travel only when the first part carries them, every part must agree,
     # and a merge of parts written before the declaration existed produces an
     # artifact that declares nothing -- which the loader gate then refuses
     # above one rank rather than reading as permission (tessera#328).
-    base_slicing = {k: loaded[0][4]["quantization_config"][k]
-                    for k in ("schema_minor", "tp_agnostic")
-                    if k in loaded[0][4]["quantization_config"]}
+    base_format = base_slicing = research_execution = None
     modules, groups, weight_map, copies = {}, {}, {}, []
     ignore, covered = set(), set()
     passthrough_bytes = 0
@@ -1127,31 +1134,18 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # loop hashed that file, so a refusal names the file it named before.
     with _HashAhead(_output_payloads(loaded)) as hashed:
         for rank, path, part, manifest, config, index in loaded:
-            qconfig = config["quantization_config"]
-            owned, local_map, payloads = _prove_part_contents(
-                rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, qconfig=qconfig)
+            owned, local_map, payloads, research_execution = _prove_part_contents(
+                rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, config=config)
             if covered & owned:
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)
-            # Validate every carrier before equality: JSON floats and booleans can
-            # compare equal to the integer-only declaration in Python.
-            if "research_selected_moe" in qconfig:
-                ResearchSelectedMoeConfig.from_checkpoint(qconfig["research_selected_moe"])
-            if "research_selected_moe" in manifest:
-                ResearchSelectedMoeInput.from_record(manifest["research_selected_moe"])
-            if "research_selected_moe" in part["identity"]["options"]:
-                ResearchSelectedMoeInput.from_record(part["identity"]["options"]["research_selected_moe"])
-            if ({k: qconfig[k] for k in ("research_selected_moe",)
-                 if k in qconfig} != execution_config
-                    or {k: manifest[k] for k in ("research_selected_moe",) if k in manifest}
-                    != execution_record):
-                raise ValueError(f"partition {rank}: research_selected_moe disagrees with sealed export identity")
-            if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
-                raise ValueError(f"partition {rank}: model config disagrees with source identity")
+            qconfig = config["quantization_config"]
+            slicing = {k: qconfig[k] for k in ("schema_minor", "tp_agnostic") if k in qconfig}
+            if rank == 0:
+                base_format, base_slicing = qconfig["format"], slicing
             if qconfig["format"] != base_format:
                 raise ValueError("partition quantization config disagrees")
-            if {k: qconfig[k] for k in ("schema_minor", "tp_agnostic")
-                    if k in qconfig} != base_slicing:
+            if slicing != base_slicing:
                 raise ValueError(
                     f"partition {rank}: the parts disagree about what their bytes admit at load "
                     "(schema_minor / tp_agnostic) -- they were written by different exporters, "
@@ -1179,6 +1173,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         research_execution.config.require_targets(
             {target: group["scheme"] for group in groups.values() for target in group["targets"]},
             "resident")
+    execution_config = ({"research_selected_moe": research_execution.config.as_checkpoint()}
+                        if research_execution is not None else {})
     config["quantization_config"] = {"quant_method": checkpoint_quant_method(groups), "format": base_format,
                                       **base_slicing,
                                       **execution_config,
