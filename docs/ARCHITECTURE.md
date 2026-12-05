@@ -5123,6 +5123,33 @@ requests retain the NumPy path. `kernel_bits` owns the existing
 MSB-first packed-word readers shared with `kernel_window`. This changes reader
 execution and source identity, without changing wire bytes or serving gates.
 
+Producer-side packing, unpacking, and batch verification fast paths (2026-12-05,
+tessera#2472): `kernel_wire.unpack_body_cuda` caches `(rates, rows, span,
+device)` schedules with cross-stream event ordering and `record_stream`
+tracking; uniform-rate byte-sized CUDA BODY packing routes through
+`kernel_wire.pack_body_uniform_cuda` (one flag clear, one Triton kernel, and one
+D2H transfer with bundled out-of-range detection, falling back to the host path
+when Triton is absent or any value is out of range); `wire.pack_uniform` and
+`wire.unpack_uniform` handle 4- and 8-bit standard integer CUDA planes on-device;
+zero-width `wire.unpack_levels` allocates directly on the target device after
+packed-slack validation; `wire.require_legal_scale_base` short-circuits on empty
+tensors; `decode` caches pure-Python shift-register checks, rate-column slices/
+indices, forest block tables, and replay tables (`_replay_tables_ready`, also
+used by `kernel` and `lane_planes` CUDA consumers) with CUDA event and
+`record_stream` tracking, shares super-symbol geometry validation through
+`trellis.require_body_super_symbols`, and runs `memory <= 8` span-L replay
+select registers in `uint8`; `unit_codec._read_container_artifact` accepts an
+optional per-batch `memo` caching profile/grid resolution and immutable copies
+of verified ALPHABET/DESCENDANT forests; and
+`linear_encoding.encode_linears_planes` shares that memo and coalesces
+same-dtype CUDA round-trip checks into one host sync while preserving strict
+unit-order error precedence. On GB10 interleaved ABBA (`db5908b48` vs
+`28a591b43`, Flux `ƒ6VVSqsKjT5`, `sparky`, bit-exact SHA-256 across all 7 MoE
+shapes), `E2M1x2_896` `moe_down` drops `514.54 → 442.44 ms` (`1.163×`) at
+`B=16` and `934.31 → 782.62 ms` (`1.194×`) at `B=32`, and `moe_up` drops
+`385.98 → 336.56 ms` (`1.147×`) at `B=16`. Wire bytes and serving gates do not
+move.
+
 Re-stamped 2026-09-07 for the complete original-unit export intake (#401):
 `--cached-units` extends the existing closed bundle to dense and routed units;
 wire recipes, runtime contracts and serving gates are unchanged (§3.2).

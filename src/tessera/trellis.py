@@ -63,6 +63,7 @@ __all__ = [
     "ConvCode",
     "TCQ",
     "SUBSET_COUNT",
+    "require_body_super_symbols",
     "body_bits",
     "body_bits_total",
     "replayable_codes",
@@ -380,11 +381,7 @@ class TCQ:
         the summed squared error to the digit.
         """
         targets = list(targets)
-        if span < 1 or len(targets) % span:
-            raise GrammarError(
-                f"{len(targets)} positions is not a whole number of span-{span} "
-                "super-symbols"
-            )
+        require_body_super_symbols(len(targets), span)
         subsets = self.subsets
         n_states, inf = self.code.states, float("inf")
         cost = [0.0] + [inf] * (n_states - 1)
@@ -456,6 +453,21 @@ class TCQ:
         return bits_rev[::-1], anchors_rev[::-1], sse
 
 
+def _require_body_super_symbols_valid(
+    positions: int, span: int, *, check_span: bool = True
+) -> None:
+    if (check_span and span < 1) or positions % span:
+        raise GrammarError(
+            f"{positions} positions is not a whole number of span-{span} super-symbols"
+        )
+
+
+def require_body_super_symbols(positions: int, span: int) -> int:
+    """Validate BODY super-symbol geometry and return ``positions // span``."""
+    _require_body_super_symbols_valid(positions, span)
+    return positions // span
+
+
 def body_bits(rate: int, positions: int, span: int = 1) -> int:
     """Bits the body spends on ``positions`` codes at ``rate`` and ``span``.
 
@@ -465,11 +477,7 @@ def body_bits(rate: int, positions: int, span: int = 1) -> int:
     """
     if span < 1:
         raise GrammarError(f"span must be positive, got {span}")
-    if positions % span:
-        raise GrammarError(
-            f"{positions} positions is not a whole number of span-{span} "
-            "super-symbols"
-        )
+    _require_body_super_symbols_valid(positions, span, check_span=False)
     return (span * rate + span - 1) * (positions // span)
 
 

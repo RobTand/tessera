@@ -66,6 +66,34 @@ def test_an_int_subclass_takes_the_per_column_sum():
     assert body_bits_total(rates, 8) == reference
 
 
+class _RaisingRmul(int):
+    """An int subclass whose reflected product raises if evaluated before geometry checks."""
+
+    def __rmul__(self, other):
+        raise RuntimeError("rate multiplied before geometry check")
+
+
+class _RaisingFloorDiv(int):
+    """An int subclass whose floor division raises if evaluated before rate multiplication."""
+
+    def __floordiv__(self, other):
+        raise ZeroDivisionError("positions floor-divided before rate multiplication")
+
+
+def test_body_bits_validates_geometry_before_rate_multiplication():
+    with pytest.raises(GrammarError, match="not a whole number of span-2 super-symbols"):
+        body_bits(_RaisingRmul(2), 3, 2)
+    with pytest.raises(GrammarError, match="not a whole number of span-2 super-symbols"):
+        body_bits_total((_RaisingRmul(2),), 3, 2)
+
+
+def test_body_bits_multiplies_rate_before_floor_division():
+    with pytest.raises(RuntimeError, match="rate multiplied before geometry check"):
+        body_bits(_RaisingRmul(2), _RaisingFloorDiv(4), 2)
+    with pytest.raises(RuntimeError, match="rate multiplied before geometry check"):
+        body_bits_total((_RaisingRmul(2),), _RaisingFloorDiv(4), 2)
+
+
 def test_a_lazy_schedule_is_refused_at_its_first_rate():
     """The per-column sum refuses span 0 at the first rate; a later element is never drawn."""
 

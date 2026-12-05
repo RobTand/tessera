@@ -101,8 +101,8 @@ def test_earlier_verify_error_beats_later_prepare_error_end_to_end(monkeypatch):
             raise RuntimeError("unit 1 prepare boom")
         return real_prepare(unit, unit_id, *args, **kwargs)
 
-    def corrupted_decode(art, device="cpu"):
-        return real_decode(art, device=device) + 1.0
+    def corrupted_decode(art, device="cpu", memo=None):
+        return real_decode(art, device=device, memo=memo) + 1.0
 
     monkeypatch.setattr(linear_encoding, "prepare_unit", failing_prepare)
     monkeypatch.setattr(linear_encoding, "_read_container_artifact", corrupted_decode)
