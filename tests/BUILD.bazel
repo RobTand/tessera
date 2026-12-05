@@ -3518,6 +3518,7 @@ ts_py_library(
         "test_window_nvfp4_serving_t2.py",
         "test_window_rate_group.py",
         "test_window_reader_zero_planes.py",
+        "test_window_repack_cpu.py",
         "test_window_viterbi_best_form.py",
         "test_window_viterbi_cpu.py",
         "test_window_viterbi_cuda.py",
@@ -11834,6 +11835,7 @@ ts_py_library(
         "//src/tessera:window_gemm_grouped.py",
         "//src/tessera:window_geometry.py",
         "//src/tessera:window_layout.py",
+        "//src/tessera:window_repack_cpu.py",
         "//src/tessera:window_viterbi.py",
         "//src/tessera:wire.py",
         "//src/tessera:wire_recipes.py",
@@ -12559,6 +12561,7 @@ ts_py_library(
         "test_window_nvfp4_serving_t2.py",
         "test_window_rate_group.py",
         "test_window_reader_zero_planes.py",
+        "test_window_repack_cpu.py",
         "test_window_viterbi_best_form.py",
         "test_window_viterbi_cpu.py",
         "test_window_viterbi_cuda.py",
@@ -32813,6 +32816,48 @@ ts_py_library(
         "//src/tessera:slicing",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
+    ],
+)
+
+ts_py_test(
+    name = "test_window_repack_cpu",
+    path = "tests/test_window_repack_cpu.py",
+    library = ":test_window_repack_cpu_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_window_repack_cpu.bytes",
+    path = "tests/test_window_repack_cpu.py",
+    library = ":test_window_repack_cpu_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_window_repack_cpu_lib",
+    srcs = [
+        "test_window_repack_cpu.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:compact_prep",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:lane_planes",
+        "//src/tessera:manifest",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:window_layout",
+        "//src/tessera:window_repack_cpu",
     ],
 )
 

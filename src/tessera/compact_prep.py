@@ -37,6 +37,7 @@ the superseded paths are a separate assignment.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
@@ -524,8 +525,10 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     The same ``Repacked`` ``kernel_window_gemv.repack_window_body`` builds
     from an expanded ``[rows, cols]`` codes tensor -- the same column
     permutation, runs, tile geometry and byte-for-byte words -- produced by
-    ``kernel_wire.window_repack_stream_cuda`` from the packed wire bits, with
-    the rank's row range read in place and codes past ``rows_local`` zeroed.
+    ``kernel_wire.window_repack_stream_cuda`` on CUDA or
+    ``window_repack_cpu.repack_window_stream_cpu`` on CPU from the packed wire
+    bits, with the rank's row range read in place and codes past ``rows_local``
+    zeroed.
 
     With ``scratch`` the returned ``words`` view the scratch's reusable
     buffer and are valid until the next call with the same scratch
@@ -536,9 +539,12 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     returned ``Repacked.rows`` and its 512-row tiles are code rows.  At
     arity 1 the two are the same.
     """
-    from . import kernel_wire as kw
     from .kernel_window_gemv import Repacked
 
+    device = torch.device(device)
+    if device.type not in ("cpu", "cuda"):
+        raise GrammarError(
+            f"window BODY repack supports 'cpu' and 'cuda' devices; got device={device!s}")
     arity = int(metadata.grid.arity)
     r0, r1 = (int(r) // arity for r in rows)
     c0, c1 = cols
@@ -566,15 +572,23 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     tile_bytes = tile_words * 4
     flat = _repack_destination(n_tiles * tile_bytes, device, scratch, **_staging_inputs(metadata, scratch))
     body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
+    if device.type == "cpu":
+        from .window_repack_cpu import repack_window_stream_cpu
+
+        require_physical(body=body, flat=flat, col_starts=col_starts, perm=perm)
+        pack = partial(repack_window_stream_cpu, body.numpy(), col_starts=col_starts.numpy(),
+                       perm=perm.numpy(), out=flat.numpy())
+    else:
+        from . import kernel_wire as kw
+
+        pack = partial(kw.window_repack_stream_cuda, body, col_starts=col_starts, perm=perm,
+                       device=device, scratch=scratch, out=flat)
     for present, col0, count, word0 in runs:
         # Each rate group writes its own disjoint slice of every tile, in
         # place; the slices' union is the whole buffer (tessera#724).
-        kw.window_repack_stream_cuda(
-            body, col_starts=col_starts, perm=perm, row0=r0,
-            rows_local=rows_local, rate=present, group_col0=col0,
-            group_byte0=word0 * 4, n_cols=count, n_tiles=n_tiles,
-            chunk_bytes=(TILE_ROWS // 8) * present, tile_bytes=tile_bytes, device=device,
-            tile_rows=TILE_ROWS, scratch=scratch, out=flat)
+        pack(row0=r0, rows_local=rows_local, rate=present, group_col0=col0,
+             group_byte0=word0 * 4, n_cols=count, n_tiles=n_tiles,
+             chunk_bytes=(TILE_ROWS // 8) * present, tile_bytes=tile_bytes, tile_rows=TILE_ROWS)
     words = flat.view(torch.int32)
     return Repacked(
         words=words, tile_words=tile_words, n_tiles=n_tiles, rows=rows_local,
