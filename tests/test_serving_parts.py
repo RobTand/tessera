@@ -86,6 +86,9 @@ def test_serving_parts_loads_by_file_path(tmp_path, monkeypatch):
         for module in (standalone, parts):
             installed.setattr(module, "__file__", str(tmp_path / "tessera" / "serving_parts.py"))
             assert module._installed_commit_id() == commit
+        (dist_info / "direct_url.json").write_text(
+            '{"vcs_info": {"vcs": "git", "commit_id": "first", "commit_id": "second"}}')
+        assert parts._installed_commit_id() is None
 
     assert {name for name in vars(parts) if not name.startswith("__")} <= vars(standalone).keys()
     for name in ("source_identity", "source_inventory", "partition_owner", "merge_serving_parts"):
