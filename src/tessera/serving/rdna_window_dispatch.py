@@ -67,6 +67,12 @@ def _rdna_dense_bf16(
     from ..rdna_regdirect_bf16 import BF16Stack, dense
 
     total = int(sum(role_rows))
+    cols = 16 * int(seeds[0].shape[3])
+    if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != words[0].device:
+        raise ValueError(
+            f"RDNA BF16 dense expects BF16 [M, {cols}] on {words[0].device}, "
+            f"got {x.dtype} {tuple(x.shape)} on {x.device}"
+        )
     if int(x.shape[0]) == 0:
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     xc = x.contiguous()
@@ -105,6 +111,20 @@ def _rdna_dense_e4m3(
     from ..rdna_fragment_wire import RDNAFragmentWire
 
     total = int(sum(role_rows))
+    cols = 16 * int(seeds[0].shape[3])
+    if x.ndim != 2 or int(x.shape[1]) != cols or x.device != words[0].device:
+        raise ValueError(
+            f"RDNA FP8 dense expects [M, {cols}] on {words[0].device}, got {tuple(x.shape)} on {x.device}"
+        )
+    if a_scale is None:
+        if x.dtype != torch.bfloat16:
+            raise ValueError(f"RDNA FP8 dense without a_scale expects BF16 x, got {x.dtype}")
+    else:
+        if (x.dtype != torch.float8_e4m3fn or a_scale.dtype != torch.float32
+                or a_scale.device != x.device or a_scale.shape not in ((x.shape[0],), (x.shape[0], 1))):
+            raise ValueError(
+                f"RDNA FP8 dense with a_scale expects E4M3FN x and FP32 [M] or [M, 1] a_scale on {x.device}"
+            )
     if int(x.shape[0]) == 0:
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     if a_scale is None:
@@ -145,6 +165,12 @@ def _rdna_dense_e4m3_t2(
     from ..rdna_fragment_wire import RDNAFragmentWire
 
     total = int(sum(role_rows))
+    cols = 16 * int(seeds[0].shape[3])
+    if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != words[0].device:
+        raise ValueError(
+            f"RDNA two-term FP8 dense expects BF16 [M, {cols}] on {words[0].device}, "
+            f"got {x.dtype} {tuple(x.shape)} on {x.device}"
+        )
     if int(x.shape[0]) == 0:
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     xh, sh, xl, sl = rdna_quant.e4m3_per_row_unfloored_t2(x.contiguous())

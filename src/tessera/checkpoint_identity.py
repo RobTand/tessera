@@ -10,9 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import struct
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+from .checkpoint_files import _leaf, auxiliary_files, source_inventory as inventory_files, tensor_names
 
 
 def write_serving_manifest(path: Path, manifest: dict) -> None:
@@ -154,22 +155,6 @@ class _HashAhead:
         return False
 
 
-def _leaf(name: str) -> str:
-    if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
-        raise ValueError(f"shard must be a local filename: {name!r}")
-    return name
-
-
-def tensor_names(path: Path) -> set[str]:
-    """Read the safetensors header without materializing its tensor payload."""
-    with path.open("rb") as handle:
-        length = struct.unpack("<Q", handle.read(8))[0]
-        if length > path.stat().st_size - 8:
-            raise ValueError(f"invalid safetensors header length: {path}")
-        header = json.loads(handle.read(length))
-    return set(header) - {"__metadata__"}
-
-
 class SourceSnapshot:
     """Keep source file identities stable from hashing through consumption."""
 
@@ -222,8 +207,7 @@ def source_identity(source: Path, *, workers=None, digest_cache=None,
 
 def _auxiliary_sha256(source: Path, *, snapshot: SourceSnapshot | None = None) -> dict:
     """The small non-tensor files every source identity binds, by name."""
-    auxiliary = sorted({p for pattern in ("*.json", "*.txt", "*.jinja", "*.model")
-                        for p in source.glob(pattern)})
+    auxiliary = auxiliary_files(source)
     if snapshot is not None:
         for path in auxiliary:
             snapshot.watch(path)
@@ -266,46 +250,7 @@ SOURCE_PART_SCHEMA = "tessera.source-part.v1"
 
 
 def source_inventory(source: Path, *, snapshot: SourceSnapshot | None = None) -> dict:
-    """``tensor -> shard`` for a checkpoint, the headers' word on it.
-
-    ``source_identity``'s inventory step on its own: with an index, every
-    shard it names is opened and the headers must reproduce the index exactly
-    -- an index that names a tensor no shard holds, or omits one a shard
-    holds, is refused here rather than discovered by the first reader to ask
-    for the tensor; without an index the ``*.safetensors`` files are the
-    inventory.  One home, so the exporter that stamps a part and the merge
-    that proves it read the same roster.
-    """
-    source = Path(source)
-    index_path = source / "model.safetensors.index.json"
-    tensors: dict = {}
-    if index_path.exists():
-        if snapshot is not None:
-            snapshot.watch(index_path)
-        declared = json.loads(index_path.read_text())["weight_map"]
-        files = sorted({_leaf(name) for name in declared.values()})
-    else:
-        declared = None
-        files = sorted(path.name for path in source.glob("*.safetensors"))
-    for name in files:
-        path = source / name
-        if snapshot is not None:
-            snapshot.watch(path)
-        for tensor in sorted(tensor_names(path)):
-            if tensor in tensors:
-                raise ValueError(f"source tensor appears twice: {tensor}")
-            tensors[tensor] = name
-    if declared is not None and tensors != declared:
-        extra = sorted(set(declared) - set(tensors))
-        unlisted = sorted(set(tensors) - set(declared))
-        moved = sorted(t for t in set(declared) & set(tensors) if declared[t] != tensors[t])
-        raise ValueError(
-            "source index does not exactly cover the source tensor files: "
-            f"named but held by no shard {extra[:3]}, held but unnamed "
-            f"{unlisted[:3]}, in another shard than named {moved[:3]}")
-    if not tensors:
-        raise ValueError("source has no safetensors tensors")
-    return tensors
+    return inventory_files(source, snapshot=snapshot, read_names=tensor_names)
 
 
 def source_part_identity(source: Path, shards=None, *, workers=None, digest_cache=None) -> dict:
@@ -345,8 +290,7 @@ def source_part_identity(source: Path, shards=None, *, workers=None, digest_cach
             raise KeyError(f"shard_filter names absent shards: {unknown[:5]}")
         if not chosen:
             raise ValueError("shard_filter selected no shards")
-    auxiliary = sorted({p for pattern in ("*.json", "*.txt", "*.jinja", "*.model")
-                        for p in source.glob(pattern)})
+    auxiliary = auxiliary_files(source)
     config_path = source / "config.json"
     # Config and auxiliary first, as the serial pass evaluated them, so their
     # refusals still precede any shard's.

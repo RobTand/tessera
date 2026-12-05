@@ -2,7 +2,7 @@
 
 ## Quantized input embeddings
 
-A plan entry for `model.embed_tokens.weight` selects a vocabulary gather.
+An object plan entry for an untied `model.embed_tokens.weight` selects a vocabulary gather.
 The exporter requires an offered `VocabParallelEmbedding` in the construction census and an explicitly untied head with the same vocabulary and hidden dimensions.
 It refuses `--shared-candidate-pricing` for a quantized embedding before it writes the checkpoint.
 The Qwen3 receipt covers this input. Without a quantized entry, the exporter copies the source embedding.
@@ -20,6 +20,35 @@ Resident tensors hold the packed columns, bit offsets, rates, lookup values and 
 The endpoint receipt lists each buffer on a populated rank. A padding-only rank holds zero gather bytes.
 The stock twin stores the dequantized embedding under its original weight name.
 Gather has its own route record. No published dense projection cell qualifies a gather.
+
+## Tied RDNA vocabulary
+
+For LFM2 MoE with `tie_word_embeddings: true`, an object plan entry for
+`model.embed_tokens.weight` selects one `tied_vocab` container. The
+`model.embed_tokens` sidecar declares the projection activation contract.
+The checkpoint stores one `wire_bytes` tensor. W4A4 also stores its calibrated
+FP32 `trellis_input_global_scale`.
+
+The pinned vLLM constructor offers the output head to the quantizer and calls
+its `tie_weights` method. That method removes the input embedding's initial
+BF16 parameter and returns the embedding module. Both names now refer to
+the same module. Each rank loads the container once, cuts its rows, preserves
+the WINDOW history, prepares its RDNA planes and releases the staging tensors.
+This path requires PP1, resident mode, an unextended vocabulary and no padding.
+The input hook validates global IDs before vLLM masks them. vLLM reduces the
+rank-local gathers and joins the vocabulary logits.
+
+The endpoint records unique storage bytes across parameters, buffers and
+prepared planes. The tied record identifies both owners and counts retained
+BF16 table bytes. The served-KL audit requires both operations on the same
+allocations. These observations do not qualify a runtime contract cell.
+
+Run `python -m tessera.vocab_swap SOURCE BF16_SAFETENSORS NEW_DIRECTORY --entry JSON`
+to change the vocabulary of a monolithic serving checkpoint. A source-precision
+body derives its ignore list from the same tensor ownership rules as a full export. Supply
+`--input-global-scale VALUE` for W4A4. The exporter reopens the result and
+checks each body tensor's name, dtype, shape and SHA-256 payload digest before
+publishing the directory. The serving manifest records these digests.
 
 ## Standalone RDNA window projections
 

@@ -410,7 +410,7 @@ def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
 
 def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_bytes: int,
                        mtp_layers: int, dense_static_scale_bytes: int = 0,
-                       embedding_bytes_by_rank=()) -> dict:
+                       embedding_bytes_by_rank=(), embedding_structure="embedding_gather") -> dict:
     """The per-rank fit block: named line items and their sum, one row per rank.
 
     Every item is one named line whose sum is ``total_bytes``; a reader adding
@@ -426,7 +426,7 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
                  "dense_static_input_scale_bytes": int(dense_static_scale_bytes),
                  "mtp_draft_embed_head_duplicate_bytes": int(mtp_duplicate_bytes)}
         if embedding_bytes_by_rank:
-            items["embedding_gather_bytes"] = embedding_bytes_by_rank[rank]
+            items[embedding_structure + "_bytes"] = embedding_bytes_by_rank[rank]
         ranks.append({"rank": rank, "items": items, "total_bytes": sum(items.values())})
     if len(ranks) != tp_size:
         raise ValueError(f"{len(ranks)} routed rank figures for tp_size {tp_size}")
@@ -469,7 +469,7 @@ def summarize_modules(modules: dict, passthrough_bytes: int, checkpoint_bytes: i
     roles = [role for module in modules.values() for role in module["roles"]]
     params = sum(r["rows"] * r["cols"] for r in roles)
     wire = sum(m["wire_bytes"] for m in modules.values())
-    containers = sum(m["container_bytes"] for m in modules.values())
+    containers = sum(m.get("checkpoint_tensor_bytes", m["container_bytes"]) for m in modules.values())
     resident = sum(m["resident_bytes_resident_mode"] for m in modules.values())
     families = {}
     for family in sorted({m["family"] for m in modules.values()}):
@@ -730,7 +730,12 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
         if target not in schemes:
             raise ValueError(f"explicit plan {name}: missing config scheme for {target}")
         scheme = schemes[target]
-        operator = module_activation_contract(record["family"], spec, name)
+        spec_for_operator = (
+            dict(spec, structure=record["structure"])
+            if "structure" in record and "structure" not in spec
+            else spec
+        )
+        operator = module_activation_contract(record["family"], spec_for_operator, name)
         if (module_activation_contract(record["family"], record, target) != operator
                 or module_activation_contract(scheme["family"], scheme, target) != operator):
             raise ValueError(f"explicit plan {name}: manifest or scheme differs from activation_contract {operator!r}")

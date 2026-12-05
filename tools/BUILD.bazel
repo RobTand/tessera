@@ -785,6 +785,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:image_metadata",
+        "//src/tessera:metadata",
         "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/census",
@@ -794,8 +795,9 @@ ts_py_library(
         "//src/tessera:serving/glm53_graphs",
         "//src/tessera:serving/mla_sparse_sm120",
         "//src/tessera:serving/projection_routes",
-        "//src/tessera:serving/residency",
+        "//src/tessera:serving/rdna_target",
         "//src/tessera:serving/stock_nvfp4_t2",
+        "//src/tessera:serving/storage",
         "//src/tessera:serving/telemetry",
         ":__init__",
         ":served_kl",

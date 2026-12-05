@@ -34,3 +34,6 @@ ROUTED_UNIT_ASSIGNMENT = {
     "q256_spelling": "int_or_per_role_or_expert_role_matrix",
     "production_admission": "requires_lane_qualification",
 }
+
+STRUCTURE_TIED_VOCAB = "tied_vocab"
+VOCAB_OWNER = "model.embed_tokens"

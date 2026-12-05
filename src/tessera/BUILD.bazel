@@ -214,9 +214,20 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "checkpoint_files",
+    srcs = [
+        "checkpoint_files.py",
+    ],
+)
+
+ts_py_library(
     name = "checkpoint_identity",
     srcs = [
         "checkpoint_identity.py",
+    ],
+    deps = [
+        ":__init__",
+        ":checkpoint_files",
     ],
 )
 
@@ -365,12 +376,16 @@ ts_py_library(
         ":embedding_layout",
         ":export",
         ":fused",
+        ":metadata",
+        ":resident_pricing",
         ":serving/__init__",
         ":serving/contract",
         ":serving/scheme",
         ":serving_plan",
+        ":structure",
         ":unit_artifact",
         ":vocab_geometry",
+        ":wire_recipes",
     ],
 )
 
@@ -1733,7 +1748,10 @@ ts_py_library(
         ":serving/projection_routes",
         ":serving/scheme",
         ":serving/sharding",
+        ":serving/tied_vocab",
         ":serving/weights_mapper",
+        ":structure",
+        ":vocab_geometry",
     ],
 )
 
@@ -1859,6 +1877,8 @@ ts_py_library(
         ":__init__",
         ":endpoint_observer",
         ":endpoint_witness",
+        ":serving/__init__",
+        ":serving/storage",
     ],
 )
 
@@ -2462,6 +2482,11 @@ ts_py_library(
     srcs = [
         "serving/residency.py",
     ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/storage",
+    ],
 )
 
 ts_py_library(
@@ -2589,6 +2614,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/storage",
+    srcs = [
+        "serving/storage.py",
+    ],
+)
+
+ts_py_library(
     name = "serving/telemetry",
     srcs = [
         "serving/telemetry.py",
@@ -2605,6 +2637,32 @@ ts_py_library(
         ":serving/flags",
         ":serving/scheme",
         ":serving/source_identity",
+        ":serving/storage",
+    ],
+)
+
+ts_py_library(
+    name = "serving/tied_vocab",
+    srcs = [
+        "serving/tied_vocab.py",
+    ],
+    deps = [
+        ":__init__",
+        ":checkpoint_files",
+        ":compact_prep",
+        ":lane_planes",
+        ":metadata",
+        ":rdna_quant",
+        ":rdna_regdirect_launch",
+        ":serving/__init__",
+        ":serving/embedding",
+        ":serving/rdna_a4_dispatch",
+        ":serving/rdna_target",
+        ":serving/rdna_window_dispatch",
+        ":serving/scheme",
+        ":serving/storage",
+        ":serving/telemetry",
+        ":vocab_geometry",
     ],
 )
 
@@ -2938,6 +2996,31 @@ ts_py_library(
     name = "vocab_geometry",
     srcs = [
         "vocab_geometry.py",
+    ],
+    deps = [
+        ":__init__",
+        ":structure",
+    ],
+)
+
+ts_py_library(
+    name = "vocab_swap",
+    srcs = [
+        "vocab_swap.py",
+    ],
+    deps = [
+        ":__init__",
+        ":checkpoint_files",
+        ":checkpoint_identity",
+        ":embedding_export",
+        ":export_serving",
+        ":fused",
+        ":metadata",
+        ":serving_parts",
+        ":serving_plan",
+        ":source_digest_cache",
+        ":stock",
+        ":vocab_geometry",
     ],
 )
 

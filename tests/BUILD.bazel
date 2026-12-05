@@ -160,6 +160,25 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_tied_vocab",
+    srcs = [
+        "_tied_vocab.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:decode",
+        "//src/tessera:planes",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/rdna_a4_dispatch",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/rdna_window_dispatch",
+        "//src/tessera:unit_artifact",
+        ":window_pack_reference",
+    ],
+)
+
+ts_py_library(
     name = "accounting_source_support",
     srcs = [
         "accounting_source_support.py",
@@ -1707,6 +1726,7 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:compact_prep",
         "//src/tessera:container",
+        "//src/tessera:embedding_export",
         "//src/tessera:encoder_identity",
         "//src/tessera:export",
         "//src/tessera:export_serving",
@@ -1717,11 +1737,14 @@ ts_py_library(
         "//src/tessera:scale_channel",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/embedding",
+        "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving_parts",
         "//src/tessera:structure",
         "//src/tessera:unit_artifact",
         "//src/tessera:wire_recipes",
+        ":_tied_vocab",
         ":export_moe_write_support",
         ":export_serving_support",
         ":served_e2m1_window_support",
@@ -2764,6 +2787,7 @@ ts_py_library(
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "_tautology.py",
+        "_tied_vocab.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
         "box_artifacts.py",
@@ -3359,6 +3383,7 @@ ts_py_library(
         "test_tessera1175_power_bounds.py",
         "test_tessera_producer_plan.py",
         "test_test_imports.py",
+        "test_tied_vocab_serving.py",
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
@@ -5747,7 +5772,9 @@ ts_py_library(
         "//src/tessera:serving/stock_interface",
         "//src/tessera:serving/stock_nvfp4_native",
         "//src/tessera:serving/stock_nvfp4_t2",
+        "//src/tessera:serving/storage",
         "//src/tessera:serving/telemetry",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving/timing_panel",
         "//src/tessera:serving/topology",
         "//src/tessera:serving/weights_mapper",
@@ -11322,6 +11349,7 @@ ts_py_library(
         "//src/tessera:cached_unit.py",
         "//src/tessera:calculator.py",
         "//src/tessera:canonical.py",
+        "//src/tessera:checkpoint_files.py",
         "//src/tessera:checkpoint_identity.py",
         "//src/tessera:codebook.py",
         "//src/tessera:compact_prep.py",
@@ -11432,6 +11460,7 @@ ts_py_library(
         "//src/tessera:unit_types.py",
         "//src/tessera:vocab_gather.py",
         "//src/tessera:vocab_geometry.py",
+        "//src/tessera:vocab_swap.py",
         "//src/tessera:window_cost.py",
         "//src/tessera:window_gemm.py",
         "//src/tessera:window_gemm_grouped.py",
@@ -11518,6 +11547,7 @@ ts_py_library(
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "_tautology.py",
+        "_tied_vocab.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
         "box_artifacts.py",
@@ -12110,6 +12140,7 @@ ts_py_library(
         "test_tessera1175_power_bounds.py",
         "test_tessera_producer_plan.py",
         "test_test_imports.py",
+        "test_tied_vocab_serving.py",
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
@@ -12756,6 +12787,8 @@ ts_py_library(
         "//src/tessera:serving/stock_interface.py",
         "//src/tessera:serving/stock_nvfp4_native.py",
         "//src/tessera:serving/stock_nvfp4_t2.py",
+        "//src/tessera:serving/storage.py",
+        "//src/tessera:serving/tied_vocab.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -16209,7 +16242,9 @@ ts_py_library(
         "//src/tessera:serving/stock_interface.py",
         "//src/tessera:serving/stock_nvfp4_native.py",
         "//src/tessera:serving/stock_nvfp4_t2.py",
+        "//src/tessera:serving/storage.py",
         "//src/tessera:serving/telemetry.py",
+        "//src/tessera:serving/tied_vocab.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -26013,6 +26048,8 @@ ts_py_library(
         "//src/tessera:serving/sp_tile_overlap.py",
         "//src/tessera:serving/stock_interface.py",
         "//src/tessera:serving/stock_nvfp4_native.py",
+        "//src/tessera:serving/storage.py",
+        "//src/tessera:serving/tied_vocab.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -28925,6 +28962,62 @@ ts_py_library(
     ],
     data = [
         "fixtures/test_to_test_imports_count.txt",
+    ],
+)
+
+ts_py_test(
+    name = "test_tied_vocab_serving",
+    path = "tests/test_tied_vocab_serving.py",
+    library = ":test_tied_vocab_serving_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_tied_vocab_serving.bytes",
+    path = "tests/test_tied_vocab_serving.py",
+    library = ":test_tied_vocab_serving_lib",
+    deps = [
+        "//src/tessera:identity",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_tied_vocab_serving_lib",
+    srcs = [
+        "test_tied_vocab_serving.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:embedding_export",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/lane",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:serving/storage",
+        "//src/tessera:serving/telemetry",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:vocab_swap",
+        "//tools:__init__",
+        "//tools:served_kl",
+        "//tools:tessera_served_kl",
+        ":_tied_vocab",
+        ":serving_dispatch_support",
     ],
 )
 

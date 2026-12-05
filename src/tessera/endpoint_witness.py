@@ -164,7 +164,8 @@ def check_join(receipt):
     consumed = {}
     process_owners = set()
     for rank in artifacts:
-        fields(rank, ("rank", "world_size", "owner", "request_id", "observed_unix", "models"), "rank")
+        storage_field = ("unique_resident_bytes",) if "unique_resident_bytes" in rank else ()
+        fields(rank, ("rank", "world_size", "owner", "request_id", "observed_unix", "models", *storage_field), "rank")
         require(type(rank["rank"]) is int and type(rank["world_size"]) is int
                 and rank["world_size"] == len(ranks), "rank world size is inconsistent")
         owner(rank["owner"])
@@ -176,10 +177,28 @@ def check_join(receipt):
         require(lifetime["started_unix"] <= rank["observed_unix"] <= lifetime["finished_unix"],
                 "rank observation is outside the runtime observation lifetime")
         require(isinstance(rank["models"], list) and rank["models"], "rank has no loaded model")
+        if storage_field:
+            sizes = [model.get("storage", {}).get("unique_resident_bytes") for model in rank["models"]]
+            unique = rank["unique_resident_bytes"]
+            require(all(type(n) is int and n > 0 for n in sizes) and type(unique) is int
+                    and max(sizes) <= unique <= sum(sizes), "worker unique resident bytes differ from model storage")
         rank_files = {}
         for model in rank["models"]:
-            fields(model, ("model_path", "load_started_unix", "load_finished_unix", "files", "inputs", "resident"),
-                   "loaded model")
+            storage_fields = ("storage",) if "storage" in model else ()
+            fields(model, ("model_path", "load_started_unix", "load_finished_unix", "files", "inputs", "resident",
+                           *storage_fields), "loaded model")
+            if storage_fields:
+                storage = model["storage"]
+                total = storage["unique_resident_bytes"]
+                require(type(total) is int and total > 0, "invalid unique resident bytes")
+                if "tied_vocab" in storage:
+                    vocab = storage["tied_vocab"]
+                    owners = vocab["owner_ids"]
+                    require(len(owners) == 2 and type(owners[0]) is int and owners[0] == owners[1],
+                            "tied vocabulary owners differ")
+                    sha(vocab["storage_id"], "tied vocabulary storage identity")
+                    require(0 < vocab["unique_resident_bytes"] <= total and vocab["retained_bf16_table_bytes"] == 0,
+                            "tied vocabulary storage size is invalid")
             text(model["model_path"], "loaded model path")
             number(model["load_started_unix"], "model load start")
             number(model["load_finished_unix"], "model load finish")

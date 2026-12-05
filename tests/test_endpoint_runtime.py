@@ -41,6 +41,7 @@ def test_actual_load_callback_binds_tensor_bytes_to_the_file_range(tmp_path, mon
     original, config = loader(monkeypatch, tmp_path / "artifact")
     model = original.load_model(None, config)
     record = model._tessera_endpoint_load
+    assert record["storage"]["unique_resident_bytes"] == 16
     assert torch.equal(model.weight, torch.arange(4, dtype=torch.float32))
     raw = torch.arange(4, dtype=torch.float32).view(torch.uint8).numpy().tobytes()
     item = record["inputs"][0]
@@ -51,6 +52,12 @@ def test_actual_load_callback_binds_tensor_bytes_to_the_file_range(tmp_path, mon
                                                      "dtype": "torch.float32", "shape": [4]}
     group(monkeypatch)
     observed = er.observe_worker(worker(model), "live-request")
+    assert observed["unique_resident_bytes"] == 16
+    import copy
+    draft = copy.deepcopy(model)
+    draft.weight = model.weight
+    serving = SimpleNamespace(get_model=lambda: model, get_draft_model=lambda: draft)
+    assert er.observe_worker(serving, "live-request")["unique_resident_bytes"] == 16
     assert observed["owner"]["pid"] == os.getpid()
     assert observed["request_id"] == "live-request"
     assert observed["models"][0]["inputs"] == record["inputs"]
