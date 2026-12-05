@@ -4742,6 +4742,11 @@ on a CPU (`triton.compile` with `GPUTarget("cuda", 121, 32)`,
 `ptxas-blackwell -v --fmad=false`, `cuobjdump --dump-sass`). It refuses any stack frame, spill, `LDL`, `STL` or
 `FFMA`. The `@cuda` launch test it replaces read only Triton's spill count, did
 not reach `LANES=256` or `_stage`, and skipped on the CPU gate.
+`lut_fused.cu`'s `require_disjoint` sorts a call's operand spans once, where it
+checked every pair: an output must still miss every other output and every
+input, inputs may share, and a refusal still names both spans. On dl380g10's
+CPU, one check over the operands of a 16-unit pass took 459.8 us before and
+5.6 us after, and of a 32-unit pass 1830.8 us and 10.8 us.
 
 Re-stamped 2026-09-15 for contract v29's tensor-parallel attestation
 (tessera#506, tessera#514). `tensor_parallel.units[].max_world_size` is 2 for

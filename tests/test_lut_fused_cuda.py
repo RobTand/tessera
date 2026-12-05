@@ -280,6 +280,32 @@ def test_cuda_lut_nonfinite_and_capture_fallback_and_validation(monkeypatch):
 
 
 @cuda
+def test_outputs_are_disjoint_across_units_and_inputs_may_share():
+    """The overlap check spans the whole batch: one unit's output may not touch another
+    unit's output or input, and units may read one input."""
+    ext = _ext()
+    grid = torch.linspace(1.0, 2.0, 40, device="cuda")
+
+    def unit():
+        inuse = torch.zeros(40, dtype=torch.int8, device="cuda")
+        inuse[:16] = 1
+        return (inuse, torch.empty(24, dtype=torch.int32, device="cuda"),
+                torch.empty(24, device="cuda"), torch.zeros(3, dtype=torch.int32, device="cuda"))
+
+    a, b = unit(), unit()
+    ext.init_unused_batched_cuda([a[0], b[0]], [a[1], b[1]], [a[2], b[2]], [grid, grid],
+                                 [a[3], b[3]])
+    assert torch.equal(a[2], grid[16:]) and torch.equal(b[2], grid[16:])
+    with pytest.raises(RuntimeError, match="flags overlaps flags"):
+        ext.init_unused_batched_cuda([a[0], b[0]], [a[1], b[1]], [a[2], b[2]], [grid, grid],
+                                     [a[3], a[3]])
+    wide = torch.linspace(1.0, 2.0, 64, device="cuda")
+    with pytest.raises(RuntimeError, match="grid overlaps vals"):
+        ext.init_unused_batched_cuda([a[0], b[0]], [a[1], b[1]], [a[2], wide[30:54]],
+                                     [wide[:40], grid], [a[3], b[3]])
+
+
+@cuda
 def test_run_lut_fits_mixed_device_deferred_scale_and_batched_tripwire(monkeypatch):
     """Mixed-device ``_run_lut_fits`` with deferred ``global_scale=None`` does not
     crash on ``torch.stack``, and a single tripped unit inside a batched

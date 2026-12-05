@@ -22,11 +22,13 @@
  * nothing is contracted.
  */
 
+#include <algorithm>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <limits>
 #include <math.h>
 #include <stdint.h>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -75,17 +77,6 @@ struct Named {
     const torch::Tensor* tensor;
 };
 
-bool ranges_overlap(const torch::Tensor& a, const torch::Tensor& b) {
-    const size_t na = static_cast<size_t>(a.numel()) * a.element_size();
-    const size_t nb = static_cast<size_t>(b.numel()) * b.element_size();
-    if (na == 0 || nb == 0) {
-        return false;
-    }
-    const uintptr_t pa = reinterpret_cast<uintptr_t>(a.data_ptr());
-    const uintptr_t pb = reinterpret_cast<uintptr_t>(b.data_ptr());
-    return (pa < pb + nb) && (pb < pa + na);
-}
-
 void check_tensor(const char* name, const torch::Tensor& x, const c10::Device& dev,
                   c10::ScalarType dtype, int ndim, int64_t numel) {
     TORCH_CHECK(x.device() == dev, name, " must be on ", dev, ", got ", x.device());
@@ -96,16 +87,27 @@ void check_tensor(const char* name, const torch::Tensor& x, const c10::Device& d
     TORCH_CHECK(x.numel() == numel, name, " must hold ", numel, " elements, got ", x.numel());
 }
 
+// Every output's bytes are disjoint from every other output's and every input's
+// (inputs may share).  Sorted by start, a span overlaps an earlier one exactly when
+// it starts below the furthest earlier end: an output is held to every earlier
+// span, an input to the earlier outputs.  One sort, not a check per pair.
 void require_disjoint(const std::vector<Named>& outs, const std::vector<Named>& ins) {
-    for (size_t i = 0; i < outs.size(); ++i) {
-        for (size_t j = i + 1; j < outs.size(); ++j) {
-            TORCH_CHECK(!ranges_overlap(*outs[i].tensor, *outs[j].tensor),
-                        outs[i].name, " overlaps ", outs[j].name);
+    std::vector<std::tuple<uintptr_t, uintptr_t, bool, const char*>> spans;
+    for (const bool is_out : {true, false}) {
+        for (const Named& t : is_out ? outs : ins) {
+            const auto lo = reinterpret_cast<uintptr_t>(t.tensor->data_ptr());
+            const size_t bytes = static_cast<size_t>(t.tensor->numel()) * t.tensor->element_size();
+            if (bytes != 0) spans.emplace_back(lo, lo + bytes, is_out, t.name);
         }
-        for (const Named& in : ins) {
-            TORCH_CHECK(!ranges_overlap(*outs[i].tensor, *in.tensor),
-                        outs[i].name, " overlaps ", in.name);
-        }
+    }
+    std::sort(spans.begin(), spans.end(),
+              [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
+    std::pair<uintptr_t, const char*> any{0, nullptr}, out{0, nullptr};
+    for (const auto& [lo, hi, is_out, name] : spans) {
+        const auto& hit = is_out ? any : out;
+        TORCH_CHECK(lo >= hit.first, hit.second, " overlaps ", name);
+        if (hi > any.first) any = {hi, name};
+        if (is_out && hi > out.first) out = {hi, name};
     }
 }
 
