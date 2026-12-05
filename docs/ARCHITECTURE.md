@@ -9250,7 +9250,7 @@ than disabling GNU timeout. Completion and verified skip call the source-aware
 `serving_parts.validate_serving_part`, reusing assembly's single
 `_prove_part_contents` owner for exact source ownership/stamped shards, complete
 index, actual tensor headers and output seals/shards. Both paths reject duplicate
-keys in the part manifest, part config, part index and source config. The proof
+keys in the part manifest and in the part and source configs and indexes. The proof
 compares JSON values by type and value, including nested values. It matches the
 model config to the source and the research MoE metadata to the sealed identity.
 It requires a nonblank string in `quantization_config.format` and a list of
