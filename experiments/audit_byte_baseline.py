@@ -940,7 +940,7 @@ def rdna_routed_table_hashes() -> dict:
     for family, grid, q256, module, repack, table in (
             ("value", BF16_GRID, 1024, rdna_regdirect_bf16, "repack_bf16_stack", lambda v: v.table),
             ("e4m3", E4M3_GRID, 1024, rdna_regdirect, "repack_e4m3_stack", rdna_regdirect.served_table),
-            ("e2m1", tuple_grid(E2M1_GRID, 2), 896, rdna_fragment_wire_a4, "repack_a4_stack", lambda v: v.codes)):
+            ("e2m1", tuple_grid(E2M1_GRID, 2), 512, rdna_fragment_wire_a4, "repack_a4_stack", lambda v: v.codes)):
         weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(2560)) * .02
         recipe = served_recipe(grid, q256, "routed_moe")
         blob = encode_linear(weight, name=f"rdna-routed-{family}", grid=grid, q256=q256, body=recipe.body,
