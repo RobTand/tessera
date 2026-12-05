@@ -62,6 +62,7 @@ def native_metadata(module, b_prefetch):
         WORD_STAGES_MIN=module.WORD_STAGES_MIN,
         SMEM_FIXED_GATE_UP=module.SMEM_FIXED_MMA8[0],
         SMEM_FIXED_DOWN=module.SMEM_FIXED_MMA8[2], BM_WIDE=module.BM_WIDE,
+        SHARED_TABLE_LAYOUT=module.SHARED_TABLE_LAYOUT,
         BM_T2=module.BM_T2,
         A_REGION_BYTES_WIDE=module.a_region_bytes(module.BM_WIDE, mma8=True),
         HAS_WIDE_GATE_UP=module.has_width("e4m3mma", 0, module.BM_WIDE),

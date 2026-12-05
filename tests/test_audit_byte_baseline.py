@@ -533,6 +533,7 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
     assert record["expert_ids"] == declared["expert_ids"]
     assert record["expert_classes"] == declared["expert_classes"]
     validate_explicit_plan(plan, manifest["modules"], qconfig["config_groups"], source_tensors=set(tensors))
+    served, loaded = set(), {}
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         for role in record["roles"]:
             original, storage, projection = role["expert"], role["storage_expert"], role["role"]
@@ -549,6 +550,9 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
 
             (wire,) = parse_compact_expert(blob, device="cpu")
             meta = wire.metadata
+            from tessera.unit_codec import served_table_sha256
+            served.add(served_table_sha256(meta))
+            loaded[role["group"], projection, storage] = wire
             layout = {"group": role["group"], "projection": projection, "rows": meta.rows,
                       "cols": meta.columns, "rates": tuple(meta.rates)}
             for rank in range(2):
@@ -563,6 +567,56 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
             wrong = dict(declaration, q256=896, role_q256=[896])
             with pytest.raises(ValueError):
                 parse_tessera_expert_blob(blob, wrong, "wrong storage rung")
+    # Every expert and projection serves one WINDOW table, at both rungs of the
+    # mixed stack: the runtime holds it once and the manifest prices it once
+    # (tessera#2560).
+    assert len(served) == 1
+    # Priced == served: the written wires, through the serving loader, build a
+    # native owner whose retained bytes (with the stack's inverse map) are the
+    # manifest's TP1 price.  Only the CUDA kernel build, admission and word
+    # repack are replaced.
+    from routed_window_classes_support import allow_cpu
+    from tessera import kernel_window_gemv as kg
+    from tessera.compact_prep import prepare_window_compact
+    from tessera.expert_classes import inverse_expert_ids
+    from tessera.native_window_moe import PackedWindowMoeBundles, WindowUnitAxis
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.serving.scheme import MOE_GROUP_PROJECTIONS
+    from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
+
+    allow_cpu(monkeypatch)
+    # The word repack is a CUDA kernel; its CPU stand-in leaves the destination
+    # (same allocation, same size) as allocated, so every other plane and the
+    # decode table come from the wires as the serving loader reads them.
+    from tessera import kernel_wire
+    monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+    experts = len(declared["expert_ids"])
+    units = {key: prepare_window_compact(wire, device="cpu", plan=kg.Plan()) for key, wire in loaded.items()}
+    axes = {group: WindowUnitAxis(experts, roles, family="e4m3", word_runs={
+                role: [(units[group, role, e].rep.words.numel(), units[group, role, e].rep.runs.shape[0])
+                       for e in range(experts)] for role in roles})
+            for group, roles in MOE_GROUP_PROJECTIONS.items()}
+    for (group, role, expert), unit in units.items():
+        axes[group].put(role, expert, unit)
+    soa = {group: axis.finish() for group, axis in axes.items()}
+
+    def bundle(group, role):
+        slot = soa[group][role]
+        return prepare_grouped_window_gemm_from_soa(
+            words_all=slot["words"], table_all=slot["table"], codes_all=slot["codes"],
+            native_all=slot["native"], scale_all=slot["scale"], runs_all=slot["runs"],
+            init_all=slot["init"], has_init=slot["has_init"], word_off=slot["word_off"],
+            tile_words=slot["tile_words"], total_words=slot["total_words"], run_off=slot["run_off"],
+            perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"], experts=experts,
+            window_bits=slot["window_bits"], family="e4m3")
+
+    owner = PackedWindowMoeBundles(
+        gate=bundle("w13", "gate_proj"), up=bundle("w13", "up_proj"), down=bundle("w2", "down_proj"),
+        family="e4m3", expert_classes=declared["expert_classes"],
+        native_library=record["native_library"]).native_owner()
+    inverse = torch.tensor(inverse_expert_ids(declared["expert_ids"]), dtype=torch.int32)
+    assert resident_storage_bytes([*owner.named_tensors(), ("inverse", inverse)]) == \
+        record["resident_bytes_resident_mode"]
 
 
 def test_served_window_matrix_covers_both_structures_and_all_pure_classes():

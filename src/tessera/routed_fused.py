@@ -349,9 +349,13 @@ def a_region_bytes(bm: int, *, mma8: bool = False) -> int:
     return tiles * int(bm) * BK * (1 if mma8 else 2)
 
 
-def launch_smem_bytes(mode: int, slot_words: int, *, mma8: bool = False, bm: int = BM, paired: bool = False) -> int:
+def launch_smem_bytes(mode: int, slot_words: int, *, mma8: bool = False, bm: int = BM, paired: bool = False,
+                      shared: bool = False) -> int:
     """The dynamic shared memory the launch takes at ``bm``-route
-    superblocks: :func:`smem_bytes` with the A region at ``bm`` rows."""
+    superblocks: :func:`smem_bytes` with the A region at ``bm`` rows.
+    ``shared``: the gate/up launch reads one table for both projections
+    (the same tensor twice, tessera#2560) and omits the second table."""
+    second = TABLE_ENTRIES * (1 if mma8 else 2) if shared and int(mode) != 2 else 0
     if paired:
         if not mma8 or mode not in (0, 2) or slot_words != 8 or bm != BM_WIDE:
             raise GrammarError("paired shared memory requires E4M3 MMA, mode0/2, R4 slot8, BMT128")
@@ -362,8 +366,8 @@ def launch_smem_bytes(mode: int, slot_words: int, *, mma8: bool = False, bm: int
         ring = DRING_STAGES * tables * BDESC_INTS * 4
         history = 2 * micros * 2 * BK * 4
         words = 2 * micros * 2 * BK * slot_words * 4
-        return fixed + ring + history + words
-    return smem_bytes(mode, slot_words, mma8=mma8) + a_region_bytes(bm, mma8=mma8) - a_region_bytes(BM, mma8=mma8)
+        return fixed + ring + history + words - second
+    return smem_bytes(mode, slot_words, mma8=mma8) + a_region_bytes(bm, mma8=mma8) - a_region_bytes(BM, mma8=mma8) - second
 
 
 def has_width(library: str, mode: int, bm: int) -> bool:
@@ -659,6 +663,7 @@ def _ext(library: str):
             extra_cuda_cflags=_cflags(token, False), verbose=verbose)
 
     lib = build_library(module, source_module, compile_fn)
+    require_shared_table_layout(lib, module)
     if library == "value" and lib.VALUE_A_PREFETCH != int(value_prefetch):
         raise GrammarError("the value library prefetch distance differs from its frozen selection")
     dense_max = DENSE_RATE_MAX["e4m3" if fp8 else "value"]
@@ -695,6 +700,22 @@ def _ext(library: str):
     return lib
 
 
+#: The routed-table ABI the host relies on (tessera#2560): ``[1 or E, 16384]``
+#: tables, gate and up sharing one table by tensor identity, and the up table
+#: after the word stages.  Every library of ``SOURCE`` publishes it.
+SHARED_TABLE_LAYOUT = 1
+
+
+def require_shared_table_layout(lib, module: str) -> None:
+    """Refuse a library built before the shared-table layout, at load."""
+    got = getattr(lib, "SHARED_TABLE_LAYOUT", None)
+    if got != SHARED_TABLE_LAYOUT:
+        raise GrammarError(
+            f"{module} was built with SHARED_TABLE_LAYOUT={got!r}; this module passes shared "
+            f"[1, 16384] tables (layout {SHARED_TABLE_LAYOUT}, tessera#2560). Rebuild the library "
+            "from the current source; a retained TESSERA_LOAD_BUILT library is stale.")
+
+
 def compose_table16(bundle) -> torch.Tensor:
     """The per-expert 16-bit table the kernel looks states up in.
 
@@ -728,6 +749,56 @@ def compose_table(bundle, library: str) -> torch.Tensor:
     """The table ``library`` reads: :func:`compose_table8` on the E4M3
     instruction, :func:`compose_table16` otherwise."""
     return compose_table8(bundle) if library_mma8(library) else compose_table16(bundle)
+
+
+def routed_table_plan(keys) -> "tuple[tuple[int, int], ...]":
+    """The physical tables of one routed stack (tessera#2560).
+
+    ``keys[p][e]`` is an equality key of the table that projection ``p`` of
+    expert ``e`` reads: equal keys are equal bytes.  A projection whose experts
+    all carry one key holds one row; any other holds one row per expert.  A
+    projection whose held rows equal an earlier projection's reads that
+    projection's table.  Return ``(rows, owner)`` per projection, ``owner``
+    being the index of the projection whose table it reads.  The runtime holds
+    its tables by this plan (:func:`shared_tables`) and the exporter prices
+    them by it (``resident_pricing.lut_stack_resident_bytes``).
+    """
+    held = [row[:1] if len(set(row)) == 1 else row for row in map(tuple, keys)]
+    if not held or not all(held):
+        raise GrammarError("a routed table plan needs one key per expert of every projection")
+    return tuple((len(rows), held.index(rows)) for rows in held)
+
+
+def shared_tables(tables, experts: int) -> "tuple[torch.Tensor, ...]":
+    """Hold each ``[1 or E, 2^L]`` table of an ``experts``-deep stack once (tessera#2560).
+
+    A ``[1, 2^L]`` table is every expert's row.  The rows are compared bit
+    for bit on the device (integer views, so +0 and -0 differ) and held by
+    :func:`routed_table_plan`, the rule the exporter prices: a projection
+    whose experts read one row keeps a ``[1, 2^L]`` table, and a projection
+    whose table equals an earlier one's returns that same tensor, which the
+    kernel reads as one shared-memory table.  Any other row count is refused.
+    """
+    for index, table in enumerate(tables):
+        if table.dim() != 2 or int(table.shape[0]) not in (1, experts) or int(table.shape[1]) != TABLE_ENTRIES:
+            raise GrammarError(f"routed table {index} is {list(table.shape)}; the stack of {experts} "
+                               f"experts takes [1 or {experts}, {TABLE_ENTRIES}]")
+    _, inverse = torch.unique(torch.cat([t.expand(experts, -1) for t in tables]), dim=0, return_inverse=True)
+    held, owned_storages = [], set()
+    for table, (rows, owner) in zip(tables, routed_table_plan(inverse.view(len(tables), experts).tolist())):
+        if owner < len(held):
+            held.append(held[owner])
+            continue
+        keep = table if rows == int(table.shape[0]) else table[:1].clone()
+        storage = keep.untyped_storage()
+        key = (keep.device, storage.data_ptr())
+        if storage.nbytes() != keep.nbytes or key in owned_storages:
+            keep = keep.clone()
+            storage = keep.untyped_storage()
+            key = (keep.device, storage.data_ptr())
+        owned_storages.add(key)
+        held.append(keep)
+    return tuple(held)
 
 
 def words_by_expert(bundle) -> torch.Tensor:
@@ -1266,7 +1337,7 @@ class FusedRoutedWindowMoE:
             views.append((desc, g, u, d))
         # Build at load. There is no compact substitute or late-forward build.
         module = _ext(library)
-        tables = tuple(compose_table(b, library) for b in (gate, up, down))
+        tables = shared_tables([compose_table(b, library) for b in (gate, up, down)], int(down.experts))
         classes = []
         for desc, g, u, d in views:
             start, end = desc["start"], desc["end"]
@@ -1275,7 +1346,7 @@ class FusedRoutedWindowMoE:
             rd, bd, twd, swd = projection_tables(d)
             if twg != twu or not torch.equal(rg, ru):
                 raise GrammarError(f"class [{start}, {end}) gate/up schedules or tile strides disagree")
-            tg, tu, td = (table[start:end] for table in tables)
+            tg, tu, td = (table if table.shape[0] == 1 else table[start:end] for table in tables)
             classes.append(_WindowClass(start, end, _native_view(g, tg), _native_view(u, tu),
                 _native_view(d, td), tg, tu, td, words_by_expert(g), words_by_expert(u),
                 words_by_expert(d), rg, ru, rd, bg, bu, bd, twg, twd, max(swg, swu), swd))

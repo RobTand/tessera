@@ -1217,3 +1217,99 @@ def test_ampere_build_targets():
         rf._cflags("sm_86", True, True)
     for fp8 in (False, True):
         assert "arch=compute_86,code=sm_86" in rf._cflags("sm_86", fp8)
+
+
+# --- shared decode tables (tessera#2560) ------------------------------------------
+
+def _table_layout(bundles, family, layout):
+    """The stack with its decode tables rewritten from expert 0's gate table
+    (rolled by a per-expert shift): ``shared`` (one table for every expert
+    and projection), ``gate_up`` (gate and up read one table per expert, down
+    another), ``uniform_up`` (one table per projection, up's differs),
+    ``per_expert_up`` (up one row per expert, gate and down one table: each
+    table reloads on its own stride), or the stack's own (``natural``)."""
+    if layout == "natural":
+        return bundles
+    e = bundles.gate.experts
+    name = "table_all" if family == "value" else "codes_all"
+    row = getattr(bundles.gate, name)[0]
+    shifts = {"shared": ((0,) * e,) * 3,
+              "gate_up": (tuple(range(e)), tuple(range(e)), tuple(range(7, 7 + e))),
+              "uniform_up": ((0,) * e, (3,) * e, (0,) * e),
+              "per_expert_up": ((0,) * e, tuple(range(e)), (0,) * e)}[layout]
+    native = {} if family == "value" else {
+        "native_all": bundles.gate.native_all[:1].expand(e, -1).contiguous()}
+    new = [dataclasses.replace(b, **{name: torch.stack([torch.roll(row, k) for k in s]).contiguous()}, **native)
+           for b, s in zip((bundles.gate, bundles.up, bundles.down), shifts)]
+    return dataclasses.replace(bundles, gate=new[0], up=new[1], down=new[2])
+
+
+@cuda
+@pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
+@pytest.mark.parametrize("q256", [1024, 960])
+@pytest.mark.parametrize("layout,rows", [("shared", (1, 1, 1)), ("gate_up", (EXPERTS,) * 3),
+                                         ("uniform_up", (1, 1, 1)), ("per_expert_up", (1, EXPERTS, 1)),
+                                         ("natural", None)])
+@pytest.mark.parametrize("wide", ["0", "1"])
+def test_shared_tables_serve_the_bits_of_distinct_tables(family, q256, layout, rows, wide, monkeypatch):
+    """The held tables (one ``[1, 2^L]`` row, gate and up one tensor, one
+    shared-memory table, loaded once per CTA) give the same output bits as
+    the same tables passed as three distinct ``[E, 2^L]`` copies: mode 0 and
+    2 (the forward), mode 1 (``gate_up``) and the routed down alone, eager
+    and graph replay, one-run (1024) and two-run (960), 64- and (where the
+    library has them) 128-route superblocks.  Outputs compare as int16, so a
+    signed zero counts.  The held owner launches first, so a shared launch
+    opts its specialization in before the distinct one does (8e08af566).
+    The paired K32 schedule is a separate build (``TESSERA_ROUTED_FUSED_
+    PAIRED_K32=1``) and is not reached here."""
+    monkeypatch.setenv(rf.ENV_WIDE, wide)
+    bundles = _table_layout(_bundles(family, _stacks(family, q256=q256)), family, layout)
+    fused = _fused(bundles)
+    held = (fused.table_gate, fused.table_up, fused.table_down)
+    if rows is not None:
+        assert tuple(int(t.shape[0]) for t in held) == rows
+    if layout != "natural":
+        assert (fused.table_gate is fused.table_up) == (layout in ("shared", "gate_up"))
+        assert (fused.table_down is fused.table_gate) == (layout != "gate_up")
+    monkeypatch.setattr(rf, "shared_tables", lambda tables, experts: tuple(t.expand(experts, -1).clone() for t in tables))
+    distinct = _fused(bundles)
+    assert all(int(t.shape[0]) == EXPERTS for t in (distinct.table_gate, distinct.table_up, distinct.table_down))
+    assert distinct.table_gate.data_ptr() != distinct.table_up.data_ptr()
+    t = 197
+    x = torch.randn(t, HIDDEN, generator=torch.Generator().manual_seed(5)).to("cuda", torch.bfloat16)
+    ids, rw = _routes(t, TOP_K, 31)
+    act = torch.randn(t * TOP_K, INTER, generator=torch.Generator().manual_seed(6)).to("cuda", torch.bfloat16)
+    held = (fused(x, ids, rw), fused.gate_up(x, ids, rw), fused.down_routes(act, ids, rw))
+    for got, want in zip(held, (distinct(x, ids, rw), distinct.gate_up(x, ids, rw),
+                                distinct.down_routes(act, ids, rw))):
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    eager = distinct(x, ids, rw)
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        fused(x, ids, rw)
+    torch.cuda.current_stream().wait_stream(side)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = fused(x, ids, rw)
+    captured.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured.view(torch.int16), eager.view(torch.int16))
+
+
+@cuda
+@pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
+def test_tables_aliased_with_another_shape_are_refused(family):
+    """The host reads gate/up sharing from tensor identity; one storage seen
+    at two shapes is refused by name rather than read as shared."""
+    fused = _fused(_table_layout(_bundles(family, _stacks(family)), family, "shared"))
+    whole = fused.uniform.gate.table.expand(EXPERTS, -1).contiguous()
+    uniform = dataclasses.replace(fused.uniform, gate=dataclasses.replace(fused.uniform.gate, table=whole),
+                                  up=dataclasses.replace(fused.uniform.up, table=whole[:1]))
+    bad = dataclasses.replace(fused, uniform=uniform)
+    t = 37
+    x = torch.randn(t, HIDDEN, generator=torch.Generator().manual_seed(8)).to("cuda", torch.bfloat16)
+    ids, rw = _routes(t, TOP_K, 9)
+    with pytest.raises(RuntimeError, match="table1 shares table0's storage with another shape"):
+        bad.gate_up(x, ids, rw)

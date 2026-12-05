@@ -12,6 +12,8 @@ import json
 from functools import partial
 from types import SimpleNamespace
 
+import hashlib
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -127,22 +129,42 @@ def _native_runtime_bytes(family, units, experts, metadata, library):
         [tensor for _name, tensor in packed.native_owner().named_tensors()] + [inverse])
 
 
+def _served_row(unit):
+    """The bytes the routed lane serves for ``unit``: bf16 values or ``native[codes]``."""
+    row = unit.table if unit.family == "value" else unit.native[unit.codes_of_state.long()]
+    return row.contiguous().view(torch.uint8).numpy().tobytes()
+
+
 def _native_reference_bytes(units, experts, metadata, library):
+    """Per-unit planes and descriptors, and each held table once (tessera#2560)."""
     element_bytes = 1 if routed_fused.library_mma8(library) else 2
-    return (sum(_retained_unit_bytes(unit) + (1 << unit.window_bits) * element_bytes
-                + 4 * 8 + 4 * routed_fused.BDESC_INTS * (unit.cols // routed_fused.BK)
-                for unit in units.values()) + 4 * experts + 8 * len(metadata["expert_classes"]))
+    keys = {}
+    for (group, part, expert), unit in sorted(units.items()):
+        keys.setdefault((group, part), []).append(_served_row(unit))
+    held = sum(rows for p, (rows, owner) in enumerate(routed_fused.routed_table_plan(keys.values())) if owner == p)
+    return (sum(_retained_unit_bytes(unit) + 4 * 8 + 4 * routed_fused.BDESC_INTS * (unit.cols // routed_fused.BK)
+                for unit in units.values()) + held * (1 << WINDOW_BITS) * element_bytes
+            + 4 * experts + 8 * len(metadata["expert_classes"]))
 
 
-def _unit(family, rows, rates, bits=WINDOW_BITS):
+def _unit(family, rows, rates, bits=WINDOW_BITS, row=None):
+    """A zero-weight unit; ``row`` is its served table bytes (zeros by default)."""
     value = family == "value"
+    row = torch.zeros((1 << bits) * (2 if value else 1), dtype=torch.uint8) if row is None else row
     return kg.WindowGemvUnit(
         rep=pack_bitstream(torch.zeros((rows, len(rates)), dtype=torch.int64), rates),
-        table=torch.zeros(1 << bits, dtype=torch.bfloat16),
+        table=row.view(torch.bfloat16) if value else torch.zeros(1 << bits, dtype=torch.bfloat16),
         scale=torch.ones(rows, dtype=torch.float32), window_bits=bits, plan=kg.Plan(),
-        codes_of_state=None if value else torch.zeros(1 << bits, dtype=torch.uint8),
-        native=None if value else torch.zeros(256, dtype=torch.uint8),
+        codes_of_state=None if value else row.clone(),
+        native=None if value else torch.arange(256, dtype=torch.int32).to(torch.uint8),
         family=family, initial_state=torch.zeros(len(rates), dtype=torch.int32))
+
+
+def _table_row(family, tables, group, part, expert):
+    """The served table bytes of one unit: zero, or ``k`` in every byte."""
+    k = {"one": 0, "per_expert": expert,
+         "per_projection": ("gate_proj", "up_proj", "down_proj").index(part)}[tables]
+    return torch.full(((1 << WINDOW_BITS) * (2 if family == "value" else 1),), k, dtype=torch.uint8)
 
 
 def _retained_unit_bytes(unit):
@@ -201,8 +223,9 @@ def _stack_layouts(rungs, *, tp_size=1, tp_rank=0):
         for projection in projections:
             for expert, rung in enumerate(rungs):
                 rates = bresenham_rate_schedule(root_from_q256(rung), columns, cap=8)
-                full = {"group": group, "projection": projection, "rows": rows, "cols": columns,
-                        "rates": rates, "window_bits": WINDOW_BITS}
+                full = {"group": group, "projection": projection, "expert": expert, "rows": rows,
+                        "cols": columns, "rates": rates, "window_bits": WINDOW_BITS,
+                        "table_sha256": hashlib.sha256(bytes(1 << WINDOW_BITS)).hexdigest()}
                 layouts.append(full)
                 units[group, projection, expert] = export.routed_unit_rank_cut(full, tp_size, tp_rank)
     matrices = {"w13": [[q, q] for q in rungs], "w2": [[q] for q in rungs]}
@@ -220,12 +243,12 @@ def test_different_expert_class_schedules_retain_all_native_storage(monkeypatch,
     priced = export.routed_stack_resident_bytes(
         family, 2, layouts, expert_classes=metadata["expert_classes"], native_library=library,
         tp_size=tp_size, tp_rank=0)
-    planes, tables = 0, 0
+    # Every unit serves one zero table: the stack holds it once.
+    planes, tables = 0, (1 << WINDOW_BITS) * element_bytes
     for cut in cuts.values():
         unit = _unit(FAMILY_OF[family], cut["rows"], cut["rates"])
         planes += _retained_unit_bytes(unit)
-        tables += ((1 << WINDOW_BITS) * element_bytes + 4 * 8
-                   + 4 * routed_fused.BDESC_INTS * (cut["cols"] // routed_fused.BK))
+        tables += 4 * 8 + 4 * routed_fused.BDESC_INTS * (cut["cols"] // routed_fused.BK)
     assert priced == (planes, tables + 4 * 2 + 8 * 2)
 
 
@@ -243,11 +266,18 @@ def _distinct_storage_bytes(tensors):
 ])
 @pytest.mark.parametrize("rungs", [(1024, 1024), (896, 1024)])
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_actual_native_owner_matches_exported_accounting(monkeypatch, native_cpu_control, family, choice, element_bytes, rungs, tp_size):
+@pytest.mark.parametrize("tables", ["one", "per_expert", "per_projection"])
+def test_actual_native_owner_matches_exported_accounting(monkeypatch, native_cpu_control, family, choice, element_bytes, rungs, tp_size, tables):
+    """The owner's retained bytes equal the exporter's price, with one table
+    for the stack, one per expert, or one per projection (tessera#2560)."""
     monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, choice)
     lane = FAMILY_OF[family]
     layouts, cuts, metadata = _stack_layouts(rungs, tp_size=tp_size)
-    units = {key: _unit(lane, cut["rows"], cut["rates"]) for key, cut in cuts.items()}
+    rows = {key: _table_row(lane, tables, *key) for key in cuts}
+    for layout in layouts:
+        key = layout["group"], layout["projection"], layout["expert"]
+        layout["table_sha256"] = hashlib.sha256(rows[key].numpy().tobytes()).hexdigest()
+    units = {key: _unit(lane, cut["rows"], cut["rates"], row=rows[key]) for key, cut in cuts.items()}
     packed = _prepared_stack(lane, units, 2, metadata["expert_classes"])
     adapter = packed.adapter()
     native = packed.native_owner()
@@ -378,9 +408,10 @@ def _single_profile_stack_layouts(rates_w13, rates_w2) -> list:
     for group in MOE_GROUPS:
         for part in MOE_GROUP_PROJECTIONS[group]:
             rates = tuple(rates_w13 if group == "w13" else rates_w2)
-            for _expert in range(EXPERTS):
-                layouts.append({"group": group, "projection": part, "rows": INTER if group == "w13" else HIDDEN,
-                                "cols": len(rates), "rates": rates, "window_bits": WINDOW_BITS})
+            for expert in range(EXPERTS):
+                layouts.append({"group": group, "projection": part, "expert": expert,
+                                "rows": INTER if group == "w13" else HIDDEN, "cols": len(rates), "rates": rates,
+                                "window_bits": WINDOW_BITS, "table_sha256": "one table"})
     return layouts
 
 
@@ -394,7 +425,9 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         library = routed_fused.library_for(FAMILY_OF[family])
         priced = export.routed_stack_resident_bytes(
             family, EXPERTS, layouts, expert_classes=metadata["expert_classes"], native_library=library)
-        tables = sum(routed_fused_unit_bytes(WINDOW_BITS, layout["cols"], table_element_bytes=1 if routed_fused.library_mma8(library) else 2) for layout in layouts)
+        table = (1 << WINDOW_BITS) * (1 if routed_fused.library_mma8(library) else 2)
+        tables = sum(routed_fused_unit_bytes(WINDOW_BITS, layout["cols"], table_element_bytes=table >> WINDOW_BITS)
+                     for layout in layouts) - (len(layouts) - 1) * table
         assert priced[1] == tables + 4 * EXPERTS + 8 * len(metadata["expert_classes"])
     record = {"family": family, "stack": STACK, "expert_classes": metadata["expert_classes"],
               "groups": {"w13": {"rows_each": INTER, "columns": HIDDEN},
@@ -437,6 +470,15 @@ def exported(tmp_path_factory, request):
     return manifest, wires, tensors
 
 
+def _served_rows(wires: dict) -> dict:
+    """``(group, part, expert) -> `` the table bytes each wire serves, as the exporter keys them."""
+    from tessera.unit_codec import served_table_row
+
+    return {(group, part, expert): served_table_row(parse_compact_expert(
+                wires[f"{STACK}.{expert}.{part}.wire"], device="cpu")[0].metadata)
+            for group in MOE_GROUPS for part in MOE_GROUP_PROJECTIONS[group] for expert in range(EXPERTS)}
+
+
 def _layouts(wires: dict) -> dict:
     """``(group, part, expert) -> (rows, cols, rates, window_bits)`` off the wires themselves."""
     layouts = {}
@@ -450,21 +492,36 @@ def _layouts(wires: dict) -> dict:
     return layouts
 
 
-@pytest.mark.parametrize("anchor", ["reference", "runtime"])
+@pytest.mark.parametrize("anchor", ["reference", "runtime", "loader"])
 def test_routed_stack_bytes_are_the_native_owner_allocation(exported, anchor, monkeypatch, native_cpu_control):
-    """Verified wires set the retained TP1 allocation, including the selected native table."""
+    """Verified wires set the retained TP1 allocation, including the selected
+    native table.  ``loader``: the units come from the written wires through
+    the serving loader (``prepare_window_compact``), so the manifest's price is
+    tied to the owner the wires build, tables included (tessera#2560)."""
     manifest, wires, _tensors = exported
     record = manifest["modules"][STACK]
     assert record["family"] == "TESSERA_FP8"
-    layouts = _layouts(wires)
-    units = {key: _unit("e4m3", rows, rates, bits) for key, (rows, _c, rates, bits) in layouts.items()}
+    layouts, served = _layouts(wires), _served_rows(wires)
+    units = {key: _unit("e4m3", rows, rates, bits, served[key]) for key, (rows, _c, rates, bits) in layouts.items()}
     metadata = {key: record[key] for key in ("expert_ids", "expert_classes")}
     library = record["native_library"]
     monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "f16" if library == "e4m3" else "e4m3")
-    if anchor == "runtime":
-        actual = _native_runtime_bytes("e4m3", units, EXPERTS, metadata, library)
-    else:
+    if anchor == "loader":
+        from tessera import kernel_wire
+        from tessera.compact_prep import parse_compact_expert, prepare_window_compact
+
+        # The word repack is a CUDA kernel; its CPU stand-in leaves the
+        # destination (same allocation, same size) as allocated.  Residency
+        # counts allocations, so every other plane and the table stay real.
+        monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+        units = {(group, part, expert): prepare_window_compact(
+                     parse_compact_expert(wires[f"{STACK}.{expert}.{part}.wire"], device="cpu")[0],
+                     device="cpu", plan=kg.Plan())
+                 for group, part, expert in layouts}
+    if anchor == "reference":
         actual = _native_reference_bytes(units, EXPERTS, metadata, library)
+    else:
+        actual = _native_runtime_bytes("e4m3", units, EXPERTS, metadata, library)
     assert record["resident_bytes_resident_mode"] == actual
     for (group, part, _e), (rows, cols, rates, bits) in layouts.items():
         assert fused_routed_unit_shape_refusal(
@@ -490,15 +547,15 @@ def test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum(exported, a
     duplicate = sum(vocab_parallel_rows(tensor.shape[0], FIT_TP) * tensor.shape[1] * tensor.element_size()
                     for tensor in (embed, head))
     assert duplicate > 0
-    layouts = _layouts(wires)
+    layouts, served = _layouts(wires), _served_rows(wires)
     for rank, row in enumerate(block["ranks"]):
         units = {}
-        for (group, part, expert), (rows, cols, rates, bits) in layouts.items():
-            if group == "w13":
-                units[group, part, expert] = _unit("e4m3", rows // FIT_TP, rates, bits)
+        for key, (rows, cols, rates, bits) in layouts.items():
+            if key[0] == "w13":
+                units[key] = _unit("e4m3", rows // FIT_TP, rates, bits, served[key])
             else:
                 local = cols // FIT_TP
-                units[group, part, expert] = _unit("e4m3", rows, rates[rank * local:(rank + 1) * local], bits)
+                units[key] = _unit("e4m3", rows, rates[rank * local:(rank + 1) * local], bits, served[key])
         assert fused_routed_unit_shape_refusal(
             "e4m3", "down", rows=HIDDEN, cols=INTER // FIT_TP,
             rates=(RATE_4,) * (INTER // FIT_TP), window_bits=WINDOW_BITS) is None
@@ -559,7 +616,8 @@ def test_glm_per_rank_pricing_matches_the_measured_load_bench():
 
 @pytest.mark.parametrize("q256", [448, 896, 1024])
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_size):
+@pytest.mark.parametrize("tables", ["one", "per_expert"])
+def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_size, tables):
     """Priced == served for TESSERA_NVFP4 routed MoE: gs13 and gs2 (+8 B), no counter table."""
     from fractions import Fraction
     from tessera import routed_fused_e2m1 as fp4
@@ -569,14 +627,16 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
 
     hidden, inter, experts = 512, 512, 2
     layouts = []
-    cuts = {}
+    cuts, codes = {}, {}
     for group, projections in MOE_GROUP_PROJECTIONS.items():
         rows, cols = (inter, hidden) if group == "w13" else (hidden, inter)
         rates = bresenham_rate_schedule(Fraction(q256, 128), cols, cap=8)
         for projection in projections:
             for expert in range(experts):
-                full = {"group": group, "projection": projection, "rows": rows, "cols": cols,
-                        "rates": rates, "window_bits": WINDOW_BITS}
+                codes[group, projection, expert] = _table_row("e2m1", tables, group, projection, expert)
+                full = {"group": group, "projection": projection, "expert": expert, "rows": rows,
+                        "cols": cols, "rates": rates, "window_bits": WINDOW_BITS,
+                        "table_sha256": hashlib.sha256(codes[group, projection, expert].numpy().tobytes()).hexdigest()}
                 layouts.append(full)
                 cuts[group, projection, expert] = export.routed_unit_rank_cut(full, tp_size, 0)
 
@@ -586,7 +646,7 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
         rows, cols, rates = cut["rows"], cut["cols"], cut["rates"]
         rep = pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), rates)
         unit = WindowLutUnit(
-            rep=rep, codes=torch.zeros(1 << WINDOW_BITS, dtype=torch.uint8),
+            rep=rep, codes=codes[group, projection, expert],
             scale_plane=torch.zeros(rows * cols // 32, dtype=torch.uint8),
             scale_lut=torch.zeros(16, dtype=torch.uint8), global_scale=1.0,
             window_bits=WINDOW_BITS, rows=rows, cols=cols, arity=2, half=16,
@@ -601,6 +661,7 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
     monkeypatch.setattr(fp4, "_ext", lambda: None)
     owner = fp4.FusedRoutedE2M1MoE.from_bundles(
         bundles.gate, bundles.up, bundles.down, gs13=2.0, gs2=4.0)
+    held = 1 if tables == "one" else experts      # gate, up and down read one [held, 2^14] tensor
     actual = _distinct_storage_bytes([tensor for _name, tensor in owner.named_tensors()])
     assert actual == owner.resident_bytes()
     assert not hasattr(owner, "counters")
@@ -614,7 +675,10 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
         + sum(routed_fused_unit_bytes(WINDOW_BITS, cut["cols"], family="TESSERA_NVFP4")
               for cut in cuts.values())
         + 8  # gs13 and gs2 static input scales only
+        + held * (1 << WINDOW_BITS)  # the code tables, each held once
     )
+    assert tuple(owner.gate.codes_all.shape) == (held, 1 << WINDOW_BITS)
+    assert owner.gate.codes_all is owner.up.codes_all is owner.down.codes_all
     assert priced[1] == expected_tables
     assert sum(priced) == actual
     from tessera.metadata import NVFP4_T2
@@ -626,3 +690,235 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
         activation_contract=NVFP4_T2, tp_size=tp_size, tp_rank=0)
     assert t2[0] == priced[0]
     assert sum(t2) == weight_storage == actual - 4 * (2 + 3 * experts)
+
+
+def test_a_manifest_priced_per_expert_table_is_repriced_from_its_wires(exported):
+    """A manifest written before tessera#2560 charged one table per expert and
+    projection.  ``reprice_routed_tables`` reads the written wires and gives
+    back exactly what the exporter writes now, routed module, totals and
+    every rank; a current manifest is its own fixed point."""
+    import copy
+
+    manifest, wires, _tensors = exported
+    record = manifest["modules"][STACK]
+    library = record["native_library"]
+    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+    table = (1 << WINDOW_BITS) * (1 if routed_fused.library_mma8(library) else 2)
+    held = 1                                      # every unit of this export serves one table
+    stale = copy.deepcopy(manifest)
+    extra = (len(record["roles"]) - held) * table
+    stale["modules"][STACK]["resident_bytes_resident_mode"] += extra
+    stale["totals"]["resident_mode_bytes"] += extra
+    stale["totals"]["by_family"][record["family"]]["resident_mode_bytes"] += extra
+    for row in stale["totals"]["per_rank"]["ranks"]:
+        row["items"]["routed_moe_resident_mode_bytes"] += extra
+        row["total_bytes"] += extra
+    assert stale != manifest
+    assert export.reprice_routed_tables(stale, wires.__getitem__) == manifest
+
+
+def test_the_repricer_reads_each_role_as_the_serving_reader_does(exported):
+    """A wire that is not the manifest's role (gate's container under up's
+    name) is refused by the serving reader's own member check, and a routed
+    module with no roles has nothing to price: both refuse by name."""
+    import copy
+
+    manifest, wires, _tensors = exported
+    swapped = lambda name: wires[name.replace("up_proj", "gate_proj")]   # noqa: E731
+    with pytest.raises(ValueError, match=r"holds roles \[\('gate_proj'.*declares \[\('up_proj'"):
+        export.reprice_routed_tables(manifest, swapped)
+    empty = copy.deepcopy(manifest)
+    empty["modules"][STACK]["roles"] = []
+    with pytest.raises(ValueError, match="no roles has no wires to price"):
+        export.reprice_routed_tables(empty, wires.__getitem__)
+
+
+def _stale(manifest, extra):
+    """``manifest`` as written before tessera#2560: ``extra`` more routed bytes."""
+    import copy
+
+    stale = copy.deepcopy(manifest)
+    record = stale["modules"][STACK]
+    record["resident_bytes_resident_mode"] += extra
+    stale["totals"]["resident_mode_bytes"] += extra
+    stale["totals"]["by_family"][record["family"]]["resident_mode_bytes"] += extra
+    for row in stale["totals"]["per_rank"]["ranks"]:
+        row["items"]["routed_moe_resident_mode_bytes"] += extra
+        row["total_bytes"] += extra
+    pricing = stale.get("shared_candidate_resident_pricing")
+    if pricing is not None:
+        pricing["private_resident_bytes"][STACK] += extra
+        pricing["resident_bytes"] += extra
+    return stale
+
+
+def test_the_repricer_prices_by_the_declared_platform_and_moves_shared_candidate_prices(exported):
+    """A manifest declaring an RDNA target is refused by name (its routed
+    stacks are the RDNA accountant's), and a repriced module's private price
+    in ``shared_candidate_resident_pricing`` moves with it, so the block's
+    private plus shared composition still adds up."""
+    import copy
+
+    from tessera import shared_candidate as sc
+
+    manifest, wires, _tensors = exported
+    rdna = dict(manifest, target_platform="gfx1201")
+    with pytest.raises(ValueError, match="target_platform 'gfx1201' prices routed stacks with the gfx1201"):
+        export.reprice_routed_tables(rdna, wires.__getitem__)
+    components = [{"name": name, "shape": [4 if i == 0 else 2, 8], "dtype": "int64", "layout": "contiguous",
+                   "bytes": (4 if i == 0 else 2) * 8 * 8} for i, name in enumerate(sc.COMPONENT_NAMES)]
+    private = manifest["modules"][STACK]["resident_bytes_resident_mode"]
+    priced = copy.deepcopy(manifest)
+    priced["shared_candidate_resident_pricing"] = sc.validate_pricing({
+        "schema": sc.PRICING_SCHEMA, "scope": "per_process_rank_device",
+        "private_resident_bytes": {STACK: private},
+        "groups": [{"group_id": "a" * 64, "members": [STACK], "components": components}],
+        "resident_bytes": private + sum(c["bytes"] for c in components)})
+    assert export.reprice_routed_tables(priced, wires.__getitem__) == priced
+    assert export.reprice_routed_tables(_stale(priced, 12345), wires.__getitem__) == priced
+    missing = copy.deepcopy(priced)
+    missing["shared_candidate_resident_pricing"] = sc.validate_pricing({
+        "schema": sc.PRICING_SCHEMA, "scope": "per_process_rank_device",
+        "private_resident_bytes": {"other.module": private},
+        "groups": [{"group_id": "a" * 64, "members": ["other.module"], "components": components}],
+        "resident_bytes": private + sum(c["bytes"] for c in components)})
+    with pytest.raises(ValueError, match="shared_candidate_resident_pricing.*missing"):
+        export.reprice_routed_tables(missing, wires.__getitem__)
+
+
+def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
+    """A same-shape wire from another grid/family (E2M1x2 under an FP8 role)
+    and a role stamped with the wrong cut group are refused by name."""
+    import copy
+
+    from tessera.alphabet import E2M1_GRID, tuple_grid
+    from tessera.export import encode_linear_planes
+    from tessera.fused import pack_fused
+    from tessera.manifest import BodyKind, ScalePlaneKind
+
+    manifest, wires, tensors = exported
+    record = manifest["modules"][STACK]
+    gate_role = next(r for r in record["roles"] if r["role"] == "gate_proj")
+    e2m1_exported, _, _ = encode_linear_planes(
+        tensors[gate_role["tensor"]].float().contiguous(), grid=tuple_grid(E2M1_GRID, 2),
+        q256=896, body=BodyKind.WINDOW, scale_plane=ScalePlaneKind.LUT, window_bits=WINDOW_BITS,
+        scale_refit=0, verify=False)
+    e2m1_blob = pack_fused([(gate_role["role"], e2m1_exported.rows, e2m1_exported.blob)])
+    wrong_wire = dict(wires)
+    wrong_wire[gate_role["wire"]] = e2m1_blob
+    with pytest.raises(ValueError, match="E2M1x2"):
+        export.reprice_routed_tables(manifest, wrong_wire.__getitem__)
+    wrong_group = copy.deepcopy(manifest)
+    next(r for r in wrong_group["modules"][STACK]["roles"] if r["role"] == "gate_proj")["group"] = "w2"
+    with pytest.raises(ValueError, match="belongs to group 'w13', not 'w2'"):
+        export.reprice_routed_tables(wrong_group, wires.__getitem__)
+    short_stride = copy.deepcopy(manifest)
+    short_stride["modules"][STACK]["wire_stride"]["w13"] = len(wires[gate_role["wire"]]) - 1
+    with pytest.raises(ValueError, match="wire_stride"):
+        export.reprice_routed_tables(short_stride, wires.__getitem__)
+    mismatched_schedule = copy.deepcopy(manifest)
+    mismatched_schedule["modules"][STACK]["expert_classes"][0]["q256"]["w13"] = [768, 1024]
+    schedule_wires = dict(wires)
+    for role in mismatched_schedule["modules"][STACK]["roles"]:
+        if role["role"] == "gate_proj":
+            role["q256"] = 768
+            exp_768, _, _ = encode_linear_planes(
+                tensors[role["tensor"]].float().contiguous(), grid=export.grid_for("E4M3"),
+                q256=768, body=BodyKind.WINDOW, scale_plane=ScalePlaneKind.CHANNEL, window_bits=WINDOW_BITS,
+                scale_refit=0, verify=False)
+            schedule_wires[role["wire"]] = pack_fused([(role["role"], exp_768.rows, exp_768.blob)])
+    with pytest.raises(ValueError, match="unservable_gate_up_schedule"):
+        export.reprice_routed_tables(mismatched_schedule, schedule_wires.__getitem__)
+
+
+@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
+    ("BF16", 1024, "sm_121", "value", 2, 128, 128),
+    ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
+    ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
+    ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
+])
+@pytest.mark.parametrize("tables", ["shared", "distinct"])
+def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
+        tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
+    """Priced == written == served for all four CUDA routed libraries on real
+    exported wires, with both one shared table and heterogeneous per-expert
+    tables (gate/down shared [1, 2^14], up distinct [2, 2^14])."""
+    from tessera import kernel_wire, routed_fused_e2m1 as fp4
+    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.serving import nvfp4_moe_route
+    from tessera.unit_codec import served_table_sha256
+
+    experts = 2
+    monkeypatch.setattr(moe_write, "HIDDEN", hidden)
+    tensors = moe_write._checkpoint(experts=experts, inter=inter)
+    config = moe_write._config()
+    config["text_config"].update(hidden_size=hidden, moe_intermediate_size=inter, n_routed_experts=experts)
+    orig_encode = export.encode_linear_planes
+
+    def encode_with_tables(*args, **kwargs):
+        kw = dict(kwargs, scale_refit=0)
+        name = kw.get("name", "")
+        if tables == "distinct" and name.startswith(STACK + ".") and name.endswith(".up_proj.weight"):
+            expert_idx = int(name.split(".")[-3])
+            kw["window_seed"] = 101 + expert_idx
+        return orig_encode(*args, **kw)
+
+    monkeypatch.setattr(export, "encode_linear_planes", encode_with_tables)
+    monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
+    plan = {k: "PASSTHROUGH" for k in tensors
+            if k.endswith(".weight") and not k.startswith(STACK + ".")
+            and k not in ("lm_head.weight", "model.embed_tokens.weight", f"{moe_write.LAYER}.mlp.gate.weight")}
+    plan[STACK] = {"grid": grid, "q256": q256}
+    extra = ["--device", "cpu", "--fit-tp-size", "1", "--allow-unserveable", "--target-platform", target]
+    if grid == "E2M1x2":
+        scales_path = tmp_path / "scales.safetensors"
+        scales = {f"{STACK}.{e}.{p}.input_global_scale": torch.tensor(2.0, dtype=torch.float32)
+                  for e in range(experts) for p in ("gate_proj", "up_proj", "down_proj")}
+        safetensors_torch.save_file(scales, str(scales_path))
+        extra.extend(["--input-scales", str(scales_path)])
+    out = moe_write._export(tmp_path, monkeypatch, tensors, plan, *extra, config=config)
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    record = manifest["modules"][STACK]
+    with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
+        wires = {key: handle.get_tensor(key).numpy().tobytes()
+                 for key in handle.keys() if key.startswith(STACK) and key.endswith(".wire")}
+    parsed = {(role["group"], role["role"], role["storage_expert"]): parse_compact_expert(
+                  wires[role["wire"]], device="cpu")[0]
+              for role in record["roles"]}
+    digests = {served_table_sha256(wire.metadata) for wire in parsed.values()}
+    assert len(digests) == (1 if tables == "shared" else 3)
+
+    monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+    if library == "e2m1":
+        axes = {group: WindowUnitAxis(experts, roles, family="e2m1")
+                for group, roles in MOE_GROUP_PROJECTIONS.items()}
+        for (group, part, expert), wire in parsed.items():
+            axes[group].put(part, expert, prepare_window_lut_compact(wire, device="cpu"))
+        bundles = nvfp4_moe_route._window_bundles(axes, experts, record["expert_classes"])
+        monkeypatch.setattr(fp4, "fused_routed_e2m1_supported", lambda *_args: None)
+        monkeypatch.setattr(fp4, "_ext", lambda: None)
+        owner = fp4.FusedRoutedE2M1MoE.from_bundles(bundles.gate, bundles.up, bundles.down, gs13=2.0, gs2=2.0)
+        held = (owner.gate.codes_all, owner.up.codes_all, owner.down.codes_all)
+        actual = _distinct_storage_bytes([tensor for _name, tensor in owner.named_tensors()])
+        assert actual == owner.resident_bytes()
+    else:
+        lane = FAMILY_OF[record["family"]]
+        assert record["native_library"] == library
+        monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "f16" if library == "e4m3" else "e4m3")
+        units = {key: prepare_window_compact(wire, device="cpu", plan=kg.Plan()) for key, wire in parsed.items()}
+        packed = _prepared_stack(lane, units, experts, record["expert_classes"])
+        adapter = packed.adapter()
+        assert adapter.library == library
+        held = (adapter.table_gate, adapter.table_up, adapter.table_down)
+        inverse = torch.tensor(inverse_expert_ids(record["expert_ids"]), dtype=torch.int32)
+        actual = _distinct_storage_bytes([tensor for _name, tensor in packed.native_owner().named_tensors()] + [inverse])
+    assert all(t.element_size() == element_bytes for t in held)
+    if tables == "shared":
+        assert tuple(int(t.shape[0]) for t in held) == (1, 1, 1)
+        assert held[0] is held[1] is held[2]
+    else:
+        assert tuple(int(t.shape[0]) for t in held) == (1, 2, 1)
+        assert held[0] is held[2] and held[1] is not held[0] and held[1].data_ptr() != held[0].data_ptr()
+    assert record["resident_bytes_resident_mode"] == actual
+    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest

@@ -453,8 +453,8 @@ def _native_launch_source(text, enabled, fp8, mma8):
     slot_start = text.index('void check_slot(')
     slot_end = _function_end(text, text.index('{', slot_start))
     entry_start = text.index('const PairKey schedule_pair =')
-    entry_end = text.index('check_slot((int)mode, slot_words, x, (int)bm, paired);', entry_start)
-    entry_end += len('check_slot((int)mode, slot_words, x, (int)bm, paired);')
+    entry_call = 'check_slot((int)mode, slot_words, x, (int)bm, paired);'
+    entry_end = text.index(entry_call, entry_start) + len(entry_call)
     cases = '\n'.join(
         f'case {i}: run_case<{",".join(str(int(v)) for v in geometry)}>(K,rows,slot_words); break;'
         for i, geometry in enumerate(LAUNCH_CASES))
@@ -744,7 +744,7 @@ def _compiled_metadata(paired):
         RATE_MIN=1, ROUTED_RATE_MAX=8, RATE_MAX=8, SLOT_WORDS_MAX=16,
         BDESC_INTS=12, WINDOW_BITS=14, FAMILY_FP8=True, FAMILY_MMA8=True,
         PAIRED_K32_BUILD=paired, WORD_STAGES=3, WORD_STAGES_MIN=2,
-        STAGES=2, MAX_ROLES=8, SMEM_FIXED_GATE_UP=47312, SMEM_FIXED_DOWN=30736,
+        STAGES=2, MAX_ROLES=8, SMEM_FIXED_GATE_UP=47312, SMEM_FIXED_DOWN=30736, SHARED_TABLE_LAYOUT=1,
         BM_WIDE=128, BM_T2=32, A_REGION_BYTES_WIDE=8192, HAS_WIDE_GATE_UP=True,
         HAS_WIDE_DOWN=True, GATE_UP_RATE_MAX=8, MMA8_GATE_UP_B_PREFETCH=False,
         MMA8_A_RING=0)

@@ -58,6 +58,8 @@ from .routed_fused import (
     RATE_MIN,
     SLOT_WORDS_MAX,
     TABLE_ENTRIES,
+    require_shared_table_layout,
+    shared_tables,
     WINDOW_BITS,
     BM,
     _cflags,
@@ -119,12 +121,15 @@ DENSE_ROWS = 32
 SMEM_FIXED = {0: 62_160, 1: 62_160, 2: 45_712}
 
 
-def smem_bytes(mode: int, slot_words: int) -> int:
+def smem_bytes(mode: int, slot_words: int, *, shared: bool = False) -> int:
     """Dynamic shared memory the launch of ``mode`` needs at
     ``slot_words``-word slots (``fp4::smem_bytes``): three word stages of
-    ``2 * 4`` 16-column groups, ``16 * (slot_words + 4) + 8`` words each."""
+    ``2 * 4`` 16-column groups, ``16 * (slot_words + 4) + 8`` words each.
+    ``shared``: gate and up read one code table, so the 16 KB second table
+    is omitted (tessera#2560)."""
     group_ints = 16 * (int(slot_words) + 4) + 8
-    return SMEM_FIXED[int(mode)] + WORD_STAGES * 2 * (BK // 16) * group_ints * 4
+    second = TABLE_ENTRIES if shared and int(mode) != 2 else 0
+    return SMEM_FIXED[int(mode)] + WORD_STAGES * 2 * (BK // 16) * group_ints * 4 - second
 
 
 def dense_split_max(cols: int) -> int:
@@ -153,6 +158,7 @@ def activation_prefetch() -> int:
 
 def _check_library(lib, prefetch: int) -> None:
     """The producer owner's single ABI rule."""
+    require_shared_table_layout(lib, MODULE_NAME)
     for name, want in (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
                        ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
                        ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
@@ -285,7 +291,9 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
             return why
         if b.device != down.device:
             return f"{name} lives on {b.device}, down on {down.device}"
-        for field, shape, dtype in (("codes_all", (e, TABLE_ENTRIES), torch.uint8),
+        # One code table every expert reads (tessera#2560), or one per expert.
+        tables = 1 if b.codes_all is not None and b.codes_all.shape[:1] == (1,) else e
+        for field, shape, dtype in (("codes_all", (tables, TABLE_ENTRIES), torch.uint8),
                                     ("scale_plane_all", (e, b.rows * (b.cols // 16) // 2), torch.uint8),
                                     ("scale_lut_all", (e, 16), torch.uint8),
                                     ("global_all", (e,), torch.float32)):
@@ -397,6 +405,10 @@ class FusedRoutedE2M1MoE:
         if activation != "silu":
             raise GrammarError(f"activation {activation!r} is not served; the fused lane computes silu")
         _ext()
+        # Hold equal code tables once (tessera#2560): the kernel reads a
+        # [1, 16384] table once per CTA and one table for gate and up.
+        gate, up, down = (dataclasses.replace(b, codes_all=c) for b, c in zip(
+            (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)], int(down.experts))))
         device = down.device
         if two_term_act:
             for field, value in (("gs13", gs13), ("gs2", gs2)):

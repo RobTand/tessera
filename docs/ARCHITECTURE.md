@@ -679,6 +679,7 @@ Native dense and routed layouts use the `serving_parts` byte accountant with `ba
 The planner reads an optional `backend` from each native allocation's `storage` object.
 The byte accountant accepts exact `'cuda'` or a supported RDNA platform token from `rdna_regdirect_launch.RDNA_REGDIRECT_PLATFORMS` (`'gfx1151'`, `'gfx1201'`), while CUDA-only fused-table helpers (`routed_window_unit_resident_bytes`, `routed_fused_table_bytes`, `routed_fused_unit_bytes`, `routed_window_part_resident_bytes`, `lut_stack_resident_bytes`, `fragment_geometry`) stay CUDA-only. The planner reports invalid values at the allocation's `storage.backend` field. RDNA allocations require `tile_rows == resident_pricing.RDNA_TILE_ROWS` (`64`), 16-aligned group-constant column rates in `1..8`, and `window_bits == NATIVE_WINDOW_BITS` (`14`), pricing exact Wave32 register-direct bytes (`resident_pricing.rdna_regdirect_stack_bytes` / `rdna_dense_resident_bytes` / `rdna_routed_stack_resident_bytes`, including the `rows * 4` FP32 `row_scale`/`scale_b` buffer for dense BF16/FP8, `0` retained static input scale tensor for RDNA NVFP4, and `4 * experts` `_expert_inverse` for routed BF16/FP8). For `residency_plan` `routed_window` allocations on RDNA, optional `projection_group` (`'down'` default, or `'gate_up'`) sets `P=1` or `P=2`, and `shape[-2]` is always the per-projection row count (`inter` for `gate_up`, not vLLM's stacked `2 * inter`). Dense one-term BF16/FP8 modules on RDNA whose column rates fail K=16 group eligibility fall back to `LANE_TRITON` at load and are priced by `serving_parts.dense_resident_bytes_resident_mode` under the `TILE_ROWS=512` window-GEMM layout so `priced(platform) == served(platform)` holds on both RDNA lanes.
 A routed projection declares its native `table_dtype` and includes composed tables, run pairs and block descriptors.
+The planner charges one table per expert and projection. That is an upper bound: the exporter and the runtime hold equal tables once (tessera#2560).
 Raw grid, permutation and offset planes have no retained native charge.
 Stack inverse maps and class counters use separate inventory allocations, once per stack.
 The byte accountant reads scalar entry widths and needs no tensor runtime.
@@ -6543,6 +6544,17 @@ capture re-derived over those figures closes; per-module pricing of the
 shared tables is exact for one NVFP4 unit per trellis). A routed FP8/BF16
 stack uses the required native class route. The exporter prices each unit from its verified manifest geometry and rates.
 Retained storage consists of words, weight scales, init, selected composed tables, run pairs and block descriptors.
+The stack holds each composed table once (tessera#2560). `routed_fused.routed_table_plan` is the rule:
+a projection whose experts serve one table holds a `[1, 16384]` row, any other holds `[E, 16384]`,
+and a projection whose held table equals an earlier one's reads that tensor.
+`routed_fused.shared_tables` applies it at load to the bitwise integer views of the composed tables.
+The exporter applies it to each unit's `table_sha256`, the digest of the bytes that unit serves
+(`unit_codec.served_table_row`: bf16 values, or the E4M3 bytes `native[codes]`).
+`resident_pricing.lut_stack_resident_bytes` takes the rule as its `table_plan` argument, so the pricing module stays a leaf.
+The kernel loads a `[1, 16384]` table once per CTA, and gate and up that read one tensor hold one shared-memory table.
+The E2M1 stack holds its code tables by the same rule: `FusedRoutedE2M1MoE.from_bundles` passes the bundles' `codes_all` through `shared_tables`.
+Its unit price (`routed_window_unit_resident_bytes`) no longer includes the 16 KiB code table;
+`resident_pricing.held_table_bytes` charges the held code tables once per stack, as it does the LUT tables.
 The inverse map costs 4 bytes per expert. Class counters cost 8 bytes per class.
 Raw runs, permutations, offsets and grid planes belong to preparation and have no retained native owner.
 The TP1 total and `totals.per_rank` use the same accountant on each actual rank cut.
@@ -8144,6 +8156,24 @@ ring ahead of the word ring, and
 `smem_bytes(mode, slot) = SMEM_FIXED[mode] + WORD_STAGES * 2 * BK * slot * 4`
 is the dynamic shared memory the launch requests (91,600 B fixed for the
 two-table gate/up modes, 58,640 B for down and dense; `SLOT_WORDS_MAX` 16).
+
+**Shared tables (tessera#2560).** The gate/up launch keeps the gate table at
+offset 0 and the up table after the word stages. The up table's offset is a
+constant of each instantiation. When the host passes one tensor as both
+`table0` and `table1` (same `data_ptr` and shape), the launch omits the up
+table: `launch_smem_bytes(..., shared=True)` is 32,768 B less on the 16-bit
+libraries and 16,384 B less on the E4M3 instruction. The E2M1 library does
+the same with its 16 KiB code tables (`fp4::smem_bytes(mode, slot, shared)`).
+Each launcher opts its specialization in at the two-table size, because the attribute is set once per device and a shared launch can come first.
+Every library publishes `SHARED_TABLE_LAYOUT = 1`, and both loaders refuse a library without it.
+Each table reloads only on its own expert stride, so a shared gate table stays loaded while a per-expert up table reloads.
+The word stages keep the two-table size, so sharing does not change the
+pipeline depth, `SMEM_FIXED` or the admitted rates. A table can be `[1,
+16384]`: every expert reads row 0 (expert stride 0), and a CTA loads it on its
+first item only. A `[E, 16384]` table loads again at each expert change, as
+before. The host derives both facts from the tensors, so the bindings and the
+custom op take the same arguments. `tests/test_routed_shared_tables.py`
+compiles the kernel's layout code on the host and pins the Python mirror to it.
 The two extra words at an odd rate are the copy path: a column's words
 start 16-byte
 aligned and a 64-row half at rate r is 8r bytes, so an odd rate's half is
