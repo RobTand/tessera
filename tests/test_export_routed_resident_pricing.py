@@ -776,3 +776,39 @@ def test_the_repricer_prices_by_the_declared_platform_and_moves_shared_candidate
         "resident_bytes": private + sum(c["bytes"] for c in components)})
     assert export.reprice_routed_tables(priced, wires.__getitem__) == priced
     assert export.reprice_routed_tables(_stale(priced, 12345), wires.__getitem__) == priced
+    missing = copy.deepcopy(priced)
+    missing["shared_candidate_resident_pricing"] = sc.validate_pricing({
+        "schema": sc.PRICING_SCHEMA, "scope": "per_process_rank_device",
+        "private_resident_bytes": {"other.module": private},
+        "groups": [{"group_id": "a" * 64, "members": ["other.module"], "components": components}],
+        "resident_bytes": private + sum(c["bytes"] for c in components)})
+    with pytest.raises(ValueError, match="shared_candidate_resident_pricing.*missing"):
+        export.reprice_routed_tables(missing, wires.__getitem__)
+
+
+def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
+    """A same-shape wire from another grid/family (E2M1x2 under an FP8 role)
+    and a role stamped with the wrong cut group are refused by name."""
+    import copy
+
+    from tessera.alphabet import E2M1_GRID, tuple_grid
+    from tessera.export import encode_linear_planes
+    from tessera.fused import pack_fused
+    from tessera.manifest import BodyKind, ScalePlaneKind
+
+    manifest, wires, tensors = exported
+    record = manifest["modules"][STACK]
+    gate_role = next(r for r in record["roles"] if r["role"] == "gate_proj")
+    e2m1_exported, _, _ = encode_linear_planes(
+        tensors[gate_role["tensor"]].float().contiguous(), grid=tuple_grid(E2M1_GRID, 2),
+        q256=896, body=BodyKind.WINDOW, scale_plane=ScalePlaneKind.LUT, window_bits=WINDOW_BITS,
+        scale_refit=0, verify=False)
+    e2m1_blob = pack_fused([(gate_role["role"], e2m1_exported.rows, e2m1_exported.blob)])
+    wrong_wire = dict(wires)
+    wrong_wire[gate_role["wire"]] = e2m1_blob
+    with pytest.raises(ValueError, match="E2M1x2"):
+        export.reprice_routed_tables(manifest, wrong_wire.__getitem__)
+    wrong_group = copy.deepcopy(manifest)
+    next(r for r in wrong_group["modules"][STACK]["roles"] if r["role"] == "gate_proj")["group"] = "w2"
+    with pytest.raises(ValueError, match="belongs to group 'w13', not 'w2'"):
+        export.reprice_routed_tables(wrong_group, wires.__getitem__)

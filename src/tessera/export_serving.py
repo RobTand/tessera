@@ -1752,8 +1752,9 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     read table digests.  It does not write the file: a bound manifest's
     identity is its bytes, so the caller decides.
     """
+    from tessera.expert_classes import normalize_expert_classes
     from tessera.resident_pricing import routed_table_keys
-    from tessera.serving.scheme import _declared_members
+    from tessera.serving.scheme import _parse_compact_container
 
     target = manifest.get("target_platform")
     backend = _pricing_backend(target)
@@ -1767,16 +1768,50 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
             continue
         if not record["roles"]:
             raise ValueError(f"{name}: a routed module with no roles has no wires to price")
+        grid = grid_for(record["grid"])
+        if family_for(grid) != record["family"]:
+            raise ValueError(f"{name}: manifest grid {record['grid']!r} belongs to family "
+                             f"{family_for(grid)!r}, not {record['family']!r}")
+        classes = normalize_expert_classes(record["expert_classes"], record["experts"])
+        class_of = {e: cls for cls in classes for e in range(cls["start"], cls["end"])}
         layouts = []
         for role in record["roles"]:
-            # The serving reader's check: the container holds exactly this role at its rows.
-            (member,) = _declared_members(read_wire(role["wire"]), {"roles": [(role["role"], role["rows"])]},
-                                          f"{name} {role['wire']}")
-            meta = parse_unit_metadata(member.blob)
-            if int(meta.columns) != role["cols"]:
-                raise ValueError(f"{name} {role['wire']}: the wire has {int(meta.columns)} columns, "
-                                 f"the manifest's role {role['cols']}")
-            layouts.append({"expert": role["storage_expert"], "group": role["group"], "projection": role["role"],
+            projection, group = role["role"], role["group"]
+            expected_group = next((g for g, ps in MOE_GROUP_PROJECTIONS.items() if projection in ps), None)
+            if expected_group is None or group != expected_group:
+                raise ValueError(f"{name} {role['wire']}: role {projection!r} belongs to group "
+                                 f"{expected_group!r}, not {group!r}")
+            if role.get("family", record["family"]) != record["family"] or role.get("grid", record["grid"]) != record["grid"]:
+                raise ValueError(f"{name} {role['wire']}: role family/grid disagrees with manifest module "
+                                 f"({record['family']}, {record['grid']})")
+            if "hidden_size" in record and "intermediate_size" in record:
+                want_shape = ((int(record["intermediate_size"]), int(record["hidden_size"])) if group == "w13"
+                              else (int(record["hidden_size"]), int(record["intermediate_size"])))
+                if (int(role["rows"]), int(role["cols"])) != want_shape:
+                    raise ValueError(f"{name} {role['wire']}: role shape {(int(role['rows']), int(role['cols']))} "
+                                     f"disagrees with manifest {group} geometry {want_shape}")
+            storage_expert = role["storage_expert"]
+            if type(storage_expert) is not int or not 0 <= storage_expert < record["experts"]:
+                raise ValueError(f"{name} {role['wire']}: storage_expert {storage_expert!r} is outside "
+                                 f"0..{record['experts'] - 1}")
+            expected_q256 = int(class_of[storage_expert]["q256"][group][MOE_GROUP_PROJECTIONS[group].index(projection)])
+            if int(role["q256"]) != expected_q256:
+                raise ValueError(f"{name} {role['wire']}: role q256={role['q256']} disagrees with "
+                                 f"expert_classes q256={expected_q256}")
+            recipe = served_recipe(grid, int(role["q256"]), STRUCTURE_ROUTED_MOE)
+            declared_role = {
+                "family": record["family"], "grid": record["grid"],
+                "body": recipe.body.name, "plane": recipe.scale_plane.name,
+                "columns": int(role["cols"]), "roles": [(projection, int(role["rows"]))],
+                "role_q256": [int(role["q256"])],
+            }
+            # The serving reader's full check: framing, role name, rows, columns, grid, body, plane, rung, span.
+            ((_, wire),) = _parse_compact_container(
+                read_wire(role["wire"]), declared_role, f"{name} {role['wire']}", device="cpu")
+            meta = wire.metadata
+            if meta.has_diagonals or meta.rotation or meta.release_positions:
+                raise ValueError(f"{name} {role['wire']}: routed WINDOW wires cannot carry post-decode transforms")
+            layouts.append({"expert": storage_expert, "group": group, "projection": projection,
                             "rows": int(meta.rows), "cols": int(meta.columns),
                             "rates": tuple(int(r) for r in meta.rates),
                             "window_bits": int(meta.manifest.window_bits), "table_sha256": served_table_sha256(meta)})
@@ -1801,10 +1836,13 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     if pricing is not None:
         from tessera.shared_candidate import validate_pricing
 
+        validate_pricing(pricing)
+        missing = sorted(name for name in moved if name not in pricing["private_resident_bytes"])
+        if missing:
+            raise ValueError(f"shared_candidate_resident_pricing is missing repriced routed module(s) {missing}")
         for name, delta in moved.items():
-            if name in pricing["private_resident_bytes"]:
-                pricing["private_resident_bytes"][name] += delta
-                pricing["resident_bytes"] += delta
+            pricing["private_resident_bytes"][name] += delta
+            pricing["resident_bytes"] += delta
         validate_pricing(pricing)
     return out
 
