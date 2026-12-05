@@ -119,12 +119,15 @@ DENSE_ROWS = 32
 SMEM_FIXED = {0: 62_160, 1: 62_160, 2: 45_712}
 
 
-def smem_bytes(mode: int, slot_words: int) -> int:
+def smem_bytes(mode: int, slot_words: int, *, shared: bool = False) -> int:
     """Dynamic shared memory the launch of ``mode`` needs at
     ``slot_words``-word slots (``fp4::smem_bytes``): three word stages of
-    ``2 * 4`` 16-column groups, ``16 * (slot_words + 4) + 8`` words each."""
+    ``2 * 4`` 16-column groups, ``16 * (slot_words + 4) + 8`` words each.
+    ``shared``: gate and up read one code table, so the 16 KB second table
+    is omitted (tessera#2560)."""
     group_ints = 16 * (int(slot_words) + 4) + 8
-    return SMEM_FIXED[int(mode)] + WORD_STAGES * 2 * (BK // 16) * group_ints * 4
+    second = TABLE_ENTRIES if shared and int(mode) != 2 else 0
+    return SMEM_FIXED[int(mode)] + WORD_STAGES * 2 * (BK // 16) * group_ints * 4 - second
 
 
 def dense_split_max(cols: int) -> int:

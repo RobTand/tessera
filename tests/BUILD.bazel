@@ -3322,6 +3322,7 @@ ts_py_library(
         "test_routed_pair_profile_exit.py",
         "test_routed_pair_reference.py",
         "test_routed_paired_k32.py",
+        "test_routed_shared_tables.py",
         "test_routed_terminal_barrier.py",
         "test_routed_terminal_cuda.py",
         "test_routed_window_classes.py",
@@ -12303,6 +12304,7 @@ ts_py_library(
         "test_routed_pair_profile_exit.py",
         "test_routed_pair_reference.py",
         "test_routed_paired_k32.py",
+        "test_routed_shared_tables.py",
         "test_routed_terminal_barrier.py",
         "test_routed_terminal_cuda.py",
         "test_routed_window_classes.py",
@@ -22158,6 +22160,45 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:errors",
         "//src/tessera:routed_fused",
+    ],
+)
+
+ts_py_test(
+    name = "test_routed_shared_tables",
+    path = "tests/test_routed_shared_tables.py",
+    library = ":test_routed_shared_tables_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_routed_shared_tables.bytes",
+    path = "tests/test_routed_shared_tables.py",
+    library = ":test_routed_shared_tables_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_routed_shared_tables_lib",
+    srcs = [
+        "test_routed_shared_tables.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:routed_fused",
+        "//src/tessera:routed_fused_e2m1",
     ],
 )
 

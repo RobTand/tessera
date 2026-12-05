@@ -8054,6 +8054,21 @@ ring ahead of the word ring, and
 `smem_bytes(mode, slot) = SMEM_FIXED[mode] + WORD_STAGES * 2 * BK * slot * 4`
 is the dynamic shared memory the launch requests (91,600 B fixed for the
 two-table gate/up modes, 58,640 B for down and dense; `SLOT_WORDS_MAX` 16).
+
+**Shared tables (tessera#2560).** The gate/up launch keeps the gate table at
+offset 0 and the up table after the word stages. The up table's offset is a
+constant of each instantiation. When the host passes one tensor as both
+`table0` and `table1` (same `data_ptr` and shape), the launch omits the up
+table: `launch_smem_bytes(..., shared=True)` is 32,768 B less on the 16-bit
+libraries and 16,384 B less on the E4M3 instruction. The E2M1 library does
+the same with its 16 KiB code tables (`fp4::smem_bytes(mode, slot, shared)`).
+The word stages keep the two-table size, so sharing does not change the
+pipeline depth, `SMEM_FIXED` or the admitted rates. A table can be `[1,
+16384]`: every expert reads row 0 (expert stride 0), and a CTA loads it on its
+first item only. A `[E, 16384]` table loads again at each expert change, as
+before. The host derives both facts from the tensors, so the bindings and the
+custom op take the same arguments. `tests/test_routed_shared_tables.py`
+compiles the kernel's layout code on the host and pins the Python mirror to it.
 The two extra words at an odd rate are the copy path: a column's words
 start 16-byte
 aligned and a 64-row half at rate r is 8r bytes, so an odd rate's half is

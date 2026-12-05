@@ -1130,15 +1130,15 @@ def test_shared_memory_opt_in_follows_the_device(tmp_path):
 int device = 0, calls[2] = {};
 namespace c10::cuda { int current_device() { return device; } int device_count() { return 2; } }
 using cudaStream_t = int;
-struct Params { int slot_words, rows_x, dense_sb_group; };
+struct Params { int slot_words, rows_x, dense_sb_group, gate_up_shared; };
 constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 0;
 template <auto...> void routed_fused_kernel() {}
 template <auto...> void routed_fused_fp4_kernel() {}
 int cudaFuncSetAttribute(void(*)(), int, int) { ++calls[device]; return 0; }
 #define C10_CUDA_CHECK(call) (void)(call)
 #define C10_CUDA_KERNEL_LAUNCH_CHECK()
-int launch_smem_bytes(int, int, int, bool) { return 65536; }
-int smem_bytes(int, int) { return 65536; }
+int launch_smem_bytes(int, int, int, bool, bool) { return 65536; }
+int smem_bytes(int, int, bool) { return 65536; }
 """ + ceil_blocks + "\n" + launchers + r"""
 int main() {
     for (int d : {0, 1, 0, 1}) {

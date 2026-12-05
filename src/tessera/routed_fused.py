@@ -370,9 +370,13 @@ def a_region_bytes(bm: int, *, mma8: bool = False) -> int:
     return tiles * int(bm) * BK * (1 if mma8 else 2)
 
 
-def launch_smem_bytes(mode: int, slot_words: int, *, mma8: bool = False, bm: int = BM, paired: bool = False) -> int:
+def launch_smem_bytes(mode: int, slot_words: int, *, mma8: bool = False, bm: int = BM, paired: bool = False,
+                      shared: bool = False) -> int:
     """The dynamic shared memory the launch takes at ``bm``-route
-    superblocks: :func:`smem_bytes` with the A region at ``bm`` rows."""
+    superblocks: :func:`smem_bytes` with the A region at ``bm`` rows.
+    ``shared``: the gate/up launch reads one table for both projections
+    (the same tensor twice, tessera#2560) and omits the second table."""
+    second = TABLE_ENTRIES * (1 if mma8 else 2) if shared and int(mode) != 2 else 0
     if paired:
         if not mma8 or mode not in (0, 2) or slot_words != 8 or bm != BM_WIDE:
             raise GrammarError("paired shared memory requires E4M3 MMA, mode0/2, R4 slot8, BMT128")
@@ -383,8 +387,8 @@ def launch_smem_bytes(mode: int, slot_words: int, *, mma8: bool = False, bm: int
         ring = DRING_STAGES * tables * BDESC_INTS * 4
         history = 2 * micros * 2 * BK * 4
         words = 2 * micros * 2 * BK * slot_words * 4
-        return fixed + ring + history + words
-    return smem_bytes(mode, slot_words, mma8=mma8) + a_region_bytes(bm, mma8=mma8) - a_region_bytes(BM, mma8=mma8)
+        return fixed + ring + history + words - second
+    return smem_bytes(mode, slot_words, mma8=mma8) + a_region_bytes(bm, mma8=mma8) - a_region_bytes(BM, mma8=mma8) - second
 
 
 def has_width(library: str, mode: int, bm: int) -> bool:
