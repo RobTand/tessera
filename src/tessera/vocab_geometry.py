@@ -1,15 +1,6 @@
 """Vocabulary ownership shared by export pricing and the embedding loader."""
+from .grammar import vocab_parallel_rows
 from .structure import VOCAB_OWNER
-
-
-def vocab_parallel_rows(rows: int, tp_size: int, *, padding: int = 64) -> int:
-    """Rows one rank holds of a vocab-parallel table: the runtime pads the
-    vocabulary to a multiple of ``padding`` before cutting it ``tp_size`` ways."""
-    rows, tp_size, padding = int(rows), int(tp_size), int(padding)
-    if rows <= 0 or tp_size <= 0 or padding <= 0:
-        raise ValueError("invalid vocab-parallel geometry")
-    padded = -(-rows // padding) * padding
-    return -(-padded // tp_size)
 
 
 def require_untied_embedding(ties, target):

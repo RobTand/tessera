@@ -86,6 +86,9 @@ def test_serving_parts_loads_by_file_path(tmp_path, monkeypatch):
         for module in (standalone, parts):
             installed.setattr(module, "__file__", str(tmp_path / "tessera" / "serving_parts.py"))
             assert module._installed_commit_id() == commit
+        (dist_info / "direct_url.json").write_text(
+            '{"vcs_info": {"vcs": "git", "commit_id": "first", "commit_id": "second"}}')
+        assert parts._installed_commit_id() is None
 
     assert {name for name in vars(parts) if not name.startswith("__")} <= vars(standalone).keys()
     for name in ("source_identity", "source_inventory", "partition_owner", "merge_serving_parts"):
@@ -166,6 +169,96 @@ def test_checked_union_writes_one_complete_checkpoint_without_reencoding(tmp_pat
     assert not (paths[0] / "config.json").exists()
     for rank, path in enumerate(paths):
         assert (out / f"part-{rank:05d}-model.safetensors").read_bytes() == (path / "model.safetensors").read_bytes()
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.mark.parametrize("field, value, sealed", [
+    pytest.param("plan_schema", "tessera.serving_plan.v2", False, id="unknown-schema"),
+    pytest.param("plan_schema", 1, False, id="non-string-schema"),
+    pytest.param("plan_schema", None, True, id="sealed-schema-mismatch"),
+    pytest.param("plan_sha256", "0" * 64, True, id="digest-mismatch"),
+])
+def test_part_refuses_changed_plan_metadata(tmp_path, merge, field, value, sealed):
+    source, paths = _fixture(tmp_path)
+    schema = "tessera.serving_plan.v1"
+    digest = hashlib.sha256(json.dumps({"schema": schema}).encode()).hexdigest()
+
+    def stamp(manifest):
+        manifest.update(plan_schema=schema, plan_sha256=digest)
+        options = manifest["export_partition"]["identity"]["options"]
+        options["plan_sha256"] = digest
+        if sealed:
+            options["plan_schema"] = schema
+
+    for path in paths:
+        _change(path, stamp)
+        parts.validate_serving_part(path, source)
+    parts.merge_serving_parts(paths, tmp_path / "control", source)
+    _change(paths[0], lambda manifest: manifest.update({field: value}))
+    out = tmp_path / "rejected"
+    with pytest.raises(ValueError, match=field):
+        if merge:
+            parts.merge_serving_parts(paths, out, source)
+        else:
+            parts.validate_serving_part(paths[0], source)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.mark.parametrize("explicit, field, value", [
+    pytest.param(True, "plan_sha256", False, id="explicit-false-digest"),
+    pytest.param(True, "plan_sha256", None, id="explicit-null-digest"),
+    pytest.param(False, "plan_schema", "tessera.serving_plan.v1", id="no-plan-schema"),
+    pytest.param(False, "plan_sha256", "0" * 64, id="no-plan-digest"),
+])
+def test_part_refuses_invalid_plan_provenance(tmp_path, merge, explicit, field, value):
+    source, paths = _fixture(tmp_path)
+
+    def legacy(manifest):
+        options = manifest["export_partition"]["identity"]["options"]
+        if not explicit:
+            options["plan"] = None
+            if field == "plan_sha256":
+                manifest["plan_schema"] = options["plan_schema"] = None
+
+    def tamper(manifest):
+        manifest[field] = value
+        if field == "plan_sha256":
+            manifest["export_partition"]["identity"]["options"][field] = value
+
+    for path in paths:
+        _change(path, legacy)
+        parts.validate_serving_part(path, source)
+    parts.merge_serving_parts(paths, tmp_path / "control", source)
+    for path in paths:
+        _change(path, tamper)
+    out = tmp_path / "rejected"
+    with pytest.raises(ValueError, match=field):
+        if merge:
+            parts.merge_serving_parts(paths, out, source)
+        else:
+            parts.validate_serving_part(paths[0], source)
+    assert not out.exists()
+
+
+def test_merge_refuses_legacy_parts_with_different_plan_schemas(tmp_path):
+    source, paths = _fixture(tmp_path)
+    schema = "tessera.serving_plan.v1"
+    digest = hashlib.sha256(json.dumps({"schema": schema}).encode()).hexdigest()
+
+    def stamp(manifest):
+        manifest.update(plan_schema=schema, plan_sha256=digest)
+        manifest["export_partition"]["identity"]["options"]["plan_sha256"] = digest
+
+    for path in paths:
+        _change(path, stamp)
+    parts.merge_serving_parts(paths, tmp_path / "control", source)
+    _change(paths[1], lambda manifest: manifest.pop("plan_schema"))
+    parts.validate_serving_part(paths[1], source)
+    out = tmp_path / "rejected"
+    with pytest.raises(ValueError, match="plan_schema"):
+        parts.merge_serving_parts(paths, out, source)
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("mode", [0o600, 0o400, 0o640])
@@ -321,7 +414,8 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     (source / "config.json").write_text(json.dumps({"architectures": ["Glm5NextForConditionalGeneration"],
         "text_config": {"hidden_size": 128, "moe_intermediate_size": 128, "n_routed_experts": 1}}))
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps({stack: {"grid": "E4M3", "q256": 896} for stack in stacks}))
+    schema = "tessera.serving_plan.v1"
+    plan.write_text(json.dumps({"schema": schema, **{stack: {"grid": "E4M3", "q256": 896} for stack in stacks}}))
     monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
     common = ["--target-platform", "sm_86", "--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--plan-json", str(plan)]
     encode = import_module("tessera.encode")
@@ -354,6 +448,7 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     merged = tmp_path / "merged"
     manifest = parts.merge_serving_parts(paths, merged, source)
     assert manifest["target_platform"] == "sm_86"
+    assert manifest["export_identity"]["options"]["plan_schema"] == manifest["plan_schema"] == schema
     assert manifest["export_identity"]["options"]["native_libraries"] == dict.fromkeys(stacks, "e4m3")
     whole = tmp_path / "whole"
     monkeypatch.setattr("sys.argv", ["export", str(source), str(whole), *common])
@@ -548,7 +643,7 @@ def _moe_plan_parts(tmp_path, encoded=None, count=2, input_scales=False):
         (path / "tessera_part_config.json").write_text(json.dumps({"architectures": ["Example"],
             "quantization_config": {"quant_method": "tessera", "format": "mixed-precision",
                                     "config_groups": groups, "ignore": ignore}}))
-        manifest = {"modules": modules, "totals": {"passthrough_bytes": 0 if modules else 6},
+        manifest = {"modules": modules, "requires_lanes": [], "totals": {"passthrough_bytes": 0 if modules else 6},
                     "routed_moe": {"quantized_stacks": list(modules), "modules": ignore,
                         "packed_source_tensors": 0, "unpacked_source_tensors": 3,
                         "quantized_source_tensors": 3 if modules else 0,
@@ -573,6 +668,24 @@ def test_complete_explicit_stack_plan_still_merges_partial_matrix(tmp_path):
     manifest = parts.merge_serving_parts(paths, tmp_path / "merged", source)
     assert set(manifest["modules"]) == set(plan)
     assert manifest["totals"]["units"] == 6
+
+
+def test_routed_part_requires_roles(tmp_path):
+    source, (path,), plan = _moe_plan_parts(tmp_path, count=1)
+    parts.validate_serving_part(path, source, partition=(0, 1))
+    stack, = plan
+    shard = path / "model.safetensors"
+    manifest_path = path / "tessera_serving_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    part = manifest["export_partition"]
+    manifest["modules"][stack]["roles"] = []
+    _tensor_file(shard, part["source_tensors"])
+    part["output_sha256"][shard.name] = parts.sha256_file(shard)
+    manifest_path.write_text(json.dumps(manifest))
+    (path / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": dict.fromkeys(part["source_tensors"], shard.name)}))
+    with pytest.raises(ValueError, match=r"\.experts: roles must be a nonempty list"):
+        parts.validate_serving_part(path, source, partition=(0, 1))
 
 
 def test_routed_nvfp4_input_scales_are_expected_outputs(tmp_path):
@@ -615,6 +728,32 @@ def test_explicit_plan_checks_each_emitted_role(tmp_path, field, value):
     _change(paths[0], mutate)
     with pytest.raises(ValueError, match="plan"):
         parts.merge_serving_parts(paths, tmp_path / "merged", source)
+
+
+@pytest.mark.parametrize(("keys", "value", "reason"), [
+    (("expert_ids", 0), False, "manifest expert metadata differs"),
+    (("experts",), True, "manifest expert count differs"),
+    (("q256",), 1024.0, "manifest baseline rung differs"),
+    (("roles", 0, "source_slice", "expert"), False, "source_slice must retain"),
+    (("roles", 0, "q256"), 1024.0, "manifest unit rung differs"),
+])
+def test_explicit_plan_refuses_manifest_type_drift(tmp_path, keys, value, reason):
+    source, paths, _ = _moe_plan_parts(tmp_path, count=1)
+    parts.validate_serving_part(paths[0], source, partition=(0, 1))
+    parts.merge_serving_parts(paths, tmp_path / "control", source)
+
+    def mutate(manifest):
+        record = next(iter(manifest["modules"].values()))
+        for key in keys[:-1]:
+            record = record[key]
+        record[keys[-1]] = value
+
+    _change(paths[0], mutate)
+    with pytest.raises(ValueError, match=reason):
+        parts.merge_serving_parts(paths, tmp_path / "merged", source)
+    assert not (tmp_path / "merged").exists()
+    with pytest.raises(ValueError, match=reason):
+        parts.validate_serving_part(paths[0], source, partition=(0, 1))
 
 
 def test_explicit_plan_checks_declared_group_rungs(tmp_path):

@@ -61,15 +61,17 @@ covers it (principle 14); absence resolves ``unattested``.
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 from ..errors import GrammarError
-from ..grammar import require_column_groups
+from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
     ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
 )
+from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from .dispatch_spec import (
     A4_DENSE_GEMM_SYMBOL, A4_GROUPED_GEMM_SYMBOL,
     DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -85,7 +87,7 @@ from .dispatch_spec import (
     TESSERA_FP8, TESSERA_MODE_ENV, TESSERA_NVFP4, TESSERA_SCHEME_KEY,
     WINDOW_GEMM_SYMBOL, WINDOW_GEMV_SYMBOL, WINDOW_MOE_COMPACT_SYMBOL, _BODIES, _REQUIRED,
     e2m1_expert_rate_reason, e2m1_shape_reason, eager_regime_problem, experimental_launch_pairs,
-    launch_pairs, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
+    launch_pairs, mainloop_column_reason, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
     regime_of_m, route_launches, routed_class_launch_pair,
 )
 from ..structure import STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB, VOCAB_OWNER
@@ -609,66 +611,52 @@ def lane_wire_report(lane: str, facts: Mapping[str, Any],
             "refusals": refusals, "readable": not refusals}
 
 
+def require_lane_compatibility(lane: str, grid, q256: int, *, family: str, structure: str,
+                               body, plane, window_bits: int, target: str,
+                               wire_facts: Mapping | None = None,
+                               contract: Mapping | None = None, target_platform: str | None = None,
+                               activation_contract: str | None = None,
+                               dense_shape: tuple[int, int] | None = None) -> tuple[int, ...]:
+    """Check the extension's route and the wire or recipe it must read."""
+    from ..manifest import body_rate_cap
+    from .contract import cached_serving_contract, require_lane_route
+
+    contract = cached_serving_contract() if contract is None else contract
+    require_lane_route(lane, family, structure, target, contract,
+                       platform=target_platform, activation_contract=activation_contract, dense_shape=dense_shape)
+    if wire_facts is not None:
+        report = lane_wire_report(lane, {**wire_facts, "structure": structure}, contract)
+        if report["refusals"]:
+            raise ValueError(f"{target}: lane {lane!r}: " + ". ".join(report["refusals"]))
+        return wire_facts["rates"]
+    return refuse_unreachable_lane(
+        lane, grid=grid.name, q256=q256, rate_cap=body_rate_cap(body, grid),
+        body=body.name, plane=plane.name, window_bits=window_bits, target=target,
+        grid_arity=grid.arity, structure=structure, contract=contract,
+    )
+
+
 def refuse_unreachable_lane(lane: str, *, grid: str, q256: int, rate_cap: int,
                             body: str, plane: str, window_bits: int,
                             target: str, release_overrides: int = 0,
                             diagonals: bool = False, rotation: str = "NONE",
                             start_state: bool = False,
                             grid_arity: int = 1,
-                            structure: "str | None" = None) -> tuple[int, ...]:
-    """Refuse, AT PLAN TIME, a rung whose columns ``lane`` could never read.
+                            structure: "str | None" = None,
+                            contract: Mapping | None = None) -> tuple[int, ...]:
+    """Check a planned wire against the lane's published requirements.
 
-    THE SEAM MOVES ONE STAGE EARLIER, and that is the whole point of #104.
-    :func:`refuse_unserveable_wire` asks whether the ROUTE publishes a decode
-    for these bytes; this asks whether a named LANE INSIDE that route can read
-    them.  The two are different questions and the second one had no producer
-    side at all: ``kernel_window_gemv.repack_window_body`` raises per unit at
-    LOAD, the streamed FP8 route catches it and serves the same bytes through
-    the torch window decode, and the module reports itself served.  So a
-    checkpoint built to exercise the GEMV lane exercised nothing, 112 modules
-    at a time, and the census that measured it recorded one route and an empty
-    problem list -- an experiment that compared a thing against itself and
-    reported agreement.
-
-    A rung is a ROOT rate: ``grammar.bresenham_rate_schedule`` realises it by
-    mixing the two rates bracketing it, so the rung determines the rate SET
-    without the column count (``grammar.rate_set``) and this gate can run
-    before a single shape is read -- before hours of encoding, which is the
-    difference between a refusal and a bill.
-
-    The rate set here is derived PER WEIGHT (``root_from_q256``), while
-    ``contract._validate_cell_executes`` derives a cell's set PER CODE (rung x
-    arity / 256) -- the encoder's own spelling (``export.encode_linear_planes``
-    writes ``q256 * grid.arity``).  The two agree on every arity-1 grid, which
-    is every grid a lane exists for today, so the disagreement is latent; the
-    decision core is still one home (``decide_lane_requirements``), and if a
-    lane ever grows on an arity-2 route the derivation to change is this one.
-
-    Every bound comes from the packaged contract (``lane_requirements``),
-    never from a constant here: the day the kernel grows a 6-byte lane, the
-    contract changes and this follows it.  The DECISION is
-    :func:`decide_lane_requirements`, the same core the byte-time report and
-    the loader run (#264), so a requirement the contract grows and this gate
-    has not learned refuses the plan rather than being skipped -- the plan
-    side of #206's rule.  Returns the accepted rate set.
-
-    The keyword facts past ``target`` state what the PLAN will write, and
-    their defaults are the exporter's own pinned plan: whole units (no shard
-    ``start_state`` -- a slice is a later act, ``slicing.slice_unit``, which
-    the byte-time gate reads off the wire), unrotated, no diagonals, no
-    RELEASE overrides, a scalar (arity-1) grid.  A caller planning otherwise
-    says so and is refused by name.  ``structure`` is what the plan serves the
-    unit AS (``tessera.structure.STRUCTURES``); it has NO passing default: a
-    lane that publishes a structure-scoped requirement (the fused window
-    lanes' ``column_rates_routed_moe``, tessera#694) refuses a plan that did
-    not state it, and a lane that publishes none does not read it.
+    The column rate is per code. Multiply the per-weight rung by the grid's
+    arity, as the encoder and ``contract.rung_rates`` do.
+    The rung determines the rate set without the number of columns.
+    The default facts describe a whole, undecorated unit on a scalar grid.
+    Supply the structure for lanes with structure-specific requirements.
+    Return the accepted rate set.
     """
-    from fractions import Fraction
-
     from ..grammar import rate_set, root_from_q256
     from .contract import lane_requirements
 
-    requires = lane_requirements(lane)
+    requires = lane_requirements(lane, contract)
     q256 = int(q256)
     still_legal = (
         f"The rung is still legal to ENCODE and to SERVE -- the {lane} lane is one launch "
@@ -676,9 +664,8 @@ def refuse_unreachable_lane(lane: str, *, grid: str, q256: int, rate_cap: int,
         "(for the window GEMV: the torch window decode plus _scaled_mm, same bytes, slower). "
         "What is refused here is only the CLAIM that this artifact exercises the lane.")
 
-    # Per-WEIGHT root (see the docstring): agrees with the per-code spelling in
-    # contract._validate_cell_executes on arity 1, which is every lane's grid.
-    rates = rate_set(root_from_q256(q256), cap=int(rate_cap))
+    root = root_from_q256(q256) * grid_arity
+    rates = rate_set(root, cap=int(rate_cap))
     facts = {
         "rates": rates, "window_bits": int(window_bits), "body": str(body),
         "plane": str(plane), "release_overrides": int(release_overrides),
@@ -701,15 +688,14 @@ def refuse_unreachable_lane(lane: str, *, grid: str, q256: int, rate_cap: int,
             "or plan it as a dense structure, which the lane's one-table dense launch reads "
             "at every rate of column_rates.")
     elif any(refusal.startswith("column_rates") for refusal in refusals):
-        root = Fraction(q256, 256)
         notes = (
-            f" q256={q256} is root rate {float(root):.4f}, which bresenham_rate_schedule "
+            f" q256={q256} is per-code root rate {float(root):.4f}, which bresenham_rate_schedule "
             f"realises as column rates {list(rates)} (runtime_contract.json "
             f"native_extensions[{lane}].lane.requires.column_rates). EVERY unit of a "
             "checkpoint at this rung would refuse the lane at load and be served by the "
             "fallback, so an artifact built to measure the lane would measure the "
             "fallback. Re-plan on a rung whose rate set is inside the published set: an "
-            "integral root lands every column on one rate (q256 = 256*R), and a "
+            "integral root lands every column on one rate, and a "
             "fractional root mixes only the two rates bracketing it.")
     raise ValueError(
         f"tessera lane {lane!r} for {target}: grid {grid!r} at q256={q256} is refused -- "
@@ -766,10 +752,10 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
     rows = _as_int(group, "rows", target)
     columns = _as_int(group, "columns", target)
     embedding = group.get("structure") == STRUCTURE_EMBEDDING and experts is None
-    if not embedding and family != TESSERA_NVFP4 and columns % route["columns_multiple"]:
-        raise ValueError(
-            f"tessera target {target!r}: the {family} mainloop needs "
-            f"K % {route['columns_multiple']} == 0, got {columns}")
+    if not embedding and family != TESSERA_NVFP4:
+        reason = mainloop_column_reason(family, columns)
+        if reason is not None:
+            raise ValueError(f"tessera target {target!r}: {reason}")
     wire = _as_int(group, byte_field, target)
     roles = group.get("roles")
     if (not isinstance(roles, (list, tuple)) or not roles
@@ -870,12 +856,123 @@ def _window_two_term(declared, target, mode, operator):
     return False
 
 
-def validate_tessera_scheme(scheme: Mapping, target: str) -> dict:
+#: Families with a test that serves the dense method through an LM head.
+HEAD_FAMILIES = (TESSERA_FP8, TESSERA_BF16, TESSERA_NVFP4)
+
+
+def require_head_scheme(scheme: Mapping, target: str, *, families=HEAD_FAMILIES) -> None:
+    """Require a dense scheme in a supported LM head family."""
+    family = scheme.get("family")
+    if family not in families:
+        raise ValueError(f"tessera target {target!r}: LM head family {family!r} must be one of {list(families)}")
+    structure = scheme.get("structure", STRUCTURE_DENSE)
+    if structure != STRUCTURE_DENSE:
+        raise ValueError(f"tessera target {target!r}: LM head structure {structure!r} must be {STRUCTURE_DENSE!r}")
+    padding = scheme.get("padding_rows", 0)
+    if type(padding) is not int or padding != 0:
+        raise ValueError(f"tessera target {target!r}: LM head padding_rows must be 0, got {padding!r}")
+
+
+def require_head_geometry(scheme: Mapping, prefix: str, layer, *, families=HEAD_FAMILIES) -> None:
+    """Refuse a head this route cannot serve."""
+    require_head_scheme(scheme, prefix, families=families)
+    try:
+        org = int(layer.org_vocab_size)
+        padded = int(layer.num_embeddings_padded)
+        total = int(layer.num_embeddings)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"tessera target {prefix!r}: the LM head layer {type(layer).__name__} carries no "
+            "vocabulary geometry (org_vocab_size, num_embeddings_padded, num_embeddings) "
+            "before its quant method is chosen, so its padding cannot be checked.") from exc
+    rows = int(scheme.get("rows", -1))
+    if total != org or padded != org or rows != org:
+        raise ValueError(
+            f"tessera target {prefix!r}: the checkpoint declares a {rows}-row head, and vLLM "
+            f"builds it with org_vocab_size={org}, num_embeddings={total} and "
+            f"num_embeddings_padded={padded}. A Tessera head is served only unpadded and "
+            "without added vocabulary: the padded rows would have to be on the wire, and "
+            "nothing writes them.")
+
+
+def require_head_source_shape(name, shape, config) -> None:
+    if len(shape) != 2:
+        raise ValueError(f"{name}: expected a rank-2 weight, got shape {shape}")
+    text = config.get("text_config", config)
+    expected = (text.get("vocab_size"), text.get("hidden_size"))
+    if shape != expected or any(type(size) is not int or size <= 0 for size in expected):
+        raise ValueError(f"{name}: shape {shape} requires (vocab_size, hidden_size) to match, got {expected}")
+
+
+def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, span, window_bits,
+                           fit_tp_size, target_platform, runtime_image, required_lanes, wire_facts) -> int:
+    """Check the planned or parsed head and return its row count per rank."""
+    from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract, cell_activation_contract,
+                           cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs,
+                           require_lane_route)
+
+    rows, columns = source_shape
+    if type(fit_tp_size) is not int or fit_tp_size < 1:
+        raise ValueError(f"{prefix}: --fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
+    local_rows = vocab_parallel_rows(rows, fit_tp_size)
+    require_head_geometry(
+        scheme, prefix, SimpleNamespace(org_vocab_size=rows, num_embeddings=rows,
+                                       num_embeddings_padded=local_rows * fit_tp_size),
+    )
+    if (scheme["source_rows"], scheme["columns"]) != source_shape:
+        raise ValueError(f"{prefix}: wire source_rows and columns must match the source shape {source_shape}, "
+                         f"got {(scheme['source_rows'], scheme['columns'])}")
+    family = scheme["family"]
+    reason = (e2m1_shape_reason(local_rows, columns) if family == TESSERA_NVFP4
+              else mainloop_column_reason(family, columns))
+    if reason is not None:
+        raise ValueError(f"{prefix}: {reason}")
+    q256, operator = scheme["q256"], scheme["activation_contract"]
+    contract = cached_serving_contract()
+    refuse_unserveable_wire(grid.name, q256, body.name, plane.name,
+                            family=family, span=span, target=prefix, contract=contract)
+    for lane in required_lanes or ():
+        require_lane_compatibility(lane, grid, q256, family=family,
+                                   structure=STRUCTURE_DENSE, body=body, plane=plane,
+                                   window_bits=window_bits, target=prefix, wire_facts=wire_facts, contract=contract,
+                                   target_platform=target_platform, activation_contract=operator,
+                                   dense_shape=(local_rows, columns))
+    payload = PAYLOAD_FAMILY_BY_ROUTE[family]
+    entry = format_entry(payload, contract)
+    if (isinstance(target_platform, str) and target_platform in RDNA_REGDIRECT_PLATFORMS
+            and not platform_backs(payload, target_platform, contract)):
+        raise ValueError(f"{prefix}: platform {target_platform!r} does not back {payload} in runtime_contract.json")
+    for cell in attested_cells(payload, STRUCTURE_DENSE, contract):
+        platform = cell["platform"]
+        if (cell_activation_contract(cell) != operator
+                or (target_platform is not None and platform != target_platform)
+                or not cell_covers_rung(cell, q256, entry)
+                or not cell_matches_runtime_image(cell, runtime_image, allow_portable=True)):
+            continue
+        if target_platform is None:
+            try:
+                for lane in required_lanes or ():
+                    require_lane_route(lane, family, STRUCTURE_DENSE, prefix, contract,
+                                       platform=platform, activation_contract=operator,
+                                       dense_shape=(local_rows, columns))
+            except ValueError:
+                continue
+        return local_rows
+    scope = f" on {target_platform}" if target_platform is not None else ""
+    lanes = f" and required lanes {list(required_lanes)!r}" if required_lanes else ""
+    raise ValueError(f"{prefix}: no qualified dense cell{scope} in runtime_contract.json admits "
+                     f"activation_contract {operator!r} for {payload} at q256={q256} "
+                     f"with --partition-runtime-image={runtime_image!r}{lanes}")
+
+
+def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False) -> dict:
     """Resolve a declared Tessera scheme without parsing the blob.
 
     Returns the normalised scheme; raises ``ValueError`` on anything no route
     can serve, at sidecar-parse time -- before a parameter exists.
     """
+    if lm_head:
+        require_head_scheme(scheme, target)
     family = scheme.get("family")
     if family not in TESSERA_FAMILIES:
         raise ValueError(
@@ -1030,7 +1127,7 @@ def _declared_members(blob: bytes, declared: Mapping, target: str,
     ``wire_bytes`` check (dense side), the fused framing, and the role list
     comparison are one question asked before either reader touches a unit.
     """
-    from tessera import fused
+    from .. import fused
 
     if expect_bytes is not None and len(blob) != expect_bytes:
         raise ValueError(
@@ -1148,7 +1245,7 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
     and the expert compact adapters, exactly as ``_parse_container`` is for
     the materialising ones.
     """
-    from tessera.unit_codec import parse_compact_wire
+    from ..unit_codec import parse_compact_wire
 
     members = _declared_members(blob, declared, target, expect_bytes)
     out = []
@@ -1174,7 +1271,7 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
 
 
 def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
-                                  device="cuda") -> list:
+                                  device="cuda", *, lm_head: bool = False) -> list:
     """The compact twin of ``parse_tessera_blob_for_scheme``: a module's fused
     container, validated against the scheme it declares, with no weight plane
     expanded and no reference decode.  ``[(role, CompactWire)]``.
@@ -1182,7 +1279,7 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     (It imports ``unit_artifact``, which imports torch, so it lives here as a
     function and the module stays torch-free at import.)
     """
-    declared = validate_tessera_scheme(scheme, target)
+    declared = validate_tessera_scheme(scheme, target, lm_head=lm_head)
     return _parse_compact_container(blob, declared, target, device,
                                     expect_bytes=declared["wire_bytes"])
 

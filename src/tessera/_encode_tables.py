@@ -15,7 +15,7 @@ from .alphabet import (
     grid_cache_key,
 )
 from .errors import GrammarError
-from .grammar import release_quota
+from .grammar import release_quota, require_release_counts
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .trellis import ConvCode, TCQ
 
@@ -271,6 +271,7 @@ def _canonical_release_order(
     """
     device = decoded.device
     counts = release_quota(total, cols, superblock)
+    require_release_counts(counts, decoded.numel() // cols, cols, superblock)
 
     flat = decoded.abs().reshape(-1)
     position = torch.arange(flat.numel(), device=device)
@@ -281,11 +282,6 @@ def _canonical_release_order(
         if not count:
             continue
         members = position[block_of == index]
-        if count > members.numel():
-            raise GrammarError(
-                f"superblock {index} releases {count} of {members.numel()} "
-                "positions"
-            )
         magnitude = flat[members]
         # Stable descending sort: ties fall back to ascending position, which
         # makes the order total and so reproducible by the decoder.

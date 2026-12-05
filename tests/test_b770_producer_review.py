@@ -40,12 +40,6 @@ def stub_producer(tmp_path):
     return path
 
 
-def run_part(tmp_path, producer, source_ref, source, **env):
-    return launcher._run_t8(tmp_path, launcher._launch_env(tmp_path,
-        TESSERA_PRODUCER_PYTHON=producer, TESSERA_PRODUCER_SOURCE=source_ref,
-        SOURCE_CHECKPOINT=source, PYTHONPATH=ROOT / 'src', **env))
-
-
 #: The fixture checkpoint is a miniature. The pinned runtime attests
 #: production partitions, so a bare subprocess export would refuse it at the
 #: geometry gate. This shim declares the fixture's own lists inside that
@@ -107,6 +101,8 @@ def test_real_skip_refuses_incomplete_owner_proof(tmp_path, defect):
     source_ref = tmp_path / 'qualified' / 'src' / 'tessera'
     source_ref.mkdir(parents=True)
     source, out, stamp, manifest = bundle(tmp_path, producer, source_ref)
+    env = launcher.part_env(tmp_path, producer, source_ref, source)
+    launcher.verified_marker(tmp_path, stamp, manifest, env)
     part = manifest['export_partition']
     index_path = out / 'model.safetensors.index.json'
     index = json.loads(index_path.read_text())
@@ -127,8 +123,9 @@ def test_real_skip_refuses_incomplete_owner_proof(tmp_path, defect):
     elif defect == 'batch_bool': manifest['encode_batch'] = True
     index_path.write_text(json.dumps(index))
     launcher._write_marker(tmp_path, stamp, json.dumps(manifest).encode())
-    done = run_part(tmp_path, producer, source_ref, source)
+    done = launcher._run_t8(tmp_path, env, cwd=tmp_path)
     assert done.returncode != 0, f'{defect}: invalid completed part was skipped: {done.stdout} {done.stderr}'
+    assert 'output failed the serving_parts owner checks' in done.stderr, done.stderr
     assert 'already done and verified' not in done.stdout
 
 
@@ -151,7 +148,8 @@ def test_completion_without_manifest_returns_failure(tmp_path):
     source_ref.mkdir(parents=True)
     capture = tmp_path / 'capture.json'
     capture.write_text('{}')
-    done = run_part(tmp_path, producer, source_ref, tmp_path / 'unused', RUNTIME_IMAGE_PY=image_cli(tmp_path))
+    done = launcher._run_t8(tmp_path, launcher.part_env(
+        tmp_path, producer, source_ref, tmp_path / 'unused', RUNTIME_IMAGE_PY=image_cli(tmp_path)))
     assert 'rc=0' in done.stdout, 'fixture must reach the actual exporter completion path'
     assert done.returncode != 0, 'exporter rc0 without its sealed manifest must not report completion'
     assert not (tmp_path / 'census' / 'stubs' / f'parts-{launcher.STUB}' / 'part-0.done.json').exists()
@@ -233,12 +231,14 @@ def test_completion_binds_consumed_input_identity(tmp_path):
     producer = stub_producer(tmp_path)
     source_ref = tmp_path / 'qualified' / 'src' / 'tessera'
     source_ref.mkdir(parents=True)
-    source, out, stamp, manifest = bundle(tmp_path, producer, source_ref)
     scales = tmp_path / 'input_scales.safetensors'
     scales.write_bytes(b'consumed scales')
-    manifest['export_partition']['identity']['options']['input_scales_sha256'] = parts.sha256_file(scales)
-    (out / 'tessera_serving_manifest.json').write_text(json.dumps(manifest))
+    source, out, stamp, manifest = bundle(tmp_path, producer, source_ref, input_scales=scales)
     prepared = tmp_path / 'prepared'
+    env = launcher.part_env(tmp_path, producer, source_ref, source, INPUT_SCALES=scales,
+                            PREPARED_PART=prepared, RUNTIME_IMAGE_PY=image_cli(tmp_path))
+    launcher.verified_marker(tmp_path, stamp, manifest, env).unlink()
+    shutil.copy2(ROOT / 'experiments/runtime_image.sh', tmp_path / 'experiments')
     shutil.copytree(out, prepared)
     code = producer.read_text().replace(
         "    raise SystemExit(0)\nif args[:1] == ['-c']:",
@@ -246,8 +246,7 @@ def test_completion_binds_consumed_input_identity(tmp_path):
         "    open(os.environ['INPUT_SCALES'], 'wb').write(b'mutated after export')\n"
         "    raise SystemExit(0)\nif args[:1] == ['-c']:")
     producer.write_text(code)
-    done = run_part(tmp_path, producer, source_ref, source, INPUT_SCALES=scales,
-                    PREPARED_PART=prepared, RUNTIME_IMAGE_PY=image_cli(tmp_path))
+    done = launcher._run_t8(tmp_path, env, cwd=tmp_path)
     assert 'rc=0' in done.stdout, 'fixture must reach exporter completion'
     assert done.returncode != 0, 'same-path input mutation must not publish fresh false completion'
     assert 'consumed.input_scales_sha256' in done.stdout + done.stderr
@@ -323,13 +322,12 @@ def test_completion_refuses_formatting_only_plan_mutation(tmp_path):
     producer = stub_producer(tmp_path)
     source_ref = tmp_path / 'qualified' / 'src' / 'tessera'
     source_ref.mkdir(parents=True)
-    source, out, _stamp, manifest = bundle(tmp_path, producer, source_ref)
-    plan = tmp_path / 'experiments' / 't8_census' / f'plan-{launcher.STUB}.json'
-    plan.parent.mkdir(parents=True)
-    shutil.copy2(launcher.PLAN, plan)
-    (tmp_path / 'experiments' / 'runtime_image.sh').write_bytes((ROOT / 'experiments' / 'runtime_image.sh').read_bytes())
-    (out / 'tessera_serving_manifest.json').write_text(json.dumps(manifest))
+    source, out, stamp, manifest = bundle(tmp_path, producer, source_ref)
     prepared = tmp_path / 'prepared'
+    env = launcher.part_env(tmp_path, producer, source_ref, source, PREPARED_PART=prepared,
+                            PLAN_TO_MUTATE=tmp_path / launcher.PLAN_PATH, RUNTIME_IMAGE_PY=image_cli(tmp_path))
+    launcher.verified_marker(tmp_path, stamp, manifest, env).unlink()
+    shutil.copy2(ROOT / 'experiments/runtime_image.sh', tmp_path / 'experiments')
     shutil.copytree(out, prepared)
     code = producer.read_text().replace(
         "    raise SystemExit(0)\nif args[:1] == ['-c']:",
@@ -337,11 +335,8 @@ def test_completion_refuses_formatting_only_plan_mutation(tmp_path):
         "    with open(os.environ['PLAN_TO_MUTATE'], 'ab') as f: f.write(b'\\n')\n"
         "    raise SystemExit(0)\nif args[:1] == ['-c']:")
     producer.write_text(code)
-    done = subprocess.run(['bash', str(launcher.T8_LAUNCHER), launcher.STUB, '0', '8'], cwd=tmp_path,
-        env=launcher._launch_env(tmp_path, TESSERA_PRODUCER_PYTHON=producer,
-            TESSERA_PRODUCER_SOURCE=source_ref, SOURCE_CHECKPOINT=source, PYTHONPATH=ROOT / 'src',
-            PREPARED_PART=prepared, PLAN_TO_MUTATE=plan, RUNTIME_IMAGE_PY=image_cli(tmp_path)),
-        capture_output=True, text=True, timeout=90)
+    done = subprocess.run(['bash', str(launcher.T8_LAUNCHER), launcher.STUB, '0', '8'],
+                          env=env, cwd=tmp_path, capture_output=True, text=True, timeout=90)
     assert 'rc=0' in done.stdout, 'fixture must reach exporter completion'
     assert done.returncode != 0, 'raw plan mutation with equal parsed allocation published false completion'
     assert 'consumed.plan_sha256' in done.stdout + done.stderr

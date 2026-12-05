@@ -28549,6 +28549,10 @@
     "state": "OPEN",
     "title": "[P1] Emit engine-load checkpoint_identity in route_census/2 and support serve_checkpoint in tessera_plugin_served.sh"
    },
+   "2448": {
+    "state": "OPEN",
+    "title": "[P1] Generalize export_serving.py untied lm_head export beyond GLM-only and FP8-only"
+   },
    "245": {
     "state": "CLOSED",
     "title": "Generic packed window GEMV truncates BF16 and other wide ALPHABET codes to uint8"
@@ -28588,6 +28592,10 @@
    "252": {
     "state": "CLOSED",
     "title": "[P0] Single-forest decode reads shallow completion words at full depth"
+   },
+   "2528": {
+    "state": "OPEN",
+    "title": "[P2] Stamp the lane list in the T8 done-marker test fixture"
    },
    "253": {
     "state": "CLOSED",
