@@ -5263,9 +5263,10 @@ without cloning `H`), so transient miss peak is `3 * 4 * n^2` without a
 `"hessian"` objective or `4 * 4 * n^2` with one (versus `3 * 4 * n^2` on base),
 and an encode that writes into returned kwargs cannot mutate the held slot. On
 CUDA hits, the current stream waits on the producer event and records itself on
-the held tensors before reading or cloning. All refusals of `for_unit` run on a
-hit, and the key check still refuses a closed owner or a replaced metadata
-file. One contract changes: a hit does not re-read the unit file on disk. The
+the held tensors before reading or cloning. The body refusals of `for_unit` run
+on a hit, and the key check still refuses a closed owner or a replaced metadata
+file; the miss already checked the seal digest and tensor shape for that slot
+key. One contract changes: a hit does not re-read the unit file on disk. The
 held bytes are the committed bytes verified at read time, so they are the bytes
 that shape the wire; a unit file edited on disk under a held unit is refused at
 the next real read of that unit. `loaded_entries` counts physical reads, so a
@@ -5274,7 +5275,20 @@ unit as before. The wire bytes do not change.
 `tests/test_activation_source_multirate_cache.py` checks this contract on CPU
 against a plain-mapping oracle with `torch.equal`. BuildBuddy receipts (amd64
 CPU, `torch 2.11.0+cpu`, no CUDA device, `--nocache_test_results
---noremote_accept_cached`, `artifact scan: PASS`): pending R3 stamp.
+--noremote_accept_cached`, `artifact scan: PASS`): pre-fix RED `5fe6e1a1`
+(outer `a6f6c6d6`) on `ec4eaef37` fails 17/17 cases; at fix `a56222b2f`,
+`757bfe79` (outer `1e14b6a3`) passes 17/17 with 0 skipped and 0 GPU
+allocations, and `267c1f90` (outer `2b9f70ff`) passes 18/18 uncached targets
+(`test_activation_source_multirate_cache`, `test_hessian_reference_capture`,
+`test_hessian_reference_collection`, `test_hessian_reference_fifo`,
+`test_hessian_resident_binding`, `test_hessian_digest_once`,
+`test_seal_prefetch`, `test_export_serving_activation`,
+`test_cached_producer`, `test_reuse_authority_boundary`,
+`test_producer_authority_drivers`, `test_compensate`, `test_encoder_identity`,
+`test_refit_trailing`, `test_bazel_gate`, `test_audit_byte_baseline.bytes`,
+`test_directory_read_census`, `test_graph_impact`; other `for_unit` callers
+outside that list, the generated no-torch `.bytes` target, and CUDA tests did
+not run here).
 The claim here is a count of reads and factorizations; wall time, peak memory
 and GPU execution are not measured here (while a disk-backed encode runs, the
 held slot plus returned clones retain up to `4 * 4 * n^2` bytes with a
