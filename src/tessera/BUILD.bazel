@@ -268,6 +268,7 @@ ts_py_library(
         ":tensor_storage",
         ":unit_codec",
         ":window_geometry",
+        ":window_layout",
         ":wire",
     ],
 )
@@ -1436,7 +1437,7 @@ ts_py_library(
         ":serving/ext",
         ":serving/native_ops",
         ":serving/residency",
-        ":window_geometry",
+        ":window_layout",
     ],
 )
 
@@ -2724,14 +2725,17 @@ ts_py_library(
         ":kernel_roster",
         ":metadata",
         ":moe_execution",
+        ":rdna_regdirect_launch",
         ":resident_pricing",
         ":serving/__init__",
         ":serving/contract",
+        ":serving/dispatch_spec",
         ":serving/scheme",
         ":serving_plan",
         ":shard_geometry",
         ":shared_candidate",
         ":vocab_geometry",
+        ":window_layout",
     ],
 )
 
@@ -3093,6 +3097,18 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":manifest",
+        ":window_layout",
+    ],
+)
+
+ts_py_library(
+    name = "window_layout",
+    srcs = [
+        "window_layout.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
     ],
 )
 

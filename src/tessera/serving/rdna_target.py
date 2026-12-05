@@ -17,7 +17,7 @@ from ..rdna_regdirect_launch import (
     RDNA_ROUTED_BF16_PAIR,
     RDNA_ROUTED_FP8_PAIR,
     RDNA_ROUTED_FP8_T2_PAIR,
-    rdna_shape_reason,
+    rdna_window_layout_reason,
 )
 from . import backend as _backend
 
@@ -105,28 +105,16 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
     """Return why a compact unit cannot run on RDNA register-direct, or ``None``."""
     if family not in _RDNA_FAMILIES:
         return f"unsupported RDNA family {family!r}"
-    rows = int(getattr(unit, "rows", 0))
-    cols = int(getattr(unit, "cols", 0))
-    reason = rdna_shape_reason(rows, cols, paired=family == "e2m1")
-    if reason is not None:
-        return reason
-    window_bits = getattr(unit, "window_bits", None)
-    if type(window_bits) is not int or not 10 <= window_bits <= 14:
-        return f"window_bits must be an integer in 10..14, got {window_bits!r}"
     rep = getattr(unit, "rep", None)
     if rep is None:
         return "unit is missing repacked tile words"
     if getattr(rep, "word_layout", "legacy") != "legacy":
         return f"RDNA repacking requires legacy word layout, got {rep.word_layout!r}"
-    rates = tuple(rep.rates)
-    if len(rates) != cols:
-        return f"rate schedule length {len(rates)} disagrees with cols {cols}"
-    for group in range(0, cols, 16):
-        r0 = rates[group]
-        if type(r0) is not int or not 1 <= r0 <= 8:
-            return f"rate {r0!r} at column {group} is outside RDNA's supported 1..8 range"
-        if any(r != r0 for r in rates[group:group + 16]):
-            return f"rate changes inside 16-column group {group // 16}"
+    reason = rdna_window_layout_reason(
+        int(getattr(unit, "rows", 0)), int(getattr(unit, "cols", 0)),
+        getattr(unit, "window_bits", None), tuple(rep.rates), paired=family == "e2m1")
+    if reason is not None:
+        return reason
     if getattr(unit, "row_offset", 0) and getattr(unit, "initial_state", None) is None:
         return "a row cut requires initial_state"
     if family == "e2m1":
