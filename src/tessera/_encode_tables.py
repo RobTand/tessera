@@ -6,13 +6,30 @@ import functools
 
 import torch
 
-from .alphabet import AnchorForest, E2M1_GRID, E2M1_VALUES, PayloadGrid
+from .alphabet import (
+    AnchorForest,
+    E2M1_GRID,
+    E2M1_VALUES,
+    GridCacheKey,
+    PayloadGrid,
+    grid_cache_key,
+)
 from .errors import GrammarError
 from .grammar import release_quota
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .trellis import ConvCode, TCQ
 
 E4M3_NORMAL_BYTES = (0x08, 0x7E)   # inclusive: 2^-6 .. 448
+_CACHED_FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+def _torch_mode_active() -> bool:
+    """True while any dispatch, pre-dispatch, or function mode is active."""
+    return bool(
+        torch._C._len_torch_dispatch_stack()
+        or torch._C._len_torch_function_stack()
+        or torch._ops._len_torch_dispatch_stack_pre_dispatch()
+    )
 
 
 def require_memory(code: ConvCode) -> ConvCode:
@@ -38,8 +55,52 @@ def require_memory(code: ConvCode) -> ConvCode:
     return code
 
 
+@functools.lru_cache(maxsize=32)
+def _grid_peak_cached(key: GridCacheKey) -> float:
+    return max(abs(v) for v in key.grid.values)
+
+
+def _grid_peak(grid: PayloadGrid) -> float:
+    """Largest magnitude in ``grid.values``, cached by ``grid_digest``."""
+    key = grid_cache_key(grid)
+    if key is None:
+        return max(abs(v) for v in grid.values)
+    return _grid_peak_cached(key)
+
+
+@functools.lru_cache(maxsize=32)
+def _grid_vector_table_cached(key: GridCacheKey, dtype: torch.dtype) -> torch.Tensor:
+    with torch.inference_mode(False), torch.no_grad():
+        grid = key.grid
+        return (
+            torch.tensor(grid.values, device="cpu", dtype=dtype)
+            .reshape(grid.size, grid.arity)
+            .contiguous()
+        )
+
+
+def _grid_vector_table_cpu(grid: PayloadGrid, dtype: torch.dtype) -> torch.Tensor:
+    """Private CPU ``[size, arity]`` grid table, cached by ``(grid_digest, dtype)``."""
+    key = None if _torch_mode_active() else grid_cache_key(grid)
+    if key is None:
+        return (
+            torch.tensor(grid.values, device="cpu", dtype=dtype)
+            .reshape(grid.size, grid.arity)
+            .contiguous()
+        )
+    return _grid_vector_table_cached(key, dtype)
+
+
 def e2m1_value_table(device=None, dtype=torch.float32) -> torch.Tensor:
     return torch.tensor(E2M1_VALUES, device=device, dtype=dtype)
+
+
+def _cached_target(device, dtype: torch.dtype) -> "torch.device | None":
+    """Return the concrete target device when the CPU grid table cache applies."""
+    if dtype not in _CACHED_FLOAT_DTYPES or _torch_mode_active():
+        return None
+    target = torch.empty((), device=None).device if device is None else torch.device(device)
+    return None if target.type == "meta" else target
 
 
 def grid_value_table(
@@ -57,7 +118,10 @@ def grid_value_table(
             f"grid {grid.name} has arity {grid.arity}: a code decodes to "
             f"{grid.arity} values, not one. Use grid_vector_table."
         )
-    return torch.tensor(grid.values, device=device, dtype=dtype)
+    target = _cached_target(device, dtype)
+    if target is None:
+        return torch.tensor(grid.values, device=device, dtype=dtype)
+    return _grid_vector_table_cpu(grid, dtype).squeeze(1).to(device=target, copy=True)
 
 
 def grid_vector_table(
@@ -70,9 +134,12 @@ def grid_vector_table(
     length-1 axis is exact in floating point, which is what makes "arity 1 is
     byte-identical" a property rather than a hope.
     """
-    return torch.tensor(grid.values, device=device, dtype=dtype).reshape(
-        grid.size, grid.arity
-    )
+    target = _cached_target(device, dtype)
+    if target is None:
+        return torch.tensor(grid.values, device=device, dtype=dtype).reshape(
+            grid.size, grid.arity
+        )
+    return _grid_vector_table_cpu(grid, dtype).to(device=target, copy=True)
 
 
 @dataclass

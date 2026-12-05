@@ -606,3 +606,378 @@ def test_the_reach_report_counts_table_entries_not_grid_vectors():
     assert 0.0 < wide.saturated_fraction <= 1.0
     assert wide.saturated == round(wide.saturated_fraction * wide.size)
     assert window_table_reach(pair, 12, sigma=1.0).saturated_fraction == 0.0
+
+
+def test_window_table_cpu_returns_isolated_copy():
+    """Mutating a CPU table from ``window_table(..., device='cpu')`` must not poison the cache."""
+    from tessera.alphabet import E2M1_GRID
+
+    reach_before = window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+    wt = window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16, device="cpu")
+    expected = wt.clone()
+    wt.zero_()
+    assert torch.equal(
+        window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16, device="cpu"),
+        expected,
+    )
+    assert window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16) == reach_before
+
+
+def test_window_points_and_table_cpu_ignore_default_dtype_and_device():
+    """Cached CPU window points/tables must not depend on process default dtype or device."""
+    from tessera.alphabet import E2M1_GRID, GAUSSIAN_SOURCE
+    from tessera.encode import _window_points_cpu, _window_table_cpu
+
+    size = 1 << 6
+    q = torch.tensor(GAUSSIAN_SOURCE(size, 1.0), device="cpu", dtype=torch.float32)
+    gen = torch.Generator().manual_seed(102)
+    ref_pts = q[torch.randperm(size, generator=gen, device="cpu")].unsqueeze(1)
+    ref_tbl = torch.cdist(
+        ref_pts, torch.tensor(E2M1_GRID.values, device="cpu", dtype=torch.float32).unsqueeze(1)
+    ).argmin(dim=1).to(torch.uint8)
+
+    old_default = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float16)
+        with torch.device("meta"):
+            pts = _window_points_cpu(E2M1_GRID, 6, 1.0, 102, 16)
+            tbl = _window_table_cpu(E2M1_GRID, 6, 1.0, 102, 16)
+        assert pts.device.type == "cpu" and pts.dtype == torch.float32
+        assert tbl.device.type == "cpu"
+        assert torch.equal(pts, ref_pts)
+        assert torch.equal(tbl, ref_tbl)
+    finally:
+        torch.set_default_dtype(old_default)
+
+
+def test_bf16_and_e2m1x2_warm_caches_avoid_payload_walks_snapshots_and_hashing(monkeypatch):
+    """Warm BF16 and E2M1x2 calls must not walk payloads, snapshot grids, or rehash digests."""
+    import hashlib
+    from tessera import alphabet, scale_channel
+    from tessera.alphabet import E2M1_GRID, PayloadGrid, tuple_grid
+    from tessera.encode import grid_value_table
+
+    pair = tuple_grid(E2M1_GRID, 2)
+    w = torch.randn(16, 16, generator=torch.Generator().manual_seed(7)) * 0.02
+    bf16_sigma = default_channel_sigma(BF16_GRID)
+    pair_sigma = default_channel_sigma(pair)
+    expected_bf16 = torch.tensor(BF16_GRID.values, dtype=torch.float32).reshape(BF16_GRID.size, 1)
+    expected_pair = torch.tensor(pair.values, dtype=torch.float32).reshape(pair.size, pair.arity)
+
+    for grid in (BF16_GRID, pair):
+        _ = grid_vector_table(grid)
+        _ = window_table(grid, 8, sigma=1.0, seed=0, half=16)
+        _ = window_table_reach(grid, 8, sigma=1.0, seed=0, half=16)
+    _ = grid_value_table(BF16_GRID)
+    wt_bf16_warm = window_table(BF16_GRID, 8, sigma=1.0, seed=0, half=16)
+    expected_realised = float(expected_bf16[wt_bf16_warm.long()].abs().max())
+    u1 = encode_unit(
+        w, BF16_GRID, [4] * 16, None,
+        scale_plane=ScalePlaneKind.CHANNEL,
+        body=BodyKind.WINDOW, window_bits=8, channel_sigma=1.0, scale_refit=0,
+    )
+
+    counts = {"hash": 0, "values_tensor": 0, "sigma": 0, "snapshot": 0, "sha256": 0}
+    orig_hash = PayloadGrid.__hash__
+    orig_tensor = torch.tensor
+    orig_sigma = scale_channel._default_sigma
+    orig_snapshot = getattr(alphabet, "_snapshot_fields", None)
+    orig_sha256 = hashlib.sha256
+
+    def counted_hash(self):
+        counts["hash"] += 1
+        return orig_hash(self)
+
+    def counted_tensor(data, *args, **kwargs):
+        if data is BF16_GRID.values or data is pair.values:
+            counts["values_tensor"] += 1
+        return orig_tensor(data, *args, **kwargs)
+
+    def counted_sigma(*args, **kwargs):
+        counts["sigma"] += 1
+        return orig_sigma(*args, **kwargs)
+
+    def counted_snapshot(*args, **kwargs):
+        counts["snapshot"] += 1
+        return orig_snapshot(*args, **kwargs)
+
+    def counted_sha256(*args, **kwargs):
+        counts["sha256"] += 1
+        return orig_sha256(*args, **kwargs)
+
+    monkeypatch.setattr(PayloadGrid, "__hash__", counted_hash)
+    monkeypatch.setattr(torch, "tensor", counted_tensor)
+    monkeypatch.setattr(scale_channel, "_default_sigma", counted_sigma)
+    if orig_snapshot is not None:
+        monkeypatch.setattr(alphabet, "_snapshot_fields", counted_snapshot)
+    monkeypatch.setattr(hashlib, "sha256", counted_sha256)
+
+    pair2 = tuple_grid(E2M1_GRID, 2)
+    assert pair2 is not pair and pair2 == pair
+    assert default_channel_sigma(BF16_GRID) == bf16_sigma
+    assert default_channel_sigma(pair2) == pair_sigma
+    gv_bf16 = grid_vector_table(BF16_GRID)
+    g1_bf16 = grid_value_table(BF16_GRID)
+    gv_pair = grid_vector_table(pair2)
+    wt_bf16 = window_table(BF16_GRID, 8, sigma=1.0, seed=0, half=16)
+    wr_bf16 = window_table_reach(BF16_GRID, 8, sigma=1.0, seed=0, half=16)
+    _ = window_table(pair2, 8, sigma=1.0, seed=0, half=16)
+    _ = window_table_reach(pair2, 8, sigma=1.0, seed=0, half=16)
+    u2 = encode_unit(
+        w, BF16_GRID, [4] * 16, None,
+        scale_plane=ScalePlaneKind.CHANNEL,
+        body=BodyKind.WINDOW, window_bits=8, channel_sigma=1.0, scale_refit=0,
+    )
+
+    assert counts == {"hash": 0, "values_tensor": 0, "sigma": 0, "snapshot": 0, "sha256": 0}, counts
+    assert orig_snapshot is not None
+    assert torch.equal(gv_bf16, expected_bf16)
+    assert torch.equal(g1_bf16, expected_bf16.squeeze(1))
+    assert torch.equal(gv_pair, expected_pair)
+    assert torch.equal(wt_bf16, wt_bf16_warm)
+    assert wr_bf16.realised == expected_realised
+    assert wr_bf16 == u1.table_reach == u2.table_reach
+    assert torch.equal(u1.codes, u2.codes)
+    assert torch.equal(u1.scale_rows, u2.scale_rows)
+    assert u1.scale_global == u2.scale_global
+
+
+def test_grid_cache_safety_semantics_fake_tensor_and_live_channel_reach(monkeypatch):
+    """Caches preserve PyTorch semantics, subclass safety, FakeTensorMode, and live reach."""
+    from dataclasses import replace
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from torch._subclasses.functional_tensor import FunctionalTensorMode
+    from torch.overrides import TorchFunctionMode
+    import tessera.encode as enc
+    from tessera._encode_tables import (
+        _grid_peak,
+        _grid_vector_table_cached,
+        _grid_vector_table_cpu,
+    )
+    from tessera.alphabet import E2M1_GRID, PayloadGrid, SERIALISABLE_GRIDS, grid_cache_key
+    from tessera.encode import (
+        _window_points_cached,
+        _window_points_cpu,
+        _window_table_and_reach_cached,
+        _window_table_cpu,
+        grid_value_table,
+    )
+
+    for grid in SERIALISABLE_GRIDS.values():
+        for dtype in (torch.float32, torch.float64):
+            expected = torch.tensor(grid.values, dtype=dtype).reshape(grid.size, grid.arity)
+            got = grid_vector_table(grid, dtype=dtype)
+            assert torch.equal(got, expected)
+            got.fill_(123.0)
+            assert torch.equal(grid_vector_table(grid, dtype=dtype), expected)
+        if grid.arity == 1:
+            expected_1d = torch.tensor(grid.values, dtype=torch.float32)
+            got_1d = grid_value_table(grid)
+            assert torch.equal(got_1d, expected_1d)
+            got_1d.fill_(123.0)
+            assert torch.equal(grid_value_table(grid), expected_1d)
+
+    # PyTorch dtype/device semantics: integer dtype=None, int64 > 2^53 precision, torch.device("meta").
+    int_grid = PayloadGrid("int-grid", (0, 1, 2, 3))
+    inferred = grid_vector_table(int_grid, dtype=None)
+    assert inferred.dtype == torch.int64
+    assert torch.equal(inferred, torch.tensor([[0], [1], [2], [3]], dtype=torch.int64))
+    big_a = PayloadGrid("big-int", (1 << 53, 0, 1, 2))
+    big_b = PayloadGrid("big-int", ((1 << 53) + 1, 0, 1, 2))
+    assert not torch.equal(
+        grid_vector_table(big_a, dtype=torch.int64),
+        grid_vector_table(big_b, dtype=torch.int64),
+    )
+    with torch.device("meta"):
+        meta_tbl = grid_vector_table(E2M1_GRID)
+    assert meta_tbl.device.type == "meta"
+    assert meta_tbl.shape == (E2M1_GRID.size, 1)
+
+    # In-memory grids with negative ranks, surrogate names, or huge ints bypass digest caching safely.
+    neg_keys_grid = PayloadGrid("neg-keys", (0.0, 1.0, 2.0, 3.0), keys=((-1,), (0,), (1,), (2,)))
+    surrogate_grid = PayloadGrid("\ud800", (0.0, 1.0, 2.0, 3.0))
+    huge_int_grid = PayloadGrid("huge-int", (0.0, 1.0, 2.0, 10**400))
+    assert grid_cache_key(huge_int_grid) is None
+    huge_meta = grid_vector_table(huge_int_grid, device="meta")
+    assert huge_meta.device.type == "meta" and huge_meta.shape == (4, 1)
+    for uncacheable in (neg_keys_grid, surrogate_grid):
+        assert grid_cache_key(uncacheable) is None
+        assert torch.equal(
+            grid_vector_table(uncacheable),
+            torch.tensor([[0.0], [1.0], [2.0], [3.0]], dtype=torch.float32),
+        )
+        assert default_channel_sigma(uncacheable) > 0.0
+        assert window_table(uncacheable, 4, sigma=1.0, seed=0, half=16).shape == (16,)
+        assert window_table_reach(uncacheable, 4, sigma=1.0, seed=0, half=16).size == 16
+
+    # Mutating a returned GridCacheKey's grid shell or tuple_grid(E2M1_GRID, 2) must not
+    # poison the registered snapshot or SERIALISABLE_GRIDS.
+    from tessera.alphabet import grid_digest, tuple_grid
+
+    e2m1_expected = torch.tensor(E2M1_GRID.values, dtype=torch.float32).reshape(E2M1_GRID.size, 1)
+    reg_key = grid_cache_key(E2M1_GRID)
+    assert reg_key is not None
+    object.__setattr__(reg_key.grid, "values", (0.0,) * E2M1_GRID.size)
+    _grid_vector_table_cached.cache_clear()
+    assert torch.equal(grid_vector_table(E2M1_GRID), e2m1_expected)
+
+    pair_copy = tuple_grid(E2M1_GRID, 2)
+    pair_digest = grid_digest(pair_copy)
+    pair_orig_values = pair_copy.values
+    object.__setattr__(pair_copy, "values", (0.0,) * len(pair_orig_values))
+    assert SERIALISABLE_GRIDS[pair_digest].values == pair_orig_values
+    assert grid_digest(SERIALISABLE_GRIDS[pair_digest]) == pair_digest
+    assert tuple_grid(E2M1_GRID, 2).values == pair_orig_values
+
+    # Mutating a returned WindowTableReach must not poison the cached reach used by CHANNEL.
+    r_mut = window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+    r_orig = r_mut.realised
+    object.__setattr__(r_mut, "realised", 0.0)
+    assert window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16).realised == r_orig
+
+    # grid_value_table must return a standalone 1-D tensor (not a view) supporting detach_().
+    val_tbl = grid_value_table(E2M1_GRID)
+    assert val_tbl._base is None
+    val_tbl.detach_()
+
+    # Two-argument _nearest_scalar_code must agree with points.device (including CUDA scopes).
+    cpu_code = enc._nearest_scalar_code(torch.tensor([0.5]), BF16_GRID)
+    assert cpu_code.device.type == "cpu"
+    if torch.cuda.is_available():
+        with torch.device("cuda"):
+            cuda_code = enc._nearest_scalar_code(torch.tensor([0.5]), BF16_GRID)
+        assert cuda_code.device.type == "cuda"
+        assert int(cuda_code.cpu()) == int(cpu_code)
+
+    # Non-builtin float subclass with lying __float__ must bypass cache and match PyTorch's C double.
+    class LyingFloat(float):
+        def __float__(self):
+            return 0.75
+
+    sub_vals = tuple(LyingFloat(v) if v == 0.5 else v for v in E2M1_GRID.values)
+    sub_grid = replace(E2M1_GRID, values=sub_vals)
+    assert grid_cache_key(sub_grid) is None
+    assert torch.equal(grid_vector_table(sub_grid), e2m1_expected)
+    assert torch.equal(grid_vector_table(E2M1_GRID), e2m1_expected)
+
+    # TorchFunctionMode must not poison process-wide tensor, reach, or sigma caches on a cold miss.
+    class ScaleTensorMode(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            return out * 2.0 if func is torch.tensor else out
+
+    from tessera.scale_channel import _default_sigma_cached
+
+    baseline_sigma = default_channel_sigma(E2M1_GRID)
+    baseline_wt = window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+    baseline_reach = window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+    _grid_vector_table_cached.cache_clear()
+    _default_sigma_cached.cache_clear()
+    _window_points_cached.cache_clear()
+    _window_table_and_reach_cached.cache_clear()
+    with ScaleTensorMode():
+        scaled = grid_vector_table(E2M1_GRID)
+        assert torch.equal(scaled, e2m1_expected * 2.0)
+        _ = default_channel_sigma(E2M1_GRID)
+        _ = window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+        _ = window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+    assert torch.equal(grid_vector_table(E2M1_GRID), e2m1_expected)
+    assert default_channel_sigma(E2M1_GRID) == baseline_sigma
+    assert torch.equal(window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16), baseline_wt)
+    assert window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16) == baseline_reach
+
+    # PreDispatch modes (separate stack from regular dispatch) must also bypass all caches.
+    _grid_vector_table_cached.cache_clear()
+    _default_sigma_cached.cache_clear()
+    _window_points_cached.cache_clear()
+    _window_table_and_reach_cached.cache_clear()
+    with FunctionalTensorMode(pre_dispatch=True):
+        _ = grid_vector_table(E2M1_GRID)
+        _ = default_channel_sigma(E2M1_GRID)
+        _ = window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+    assert _grid_vector_table_cached.cache_info().currsize == 0
+    assert _default_sigma_cached.cache_info().currsize == 0
+    assert _window_points_cached.cache_info().currsize == 0
+    assert _window_table_and_reach_cached.cache_info().currsize == 0
+
+    # FakeTensorMode must not pollute cache, fail on warm hit, or run reach under window_table.
+    _grid_vector_table_cached.cache_clear()
+    _window_points_cached.cache_clear()
+    _window_table_and_reach_cached.cache_clear()
+    with FakeTensorMode():
+        fake_cold = grid_vector_table(E2M1_GRID)
+        fake_wt = window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+        assert isinstance(fake_cold, FakeTensor) and fake_cold.shape == (E2M1_GRID.size, 1)
+        assert isinstance(fake_wt, FakeTensor) and fake_wt.shape == (64,)
+    assert torch.equal(grid_vector_table(E2M1_GRID), e2m1_expected)
+    assert torch.equal(window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16), baseline_wt)
+    with FakeTensorMode():
+        fake_warm = grid_vector_table(E2M1_GRID)
+        fake_wt_warm = window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+        assert isinstance(fake_warm, FakeTensor) and fake_warm.shape == (E2M1_GRID.size, 1)
+        assert isinstance(fake_wt_warm, FakeTensor) and fake_wt_warm.shape == (64,)
+
+    # CHANNEL scaling and unit.table_reach must bind to the live window_table return value.
+    w = torch.randn(16, 16, generator=torch.Generator().manual_seed(11)) * 0.02
+    with monkeypatch.context() as mp:
+        mp.setattr(enc, "window_table", lambda grid, wb, **kw: torch.zeros(1 << wb, dtype=torch.uint8))
+        with pytest.raises(GrammarError):
+            encode_unit(
+                w, E2M1_GRID, [3] * 16, None,
+                scale_plane=ScalePlaneKind.CHANNEL,
+                body=BodyKind.WINDOW, window_bits=6, channel_sigma=1.0, scale_refit=0,
+            )
+    code_peak = E2M1_GRID.values.index(max(E2M1_GRID.values))
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            enc, "window_table",
+            lambda grid, wb, **kw: torch.full((1 << wb,), code_peak, dtype=torch.uint8),
+        )
+        u_live = encode_unit(
+            w, E2M1_GRID, [3] * 16, None,
+            scale_plane=ScalePlaneKind.CHANNEL,
+            body=BodyKind.WINDOW, window_bits=6, channel_sigma=1.0, scale_refit=0,
+        )
+    assert u_live.table_reach.realised == 6.0
+    assert u_live.table_reach.saturated == u_live.table_reach.size == 64
+
+    # Cold population inside torch.inference_mode must keep the cached tensors themselves non-inference.
+    _window_points_cached.cache_clear()
+    _window_table_and_reach_cached.cache_clear()
+    values = list(E2M1_GRID.values)
+    custom = replace(E2M1_GRID, name="custom-cache-test", values=values)
+    with torch.inference_mode():
+        _ = _window_points_cpu(custom, 6, 1.0, 3, 16)
+        _ = grid_vector_table(custom)
+        _ = default_channel_sigma(custom)
+        wt_in = window_table(custom, 6, sigma=1.0, seed=3, half=16)
+        wr_in = window_table_reach(custom, 6, sigma=1.0, seed=3, half=16)
+
+    assert not _grid_vector_table_cpu(custom, torch.float32).is_inference()
+    assert not _window_points_cpu(custom, 6, 1.0, 3, 16).is_inference()
+    assert not _window_table_cpu(custom, 6, 1.0, 3, 16).is_inference()
+    assert torch.equal(window_table(custom, 6, sigma=1.0, seed=3, half=16), wt_in)
+    assert window_table_reach(custom, 6, sigma=1.0, seed=3, half=16) == wr_in
+
+    # grid_cache_key snapshots mutable payloads before digesting, preventing cross-mutation poisoning.
+    alias_values = list(E2M1_GRID.values)
+    alias_grid = replace(E2M1_GRID, values=alias_values)
+    snap_key = grid_cache_key(alias_grid)
+    assert snap_key is not None
+    alias_values[alias_values.index(max(alias_values))] = 99.0
+    assert max(abs(v) for v in snap_key.grid.values) == max(abs(v) for v in E2M1_GRID.values)
+    assert _grid_peak(E2M1_GRID) == max(abs(v) for v in E2M1_GRID.values)
+
+    # Content-addressed invalidation at the exact same window_bits/sigma/seed/half key.
+    peak_before = _grid_peak(custom)
+    sigma_before = default_channel_sigma(custom)
+    wr_before = window_table_reach(custom, 6, sigma=8.0, seed=3, half=16)
+    peak_idx = values.index(max(values))
+    values[peak_idx] = 24.0
+    assert _grid_peak(custom) == 24.0 and peak_before != 24.0
+    assert float(grid_vector_table(custom).max()) == 24.0
+    assert default_channel_sigma(custom) != sigma_before
+    wr_after = window_table_reach(custom, 6, sigma=8.0, seed=3, half=16)
+    wt_after = window_table(custom, 6, sigma=8.0, seed=3, half=16)
+    assert wr_after.realised == 24.0 and wr_before.realised == 6.0
+    assert int((wt_after == peak_idx).sum()) > 0
