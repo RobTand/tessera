@@ -608,6 +608,7 @@ def test_census_uses_each_owners_declared_activation_and_launch():
 
 
 def test_eager_census_returns_problems_for_embedding_gather():
+    from tessera.serving.dispatch_spec import launch_pairs
     from tessera.serving.scheme import ROUTES, TESSERA_FP8, moe_census_symbol_base
 
     tool = _tool()
@@ -623,8 +624,8 @@ def test_eager_census_returns_problems_for_embedding_gather():
         phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
         runtime_image=None, execution_mode="eager", compiled=False, cells=[],
         contract_for={TESSERA_FP8: route["activation_contract"]},
-        expected=lambda family, regime, kind: tool.expected_pairs(
-            family, regime, kind, compiled=False, platform="sm_121"),
+        expected=lambda family, regime, kind: launch_pairs(
+            family, structure="dense", regime=regime, platform="sm_121", include_experimental=True),
         symbol_for={TESSERA_FP8: route["gemm_symbol"]}, symbol_base=moe_census_symbol_base,
         families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=(f"{TESSERA_FP8}:",))
     assert result["records"] == {phase: rows[0] for phase, rows in phases.items()}
