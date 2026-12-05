@@ -1068,6 +1068,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "metal_pull",
+    srcs = [
+        "metal_pull.py",
+    ],
+    deps = [
+        ":__init__",
+        ":checkpoint_files",
+    ],
+)
+
+ts_py_library(
     name = "metal_reference",
     srcs = [
         "metal_reference.py",

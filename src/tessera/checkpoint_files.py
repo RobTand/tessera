@@ -4,6 +4,8 @@ import os
 import struct
 from pathlib import Path
 
+AUXILIARY_SUFFIXES = (".json", ".txt", ".jinja", ".model")
+
 
 def checkpoint_names(directory):
     return sorted(os.listdir(directory))
@@ -31,7 +33,7 @@ def read_serving_manifest(path: "str | Path") -> dict:
 
 def auxiliary_files(source):
     return [source / name for name in checkpoint_names(source)
-            if name.endswith((".json", ".txt", ".jinja", ".model"))]
+            if name.endswith(AUXILIARY_SUFFIXES)]
 
 
 def _leaf(name: str) -> str:
