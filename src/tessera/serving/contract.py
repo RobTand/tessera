@@ -2337,23 +2337,27 @@ def _native_extension(module_name_prefix: str, contract: Mapping[str, Any] | Non
         f"lane for it. Known: {known}.")
 
 
-def require_lane_route(lane: str, family: str, structure: str, target: str, contract: Mapping) -> None:
-    """Require the extension to back the module's family and structure."""
+def require_lane_route(lane: str, family: str, structure: str, target: str, contract: Mapping, *,
+                       platform: str | None = None, activation_contract: str | None = None) -> None:
+    """Require a lane launch for the module's dispatch scope."""
     from .dispatch_spec import (
         STRUCTURES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, WINDOW_GEMV_SYMBOL, route_launches,
     )
 
     entry = _native_extension(lane, contract)
+    unscoped = platform is None and activation_contract is None
     if family in entry["routes"] and structure in STRUCTURES:
-        if any(row["lane"] == lane or row["decoder"] == entry["lane"]["decoder"]
-               for row in route_launches(family, structure=structure, include_experimental=True)):
+        launches = route_launches(family, structure=structure, platform=platform,
+                                  activation_contract=activation_contract, include_experimental=True)
+        if any(row["lane"] == lane or row["decoder"] == entry["lane"]["decoder"] for row in launches):
             return
-        if structure == STRUCTURE_ROUTED_MOE and "column_rates_routed_moe" in entry["lane"].get("requires", {}):
+        if unscoped and (
+            (structure == STRUCTURE_ROUTED_MOE and "column_rates_routed_moe" in entry["lane"].get("requires", {}))
+            or (structure == STRUCTURE_DENSE and lane == WINDOW_GEMV_SYMBOL.split("::")[0])
+        ):
             return
-        # The contract still publishes the legacy dense GEMV wire reader.
-        if structure == STRUCTURE_DENSE and lane == WINDOW_GEMV_SYMBOL.split("::")[0]:
-            return
-    raise ValueError(f"{target}: lane {lane!r} does not back {family} with structure {structure!r}")
+    scope = "" if unscoped else f" with platform={platform!r}, activation_contract={activation_contract!r}"
+    raise ValueError(f"{target}: lane {lane!r} does not back {family} with structure {structure!r}{scope}")
 
 
 def lane_decoder(module_name_prefix: str, contract: Mapping[str, Any] | None = None) -> str:
