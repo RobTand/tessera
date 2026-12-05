@@ -435,3 +435,13 @@ def test_served_kl_score_accepts_tied_only_source_precision_body_and_rejects_ret
     with pytest.raises(ValueError, match="pricing model\\.embed_tokens"):
         score(args_leak, model, model, SimpleNamespace(prompt_logprobs=1), runtime, snapshot)
     assert not (tmp_path / "receipt_leak.json").exists()
+
+    # Routed MoE layers retain fixed router state (e.g. LFM's 32-element FP32 e_score_correction_bias)
+    # excluded from the compressed expert price; audit_pricing must accept that positive control.
+    from tools.tessera_served_kl import audit_pricing
+
+    experts = torch.nn.Module()
+    experts.register_buffer("e_score_correction_bias", torch.zeros(32, dtype=torch.float32))
+    experts.quant_method = SimpleNamespace(resident_tensors=lambda m: [("w", prepared_plane)])
+    routed_spec = {"structure": "routed_moe", "resident_bytes_resident_mode": priced}
+    assert audit_pricing({experts: ("experts", routed_spec)}, priced)["total_served_bytes"] == priced

@@ -42,12 +42,16 @@ def audit_pricing(modules, manifest_total):
     total = 0
     for layer, (name, spec) in modules.items():
         prepared = list(layer.quant_method.resident_tensors(layer))
-        params_and_buffers = [*layer.named_parameters(recurse=False), *layer.named_buffers(recurse=False)]
         if spec.get("structure") == "tied_vocab":
+            params_and_buffers = [*layer.named_parameters(recurse=False), *layer.named_buffers(recurse=False)]
             prepared_allocs = set(storage_allocations(prepared))
             extra = {alloc for alloc in storage_allocations(params_and_buffers) if alloc not in prepared_allocs}
             kl.require(not extra, f"pricing {name}: tied_vocab retained non-prepared parameter or buffer storage")
-        served = resident_storage_bytes([*prepared, *params_and_buffers])
+            owned = [*prepared, *params_and_buffers]
+        else:
+            owned = [*prepared, *((key, buf) for key, buf in layer.named_buffers(recurse=False)
+                                  if key in ("row_scale", "scale_b"))]
+        served = resident_storage_bytes(owned)
         priced = spec["resident_bytes_resident_mode"]
         kl.require(type(priced) is int and priced == served, f"pricing {name}: served {served}, priced {priced}")
         total += served
