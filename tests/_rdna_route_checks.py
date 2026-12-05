@@ -179,11 +179,11 @@ def topk_native_wiring(rd, monkeypatch, widths):
     for rows, capture in ((logits, False), (resolved.repeat(3, 1), True)):
         capturing[0] = capture
         want = small if rows.shape[0] == 4 else big
-        for expert_inverse, trusted, want_checks in ((None, False, 0), (inverse, True, 0), (inverse, False, 1)):
+        for expert_inverse, want_checks in ((None, 0), (inverse, 1)):
             calls.clear()
             checks.clear()
-            routing = rd.topk_route(rows, **options, expert_inverse=expert_inverse, trusted_inverse=trusted)
-            assert len(calls) == 1 and len(checks) == want_checks, (capture, expert_inverse, trusted)
+            routing = rd.topk_route(rows, **options, expert_inverse=expert_inverse)
+            assert len(calls) == 1 and len(checks) == want_checks, (capture, expert_inverse)
             (packed, top_k, scoring), kwargs = calls[0]
             assert packed.is_contiguous() and not packed.is_neg() and torch.equal(packed, rows.contiguous().resolve_neg())
             assert (top_k, scoring, kwargs["renormalize"], kwargs["routed_scaling_factor"]) == (2, 1, False, 2.5)
@@ -191,12 +191,14 @@ def topk_native_wiring(rd, monkeypatch, widths):
             assert (kwargs["expert_inverse"] is None) == (expert_inverse is None)
             assert routing.offsets is want[0] and routing.flat_sorted is want[1] and routing.rw_sorted is want[2]
             assert set(routing.prefixes) == widths  # a peak of at most 6 keeps the same widths
-    # An eager route reads the peak, so a trusted inverse that maps out of range still raises by name.
+    with pytest.raises(TypeError):
+        rd.topk_route(logits, **options, expert_inverse=inverse, trusted_inverse=True)
+    # An eager route reads the peak, so an inverse that maps out of range raises by name.
     capturing[0] = False
     checks.clear()
     native.topk_route_pack = lambda *args, **kwargs: bad
     with pytest.raises(GrammarError, match="expert_inverse"):
-        rd.topk_route(resolved.repeat(3, 1), **options, expert_inverse=inverse, trusted_inverse=True)
+        rd.topk_route(resolved.repeat(3, 1), **options, expert_inverse=inverse)
     assert not checks
 
 
@@ -251,7 +253,12 @@ def topk_matches_reference(rd):
     for args, message in (((ones._neg_view(), 2, 0, True, 1.), "lazy negative|contiguous"),
                           ((ones.double(), 2, 0, True, 1.), "FP32, BF16 or FP16"),
                           ((ones, 9, 0, True, 1.), "top_k"), ((ones, 17, 0, True, 1.), "top_k"),
-                          ((ones, 2, 2, True, 1.), "scoring")):
+                          ((ones, 2, 2, True, 1.), "scoring"),
+                          ((ones, 2, 0, True, float("nan")), "routed_scaling_factor"),
+                          ((ones, 2, 0, True, float("inf")), "routed_scaling_factor"),
+                          ((ones, 2, 0, True, float("-inf")), "routed_scaling_factor"),
+                          ((ones, 2, 0, True, 1e39), "routed_scaling_factor"),
+                          ((ones, 2, 0, True, -1e39), "routed_scaling_factor")):
         with pytest.raises(RuntimeError, match=message):
             ext.topk_route_pack(*args)
     with pytest.raises(RuntimeError, match="bias"):

@@ -134,6 +134,9 @@ def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_pla
     if router_logits is None:
         if expert_ids is None or routing_weights is None:
             raise ValueError("expert_ids and routing_weights are required without router_logits")
+        if (top_k != 0 or scoring_func != "sigmoid" or renormalize is not True
+                or routed_scaling_factor != 1.0 or bias is not None or expert_inverse is not None):
+            raise ValueError("monolithic routing options require router_logits")
     else:
         if expert_ids is not None or routing_weights is not None:
             raise ValueError("expert_ids and routing_weights must be absent with router_logits")

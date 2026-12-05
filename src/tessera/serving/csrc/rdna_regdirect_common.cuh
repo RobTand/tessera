@@ -1,6 +1,8 @@
 #pragma once
 
 #include "rdna_wmma.cuh"
+#include <cmath>
+#include <limits>
 #include <type_traits>
 
 namespace tessera::rdna {
@@ -922,6 +924,8 @@ inline RouteTables topk_route_pack_tensors(const at::Tensor& logits, int64_t top
     TORCH_CHECK(tokens * top_k <= INT32_MAX, "topk_route_pack allows at most INT32_MAX routes");
     TORCH_CHECK(score == route_score_sigmoid || score == route_score_softmax,
                 "topk_route_pack scoring must be 0 (sigmoid) or 1 (softmax)");
+    TORCH_CHECK(std::isfinite(scale) && std::abs(scale) <= double(std::numeric_limits<float>::max()),
+                "topk_route_pack routed_scaling_factor must be a finite FP32 number");
     TORCH_CHECK(!bias || (bias->device() == logits.device() && bias->scalar_type() == at::kFloat &&
                           bias->dim() == 1 && bias->size(0) == experts && bias->is_contiguous() && !bias->is_neg()),
                 "topk_route_pack bias must be contiguous FP32 [experts] on the logits device");

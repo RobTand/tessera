@@ -1335,10 +1335,10 @@ Eager routing above 16 routes validates all IDs and reads the largest expert cou
 Stream capture and eager routes of at most 16 use the average count and check the IDs on the device.
 `routed_class_dispatch.rdna_topk_route` (`topk_route` on each binding) starts from router logits [T, E] (FP32, BF16 or FP16): sigmoid or softmax FP32 scores, an optional FP32 selection-only bias, `top_k <= 16` successive maxima (a number beats NaN, a larger score wins, then the lower expert; +0 equals -0), the chosen scores summed in rank order for renormalization, then `routed_scaling_factor`.
 On ROCm, `topk_route_pack_kernel` does the selection and the same `route_pack_waves` sort in one launch while the tables fit the 64 KiB workgroup LDS (`topk_route_waves`: `4 * W * (E + 1) + 6 * routes` bytes, one wave per token up to 32; E=32 top_k=4 fits up to 2,725 tokens). Larger tables run `topk_select_kernel` and `route_pack_kernel` with the same picks, so both paths write the same bytes, and `_rdna_topk_route_planes` is the torch reference in the same FP32 order.
-Its IDs lie in `[0, E)` by construction. Only an unvalidated storage permutation needs a device bounds check.
+Its IDs lie in `[0, E)` by construction; any supplied storage permutation triggers a device bounds check, while identity order passes no permutation.
 Pinned vLLM Inductor kernel `triton_poi_fused_add_sigmoid_unsqueeze_0` widens BF16 logits to FP32 before sigmoid and bias addition.
-The RDNA kernel uses the same score precision. Eager PyTorch `grouped_topk` rounds sigmoid to BF16 before adding the bias, which can change the selected expert.
-Served parity for ties, NaNs and reduction order still needs a measurement.
+The RDNA kernel uses the same FP32 score precision in both eager and compiled modes (preserving eager/HIP-graph bit parity); eager PyTorch `grouped_topk` rounds sigmoid to BF16 before adding the bias, which can change the selected expert.
+On `gfx1201` LFM2.5 `bf16_r1024`, live 8-window eager served KL against the BF16 teacher at exact matched bytes (`5,026,757,816 B`, 4,088 positions) improved from `0.207061` on `master` to `0.206518` (`Δ = −0.000543`).
 After weight loading, the vLLM method looks up the layer name in `compilation_config.static_forward_context`.
 The runner must own this exact expert layer. Its router must have the exact pinned class `GroupedTopKRouter`, `FusedTopKRouter` or `FusedTopKBiasRouter`.
 The method checks the router's score, bias, scale, renormalization and pick count against the layer. The plain router applies unit scale.

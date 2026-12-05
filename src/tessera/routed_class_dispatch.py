@@ -316,12 +316,11 @@ def validate_rdna_topk_args(router_logits, *, top_k, scoring_func="sigmoid", ren
 
 def rdna_topk_route(router_logits, widths: tuple[int, ...], *, top_k: int, scoring_func="sigmoid",
                     renormalize=True, routed_scaling_factor=1.0, bias=None, expert_inverse=None,
-                    trusted_inverse=False, load=None) -> _Routing:
+                    load=None) -> _Routing:
     """Route each token of router_logits [T, E] to its top_k experts and sort the routes.
 
     On ROCm, ``load`` returns the binding whose ``topk_route_pack`` does both in one launch.
-    Selected IDs lie in [0, E), so no ID check runs unless an ``expert_inverse`` that the caller
-    did not validate at load (``trusted_inverse``) can map one out of range.
+    Selected IDs lie in [0, E), so no ID check runs unless an ``expert_inverse`` is supplied.
     """
     validate_rdna_topk_args(router_logits, top_k=top_k, scoring_func=scoring_func, renormalize=renormalize,
                             routed_scaling_factor=routed_scaling_factor, bias=bias, expert_inverse=expert_inverse)
@@ -338,8 +337,7 @@ def rdna_topk_route(router_logits, widths: tuple[int, ...], *, top_k: int, scori
     if tables is None:
         tables = _rdna_topk_route_planes(logits, top_k=top_k, scoring_func=scoring_func, **options)
     message = f"RDNA expert_inverse must map every expert into [0, {experts})"
-    return _rdna_routing(router_logits, tables, experts, widths, top_k,
-                         inverse is None or trusted_inverse, message)
+    return _rdna_routing(router_logits, tables, experts, widths, top_k, inverse is None, message)
 
 
 @dataclasses.dataclass(frozen=True)

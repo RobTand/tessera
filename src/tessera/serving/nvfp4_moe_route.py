@@ -580,7 +580,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                 x, topk_ids, topk_weights,
                 apply_router_weight_on_input=bool(getattr(layer, "apply_router_weight_on_input", False)),
                 swiglu_limit=getattr(layer, "swiglu_limit", None))
-            self._record(layer, x)
+            if x.shape[0]:
+                self._record(layer, x)
             return out
 
         def apply_monolithic(self, layer, x, router_logits, input_ids=None):

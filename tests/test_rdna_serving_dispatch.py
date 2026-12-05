@@ -1278,6 +1278,16 @@ def test_published_rdna_op_accepts_one_routing_input(family, two_term, fake):
         for bad_ids, bad_weights, raw in ((ids, weights, logits), (None, None, None), (ids, None, None), (None, weights, None)):
             with pytest.raises(ValueError, match="expert_ids.*routing_weights"):
                 op(x, bad_ids, bad_weights, *args, router_logits=raw)
+        for bad_kw in (
+            dict(expert_inverse=torch.arange(2, dtype=torch.int32)),
+            dict(bias=torch.zeros(2)),
+            dict(top_k=1),
+            dict(scoring_func="softmax"),
+            dict(renormalize=False),
+            dict(routed_scaling_factor=2.0),
+        ):
+            with pytest.raises(ValueError, match="require router_logits"):
+                op(x, ids, weights, *args, **bad_kw)
 
 
 def _check_monolithic_policy(monkeypatch, layer, model, owner, method, router):
@@ -1486,6 +1496,9 @@ def test_monolithic_method_routes_live_logits(monkeypatch, routing_method):
     events.clear()
     empty = method.apply_monolithic(layer, x[:0], logits[:0])
     assert empty.shape == (0, 64) and empty.dtype == torch.bfloat16
+    assert events == []
+    empty_mod = method.apply(layer, x[:0], weights[:0], ids[:0], None, None)
+    assert empty_mod.shape == (0, 64) and empty_mod.dtype == torch.bfloat16
     assert events == []
     for bad in (logits[:0, :2], logits[:0].double(), logits[:0].flatten(), logits[:0].to("meta")):
         with pytest.raises(ValueError, match="router_logits"):
