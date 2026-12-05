@@ -11,9 +11,12 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from tessera.alphabet import E4M3_GRID
+from tessera.cached_unit import CachedUnitIdentity, encoding_input_identity, tensor_identity
 from tessera.export import ActivationSource
 from tessera.errors import GrammarError
 from tessera.compensate import regularize_hessian
+from tessera.hessian_capture import capture_sha256_from_units
 from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
 from hessian_reference_support import POLICY, build_reference, reference, write_json
@@ -69,6 +72,32 @@ def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
         assert torch.equal(kwargs['ldl'], torch.eye(4))
         assert torch.equal(kwargs['refit_metric'], torch.ones(4))
         assert torch.equal(kwargs['refit_metric_trailing'], torch.ones(4))
+
+
+def test_cached_intake_refuses_nonzero_zero_count_commitment(zero_count):
+    handoff, document, H, _, _ = zero_count()
+    weight = torch.ones(4, 4)
+
+    def derive(weight, name, _unit, grid, rate, *, activation):
+        return encoding_input_identity(weight, name, grid, rate, activation=activation)
+
+    def cached_hessian():
+        source = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE,
+                                               resident_hessians=H)
+        with source.hessians:
+            identity = CachedUnitIdentity(derive, source)
+            identity(weight, 'b.weight', None, E4M3_GRID, 1024)
+            assert identity.record()['witness'] == {'unit': 'b', 'agreed': True}
+            return identity(weight, 'a.weight', None, E4M3_GRID, 1024)['calibration']['hessian']
+
+    assert cached_hessian() == tensor_identity(torch.zeros(4, 4))
+    document['hessians']['a'] = tensor_identity(torch.eye(4))
+    digest = capture_sha256_from_units(
+        document['provenance'], {name: item['sha256'] for name, item in document['hessians'].items()})
+    document['capture_sha256'] = document['rows'][0]['capture_sha256'] = digest
+    write_json(handoff, document)
+    with pytest.raises(GrammarError, match='a: zero-count Hessian commitment'):
+        cached_hessian()
 
 
 @pytest.mark.parametrize('H, expected_shapes, expected_weights', [
@@ -149,6 +178,29 @@ except GrammarError as error:
 value = struct.unpack('>d', struct.pack('>Q', 1))[0]
 assert not _zero_max_abs(value), "zero check accepted a binary64 subnormal"
 """, True, handoff, *CANONICAL_CAPTURE)
+
+
+@pytest.mark.parametrize('field,match', [
+    ('max_abs', 'canonical H source max_abs'),
+    ('hessian', r'consumed Hessian must contain only \+0\.0 at zero count'),
+])
+def test_zero_count_reader_refuses_subnormal_payload_with_flush_denormal(zero_count, field, match):
+    if field == 'max_abs':
+        value = struct.unpack('>d', struct.pack('>Q', 1))[0]
+        handoff, *_ = zero_count(max_abs=value, census_a={'max_abs': 0.0})
+    else:
+        H = torch.zeros(4, 4)
+        H.view(torch.int32)[0, 0] = 1
+        handoff, *_ = zero_count(hessian=H)
+    _run_denormal_probe("""
+import pytest
+from tessera.errors import GrammarError
+from tessera.hessian_capture import ReferenceHessians
+
+with ReferenceHessians(sys.argv[1], canonical_capture=tuple(sys.argv[3:])) as owner:
+    with pytest.raises(GrammarError, match=sys.argv[2]):
+        owner['a']
+""", True, handoff, match, *CANONICAL_CAPTURE)
 
 
 @pytest.mark.parametrize('resident', [False, True], ids=['streaming', 'resident'])
@@ -248,7 +300,6 @@ def test_forged_commitments_or_bounds_refuse_without_tensor_load(reference,monke
 
 
 def test_commitment_cannot_forge_actual_h_with_resealed_row(reference):
-    from tessera.hessian_capture import capture_sha256_from_units
     handoff,payload,_,_,_=reference
     payload['hessians']['a']['sha256']='0'*64
     digest=capture_sha256_from_units(payload['provenance'],{n:v['sha256'] for n,v in payload['hessians'].items()})
@@ -275,7 +326,6 @@ def test_returned_h_is_detached_and_owner_does_not_retain_it(reference):
 
 
 def test_for_unit_and_cached_wire_identity_consume_verified_h(reference):
-    from tessera.cached_unit import encoding_input_identity
     from types import SimpleNamespace
     handoff,_,_,canonical,_=reference
     source=ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE,ldlq_sigma=None)

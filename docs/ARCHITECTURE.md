@@ -5191,7 +5191,9 @@ The reference and the census record non-negative integer counts. At zero count,
 the census and source file must record a finite `max_abs` equal to zero. The
 source file must hold contiguous float32 tensors of shapes `[0, columns]` for
 inputs and `[columns, columns]` for the Hessian. Each Hessian element must be
-`+0.0` exactly. LDLQ regularizes the all-zero Hessian to
+`+0.0` exactly. The reader checks each zero-count commitment against the
+digest of that tensor before it supplies the commitment to the capture seal
+or cached-wire intake. LDLQ regularizes the all-zero Hessian to
 `(1 + sigma_reg) * I`. The diagonal-power refit uses uniform weights for an
 all-zero Hessian.
 

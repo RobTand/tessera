@@ -20,6 +20,7 @@ import threading
 from types import MappingProxyType
 
 from .grammar import GrammarError
+from .tensor_digest import zero_float32_square_digest
 
 #: The three provenance fields that name *which* token prefix a Hessian was
 #: fit on.  ``capture_h_full.py`` writes all three: the sha of the calibration
@@ -535,7 +536,15 @@ class ReferenceHessians(Mapping):
 
     def committed_units(self):
         self.require_current()
-        return {name:item['sha256'] for name,item in self._document['hessians'].items()}
+        return {name: self._checked_commitment(name)['sha256'] for name in self._document['hessians']}
+
+    def _checked_commitment(self, name):
+        item = self._document['hessians'][name]
+        if self._document['counts'][name] == 0:
+            columns = self._canonical['identity']['units'][name][1]
+            if item['sha256'] != zero_float32_square_digest(columns):
+                raise GrammarError(f'{name}: zero-count Hessian commitment must describe an all-+0.0 tensor')
+        return item
 
     def commitment(self, name):
         """One unit's sealed tensor identity, served without reading its bytes.
@@ -554,7 +563,7 @@ class ReferenceHessians(Mapping):
         """
         with self._lock:
             self.require_current()
-            item = self._document['hessians'][name]
+            item = self._checked_commitment(name)
             self._committed_served.add(name)
             return dict(item, shape=list(item['shape']))
 
