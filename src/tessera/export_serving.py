@@ -186,7 +186,7 @@ from tessera.serving.contract import (  # noqa: E402
 from tessera.errors import GrammarError
 from tessera.embedding_export import EMBEDDING_WEIGHT, OWNER as EMBEDDING_OWNER, encode_embedding, plan_embedding
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
-                              module_activation_contract, requires_input_global_scale)
+                              module_activation_contract, requires_input_global_scale, routed_native_library)
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
 from tessera.serving.scheme import (  # noqa: E402
@@ -1702,9 +1702,15 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     stack-wide tensors. CUDA E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
     RDNA (``gfx1151``/``gfx1201``): priced directly from ``rdna_routed_stack_resident_bytes``
     over rank-local cuts, holding the tables ``table_plan.rdna_routed_table_plan`` keeps,
-    without vendor-locking portable ``native_library`` metadata.
+    without vendor-locking portable ``native_library`` metadata.  On every backend the
+    library and the activation contract are the planner's (``metadata.routed_native_library``,
+    ``metadata.module_activation_contract``); ``None`` is the legacy omission.
     """
     require_resident_pricing_backend(backend, allow_rdna=True)
+    fields = {key: value for key, value in (("native_library", native_library),
+                                            ("activation_contract", activation_contract)) if value is not None}
+    module_activation_contract(family, fields, "routed stack")
+    routed_native_library(family, fields, "routed stack")
     if is_rdna_pricing_backend(backend):
         from tessera.table_plan import rdna_routed_table_plan
 
@@ -1831,7 +1837,10 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
             expert_classes=record["expert_classes"], native_library=record["native_library"],
             activation_contract=record["activation_contract"], backend=backend)
         old = record["resident_bytes_resident_mode"]
-        record["resident_bytes_resident_mode"] = sum(price())
+        try:
+            record["resident_bytes_resident_mode"] = sum(price())
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from exc
         moved[name] = record["resident_bytes_resident_mode"] - old
         prices.append(price)
     totals = out["totals"]

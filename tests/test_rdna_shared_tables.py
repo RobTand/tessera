@@ -22,7 +22,7 @@ import torch
 
 from _rdna_units import channel_unit, live_rdna, lut_unit, table_sha256
 from tessera import rdna_regdirect, rdna_regdirect_bf16
-from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T2
+from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T2, REGDIRECT_LIBRARY
 from tessera.rdna_fragment_wire import decode_rdna_fragment
 from tessera.rdna_fragment_wire_a4 import decode_a4_fragment, repack_a4_stack
 from tessera.resident_pricing import RDNA_PRICING_PLATFORMS, rdna_routed_stack_resident_bytes
@@ -262,7 +262,8 @@ def test_qwen4_scale_saving_is_767_tables_per_layer(config):
                     "cols": 64, "rates": RATES, "window_bits": 14, "table_sha256": key(e, role)}
                    for e in range(experts) for role in ("gate_proj", "up_proj", "down_proj")]
         return sum(export.routed_stack_resident_bytes(published, experts, layouts, expert_classes=None,
-                                                      native_library=None, activation_contract=contract,
+                                                      native_library=REGDIRECT_LIBRARY if contract == FP8_T2 else None,
+                                                      activation_contract=contract,
                                                       backend="gfx1201"))
 
     saving = layers * (price(lambda e, role: _sha(f"{e}.{role}")) - price(lambda e, role: _sha("one table")))

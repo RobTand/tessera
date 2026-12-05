@@ -789,6 +789,19 @@ def test_the_repricer_moves_shared_candidate_prices(exported):
         export.reprice_routed_tables(missing, wires.__getitem__)
 
 
+def test_the_repricer_refuses_a_library_or_contract_it_cannot_price(exported_rdna):
+    """An invalid ``native_library`` or ``activation_contract`` is refused rather than
+    written back."""
+    import copy
+
+    manifest, wires, _tensors = exported_rdna
+    for field in ("native_library", "activation_contract"):
+        broken = copy.deepcopy(manifest)
+        broken["modules"][STACK][field] = "invalid"
+        with pytest.raises(ValueError, match=field):
+            export.reprice_routed_tables(broken, wires.__getitem__)
+
+
 def test_an_rdna_manifest_is_priced_by_the_tables_its_owner_holds(exported_rdna, monkeypatch):
     """A gfx1201 export prices the routed stack by the tables the RDNA owner holds: the
     wires' units build an owner that holds one E4M3 table for every expert and projection,
