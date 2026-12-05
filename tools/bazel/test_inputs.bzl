@@ -56,6 +56,14 @@ TEST_INPUTS = {
         ],
         reason = "The test reads the files named by the seven measured rows in the scope manifest.",
     ),
+    "//tests:test_route_census_nvfp4_fused": struct(
+        data = [
+            "%s/row-%d/%s" % (_QWEN4_V81_ROOT, row, file)
+            for row in range(1, 8)
+            for file in ("census.json", "config.json")
+        ],
+        reason = "The test reads census and config paths from the Qwen4 v81 scope rows.",
+    ),
     "//tests:test_projection": struct(
         data = ["//tests:data/legacy/bf16-1024-window-channel-256c.tessera"],
         reason = "the child decoder reads this fixture through its computed legacy directory.",

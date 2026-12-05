@@ -20824,6 +20824,7 @@ ts_py_library(
         "test_route_census_nvfp4_fused.py",
     ],
     data = [
+        "//:docs/measurements/census/qwen4-35b-a3b-v81/scope.json",
         "//experiments:results/glm53_img_n_v70_config.json",
         "//experiments:results/glm53_img_n_v70_tp2_census.json",
         "//experiments:results/glm53_r768_stub_base_config.json",
