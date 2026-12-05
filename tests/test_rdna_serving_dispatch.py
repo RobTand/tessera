@@ -1918,20 +1918,60 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
             g2.replay()
             torch.cuda.synchronize()
             assert _same_bits(inf_captured, inf_expect)
-        # Direct native binding must catch independent storage-alias mutation without hitting a stale cache.
+        # Direct native binding must catch temporary expired storage-alias mutations (after del alias)
+        # on both expert_offsets and duplicate kperm, and captured graph replay must zero any invalid
+        # column slice rather than leaving unwritten output memory if planes are mutated post-capture.
         flat = torch.tensor([0, rows - 1], device=device)
         out = torch.empty((2, 128), device=device, dtype=torch.bfloat16)
         raw_planes = [t.clone() for t in (stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables))]
-        eo_alias = torch.empty(0, dtype=torch.int64, device=device).set_(raw_planes[4].untyped_storage())
         if family == "e2m1":
             ext = rdna_regdirect_a4._extension(flat)
             ext.gather(raw_planes, flat, out, rows, 12)
+            # Create alias AFTER first gather, corrupt kperm to duplicates, then drop alias before next call.
+            kp_alias = torch.empty(0, dtype=torch.int32, device=device).set_(raw_planes[2].untyped_storage())
+            kp_saved = raw_planes[2].clone()
+            kp_alias.zero_()
+            del kp_alias
+            with pytest.raises(RuntimeError, match="kperm"):
+                ext.gather(raw_planes, flat, out, rows, 12)
+            raw_planes[2].copy_(kp_saved)
+            # Corrupt expert_offsets via temporary alias, drop alias, verify refusal.
+            eo_alias = torch.empty(0, dtype=torch.int64, device=device).set_(raw_planes[4].untyped_storage())
             eo_alias[1] = raw_planes[0].numel() + 16
+            del eo_alias
             with pytest.raises(RuntimeError, match="expert_offsets"):
                 ext.gather(raw_planes, flat, out, rows, 12)
         else:
             ext = (rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(flat)
             ext.gather(raw_planes, stack.scales, flat, out, rows, 12)
+            kp_alias = torch.empty(0, dtype=torch.int32, device=device).set_(raw_planes[2].untyped_storage())
+            kp_saved = raw_planes[2].clone()
+            kp_alias.zero_()
+            del kp_alias
+            with pytest.raises(RuntimeError, match="kperm"):
+                ext.gather(raw_planes, stack.scales, flat, out, rows, 12)
+            raw_planes[2].copy_(kp_saved)
+            eo_alias = torch.empty(0, dtype=torch.int64, device=device).set_(raw_planes[4].untyped_storage())
             eo_alias[1] = raw_planes[0].numel() + 32
+            del eo_alias
             with pytest.raises(RuntimeError, match="expert_offsets"):
                 ext.gather(raw_planes, stack.scales, flat, out, rows, 12)
+        # Post-capture kperm corruption inside a captured graph must zero every duplicated/missing slice.
+        post_planes = [t.clone() for t in (stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables))]
+        post_out = torch.full((2, 128), 3.25, device=device, dtype=torch.bfloat16)
+        if family == "e2m1":
+            ext.gather(post_planes, flat, post_out, rows, 12)
+        else:
+            ext.gather(post_planes, stack.scales, flat, post_out, rows, 12)
+        torch.cuda.synchronize()
+        g3 = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g3):
+            if family == "e2m1":
+                ext.gather(post_planes, flat, post_out, rows, 12)
+            else:
+                ext.gather(post_planes, stack.scales, flat, post_out, rows, 12)
+        post_planes[2].zero_()
+        post_out.fill_(3.25)
+        g3.replay()
+        torch.cuda.synchronize()
+        assert _same_bits(post_out, torch.zeros_like(post_out))

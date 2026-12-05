@@ -550,31 +550,23 @@ __global__ __launch_bounds__(launch_threads) void kernel_paired(Params p, unsign
     kernel_impl<L, P, NT, MT, false, true>(p, items);
 }
 
-// One wave decodes the 16 rows of the requested row's wave block for one sorted K group. The two
+// One wave decodes the 16 rows of the requested row's wave block for one original K group. The two
 // lanes of that row widen their eight E4M3FN bytes exactly, scale them and store BF16 in original order.
 template<int L>
 __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, GatherArgs g) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    gather_rows(g, [&](int row, int slot, uint16_t* out, int lane) {
-        const int* prefix = p.rate_offsets;
-        const int wave = (row >> 4) & 3, original = p.kperm[slot];
-        const int64_t eo0 = p.expert_offsets[0], eo1 = p.expert_offsets[1];
-        const int64_t tiles = (int64_t(p.rows) + 63) >> 6;
-        const int64_t total_rate = prefix[p.groups];
-        const int64_t p0 = prefix[slot], p1 = prefix[slot + 1];
-        const int r = int(p1 - p0);
-        if (eo0 < 0 || eo0 > eo1 || eo1 > g.words_numel || prefix[0] != 0 ||
-            p0 < 0 || p1 < p0 || p1 > total_rate || r < 1 || r > 8 ||
-            total_rate <= 0 || total_rate > int64_t(p.groups) * 8 ||
-            tiles * total_rate * 32 > eo1 - eo0 ||
-            unsigned(original) >= unsigned(p.groups)) return;
-        const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + eo0
-                            + int64_t(row >> 6) * total_rate * 32;
+    gather_rows(g, [&](int row, int orig, uint16_t* out, int lane) -> bool {
+        tessera::rdna::GatherSlot s{};
+        if (!tessera::rdna::gather_validate_slot(p.kperm, p.rate_offsets, p.expert_offsets, p.words, g.words_numel,
+                                                 p.rows, p.groups, orig, 32, false, lane, s)) return false;
+        const int wave = (row >> 4) & 3;
+        const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + s.eo0
+                            + int64_t(row >> 6) * s.total_rate * 32;
         History history;
-        __builtin_memcpy(&history, __builtin_assume_aligned(p.seeds + gather_seed(row, p.groups, slot) + 8 * (lane >> 4), 16), 16);
+        __builtin_memcpy(&history, __builtin_assume_aligned(p.seeds + gather_seed(row, p.groups, s.slot) + 8 * (lane >> 4), 16), 16);
         auto decode = [&](auto tag) {
             constexpr int R = decltype(tag)::value;
-            uint64_t bits = wire_bits<R, false>(plane + (p0 + wave * (8 * R) / 32) * 32 + lane, wave);
+            uint64_t bits = wire_bits<R, false>(plane + (s.p0 + wave * (8 * R) / 32) * 32 + lane, wave);
             uint64_t bytes = decode8<L, R>(bits, history, p.tables, lane);
             if ((lane & 15) != (row & 15)) return;
             const float scale = p.w_scale[row];
@@ -582,14 +574,15 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
             #pragma unroll
             for (int j = 0; j < 8; ++j)
                 values[j] = round_bf16(__fmul_rn(e4m3fn_byte_to_f32(uint8_t(bytes >> (8 * j))), scale));
-            __builtin_memcpy(__builtin_assume_aligned(out + 16 * original + 8 * (lane >> 4), 16), &values, 16);
+            __builtin_memcpy(__builtin_assume_aligned(out + 16 * orig + 8 * (lane >> 4), 16), &values, 16);
         };
         #define RDNA_RATE(R) case R: decode(std::integral_constant<int, R>{}); break
-        switch (r) {
+        switch (s.rate) {
             RDNA_RATE(1); RDNA_RATE(2); RDNA_RATE(3); RDNA_RATE(4);
             RDNA_RATE(5); RDNA_RATE(6); RDNA_RATE(7); RDNA_RATE(8);
         }
         #undef RDNA_RATE
+        return true;
     });
 #endif
 }

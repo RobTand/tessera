@@ -517,8 +517,8 @@ TESSERA_RDNA_HD constexpr int route_rank(unsigned peers, int lane) {
 }
 TESSERA_RDNA_HD constexpr int route_leader(unsigned peers) { return 31 - __builtin_clz(peers); }
 
-// Vocabulary gather for a dense E = P = 1 stack. One Wave32 block owns one (token, sorted K-group
-// slot) item; items fill the X grid and blocks stride over them. Offsets are int64 at every vocabulary.
+// Vocabulary gather for a dense E = P = 1 stack. One Wave32 block owns one (token, original K-group)
+// item; items fill the X grid and blocks stride over them. Offsets are int64 at every vocabulary.
 constexpr unsigned gather_threads = 32;
 
 struct GatherArgs {
@@ -721,24 +721,63 @@ __global__ void sum_routes_kernel(const uint16_t* routed, const uint16_t* shared
 #endif
 }
 
-// decode(row, slot, out_row, lane) runs on all 32 lanes, so DPP decoders see a full wave. An ID
-// outside [0, rows) zeroes its output row and reads no weight plane.
+// decode(row, orig, out_row, lane) runs on all 32 lanes, so DPP decoders see a full wave, and
+// returns false if any index plane is malformed so the output slice is zeroed with no OOB read.
+// An ID outside [0, rows) zeroes its output row and reads no weight plane.
 template<class Decode>
 __device__ __forceinline__ void gather_rows(const GatherArgs& g, Decode decode) {
     const uint64_t items = uint64_t(g.tokens) * unsigned(g.slots);
     const int lane = threadIdx.x;
     for (uint64_t item = blockIdx.x; item < items; item += gridDim.x) {
         const int64_t token = int64_t(item / unsigned(g.slots));
-        const int slot = int(item % unsigned(g.slots));
+        const int orig = int(item % unsigned(g.slots));
         const int64_t id = g.ids64 ? static_cast<const int64_t*>(g.ids)[token] : static_cast<const int32_t*>(g.ids)[token];
         const int row = __builtin_amdgcn_readfirstlane(id >= 0 && id < g.rows ? int(id) : -1);
         uint16_t* out = g.out + token * (int64_t(g.slots) * 16);
-        if (row >= 0) decode(row, slot, out, lane);
-        else if (lane < 2) {
-            const uint4 zero = make_uint4(0, 0, 0, 0);
-            __builtin_memcpy(__builtin_assume_aligned(out + 16 * slot + 8 * lane, 16), &zero, sizeof(zero));
+        if (row < 0 || !decode(row, orig, out, lane)) {
+            if (lane < 2) {
+                const uint4 zero = make_uint4(0, 0, 0, 0);
+                __builtin_memcpy(__builtin_assume_aligned(out + 16 * orig + 8 * lane, 16), &zero, sizeof(zero));
+            }
         }
     }
+}
+
+struct GatherSlot { int slot, rate; int64_t eo0, p0, total_rate; };
+
+// Wave-uniform lookup of the unique sorted slot mapped to original K group `orig`, or -1 if absent/duplicated.
+__device__ __forceinline__ int gather_find_slot(const int32_t* kperm, int groups, int orig, int lane) {
+    int slot = -1, hits = 0;
+    for (int base = 0; base < groups; base += 32) {
+        const int idx = base + lane;
+        const unsigned m = __builtin_amdgcn_ballot_w32(idx < groups && kperm[idx] == orig);
+        hits += __builtin_popcount(m);
+        if (m) slot = base + __builtin_ctz(m);
+    }
+    return hits == 1 ? slot : -1;
+}
+
+// Validate unique kperm slot, expert_offsets interval, rate_offsets bounds, and optional 16-byte
+// effective words alignment on all 32 lanes before any weight-plane load.
+__device__ __forceinline__ bool gather_validate_slot(
+    const int32_t* kperm, const int32_t* prefix, const int64_t* expert_offsets, const void* words,
+    int64_t words_numel, int rows, int groups, int orig, int words_per_slot_rate, bool align16,
+    int lane, GatherSlot& s) {
+    const int slot = gather_find_slot(kperm, groups, orig, lane);
+    if (slot < 0) return false;
+    const int64_t eo0 = expert_offsets[0], eo1 = expert_offsets[1];
+    const int64_t tiles = (int64_t(rows) + 63) >> 6;
+    const int64_t total_rate = prefix[groups];
+    const int64_t p0 = prefix[slot], p1 = prefix[slot + 1];
+    const int64_t r = p1 - p0;
+    if (eo0 < 0 || eo0 > eo1 || eo1 > words_numel || prefix[0] != 0 ||
+        p0 < 0 || p1 < p0 || p1 > total_rate || r < 1 || r > 8 ||
+        total_rate <= 0 || total_rate > int64_t(groups) * 8 ||
+        tiles * total_rate * words_per_slot_rate > eo1 - eo0) return false;
+    if (align16 && ((reinterpret_cast<uintptr_t>(words) + size_t(eo0) * sizeof(int32_t)) & 15) != 0)
+        return false;
+    s = {slot, int(r), eo0, p0, total_rate};
+    return true;
 }
 
 template<class Params>
@@ -912,10 +951,7 @@ inline hipError_t topk_route_pack_split(TopkRoute r, RoutePack p, int32_t* ids, 
 #include <c10/core/DeviceGuard.h>
 #include <c10/hip/HIPException.h>
 #include <c10/hip/HIPStream.h>
-#include <c10/util/intrusive_ptr.h>
-#include <deque>
 #include <initializer_list>
-#include <mutex>
 #include <optional>
 #include <torch/csrc/utils/pybind.h>
 #include <pybind11/stl.h>
@@ -1053,75 +1089,19 @@ inline GatherArgs gather_args(const at::Tensor& ids, const at::Tensor& out, int6
             words_numel, int(groups), int(rows), ids.scalar_type() == at::kLong};
 }
 
-// Validate the contents of expert_offsets, rate_offsets and kperm (and optional 16-byte alignment of
-// words + expert_offsets[0]). Only exclusive, non-inference, version-tracked index planes are cached
-// (for the live owner's full lifetime, with no FIFO eviction); aliased or inference index planes are
-// always validated directly without calling version_counter().
+// Validate expert_offsets, rate_offsets, kperm (and optional 16-byte alignment of
+// words + expert_offsets[0]) directly from live storage whenever the stream is not capturing.
+// Retaining no host cache prevents stale alias hits, cache growth, and inference_mode failures;
+// during HIP graph capture/replay, gather_rows_kernel enforces every bound, alignment, and
+// unique-column bijection invariant on device and zeroes any invalid column slice.
 inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kperm, const at::Tensor& rate_offsets,
                                  const at::Tensor& expert_offsets, int64_t tiles, int64_t groups,
                                  int64_t words_per_slot_rate, bool require_16b_words, hipStream_t stream) {
-    struct Entry {
-        c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl> words, kperm, rate_offsets, expert_offsets;
-        const c10::StorageImpl *kperm_storage, *rate_storage, *expert_storage;
-        uint32_t kperm_ver, rate_ver, expert_ver;
-        const void *words_ptr, *kperm_ptr, *rate_ptr, *expert_ptr;
-        int64_t words_numel, tiles, groups, words_per_slot_rate;
-        bool require_16b_words;
-    };
-    static std::mutex mu;
-    static std::deque<Entry> cache;
-
-    auto exclusive_tracked = [](const at::Tensor& t) {
-        return !t.is_inference() &&
-               t.storage_offset() == 0 &&
-               t.storage().nbytes() == t.nbytes() &&
-               t.storage().unique();
-    };
-    const bool cacheable = exclusive_tracked(kperm) && exclusive_tracked(rate_offsets) &&
-                           exclusive_tracked(expert_offsets);
-    auto* const w_impl = words.unsafeGetTensorImpl();
-    auto* const k_impl = kperm.unsafeGetTensorImpl();
-    auto* const r_impl = rate_offsets.unsafeGetTensorImpl();
-    auto* const e_impl = expert_offsets.unsafeGetTensorImpl();
-    const void* const w_ptr = words.const_data_ptr();
-    const void* const k_ptr = kperm.const_data_ptr();
-    const void* const r_ptr = rate_offsets.const_data_ptr();
-    const void* const e_ptr = expert_offsets.const_data_ptr();
-    const int64_t w_numel = words.numel();
-    uint32_t k_ver = 0, r_ver = 0, e_ver = 0;
-    const c10::StorageImpl *k_st = nullptr, *r_st = nullptr, *e_st = nullptr;
-
-    if (cacheable) {
-        k_ver = k_impl->version_counter().current_version();
-        r_ver = r_impl->version_counter().current_version();
-        e_ver = e_impl->version_counter().current_version();
-        k_st = kperm.storage().unsafeGetStorageImpl();
-        r_st = rate_offsets.storage().unsafeGetStorageImpl();
-        e_st = expert_offsets.storage().unsafeGetStorageImpl();
-        std::lock_guard<std::mutex> lock(mu);
-        for (auto it = cache.begin(); it != cache.end();) {
-            auto wl = it->words.lock(), kl = it->kperm.lock(), rl = it->rate_offsets.lock(), el = it->expert_offsets.lock();
-            if (!wl || !kl || !rl || !el) {
-                it = cache.erase(it);
-                continue;
-            }
-            if (wl.get() == w_impl && kl.get() == k_impl && rl.get() == r_impl && el.get() == e_impl &&
-                it->kperm_storage == k_st && it->rate_storage == r_st && it->expert_storage == e_st &&
-                it->kperm_ver == k_ver && it->rate_ver == r_ver && it->expert_ver == e_ver &&
-                it->words_ptr == w_ptr && it->kperm_ptr == k_ptr && it->rate_ptr == r_ptr && it->expert_ptr == e_ptr &&
-                it->words_numel == w_numel && it->tiles == tiles && it->groups == groups &&
-                it->words_per_slot_rate == words_per_slot_rate && it->require_16b_words == require_16b_words) {
-                return;
-            }
-            ++it;
-        }
-    }
-
     hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
     C10_HIP_CHECK(hipStreamIsCapturing(stream, &cap));
-    TORCH_CHECK(cap == hipStreamCaptureStatusNone,
-                "RDNA gather index planes must be validated before HIP graph capture");
+    if (cap != hipStreamCaptureStatusNone) return;
 
+    const int64_t w_numel = words.numel();
     at::Tensor eo_cpu = expert_offsets.to(at::kCPU).contiguous();
     at::Tensor ro_cpu = rate_offsets.to(at::kCPU).contiguous();
     at::Tensor kp_cpu = kperm.to(at::kCPU).contiguous();
@@ -1132,7 +1112,7 @@ inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kper
     TORCH_CHECK(eo[0] >= 0 && eo[0] <= eo[1] && eo[1] <= w_numel,
                 "RDNA gather expert_offsets must define a valid interval inside words");
     if (require_16b_words) {
-        const uintptr_t eff = reinterpret_cast<uintptr_t>(w_ptr) + size_t(eo[0]) * sizeof(int32_t);
+        const uintptr_t eff = reinterpret_cast<uintptr_t>(words.const_data_ptr()) + size_t(eo[0]) * sizeof(int32_t);
         TORCH_CHECK(eff % 16 == 0,
                     "RDNA gather effective words address (words + expert_offsets[0]) must be 16-byte aligned");
     }
@@ -1156,25 +1136,6 @@ inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kper
         TORCH_CHECK(orig >= 0 && orig < groups && !seen[size_t(orig)],
                     "RDNA gather kperm must be a permutation of 0..groups-1");
         seen[size_t(orig)] = 1;
-    }
-
-    if (cacheable) {
-        std::lock_guard<std::mutex> lock(mu);
-        for (auto it = cache.begin(); it != cache.end();) {
-            if (it->words.expired() || it->kperm.expired() || it->rate_offsets.expired() || it->expert_offsets.expired()) {
-                it = cache.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        cache.push_back(Entry{
-            c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(words.getIntrusivePtr()),
-            c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(kperm.getIntrusivePtr()),
-            c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(rate_offsets.getIntrusivePtr()),
-            c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(expert_offsets.getIntrusivePtr()),
-            k_st, r_st, e_st, k_ver, r_ver, e_ver, w_ptr, k_ptr, r_ptr, e_ptr, w_numel, tiles, groups,
-            words_per_slot_rate, require_16b_words,
-        });
     }
 }
 

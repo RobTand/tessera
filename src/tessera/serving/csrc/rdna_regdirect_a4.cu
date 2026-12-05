@@ -216,31 +216,22 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
 }
 #endif
 
-// One wave owns one (token, sorted K group). Lane q < 4 reads K quartet q of the requested row's
+// One wave owns one (token, original K group). Lane q < 4 reads K quartet q of the requested row's
 // pair at the K-loop's O(1) read position and stores four BF16 values in original column order.
 // Each value is E2M1 times (UE4M3 scale times weight_global), the order scales_from_lut uses.
 template<int L>
 __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, GatherArgs g) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    gather_rows(g, [&](int row, int slot, uint16_t* out, int lane) {
-        const int* prefix = p.rate_offsets;
-        const int original = p.kperm[slot];
-        const int64_t eo0 = p.expert_offsets[0], eo1 = p.expert_offsets[1];
-        const int64_t tiles = (int64_t(p.rows) + 63) >> 6;
-        const int64_t total_rate = prefix[p.groups];
-        const int64_t p0 = prefix[slot], p1 = prefix[slot + 1];
-        const int r = int(p1 - p0);
-        if (lane >= 4 || eo0 < 0 || eo0 > eo1 || eo1 > g.words_numel ||
-            ((reinterpret_cast<uintptr_t>(p.words) + size_t(eo0) * sizeof(int32_t)) & 15) != 0 ||
-            prefix[0] != 0 || p0 < 0 || p1 < p0 || p1 > total_rate || r < 1 || r > 8 ||
-            total_rate <= 0 || total_rate > int64_t(p.groups) * 8 ||
-            tiles * total_rate * 16 > eo1 - eo0 ||
-            unsigned(original) >= unsigned(p.groups)) return;
+    gather_rows(g, [&](int row, int orig, uint16_t* out, int lane) -> bool {
+        tessera::rdna::GatherSlot s{};
+        if (!tessera::rdna::gather_validate_slot(p.kperm, p.rate_offsets, p.expert_offsets, p.words, g.words_numel,
+                                                 p.rows, p.groups, orig, 16, true, lane, s)) return false;
+        if (lane >= 4) return true;
         const int pair = (row & 63) >> 1, odd = row & 1;
-        const auto* first = reinterpret_cast<const uint32_t*>(p.words) + eo0
-                            + (int64_t(row >> 6) * total_rate + p0) * 16;
-        const ReadPosition pos = run_position<L>(r, pair, lane);
-        const int64_t at = gather_tile_slot(row, p.groups, slot);
+        const auto* first = reinterpret_cast<const uint32_t*>(p.words) + s.eo0
+                            + (int64_t(row >> 6) * s.total_rate + s.p0) * 16;
+        const ReadPosition pos = run_position<L>(s.rate, pair, lane);
+        const int64_t at = gather_tile_slot(row, p.groups, s.slot);
         Quad words = load_words<false>(first + pos.word), before{};
         if (pos.use_seed) {
             Vec<uint16_t, 4> incoming;
@@ -256,7 +247,8 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
         #pragma unroll
         for (int j = 0; j < 4; ++j)
             values[j] = round_bf16(__fmul_rn(e4m3fn_byte_to_f32(e2m1_to_e4m3fn_byte((codes >> (8 * j)) & 15)), scale));
-        __builtin_memcpy(__builtin_assume_aligned(out + 16 * original + 4 * lane, 8), &values, 8);
+        __builtin_memcpy(__builtin_assume_aligned(out + 16 * orig + 4 * lane, 8), &values, 8);
+        return true;
     });
 #endif
 }
