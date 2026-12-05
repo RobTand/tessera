@@ -184,3 +184,63 @@ def test_unknown_impl_is_refused():
     targets = torch.randn(64, 32, device="cuda")
     with pytest.raises(GrammarError):
         viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="fast")
+
+
+def test_persistent_tcq_plan_survives_inference_mode_transition(monkeypatch):
+    """A cached ``_TCQPlan`` (and shared table caches) populated inside
+    ``torch.inference_mode()`` must remain reusable outside it, and grad-bearing
+    inputs must neither fail nor attach autograd history (#2509)."""
+    from tessera._encode_tables import _descendant_values, _subset_table, _transition_tables
+    from tessera.encode import _anchor_block_table, _tcq_maps
+
+    monkeypatch.delenv("TESSERA_TCQ_GRAPH", raising=False)
+    monkeypatch.setenv("TESSERA_TCQ_FUSED", "0")
+    forest = build_forest(7, grid=grid("E2M1x2"))
+    torch.manual_seed(93)
+    first = torch.randn(64, 32, device="cuda")
+    second = torch.randn(64, 32, device="cuda")
+
+    # Populate shared table caches AND persistent plan cold inside inference_mode.
+    tcq_plan_cache_clear()
+    _transition_tables.cache_clear()
+    _descendant_values.cache_clear()
+    _subset_table.cache_clear()
+    _anchor_block_table.cache_clear()
+    with torch.inference_mode():
+        # Seed shared table caches via impl="reference" directly inside inference_mode
+        # before creating the persistent plan, so table-level guards are exercised.
+        viterbi_columns(first.clone(), forest, ConvCode(), 0, span=2, impl="reference")
+        got_first = viterbi_columns(first.clone(), forest, ConvCode(), 0, span=2, impl="graph")
+        assert not _anchor_block_table(forest, first.device).is_inference()
+    assert len(_tcq_maps()[0]) == 1
+    plan = next(iter(_tcq_maps()[0].values()))
+    assert plan.graph is not None
+    assert not plan.targets.is_inference()
+    assert not plan.dvals.is_inference() and not plan.prev.is_inference() and not plan.subsets.is_inference()
+
+    want_first = viterbi_columns(first, forest, ConvCode(), 0, span=2, impl="reference")
+    want_second = viterbi_columns(second, forest, ConvCode(), 0, span=2, impl="reference")
+    assert torch.equal(got_first[0], want_first[0]) and torch.equal(got_first[1], want_first[1]) and got_first[2] == want_first[2]
+
+    # Cache hit outside inference_mode must reuse the same captured plan.
+    got = viterbi_columns(second, forest, ConvCode(), 0, span=2, impl="graph")
+    assert torch.equal(got[0], want_second[0]) and torch.equal(got[1], want_second[1]) and got[2] == want_second[2]
+    assert next(iter(_tcq_maps()[0].values())) is plan
+
+    # Grad-bearing input on cache hit must not attach autograd history.
+    got = viterbi_columns(second.clone().requires_grad_(True), forest, ConvCode(), 0, span=2, impl="graph")
+    assert torch.equal(got[0], want_second[0]) and torch.equal(got[1], want_second[1]) and got[2] == want_second[2]
+    assert plan.targets.grad_fn is None
+
+    # Direction 2: populate persistent cache on a grad-bearing normal call, then hit inside inference_mode.
+    tcq_plan_cache_clear()
+    got = viterbi_columns(first.clone().requires_grad_(True), forest, ConvCode(), 0, span=2, impl="graph")
+    assert torch.equal(got[0], want_first[0]) and torch.equal(got[1], want_first[1]) and got[2] == want_first[2]
+    assert len(_tcq_maps()[0]) == 1
+    plan2 = next(iter(_tcq_maps()[0].values()))
+    assert plan2.graph is not None and plan2.targets.grad_fn is None
+    with torch.inference_mode():
+        got = viterbi_columns(second.clone(), forest, ConvCode(), 0, span=2, impl="graph")
+        assert torch.equal(got[0], want_second[0]) and torch.equal(got[1], want_second[1]) and got[2] == want_second[2]
+    assert next(iter(_tcq_maps()[0].values())) is plan2
+    tcq_plan_cache_clear()
