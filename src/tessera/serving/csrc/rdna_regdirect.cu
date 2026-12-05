@@ -8,6 +8,9 @@
 
 namespace tessera::rdna::regdirect {
 
+using tessera::rdna::gather_launch;
+using tessera::rdna::gather_rows;
+
 struct Params {
     const int32_t *words, *kperm, *rate_offsets;
     const int64_t* expert_offsets;
@@ -547,6 +550,50 @@ __global__ __launch_bounds__(launch_threads) void kernel_paired(Params p, unsign
     kernel_impl<L, P, NT, MT, false, true>(p, items);
 }
 
+// One wave decodes the 16 rows of the requested row's wave block for one original K group. The two
+// lanes of that row widen their eight E4M3FN bytes exactly, scale them and store BF16 in original order.
+template<int L>
+__global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, GatherArgs g) {
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+    gather_rows(g, [&](int row, int orig, uint16_t* out, int lane) -> bool {
+        tessera::rdna::GatherSlot s{};
+        if (!tessera::rdna::gather_validate_slot(p.kperm, p.rate_offsets, p.expert_offsets, p.words, g.words_numel,
+                                                 p.rows, p.groups, orig, 32, false, lane, s)) return false;
+        const int wave = (row >> 4) & 3;
+        const auto* plane = reinterpret_cast<const uint32_t*>(p.words) + s.eo0
+                            + int64_t(row >> 6) * s.total_rate * 32;
+        History history;
+        __builtin_memcpy(&history, __builtin_assume_aligned(p.seeds + gather_seed(row, p.groups, s.slot) + 8 * (lane >> 4), 16), 16);
+        auto decode = [&](auto tag) {
+            constexpr int R = decltype(tag)::value;
+            uint64_t bits = wire_bits<R, false>(plane + (s.p0 + wave * (8 * R) / 32) * 32 + lane, wave);
+            uint64_t bytes = decode8<L, R>(bits, history, p.tables, lane);
+            if ((lane & 15) != (row & 15)) return;
+            const float scale = p.w_scale[row];
+            Vec<uint16_t, 8> values;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                values[j] = round_bf16(__fmul_rn(e4m3fn_byte_to_f32(uint8_t(bytes >> (8 * j))), scale));
+            __builtin_memcpy(__builtin_assume_aligned(out + 16 * orig + 8 * (lane >> 4), 16), &values, 16);
+        };
+        #define RDNA_RATE(R) case R: decode(std::integral_constant<int, R>{}); break
+        switch (s.rate) {
+            RDNA_RATE(1); RDNA_RATE(2); RDNA_RATE(3); RDNA_RATE(4);
+            RDNA_RATE(5); RDNA_RATE(6); RDNA_RATE(7); RDNA_RATE(8);
+        }
+        #undef RDNA_RATE
+        return true;
+    });
+#endif
+}
+
+using GatherKernel = void (*)(Params, GatherArgs);
+inline GatherKernel gather_kernel_for(int window) {
+    static constexpr GatherKernel variants[] = {gather_rows_kernel<10>, gather_rows_kernel<11>, gather_rows_kernel<12>,
+                                                gather_rows_kernel<13>, gather_rows_kernel<14>};
+    return window >= 10 && window <= 14 ? variants[window - 10] : nullptr;
+}
+
 template<int P, int V>
 __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
@@ -880,6 +927,16 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     C10_HIP_CHECK(launch(p, proj, tables.size(1), dump, c10::hip::getCurrentHIPStream(), shape, bytes));
 }
 
+// Read rows of a dense E = P = 1 stack with its own planes: no decoded copy and no extra bytes.
+void gather(const Tensors& wire, const at::Tensor& scales, const at::Tensor& ids, at::Tensor out, int rows, int window) {
+    const c10::DeviceGuard guard(out.device());
+    Params p{};
+    GatherArgs g{};
+    const auto stream = c10::hip::getCurrentHIPStream();
+    tessera::rdna::gather_window(p, g, wire, scales, ids, out, rows, window, at::kByte, stream);
+    C10_HIP_CHECK(gather_launch(gather_kernel_for(window), p, g, stream));
+}
+
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
     TORCH_CHECK(out.is_cuda() && out.is_contiguous() && out.dim() == 2 && top_k > 0 &&
                 out.size(0) <= INT32_MAX && out.size(1) <= INT32_MAX, "invalid RDNA sum output");
@@ -900,6 +957,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("out"), pybind11::arg("rows"), pybind11::arg("window"), pybind11::arg("top_k"),
           pybind11::arg("a_mode"), pybind11::arg("limit"), pybind11::arg("routed_bm") = 16);
     m.def("reduce", &reduce);
+    m.def("gather", &gather);
     tessera::rdna::def_route_pack(m);
 }
 #endif

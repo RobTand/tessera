@@ -528,6 +528,50 @@ __global__ void reference_dots(const uint16_t* acts, const uint16_t* weights, co
 #endif
 }
 
+// Host planes and the decoded nibbles and scale bytes of a one-expert, one-projection stack.
+struct GatherHost {
+    const std::vector<uint8_t>& scale_plane;
+    const std::vector<uint8_t>& lut;
+    float global;
+    const std::vector<uint8_t>& nibbles;
+    const std::vector<uint8_t>& scale_bytes;  // [N, G] in original group order
+};
+
+// Gather boundary and random rows, repeated rows and both out-of-range IDs through int32 and int64 IDs.
+// Each valid output is E2M1 times (UE4M3 scale times weight_global), rounded once to BF16.
+template<class Id>
+static void gather_ids_check(Params a, int64_t words_numel, const GatherHost& h, int N, int K,
+                             const std::vector<Id>& ids) {
+    Buffer<uint8_t> plane(h.scale_plane), lut(h.lut);
+    Buffer<float> global(std::vector<float>{h.global});
+    Buffer<Id> id(ids);
+    Buffer<uint16_t> out(std::vector<uint16_t>(ids.size() * K, 0xad));
+    a.scale_plane = plane.ptr; a.scale_lut = lut.ptr; a.weight_global = global.ptr;
+    GatherArgs g{id.ptr, out.ptr, int64_t(ids.size()), words_numel, K / 16, N, sizeof(Id) == 8};
+    check(gather_launch(gather_kernel_for(a.window), a, g, nullptr));
+    check(hipDeviceSynchronize());
+    std::vector<uint16_t> want(ids.size() * K, 0);
+    for (size_t t = 0; t < ids.size(); ++t)
+        if (ids[t] >= 0 && ids[t] < N)
+            for (int k = 0; k < K; ++k) {
+                size_t n = size_t(ids[t]);
+                float scale = fp8(h.scale_bytes[n * (K / 16) + k / 16]) * h.global;
+                want[t * K + k] = bf16(fp4(h.nibbles[n * K + k]) * scale);
+            }
+    equal("GATHER", out.read(), want);
+}
+
+static void gather_rows_check(const Params& a, int64_t words_numel, const GatherHost& h, int N, int K,
+                              std::mt19937& gen) {
+    std::vector<int64_t> ids{0, N - 1, -1, N, N - 1, 0, (N - 1) / 2, int64_t(1) << 40};
+    // Cover every row % 64 position (all 32 pairs, odd and even rows) inside a full tile.
+    for (int r = 0; r < 64 && 64 + r < N; ++r) ids.push_back(64 + r);
+    for (int i = 0; i < 61; ++i) ids.push_back(gen() % N);
+    gather_ids_check(a, words_numel, h, N, K, ids);
+    gather_ids_check(a, words_numel, h, N, K, std::vector<int32_t>(ids.begin(), ids.begin() + 7));
+    gather_ids_check(a, words_numel, h, N, K, std::vector<int32_t>{});
+}
+
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false, bool global_table = false, float limit = 2.117f, int G = 8, int N = 70,
                      int live_slices = 0, int guard = 0, int partial_offset = 0, bool expect_collapse = false,
                      int bpw_override = 0, int expected_planned = 0, int expected_live = 0,
@@ -648,6 +692,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     if (dump_only) {
         check(launch(a, P, NT, true, nullptr, shape));
         equal("DUMP", bytes.read(), decoded);
+        if (E == 1 && P == 1) gather_rows_check(a, int64_t(words.size()), {scale_plane, lut, scales[0], decoded, ws}, N, K, gen);
         return;
     }
 
@@ -1299,6 +1344,10 @@ int main() {
     }
     for (int L : {10, 11, 12, 13, 14}) for (int P : {1, 2})
         for (int tables = 1; tables <= P; ++tables) exercise(L, 4, P, tables, 0, 0, true);
+    // Gather every window and rate at a partial last tile and at the LFM2.5 vocabulary.
+    for (int L : {10, 11, 12, 13, 14}) for (int N : {130, 134})
+        exercise(L, 1, 1, 1, 0, 0, true, false, INFINITY, 8, N);
+    exercise(14, 1, 1, 1, 0, 0, true, false, INFINITY, 8, 128000);
     for (int M : {0, 1, 5, 16, 17, 33}) {
         exercise(12, 1, 1, 1, M, 0);
         exercise(14, 4, 1, 1, M, 1);

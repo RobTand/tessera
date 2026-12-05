@@ -1218,6 +1218,7 @@ ts_py_library(
         ":routed_class_dispatch",
         ":serving/__init__",
         ":serving/residency",
+        ":vocab_gather",
     ],
 )
 
@@ -1235,11 +1236,13 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":alphabet",
         ":errors",
         ":lazy_neg",
         ":rdna_fragment_wire_a4",
         ":rdna_quant",
         ":routed_class_dispatch",
+        ":vocab_gather",
     ],
 )
 
@@ -1265,6 +1268,7 @@ ts_py_library(
         ":routed_class_dispatch",
         ":serving/__init__",
         ":serving/residency",
+        ":vocab_gather",
     ],
 )
 
@@ -2385,6 +2389,7 @@ ts_py_library(
         ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
+        ":vocab_gather",
     ],
 )
 
@@ -2448,6 +2453,7 @@ ts_py_library(
         ":serving/rdna_routing",
         ":serving/rdna_target",
         ":serving/residency",
+        ":vocab_gather",
     ],
 )
 
@@ -2918,6 +2924,13 @@ ts_py_library(
         ":alphabet",
         ":manifest",
         ":trellis",
+    ],
+)
+
+ts_py_library(
+    name = "vocab_gather",
+    srcs = [
+        "vocab_gather.py",
     ],
 )
 
