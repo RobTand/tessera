@@ -1003,10 +1003,18 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     modules = manifest["modules"]
     options = part["identity"]["options"]
     plan = options.get("plan")
-    if not _same_json(manifest.get("plan_sha256"), options.get("plan_sha256")):
+    digest = manifest.get("plan_sha256")
+    if not _same_json(digest, options.get("plan_sha256")):
         raise ValueError(f"partition {rank}: plan_sha256 disagrees with sealed export identity")
+    if plan is None:
+        if digest is not None:
+            raise ValueError(f"partition {rank}: plan_sha256 requires an explicit plan")
+    elif ("plan_sha256" in manifest or "plan_sha256" in options) and (
+        not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise ValueError(f"partition {rank}: plan_sha256 must contain 64 lowercase hex digits")
     schema = manifest.get("plan_schema")
-    if schema is not None and not _same_json(schema, SERVING_PLAN_SCHEMA):
+    if schema is not None and (plan is None or not _same_json(schema, SERVING_PLAN_SCHEMA)):
         raise ValueError(f"partition {rank}: unsupported plan_schema {schema!r}")
     if not _same_json(schema, options.get("plan_schema", schema)):
         raise ValueError(f"partition {rank}: plan_schema disagrees with sealed export identity")
