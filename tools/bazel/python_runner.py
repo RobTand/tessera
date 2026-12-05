@@ -128,6 +128,7 @@ def install_tl3b_outcomes(config, snapshot):
         selected = None
         deselected = 0
         collection_error = False
+        worker_lost = False
         timed_out = False
         torch_import_phase = 'none'
 
@@ -193,6 +194,10 @@ def install_tl3b_outcomes(config, snapshot):
 
         def pytest_runtest_logreport(self, report):
             node, phase = report.nodeid, report.when
+            if phase == '???':
+                # xdist's report for a node whose worker died: no phase, and no worker made it.
+                outcomes[node] = 'error'
+                return self.reason(report, node, phase)
             cases[node][phase + '_s'] += report.duration
             # gate_collect charges the first attempt to a rerun report. Only the final attempt sets the verdict.
             if report.outcome == 'rerun':
@@ -227,10 +232,13 @@ def install_tl3b_outcomes(config, snapshot):
             reasons.append([node, phase, kind, text])
 
         @pytest.hookimpl(optionalhook=True)
-        def pytest_testnodedown(self, node):
-            # A worker that died sent no output. xdist starts a replacement, which sends its own.
-            if (share := getattr(node, 'workeroutput', {}).get('tl3b')) is not None:
+        def pytest_testnodedown(self, node, error):
+            # A lost worker sent no collection, and it can die after the last report of a node.
+            share = getattr(node, 'workeroutput', {}).get('tl3b')
+            if error is None and share is not None:
                 shares[node.gateway.id] = share
+            else:
+                self.worker_lost = True
 
         def pytest_sessionfinish(self, session):
             if worker:
@@ -259,7 +267,8 @@ def install_tl3b_outcomes(config, snapshot):
             for row in files.values():
                 row['total_s'] = row['collect_s'] + sum(row[key] for key in phase_names)
             slowest = nlargest(20, cases, key=lambda node: sum(cases[node].values()))
-            complete = (self.selected is not None and not (session.shouldstop or session.shouldfail or self.collection_error)
+            complete = (self.selected is not None and not (session.shouldstop or session.shouldfail or self.collection_error
+                                                         or self.worker_lost)
                         and len(self.selected) == len(outcomes) and set(self.selected) == terminal == outcomes.keys())
             payload = {
                 'outcomes': outcomes, 'reasons': reasons, 'deselected': self.deselected,

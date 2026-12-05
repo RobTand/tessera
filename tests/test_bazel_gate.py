@@ -1196,6 +1196,56 @@ def test_tl3b_xdist_controller_publishes_one_complete_record(tl3b_run, capfd):
     assert file['cases'] == 4 and file['collect_s'] > 0
 
 
+DIE = "open('died', 'w').close(); os._exit(17)"
+WORKER_DEATHS = {
+    # xdist reports the node that ran when its worker died.
+    'in_call': ('', DIE),
+    # The worker dies after the teardown report and before xdist marks the node complete.
+    # workerinput, not PYTEST_XDIST_WORKER: the runner passes this test's own environment on.
+    'after_teardown_report': (f"""
+        def pytest_configure(config):
+            global WORKER
+            WORKER = hasattr(config, 'workerinput')
+
+        def pytest_runtest_logfinish(nodeid):
+            if WORKER and nodeid.endswith('::test_last'):
+                {DIE}
+    """, 'pass'),
+    # The worker dies after its tests and before it sends its collection.
+    # pytest registers a conftest hook only when its name starts with pytest_.
+    'before_collection_share': (f"""
+        @pytest.hookimpl(specname='pytest_sessionfinish')
+        def pytest_sessionfinish_dies(session):
+            if getattr(session.config, 'workerinput', {{}}).get('workerid') == 'gw1':
+                {DIE}
+    """, 'pass'),
+}
+
+
+@pytest.mark.parametrize('death', WORKER_DEATHS)
+def test_tl3b_xdist_worker_loss_makes_the_session_incomplete(tl3b_run, tmp_path, death):
+    from textwrap import dedent
+
+    path, receipt, run = tl3b_run
+    hook, body = WORKER_DEATHS[death]
+    with (tmp_path / 'project/conftest.py').open('a') as conftest:
+        conftest.write('import os\nimport pytest\n' + dedent(hook))
+    crashed = death != 'before_collection_share'
+    status = run(f"""
+        import os
+        def test_pass(): pass
+        def test_last(): {body}
+    """, '-pxdist.plugin', '-n2', '--dist=worksteal')
+    assert (tmp_path / 'project/died').is_file()
+    doc = json.loads(receipt.read_text())
+    assert status == doc['exit_code'] == int(crashed)
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['session_complete'] is False
+    last = path + '::test_last'
+    assert doc['outcomes'] == {path + '::test_pass': 'pass', last: 'error' if crashed else 'pass'}
+    assert [row[:3] for row in doc['reasons']] == ([[last, '???', 'error']] if crashed else [])
+    assert all('crashed while running' in row[3] for row in doc['reasons'])
+
+
 def test_tl3b_collection_failure(tl3b_run):
     path, receipt, run = tl3b_run
     run("raise RuntimeError('broken import')")

@@ -22,6 +22,7 @@ Under xdist, only the controller writes the snapshot (#2513). The workers send i
 deselection count, collection seconds and torch import phase. A file's collection seconds are the sum over the workers,
 as its test phase seconds are the sum over its tests. The torch import phase is the earliest of any process.
 Workers that collect different nodes make the session incomplete.
+A lost worker makes the session incomplete. A node whose worker crashed records `error`, with xdist's phase `???` in its reason.
 
 Bazel and hosted xdist keep consumers of a module fixture or an `xdist_group` mark together.
 A test that uses two fixtures or marks joins their consumers into one component.
