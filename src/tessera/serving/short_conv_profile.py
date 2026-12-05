@@ -1,4 +1,4 @@
-"""Fill the output of the inspected IMG-N ShortConv custom op during profiling."""
+"""Fill the output of the inspected ShortConv custom op during profiling."""
 from functools import wraps
 import hashlib
 import inspect
@@ -13,7 +13,7 @@ _DIGEST = STOCK_NVFP4_T2["qualified_runtime"]["source_digests"][_MODULE]
 
 
 def _profile_output(original):
-    # During profiling, IMG-N ShortConv returns finite states without filling output.
+    # During profiling, ShortConv returns finite states without filling output.
     # The custom op consumes output. Copy the states so active rows reach the finiteness check.
     @wraps(original)
     def forward(hidden_states, output):

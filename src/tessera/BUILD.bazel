@@ -2691,6 +2691,7 @@ ts_py_library(
         ":serving/rdna_target",
         ":serving/rdna_window_dispatch",
         ":serving/scheme",
+        ":serving/short_conv_profile",
         ":serving/storage",
         ":serving/telemetry",
         ":vocab_geometry",
