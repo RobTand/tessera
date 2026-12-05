@@ -1431,10 +1431,10 @@ ts_py_library(
         ":routed_window_op",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/dispatch_spec",
         ":serving/ext",
         ":serving/native_ops",
         ":serving/residency",
-        ":serving/scheme",
         ":window_geometry",
     ],
 )

@@ -603,14 +603,15 @@ def require_lane_compatibility(lane: str, grid, q256: int, *, family: str, struc
                                body, plane, window_bits: int, target: str,
                                wire_facts: Mapping | None = None,
                                contract: Mapping | None = None, target_platform: str | None = None,
-                               activation_contract: str | None = None) -> tuple[int, ...]:
+                               activation_contract: str | None = None,
+                               dense_shape: tuple[int, int] | None = None) -> tuple[int, ...]:
     """Check the extension's route and the wire or recipe it must read."""
     from ..manifest import body_rate_cap
     from .contract import cached_serving_contract, require_lane_route
 
     contract = cached_serving_contract() if contract is None else contract
     require_lane_route(lane, family, structure, target, contract,
-                       platform=target_platform, activation_contract=activation_contract)
+                       platform=target_platform, activation_contract=activation_contract, dense_shape=dense_shape)
     if wire_facts is not None:
         report = lane_wire_report(lane, {**wire_facts, "structure": structure}, contract)
         if report["refusals"]:
@@ -920,9 +921,10 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
                             family=family, span=span, target=prefix, contract=contract)
     for lane in required_lanes or ():
         require_lane_compatibility(lane, grid, q256, family=family,
-                                   structure=scheme.get("structure", STRUCTURE_DENSE), body=body, plane=plane,
+                                   structure=STRUCTURE_DENSE, body=body, plane=plane,
                                    window_bits=window_bits, target=prefix, wire_facts=wire_facts, contract=contract,
-                                   target_platform=target_platform, activation_contract=operator)
+                                   target_platform=target_platform, activation_contract=operator,
+                                   dense_shape=(local_rows, columns))
     payload = PAYLOAD_FAMILY_BY_ROUTE[family]
     entry = format_entry(payload, contract)
     if (isinstance(target_platform, str) and target_platform in RDNA_REGDIRECT_PLATFORMS
@@ -939,7 +941,8 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
             try:
                 for lane in required_lanes or ():
                     require_lane_route(lane, family, STRUCTURE_DENSE, prefix, contract,
-                                       platform=platform, activation_contract=operator)
+                                       platform=platform, activation_contract=operator,
+                                       dense_shape=(local_rows, columns))
             except ValueError:
                 continue
         return
