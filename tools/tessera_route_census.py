@@ -212,13 +212,17 @@ def rank_identity(model):
         rank, world_size = 0, 1
     if local_rank is None:
         local_rank = int(os.environ.get("LOCAL_RANK", rank))
+    current_device = torch.cuda.current_device() if torch.cuda.is_available() else None
     return {
         "rank": rank,
         "local_rank": local_rank,
         "world_size": world_size,
         "node": socket.gethostname(),
-        "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-        "platform_token": platform_of_this_process(torch),
+        "device": torch.cuda.get_device_name(current_device) if current_device is not None else None,
+        "platform_token": (
+            platform_of_this_process(torch, device=current_device)
+            if current_device is not None else None
+        ),
         "runtime_image": os.environ.get(CENSUS_IMAGE_ENV),
     }
 
@@ -736,8 +740,9 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                 invalid_credit = True
             else:
                 for field in ("local_rank", "node", "device", "platform_token", "runtime_image"):
+                    in_draft, in_target = field in identity, field in target_row
                     got, want = identity.get(field), target_row.get(field)
-                    if got != want or type(got) is not type(want):
+                    if in_draft != in_target or got != want or type(got) is not type(want):
                         problems.append(f"{tag}: {field} differs from the target worker")
                         invalid_credit = True
             if row.get("name_mapping") != source_to_module:
@@ -1407,7 +1412,7 @@ def expected_pairs(family, regime, kind, activation_contract=None, *, compiled, 
 
 
 def identity_topology_problems(identities, *, require_world_size=False, ordered=False,
-                               platform=None, runtime_image=None):
+                               platform=None, runtime_image=None, require_runtime_image=False):
     """Require complete, consistent rank identities before trusting world_size or crediting cells."""
     if not isinstance(identities, (list, tuple)) or not identities or any(
             not isinstance(row, dict) for row in identities):
@@ -1444,17 +1449,21 @@ def identity_topology_problems(identities, *, require_world_size=False, ordered=
                     problems.append(
                         f"{world_size} worker(s) answered but they report world size(s) {sorted(declared_world)}; "
                         "a receipt must not name a world only part of it served")
+    if require_runtime_image and (not isinstance(runtime_image, str) or not runtime_image):
+        problems.append("census runtime_image must be a non-empty string before crediting contract cells")
     for row in identities:
         rank = row["rank"]
         if "local_rank" in row and (type(row["local_rank"]) is not int or row["local_rank"] < 0):
             problems.append(f"worker rank {rank} reported invalid local_rank {row['local_rank']!r}")
         if platform is not None:
             got_platform = row.get("platform_token")
-            if not isinstance(got_platform, str) or got_platform != platform:
+            if not isinstance(got_platform, str) or not got_platform or got_platform != platform:
                 problems.append(f"worker rank {rank} reported platform_token {got_platform!r} != {platform!r}")
-        if runtime_image is not None:
+        if require_runtime_image or runtime_image is not None:
             got_image = row.get("runtime_image")
-            if not isinstance(got_image, str) or got_image != runtime_image:
+            if not isinstance(got_image, str) or not got_image:
+                problems.append(f"worker rank {rank} reported missing or invalid runtime_image {got_image!r}")
+            elif isinstance(runtime_image, str) and runtime_image and got_image != runtime_image:
                 problems.append(f"worker rank {rank} reported runtime_image {got_image!r} != {runtime_image!r}")
     return problems
 
@@ -1508,7 +1517,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         problems.extend(observer_problems)
     topology_problems = identity_topology_problems(
         identities, require_world_size=True, ordered=True,
-        platform=platform, runtime_image=runtime_image)
+        platform=platform, runtime_image=runtime_image,
+        require_runtime_image=bool(cells))
     world_size = len(identities) if isinstance(identities, (list, tuple)) else 0
     if world_size > 0:
         topology_problems.extend(reply_count_problems(world_size, phases_by_rank, refusals_by_rank))
@@ -2231,7 +2241,8 @@ def main() -> int:
     refusals_by_rank = llm.collective_rpc(on_every_rank_model(lane_refusals))
     identities = llm.collective_rpc(on_every_rank_model(rank_identity))
     topo_problems = identity_topology_problems(
-        identities, require_world_size=True, platform=served_platform, runtime_image=args.runtime_image)
+        identities, require_world_size=True, platform=served_platform,
+        runtime_image=args.runtime_image, require_runtime_image=True)
     if topo_problems:
         raise SystemExit(topo_problems[0])
     world_size = len(identities)
@@ -2347,7 +2358,7 @@ def main() -> int:
         # The token is the KEY; the capability is kept beside it as a
         # diagnostic and is no longer the key, because on HIP it is not one
         # (gfx1201 and sm_120 both answer (12, 0)).
-        "device": {"name": torch.cuda.get_device_name(0),
+        "device": {"name": identities[0].get("device") or torch.cuda.get_device_name(torch.cuda.current_device()),
                    "platform_token": served_platform,
                    "capability": list(_capability_or_none(torch))},
         "elapsed_s": round(time.time() - t0, 1),

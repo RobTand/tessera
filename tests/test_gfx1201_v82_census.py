@@ -300,3 +300,76 @@ def test_extra_rank_replies_are_refused_before_reordering():
     refusal_problems = TOOL.reply_count_problems(1, {"prefill": [{}], "decode": [{}]}, [{}, {}])
     assert any("refusals" in p and "2" in p and "1" in p for p in refusal_problems), refusal_problems
     assert TOOL.reply_count_problems(1, {"prefill": [{}], "decode": [{}]}, [{}]) == []
+
+
+def test_rank_identity_reads_current_device_not_ordinal_zero(monkeypatch):
+    """On a multi-GPU host, rank_identity and platform_of_this_process must probe current_device()."""
+    import sys
+    from types import SimpleNamespace
+    from tessera.serving.backend import platform_of_this_process
+
+    arches = ["gfx1201", "gfx1151"]
+    fake_torch = SimpleNamespace(
+        version=SimpleNamespace(hip="7.1", cuda=None),
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            current_device=lambda: 1,
+            get_device_name=lambda i=0: arches[i],
+            get_device_properties=lambda i=0: SimpleNamespace(gcnArchName=arches[i]),
+        ),
+    )
+    assert platform_of_this_process(fake_torch) == "gfx1151"
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setenv("TESSERA_CENSUS_RUNTIME_IMAGE", "example/rocm@sha256:" + "a" * 64)
+    row = TOOL.rank_identity(None)
+    assert row["device"] == "gfx1151", row
+    assert row["platform_token"] == "gfx1151", row
+
+
+def test_replay_requires_census_and_worker_runtime_image_even_with_kernel_build(contract):
+    """A matching kernel_build must not grant replay cell credit when census or worker image is absent."""
+    from tessera.serving.dispatch_spec import launch_pairs
+
+    path = "experiments/results/lfm25_gfx1201_fp8_t1_r1024_eager_census.json"
+    receipt = json.loads((ROOT / path).read_text())
+    image = receipt["runtime"]["image"]
+    base_cell = next(c for c in contract["lane_eligibility"]["cells"]
+                     if c["platform"] == "gfx1201" and c["family"] == "TESSERA_E4M3_K1"
+                     and c["structure"] == "dense" and c["regime"] == "decode")
+    cell = copy.deepcopy(base_cell)
+    cell["runtime"].pop("exact_image_only", None)
+    cell["runtime"]["kernel_build"] = "rocm-7.2.4-gfx1201-test"
+    target = next(name for name, rec in receipt["records"]["decode"].items() if rec["kind"] == "dense")
+    phases_by_rank = {
+        phase: [{target: copy.deepcopy(receipt["records"][phase][target])}]
+        for phase in CENSUS_PHASE_REGIMES
+    }
+    base_kwargs = dict(
+        phases_by_rank=phases_by_rank, refusals_by_rank=[{}],
+        declared={target: "TESSERA_FP8"}, declared_rungs={target: 1024},
+        declared_contracts={target: "fp8_per_token_dynamic"},
+        phase_plan={"phase_regimes": dict(CENSUS_PHASE_REGIMES), "expected_m": {}},
+        mode="resident", platform="gfx1201", kernel_build="rocm-7.2.4-gfx1201-test",
+        execution_mode="eager", compiled=False, cells=[cell],
+        contract_for={"TESSERA_FP8": "fp8_per_token_dynamic"},
+        expected=lambda fam, regime, kind, op: launch_pairs(
+            fam, structure="routed_moe" if kind == "moe" else "dense", regime=regime,
+            activation_contract=op, platform="gfx1201", include_experimental=True),
+        symbol_for={"TESSERA_FP8": "torch._scaled_mm"},
+        symbol_base=lambda s: s, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+        policy_prefixes=("TESSERA_FP8:",),
+    )
+    identity = {"rank": 0, "local_rank": 0, "world_size": 1, "node": "celestia",
+                "device": "cuda:0", "platform_token": "gfx1201"}
+    control = TOOL.validate_census_observations(
+        identities=[dict(identity, runtime_image=image)], runtime_image=image, **base_kwargs)
+    assert control["problems"] == [], control["problems"]
+    assert control["cell_launch_agreement"]["structures"]["dense"]["phases"]["decode"]["covered_by_cell"] == 1
+
+    checked = TOOL.validate_census_observations(
+        identities=[identity], runtime_image=None, **base_kwargs)
+    assert checked["problems"], checked
+    assert checked["cell_launch_agreement"]["agrees"] is False
+    for phase in CENSUS_PHASE_REGIMES:
+        row = checked["cell_launch_agreement"]["structures"]["dense"]["phases"][phase]
+        assert row["covered_by_cell"] == 0 and row["cells"] == {}

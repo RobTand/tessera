@@ -240,13 +240,14 @@ def test_draft_census_checks_declared_structure(fields, kind, child, agrees):
                            for p in result["problems"])
 
 
-@pytest.mark.parametrize(("mutation", "expected_fragment"), [
-    ({"world_size": 2}, "world size differs from target TP1"),
-    ({"local_rank": 1}, "local_rank differs from the target worker"),
-    ({"local_rank": False}, "local_rank differs from the target worker"),
-    ({"local_rank": None}, "local_rank differs from the target worker"),
-], ids=["world_size", "local_rank_int", "local_rank_bool", "local_rank_none"])
-def test_draft_world_size_mismatch_refuses_draft_cell_credit(mutation, expected_fragment):
+@pytest.mark.parametrize(("target_drop", "mutation", "expected_fragment"), [
+    ((), {"world_size": 2}, "world size differs from target TP1"),
+    ((), {"local_rank": 1}, "local_rank differs from the target worker"),
+    ((), {"local_rank": False}, "local_rank differs from the target worker"),
+    ((), {"local_rank": None}, "local_rank differs from the target worker"),
+    (("local_rank",), {"local_rank": None}, "local_rank differs from the target worker"),
+], ids=["world_size", "local_rank_int", "local_rank_bool", "local_rank_none", "target_absent_draft_null"])
+def test_draft_world_size_mismatch_refuses_draft_cell_credit(target_drop, mutation, expected_fragment):
     """A draft worker declaring a mismatched topology or local_rank must fail and earn zero draft credit."""
     tool, fixture = _tool(), _fixture()
     plan = _k1_plan(tool, fixture)
@@ -259,6 +260,8 @@ def test_draft_world_size_mismatch_refuses_draft_cell_credit(mutation, expected_
     target_identity = {"rank": 0, "local_rank": 0, "world_size": 1, "node": "sparky", "device": "cuda:0",
                        "platform_token": cell["platform"], "runtime_image": cell["runtime"]["image"]}
     draft_identity = dict(target_identity, **mutation)
+    for key in target_drop:
+        target_identity.pop(key, None)
     source = "model.language_model.layers.45.mlp.w"
     module = "model.layers.45.mtp_block.mlp.w"
     fields = {"structure": "dense", "q256": 1024, "activation_contract": operator}

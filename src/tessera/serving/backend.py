@@ -519,7 +519,7 @@ def platform_attests(family: str, token: str,
 # and "this platform does not execute this family" is such a fact.
 
 
-def platform_of_this_process(torch=None) -> "str | None":
+def platform_of_this_process(torch=None, device=None) -> "str | None":
     """The probed token, or ``None`` where no device can answer for one.
 
     The PROBED token, never :func:`platform_token`: ``TESSERA_PLATFORM_TOKEN``
@@ -533,7 +533,14 @@ def platform_of_this_process(torch=None) -> "str | None":
     to break: it reads through as ``unstated`` and changes nothing.
     """
     try:
-        return probed_platform_token(torch=torch)
+        mod = _torch(torch)
+        if device is None:
+            cuda = getattr(mod, "cuda", None)
+            current = getattr(cuda, "current_device", None)
+            is_avail = getattr(cuda, "is_available", None)
+            if callable(current) and (not callable(is_avail) or is_avail()):
+                device = current()
+        return probed_platform_token(0 if device is None else device, torch=mod)
     except Exception:  # noqa: BLE001 -- a box that cannot name a platform has none
         return None
 

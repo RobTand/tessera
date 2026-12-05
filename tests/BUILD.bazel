@@ -9599,6 +9599,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/dispatch_spec",
         "//tools:tessera_route_census",
