@@ -926,6 +926,7 @@ def rdna_routed_table_hashes() -> dict:
     from tessera.bf16_route import window_table_values
     from tessera.compact_prep import WindowLutUnit
     from tessera.decode import materialize_bf16
+    from tessera.export import served_recipe
     from tessera.kernel_window_gemv import Plan, WindowGemvUnit, repack_window_body
     from tessera.lane_planes import lut_scale_bytes, pack_scale_nibbles
     from tessera.resident_pricing import rdna_routed_stack_resident_bytes
@@ -941,7 +942,11 @@ def rdna_routed_table_hashes() -> dict:
             ("e4m3", E4M3_GRID, 1024, rdna_regdirect, "repack_e4m3_stack", rdna_regdirect.served_table),
             ("e2m1", tuple_grid(E2M1_GRID, 2), 896, rdna_fragment_wire_a4, "repack_a4_stack", lambda v: v.codes)):
         weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(2560)) * .02
-        blob = encode_linear(weight, name=f"rdna-routed-{family}", grid=grid, q256=q256).blob
+        recipe = served_recipe(grid, q256, "routed_moe")
+        blob = encode_linear(weight, name=f"rdna-routed-{family}", grid=grid, q256=q256, body=recipe.body,
+                             span=recipe.span, scale_plane=recipe.scale_plane, window_bits=recipe.window_bits,
+                             window_seed=recipe.window_seed, window_sigma=recipe.window_sigma,
+                             channel_sigma=recipe.channel_sigma).blob
         parsed, key = parse_unit_artifact(blob), served_table_sha256(parse_unit_metadata(blob))
         u, rep = parsed.unit, repack_window_body(parsed.unit.body_bits, parsed.unit.rates)
         if family == "value":
