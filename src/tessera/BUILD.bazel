@@ -356,6 +356,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "e2m1_scales",
+    srcs = [
+        "e2m1_scales.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "e4m3_operands",
     srcs = [
         "e4m3_operands.py",
@@ -532,6 +543,7 @@ ts_py_library(
         ":cached_unit",
         ":container",
         ":control",
+        ":e2m1_scales",
         ":embedding_export",
         ":encoder_identity",
         ":errors",
@@ -1448,6 +1460,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scales",
         ":errors",
         ":kernel_a4",
         ":kernel_window_gemv",
@@ -2720,6 +2733,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":checkpoint_identity",
+        ":e2m1_scales",
         ":errors",
         ":expert_classes",
         ":kernel_roster",

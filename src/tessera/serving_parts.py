@@ -858,6 +858,7 @@ def _prove_head_input_scale(shard, key, declared):
         raise ValueError(f"{key}: expected a finite positive scalar, got {stored!r}")
     if type(declared) not in (int, float) or declared != stored:
         raise ValueError(f"{key}: manifest input_global_scale={declared!r} must equal stored F32 scale {stored!r}")
+    return stored
 
 
 def _require_dense_head_layout(meta, local_rows, family, operator, options):
@@ -900,9 +901,11 @@ def _require_dense_head_layout(meta, local_rows, family, operator, options):
         raise GrammarError(reason)
 
 
-def _prove_head_container(shard, scheme, module, target, source_shard, source_name, source_config, identity):
+def _prove_head_container(shard, scheme, module, target, source_shard, source_name, source_config, identity,
+                          *, input_global):
     from safetensors import SafetensorError, safe_open
 
+    from .e2m1_scales import static_global_ratio
     from .errors import TesseraError
     from .serving.scheme import (TESSERA_NVFP4, parse_compact_blob_for_scheme, require_head_admission,
                                  require_head_source_shape)
@@ -958,6 +961,8 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
                     "start_state": meta.shard_state is not None},
     )
     try:
+        if input_global is not None:
+            static_global_ratio(meta.manifest.scale_plane.global_scale, input_global, f"role {name!r}")
         _require_dense_head_layout(meta, local_rows, scheme["family"], operator, options)
         memo = {}
         for start in range(0, meta.rows, local_rows):
@@ -1012,11 +1017,13 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     for target, source_name in heads.items():
         wire = f"{target}.wire_bytes"
         module = modules[target]
-        _prove_head_container(path / local_map[wire], schemes[target], module, target,
-                              source / whole["tensors"][source_name], source_name, source_config, part["identity"])
+        input_global = None
         if "input_global_scale" in module:
             key = wire_input_scale_key(wire)
-            _prove_head_input_scale(path / local_map[key], key, module["input_global_scale"])
+            input_global = _prove_head_input_scale(path / local_map[key], key, module["input_global_scale"])
+        _prove_head_container(path / local_map[wire], schemes[target], module, target,
+                              source / whole["tensors"][source_name], source_name, source_config, part["identity"],
+                              input_global=input_global)
     return owned, local_map, payloads
 
 

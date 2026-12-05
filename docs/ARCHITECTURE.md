@@ -12372,6 +12372,8 @@ Part validation and merge use the compact runtime reader to check the head schem
 They check the ordered roles, geometry, and byte counts against the manifest before creating the merge directory.
 For a T4 head with a static input scale, both read `trellis_input_global_scale` from its indexed shard.
 The tensor must have dtype `F32`, shape `[1]`, and a finite positive value equal to the numeric manifest `input_global_scale`.
+Export, part validation, and merge divide each role's wire weight global by the static input scale in FP32.
+The ratio must be finite and positive, as required by the static E2M1 loader.
 The manifest must declare a dense head. If it omits `structure`, validation uses `dense`.
 The head scheme must also match the sealed selection and manifest role for the grid, rung, family, and activation contract.
 Routed expert roles can use `source_tensor` to name the packed source tensor.
@@ -12379,15 +12381,15 @@ The shared admission rule checks the source header against the config's vocabula
 It checks that the planned or parsed wire has the full source shape and no vocabulary padding.
 It applies the reader's shape rules to the full hidden width and the rank-local rows at `fit_tp_size`.
 The rule checks the dense recipe, requested lanes, and runtime qualification before encoding or creating the merge directory.
-An explicit `--target-platform` requires a qualified dense cell for the head's family, rung, and activation contract on that platform.
-If you omit the platform, a qualified dense cell for the family and activation contract can come from any platform.
+Admission requires a qualified dense cell for the head's family, rung, and activation contract.
+If you set `--target-platform`, the cell must match that platform.
 An `exact_image_only` cell qualifies a head only when `--partition-runtime-image` equals the cell's digest-pinned image reference.
-The dense recipe check still applies to the rung.
 `--allow-unserveable` cannot override these checks for a head.
 Decoder `--layers` limits apply independently of the head selection.
 An omitted head or a plan entry of `"BF16"` or `"PASSTHROUGH"` keeps the source weight.
 A T16 stock twin writes the decoded BF16 weight under the source key.
 The exporter refuses T8 and T4 stock twins for heads before encoding because IMG-N lacks stock quantization attestation.
+Issue #2448 tests producer admission, export, part validation, and merge on CPU. Live Qwen4 head qualification on GB10 is pending.
 
 ## Direct weight consumers
 
