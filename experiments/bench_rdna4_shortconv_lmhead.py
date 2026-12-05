@@ -10,6 +10,9 @@ signed data. Equal digests on two checkouts prove that their outputs are bit-ide
 
     python3 experiments/bench_rdna4_shortconv_lmhead.py isa --target gfx1201 --json-out isa.json
     python3 experiments/bench_rdna4_shortconv_lmhead.py bench --json-out bench.json
+    python3 experiments/bench_rdna4_shortconv_lmhead.py compare base.json head.json
+
+``compare`` prints each row's time on every run and exits 1 when any output digest differs.
 """
 import argparse
 from hashlib import sha256
@@ -259,6 +262,22 @@ def bench(args):
     args.json_out.write_text(json.dumps(report, indent=1) + "\n")
 
 
+def compare(args):
+    runs = [json.loads(path.read_text()) for path in args.runs]
+    key = lambda r: (r["family"], r["shape"], r["rate"], r["m"])
+    tables = [{key(r): r for r in run["rows"]} for run in runs]
+    print("family shape rate m " + " ".join(f"{run['commit'][:9]}_us" for run in runs) + " speedup digests")
+    mismatched = 0
+    for k in sorted(set.intersection(*(set(t) for t in tables))):
+        rows = [t[k] for t in tables]
+        us = [r["graph_us"] or r["eager_us"] for r in rows]
+        same = len({r["output_sha256"] for r in rows}) == 1
+        mismatched += not same
+        print(*k, *(f"{u:.2f}" for u in us), f"{us[0] / us[-1]:.3f}x", "equal" if same else "DIFFER")
+    if mismatched:
+        raise SystemExit(f"{mismatched} rows differ in output bits")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -277,8 +296,10 @@ def main():
     b.add_argument("--iters", type=int, default=50)
     b.add_argument("--graph-calls", type=int, default=20)
     b.add_argument("--json-out", type=Path, required=True)
+    c = sub.add_parser("compare", help="compare bench reports; the first is the baseline")
+    c.add_argument("runs", nargs="+", type=Path)
     args = parser.parse_args()
-    (isa if args.command == "isa" else bench)(args)
+    {"isa": isa, "bench": bench, "compare": compare}[args.command](args)
 
 
 if __name__ == "__main__":
