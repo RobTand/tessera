@@ -11336,6 +11336,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:cached_unit",
+        "//src/tessera:compensate",
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:hessian_capture",

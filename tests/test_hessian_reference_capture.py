@@ -10,8 +10,10 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from tessera.export import ActivationSource
 from tessera.errors import GrammarError
+from tessera.compensate import regularize_hessian
+from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import POLICY, reference, write_json
+from hessian_reference_support import POLICY, build_reference, reference, write_json
 
 
 def test_public_reader_binds_commitments_without_loading_h_then_verifies_access(reference, monkeypatch):
@@ -33,6 +35,87 @@ def test_public_reader_binds_commitments_without_loading_h_then_verifies_access(
     assert source.hessians.receipt()['verified_units']==['a']
     assert source.hessians.receipt()['live_payloads']==0
     source.hessians.close()
+
+
+@pytest.fixture
+def zero_count(tmp_path):
+    def capture(*, census_a=None, **unit_a):
+        unit = dict(inputs=torch.empty(0, 4), hessian=torch.zeros(4, 4),
+                    count=0, max_abs=0.0)
+        unit.update(unit_a)
+        return build_reference(tmp_path, unit_a=unit, census_a=census_a)
+    return capture
+
+
+@pytest.mark.parametrize('resident', [False, True], ids=['streaming', 'resident'])
+def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
+    handoff, _, H, canonical, _ = zero_count()
+    inputs = torch.load(canonical.parent/'inputs/a.pt', weights_only=True)['inputs']
+    assert inputs.shape == (0, 4) and inputs.is_contiguous()
+    assert inputs.storage_offset() == inputs.untyped_storage().nbytes() == 0
+    source = ActivationSource.from_capture(
+        handoff, canonical_capture=CANONICAL_CAPTURE, resident_hessians=H if resident else None,
+        ldlq_sigma=0.25, ldlq_block=2, refit_objective_trailing='h^0.5')
+    with source.hessians as owner:
+        actual = owner['a']
+        assert (actual is H['a']) == resident
+        assert torch.equal(actual, torch.zeros(4, 4))
+        assert torch.equal(regularize_hessian(actual, count=owner.counts['a'], sigma_reg=0.25),
+                           1.25 * torch.eye(4))
+        kwargs = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)
+        assert torch.equal(kwargs['ldl'], torch.eye(4))
+        assert torch.equal(kwargs['refit_metric'], torch.ones(4))
+        assert torch.equal(kwargs['refit_metric_trailing'], torch.ones(4))
+
+
+@pytest.mark.parametrize('resident', [False, True], ids=['streaming', 'resident'])
+@pytest.mark.parametrize('edit,match', [
+    pytest.param({'count': -1}, 'counts/roster', id='negative-count'),
+    pytest.param({'count': False}, 'counts/roster', id='false-count'),
+    pytest.param({'count': True}, 'counts/roster', id='true-count'),
+    pytest.param({'census_a': {'count': False}}, 'counts/roster', id='false-census-count'),
+    pytest.param({'max_abs': 1.0}, 'max_abs', id='positive-max'),
+    pytest.param({'max_abs': -1.0}, 'max_abs', id='negative-max'),
+    pytest.param({'max_abs': float('nan')}, 'max_abs', id='nan-max'),
+    pytest.param({'max_abs': float('inf')}, 'max_abs', id='inf-max'),
+    pytest.param({'max_abs': float('inf'), 'census_a': {'max_abs': 0.0}}, 'max_abs', id='inf-payload-max'),
+    pytest.param({'max_abs': 1.0, 'census_a': {'max_abs': 0.0}}, 'max_abs', id='payload-max'),
+    pytest.param({'inputs': torch.zeros(1, 4)}, 'geometry', id='nonempty-inputs'),
+    pytest.param({'inputs': torch.empty(0, 5)}, 'geometry', id='input-width'),
+    pytest.param({'inputs': torch.empty(0, 4, dtype=torch.float64)}, 'precision', id='input-dtype'),
+    pytest.param({'inputs': torch.ones(1, 4)[:0]}, 'storage', id='input-storage'),
+    pytest.param({'hessian': torch.zeros(3, 3)}, 'geometry', id='hessian-shape'),
+])
+def test_zero_count_expert_refuses_invalid_capture(zero_count, resident, edit, match):
+    handoff, _, H, _, _ = zero_count(**edit)
+    with pytest.raises(GrammarError, match=match):
+        source = ActivationSource.from_capture(
+            handoff, canonical_capture=CANONICAL_CAPTURE, resident_hessians=H if resident else None)
+        with source.hessians as owner:
+            owner['a']
+
+
+@pytest.mark.parametrize('resident', [False, True], ids=['streaming', 'resident'])
+@pytest.mark.parametrize('value', [1.0, -0.0, float('nan'), float('inf')],
+                         ids=['nonzero', 'negative-zero', 'nan', 'inf'])
+def test_zero_count_expert_refuses_invalid_hessian(zero_count, resident, value):
+    H = torch.zeros(4, 4)
+    H[0, 0] = value
+    handoff, _, hessians, _, _ = zero_count(hessian=H)
+    source = ActivationSource.from_capture(
+        handoff, canonical_capture=CANONICAL_CAPTURE, resident_hessians=hessians if resident else None)
+    with source.hessians as owner, pytest.raises(GrammarError, match=r'Hessian.*zero count'):
+        owner['a']
+
+
+def test_zero_count_expert_refuses_mutated_resident_hessian(zero_count):
+    handoff, _, H, _, _ = zero_count()
+    source = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE, resident_hessians=H)
+    with source.hessians as owner:
+        assert owner['a'] is H['a']
+        H['a'][0, 0] = 1.0
+        with pytest.raises(GrammarError, match=r'Hessian.*zero count'):
+            owner['a']
 
 
 @pytest.mark.parametrize('target', ['handoff', 'canonical', 'census'])

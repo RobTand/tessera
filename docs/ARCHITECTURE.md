@@ -5184,6 +5184,15 @@ Unbound, every H lookup, including cached-wire input identity, verifies the
 bounded original file and actual H bytes through a held descriptor before
 returning a detached H. The reader retains metadata and descriptors, never H/X
 tensors.
+
+The reference and the census record non-negative integer counts. At zero count,
+the census and source file must record a finite `max_abs` equal to zero. The
+source file must hold contiguous float32 tensors of shapes `[0, columns]` for
+inputs and `[columns, columns]` for the Hessian. Each Hessian element must be
+`+0.0` exactly. LDLQ regularizes the all-zero Hessian to
+`(1 + sigma_reg) * I`. The diagonal-power refit uses uniform weights when the
+diagonal mean is zero.
+
 Re-stamped 2026-09-26 for disjoint reference composition (tessera#625).
 `ReferenceHessianCollection` opens and holds each existing reference owner,
 verifies the exact child document SHA-256 and common calibration context,
@@ -5214,7 +5223,9 @@ owner, and nothing is copied.
 A bound lookup checks the current owner and the cheap facts a commitment
 describes -- a device in `RESIDENT_DEVICES` (`cpu` or `cuda`), float32,
 committed shape, contiguous, exact storage ownership -- plus finiteness on a
-unit's first lookup, and returns the caller's exact object. The population this
+positive-count unit's first lookup. The first lookup of a zero-count unit
+verifies its canonical file, and each lookup checks for exact `+0.0` in the
+resident Hessian. The owner returns the caller's exact object. The population this
 serves is captured on CUDA on GB10 and is bound and served there, unstaged;
 what binding removes is the whole population's seal, not the per-unit host copy
 the consumption digest still takes. It does not re-digest. The authenticating comparison against the

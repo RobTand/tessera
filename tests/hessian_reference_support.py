@@ -25,23 +25,29 @@ def write_json(path, value):
 
 
 
-def build_reference(tmp_path, canonical_capture=CANONICAL_CAPTURE):
+def build_reference(tmp_path, canonical_capture=CANONICAL_CAPTURE, *, unit_a=None, census_a=None):
     """A reference document over a canonical capture named ``canonical_capture``."""
     schema, source = canonical_capture
-    H = {'a': torch.eye(4)*3, 'b': torch.eye(4)*7}
+    units = {name: dict(inputs=torch.ones(2, 4), hessian=torch.eye(4)*diagonal,
+                        name=name, source=source, count=8, max_abs=1.0)
+             for name, diagonal in (('a', 3), ('b', 7))}
+    units['a'].update(unit_a or {})
+    H = {name: unit['hessian'] for name, unit in units.items()}
     provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64,
                       fit_tokens=8, model='fixture', seqlen=8, source='fixture',
                       hessian_role='fit')
-    counts = {'a': 8, 'b': 8}
+    counts = {name: unit['count'] for name, unit in units.items()}
+    max_abs = {name: unit['max_abs'] for name, unit in units.items()}
+    census_a = census_a or {}
     census = tmp_path/'census.json'
     census_sha = write_json(census, dict(unit_shapes={n:[4,4] for n in H},
-        counts=counts, max_abs={n:1.0 for n in H}))
+        counts=dict(counts, a=census_a.get('count', counts['a'])),
+        max_abs=dict(max_abs, a=census_a.get('max_abs', max_abs['a']))))
     root=tmp_path/'capture';(root/'inputs').mkdir(parents=True)
     entries={}
-    for name, value in H.items():
+    for name, unit in units.items():
         p=root/'inputs'/f'{name}.pt'
-        torch.save(dict(inputs=torch.ones(2,4), hessian=value, name=name,
-            source=source,count=8,max_abs=1.0),p)
+        torch.save(unit, p)
         entries[name]=dict(path=f'inputs/{name}.pt',sha256=hashlib.sha256(p.read_bytes()).hexdigest())
     canonical=root/'capture_manifest.json'
     manifest=dict(schema=schema,status='complete',

@@ -233,6 +233,15 @@ def _check_refit_objective(obj: str) -> None:
             raise GrammarError(f"{obj!r} is not a diagonal power h^ALPHA") from None
 
 
+def _diagonal_refit_metric(H, objective):
+    h = H.diagonal()
+    mean = h.mean()
+    # Use uniform weights when the capture supplies no diagonal weight.
+    nonzero = mean != 0
+    normalized = torch.where(nonzero, h, 1.0) / torch.where(nonzero, mean, 1.0)
+    return normalized.pow(float(objective.removeprefix("h^")))
+
+
 def _coerce_refit_objective(obj, field: str):
     """One refit-objective attribute, checked where every path can reach it.
 
@@ -686,9 +695,7 @@ class ActivationSource:
         if objective == "hessian":
             kwargs["refit_metric"] = H
         elif objective != "plain":
-            alpha = float(objective.removeprefix("h^"))
-            h = H.diagonal()
-            kwargs["refit_metric"] = (h / h.mean()).pow(alpha)
+            kwargs["refit_metric"] = _diagonal_refit_metric(H, objective)
         trailing = self.trailing_objective_for(scale_plane)
         # ``encode_unit`` has no sentinel for "the trailing leg is plain":
         # ``refit_metric_trailing=None`` there means *inherit the base leg*,
@@ -713,9 +720,7 @@ class ActivationSource:
         if trailing == "hessian":
             kwargs["refit_metric_trailing"] = H
         elif trailing is not None and trailing != "plain":
-            alpha = float(trailing.removeprefix("h^"))
-            h = H.diagonal()
-            kwargs["refit_metric_trailing"] = (h / h.mean()).pow(alpha)
+            kwargs["refit_metric_trailing"] = _diagonal_refit_metric(H, trailing)
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
         return kwargs
 
