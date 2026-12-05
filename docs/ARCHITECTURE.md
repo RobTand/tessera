@@ -3079,6 +3079,8 @@ The exporter accepts an explicit T8, T16, or T4 plan for a censused untied
 head. PrismaQuant's head allocation decision remains with the owner of #750.
 The exporter checks head geometry against the family's reader rules.
 T16 accepts any positive column count.
+For a head with required lanes, one qualified dense cell must cover the rung.
+The cell's platform must support all required lanes for the head's activation contract.
 Partition validation and assembly map the source, target and emitted wire to their runtime owners.
 All three owners must agree. The manifest and config must name the canonical LM head target.
 Validation and assembly also reject tensor keys that map to the same runtime parameter.
