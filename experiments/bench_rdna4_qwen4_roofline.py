@@ -6,6 +6,8 @@ isa    Compile a checkout's tests/csrc/test_rdna_regdirect.hip for one target th
        wait, load and WMMA instruction counts from the saved assembly.
 bench  Time dense projections, routed E=256 top_k=8 MoE projections, the top-k route and the token
        sum on the current ROCm device with HIP events: median microseconds, logical GB/s and TFLOP/s.
+       Each row also records the SHA-256 of one output. Inputs come from one seeded generator, so a
+       base and a head run with the same arguments must give the same digests (bit-exact outputs).
 
 For an A/B, run each checkout in its own process with --checkout. The JIT module name carries a
 digest of its sources, so two checkouts never share a build. Both modes write JSON stamped with
@@ -24,8 +26,7 @@ import tempfile
 
 SOURCES = ("rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_regdirect_common.cuh")
 EXPERTS, TOP_K, HIDDEN, INTER, WINDOW, LIMIT = 256, 8, 2048, 512, 12, 7.
-DENSE = {"qkv": (2048, 2048), "o": (2048, 6144), "up": (6144, 2048), "attn": (4096, 2048),
-         "lm_head": (248320, 2048)}
+DENSE = ("2048x2048", "2048x6144", "6144x2048", "4096x2048", "248320x2048")  # rows x K
 LOADS = {"nt_b32": r"(?:global|flat)_load_(?:b32|dword)\b[^\n]*(?:TH_LOAD_NT|\bslc\s+dlc\b)",
          "global_load": r"(?:global|flat|buffer)_load_\w+", "ds_load": r"ds_(?:load|read)\w*",
          "wait": r"s_wait(?:cnt|_\w+)\b", "wmma": r"v_wmma_\w+"}
@@ -89,20 +90,31 @@ def isa(args):
         raise SystemExit(f"gate exit {gate.returncode}; kernels with spills or scratch: {bad}")
 
 
-def timed(torch, call, warmups, samples, reps):
-    for _ in range(warmups):
-        call()
-    torch.cuda.synchronize()
-    times = []
-    for _ in range(samples):
+def timed(torch, call, seconds):
+    """Median microseconds per call. Each sample batches calls to about 2 ms, and a row takes
+    about `seconds` (3 to 31 samples), so a 10 ms lm_head call and a 10 us decode call both fit."""
+    def batch(reps):
         begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         begin.record()
         for _ in range(reps):
             call()
         end.record()
         end.synchronize()
-        times.append(begin.elapsed_time(end) * 1000 / reps)
-    return median(times)
+        return begin.elapsed_time(end) * 1000 / reps
+    one = min(batch(1) for _ in range(3))
+    reps = max(1, min(100, round(2000 / one)))
+    batch(reps)
+    samples = max(3, min(31, int(seconds * 1e6 / (reps * one))))
+    return median(batch(reps) for _ in range(samples))
+
+
+def digest(torch, result):
+    """SHA-256 of an output tensor, or of a route table's offsets, sorted routes and weights."""
+    tensors = [result] if isinstance(result, torch.Tensor) else [result.offsets, result.flat_sorted, result.rw_sorted]
+    h = sha256()
+    for t in tensors:
+        h.update(t.contiguous().view(torch.uint8).cpu().numpy().tobytes())
+    return h.hexdigest()
 
 
 def stack(torch, experts, projections, rows, k, rate, gen):
@@ -138,17 +150,18 @@ def bench(args):
     rows_out = []
 
     def record(kind, shape, tokens, terms, rate, call, nbytes, flops):
-        us = timed(torch, call, args.warmups, args.samples, args.reps)
-        rows_out.append(dict(kind=kind, shape=shape, tokens=tokens, terms=terms, rate=rate, median_us=us,
+        out = digest(torch, call())
+        us = timed(torch, call, args.seconds)
+        rows_out.append(dict(kind=kind, shape=shape, tokens=tokens, terms=terms, rate=rate, median_us=us, sha256=out,
                              logical_bytes=nbytes, flops=flops, gb_per_s=nbytes / us / 1e3,
                              tflop_per_s=flops / us / 1e6 if flops else None))
         print(f"{kind:8} {shape:12} M={tokens:<5} T{terms} R={rate} {us:10.2f} us {nbytes / us / 1e3:8.1f} GB/s"
-              + (f" {flops / us / 1e6:7.3f} TFLOP/s" if flops else ""), flush=True)
+              + (f" {flops / us / 1e6:7.3f} TFLOP/s" if flops else "") + f" {out[:16]}", flush=True)
 
     with torch.inference_mode():
         for rate in args.rates:
             for name in args.dense:
-                rows, k = DENSE[name]
+                rows, k = map(int, name.split("x"))
                 wire, table, scale, wbytes = stack(torch, 1, 1, rows, k, rate, gen)
                 for m in args.tokens:
                     for terms in args.terms:
@@ -181,8 +194,8 @@ def bench(args):
                            routed.nbytes + routed.nbytes // TOP_K, 0)
             del moe
     report = dict(schema="tessera.rdna4-qwen4-bench.v1", arch=arch, device=torch.cuda.get_device_name(0),
-                  torch=str(torch.__version__), hip=torch.version.hip, warmups=args.warmups, samples=args.samples,
-                  reps=args.reps, **provenance(args.checkout), rows=rows_out)
+                  torch=str(torch.__version__), hip=torch.version.hip, seconds_per_row=args.seconds,
+                  **provenance(args.checkout), rows=rows_out)
     args.json_out.write_text(json.dumps(report, indent=2) + "\n")
 
 
@@ -193,12 +206,10 @@ def main():
     parser.add_argument("--json-out", type=Path, required=True)
     parser.add_argument("--arch", choices=("gfx1201", "gfx1151"), default="gfx1201", help="isa target")
     parser.add_argument("--rates", type=int, nargs="+", default=[4], choices=range(1, 9))
-    parser.add_argument("--dense", nargs="*", default=list(DENSE), choices=list(DENSE))
+    parser.add_argument("--dense", nargs="*", default=list(DENSE), choices=DENSE, help="rows x K")
     parser.add_argument("--tokens", type=int, nargs="+", default=[1, 4, 8, 16, 32, 512, 2048])
     parser.add_argument("--terms", type=int, nargs="+", default=[1, 2], choices=(1, 2))
-    parser.add_argument("--warmups", type=int, default=20)
-    parser.add_argument("--samples", type=int, default=31)
-    parser.add_argument("--reps", type=int, default=20)
+    parser.add_argument("--seconds", type=float, default=.5, help="timing budget per row")
     args = parser.parse_args()
     args.checkout = args.checkout.resolve()
     if args.json_out.resolve().is_relative_to(args.checkout):
