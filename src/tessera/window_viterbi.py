@@ -41,15 +41,199 @@ The caller reads the scalar once.
 from __future__ import annotations
 
 import collections
+import fcntl
 import functools
+import hashlib
+from importlib import resources as importlib_resources
 import os
+from pathlib import Path
+import shutil
+import sys
 import threading
 
 import torch
 
 from .window_cost import WindowCost
 
-__all__ = ["fused_available", "viterbi_window_fused", "window_plan_cache_clear"]
+__all__ = [
+    "IndexedWindowTable",
+    "fused_available",
+    "viterbi_window_fused",
+    "window_plan_cache_clear",
+]
+
+
+_INDEXED_TABLE_TOKEN = object()
+
+
+class IndexedWindowTable:
+    """Authoritative 256-entry window table stored as private ``(codes, grid)``.
+
+    Instances are constructed exclusively via :meth:`from_codes`, which clones
+    the ``uint8`` codes and 256-entry float32 grid vectors into private storage.
+    Neither backing tensor is exposed directly: the CUDA ``R = 7`` kernel reads
+    the private pair directly, while reference and Triton paths derive their
+    dense ``[2^L, arity]`` view via :meth:`materialize` from the same copies.
+    Disagreement between paths is therefore unrepresentable, and no tensor
+    ``_version`` counters are read so ``torch.inference_mode()`` works cleanly.
+    """
+
+    __slots__ = ("_window_codes", "_grid_vectors")
+
+    def __init__(self, _token, window_codes: torch.Tensor, grid_vectors: torch.Tensor):
+        if _token is not _INDEXED_TABLE_TOKEN:
+            raise TypeError("construct IndexedWindowTable via IndexedWindowTable.from_codes(...)")
+        self._window_codes = window_codes
+        self._grid_vectors = grid_vectors
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return (int(self._window_codes.shape[0]), int(self._grid_vectors.shape[1]))
+
+    def materialize(self, device=None) -> torch.Tensor:
+        codes = self._window_codes if device is None else self._window_codes.to(device)
+        gvecs = self._grid_vectors if device is None else self._grid_vectors.to(device)
+        return gvecs[codes.long()].contiguous()
+
+    def record_stream(self, stream) -> None:
+        if self._window_codes.is_cuda:
+            self._window_codes.record_stream(stream)
+        if self._grid_vectors.is_cuda:
+            self._grid_vectors.record_stream(stream)
+
+    @classmethod
+    def from_codes(cls, window_codes: torch.Tensor, grid_vectors: torch.Tensor) -> "IndexedWindowTable":
+        if window_codes.dtype != torch.uint8 or window_codes.ndim != 1 or window_codes.is_neg():
+            raise ValueError(
+                f"IndexedWindowTable requires 1-D non-negated uint8 window_codes, got "
+                f"{window_codes.dtype} {tuple(window_codes.shape)}")
+        if grid_vectors.ndim != 2 or grid_vectors.shape[0] != 256:
+            raise ValueError(
+                f"IndexedWindowTable requires [256, arity] grid_vectors, got "
+                f"{tuple(grid_vectors.shape)}")
+        codes = window_codes.detach().clone().contiguous()
+        gvecs = (grid_vectors.detach().to(device=codes.device, dtype=torch.float32)
+                 .clone().contiguous().resolve_neg())
+        return cls(_INDEXED_TABLE_TOKEN, codes, gvecs)
+
+
+#: Producer-only CUDA C++ fused window Viterbi source (relative to ``tessera``).
+_CUDA_SOURCE_REL = "csrc/window_viterbi.cu"
+_CUDA_EXT_LOCK = threading.Lock()
+_CUDA_EXT_CACHE: dict[tuple[int, int], tuple[str, object]] = {}
+
+
+def _cuda_source_path() -> Path:
+    return Path(str(importlib_resources.files("tessera").joinpath(_CUDA_SOURCE_REL)))
+
+
+def _cuda_tool_dirs() -> tuple[str | None, str | None, list[str]]:
+    """Locate ``nvcc`` and ``ninja`` without mutating the process environment."""
+    extra: list[str] = []
+    ninja = shutil.which("ninja")
+    if ninja is None:
+        cand = Path(sys.executable).resolve().parent / "ninja"
+        if cand.is_file():
+            ninja = str(cand)
+            extra.append(str(cand.parent))
+    nvcc = shutil.which("nvcc")
+    if nvcc is None:
+        for base in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"):
+            if not base:
+                continue
+            cand = Path(base) / "bin" / "nvcc"
+            if cand.is_file():
+                nvcc = str(cand)
+                extra.append(str(cand.parent))
+                break
+    return nvcc, ninja, extra
+
+
+def _cuda_ext_status(device) -> tuple[str, object]:
+    """Return ``('loaded', module)``, ``('no_toolchain', reason)``, or ``('build_failed', exc)``."""
+    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
+        return "no_toolchain", "CUDA unavailable or HIP build"
+    cap = torch.cuda.get_device_capability(device)
+    cached = _CUDA_EXT_CACHE.get(cap)
+    if cached is not None:
+        return cached
+    with _CUDA_EXT_LOCK:
+        cached = _CUDA_EXT_CACHE.get(cap)
+        if cached is not None:
+            return cached
+        src_path = _cuda_source_path()
+        if not src_path.is_file():
+            res: tuple[str, object] = ("build_failed", FileNotFoundError(str(src_path)))
+            _CUDA_EXT_CACHE[cap] = res
+            return res
+        nvcc, ninja, extra = _cuda_tool_dirs()
+        if nvcc is None or ninja is None:
+            missing = [n for n, p in (("nvcc", nvcc), ("ninja", ninja)) if p is None]
+            res = ("no_toolchain", f"missing {', '.join(missing)}")
+            _CUDA_EXT_CACHE[cap] = res
+            return res
+        src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()[:12]
+        mod_name = f"tessera_window_viterbi_sm{cap[0]}{cap[1]}_{src_hash}"
+        root = Path(os.environ.get("TORCH_EXTENSIONS_DIR")
+                    or os.path.expanduser("~/tmp/torch-ext-viterbi"))
+        build_dir = root / mod_name
+        build_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = build_dir / ".build.lock"
+        old_path = os.environ.get("PATH")
+        try:
+            if extra:
+                existing = old_path.split(os.pathsep) if old_path else []
+                add = [d for d in extra if d not in existing]
+                if add:
+                    os.environ["PATH"] = os.pathsep.join([*add, *existing])
+            from torch.utils.cpp_extension import load
+
+            with open(lock_path, "w", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    mod = load(
+                        name=mod_name,
+                        sources=[str(src_path)],
+                        build_directory=str(build_dir),
+                        extra_cflags=["-O3", "-std=c++20"],
+                        extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
+                        verbose=False,
+                    )
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            res = ("loaded", mod)
+        except Exception as exc:
+            res = ("build_failed", exc)
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        _CUDA_EXT_CACHE[cap] = res
+        return res
+
+
+def _cuda_ext(device):
+    """Return the loaded CUDA C++ extension module, or ``None`` if unavailable."""
+    status, payload = _cuda_ext_status(device)
+    return payload if status == "loaded" else None
+
+
+def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int) -> int:
+    """Columns per CTA for the CUDA C++ kernel, derived from ``sm_count``.
+
+    Keeps at least one CTA per SM on narrow widths and scales up to four
+    columns per CTA on wide batches (two columns at ``R=3``, whose per-column
+    class buffer is 2048 floats).
+    """
+    sm = max(1, int(sm_count))
+    if cuda_kind == "a1" and rate == 3:
+        return 2 if width >= 2 * sm else 1
+    if width >= 4 * sm:
+        return 4
+    if width >= sm:
+        return 2
+    return 1
 
 #: The step kernel's working set is two class-minimum buffers of ``width`` columns; this is the
 #: byte budget that sets ``width``.  GB10's L2 is 24 MB and a sixth of it is
@@ -615,12 +799,34 @@ def _build():
 
 
 _CACHE: dict = {}
+_BUILT_KERNELS = None
 
 
 def _kernels():
+    global _BUILT_KERNELS
     if "k" not in _CACHE:
-        _CACHE["k"] = _build()
+        _BUILT_KERNELS = _build()
+        _CACHE["k"] = _BUILT_KERNELS
     return _CACHE["k"]
+
+
+def _triton_override_active() -> bool:
+    """True when a test or screen explicitly selects Triton knobs or spies on ``_CACHE['k']``."""
+    if os.environ.get(_BEST_TILE_ENV) or os.environ.get(_SCAN_UNROLL_ENV):
+        return True
+    return "k" in _CACHE and _CACHE["k"] is not _BUILT_KERNELS
+
+
+def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
+                      has_u8_table: bool) -> "str | None":
+    """Return the CUDA C++ kernel variant for this shape, or ``None`` for Triton."""
+    if _triton_override_active() or window_bits != 14:
+        return None
+    if arity == 1 and rate in (3, 4, 5):
+        return "a1" if _cuda_ext(device) is not None else None
+    if arity == 2 and rate == 7 and has_u8_table:
+        return "r7_u8" if _cuda_ext(device) is not None else None
+    return None
 
 
 #: Zero selects a flat scan. Positive values unroll the runtime loop.
@@ -767,15 +973,16 @@ class _WindowPlan:
                  "steps", "fan", "low", "back_u8", "nmax", "width",
                  "bl", "bc", "warps", "scan_unroll", "grid", "owns_input", "tuples", "wrows", "table", "front_all",
                  "back", "cur", "nxt", "ctl", "desc", "batches", "graph",
-                 "done", "bbl", "bbc", "bbf", "bwarps", "bgrid")
+                 "done", "bbl", "bbc", "bbf", "bwarps", "bgrid",
+                 "cuda_kind", "cuda_ext", "states_buf", "final_cost", "wcodes", "gvecs")
 
     def __init__(self, *, device, rows, cols, arity, size, rate, chunk,
-                 has_weights, owns_input):
-        import triton
-
+                 has_weights, owns_input, cuda_kind=None, gvec_rows: int = 0):
         self.device, self.rows, self.cols = device, rows, cols
         self.arity, self.size, self.rate, self.chunk = arity, size, rate, chunk
         self.owns_input = owns_input
+        self.cuda_kind = cuda_kind
+        self.cuda_ext = _cuda_ext(device) if cuda_kind is not None else None
         self.steps = steps = rows // arity
         self.fan = fan = 1 << rate
         self.low = low = size >> rate
@@ -784,21 +991,38 @@ class _WindowPlan:
         nmax, width, descs = _layout(device, low, cols, chunk)
         self.nmax, self.width = nmax, width
 
-        self.front_all = torch.empty(nmax, size, dtype=torch.float32, device=device)
-        self.back = torch.empty(nmax, steps, low,
-                                dtype=torch.uint8 if back_u8 else torch.int32,
-                                device=device)
-        self.cur = torch.empty(width, low, dtype=torch.float32, device=device)
-        self.nxt = torch.empty(width, low, dtype=torch.float32, device=device)
+        if cuda_kind is not None:
+            props = torch.cuda.get_device_properties(device)
+            back_row_bytes = (low // 2) if (cuda_kind == "a1" and fan <= 16) else low
+            self.back = torch.empty(nmax, steps, back_row_bytes, dtype=torch.uint8, device=device)
+            self.states_buf = torch.empty(steps, nmax, dtype=torch.long, device=device)
+            self.final_cost = torch.empty(nmax, dtype=torch.float32, device=device)
+            self.front_all = self.cur = self.nxt = None
+            self.bl = self.bc = self.warps = self.scan_unroll = 0
+            self.bbc = _cuda_bc(cuda_kind, rate, width, props.multi_processor_count)
+            self.bbl = low
+            self.bbf = self.bwarps = 0
+            self.grid = ()
+            self.bgrid = ((width + self.bbc - 1) // self.bbc,)
+        else:
+            import triton
 
-        self.bl, self.bc, self.warps = _tile(fan, low, width)
-        props = torch.cuda.get_device_properties(device)
-        self.scan_unroll = _resolve_scan_unroll()
-        bbl, bbc, bwarps = _resolve_tile_best(low, width, props)
-        bbf, bwarps = _fan_tile(fan, low, bbl, bbc, bwarps, props, self.scan_unroll)
-        self.bbl, self.bbc, self.bbf, self.bwarps = bbl, bbc, bbf, bwarps
-        self.grid = (triton.cdiv(low, self.bl), triton.cdiv(width, self.bc))
-        self.bgrid = (triton.cdiv(width, self.bbc),)
+            self.front_all = torch.empty(nmax, size, dtype=torch.float32, device=device)
+            self.back = torch.empty(nmax, steps, low,
+                                    dtype=torch.uint8 if back_u8 else torch.int32,
+                                    device=device)
+            self.cur = torch.empty(width, low, dtype=torch.float32, device=device)
+            self.nxt = torch.empty(width, low, dtype=torch.float32, device=device)
+            self.states_buf = self.final_cost = None
+
+            self.bl, self.bc, self.warps = _tile(fan, low, width)
+            props = torch.cuda.get_device_properties(device)
+            self.scan_unroll = _resolve_scan_unroll()
+            bbl, bbc, bwarps = _resolve_tile_best(low, width, props)
+            bbf, bwarps = _fan_tile(fan, low, bbl, bbc, bwarps, props, self.scan_unroll)
+            self.bbl, self.bbc, self.bbf, self.bwarps = bbl, bbc, bbf, bwarps
+            self.grid = (triton.cdiv(low, self.bl), triton.cdiv(width, self.bc))
+            self.bgrid = (triton.cdiv(width, self.bbc),)
 
         # A persistent plan ships the descriptors to the device once instead
         # of once per call: ``torch.tensor(descs, device=...)`` is a host
@@ -817,9 +1041,15 @@ class _WindowPlan:
                                       device=device)
             self.wrows = (torch.empty(steps, arity, cols, dtype=torch.float32,
                                       device=device) if has_weights else None)
-            self.table = torch.empty(size, arity, dtype=torch.float32, device=device)
+            if cuda_kind == "r7_u8":
+                self.table = None
+                self.wcodes = torch.empty(size, dtype=torch.uint8, device=device)
+                self.gvecs = torch.empty(gvec_rows, arity, dtype=torch.float32, device=device)
+            else:
+                self.table = torch.empty(size, arity, dtype=torch.float32, device=device)
+                self.wcodes = self.gvecs = None
         else:
-            self.tuples = self.wrows = self.table = None
+            self.tuples = self.wrows = self.table = self.wcodes = self.gvecs = None
         self.graph = None
         # The fence a cache hit waits on before touching this plan's scratch:
         # recorded after the LAST reader of ``back`` (the traceback launch).
@@ -856,7 +1086,7 @@ class _WindowPlan:
         if self.done is not None:
             self.done.synchronize()
 
-    def bind(self, targets, vectors, weights):
+    def bind(self, targets, vectors, weights, window_codes=None, grid_vectors=None):
         """Point the plan at this call's inputs, copying only if it owns them.
 
         The copy is exact: ``copy_`` into an fp32 buffer rounds a wider source
@@ -870,15 +1100,48 @@ class _WindowPlan:
             self.tuples.copy_(targets.reshape(steps, arity, cols))
             if self.wrows is not None:
                 self.wrows.copy_(weights.reshape(steps, arity, cols))
-            self.table.copy_(vectors)
+            if self.cuda_kind == "r7_u8":
+                self.wcodes.copy_(window_codes)
+                self.gvecs.copy_(grid_vectors)
+            else:
+                self.table.copy_(vectors)
         else:
             self.tuples = targets.float().reshape(steps, arity, cols).contiguous().resolve_neg()
             self.wrows = (None if weights is None else
                           weights.float().reshape(steps, arity, cols).contiguous().resolve_neg())
-            self.table = vectors.float().to(self.device).contiguous().resolve_neg()
+            if self.cuda_kind == "r7_u8":
+                wcodes = window_codes.to(device=self.device, dtype=torch.uint8).contiguous()
+                if wcodes.data_ptr() % 4 != 0:
+                    wcodes = wcodes.clone()
+                gvecs = grid_vectors.float().to(self.device).contiguous().resolve_neg()
+                if gvecs.data_ptr() % 8 != 0:
+                    gvecs = gvecs.clone()
+                self.wcodes = wcodes
+                self.gvecs = gvecs
+                self.table = None
+            else:
+                tbl = vectors.float().to(self.device).contiguous().resolve_neg()
+                if self.cuda_kind == "a1" and tbl.data_ptr() % 16 != 0:
+                    tbl = tbl.clone()
+                self.table = tbl
+                self.wcodes = self.gvecs = None
 
     def one_batch(self):
         """Carry class minima through every step in one launch. Write full state costs once at the end."""
+        if self.cuda_kind == "a1":
+            self.cuda_ext.viterbi_a1_fused(
+                self.tuples, self.wrows, self.table, self.ctl,
+                self.back, self.states_buf, self.final_cost,
+                self.rate, self.width, self.bbc,
+            )
+            return
+        if self.cuda_kind == "r7_u8":
+            self.cuda_ext.viterbi_r7_a2_u8_fused(
+                self.tuples, self.wrows, self.wcodes, self.gvecs, self.ctl,
+                self.back, self.states_buf, self.final_cost,
+                self.width, self.bbc,
+            )
+            return
         kernels = _kernels()
         kernels.step[self.bgrid](
             self.cur, self.nxt, self.back, self.tuples,
@@ -920,15 +1183,16 @@ class _WindowPlan:
         ``torch.cuda.synchronize()``: nothing in this package makes one, and a
         threaded caller must not either.
         """
-        with _CAPTURE_LOCK:
+        with _CAPTURE_LOCK, torch.cuda.device(self.device):
             self.ctl.copy_(self.desc[0])
-            warm = torch.cuda.Stream()
-            warm.wait_stream(torch.cuda.current_stream())
+            current = torch.cuda.current_stream(self.device)
+            warm = torch.cuda.Stream(device=self.device)
+            warm.wait_stream(current)
             with torch.cuda.stream(warm):
                 self.one_batch()             # compiles and warms; capture runs nothing
-            torch.cuda.current_stream().wait_stream(warm)
+            current.wait_stream(warm)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            with torch.cuda.graph(graph, stream=warm, capture_error_mode="thread_local"):
                 self.one_batch()
         self.graph = graph
 
@@ -936,10 +1200,12 @@ class _WindowPlan:
         if self.graph is None:
             self.one_batch()
         else:
-            self.graph.replay()
+            with torch.cuda.device(self.device):
+                self.graph.replay()
 
 
-def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights):
+def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
+                   cuda_kind=None, gvec_rows: int = 0):
     """The plan this call runs on, and whether it should be captured.
 
     Two rules:
@@ -963,13 +1229,15 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights)
     forced = _resolve_graph()
     plans, seen = _window_maps()
     key = (device, rows, cols, arity, size, rate, chunk, has_weights,
+           cuda_kind, gvec_rows,
            _L2_BUDGET, os.environ.get(_SCAN_UNROLL_ENV, ""),
            os.environ.get(_BEST_TILE_ENV, ""))
 
     def fresh(owns):
         return _WindowPlan(device=device, rows=rows, cols=cols, arity=arity,
                            size=size, rate=rate, chunk=chunk,
-                           has_weights=has_weights, owns_input=owns)
+                           has_weights=has_weights, owns_input=owns,
+                           cuda_kind=cuda_kind, gvec_rows=gvec_rows)
 
     if forced is False:
         # Ahead of the lookup on purpose: ``0`` is the eager control, and a
@@ -1024,9 +1292,6 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     device through the pass. With ``want_sse=False``, the encoder skips the
     accumulator, the chunk sums and the host read. It returns ``None`` for the cost.
     """
-    import triton
-
-    traceback_kernel = _kernels().traceback
     device = targets.device
     rows, cols = targets.shape
     size, arity = vectors.shape
@@ -1039,13 +1304,29 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
         return (torch.empty(steps, cols, dtype=torch.long, device=device),
                 0.0 if want_sse else None)
 
+    has_u8_table = isinstance(vectors, IndexedWindowTable)
+    cuda_kind = _select_cuda_kind(device, window_bits, rate, arity, has_u8_table)
+    gvec_rows = 256 if cuda_kind == "r7_u8" else 0
+    dense_vectors = (
+        None if cuda_kind == "r7_u8"
+        else (vectors.materialize(device) if has_u8_table else vectors)
+    )
+
     plan, wants_graph = _plan_for_call(
         device=device, rows=rows, cols=cols, arity=arity, size=size, rate=rate,
-        chunk=chunk, has_weights=weights is not None)
+        chunk=chunk, has_weights=weights is not None,
+        cuda_kind=cuda_kind, gvec_rows=gvec_rows)
     plan.wait_previous()      # a cache hit on another stream must not overwrite
-    plan.bind(targets, vectors, weights)
+    plan.bind(targets, dense_vectors, weights,
+              window_codes=vectors._window_codes if cuda_kind == "r7_u8" else None,
+              grid_vectors=vectors._grid_vectors if cuda_kind == "r7_u8" else None)
     if wants_graph and plan.graph is None:
         plan.capture()
+
+    if plan.cuda_kind is None:
+        import triton
+
+        traceback_kernel = _kernels().traceback
 
     states = torch.empty(steps, cols, dtype=torch.long, device=device)
     b = 0
@@ -1056,15 +1337,20 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
             b += 1
             plan.replay()
 
-        # ATen's min breaks a tie on the lower index along either axis.
-        final, state = plan.front_all[:n].min(dim=1)          # [n]
-        tb = 128
-        traceback_kernel[(triton.cdiv(n, tb),)](
-            plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
-            RATE=rate, SHIFT=window_bits - rate, BC=tb,
-            num_warps=4, enable_fp_fusion=False,
-        )
-        result.record(states[:, start:start + n], final)
+        if plan.cuda_kind is not None:
+            chunk_states = states[:, start:start + n]
+            chunk_states.copy_(plan.states_buf[:, :n])
+            result.record(chunk_states, plan.final_cost[:n])
+        else:
+            # ATen's min breaks a tie on the lower index along either axis.
+            final, state = plan.front_all[:n].min(dim=1)          # [n]
+            tb = 128
+            traceback_kernel[(triton.cdiv(n, tb),)](
+                plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
+                RATE=rate, SHIFT=window_bits - rate, BC=tb,
+                num_warps=4, enable_fp_fusion=False,
+            )
+            result.record(states[:, start:start + n], final)
     if plan.owns_input:
         # A persistent plan outlives this call and nothing above waited on
         # the device, so the last traceback is still reading ``plan.back``

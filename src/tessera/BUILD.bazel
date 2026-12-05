@@ -2977,6 +2977,9 @@ ts_py_library(
     srcs = [
         "window_viterbi.py",
     ],
+    data = [
+        "csrc/window_viterbi.cu",
+    ],
     deps = [
         ":__init__",
         ":window_cost",

@@ -67,6 +67,7 @@ exclude = ["tessera._dev*"]
 
 [tool.setuptools.package-data]
 # Runtime contract and native JIT sources and headers.
+"tessera" = ["csrc/*.cu"]
 "tessera.serving" = ["runtime_contract.json", "csrc/*.cu", "csrc/*.cuh"]
 
 [tool.pytest.ini_options]

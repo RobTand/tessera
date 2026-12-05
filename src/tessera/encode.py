@@ -940,7 +940,7 @@ def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk, wa
 
 def viterbi_window(
     targets: torch.Tensor,
-    vectors: torch.Tensor,
+    vectors: object,
     window_bits: int,
     rate: int,
     weights: "torch.Tensor | None" = None,
@@ -1041,7 +1041,14 @@ def viterbi_window(
             )
     tuples = targets.float().reshape(steps, arity, cols)
     wrows = None if weights is None else weights.float().reshape(steps, arity, cols)
-    table = vectors.float().to(device)
+    if isinstance(vectors, torch.Tensor):
+        table = vectors.float().to(device)
+    else:
+        from .window_viterbi import IndexedWindowTable
+
+        if not isinstance(vectors, IndexedWindowTable):
+            raise TypeError(f"viterbi_window expects Tensor or IndexedWindowTable, got {type(vectors).__name__}")
+        table = vectors.materialize(device)
     if device.type == "cpu" and torch.get_default_dtype() == torch.float32:
         needs_autograd = torch.is_grad_enabled() and (
             tuples.requires_grad or table.requires_grad
@@ -3158,7 +3165,13 @@ def _encode_unit_steps(
         # through it at every span of every pass, and converting the stored
         # uint8/int32 table there made a fresh copy per span, rate and unit.
         window_index = window_codes.long()
-        window_vectors = vectors[window_index]                  # [2^L, arity]
+        if (device.type == "cuda" and arity == 2
+                and window_codes.dtype == torch.uint8 and vectors.shape[0] == 256):
+            from .window_viterbi import IndexedWindowTable
+
+            window_vectors = IndexedWindowTable.from_codes(window_codes, vectors)
+        else:
+            window_vectors = vectors[window_index]              # [2^L, arity]
         # Under a block plane the CHANNEL branch above never ran, so this is
         # where the table's delivered spread is first known.  Recorded on
         # every window body and not only the one that needs the reach for a
@@ -3841,7 +3854,7 @@ class _TrellisCall:
     rate: int
     targets: torch.Tensor
     weights: "torch.Tensor | None"
-    window_vectors: "torch.Tensor | None" = None
+    window_vectors: "object | None" = None
     window_bits: int = 0
     window_table_key: "tuple | None" = None
     forest: "AnchorForest | None" = None
@@ -3857,6 +3870,7 @@ class _TrellisCall:
             and (self.weights is None) == (other.weights is None)
             and self.window_bits == other.window_bits
             and self.window_table_key == other.window_table_key
+            and type(self.window_vectors) is type(other.window_vectors)
             and self.forest is other.forest
             and self.code == other.code
             and self.level == other.level

@@ -6923,6 +6923,37 @@ the mean SM clock falls from about 2 400 to 2 260 MHz
 `tests/test_window_rate_group.py` pins the tuple yield and the streams' bytes
 against the serial control's.
 
+**Producer-only CUDA C++ fused window Viterbi (2026-12-04, #2472).** For the
+shipping `L = 14` window rungs (`R in {3, 4, 5}` at arity 1 and `R = 7` at
+arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
+holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
+which both the CUDA kernel and any reference/Triton fallback derive their
+table without exposing mutable storage or reading `_version`), `window_viterbi`
+JIT-builds and dispatches to `src/tessera/csrc/window_viterbi.cu` (compiled
+with `-O3 -fmad=false -std=c++20`, explicit IEEE-754
+`__fsub_rn`/`__fmul_rn`/`__fadd_rn` intrinsics, `0` FFMA / `0` spills verified
+by `cuobjdump --dump-sass`). Each launch carries all steps, the final step,
+first-minimal argmin reduction, winning cost writeout, and in-CTA traceback
+inside one CTA per column group while reading and bounds-checking
+`(goff, loff, m)` from `plan.ctl` (trapping fail-closed on out-of-range
+descriptors) so persistent CUDA graph capture and replay stay identical.
+`R in {3, 4}` nibble-pack 4-bit backpointers (halving traceback VRAM and DRAM
+writes); `R in {3, 5}` stage exact-BF16 tables (32 KiB in dynamic shared memory
+via per-specialization `cudaFuncSetAttribute`, keeping static shared memory
+<= 17 KiB and verified per-CTA via `__syncthreads_and` with zero host sync) and
+fall back to vectorized FP32 loads on non-BF16 tables; `R = 7` stages the
+16 KiB `uint8` code table and 2 KiB `float2` 256-entry grid vectors in shared
+memory. Joined calls in `encode._TrellisCall.same_call_as` require identical
+`window_table_key` provenance before sharing a batch. Because `tessera.serving`
+was decoupled from `tessera.encode` via `tessera._encode_tables`, this
+extension is unreachable from `tessera.serving` and carries no
+`runtime_contract.json` entry. In production, `_cuda_ext` falls back
+transparently to the persistent Triton `_run_best` kernel with bit-identical
+states and SSE when `nvcc`/`ninja` is absent, if JIT compilation fails, or for
+any other `(L, R, arity)` shape or explicit Triton measurement knob
+(`TESSERA_WINDOW_BEST_TILE`, `TESSERA_WINDOW_SCAN_UNROLL`); the CUDA test suite
+inspects `_cuda_ext_status` directly and fails loudly on `build_failed`.
+
 **The fused window body is an NVPTX path, and a ROCm build takes the
 reference (2026-09-13, #472).** `window_viterbi._build`'s `_mul` is
 `tl.inline_asm_elementwise("mul.f32 …")`, written that way so the NVPTX

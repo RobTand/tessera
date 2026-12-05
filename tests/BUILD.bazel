@@ -3360,6 +3360,7 @@ ts_py_library(
         "test_window_reader_zero_planes.py",
         "test_window_viterbi_best_form.py",
         "test_window_viterbi_cpu.py",
+        "test_window_viterbi_cuda.py",
         "test_window_viterbi_fast.py",
         "test_window_viterbi_two_step.py",
         "test_wire.py",
@@ -12106,6 +12107,7 @@ ts_py_library(
         "test_window_reader_zero_planes.py",
         "test_window_viterbi_best_form.py",
         "test_window_viterbi_cpu.py",
+        "test_window_viterbi_cuda.py",
         "test_window_viterbi_fast.py",
         "test_window_viterbi_two_step.py",
         "test_wire.py",
@@ -31654,6 +31656,42 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:window_viterbi",
+    ],
+)
+
+ts_py_test(
+    name = "test_window_viterbi_cuda",
+    path = "tests/test_window_viterbi_cuda.py",
+    library = ":test_window_viterbi_cuda_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_window_viterbi_cuda.bytes",
+    path = "tests/test_window_viterbi_cuda.py",
+    library = ":test_window_viterbi_cuda_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_window_viterbi_cuda_lib",
+    srcs = [
+        "test_window_viterbi_cuda.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
         "//src/tessera:encode",
         "//src/tessera:errors",
         "//src/tessera:window_viterbi",
