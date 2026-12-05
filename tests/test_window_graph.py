@@ -434,7 +434,7 @@ def test_persistent_plan_survives_inference_mode_transition(monkeypatch):
 
 
 def test_persistent_native_a1_and_r7_plans_survive_inference_mode_and_grad(monkeypatch):
-    """Persistent native CUDA ``a1`` (L=14, R=4) and ``r7_u8`` (L=14, R=7, arity=2)
+    """Persistent native CUDA ``a1`` (L=14, R=4) and ``a2_u8`` (L=14, R=7, arity=2)
     plans allocated inside ``torch.inference_mode()`` stay reusable outside it
     and detach grad-bearing staging (#2509)."""
     from tessera.window_viterbi import (
@@ -474,7 +474,7 @@ def test_persistent_native_a1_and_r7_plans_survive_inference_mode_and_grad(monke
     assert next(iter(_window_maps()[0].values())) is plan_a1
     assert plan_a1.tuples.grad_fn is None and plan_a1.wrows.grad_fn is None and plan_a1.table.grad_fn is None
 
-    # Native r7_u8 path (L=14, R=7, arity=2, IndexedWindowTable).
+    # Native a2_u8 path (L=14, R=7, arity=2, IndexedWindowTable).
     g = torch.Generator().manual_seed(97)
     first = torch.randn(32, 16, generator=g).cuda()
     second = torch.randn(32, 16, generator=g).cuda()
@@ -495,9 +495,9 @@ def test_persistent_native_a1_and_r7_plans_survive_inference_mode_and_grad(monke
     assert len(_window_maps()[0]) == 1
     plan = next(iter(_window_maps()[0].values()))
     if ext_loaded:
-        assert plan.cuda_kind == "r7_u8"
+        assert plan.cuda_kind == "a2_u8"
     assert plan.graph is not None and not plan.tuples.is_inference()
-    if plan.cuda_kind == "r7_u8":
+    if plan.cuda_kind == "a2_u8":
         assert not plan.wcodes.is_inference() and not plan.gvecs.is_inference()
     got = viterbi_window(
         second.clone().requires_grad_(True), table,
@@ -506,7 +506,7 @@ def test_persistent_native_a1_and_r7_plans_survive_inference_mode_and_grad(monke
     assert torch.equal(got[0], want2[0]) and got[1] == want2[1]
     assert next(iter(_window_maps()[0].values())) is plan
     assert plan.tuples.grad_fn is None and plan.wrows.grad_fn is None
-    if plan.cuda_kind == "r7_u8":
+    if plan.cuda_kind == "a2_u8":
         # Exercise bind()'s own grad detach directly on a borrowing plan
         # (owns_input=False) with aligned contiguous CUDA FP32 inputs so
         # omitting .detach() would leave requires_grad=True on staged tensors.
@@ -520,7 +520,7 @@ def test_persistent_native_a1_and_r7_plans_survive_inference_mode_and_grad(monke
         borrow = _WindowPlan(
             device=first.device, rows=32, cols=16, arity=2, size=1 << 14,
             rate=7, chunk=512, has_weights=True, owns_input=False,
-            cuda_kind="r7_u8", gvec_rows=256,
+            cuda_kind="a2_u8", gvec_rows=256,
         )
         borrow.bind(
             second.clone().requires_grad_(True), None, weights2.clone().requires_grad_(True),
