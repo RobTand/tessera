@@ -8598,8 +8598,10 @@ which used to skip unknown fields. The block is read on both sides:
   structure. The wire check uses the recipe's grid arity and per-code column
   rates. A default recipe that no planned wire uses does not affect an
   explicit plan. The manifest records the flag as `requires_lanes`.
-- **Part validation.** Validation and assembly check the sealed
-  `require_lane` option against the parsed head wire with the same rule.
+- **Part validation.** Validation and assembly require each part's
+  `requires_lanes` list to match the sealed `require_lane` option after
+  removal of duplicate names. Assembly writes that verified list.
+  Both check the sealed option against the parsed head wire.
 - **Serve time.** `tools/tessera_route_census.py --require-lane` (or the
   artifact's own `requires_lanes`) makes an arm in which the lane took zero
   modules in every phase a REFUSAL, and writes a `lane_engagement` block

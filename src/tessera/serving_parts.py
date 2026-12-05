@@ -758,6 +758,14 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             if role.get("grid") != wanted_grid or role.get("q256") != want:
                 raise ValueError(f"explicit plan {name}: emitted role grid/rung differs from plan")
 
+def canonical_required_lanes(lanes):
+    if lanes is None:
+        return []
+    if not isinstance(lanes, list) or any(not isinstance(lane, str) for lane in lanes):
+        raise ValueError("require_lane: expected a list of lane names")
+    return list(dict.fromkeys(lanes))
+
+
 def _require_part_carriers(part, manifest):
     rank, count = part.get("index"), part.get("count")
     if type(rank) is not int or type(count) is not int or count < 1 or not 0 <= rank < count:
@@ -767,6 +775,8 @@ def _require_part_carriers(part, manifest):
         if not isinstance(identity.get("producer"), dict) or manifest.get("producer") != identity["producer"]:
             raise ValueError(f"partition {rank}: producer disagrees with sealed export identity")
     options = identity["options"]
+    if manifest.get("requires_lanes") != canonical_required_lanes(options.get("require_lane")):
+        raise ValueError(f"partition {rank}: requires_lanes disagrees with sealed export identity")
     if manifest.get("target_platform") != options.get("target_platform"):
         raise ValueError(f"partition {rank}: target_platform disagrees with sealed export identity")
     if "encode_batch" in manifest or "encode_batch" in options:
@@ -1114,6 +1124,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                                       "config_groups": groups, "ignore": sorted(ignore)}
     manifest = copy.deepcopy(loaded[0][3])
     manifest.pop("export_partition")
+    manifest["requires_lanes"] = canonical_required_lanes(identity["options"].get("require_lane"))
     if "vllm_fp4_predicate" in manifest:
         manifest["vllm_fp4_predicate"] = fp4_predicate_record(
             config["quantization_config"]["quant_method"], base_format, manifest["vllm_fp4_predicate"]["attested"])
