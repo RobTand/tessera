@@ -1338,6 +1338,7 @@ ts_py_library(
         ":rdna_fragment_wire_a4",
         ":rdna_quant",
         ":routed_class_dispatch",
+        ":tensor_storage",
         ":vocab_gather",
     ],
 )
@@ -1365,6 +1366,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/residency",
         ":table_plan",
+        ":tensor_storage",
         ":vocab_gather",
     ],
 )

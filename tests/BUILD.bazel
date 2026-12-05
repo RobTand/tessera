@@ -19503,11 +19503,15 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:compact_prep",
         "//src/tessera:decode",
+        "//src/tessera:errors",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect_a4",
         "//src/tessera:rdna_regdirect_bf16",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/rdna_a4_dispatch",
+        "//src/tessera:serving/rdna_window_dispatch",
     ],
 )
 
