@@ -42,6 +42,7 @@ from routed_fused_window_support import (
     family,
     Q256_CASES,
     CAPTURE_Q256,
+    SHARED_Q256,
     L,
     HIDDEN,
     INTER,
@@ -50,6 +51,7 @@ from routed_fused_window_support import (
     _init,
     _sched,
     _stacks,
+    _share_tables,
     _uniform_class_metadata,
     _bundles,
     _axis_bundles,
@@ -227,9 +229,12 @@ def test_fused_forward_captures_and_replays_twice_against_eager(family, q256):
     per-launch slot are launch arguments and device tensors the graph holds,
     so a mixed-rate stack replays exactly like the rate-4 one."""
     stacks = _stacks(family, q256=q256)
-    fused = _fused(_bundles(family, stacks))
     rates = set(stacks[0][0].rates) | set(stacks[2][0].rates)
     assert rates <= set(rf.ROUTED_LANE_RATES), (q256, sorted(rates))
+    _replays_twice(_fused(_bundles(family, stacks)))
+
+
+def _replays_twice(fused):
     t = 40
     x = torch.randn(t, HIDDEN, device="cuda").bfloat16()
     ids, rw = _routes(t, TOP_K, 31)
@@ -418,31 +423,73 @@ def test_support_predicate_admits_the_gate_up_slots_the_device_holds(monkeypatch
 
 @cuda
 @pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
-def test_the_routed_launches_stop_at_8_where_the_dense_launch_does_not(family):
-    """tessera#750 item 4: every library publishes its routed launches'
-    ceiling (``ROUTED_RATE_MAX``, 8) beside its dense launch's (``RATE_MAX``:
-    14 on the value library, 8 on the E4M3 ones) and the dense slot it sizes.
-    A value stack at rate 9, or on the 8/9 pair, is refused by name and keeps
-    the compact adapter; the same rates on a dense role take the dense launch
-    (``test_dense_fused_window.py``)."""
+def test_the_value_gate_up_launch_reads_rates_above_8_from_one_shared_table(family, monkeypatch):
+    """Every library publishes its routed launches' ceiling (``ROUTED_RATE_MAX``:
+    its dense launch's, 14 on the value library and 8 on the E4M3 ones) and
+    its gate/up maxima with two tables (8) and with one shared table.  A value
+    stack at rate 9, on the 8/9 pair or at 14 whose gate and up tables differ
+    is refused by name, by the load predicate and by the kernel's host entry
+    before any launch; the exporter's shape rule admits it, and refuses it
+    when it prices the tables (``test_routed_shared_tables.py``)."""
     library = rf.library_for(family)
     lib = rf._ext(library)
-    dense_max = rf.DENSE_RATE_MAX["value" if library == "value" else "e4m3"]
-    assert int(lib.ROUTED_RATE_MAX) == rf.RATE_MAX == 8
-    assert int(lib.RATE_MAX) == dense_max
-    assert int(lib.SLOT_WORDS_MAX) == rf.slot_words_for_rate(dense_max) == (28 if library == "value" else 16)
+    fam = "value" if library == "value" else "e4m3"
+    assert int(lib.ROUTED_RATE_MAX) == int(lib.RATE_MAX) == rf.ROUTED_RATE_MAX[fam] == rf.DENSE_RATE_MAX[fam]
+    assert int(lib.GATE_UP_RATE_MAX) == 8 and int(lib.GATE_UP_SHARED_RATE_MAX) == rf.ROUTED_RATE_MAX[fam]
+    assert int(lib.SLOT_WORDS_MAX) == rf.slot_words_for_rate(rf.ROUTED_RATE_MAX[fam]) == (28 if fam == "value" else 16)
     if family != "value":
         return
-    for q256, why in ((2304, "first run (9, 0, "), (2176, "second run rate 9 is not above the first's 8 within 1..8")):
-        b = _bundles("value", _stacks("value", q256=q256, cut=False, cap=14))
+    for q256 in (2304, 2176, 3584):
+        b = _bundles("value", _stacks("value", q256=q256, cut=False, cap=14))   # one random table per unit
         reason = rf.fused_routed_window_supported(b.gate, b.up, b.down)
-        assert reason is not None and why in reason, (q256, reason)
-        assert "1..8" in reason, reason
+        assert reason is not None and "gate and up must read one table" in reason, (q256, reason)
         for part, rows, cols in (("gate", INTER, HIDDEN), ("down", HIDDEN, INTER)):
-            refusal = rf.fused_routed_unit_shape_refusal(
+            assert rf.fused_routed_unit_shape_refusal(
                 "value", part, rows=rows, cols=cols, rates=_sched(cols, q256, 14),
-                window_bits=rf.WINDOW_BITS)
-            assert refusal is not None and "1..8" in refusal, (q256, part, refusal)
+                window_bits=rf.WINDOW_BITS) is None, (q256, part)
+    monkeypatch.setattr(rf, "fused_routed_window_supported", lambda *args: None)
+    fused = _fused(b)
+    assert fused.table_up is not fused.table_gate
+    x = torch.randn(3, HIDDEN, device="cuda").bfloat16()
+    ids, rw = _routes(3, TOP_K, 5)
+    with pytest.raises(RuntimeError, match="gate and up must pass one table tensor"):
+        fused.gate_up(x, ids, rw, preserve=True)
+
+
+@cuda
+@pytest.mark.parametrize("q256", SHARED_Q256)
+@pytest.mark.parametrize("tables", ["per_expert", "uniform"])
+def test_value_rates_9_to_14_decode_exactly_from_one_shared_table(q256, tables):
+    """The value library's routed launches at every rate 9..14 and pair
+    8/9..13/14, gate and up reading one table: per expert (``[E, 2^L]``, the
+    one shared-memory table reloads on each expert change) or one for the
+    whole stack (``[1, 2^L]``).  The library's layout is the host's, and
+    one-hot rows through both launches equal the torch restatement bitwise
+    (``_one_hot_exact``), as at rates 1..8."""
+    stacks = _share_tables(_stacks("value", q256=q256, cap=14), uniform=tables == "uniform")
+    b = _bundles("value", stacks)
+    assert rf.fused_routed_window_supported(b.gate, b.up, b.down) is None
+    fused = _fused(b)
+    assert fused.table_up is fused.table_gate
+    assert int(fused.table_gate.shape[0]) == (1 if tables == "uniform" else EXPERTS)
+    sw = fused.classes[0].slot_words_gate_up
+    assert not rf.holds_up_table(sw)
+    lib = rf._ext("value")
+    assert int(lib.word_stages(0, sw)) == rf.word_stages(0, sw) == rf.WORD_STAGES
+    assert int(lib.launch_smem_bytes(0, sw, rf.BM, False, True)) == int(lib.launch_smem_bytes(0, sw, rf.BM)) \
+        == rf.launch_smem_bytes(0, sw) <= rf.SM121_MAX_DYNAMIC_SMEM
+    _one_hot_exact(fused, stacks, "value", f"q256={q256} {tables}", EXPERTS)
+
+
+@cuda
+@pytest.mark.parametrize("q256", [2176, 2304, 3072, 3584])
+def test_value_rates_9_to_14_are_within_the_derived_bounds_and_replay(q256):
+    """Random tokens through the one-table launches: both stages within the
+    derived fp64 bounds and the forward their composition, bitwise
+    (``_rate_bound``), and a captured graph replays the eager forward."""
+    stacks = _share_tables(_stacks("value", q256=q256, cap=14))
+    _rate_bound("value", q256, stacks=stacks, compact=False)
+    _replays_twice(_fused(_bundles("value", stacks)))
 
 
 
@@ -466,13 +513,16 @@ def test_the_published_lane_predicate_is_the_kernels_shape():
     assert lanes[rf.MODULE_NAME_VALUE]["requires"] is ext.ROUTED_FUSED_VALUE_LANE_REQUIRES
     assert lanes[rf.MODULE_NAME_E4M3]["requires"] is ext.ROUTED_FUSED_LANE_REQUIRES
     # the geometry behind the split: the one-table dense launch holds the
-    # rate-14 slot (28 words) at three word stages; the two-table gate/up
-    # launch cannot hold rate 9's 20-word slot even at two
+    # rate-14 slot (28 words) at three word stages; the gate/up launch cannot
+    # hold rate 9's 20-word slot with two tables even at two, so there it
+    # holds the one table gate and up share, at three
     assert all(rf.word_stages(2, rf._round_up_4(rf.slot_words_for_rate(r))) == rf.WORD_STAGES
                for r in rf.dense_rates("value"))
     assert rf.smem_bytes(2, rf.slot_words_for_rate(14)) == 80_144 <= rf.SM121_MAX_DYNAMIC_SMEM
-    assert rf.slot_words_for_rate(9) == 20
-    assert rf.smem_bytes(0, 20) == 91_600 + 2 * 2 * rf.BK * 20 * 4 == 101_840 > rf.SM121_MAX_DYNAMIC_SMEM
+    assert rf.slot_words_for_rate(9) == 20 and not rf.holds_up_table(20) and rf.holds_up_table(16)
+    assert rf.SMEM_FIXED[0] + 2 * 2 * rf.BK * 20 * 4 == 101_840 > rf.SM121_MAX_DYNAMIC_SMEM
+    assert rf.smem_bytes(0, 20) == rf.SMEM_FIXED[0] - 32_768 + 3 * 2 * rf.BK * 20 * 4 == 74_192
+    assert rf.smem_bytes(0, 28) == 80_336 and rf.word_stages(0, 28) == rf.WORD_STAGES
     # the routed-expert launch's set is DERIVED from the kernel's shared-memory
     # layout at the target's opt-in limit, and published equal to it
     assert ext.ROUTED_FUSED_LANE_REQUIRES["column_rates_routed_moe"] == list(rf.ROUTED_LANE_RATES) \
@@ -758,11 +808,12 @@ def test_fused_stages_at_every_rate_are_within_the_derived_bounds(family, q256):
     _rate_bound(family, q256)
 
 
-def _rate_bound(family, q256, *, place=None):
-    stacks = _stacks(family, q256=q256, place=place)
+def _rate_bound(family, q256, *, place=None, stacks=None, compact=True):
+    """``compact``: hold the compact adapter to twice the bound too."""
+    stacks = stacks or _stacks(family, q256=q256, place=place)
     gate, up, down = stacks
     bundles = _bundles(family, stacks)
-    fused, legacy = _fused(bundles), _legacy(bundles)
+    fused = _fused(bundles)
     t = 71
     x = torch.randn(t, HIDDEN, device="cuda",
                     generator=torch.Generator(device="cuda").manual_seed(8000 + q256)).bfloat16()
@@ -777,10 +828,12 @@ def _rate_bound(family, q256, *, place=None):
     what = f"{family} q256={q256}"
     fb.check_within(gu[..., :INTER], r_g, b_g, f"{what}: gate vs the fp64 reference")
     fb.check_within(gu[..., INTER:], r_u, b_u, f"{what}: up vs the fp64 reference")
-    g_l = legacy.gate(x, ids, rw, preserve=True, apply_router_weight_on_input=False)
-    u_l = legacy.up(x, ids, rw, preserve=True, apply_router_weight_on_input=False)
-    fb.check_within(gu[..., :INTER], g_l.double(), b_g, f"{what}: gate fused vs compact", scale=2.0)
-    fb.check_within(gu[..., INTER:], u_l.double(), b_u, f"{what}: up fused vs compact", scale=2.0)
+    if compact:
+        legacy = _legacy(bundles)
+        g_l = legacy.gate(x, ids, rw, preserve=True, apply_router_weight_on_input=False)
+        u_l = legacy.up(x, ids, rw, preserve=True, apply_router_weight_on_input=False)
+        fb.check_within(gu[..., :INTER], g_l.double(), b_g, f"{what}: gate fused vs compact", scale=2.0)
+        fb.check_within(gu[..., INTER:], u_l.double(), b_u, f"{what}: up fused vs compact", scale=2.0)
     # stage 2 on the same intermediate
     act = _silu_and_mul(gu[..., :INTER].reshape(t * TOP_K, INTER),
                         gu[..., INTER:].reshape(t * TOP_K, INTER), clamp_limit=None)
@@ -796,9 +849,10 @@ def _rate_bound(family, q256, *, place=None):
     r_tok, b_tok = fb.route_sum_bound(r_d, b_d, top_k_dim=1)
     dn = fused.down_routes(act, ids, rw, route_input=True, round_routes=True)
     ratio = fb.check_within(dn, r_tok, b_tok, f"{what}: down vs the fp64 reference")
-    dn_l = legacy.down(act, ids, rw, route_input=True, apply_router_weight_on_input=False,
-                       round_routes=True)
-    fb.check_within(dn, dn_l.double(), b_tok, f"{what}: down fused vs compact", scale=2.0)
+    if compact:
+        dn_l = legacy.down(act, ids, rw, route_input=True, apply_router_weight_on_input=False,
+                           round_routes=True)
+        fb.check_within(dn, dn_l.double(), b_tok, f"{what}: down fused vs compact", scale=2.0)
     # the forward is the composition, bitwise
     out = fused(x, ids, rw)
     diff = int((out != dn).sum())

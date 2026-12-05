@@ -97,13 +97,19 @@ def test_routed_positive_controls(monkeypatch, family):
         assert rf.fused_routed_window_supported(b, b, b) is None
 
 
-def test_value_rate_eight_remains_admitted_and_nine_refused(monkeypatch):
+@pytest.mark.parametrize("rate", [8, 9, 14])
+def test_value_rates_above_8_are_admitted_only_with_one_gate_up_table(monkeypatch, rate):
+    """Rate 8's gate/up launch holds both tables; at rates 9..14 it holds one,
+    so a stack whose gate and up tables differ is refused by name before any
+    build or launch, and one whose gate and up read one table is admitted."""
     monkeypatch.setattr(rf, "smem_reason", lambda *a: None)
     monkeypatch.setattr(rf, "_ext", bomb)
-    b = bundle("value", rate=8)
+    b = bundle("value", rate=rate)
     assert rf.fused_routed_window_supported(b, b, b) is None
-    b = bundle("value", rate=9)
-    assert "1..8" in rf.fused_routed_window_supported(b, b, b)
+    table = b.table_all.clone()
+    table.view(torch.int16)[:, 7] ^= -32768
+    why = rf.fused_routed_window_supported(b, SimpleNamespace(**{**vars(b), "table_all": table}), b)
+    assert why is None if rate == 8 else "gate and up must read one table" in why, (rate, why)
 
 
 @pytest.mark.parametrize("family,layout,mma,reason", [

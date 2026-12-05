@@ -6,8 +6,7 @@
 // WHAT IT COMPUTES.  The same functions of the wire as the Triton grouped
 // window GEMM (``tessera.window_gemm_grouped``): the 14-bit window state of
 // row ``n`` in column ``k`` is the last 14 bits of that column's MSB-first bit
-// stream (``rate`` bits per row per column: 1..8 on the routed launches, up
-// to RATE_MAX on the dense one -- the run table's
+// stream (``rate`` bits per row per column, 1..RATE_MAX -- the run table's
 // one rate or two ADJACENT rates, the pair bracketing the stack's root) ending
 // after row ``n``, looked up in the expert's table.  The row scale multiplies
 // the fp32 accumulator once per output, after the dot, on both families: the
@@ -165,11 +164,12 @@ constexpr int RATE_MIN = 1;
 // stage and none).  The E4M3 grids' codes are 8 bits, and so are the E2M1
 // family's (a code is two E2M1 nibbles).
 constexpr int RATE_MAX = (FAMILY_FP8 || FAMILY_FP4) ? 8 : 14;
-// The routed-expert launches (gate/up and down) read 1..8 in every family.
-// The two-table gate/up launch has no room for a slot above rate 8 even at two
-// word stages (101,840 B at rate 9 against sm_121's 101,376 B), and the down
-// launch reads the same run tables as the stack's gate/up.
-constexpr int ROUTED_RATE_MAX = 8;
+// The routed-expert launches (gate/up and down) read the same rates.  Above
+// rate 8 the two-table gate/up launch has no room for the slot even at two
+// word stages (101,840 B at rate 9 against sm_121's 101,376 B), so the value
+// family's gate/up launch reads rates 9..14 with one table, which gate and up
+// must share (``holds_up_table``).
+constexpr int ROUTED_RATE_MAX = RATE_MAX;
 constexpr int BDESC_INTS = 12;                      // per-32-column descriptor (see ``col_map``)
 constexpr int TILE_ROWS = 512;
 // The 64-row pieces inside one 512-row tile (the piece-major layout's plan:
@@ -271,8 +271,11 @@ constexpr int DESC_INTS = 2 * 8;
 // 91,600 + 256 * slot_words per word stage, so at three stages it fits slots
 // up to 12 words (rates <= 6) and not the 16-word slot of rates 7 and 8
 // (103,888 B); there it runs two stages (99,792 B, ``word_stages``).  The
-// one-table down/dense launch (MODE 2) fits every rate at three.  The host
-// entries check the launch against the device's own limit.
+// value family's 20- to 28-word slots of rates 9..14 do not fit two tables at
+// any stage count, so there the gate/up launch holds one table, which gate and
+// up share, at three stages (``holds_up_table``).  The one-table down/dense
+// launch (MODE 2) fits every rate at three.  The host entries check the launch
+// against the device's own limit.
 //
 // The descriptor ring (``OFF_DRING``) holds a two-run chunk's block
 // descriptors (``col_map``: BDESC_INTS int32 per projection, one for down and
@@ -325,7 +328,8 @@ static_assert(a_region_bytes(BM) == (STAGES + A_RING_STAGES) * A_STAGE_BYTES, "t
 // a constant of the instantiation.  When gate and up read one table (the host
 // passes the same tensor twice), the launch omits it and needs TABLE_BYTES
 // less (``launch_smem_bytes(..., shared)``).  The word stages are sized at the
-// two-table figure either way, so sharing changes no pipeline depth.
+// two-table figure either way, so sharing changes no pipeline depth.  A slot
+// whose two-table layout does not fit has no up table (``holds_up_table``).
 template <int MODE, int BMT = BM, bool PAIRED = false> struct Layout {
     static constexpr int MICROS = PAIRED ? 2 : 1;
     static constexpr int PROJ = (MODE == 2) ? 1 : 2;             // projections per item
@@ -351,15 +355,24 @@ __host__ __device__ constexpr int w_stage_ints(int slot_words) { return 2 * BK *
 __host__ __device__ constexpr int smem_fixed(int mode) {
     return mode == 2 ? Layout<2>::OFF_W : Layout<0>::OFF_W + TABLE_BYTES;
 }
-__host__ __device__ constexpr int smem_bytes_ws(int mode, int slot_words, int word_stages) {
-    return smem_fixed(mode) + word_stages * w_stage_ints(slot_words) * 4;
-}
 // The per-block dynamic shared memory sm_121 (GB10, the contract's target)
 // lets a kernel opt in to.  It bounds which pairs are INSTANTIATED, and at how
 // many word stages; every launch is checked against the live device's own
 // limit (``check_slot``), and ``routed_fused.SM121_MAX_DYNAMIC_SMEM`` is the
 // same figure.
 constexpr int SM121_SMEM_OPTIN = 101376;
+// Whether the gate/up launch at ``slot_words``-word slots holds the up table:
+// both tables fit the target's block at WORD_STAGES_MIN.  Where they do not
+// (the value family's slots of rates 9..14) the launch holds the one table
+// gate and up share, and the host refuses distinct tables by name
+// (``routed_fused_forward``; ``routed_fused.gate_up_tables_refusal``).
+__host__ __device__ constexpr bool holds_up_table(int slot_words) {
+    return smem_fixed(0) + WORD_STAGES_MIN * w_stage_ints(slot_words) * 4 <= SM121_SMEM_OPTIN;
+}
+__host__ __device__ constexpr int smem_bytes_ws(int mode, int slot_words, int word_stages) {
+    return (mode == 2 || holds_up_table(slot_words) ? smem_fixed(mode) : Layout<0>::OFF_W)
+         + word_stages * w_stage_ints(slot_words) * 4;
+}
 // The word stages a launch of ``mode`` at ``slot_words``-word slots takes:
 // WORD_STAGES where they fit the target's block, else WORD_STAGES_MIN.  A
 // pure function of the two, so the host sizes the block the kernel lays out
@@ -399,7 +412,7 @@ __host__ __device__ constexpr int pair_slot_words(int r_lo, bool two) {
 // ``shared``: gate and up read one table, so the second table is omitted.
 __host__ __device__ constexpr int launch_smem_bytes(int mode, int slot_words, int bmt = BM, bool paired = false,
                                                     bool shared = false) {
-    const int second = (mode != 2 && shared) ? TABLE_BYTES : 0;
+    const int second = (mode != 2 && shared && holds_up_table(slot_words)) ? TABLE_BYTES : 0;
     if (paired) {
         // Paired is admitted only at the R4/BMT128 geometry. Keep the reserved
         // descriptor ring; only word/history and decoded stage multiplicity move.
@@ -431,7 +444,8 @@ __host__ __device__ constexpr bool has_width(bool fp8, bool mma8, int mode, int6
 // target's block at its word stages.  Every launch reaches every rate and pair
 // of its range on sm_121: the two-table gate/up launch of the 16-bit libraries
 // at two word stages for the pairs that read a rate-7 or rate-8 run, three
-// elsewhere; the value family's dense launch at three up to rate 14 (80,144 B).
+// elsewhere; the value family's one-table launches at three up to rate 14
+// (80,144 B down/dense, 80,336 B gate/up).
 // Only these pairs are instantiated; the host refuses any other before a
 // launch (``launch``), as ``routed_fused.fused_routed_window_supported`` and
 // ``fused_dense_window_supported`` do first.
@@ -451,14 +465,16 @@ struct PairKey { int r_lo; bool two; };
 __host__ __device__ constexpr PairKey pair_of(int tile_words, int K) {
     return PairKey{tile_words / 16 / K, (tile_words / 16) % K != 0};
 }
-// The largest one-run rate the gate/up launch decodes: published as the
-// library's GATE_UP_RATE_MAX, checked at load against
-// ``max(routed_fused.ROUTED_LANE_RATES)``, so the rates the host admits on the
-// routed-expert launch and the pairs this library instantiates cannot drift.
-__host__ __device__ constexpr int gate_up_rate_max() {
+// The largest one-run rate the gate/up launch decodes with two tables, or
+// (``shared``) with the one table gate and up share: published as the
+// library's GATE_UP_RATE_MAX and GATE_UP_SHARED_RATE_MAX, checked at load
+// against ``max(routed_fused.routed_lane_rates(library, shared=...))``, so the
+// rates the host admits on the routed-expert launch and the pairs this library
+// instantiates cannot drift.
+__host__ __device__ constexpr int gate_up_rate_max(bool shared) {
     int r = RATE_MIN - 1;
     for (int x = RATE_MIN; x <= ROUTED_RATE_MAX; ++x)
-        if (launch_decodes(0, x, false)) r = x;
+        if (launch_decodes(0, x, false) && (shared || holds_up_table(pair_slot_words(x, false)))) r = x;
     return r;
 }
 
@@ -944,9 +960,12 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
     static_assert(launch_smem_bytes(MODE, pair_slot_words(RL, TWO), BMT, PAIRED) <= SM121_SMEM_OPTIN,
                   "the pair fits the target's block at this width");
     using L = Layout<MODE, BMT, PAIRED>;
+    // Whether this launch holds an up table (``holds_up_table``); one that
+    // does not reads gate and up from the shared table at offset 0.
+    constexpr bool UP_TABLE = MODE != 2 && holds_up_table(pair_slot_words(RL, TWO));
     // The up table's offset in entries: the end of the word stages (Layout).
     constexpr int T1_OFF = (launch_smem_bytes(MODE, pair_slot_words(RL, TWO), BMT, PAIRED) - TABLE_BYTES) / ELEM_BYTES;
-    static_assert(MODE == 2 || T1_OFF * ELEM_BYTES == L::OFF_W + (PAIRED ? STAGES * 2 : word_stages(MODE, pair_slot_words(RL, TWO)))
+    static_assert(!UP_TABLE || T1_OFF * ELEM_BYTES == L::OFF_W + (PAIRED ? STAGES * 2 : word_stages(MODE, pair_slot_words(RL, TWO)))
                   * w_stage_ints(pair_slot_words(RL, TWO)) * 4, "the up table starts where the word stages end");
     static_assert(T1_OFF * ELEM_BYTES % 16 == 0, "the up table takes 16-byte copies");
     constexpr int PREFETCH_DISTANCE = FAMILY_MMA8 ? A_PREFETCH
@@ -1103,7 +1122,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                     for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
                         cp_async16(tab + i * PER16, t0 + i * PER16);
                 }
-                if (MODE != 2 && !p.gate_up_shared && (last_e < 0 || (moved && p.table_stride1 != 0))) {
+                if (UP_TABLE && !p.gate_up_shared && (last_e < 0 || (moved && p.table_stride1 != 0))) {
                     const TabT* t1 = static_cast<const TabT*>(p.table1) + e * p.table_stride1;
                     for (int i = tid; i < TABLE_ENTRIES / PER16; i += PRODUCER_THREADS)
                         cp_async16(tab + T1_OFF + i * PER16, t1 + i * PER16);
@@ -1546,7 +1565,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                             pv[h] = prev_cur[h];
                     }
                     const TabT* T0 = tab;
-                    const TabT* T1 = tab + ((MODE == 2 || p.gate_up_shared) ? 0 : T1_OFF);
+                    const TabT* T1 = tab + ((!UP_TABLE || p.gate_up_shared) ? 0 : T1_OFF);
                     uint32_t packed[2][4];
                     if constexpr (!TWO) {
                         decode_two<FP8, RL, RL>(Wc, pv, j, T0, T1, packed);
@@ -2217,7 +2236,8 @@ void launch_variant(const Params& p, int grid, cudaStream_t stream) {
         }
     }
     // One specialization serves shared and distinct gate/up tables, and the
-    // attribute is set once per device: opt in at the two-table size.
+    // attribute is set once per device: opt in at the size of every table the
+    // specialization holds (one, where it holds no up table).
     opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED>>(
         launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED));
     const int smem = launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED, p.gate_up_shared);
@@ -3974,6 +3994,10 @@ void routed_fused_forward(
     p.table_stride0 = table0.size(0) == 1 ? 0 : TABLE_ENTRIES;
     p.table_stride1 = two && table1.size(0) != 1 ? TABLE_ENTRIES : 0;
     p.gate_up_shared = two && table1.data_ptr() == table0.data_ptr();
+    TORCH_CHECK(!two || p.gate_up_shared || holds_up_table((int)slot_words), "the gate/up launch at ", slot_words,
+                "-word slots holds one decode table (two need ", smem_bytes_ws(0, (int)slot_words, WORD_STAGES_MIN)
+                + TABLE_BYTES, " B at ", WORD_STAGES_MIN, " word stages; sm_121 allows ", SM121_SMEM_OPTIN,
+                "), so gate and up must pass one table tensor (tessera#2560); these differ");
     p.init0 = i32_ptr(init0);
     p.init1 = two ? i32_ptr(init1) : nullptr;
     p.has_init0 = i32_ptr(has_init0);
@@ -4646,7 +4670,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("WORD_STAGES_MIN") = WORD_STAGES_MIN;
     m.attr("MMA8_GATE_UP_B_PREFETCH") = MMA8_GATE_UP_B_PREFETCH;
     m.attr("MMA8_A_RING") = MMA8_A_RING;
-    m.attr("GATE_UP_RATE_MAX") = gate_up_rate_max();
+    m.attr("GATE_UP_RATE_MAX") = gate_up_rate_max(false);
+    m.attr("GATE_UP_SHARED_RATE_MAX") = gate_up_rate_max(true);
     m.attr("SMEM_FIXED_GATE_UP") = smem_fixed(0);
     m.attr("SMEM_FIXED_DOWN") = smem_fixed(2);
     m.attr("SHARED_TABLE_LAYOUT") = 1;   // routed_fused.SHARED_TABLE_LAYOUT (tessera#2560)

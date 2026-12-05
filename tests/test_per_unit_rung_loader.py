@@ -87,15 +87,15 @@ def _encode_fp8(rows, cols, name, seed, q256, *, window_bits=14):
     return blob, stock.materialize_stock(unit, forests, export.DEFAULT_CODE)
 
 
-def _encode_bf16(rows, cols, name, seed, q256):
-    """One BF16/8-bit-window unit at ``q256``: container and decoded reference."""
+def _encode_bf16(rows, cols, name, seed, q256, *, window_bits=8):
+    """One BF16 unit at ``q256`` (an 8-bit window by default): container and decoded reference."""
     from tessera.unit_artifact import read_unit_artifact
 
     export, _stock, alphabet, fused = _tessera()
     w = torch.randn(rows, cols, generator=torch.Generator().manual_seed(seed)) * 0.02
     written, _unit, _forests = export.encode_linear_planes(
         w.contiguous(), grid=alphabet.BF16_GRID, q256=q256, name=name,
-        window_bits=8, verify=False)
+        window_bits=window_bits, verify=False)
     blob = fused.pack_fused([(name, rows, written.blob)])
     return blob, read_unit_artifact(written.blob)
 
@@ -231,6 +231,39 @@ def test_a_mixed_bf16_stack_tp2_rank_cuts_match_standalone_uniform_tiles():
             w2 = selected.w2_weight[slot].float() * selected.w2_weight_scale[slot].reshape(-1, 1)
             assert torch.equal(w13, torch.cat([full13[lo:hi], full13[inter + lo:inter + hi]]))
             assert torch.equal(w2, down[:, lo:hi])
+
+
+def test_a_bf16_stack_loads_the_rates_above_8_its_routed_launches_read():
+    """The value library's routed launches read rates 9..14
+    (``routed_fused.ROUTED_RATE_MAX``), so the routed intake sizes and
+    repacks a BF16 stack's rate-9 and rate-14 units at their own rates and
+    each decodes to its standalone export."""
+    q13, q2 = [[512, 512], [2304, 2304], [3584, 3584]], [[512], [2304], [3584]]
+    w13_blobs, w2_blobs, scheme, reference = _mixed_stack(
+        lambda *a: _encode_bf16(*a, window_bits=14), q13, q2, family=TESSERA_BF16, grid="BF16")
+    declared = validate_tessera_moe_scheme(scheme, "m")
+    plans = {g: moe_route._packed_group_shard_plan(declared, g, "m", 0, 1) for g in moe_route.MOE_GROUPS}
+    sizes = moe_route._mixed_axis_word_runs(declared, plans)
+    assert sizes["w13"]["gate_proj"] == [(16 * rate * HIDDEN, 1) for rate in (2, 9, 14)]
+    assert sizes["w2"]["down_proj"] == [(16 * rate * INTER, 1) for rate in (2, 9, 14)]
+    # the serving intake's per-unit repack (_RankLocalPackedIntake) reads them at their own rates
+    for group, index, part in (("w13", 0, "gate_proj"), ("w13", 1, "up_proj"), ("w2", 0, "down_proj")):
+        for expert, rate in ((1, 9), (2, 14)):
+            name, unit = moe_route._compact_expert_units(
+                {"w13": w13_blobs, "w2": w2_blobs}[group][expert][index],
+                expert_role_declarations(declared["groups"][group], expert=expert)[index],
+                plans[group], "m", device="cpu", family="value")
+            assert (name, set(unit.rep.rates)) == (part, {rate})
+    owner = moe_route.prepare_tessera_packed_bf16_moe_experts(
+        {"w13": w13_blobs, "w2": w2_blobs}, declared, "m", device="cpu", tp_rank=0, tp_size=1)
+    ids = torch.tensor([2, 1], dtype=torch.int32)
+    selected = owner.decode(ids, max_experts_per_chunk=2)
+    for slot, expert in enumerate(ids.tolist()):
+        ref = reference[expert]
+        w13 = selected.w13_weight[slot].float() * selected.w13_weight_scale[slot].reshape(-1, 1)
+        w2 = selected.w2_weight[slot].float() * selected.w2_weight_scale[slot].reshape(-1, 1)
+        assert torch.equal(w13, torch.cat([ref["gate"], ref["up"]])), expert
+        assert torch.equal(w2, ref["down"]), expert
 
 
 def test_a_mixed_fp8_stack_tp2_rank_cuts_match_standalone_uniform_tiles():

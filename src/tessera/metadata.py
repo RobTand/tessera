@@ -398,9 +398,9 @@ _LANE_WIRE_CHECKS = {
     # decided as not binding.  The fused window lane reads every rate of the
     # wire (``column_rates``) on its one-table dense launch, but its two-table
     # gate/up launch holds fewer word-stage words in sm_121's opt-in shared
-    # memory, and the value library's dense launch reaches rates (9..14,
-    # tessera#750 item 4) its routed launches are not built for, so a stack
-    # above this set keeps the compact adapter.
+    # memory: the value library's routed launches reach rates 9..14 only with
+    # one table that gate and up share, which the published set does not
+    # attest yet, so a stack above this set is refused the lane.
     "column_rates_routed_moe": ("rates", "every_in_routed_moe"),
     "window_bits": ("window_bits", "one_of"),
     "body": ("body", "wire_spelling"),

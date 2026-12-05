@@ -29,6 +29,9 @@ def test_cpu_same_entry_fixture_shapes_and_storage_reads():
             assert role.words_all[:8].numel() == 8
             assert role.runs_all[:1].shape[-1] == 4
         assert packed.expert_classes[1]["q256"]["w2"] == [896]
+    high = _packed("value", high=True, device="cpu")
+    assert torch.equal(high.gate.table_all, high.up.table_all)
+    assert {int(r) for r in high.gate.runs_all[:, 0]} == {4, 9} and {int(r) for r in high.down.runs_all[:, 0]} == {4, 14}
     for counts in ([1, 1, 1, 1, 1, 1, 1, 1], [2, 2, 1, 1, 1, 1, 0, 0],
                    [3, 2, 1, 1, 1, 0, 0, 0]):
         ids = _population(1, 8, counts, device="cpu")
@@ -111,6 +114,37 @@ def test_saved_pure_bits_eager_and_changed_population_replay(family, tokens, rev
             graph.replay()
             torch.cuda.synchronize()
             assert torch.equal(captured, expected)
+
+
+@cuda
+def test_a_value_class_above_rate_8_dispatches_bitwise_its_pure_launch():
+    """The class dispatcher with a value class above rate 8 (gate/up rate 9
+    from one table that gate and up share, down rate 14) beside a rate-4
+    class: bitwise the pure single-class launches, eager and replayed."""
+    packed = _packed("value", high=True)
+    adapter = packed.adapter()
+    assert adapter.uniform is None and adapter.table_up is adapter.table_gate
+    assert [c.slot_words_gate_up for c in adapter.classes] == [8, 20]
+    tokens, k = 16, 8
+    x = torch.randn(tokens, HIDDEN, device="cuda", dtype=torch.bfloat16) * 0.05
+    rw = torch.linspace(0.1, 0.9, tokens * k, device="cuda").reshape(tokens, k)
+    routes = [_population(tokens, k, counts) for counts in
+              ([1, 1, 1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 2, 2, 2, 2], [3, 2, 0, 0, 1, 1, 1, 0])]
+    saved = [_saved_reference(packed, x, ids, rw) for ids in routes]
+    for ids, expected in zip(routes, saved):
+        assert torch.equal(adapter(x, ids, rw, swiglu_limit=2.0), expected)
+    ids = routes[0].clone()
+    adapter(x, ids, rw, swiglu_limit=2.0)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = adapter(x, ids, rw, swiglu_limit=2.0)
+    for route, expected in zip(routes, saved):
+        ids.copy_(route)
+        captured.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(captured, expected)
 
 
 @cuda

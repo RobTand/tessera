@@ -100,6 +100,27 @@ def _stacks(family, *, hidden=HIDDEN, inter=INTER, experts=EXPERTS, seed=300, cu
     return gate, up, down
 
 
+#: The value library's routed rungs above rate 8, which its gate/up launch
+#: reads from the one table gate and up share: every one-run rate 9..14 and
+#: every adjacent pair 8/9..13/14 (HIDDEN and INTER realise each).
+SHARED_Q256 = [2176, 2304, 2432, 2560, 2688, 2816, 2944, 3072, 3200, 3328, 3456, 3584]
+
+
+def _share_tables(stacks, *, uniform=False):
+    """Value ``stacks`` whose up experts read their gate expert's table (one
+    table per expert that gate and up share); with ``uniform``, every expert of
+    every projection reads expert 0's gate table (one ``[1, 2^L]`` table)."""
+    import dataclasses
+
+    gate, up, down = stacks
+    for i in range(len(gate)):
+        src = gate[0] if uniform else gate[i]
+        for ex in (gate[i], up[i], down[i]) if uniform else (up[i],):
+            ex.values = src.values
+            ex.unit = dataclasses.replace(ex.unit, table=src.unit.table)
+    return stacks
+
+
 def _uniform_class_metadata(gate):
     runs = gate.runs_all.view(gate.experts, -1, 4)[0].tolist()
     q256 = sum(rate * count for rate, _, count, _ in runs) * 256 // gate.cols

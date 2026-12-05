@@ -46,14 +46,45 @@ int main() {
 """
 
 
-def _layout_program() -> str:
+#: The instantiated pairs, their slots, tables, stages and shared memory, and
+#: the published gate/up maxima, for the three LUT libraries.
+_RATES_MAIN = r"""
+int main() {
+    std::printf("M %d %d %d %d\n", RATE_MAX, ROUTED_RATE_MAX, gate_up_rate_max(false), gate_up_rate_max(true));
+    for (int mode : {0, 2})
+        for (int r = RATE_MIN; r <= RATE_MAX; ++r)
+            for (int two = 0; two < 2; ++two) {
+                const int sw = pair_slot_words(r, two);
+                std::printf("R %d %d %d %d %d %d %d %d %d\n", mode, r, two, sw, holds_up_table(sw),
+                            word_stages(mode, sw), launch_smem_bytes(mode, sw), launch_decodes(mode, r, two),
+                            launch_decodes(mode, r, two, true));
+            }
+}
+"""
+
+_DEFINES = {"value": [], "e4m3": ["-DTESSERA_ROUTED_FUSED_FP8=1"],
+            "e4m3mma": ["-DTESSERA_ROUTED_FUSED_FP8=1", "-DTESSERA_ROUTED_FUSED_MMA8=1",
+                        f"-DTESSERA_ROUTED_FUSED_MMA8_A_RING={rf.MMA8_A_RING}"],
+            "e2m1": ["-DTESSERA_ROUTED_FUSED_FP4=1"]}
+
+
+def _layout_program(main: str = _MAIN) -> str:
     """The kernel source's constants and shared-memory layout, host-compiled."""
     source = SOURCE.read_text()
-    outer = source[source.index("namespace {"):source.index("// Runtime shape rule shared")]
+    outer = source[source.index("namespace {"):source.index("constexpr int BAR_FULL0")]
     fp4 = source[source.index("namespace fp4 {"):source.index("// Every pair of rates 1..8 fits")]
     return ("#include <cstdint>\n#include <cstdio>\n#include <initializer_list>\n#include <type_traits>\n"
             "#define __host__\n#define __device__\n" + outer
-            + "#if TESSERA_ROUTED_FUSED_FP4\n" + fp4 + "}\n#endif\n}\n" + _MAIN)
+            + "#if TESSERA_ROUTED_FUSED_FP4\n" + fp4 + "}\n#endif\n}\n" + main)
+
+
+def _run_layout(tmp_path, library, main=_MAIN):
+    compiler = shutil.which(os.environ.get("CXX", "c++"))
+    assert compiler, "the layout test requires a C++ compiler"
+    binary = tmp_path / "layout"
+    subprocess.run([compiler, "-std=c++17", "-DTESSERA_ROUTED_FUSED_FP8=0", *_DEFINES[library], "-x", "c++", "-",
+                    "-o", str(binary)], input=_layout_program(main), text=True, check=True)
+    return subprocess.check_output([str(binary)], text=True).splitlines()
 
 
 @pytest.mark.parametrize("library", ["value", "e4m3", "e4m3mma", "e2m1"])
@@ -62,18 +93,9 @@ def test_kernel_layout_holds_one_table_when_gate_and_up_share_it(tmp_path, libra
     the Python mirror at every slot, width and paired shape, and a shared
     gate/up table drops exactly one table: 32 KiB on the 16-bit libraries,
     16 KiB on the E4M3 instruction and the E2M1 code table.  The down launch
-    holds one table either way."""
-    defines = {"value": [], "e4m3": ["-DTESSERA_ROUTED_FUSED_FP8=1"],
-               "e4m3mma": ["-DTESSERA_ROUTED_FUSED_FP8=1", "-DTESSERA_ROUTED_FUSED_MMA8=1",
-                           f"-DTESSERA_ROUTED_FUSED_MMA8_A_RING={rf.MMA8_A_RING}"],
-               "e2m1": ["-DTESSERA_ROUTED_FUSED_FP4=1"]}[library]
-    compiler = shutil.which(os.environ.get("CXX", "c++"))
-    assert compiler, "the layout test requires a C++ compiler"
-    binary = tmp_path / "layout"
-    subprocess.run([compiler, "-std=c++17", "-DTESSERA_ROUTED_FUSED_FP8=0", *defines, "-x", "c++", "-",
-                    "-o", str(binary)], input=_layout_program(), text=True, check=True)
-    rows = [tuple(int(v) for v in line.split()) for line in
-            subprocess.check_output([str(binary)], text=True).splitlines()]
+    holds one table either way, and so does a gate/up slot with no room for
+    two (:func:`routed_fused.holds_up_table`)."""
+    rows = [tuple(int(v) for v in line.split()) for line in _run_layout(tmp_path, library)]
     mma8 = library == "e4m3mma"
     table = rf.TABLE_ENTRIES * (1 if mma8 or library == "e2m1" else 2)
     by_key = {}
@@ -85,9 +107,59 @@ def test_kernel_layout_holds_one_table_when_gate_and_up_share_it(tmp_path, libra
     assert rows and len(by_key) == len(rows)
     for (mode, sw, bm, paired, shared), need in by_key.items():
         if shared:
-            assert by_key[mode, sw, bm, paired, 0] - need == (0 if mode == 2 else table)
+            two = mode != 2 and (library == "e2m1" or rf.holds_up_table(sw, mma8=mma8))
+            assert by_key[mode, sw, bm, paired, 0] - need == (table if two else 0)
     assert {by_key[0, 8, rf.BM, 0, 0] - by_key[0, 8, rf.BM, 0, 1]} == {
         {"value": 32768, "e4m3": 32768, "e4m3mma": 16384, "e2m1": 16384}[library]}
+
+
+@pytest.mark.parametrize("library", ["value", "e4m3", "e4m3mma"])
+def test_the_value_gate_up_launch_reads_rates_9_to_14_from_one_table(tmp_path, library):
+    """The pairs each library instantiates, compiled from the kernel source,
+    are the ones the host admits.  A gate/up slot whose two tables do not fit
+    sm_121's block at WORD_STAGES_MIN holds one table, at three word stages;
+    on the value library that is every slot of rates 9..14 (and the 8/9
+    pair), so its routed launches decode every rate its dense launch does,
+    gate/up only where gate and up share the table.  The E4M3 libraries stop
+    at 8 and every gate/up slot they instantiate holds both tables, so their
+    layout does not move.  The library's published maxima are the host's."""
+    lines = [line.split() for line in _run_layout(tmp_path, library, _RATES_MAIN)]
+    family = "value" if library == "value" else "e4m3"
+    mma8 = library == "e4m3mma"
+    (rate_max, routed_max, two_max, shared_max), *rows = [tuple(int(v) for v in line[1:]) for line in lines]
+    assert (rate_max, routed_max) == (rf.DENSE_RATE_MAX[family], rf.ROUTED_RATE_MAX[family])
+    assert two_max == max(rf.routed_lane_rates(library)) == 8
+    assert shared_max == max(rf.routed_lane_rates(library, shared=True)) == routed_max
+    assert rf.routed_lane_rates(library, shared=True) == tuple(range(1, routed_max + 1))
+    one_table = {}
+    for mode, r, two, sw, holds, stages, smem, routed, dense in rows:
+        assert holds == rf.holds_up_table(sw, mma8=mma8), (mode, r, two)
+        assert stages == rf.word_stages(mode, sw, mma8=mma8), (mode, r, two)
+        assert smem == rf.launch_smem_bytes(mode, sw, mma8=mma8), (mode, r, two)
+        fits = smem <= rf.SM121_MAX_DYNAMIC_SMEM
+        assert routed == (r + two <= routed_max and fits), (mode, r, two)
+        assert dense == (r + two <= rate_max and fits), (mode, r, two)
+        if mode == 0 and routed and not holds:
+            one_table[r, two] = (sw, stages, smem)
+    if library != "value":
+        assert one_table == {}
+        return
+    # the receipt: the 8/9 pair and every rate-9..14 slot hold one table at three stages
+    assert sorted(one_table) == [(8, 1)] + [(r, t) for r in range(9, 15) for t in (0, 1) if r + t <= 14]
+    assert {v for v in one_table.values()} == {(20, 3, 74_192), (24, 3, 77_264), (28, 3, 80_336)}
+    # two tables need 101,840 B at the 20-word slot even at two stages
+    why = rf.gate_up_tables_refusal(20, shared=False)
+    assert "101840" in why and "one table" in why and "differ" in why
+    assert rf.gate_up_tables_refusal(20, shared=True) is None
+    assert rf.gate_up_tables_refusal(16, shared=False) is None
+
+
+def test_pricing_restates_the_routed_rate_ceiling():
+    from tessera.resident_pricing import ROUTED_RATE_MAX
+
+    assert ROUTED_RATE_MAX == {"TESSERA_BF16": rf.ROUTED_RATE_MAX["value"],
+                               "TESSERA_FP8": rf.ROUTED_RATE_MAX["e4m3"],
+                               "TESSERA_NVFP4": rf.ROUTED_RATE_MAX["e2m1"]}
 
 
 def _compile(tmp_path, program, name, *defines):
@@ -199,6 +271,31 @@ def test_composed_tables_are_held_once_and_fall_back_per_expert(monkeypatch, fam
     from tessera.serving.residency import resident_storage_bytes
     assert resident_storage_bytes(owner.named_tensors()) == resident_storage_bytes(
         (n, t) for n, t in owner.named_tensors() if "table" not in n.split(".")[-1]) + tables
+
+
+@pytest.mark.parametrize("flips,shared", [
+    ((), True),                                   # one [1, 2^L] table for all three
+    ((("down", 2),), True),                       # down alone differs
+    ((("up", 0),), False),                        # up differs in one expert
+    ((("gate", 3), ("up", 3)), True),             # per-expert tables, gate == up in every expert
+])
+def test_the_load_predicate_reads_the_whole_stacks_gate_up_sharing(monkeypatch, flips, shared):
+    """Every class launch passes the stack's held tables, so the class
+    predicate is told whether gate and up share a table in the WHOLE stack
+    (:func:`routed_fused.shared_tables`), not in its class view."""
+    from routed_window_classes_support import allow_cpu, descriptors, projection
+    from tessera.native_window_moe import PackedWindowMoeBundles
+
+    allow_cpu(monkeypatch)
+    seen = []
+    monkeypatch.setattr(rf, "fused_routed_window_supported", lambda *args: seen.append(args[3]))
+    packed = PackedWindowMoeBundles(*[projection() for _ in range(3)], family="value",
+                                    expert_classes=descriptors())
+    for flip in flips:
+        _flip(packed, *flip, "value")
+    adapter = packed.adapter()
+    assert (adapter.table_up is adapter.table_gate) == shared
+    assert seen == [shared] * len(descriptors())
 
 
 def _layouts(keys):

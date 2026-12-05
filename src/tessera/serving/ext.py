@@ -296,12 +296,14 @@ ROUTED_FUSED_MMA_E4M3_LANE_REQUIRES = {
 #: launch decodes every rate a 14-bit window holds, 1..14
 #: (``routed_fused.DENSE_RATE_MAX["value"]``), so ``column_rates`` -- the
 #: rates a dense module's wire may carry and still take the lane -- is 1..14.
-#: The routed launches stay at 1..8 (``ROUTED_RATE_MAX``): the two-table
+#: ``column_rates_routed_moe`` stays 1..8, the two-table set: the two-table
 #: gate/up launch at rate 9 needs 101,840 B at two word stages, above sm_121's
-#: 101,376 B opt-in block, and the routed down launch is not built above 8, so
-#: ``column_rates_routed_moe`` keeps a routed stack at 9..14 on the compact
-#: adapter.  Rates 15 and 16 are excluded by geometry: a 15- or 16-bit window
-#: needs a 64 or 128 KB table, which leaves one word stage or none.
+#: 101,376 B opt-in block.  The library's routed launches also decode 9..14
+#: where gate and up share one table (``routed_fused.routed_lane_rates(
+#: "value", shared=True)``), which no contract attests yet; the contract that
+#: does publishes that set here.  Rates 15 and 16 are excluded by geometry: a
+#: 15- or 16-bit window needs a 64 or 128 KB table, which leaves one word
+#: stage or none.
 ROUTED_FUSED_VALUE_LANE_REQUIRES = {
     **ROUTED_FUSED_LANE_REQUIRES,
     "column_rates": list(range(1, 15)),

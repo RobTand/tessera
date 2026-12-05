@@ -104,6 +104,7 @@ def native_metadata(module, ring):
         HAS_WIDE_GATE_UP=module.has_width("e4m3mma", 0, module.BM_WIDE),
         HAS_WIDE_DOWN=module.has_width("e4m3mma", 2, module.BM_WIDE),
         GATE_UP_RATE_MAX=max(module.routed_lane_rates("e4m3mma")),
+        GATE_UP_SHARED_RATE_MAX=max(module.routed_lane_rates("e4m3mma", shared=True)),
         MMA8_GATE_UP_B_PREFETCH=bool(module.MMA8_GATE_UP_B_PREFETCH),
         MMA8_A_RING=ring)
 

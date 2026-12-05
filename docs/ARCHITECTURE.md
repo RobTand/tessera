@@ -3433,8 +3433,9 @@ window keeps v49's statements, so those kernels' SASS does not move. The
 two-table gate/up launch cannot hold rate 9's slot even at two stages
 (101,840 B), so `tessera_routed_fused_value` publishes `column_rates` 1..14 beside
 `column_rates_routed_moe` 1..8. `compact_prep.prepare_window_compact` takes the
-caller's bound: 14 for a dense unit (`DENSE_WINDOW_RATE_MAX`), 8 for a routed
-one. Rates 15 and 16 are excluded by geometry: their 64 KB and 128 KB tables
+caller's bound: 14 for a dense unit (`DENSE_WINDOW_RATE_MAX`), and the family's
+`routed_fused.ROUTED_RATE_MAX` for a routed one (8 until the one-table gate/up
+launch, see **One table above rate 8**). Rates 15 and 16 are excluded by geometry: their 64 KB and 128 KB tables
 leave the one-table block one word stage and none. v51 also gives
 `TESSERA_BF16_K1` an `allowable_rungs` rule: run tables [1] to [14] and every
 adjacent pair, range 256..3584 (above rate 14 the wire widens its table), nothing
@@ -3664,7 +3665,8 @@ at v45-v47 the 16-bit libraries stopped at rate 6), and the one-table
 down/dense launch at every slot, so `ROUTED_LANE_RATES` is 1..8 and the dense
 identity reaches 1..8 (1..14 on the value library since v51: its one-table
 dense launch holds the 28-word slot of rates 13 and 14 at three stages,
-80,144 B, while both routed launches stop at `ROUTED_RATE_MAX` = 8). The fused
+80,144 B; the value library's routed launches reach 1..14 only where gate and up
+share one table, see **One table above rate 8**). The fused
 `native_extensions` entries publish `lane.requires.column_rates = [1..8]`
 (`[1..14]` on `tessera_routed_fused_value` since v51) and a NEW structure-scoped field,
 `column_rates_routed_moe` (`[1..6]` at v45, `[1..8]` since v49), which
@@ -8173,16 +8175,58 @@ constant of each instantiation. When the host passes one tensor as both
 table: `launch_smem_bytes(..., shared=True)` is 32,768 B less on the 16-bit
 libraries and 16,384 B less on the E4M3 instruction. The E2M1 library does
 the same with its 16 KiB code tables (`fp4::smem_bytes(mode, slot, shared)`).
-Each launcher opts its specialization in at the two-table size, because the attribute is set once per device and a shared launch can come first.
+Each launcher opts its specialization in at the size of every table it holds, because the attribute is set once per device and a shared launch can come first.
 Every library publishes `SHARED_TABLE_LAYOUT = 1`, and both loaders refuse a library without it.
 Each table reloads only on its own expert stride, so a shared gate table stays loaded while a per-expert up table reloads.
-The word stages keep the two-table size, so sharing does not change the
-pipeline depth, `SMEM_FIXED` or the admitted rates. A table can be `[1,
+Where a launch holds both tables, the word stages keep the two-table size, so
+sharing does not change its pipeline depth or `SMEM_FIXED`. A table can be `[1,
 16384]`: every expert reads row 0 (expert stride 0), and a CTA loads it on its
 first item only. A `[E, 16384]` table loads again at each expert change, as
 before. The host derives both facts from the tensors, so the bindings and the
 custom op take the same arguments. `tests/test_routed_shared_tables.py`
 compiles the kernel's layout code on the host and pins the Python mirror to it.
+
+**One table above rate 8 (after tessera#2560).** Two gate/up tables do not fit
+the value library's 20- to 28-word slots of rates 9..14 at any stage count: at
+the 20-word slot they need 101,840 B at two stages, and sm_121 allows 101,376 B.
+`holds_up_table(slot)` is true where both tables fit at `WORD_STAGES_MIN`. Where
+it is false, the gate/up instantiation has no up table: it lays out one table,
+runs three word stages, reads gate and up at offset 0, and opts in at that
+size. So the value library's routed launches decode rates 1..14 and every
+adjacent pair (`ROUTED_RATE_MAX` = `RATE_MAX`; 8 on the E4M3 and E2M1
+libraries, whose gate/up slots all hold both tables). Shared memory at three
+stages:
+
+| Slot | Rates | Gate/up (one table) | Down |
+|---|---|---|---|
+| 20 | 9, 10, pairs 8/9, 9/10 | 74,192 B | 74,000 B |
+| 24 | 11, 12, pairs 10/11, 11/12 | 77,264 B | 77,072 B |
+| 28 | 13, 14, pairs 12/13, 13/14 | 80,336 B | 80,144 B |
+
+A gate/up launch at such a slot serves a stack only when gate and up read one
+table. One sentence (`routed_fused.gate_up_tables_refusal`) refuses the other
+stacks in three places: the load predicate (`fused_routed_window_supported`,
+given the whole stack's `shared_tables` answer, because every class launch
+passes the stack's tensors), the exporter when it prices the stack
+(`stack_tables_refusal` over the `table_sha256` plan, in
+`routed_stack_resident_bytes`), and the kernel's host entry, which compares the
+two tables' `data_ptr`. Every library publishes `GATE_UP_RATE_MAX` (8, two
+tables) and `GATE_UP_SHARED_RATE_MAX` (14 on the value library, 8 on the
+others); the loader checks them against `routed_lane_rates(library)` and
+`routed_lane_rates(library, shared=True)`. The routed loader
+(`moe_route._compact_expert_units`), the mixed-stack sizes, the class schedule
+check and the unit price (`resident_pricing.ROUTED_RATE_MAX`) read the family's
+bound. The kernels of rates 1..8 do not move: an x86 nvcc 13.0.88 build of the
+four libraries against master `1223fc248` gives value 163 of 163, E4M3 263 of
+263, E4M3-MMA 299 of 299 and E2M1 163 of 163 kernels with identical SASS, and the
+36 new value kernels (modes 0, 1 and routed 2 at rates 9..14 and pairs
+8/9..13/14) use 96 to 109 registers with no stack, spill, `LDL` or `STL`. The
+contract does not move: `column_rates_routed_moe` stays [1..8]
+(`ROUTED_LANE_RATES` is the two-table set), `performant_rungs("TESSERA_BF16_K1",
+"routed")` stops at 2048, and no routed cell covers a rung above 8, so the plan
+gate refuses a routed BF16 stack above rate 8 until a contract attests the
+shared set. The GPU oracle at these rates (`tests/test_routed_fused_window.py`,
+`SHARED_Q256`) has not run yet.
 The two extra words at an odd rate are the copy path: a column's words
 start 16-byte
 aligned and a 64-row half at rate r is 8r bytes, so an odd rate's half is

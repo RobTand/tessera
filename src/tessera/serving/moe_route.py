@@ -374,6 +374,7 @@ def _compact_expert_units(blob, declared_role, plan, target, *, device, family,
     with ``slicing``'s predicates. Wire validation belongs to the shared reader.
     """
     from ..compact_prep import prepare_window_compact
+    from ..routed_fused import ROUTED_RATE_MAX
     from .native_window import _role_cut
 
     roles = _compact_role_units(blob, declared_role, target, device)
@@ -385,7 +386,7 @@ def _compact_expert_units(blob, declared_role, plan, target, *, device, family,
             f"single projection {declared!r}")
     name, wire = roles[0]
     return name, prepare_window_compact(
-        wire, device=device, family=family, scratch=scratch,
+        wire, device=device, family=family, scratch=scratch, rate_max=ROUTED_RATE_MAX[family],
         **_role_cut(plan, name))
 
 
@@ -398,7 +399,8 @@ def _mixed_axis_word_runs(declared, plans):
     unit's words and runs against them, so a declared size is a binding check,
     never a tolerated guess.  Per unit: the grammar's canonical schedule over
     the unit's SOURCE columns (``grammar.bresenham_rate_schedule`` of the
-    per-code root, capped at the routed window lane's own rate bound), cut to
+    per-code root, capped at the family's routed rate bound,
+    ``routed_fused.ROUTED_RATE_MAX``), cut to
     the rank's column range where the plan cuts one.  A slice aligned to whole
     quota superblocks is exact for every legal placement -- the manifest
     enforces exactly ``grammar.superblock_quota_ok`` on the wire -- and any
@@ -418,11 +420,12 @@ def _mixed_axis_word_runs(declared, plans):
     from fractions import Fraction
 
     from ..alphabet import grid_for_name
-    from ..compact_prep import WINDOW_GEMM_RATE_MAX
     from ..grammar import bresenham_rate_schedule
+    from ..routed_fused import ROUTED_RATE_MAX
     from ..window_geometry import TILE_ROWS
     from .sharding import AXIS_COLUMNS, AXIS_ROWS
 
+    cap = ROUTED_RATE_MAX["value" if declared["family"] == TESSERA_BF16 else "e4m3"]
     sizes = {}
     for group in MOE_GROUPS:
         group_decl = declared["groups"][group]
@@ -455,8 +458,7 @@ def _mixed_axis_word_runs(declared, plans):
             per_expert = []
             for e, row in enumerate(matrix):
                 root = Fraction(int(row[index]) * arity, 256)
-                local = bresenham_rate_schedule(root, columns,
-                                                cap=WINDOW_GEMM_RATE_MAX)[c0:c1]
+                local = bresenham_rate_schedule(root, columns, cap=cap)[c0:c1]
                 per_expert.append((n_tiles * 16 * sum(local), len(set(local))))
             out[name] = per_expert
         sizes[group] = out

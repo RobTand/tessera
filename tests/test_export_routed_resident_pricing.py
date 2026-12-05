@@ -215,14 +215,14 @@ def test_fused_unit_pricing_uses_selected_table_and_descriptor_geometry(monkeypa
         serving_parts.routed_fused_unit_bytes(WINDOW_BITS, 100, table_element_bytes=1 if routed_fused.library_mma8(library) else 2)
 
 
-def _stack_layouts(rungs, *, tp_size=1, tp_rank=0):
+def _stack_layouts(rungs, *, tp_size=1, tp_rank=0, cap=8):
     layouts = []
     units = {}
     for group, projections in MOE_GROUP_PROJECTIONS.items():
         rows, columns = (512, 128) if group == "w13" else (128, 512)
         for projection in projections:
             for expert, rung in enumerate(rungs):
-                rates = bresenham_rate_schedule(root_from_q256(rung), columns, cap=8)
+                rates = bresenham_rate_schedule(root_from_q256(rung), columns, cap=cap)
                 full = {"group": group, "projection": projection, "expert": expert, "rows": rows,
                         "cols": columns, "rates": rates, "window_bits": WINDOW_BITS,
                         "table_sha256": hashlib.sha256(bytes(1 << WINDOW_BITS)).hexdigest()}
@@ -291,6 +291,65 @@ def test_actual_native_owner_matches_exported_accounting(monkeypatch, native_cpu
     assert sum(priced) == actual
 
 
+@pytest.mark.parametrize("rungs", [(2304, 2304), (2176, 3584)])
+@pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize("tables", ["one", "per_expert"])
+def test_value_rates_9_to_14_price_the_one_table_owner(monkeypatch, native_cpu_control, rungs, tp_size, tables):
+    """A BF16 stack at rates 9..14 (q256 2304: rate 9; 2176: the 8/9 pair;
+    3584: rate 14) is the value library's one-table gate/up launch, which gate
+    and up share: the exporter's price is the native owner's retained bytes,
+    with one table for the stack or one per expert that gate and up share."""
+    layouts, cuts, metadata = _stack_layouts(rungs, tp_size=tp_size, cap=None)
+    assert max(r for layout in layouts for r in layout["rates"]) > 8
+    rows = {key: _table_row("value", tables, *key) for key in cuts}
+    for layout in layouts:
+        key = layout["group"], layout["projection"], layout["expert"]
+        layout["table_sha256"] = hashlib.sha256(rows[key].numpy().tobytes()).hexdigest()
+    units = {key: _unit("value", cut["rows"], cut["rates"], row=rows[key]) for key, cut in cuts.items()}
+    packed = _prepared_stack("value", units, 2, metadata["expert_classes"])
+    adapter = packed.adapter()
+    assert adapter.table_up is adapter.table_gate
+    assert {c.slot_words_gate_up for c in adapter.classes} <= {20, 24, 28}
+    inverse = torch.tensor(inverse_expert_ids(metadata["expert_ids"]), dtype=torch.int32)
+    actual = _distinct_storage_bytes([tensor for _name, tensor in packed.native_owner().named_tensors()] + [inverse])
+    priced = export.routed_stack_resident_bytes(
+        "TESSERA_BF16", 2, layouts, expert_classes=metadata["expert_classes"], native_library="value",
+        tp_size=tp_size, tp_rank=0)
+    assert sum(priced) == actual
+
+
+@pytest.mark.parametrize("keys,refused", [
+    (("t", "t", "t"), False),
+    (("t", "u", "t"), True),
+    (("t", "t", "u"), False),                     # down is a one-table launch
+])
+@pytest.mark.parametrize("rate", [8, 9, 14])
+def test_the_priced_stack_needs_one_gate_up_table_above_rate_8(rate, keys, refused):
+    """The exporter's twin of the load predicate: over the ``table_sha256``
+    plan, a value stack whose gate/up slot holds one table is priced only
+    when gate and up read one table, and refused by name otherwise -- the
+    same sentence the load predicate and the kernel's host entry give."""
+    from tessera.resident_pricing import routed_table_keys
+
+    layouts = [{"group": "w2" if p == "down_proj" else "w13", "projection": p, "expert": e, "rows": 128,
+                "cols": 128, "rates": (rate,) * 128, "window_bits": WINDOW_BITS, "table_sha256": key}
+               for p, key in zip(("gate_proj", "up_proj", "down_proj"), keys) for e in range(4)]
+    classes = [{"start": 0, "end": 4, "q256": {"w13": [256 * rate] * 2, "w2": [256 * rate]}}]
+    price = partial(export.routed_stack_resident_bytes, "TESSERA_BF16", 4, layouts,
+                    expert_classes=classes, native_library="value")
+    if refused and rate > 8:
+        with pytest.raises(ValueError, match="gate and up must read one table"):
+            price()
+    else:
+        assert sum(price()) > 0
+    plan = routed_fused.routed_table_plan(routed_table_keys(layouts, 4))
+    why = routed_fused.stack_tables_refusal(layouts, plan, "value")
+    assert (why is not None) == (refused and rate > 8), why
+    if why is not None:
+        slot = routed_fused._round_up_4(routed_fused.slot_words_for_rate(rate))
+        assert why.startswith(f"gate_proj expert 0: the gate/up launch at {slot}-word slots")
+
+
 def test_fused_shape_predicate_reads_native_geometry_and_schedule():
     ok = dict(rows=128, cols=128, rates=(4,) * 128, window_bits=WINDOW_BITS)
     assert routed_fused.fused_routed_unit_shape_refusal("e4m3", "gate", **ok) is None
@@ -301,6 +360,11 @@ def test_fused_shape_predicate_reads_native_geometry_and_schedule():
         assert routed_fused.fused_routed_unit_shape_refusal("e4m3", "up", **{**ok, "rates": rates}) is None
     for rates in ((2, 4) * 64, (3, 4, 5, 4) * 32, (9,) * 128):
         assert routed_fused.fused_routed_unit_shape_refusal("e4m3", "up", **{**ok, "rates": rates})
+    # the value library's routed launches read rates 9..14 (gate/up from one shared table)
+    for part in ("gate", "up", "down"):
+        for rates in ((9,) * 128, (8, 9) * 64, (13, 14) * 64, (14,) * 128):
+            assert routed_fused.fused_routed_unit_shape_refusal("value", part, **{**ok, "rates": rates}) is None
+        assert "1..14" in routed_fused.fused_routed_unit_shape_refusal("value", part, **{**ok, "rates": (15,) * 128})
 
 
 def _stack_units(lane: str, experts: int, rows_of, rates_of, bits=WINDOW_BITS) -> dict:
@@ -833,6 +897,7 @@ def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
 
 @pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
     ("BF16", 1024, "sm_121", "value", 2, 128, 128),
+    ("BF16", 2304, "sm_121", "value", 2, 128, 128),
     ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
     ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
     ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
@@ -842,7 +907,10 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
         tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
     """Priced == written == served for all four CUDA routed libraries on real
     exported wires, with both one shared table and heterogeneous per-expert
-    tables (gate/down shared [1, 2^14], up distinct [2, 2^14])."""
+    tables (gate/down shared [1, 2^14], up distinct [2, 2^14]).  At rate 9
+    (BF16 q256 2304) the value gate/up launch holds one table: one shared
+    table is written and served, and distinct gate and up tables are refused
+    at write, by name."""
     from tessera import kernel_wire, routed_fused_e2m1 as fp4
     from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
     from tessera.native_window_moe import WindowUnitAxis
@@ -871,6 +939,10 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
             and k not in ("lm_head.weight", "model.embed_tokens.weight", f"{moe_write.LAYER}.mlp.gate.weight")}
     plan[STACK] = {"grid": grid, "q256": q256}
     extra = ["--device", "cpu", "--fit-tp-size", "1", "--allow-unserveable", "--target-platform", target]
+    if q256 > 2048 and tables == "distinct":
+        with pytest.raises(SystemExit, match="gate and up must read one table"):
+            moe_write._export(tmp_path, monkeypatch, tensors, plan, *extra, config=config)
+        return
     if grid == "E2M1x2":
         scales_path = tmp_path / "scales.safetensors"
         scales = {f"{STACK}.{e}.{p}.input_global_scale": torch.tensor(2.0, dtype=torch.float32)
@@ -906,7 +978,9 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
         lane = FAMILY_OF[record["family"]]
         assert record["native_library"] == library
         monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "f16" if library == "e4m3" else "e4m3")
-        units = {key: prepare_window_compact(wire, device="cpu", plan=kg.Plan()) for key, wire in parsed.items()}
+        units = {key: prepare_window_compact(wire, device="cpu", plan=kg.Plan(),
+                                             rate_max=routed_fused.ROUTED_RATE_MAX[lane])
+                 for key, wire in parsed.items()}
         packed = _prepared_stack(lane, units, experts, record["expert_classes"])
         adapter = packed.adapter()
         assert adapter.library == library

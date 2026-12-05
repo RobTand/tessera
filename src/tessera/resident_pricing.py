@@ -343,8 +343,12 @@ def rdna_routed_stack_resident_bytes(
     return units_bytes, stack_bytes
 
 
-#: The column rates the fused routed and tied-vocabulary window launches read.
+#: The column rates the fused tied-vocabulary window launches read.
 FUSED_RATE_MAX = 8
+#: The column rates each family's routed window launches read, restated from
+#: ``routed_fused.ROUTED_RATE_MAX`` for the zero-dependency leaf boundary
+#: (pinned equal by ``tests/test_routed_shared_tables.py``).
+ROUTED_RATE_MAX = {"TESSERA_BF16": 14, "TESSERA_FP8": FUSED_RATE_MAX, "TESSERA_NVFP4": FUSED_RATE_MAX}
 
 
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
@@ -358,7 +362,7 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     if rows <= 0 or cols <= 0 or len(rates) != cols or tile <= 0 or tile % 8:
         raise ValueError("invalid native routed unit geometry")
     bits = _require_native_window_bits(window_bits, "invalid native routed window layout")
-    if any(rate < 1 or rate > FUSED_RATE_MAX for rate in rates):
+    if any(rate < 1 or rate > ROUTED_RATE_MAX[family] for rate in rates):
         raise ValueError("invalid native routed window layout")
     if family == "TESSERA_NVFP4":
         if tile != 512 or rows % 2 or cols % 16:

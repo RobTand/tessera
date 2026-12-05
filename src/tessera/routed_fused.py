@@ -211,12 +211,16 @@ STAGES = 2
 #: The most roles one dense launch takes (``MAX_ROLES`` in the source): a
 #: module with more is launched in groups of at most this many.
 MAX_ROLES = 8
-#: The column rates the ROUTED-EXPERT launches (gate/up and down) decode:
-#: every rate of the window grammar up to 8, so a stack's one- or two-rate run
-#: table (the two rates bracketing its root) is read as the wire lays it out.
-#: ``RATE_MAX`` sizes the routed launches' per-column word slot; the kernel
-#: publishes it as ``ROUTED_RATE_MAX``.
+#: The column rates every library's ROUTED-EXPERT launches (gate/up and down)
+#: decode with two gate/up tables: every rate of the window grammar up to 8, so
+#: a stack's one- or two-rate run table (the two rates bracketing its root) is
+#: read as the wire lays it out.
 RATES = tuple(range(RATE_MIN, RATE_MAX + 1))
+#: The largest rate each family's routed launches decode (the kernel's
+#: ``ROUTED_RATE_MAX``): its dense launch's, and 8 on the E2M1 family.  The
+#: value family's gate/up launch reads rates 9..14 only where gate and up
+#: share one table (:func:`holds_up_table`).
+ROUTED_RATE_MAX = {**DENSE_RATE_MAX, "e2m1": RATE_MAX}
 SLOT_WORDS_MAX = 2 * RATE_MAX         # the rate-8 word-stage slot, int32 words per (half, column)
 BDESC_INTS = 12                       # int32 words per 32-column block descriptor
 WINDOW_BITS = 14
@@ -232,7 +236,9 @@ TABLE_ENTRIES = 1 << WINDOW_BITS
 #: slots up to 12 words (rates <= 6) and the down/dense launch every rate; the
 #: 16-word slot of rates 7 and 8 takes the gate/up launch at WORD_STAGES_MIN
 #: (99,792 B), where each chunk's words are issued one chunk ahead of their
-#: decode instead of two.
+#: decode instead of two.  The value family's slots of rates 9..14 do not fit
+#: two tables at all; there the gate/up launch holds one, which gate and up
+#: share, at WORD_STAGES (:func:`holds_up_table`).
 WORD_STAGES = 3
 WORD_STAGES_MIN = 2
 DRING_STAGES = 4
@@ -286,9 +292,39 @@ def slot_words_for_pair(pair: torch.Tensor) -> int:
     return _round_up_4(need)
 
 
+def _table_bytes(mma8: bool) -> int:
+    return TABLE_ENTRIES * (1 if mma8 else 2)
+
+
+def holds_up_table(slot_words: int, *, mma8: bool = False) -> bool:
+    """Whether the gate/up launch at ``slot_words``-word slots holds the up
+    table (``holds_up_table`` in the kernel): both tables fit sm_121's block
+    at WORD_STAGES_MIN.  Where they do not -- the value library's slots of
+    rates 9..14 -- the launch holds one table, so gate and up must read one
+    (:func:`gate_up_tables_refusal`)."""
+    fixed = (SMEM_FIXED_MMA8 if mma8 else SMEM_FIXED)[0]
+    return fixed + WORD_STAGES_MIN * 2 * BK * int(slot_words) * 4 <= SM121_MAX_DYNAMIC_SMEM
+
+
+def gate_up_tables_refusal(slot_words: int, *, shared: bool, mma8: bool = False) -> "str | None":
+    """Why the gate/up launch at ``slot_words``-word slots cannot read this
+    stack's gate and up tables, or ``None``.  ``shared``: gate and up read one
+    table (:func:`shared_tables`, the exporter's ``table_sha256`` plan).  The
+    load predicate, the exporter and the kernel's host entry refuse the same
+    stacks; this is the sentence."""
+    if shared or holds_up_table(slot_words, mma8=mma8):
+        return None
+    two = _smem_bytes_at_stages(0, slot_words, WORD_STAGES_MIN, mma8=mma8) + _table_bytes(mma8)
+    return (f"the gate/up launch at {slot_words}-word slots holds one decode table (two need {two} bytes at "
+            f"{WORD_STAGES_MIN} word stages; sm_121 allows {SM121_MAX_DYNAMIC_SMEM}), so gate and up must "
+            "read one table (tessera#2560); this stack's gate and up tables differ")
+
+
 def _smem_bytes_at_stages(mode: int, slot_words: int, stages: int, *, mma8: bool = False) -> int:
-    fixed = SMEM_FIXED_MMA8 if mma8 else SMEM_FIXED
-    return fixed[int(mode)] + int(stages) * 2 * BK * int(slot_words) * 4
+    fixed = (SMEM_FIXED_MMA8 if mma8 else SMEM_FIXED)[int(mode)]
+    if int(mode) != 2 and not holds_up_table(slot_words, mma8=mma8):
+        fixed -= _table_bytes(mma8)
+    return fixed + int(stages) * 2 * BK * int(slot_words) * 4
 
 
 def word_stages(mode: int, slot_words: int, *, mma8: bool = False) -> int:
@@ -355,8 +391,9 @@ def launch_smem_bytes(mode: int, slot_words: int, *, mma8: bool = False, bm: int
     """The dynamic shared memory the launch takes at ``bm``-route
     superblocks: :func:`smem_bytes` with the A region at ``bm`` rows.
     ``shared``: the gate/up launch reads one table for both projections
-    (the same tensor twice, tessera#2560) and omits the second table."""
-    second = TABLE_ENTRIES * (1 if mma8 else 2) if shared and int(mode) != 2 else 0
+    (the same tensor twice, tessera#2560) and omits the second table, where
+    it holds one (:func:`holds_up_table`)."""
+    second = _table_bytes(mma8) if shared and int(mode) != 2 and holds_up_table(slot_words, mma8=mma8) else 0
     if paired:
         if not mma8 or mode not in (0, 2) or slot_words != 8 or bm != BM_WIDE:
             raise GrammarError("paired shared memory requires E4M3 MMA, mode0/2, R4 slot8, BMT128")
@@ -421,29 +458,32 @@ def superblock_rows(library: str, mode: int, rows: int, *, dense: bool = False) 
     return BM_WIDE if int(rows) >= floor else BM
 
 
-#: The rates a ROUTED-EXPERT stack (the two-table gate/up launch, MODE 0/1)
-#: reaches on the target platform: those whose one-rate slot fits sm_121's
-#: opt-in shared memory at the launch's :func:`word_stages` -- every rate
-#: since the 16-word slot of rates 7 and 8 runs at WORD_STAGES_MIN (at
-#: WORD_STAGES only slots 8 and 12, rates 1..6, fit; contract v45 published
-#: that).  A two-rate pair's slot is the larger rate's, so the set is closed
-#: under bracketing.  Published as the fused lanes' ``column_rates_routed_moe``
-#: (``serving.ext.ROUTED_FUSED_LANE_REQUIRES``, tessera#694); the down/dense
-#: one-table launch reads every rate in ``RATES``.  Derived, not typed: the day
-#: the layout changes, this changes with it and the contract's pin fails until
-#: the JSON follows.
-ROUTED_LANE_RATES = tuple(
-    r for r in RATES
-    if smem_bytes(0, _round_up_4(slot_words_for_rate(r))) <= SM121_MAX_DYNAMIC_SMEM)
-
-
-def routed_lane_rates(library: str) -> "tuple[int, ...]":
-    """:data:`ROUTED_LANE_RATES` for one library: every rate, on the E4M3
-    instruction at three word stages (its 16 KB tables leave room for the
-    rate-8 slot), on the 16-bit libraries at two for rates 7 and 8."""
+def routed_lane_rates(library: str, *, shared: bool = False) -> "tuple[int, ...]":
+    """The rates a ROUTED-EXPERT stack reaches on ``library``'s gate/up launch
+    (MODE 0/1) on the target platform: those whose one-rate slot fits sm_121's
+    opt-in shared memory at the launch's :func:`word_stages` with both tables
+    -- every rate 1..8, the 16-bit libraries' rates 7 and 8 at WORD_STAGES_MIN
+    -- or, with ``shared`` (gate and up read one table, tessera#2560), with
+    one: every rate the family's routed launches decode, 1..14 on the value
+    library.  A two-rate pair's slot is the larger rate's, so each set is
+    closed under bracketing.  The library publishes both maxima
+    (``GATE_UP_RATE_MAX``, ``GATE_UP_SHARED_RATE_MAX``) and is checked
+    against them at load."""
     mma8 = library_mma8(library)
-    return tuple(r for r in RATES
-                 if smem_bytes(0, _round_up_4(slot_words_for_rate(r)), mma8=mma8) <= SM121_MAX_DYNAMIC_SMEM)
+    slots = {r: _round_up_4(slot_words_for_rate(r))
+             for r in range(RATE_MIN, ROUTED_RATE_MAX[LIBRARIES[library][1]] + 1)}
+    return tuple(r for r, slot in slots.items()
+                 if (shared or holds_up_table(slot, mma8=mma8))
+                 and smem_bytes(0, slot, mma8=mma8) <= SM121_MAX_DYNAMIC_SMEM)
+
+
+#: The value library's two-table set, which the fused lanes publish as
+#: ``column_rates_routed_moe`` (``serving.ext.ROUTED_FUSED_LANE_REQUIRES``,
+#: tessera#694) until a contract attests the shared-table rates 9..14.  The
+#: one-table down launch reads every rate of ``ROUTED_RATE_MAX``.  Derived,
+#: not typed: the day the layout changes, this changes with it and the
+#: contract's pin fails until the JSON follows.
+ROUTED_LANE_RATES = routed_lane_rates("value")
 
 
 def smem_reason(mode: int, slot_words: int, device: torch.device, library: str) -> "str | None":
@@ -479,6 +519,9 @@ def fused_routed_unit_shape_refusal(family: str, part: str, *, rows: int, cols: 
 
     The rule checks family, window bits, columns, one or two adjacent rates,
     word-stage slots, shared-memory limits and native row multiples.
+    A gate/up slot with room for one table only (:func:`holds_up_table`) is
+    admitted: whether gate and up read one table is a fact of the encoded
+    tables, which :func:`stack_tables_refusal` decides when the stack is priced.
     The runtime handles device, arithmetic, activation quantization and column order.
     The caller selects the native library.
     Return the refusal, or None for an accepted shape.
@@ -494,7 +537,7 @@ def fused_routed_unit_shape_refusal(family: str, part: str, *, rows: int, cols: 
     if len(rates) != cols:
         return f"{part} carries {len(rates)} column rates for {cols} columns"
     table, _ = window_column_runs(rates)
-    pair, why = run_pair(torch.tensor(table, dtype=torch.int32), cols)
+    pair, why = run_pair(torch.tensor(table, dtype=torch.int32), cols, rate_max=ROUTED_RATE_MAX[family])
     if pair is None:
         return f"{part} run table: {why}"
     mode = 2 if part == "down" else 0
@@ -509,6 +552,23 @@ def fused_routed_unit_shape_refusal(family: str, part: str, *, rows: int, cols: 
             return f"the hidden size {rows} is not a multiple of {BN}"
     elif rows % HALF != 0:
         return f"the intermediate size {rows} is not a multiple of {HALF}"
+    return None
+
+
+def stack_tables_refusal(layouts, plan, library: str) -> "str | None":
+    """:func:`gate_up_tables_refusal` over a priced stack's unit layouts
+    (``projection``, ``expert`` and ``rates``), or ``None``.  ``plan`` is
+    :func:`routed_table_plan` over the layouts' gate, up and down table keys:
+    gate and up read one table exactly when it gives up's table to gate, as
+    the runtime holds its tables (:func:`shared_tables`)."""
+    shared = plan[1][1] == 0
+    for part in layouts:
+        if part["projection"] == "down_proj":
+            continue
+        slot = _round_up_4(max(4, *(slot_words_for_rate(r) for r in set(part["rates"]))))
+        why = gate_up_tables_refusal(slot, shared=shared, mma8=library_mma8(library))
+        if why is not None:
+            return f"{part['projection']} expert {part['expert']}: {why}"
     return None
 
 
@@ -670,7 +730,7 @@ def _ext(library: str):
     dense_max = DENSE_RATE_MAX["e4m3" if fp8 else "value"]
     for name, want in (("BM", BM), ("BN", BN), ("HALF", HALF), ("BK", BK),
                        ("DENSE_ROW_QUANTUM", DENSE_ROW_QUANTUM),
-                       ("RATE_MIN", RATE_MIN), ("ROUTED_RATE_MAX", RATE_MAX),
+                       ("RATE_MIN", RATE_MIN), ("ROUTED_RATE_MAX", ROUTED_RATE_MAX["e4m3" if fp8 else "value"]),
                        ("RATE_MAX", dense_max), ("SLOT_WORDS_MAX", slot_words_for_rate(dense_max)),
                        ("BDESC_INTS", BDESC_INTS), ("WINDOW_BITS", WINDOW_BITS), ("FAMILY_FP8", fp8),
                        ("FAMILY_MMA8", mma8), ("PAIRED_K32_BUILD", _paired_k32_build_enabled(mma8)),
@@ -682,7 +742,8 @@ def _ext(library: str):
                        ("HAS_WIDE_GATE_UP", has_width(library, 0, BM_WIDE)),
                        ("HAS_WIDE_DOWN", has_width(library, 2, BM_WIDE)),
                        # the gate/up rates the library instantiates ARE the ones the host admits
-                       ("GATE_UP_RATE_MAX", max(routed_lane_rates(library)))):
+                       ("GATE_UP_RATE_MAX", max(routed_lane_rates(library))),
+                       ("GATE_UP_SHARED_RATE_MAX", max(routed_lane_rates(library, shared=True)))):
         if getattr(lib, name) != want:
             raise GrammarError(
                 f"{module} was built with {name}={getattr(lib, name)!r}; this module expects {want!r}")
@@ -913,7 +974,7 @@ def _run_stack_reason(name: str, b, e: int) -> "str | None":
     runs_e = runs.reshape(e, per, 4)
     if not bool((runs_e == runs_e[:1]).all()):
         return f"{name} experts disagree on their run tables; the lane reads one schedule per stack"
-    pair, why = run_pair(runs_e[0], b.cols)
+    pair, why = run_pair(runs_e[0], b.cols, rate_max=ROUTED_RATE_MAX[b.family])
     if pair is None:
         return f"{name} {why}"
     n_lo = int(pair[2])
@@ -943,16 +1004,20 @@ def _run_stack_reason(name: str, b, e: int) -> "str | None":
     return None
 
 
-def fused_routed_window_supported(gate, up, down) -> "str | None":
+def fused_routed_window_supported(gate, up, down, gate_up_shared=None) -> "str | None":
     """Why this lane refuses a stack, or ``None`` when it serves it.
 
     The kernel reads the window wire as the packer lays it out: window bits
     14, one or two column-rate runs per expert (the two rates bracketing the
-    stack's root, rates 1..8), the packer's column order (low-rate columns
-    ascending, then high-rate ascending), with raw values through the dot
-    and FP32 row scales on the accumulator epilogue. One run table and one
-    ``tile_words`` per class: the kernel takes a single tile stride for all
-    experts in that class and for both gate and up. Unsupported classes
+    stack's root, rates 1..``ROUTED_RATE_MAX`` of the family), the packer's
+    column order (low-rate columns ascending, then high-rate ascending), with
+    raw values through the dot and FP32 row scales on the accumulator
+    epilogue. One run table and one ``tile_words`` per class: the kernel takes
+    a single tile stride for all experts in that class and for both gate and
+    up. A gate/up slot with room for one table only needs gate and up to read
+    one table: ``gate_up_shared`` says whether they do (``from_bundles``
+    passes the whole stack's :func:`shared_tables` answer for a class view;
+    ``None`` asks :func:`shared_tables` of these bundles). Unsupported classes
     refuse with this reason; there is no compact runtime substitute.
     """
     bundles = {"gate": gate, "up": up, "down": down}
@@ -1019,9 +1084,17 @@ def fused_routed_window_supported(gate, up, down) -> "str | None":
         library = library_for_device(fam, down.device)
     except GrammarError as exc:
         return str(exc)
+    mma8 = library_mma8(library)
     for mode, bs in ((0, (gate, up)), (2, (down,))):
-        slot = max(slot_words_for_pair(run_pair(b.runs_all.reshape(e, -1, 4)[0], b.cols)[0]) for b in bs)
-        why = smem_reason(mode, slot, down.device, library)
+        slot = max(slot_words_for_pair(run_pair(b.runs_all.reshape(e, -1, 4)[0], b.cols,
+                                                rate_max=ROUTED_RATE_MAX[fam])[0]) for b in bs)
+        why = None
+        if mode == 0 and not holds_up_table(slot, mma8=mma8):
+            if gate_up_shared is None:
+                held = shared_tables([compose_table(b, library) for b in (gate, up)], e)
+                gate_up_shared = held[1] is held[0]
+            why = gate_up_tables_refusal(slot, shared=gate_up_shared, mma8=mma8)
+        why = why or smem_reason(mode, slot, down.device, library)
         if why is not None:
             return why
     return None
@@ -1041,7 +1114,7 @@ def projection_tables(bundle) -> "tuple[torch.Tensor, torch.Tensor, int, int]":
     (:func:`fused_routed_window_supported`).
     """
     e = int(bundle.experts)
-    pair, why = run_pair(bundle.runs_all.reshape(e, -1, 4)[0], bundle.cols)
+    pair, why = run_pair(bundle.runs_all.reshape(e, -1, 4)[0], bundle.cols, rate_max=ROUTED_RATE_MAX[bundle.family])
     if pair is None:
         raise GrammarError(f"the fused routed window lane refuses this projection: {why}")
     return (pair.reshape(1, 8).expand(e, 8).contiguous(),
@@ -1111,7 +1184,7 @@ def _profile_schedule(bundle, q256: int, role: str) -> None:
     from fractions import Fraction
     from .grammar import bresenham_rate_schedule
 
-    schedule = bresenham_rate_schedule(Fraction(q256, 256), int(bundle.cols), cap=RATE_MAX)
+    schedule = bresenham_rate_schedule(Fraction(q256, 256), int(bundle.cols), cap=ROUTED_RATE_MAX[bundle.family])
     expected = [(rate, schedule.count(rate)) for rate in sorted(set(schedule))]
     for expert_runs in bundle.runs_all.view(bundle.experts, -1, 4):
         actual = [(int(row[0]), int(row[2])) for row in expert_runs.tolist()]
@@ -1305,22 +1378,23 @@ class FusedRoutedWindowMoE:
         if any(b.experts != down.experts for b in (gate, up)):
             raise GrammarError("gate/up/down expert counts disagree")
         library = library_for_device(down.family, down.device, native_library=native_library, target=target)
-        views = []
-        for desc in descriptors:
+        views = [(desc, *(grouped_class_view(b, desc["start"], desc["end"]) for b in (gate, up, down)))
+                 for desc in descriptors]
+        # The stack's tables, held once: every class launch passes these
+        # tensors, so gate and up share a table in a class exactly when they do here.
+        tables = shared_tables([compose_table(b, library) for b in (gate, up, down)], int(down.experts))
+        for desc, g, u, d in views:
             start, end = desc["start"], desc["end"]
-            g, u, d = (grouped_class_view(b, start, end) for b in (gate, up, down))
             validate_gate_up_schedule(*desc["q256"]["w13"], int(g.cols), target=f"class [{start}, {end})")
-            reason = fused_routed_window_supported(g, u, d)
+            reason = fused_routed_window_supported(g, u, d, tables[1] is tables[0])
             if reason is not None:
                 raise GrammarError(f"native class [{start}, {end}) refuses: {reason}")
             for role, b, q in (("gate", g, desc["q256"]["w13"][0]),
                                ("up", u, desc["q256"]["w13"][1]),
                                ("down", d, desc["q256"]["w2"][0])):
                 _profile_schedule(b, q, role)
-            views.append((desc, g, u, d))
         # Build at load. There is no compact substitute or late-forward build.
         module = _ext(library)
-        tables = shared_tables([compose_table(b, library) for b in (gate, up, down)], int(down.experts))
         classes = []
         for desc, g, u, d in views:
             start, end = desc["start"], desc["end"]
