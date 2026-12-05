@@ -122,7 +122,10 @@ template<int L> static void host_checks() {
 }
 
 #ifdef __HIPCC__
+#include "rdna_wmma_bounds.h"
 constexpr int ar = family == 2 ? 2 : 1;  // The compact test wire uses row pairs.
+// gfx1151 WMMA is exact only without signed cancellation or a -0 product (gfx1151.wmma.ones_complement.v1).
+static bool banded;
 static void hip(hipError_t rc) {
     if (rc != hipSuccess) { std::fprintf(stderr, "HIP: %s\n", hipGetErrorString(rc)); std::exit(1); }
 }
@@ -221,8 +224,11 @@ struct Inputs {
     }
 };
 
-static float reference(const Inputs& a, const Unit& w, const Unit& t, int m, int n, bool fold) {
-    float acc = 0;
+// Return the exact output before rounding, as a band on gfx1151. The oracle takes the longest
+// WMMA chain over all K, as tests/test_rdna_window.py does; the scales are positive.
+static RdnaWmmaBounds reference(const Inputs& a, const Unit& w, const Unit& t, int m, int n, bool fold) {
+    float acc = 0, mass = 0;
+    bool negative_zero = false;
     for (int g = 0; g < a.k / 16; ++g) {
         float dot = 0;
         float sa = e4(a.gs[m * (a.k / 16) + g]);
@@ -231,25 +237,47 @@ static float reference(const Inputs& a, const Unit& w, const Unit& t, int m, int
         for (int i = 0; i < 16; ++i) {
             int k = 16 * g + i;
             Code b = t.table[w.s.expected[(n / ar) * a.k + k]];
-            float av = a.value(m, k);
+            float av = a.value(m, k), bv = family == 2 ? e2((b >> shift) & 15) : family == 0 ? bf(b) : e4(b);
+            float x = family == 2 ? av * sa : av, y = family == 2 ? bv * sw : bv;
+            mass += std::abs(x * y);
+            negative_zero |= rdna_negative_zero_product(x, y);
             if constexpr (family == 2) {
-                float bv = e2((b >> shift) & 15);
-                if (fold) acc = std::fma(av * sa, bv * sw, acc);
+                if (fold) acc = std::fma(x, y, acc);
                 else dot += av * bv;
-            } else acc += av * (family == 0 ? bf(b) : e4(b));
+            } else acc += av * bv;
         }
         if (family == 2 && !fold) acc = std::fma(dot, sa * sw, acc);
     }
-    if (family == 2) return acc * (w.global / a.global);
-    if (family == 1) acc *= a.scales[m];
-    return acc * w.channel[n];
+    auto band = banded ? rdna_wmma_bounds_one(acc, mass, negative_zero, a.k, 1) : RdnaWmmaBounds{acc, acc};
+    auto scale = [&](float v) {
+        if (family == 2) return v * (w.global / a.global);
+        if (family == 1) v *= a.scales[m];
+        return v * w.channel[n];
+    };
+    return {scale(band.lo), scale(band.hi)};
 }
 
-static void equal(const char* what, const std::vector<uint16_t>& got, const std::vector<uint16_t>& want) {
-    for (size_t i = 0; i < want.size(); ++i) {
+// Store the BF16 range of f over the corners of the gate and up bands. Equal ends require equal bits,
+// so -0 sorts below +0: corners of both signs admit either zero.
+template<class F> static void store(std::vector<uint16_t>& lo, std::vector<uint16_t>& hi, size_t i,
+                                    RdnaWmmaBounds gate, RdnaWmmaBounds up, F f) {
+    auto below = [](float a, float b) { return a < b || (a == b && std::signbit(a) > std::signbit(b)); };
+    float low = INFINITY, high = -INFINITY;
+    for (float x : {gate.lo, gate.hi}) for (float h : {gate.lo, gate.hi}) for (float u : {up.lo, up.hi}) {
+        float v = f(x, h, u);
+        low = below(v, low) ? v : low;
+        high = below(high, v) ? v : high;
+    }
+    lo[i] = bf16(low);
+    hi[i] = bf16(high);
+}
+
+static void equal(const char* what, const std::vector<uint16_t>& got, const std::vector<uint16_t>& lo,
+                  const std::vector<uint16_t>& hi) {
+    for (size_t i = 0; i < lo.size(); ++i) {
         ++checks;
-        if (got[i] != want[i]) {
-            std::fprintf(stderr, "%s[%zu] got %04x expected %04x\n", what, i, got[i], want[i]);
+        if (got[i] != lo[i] && !(lo[i] != hi[i] && bf(lo[i]) <= bf(got[i]) && bf(got[i]) <= bf(hi[i]))) {
+            std::fprintf(stderr, "%s[%zu] got %04x expected %04x..%04x\n", what, i, got[i], lo[i], hi[i]);
             std::exit(1);
         }
     }
@@ -270,8 +298,8 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
     Device<float> a_scale(a.scales), weight(rw);
     Device<uint8_t> a_groups(a.gs);
     Device<int> slots(order);
-    std::vector<uint16_t> want(rows * width, 0x7fc1);
-    Device<uint16_t> out(want);
+    std::vector<uint16_t> lo(rows * width, 0x7fc1), hi = lo;
+    Device<uint16_t> out(lo);
     Projection p{x.p, family == 2 ? static_cast<const void*>(a_groups.p) : static_cast<const void*>(a_scale.p),
                  dense ? nullptr : slots.p, !dense && op == down ? weight.p : nullptr, out.p, nullptr,
                  rows, n, k, tk, op, op == down && !dense ? sorted : token, 1.75f};
@@ -292,17 +320,19 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
         for (int pos = dense ? 0 : bounds[e]; pos < (dense ? rows : bounds[e + 1]); ++pos) {
             int slot = dense ? pos : order[pos], in = p.source == sorted ? pos : slot / tk;
             for (int j = 0; j < n; ++j) {
-                float gate_value = reference(a, gate, gate, in, j, fold);
-                if (op == down) want[slot * n + j] = bf16(gate_value * (dense ? 1.f : rw[slot]));
+                auto g_band = reference(a, gate, gate, in, j, fold);
+                float r = dense ? 1.f : rw[slot];
+                if (op == down) store(lo, hi, slot * n + j, g_band, g_band, [&](float x, float, float) { return x * r; });
                 else {
-                    float y = bf(bf16(reference(a, up, upt, in, j, fold)));
+                    auto u_band = reference(a, up, upt, in, j, fold);
                     if (op == flat_pair) {
-                        want[slot * width + j] = bf16(gate_value);
-                        want[slot * width + n + j] = bf16(y);
-                    } else {
-                        float z = std::min(bf(bf16(gate_value)), p.limit);
-                        want[pos * n + j] = bf16(z / (1.f + std::exp(-z)) * std::clamp(y, -p.limit, p.limit));
-                    }
+                        store(lo, hi, slot * width + j, g_band, g_band, [](float x, float, float) { return x; });
+                        store(lo, hi, slot * width + n + j, g_band, u_band, [](float, float, float u) { return u; });
+                    } else store(lo, hi, pos * n + j, g_band, u_band, [&](float x, float h, float u) {
+                        // The sigmoid denominator is monotone in the gate, so the corners bound SwiGLU.
+                        float z = std::min(bf(bf16(x)), p.limit), d = std::min(bf(bf16(h)), p.limit);
+                        return z / (1.f + std::exp(-d)) * std::clamp(bf(bf16(u)), -p.limit, p.limit);
+                    });
                 }
             }
         }
@@ -320,7 +350,7 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
         if constexpr (family == 2) launch<true>(p, work, mt, 1, nullptr);
     } else launch<false>(p, work, mt, 1, nullptr);
     hip(hipGetLastError());
-    equal("projection", out.read(want.size()), want);
+    equal("projection", out.read(lo.size()), lo, hi);
 }
 
 static void sums() {
@@ -336,7 +366,7 @@ static void sums() {
         hip(hipGetLastError());
         std::vector<uint16_t> want(2 * width, bf16(add ? 0 : 1));
         std::fill_n(want.begin(), width, bf16(add ? -1 : 0));
-        equal("ordered sum", out.read(want.size()), want);
+        equal("ordered sum", out.read(want.size()), want, want);
     }
     // Exercise grid-stride sum_kernel when gridDim.x < ceil(count / threads).
     constexpr int stride_tokens = 3, stride_top = 2, stride_width = 130;
@@ -350,7 +380,7 @@ static void sums() {
     Device<uint16_t> dsr(sr), dso(std::vector<uint16_t>(swant.size(), 0xdead));
     sum_kernel<<<1, threads>>>(dsr.p, nullptr, dso.p, int64_t(swant.size()), stride_width, stride_top);
     hip(hipGetLastError());
-    equal("grid-stride sum", dso.read(swant.size()), swant);
+    equal("grid-stride sum", dso.read(swant.size()), swant, swant);
 }
 
 template<bool Fold> __global__ void probe(const Code* a, const Code* b, float* out) {
@@ -394,6 +424,19 @@ static void arithmetic_probes() {
         }
     }
     if (a.empty()) return;
+    // The family 2 probe cancels opposite 36s. On gfx1151 the oracle bounds the residual over four atoms.
+    std::vector<RdnaWmmaBounds> bands;
+    for (size_t block = 0; block < a.size(); block += 64) {
+        float mass = 0, dot = expected[block / 2];
+        bool negative_zero = false;
+        for (size_t i = block; i < block + 64; ++i) {
+            float x = family == 2 ? e2(a[i]) : e4(a[i]), y = family == 2 ? e2(b[i]) : e4(b[i]);
+            mass += std::abs(x * y);
+            negative_zero |= rdna_negative_zero_product(x, y);
+        }
+        bands.insert(bands.end(), 32, banded ? rdna_wmma_bounds_one(dot, mass, negative_zero, 64, 1)
+                                             : RdnaWmmaBounds{dot, dot});
+    }
     Device<Code> da(a), db(b);
     Device<float> out(std::vector<float>(expected.size(), std::nanf("")));
     for (bool fold : {false, true}) {
@@ -403,7 +446,8 @@ static void arithmetic_probes() {
         } else probe<false><<<a.size() / 64, 32>>>(da.p, db.p, out.p);
         hip(hipGetLastError());
         auto got = out.read(expected.size());
-        for (size_t i = 0; i < got.size(); ++i) check(got[i] == expected[i], "matrix arithmetic probe");
+        for (size_t i = 0; i < got.size(); ++i)
+            check(bands[i].lo <= got[i] && got[i] <= bands[i].hi, "matrix arithmetic probe");
     }
 }
 
@@ -412,6 +456,7 @@ static void hardware() {
     hip(hipGetDeviceProperties(&p, 0));
     auto arch = std::string(p.gcnArchName).substr(0, std::string(p.gcnArchName).find(':'));
     check((arch == "gfx1151" || arch == "gfx1201") && p.warpSize == 32, "target device and wave size");
+    banded = arch == "gfx1151";
     std::printf("device=%s family=%d wave=%d\n", arch.c_str(), family, p.warpSize);
     sums();
     arithmetic_probes();
