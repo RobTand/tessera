@@ -934,7 +934,7 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
         platform = cell["platform"]
         if (cell_activation_contract(cell) != operator
                 or (target_platform is not None and platform != target_platform)
-                or ((target_platform is not None or required_lanes) and not cell_covers_rung(cell, q256, entry))
+                or not cell_covers_rung(cell, q256, entry)
                 or not cell_matches_runtime_image(cell, runtime_image, allow_portable=True)):
             continue
         if target_platform is None:

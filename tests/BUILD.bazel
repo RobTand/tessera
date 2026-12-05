@@ -11198,6 +11198,7 @@ ts_py_library(
         "//src/tessera:decode.py",
         "//src/tessera:dev_mode.py",
         "//src/tessera:diagonals.py",
+        "//src/tessera:e2m1_scales.py",
         "//src/tessera:e4m3_operands.py",
         "//src/tessera:embedding_export.py",
         "//src/tessera:embedding_layout.py",

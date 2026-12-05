@@ -170,6 +170,7 @@ from tessera.alphabet import (  # noqa: E402
     BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid)
 from tessera.bf16_route import BF16_FAMILY  # noqa: E402
 from tessera.container import SCHEMA_MINOR  # noqa: E402
+from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
@@ -4043,6 +4044,12 @@ def _main(resources):
                         del accepted
                     unit, forests, stock_code = parsed.unit, parsed.forests, parsed.code
                 role = part.role
+                if module in head_modules and module in dense_input_scales:
+                    try:
+                        static_global_ratio(parsed.manifest.scale_plane.global_scale,
+                                            dense_input_scales[module], f"{module} role {role!r}")
+                    except GrammarError as exc:
+                        raise SystemExit(str(exc)) from exc
                 roles.append((role, exported.rows, exported.blob, unit, forests))
                 if family == NVFP4:
                     native_a4_roles.append({"rows": exported.rows, "cols": exported.columns,
