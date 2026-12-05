@@ -694,8 +694,6 @@ def route_launches(route: str, *, structure: str = STRUCTURE_DENSE,
             f"{structure!r} is not a structure this package serves ({list(STRUCTURES)})")
     launches = (row for row in ROUTE_LAUNCHES[route]
                 if row["activation_contract"] == activation_contract or activation_contract is None)
-    if route == TESSERA_FP8 and platform and platform.startswith("gfx"):
-        launches = (row for row in launches if is_rdna_regdirect_decoder(row["decoder"]))
     return _narrow_launches(launches, structure=structure, regime=regime,
                             mode=mode, lanes=lanes, platform=platform, include_experimental=include_experimental)
 
@@ -706,7 +704,9 @@ def _narrow_launches(launches, *, structure=STRUCTURE_DENSE, regime=None, mode=N
     kept = []
     for launch in launches:
         if (not include_experimental
-                and (launch["symbol"], launch["decoder"]) in EXPERIMENTAL_LAUNCHES):
+                and ((launch["symbol"], launch["decoder"]) in EXPERIMENTAL_LAUNCHES
+                     or (platform and platform.startswith("gfx")
+                         and not is_rdna_regdirect_decoder(launch["decoder"])))):
             continue
         if structure not in launch["structures"] or not decoder_matches_platform(launch["decoder"], platform):
             continue

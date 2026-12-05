@@ -21124,6 +21124,8 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:metadata",
+        "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/dispatch_spec",
         "//tools:tessera_route_census",

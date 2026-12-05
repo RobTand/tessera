@@ -456,12 +456,19 @@ def test_a_platform_that_executes_no_e4m3_route_expects_no_e4m3_launch(platform)
 
 @pytest.mark.parametrize("platform", AMD_PLATFORMS)
 def test_the_sixteen_bit_expectation_survives_on_the_same_platform(platform):
-    """The asymmetry is the whole point: ``TESSERA_BF16_K1`` executes on both
-    AMD platforms, so its expectation is untouched there."""
-    from tessera.serving import bf16_route
+    """``TESSERA_BF16_K1`` executes on AMD platforms with its RDNA and Triton dense
+    pairs, omitting CUDA-only fused dense launches."""
+    from tessera.serving import bf16_route, scheme
 
-    assert bf16_route.census_expected(compiled=False, platform=platform) == \
-        bf16_route.census_expected(compiled=False)
+    expected = bf16_route.census_expected(compiled=False, platform=platform)
+    assert expected == {
+        regime: scheme.launch_pairs(scheme.TESSERA_BF16, structure=scheme.STRUCTURE_DENSE,
+                                    regime=regime, platform=platform, include_experimental=True)
+        for regime in expected
+    }
+    assert all(pairs for pairs in expected.values()), expected
+    for pairs in expected.values():
+        assert all("fused_window_dense" not in dec for _, dec in pairs), pairs
 
 
 def test_an_unattested_hopper_platform_uses_native_e4m3():
