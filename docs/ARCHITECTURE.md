@@ -9789,9 +9789,12 @@ tensor and wire layout.
 Set `PRISMAQUANT_ROOT` to a checkout with `prismaquant.serve_checkpoint` when
 running `experiments/tessera_plugin_served.sh` for a PrismaQuant ship gate.
 The container mounts that checkout read-only and mounts the checkpoint at
-`/model:ro`. The launcher sets `PQ_CHECKPOINT_LOAD` for vLLM after it verifies
-the checkpoint in place. Run the ship-gate validation in the serving
-container while that mount is live.
+`/model:ro`. The launcher uses a private load view for a read-only bind mount
+on a writable filesystem. The wrapper defaults `PQ_LOAD_VIEW_DIR` to the
+container's `/var/tmp` and sets `TMPDIR=/ext` for general temporary files.
+The load-view filesystem needs space for the checkpoint when a reflink is
+unavailable. The launcher sets `PQ_CHECKPOINT_LOAD` for vLLM after it verifies
+the load view. Run ship-gate validation while the serving container is live.
 The wrapper retains the serve lock if container cleanup fails. It can reap
 its named container when it proves the atomic lock owner is dead and Docker
 reports that container as the only running container.

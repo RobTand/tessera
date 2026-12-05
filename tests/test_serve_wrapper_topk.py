@@ -108,7 +108,8 @@ if args[:2] == ["-m", "prismaquant.serve_checkpoint"]:
         "vllm": r'''
 import json, os, pathlib, sys
 pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
-    [sys.argv[1:], os.environ.get("PQ_CHECKPOINT_LOAD")]))
+    [sys.argv[1:], os.environ.get("PQ_CHECKPOINT_LOAD"),
+     os.environ.get("PQ_LOAD_VIEW_DIR"), os.environ.get("TMPDIR")]))
 ''',
         "ln": 'import os, sys\nif sys.argv[1] == "-sT": os.execv("/usr/bin/ln", sys.argv)',
         "pip": "",
@@ -126,6 +127,7 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
                TS=str(ROOT), RUNS=str(tmp_path / "runs"), SERVE_LOCK=str(tmp_path / "lock"),
                FAIL_REMOVE=str(int(fail_remove)))
     env.pop("PQ_CHECKPOINT_LOAD", None)
+    env.pop("PQ_LOAD_VIEW_DIR", None)
     env.pop("PRISMAQUANT_ROOT", None)
     if with_prismaquant:
         env["PRISMAQUANT_ROOT"] = str(pq)
@@ -135,15 +137,16 @@ pathlib.Path(os.environ["LAUNCH"]).write_text(json.dumps(
     result = subprocess.run(["bash", wrapper, model, "stub"], env=env, text=True,
                             capture_output=True, timeout=30)
     assert (tmp_path / "launch").is_file(), result.stdout + result.stderr
-    argv, binding = json.loads((tmp_path / "launch").read_text())
+    argv, binding, view_parent, tmpdir = json.loads((tmp_path / "launch").read_text())
     assert binding == ("stub-engine-binding" if with_prismaquant else None)
+    assert tmpdir == "/ext"
+    assert view_parent == ("/var/tmp" if with_prismaquant else None)
     assert argv[:2] == ["serve", "/model" if with_prismaquant else str(model)]
     assert argv[argv.index("--served-model-name") + 1] == "kl-target"
     if with_prismaquant:
         run = json.loads((tmp_path / "launch.json").read_text())
         assert f"{pq}:/work/prismaquant:ro" in run
         assert f"{model}:/model:ro" in run
-        assert not any("PQ_LOAD_VIEW_DIR=" in arg or "tessera.load-view=" in arg for arg in run)
     events = (tmp_path / "launch.events").read_text().splitlines()
     startup, shutdown = events[:events.index("run")], events[events.index("run") + 1:]
     for phase in (startup, shutdown):

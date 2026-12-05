@@ -117,6 +117,7 @@ python3 -c "import importlib.metadata as m; print(\"[plugin] vllm.general_plugin
 unset PQ_CHECKPOINT_LOAD
 if [[ "$1" = verified ]]; then
   export PYTHONPATH="/work/prismaquant${PYTHONPATH:+:$PYTHONPATH}"
+  export PQ_LOAD_VIEW_DIR="${PQ_LOAD_VIEW_DIR:-/var/tmp}"
   launch=(python3 -m prismaquant.serve_checkpoint)
 else
   launch=(vllm serve)
