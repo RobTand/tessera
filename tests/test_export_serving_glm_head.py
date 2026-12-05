@@ -36,6 +36,7 @@ CHOICE = {"grid": "E4M3", "q256": 768}
 BF16_CHOICE = {"grid": "BF16", "q256": 1024}
 T4_CHOICE = {"grid": "E2M1x2", "q256": 896}
 FUSED_VALUE_LANE = "tessera_routed_fused_value"
+RDNA_BF16_LANE = "tessera_rdna_regdirect_bf16_"
 
 
 def config(vocab=128, hidden=32):
@@ -621,13 +622,17 @@ def test_selected_qwen4_head_requires_qualified_dense_cell(tmp_path, monkeypatch
 HEAD_LANES = [
     pytest.param(BF16_CHOICE, "tessera_regdirect_routed", False, id="t16-regdirect"),
     pytest.param(BF16_CHOICE, FUSED_VALUE_LANE, True, id="t16-fused-value"),
-    pytest.param(BF16_CHOICE, "tessera_rdna_regdirect_bf16_", False, id="t16-rdna"),
+    pytest.param(BF16_CHOICE, RDNA_BF16_LANE, False, id="t16-rdna"),
     pytest.param(T4_CHOICE, "tessera_routed_fused_e2m1", True, id="t4-fused-e2m1"),
 ]
 
 
-@pytest.mark.parametrize(("choice", "lane", "compatible"), HEAD_LANES)
-def test_qwen4_head_export_requires_compatible_lane(tmp_path, monkeypatch, choice, lane, compatible):
+@pytest.mark.parametrize(("choice", "lane", "compatible", "platform"), [
+    *(pytest.param(*case.values, ("--target-platform", "sm_121"), id=case.id) for case in HEAD_LANES),
+    pytest.param(BF16_CHOICE, RDNA_BF16_LANE, False, (), id="t16-rdna-no-platform"),
+    pytest.param(BF16_CHOICE, FUSED_VALUE_LANE, True, (), id="t16-fused-value-no-platform"),
+])
+def test_qwen4_head_export_requires_compatible_lane(tmp_path, monkeypatch, choice, lane, compatible, platform):
     rows, cols = 248_320, 2048
     source = config(rows, cols)
     source["architectures"] = [QWEN4]
@@ -648,11 +653,42 @@ def test_qwen4_head_export_requires_compatible_lane(tmp_path, monkeypatch, choic
         raise Admitted
 
     monkeypatch.setattr(export, "claim_export_outputs", stop_before_output)
+    reason = (rf"{lane}.*TESSERA_BF16.*dense" if platform else
+              rf"no qualified dense cell.*q256=1024.*{lane}")
     refusal = pytest.raises(Admitted) if compatible else pytest.raises(
-        SystemExit, match=rf"language_model\.lm_head: .*{lane}.*TESSERA_BF16.*dense")
+        SystemExit, match=rf"language_model\.lm_head: .*{reason}")
     with refusal:
-        run_export(src, monkeypatch, {HEAD: choice}, "--layers", "0", "--target-platform", "sm_121",
+        run_export(src, monkeypatch, {HEAD: choice}, "--layers", "0", *platform,
                    "--input-scales", str(scales), "--require-lane", lane)
+    assert not (tmp_path / "out").exists()
+
+
+def require_lane_in_part(part, lane):
+    path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["requires_lanes"] = manifest["export_partition"]["identity"]["options"]["require_lane"] = [lane]
+    path.write_text(json.dumps(manifest))
+
+
+@pytest.mark.parametrize("lane", [RDNA_BF16_LANE, FUSED_VALUE_LANE])
+@pytest.mark.parametrize("entry", ["validate", "merge"])
+def test_qwen4_head_part_requires_lane_on_qualified_platform(tmp_path, fused_value_head_part, lane, entry):
+    src, control = fused_value_head_part
+    part = copytree(control, tmp_path / "part")
+    path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["target_platform"] = manifest["export_partition"]["identity"]["options"]["target_platform"] = None
+    path.write_text(json.dumps(manifest))
+    require_lane_in_part(part, lane)
+    merged = tmp_path / "merged"
+    action = (partial(merge_serving_parts, [part], merged, src) if entry == "merge" else
+              partial(validate_serving_part, part, src, partition=(0, 1)))
+    if lane == RDNA_BF16_LANE:
+        with pytest.raises(ValueError, match=rf"language_model\.lm_head: .*{lane}"):
+            action()
+    else:
+        action()
+    assert merged.exists() == (entry == "merge" and lane == FUSED_VALUE_LANE)
 
 
 @pytest.fixture(scope="module")
@@ -668,10 +704,7 @@ def lane_controls(tmp_path_factory, fused_value_head_part):
 def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, lane_controls, choice, lane, compatible, merge):
     src, control = lane_controls[choice["grid"]]
     part = copytree(control, tmp_path / "part")
-    manifest_path = part / "tessera_serving_manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["requires_lanes"] = manifest["export_partition"]["identity"]["options"]["require_lane"] = [lane]
-    manifest_path.write_text(json.dumps(manifest))
+    require_lane_in_part(part, lane)
     spec = spec_from_file_location(f"standalone_lane_parts_{tmp_path.name}", export.__file__.replace(
         "export_serving.py", "serving_parts.py"))
     standalone = module_from_spec(spec)

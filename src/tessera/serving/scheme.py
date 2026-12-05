@@ -895,7 +895,8 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
                            fit_tp_size, target_platform, runtime_image, required_lanes, wire_facts) -> None:
     """Apply the same rule to a planned head and to a parsed head wire."""
     from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract, cell_activation_contract,
-                           cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs)
+                           cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs,
+                           require_lane_route)
 
     rows, columns = source_shape
     if type(fit_tp_size) is not int or fit_tp_size < 1:
@@ -927,18 +928,26 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
     if (isinstance(target_platform, str) and target_platform in RDNA_REGDIRECT_PLATFORMS
             and not platform_backs(payload, target_platform, contract)):
         raise ValueError(f"{prefix}: platform {target_platform!r} does not back {payload} in runtime_contract.json")
-    if any(
-        cell_activation_contract(cell) == operator
-        and (target_platform is None
-             or (cell["platform"] == target_platform and cell_covers_rung(cell, q256, entry)))
-        and cell_matches_runtime_image(cell, runtime_image, allow_portable=True)
-        for cell in attested_cells(payload, STRUCTURE_DENSE, contract)
-    ):
+    for cell in attested_cells(payload, STRUCTURE_DENSE, contract):
+        platform = cell["platform"]
+        if (cell_activation_contract(cell) != operator
+                or (target_platform is not None and platform != target_platform)
+                or ((target_platform is not None or required_lanes) and not cell_covers_rung(cell, q256, entry))
+                or not cell_matches_runtime_image(cell, runtime_image, allow_portable=True)):
+            continue
+        if target_platform is None:
+            try:
+                for lane in required_lanes or ():
+                    require_lane_route(lane, family, STRUCTURE_DENSE, prefix, contract,
+                                       platform=platform, activation_contract=operator)
+            except ValueError:
+                continue
         return
     scope = f" on {target_platform}" if target_platform is not None else ""
+    lanes = f" and required lanes {list(required_lanes)!r}" if required_lanes else ""
     raise ValueError(f"{prefix}: no qualified dense cell{scope} in runtime_contract.json admits "
                      f"activation_contract {operator!r} for {payload} at q256={q256} "
-                     f"with --partition-runtime-image={runtime_image!r}")
+                     f"with --partition-runtime-image={runtime_image!r}{lanes}")
 
 
 def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = False) -> dict:
