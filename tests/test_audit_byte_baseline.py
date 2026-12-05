@@ -435,6 +435,21 @@ def test_resident_fragment_matrix_preserves_served_bytes():
         assert result[label + "/restored_body"] == result[label + "/body"]
 
 
+def test_rdna_routed_stacks_hold_each_table_once_at_the_exporters_price():
+    """Real encoded units: one shared table, or two when one down table differs by one bit,
+    and the bytes held are the bytes the exporter prices over its own table keys."""
+    result = _load().rdna_routed_table_hashes()
+    for family in ("value", "e4m3", "e2m1"):
+        shared, one_bit = (f"rdna-routed-{family}-{condition}/" for condition in ("shared", "one_bit"))
+        for label in (shared, one_bit):
+            assert result[label + "resident_bytes"] == result[label + "priced_bytes"]
+        assert result[shared + "tables"] == [[1, 1, 1 << 14]] * 2 and result[shared + "w2_reads_w13"]
+        assert result[one_bit + "tables"] == [[1, 1, 1 << 14], [2, 1, 1 << 14]]
+        assert not result[one_bit + "w2_reads_w13"]
+        assert result[one_bit + "resident_bytes"] - result[shared + "resident_bytes"] == (
+            2 if family == "value" else 1) * 2 * (1 << 14)
+
+
 def test_the_batch_matrix_joins_the_exporter_shape():
     """Each batch row hashes the ordered blobs from one joined exporter call."""
     from collections.abc import Mapping, Sequence

@@ -1279,7 +1279,7 @@ def test_prepare_unindexed_cuda_uses_current_device(monkeypatch, family):
     monkeypatch.setattr(rd, "_warm_rdna_extensions", lambda *a, **kw: None)
     module, stem = (rdna_regdirect_a4, "a4") if a4 else (rdna_regdirect_bf16, "bf16")
     for kind in ("unit", "stack"):
-        monkeypatch.setattr(module, f"repack_{stem}_{kind}", lambda *a, **kw: SimpleNamespace())
+        monkeypatch.setattr(module, f"repack_{stem}_{kind}", lambda *a, **kw: SimpleNamespace(tables=None))
     if a4:
         monkeypatch.setattr(module, "_wire", lambda frag: None)
     moe = rd.prepare_rdna_moe_from_units([unit], [unit], [unit], family=family, device="cuda",

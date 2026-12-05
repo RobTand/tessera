@@ -131,9 +131,9 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
     rates = (4,) * 64
     layouts = [
         {"expert": e, "group": "w13" if role != "down_proj" else "w2", "projection": role,
-         "rows": 64, "cols": 64, "rates": rates, "window_bits": 14}
+         "rows": 64, "cols": 64, "rates": rates, "window_bits": 14, "table_sha256": f"{e}.{role}"}
         for e in range(2) for role in export.EXPERT_PROJECTIONS
-    ]
+    ]   # one table per expert and projection: the stack holds each, as rdna_regdirect_stack_bytes prices
     classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
 
     for platform in sorted(RDNA_PRICING_PLATFORMS):

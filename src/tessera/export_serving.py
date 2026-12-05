@@ -1701,13 +1701,17 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     owner after cutover. The one inverse and per-class counters are the only
     stack-wide tensors. CUDA E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
     RDNA (``gfx1151``/``gfx1201``): priced directly from ``rdna_routed_stack_resident_bytes``
-    over rank-local cuts without vendor-locking portable ``native_library`` metadata.
+    over rank-local cuts, holding the tables ``table_plan.rdna_routed_table_plan`` keeps,
+    without vendor-locking portable ``native_library`` metadata.
     """
     require_resident_pricing_backend(backend, allow_rdna=True)
     if is_rdna_pricing_backend(backend):
+        from tessera.table_plan import rdna_routed_table_plan
+
         cuts = [routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts]
         return rdna_routed_stack_resident_bytes(
             family, experts, cuts, backend=backend, activation_contract=activation_contract,
+            table_plan=rdna_routed_table_plan,
         )
     if activation_contract == FP8_T2:
         from tessera.fragment_geometry import regdirect_stack_resident_bytes
@@ -1744,20 +1748,15 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     each routed module's ``resident_bytes_resident_mode``, the totals and each
     rank's ``routed_moe_resident_mode_bytes``, and moves each repriced
     module's ``shared_candidate_resident_pricing`` private price by the same
-    amount.  Only a CUDA manifest is repriced: the accountant is the one its
-    declared ``target_platform`` selects, and the RDNA accountant does not
-    read table digests.  It does not write the file: a bound manifest's
-    identity is its bytes, so the caller decides.
+    amount.  The accountant is the one the manifest's declared
+    ``target_platform`` selects, CUDA or RDNA.  It does not write the file: a
+    bound manifest's identity is its bytes, so the caller decides.
     """
     from tessera.expert_classes import normalize_expert_classes, validate_gate_up_schedule
     from tessera.resident_pricing import routed_table_keys
     from tessera.serving.scheme import parse_compact_tessera_expert_blob
 
-    target = manifest.get("target_platform")
-    backend = _pricing_backend(target)
-    if backend != "cuda":
-        raise ValueError(f"target_platform {target!r} prices routed stacks with the {backend} accountant, "
-                         "which this CUDA held-table repricer does not change")
+    backend = _pricing_backend(manifest.get("target_platform"))
     out = copy.deepcopy(manifest)
     prices, moved = [], {}
     for name, record in out["modules"].items():

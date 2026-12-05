@@ -608,13 +608,10 @@ def prepare_rdna_window_moe_from_units(
             raise ValueError(f"{context} expert {e}: gate_proj and up_proj must share one rate schedule")
 
     (_warm_window_extensions if warm is None else warm)(dev, family)
-    pairs = list(zip(gate_units, up_units))
-    if family == "value":
-        w13 = rdna_regdirect_bf16.repack_bf16_stack(pairs, device=dev)
-        w2 = rdna_regdirect_bf16.repack_bf16_stack(list(down_units), device=dev)
-    else:
-        w13 = rdna_regdirect.repack_e4m3_stack(pairs, device=dev)
-        w2 = rdna_regdirect.repack_e4m3_stack(list(down_units), device=dev)
+    repack, table = ((rdna_regdirect_bf16.repack_bf16_stack, lambda unit: unit.table) if family == "value"
+                     else (rdna_regdirect.repack_e4m3_stack, rdna_regdirect.served_table))
+    w13, w2 = _target.pack_routed_stacks(gate_units, up_units, down_units, repack=partial(repack, device=dev),
+                                         table=table)
     return ResidentRdnaWindowMoE(
         w13, w2, family=family, device=dev, experts=experts,
         hidden=hidden, inter=inter, w13_window_bits=w13_wb, w2_window_bits=w2_wb,

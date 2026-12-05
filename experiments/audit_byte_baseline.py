@@ -913,6 +913,83 @@ def fragment_a4_hashes() -> dict:
     return result
 
 
+def rdna_routed_table_hashes() -> dict:
+    """RDNA routed stacks hold each decode table once, priced by the exporter's keys (tessera#2560).
+
+    One real encoded unit per family serves the table ``served_table_sha256`` keys; the runtime
+    table of that unit must hash to the same key.  A two-expert stack of that unit is packed by
+    ``rdna_target.pack_routed_stacks`` and priced by ``rdna_routed_stack_resident_bytes`` over the
+    keys: ``shared`` holds one table, ``one_bit`` flips one bit of one down table and holds two.
+    """
+    from dataclasses import replace
+    from tessera import rdna_fragment_wire_a4, rdna_regdirect, rdna_regdirect_bf16
+    from tessera.bf16_route import window_table_values
+    from tessera.compact_prep import WindowLutUnit
+    from tessera.decode import materialize_bf16
+    from tessera.kernel_window_gemv import Plan, WindowGemvUnit, repack_window_body
+    from tessera.lane_planes import lut_scale_bytes, pack_scale_nibbles
+    from tessera.resident_pricing import rdna_routed_stack_resident_bytes
+    from tessera.serving.rdna_target import pack_routed_stacks
+    from tessera.table_plan import rdna_routed_table_plan
+    from tessera.unit_artifact import parse_unit_artifact, parse_unit_metadata
+    from tessera.unit_codec import served_table_sha256
+
+    rows = cols = 64
+    result = {}
+    for family, grid, q256, module, repack, table in (
+            ("value", BF16_GRID, 1024, rdna_regdirect_bf16, "repack_bf16_stack", lambda v: v.table),
+            ("e4m3", E4M3_GRID, 1024, rdna_regdirect, "repack_e4m3_stack", rdna_regdirect.served_table),
+            ("e2m1", tuple_grid(E2M1_GRID, 2), 896, rdna_fragment_wire_a4, "repack_a4_stack", lambda v: v.codes)):
+        weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(2560)) * .02
+        blob = encode_linear(weight, name=f"rdna-routed-{family}", grid=grid, q256=q256).blob
+        parsed, key = parse_unit_artifact(blob), served_table_sha256(parse_unit_metadata(blob))
+        u, rep = parsed.unit, repack_window_body(parsed.unit.body_bits, parsed.unit.rates)
+        if family == "value":
+            unit = WindowGemvUnit(rep, window_table_values(u.window_codes), materialize_bf16(u, parsed.forests, parsed.code)[1],
+                                  u.window_bits, Plan(), family="value")
+        elif family == "e4m3":
+            native = torch.zeros(256, dtype=torch.uint8)
+            native[:grid.size] = torch.tensor(grid.native, dtype=torch.uint8)
+            unit = WindowGemvUnit(rep, torch.zeros(1 << u.window_bits, dtype=torch.bfloat16),
+                                  (u.scale_rows.float() * u.scale_global).contiguous(), u.window_bits, Plan(),
+                                  codes_of_state=u.window_codes.byte(), native=native, family="e4m3")
+        else:
+            unit = WindowLutUnit(rep, u.window_codes.byte(), pack_scale_nibbles(u.scale_refine, rows, cols),
+                                 lut_scale_bytes(u.scale_lut, "cpu"), u.scale_global, u.window_bits, rows, cols,
+                                 grid.arity, u.half, None, 0)
+        field = {"value": "table", "e4m3": "native", "e2m1": "codes"}[family]
+
+        def served(v):
+            row = v.native[v.codes_of_state.long()] if family == "e4m3" else getattr(v, field)
+            return hashlib.sha256(row.contiguous().view(torch.uint8).numpy()).hexdigest()
+
+        if served(unit) != key:
+            raise AssertionError(f"{family}: the runtime table is not the bytes served_table_sha256 keys")
+        bit = getattr(unit, field).clone()
+        bit.view(torch.uint8)[int(unit.codes_of_state[0]) if family == "e4m3" else 0] ^= 1
+        other = replace(unit, **{field: bit})
+        other_key = served(other)
+        for condition, down in (("shared", (unit, unit)), ("one_bit", (unit, other))):
+            label = f"rdna-routed-{family}-{condition}/"
+            w13, w2 = pack_routed_stacks([unit, unit], [unit, unit], list(down), table=table,
+                                         repack=getattr(module, repack))
+            layouts = [{"expert": e, "group": "w2" if role == "down_proj" else "w13", "projection": role,
+                        "rows": rows, "cols": cols, "rates": tuple(int(r) for r in u.rates),
+                        "window_bits": u.window_bits, "table_sha256": other_key if d is other else key}
+                       for role, row in (("gate_proj", (unit, unit)), ("up_proj", (unit, unit)), ("down_proj", down))
+                       for e, d in enumerate(row)]
+            published = {"value": "TESSERA_BF16", "e4m3": "TESSERA_FP8", "e2m1": "TESSERA_NVFP4"}[family]
+            priced = rdna_routed_stack_resident_bytes(published, 2, layouts, backend="gfx1201",
+                                                      table_plan=rdna_routed_table_plan)[0]
+            actual = module.prepared_bytes(w13, w2)
+            if actual != priced:
+                raise AssertionError(f"{label} holds {actual} RDNA bytes, priced {priced}")
+            result.update({label + "resident_bytes": actual, label + "priced_bytes": priced,
+                           label + "tables": [list(w13.tables.shape), list(w2.tables.shape)],
+                           label + "w2_reads_w13": w2.tables is w13.tables})
+    return result
+
+
 class ProjectionCase(NamedTuple):
     label: str
     grid: PayloadGrid
@@ -1050,6 +1127,7 @@ def main() -> int:
         "substack": substack_hashes(),
         "served_window": served_window_hashes(),
         "projection": projection_hashes(),
+        "rdna_routed": rdna_routed_table_hashes(),
     }
     if not a.encode_only:
         report["decode"] = decode_hashes()
@@ -1072,6 +1150,7 @@ def main() -> int:
               f"{len(report['substack'])} sub-stack rows, "
               f"{len(report['served_window'])} served-window rows, "
               f"{len(report['projection'])} projection rows, "
+              f"{len(report['rdna_routed'])} RDNA routed-table rows, "
               f"{len(report.get('decode', {}))} decodes")
     else:
         print(text)

@@ -1,6 +1,7 @@
 """RDNA register-direct serving dispatch for W4A4 (E2M1x2 LUT16)."""
 from __future__ import annotations
 
+from functools import partial
 from math import inf
 from typing import List, Optional, Sequence
 
@@ -423,8 +424,8 @@ def prepare_rdna_a4_moe_from_units(
             raise ValueError(f"{context} expert {e}: gate_proj and up_proj must share one rate schedule")
 
     (_warm_a4_extensions if warm is None else warm)(dev)
-    w13 = rdna_regdirect_a4.repack_a4_stack(list(zip(gate_units, up_units)), device=dev)
-    w2 = rdna_regdirect_a4.repack_a4_stack([(u,) for u in down_units], device=dev)
+    w13, w2 = _target.pack_routed_stacks(gate_units, up_units, down_units, table=lambda unit: unit.codes,
+                                         repack=partial(rdna_regdirect_a4.repack_a4_stack, device=dev))
     rdna_regdirect_a4._wire(w13)
     rdna_regdirect_a4._wire(w2)
     return ResidentRdnaA4MoE(
