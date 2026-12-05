@@ -42,8 +42,10 @@ from .exact import bits_to_bytes
 from .grammar import (
     C_FULL_BITS,
     RELEASE_BITS,
+    _is_exact_int_seq,
     completion_capacity,
     completion_level_counts,
+    completion_widths,
     superblock_count,
 )
 from .trellis import body_bits_total
@@ -187,7 +189,7 @@ def _counts_for(
         return positions // geometry.group_weights
     if kind is PlaneKind.COMPLETION:
         if spec is None:
-            return sum(completion_capacity(rate, cap) for rate in rates) * steps
+            return sum(completion_widths(rates, cap)) * steps
         return sum(spec.completion_bits) * steps
     if kind is PlaneKind.DIAG_SU:
         if spec is not None and not spec.with_diagonals:
@@ -262,9 +264,7 @@ def _superblock_counts(
         if kind is PlaneKind.BODY:
             counts.append(body_bits_total(rates[window], steps, span))
         elif spec is None:
-            counts.append(
-                sum(completion_capacity(rate, cap) for rate in rates[window]) * steps
-            )
+            counts.append(sum(completion_widths(rates[window], cap)) * steps)
         else:
             counts.append(sum(spec.completion_bits[window]) * steps)
     return tuple(counts)
@@ -429,7 +429,7 @@ def build_plane_extents(
             # ``_counts_for`` sizes the total by, which the sum check binds.
             granularity = CountGranularity.PER_LEVEL
             widths = (
-                tuple(completion_capacity(rate, cap) for rate in rates)
+                completion_widths(rates, cap)
                 if spec is None
                 else tuple(spec.completion_bits)
             )
@@ -547,13 +547,36 @@ def build_terminal_extent(
             f"terminal {spec.slot_id!r}: completion vector covers "
             f"{len(spec.completion_bits)} columns, rates cover {len(rates)}"
         )
-    for column, (rate, completion) in enumerate(zip(rates, spec.completion_bits)):
-        if not 0 <= completion <= completion_capacity(rate, cap):
-            raise GrammarError(
-                f"terminal {spec.slot_id!r} column {column}: completion "
-                f"{completion} exceeds capacity "
-                f"{completion_capacity(rate, cap)} at rate {rate} (cap {cap})"
-            )
+    needs_scan = True
+    if (
+        _is_exact_int_seq(rates)
+        and _is_exact_int_seq(spec.completion_bits)
+        and type(cap) is int
+    ):
+        try:
+            cap_by_rate = {rate: completion_capacity(rate, cap) for rate in set(rates)}
+        except GrammarError:
+            pass
+        else:
+            if len(cap_by_rate) == 1:
+                only_cap = next(iter(cap_by_rate.values()))
+                comp = spec.completion_bits
+                needs_scan = bool(comp) and (min(comp) < 0 or max(comp) > only_cap)
+            elif cap_by_rate:
+                needs_scan = any(
+                    not 0 <= comp <= cap_by_rate[rate]
+                    for rate, comp in set(zip(rates, spec.completion_bits))
+                )
+            else:
+                needs_scan = False
+    if needs_scan:
+        for column, (rate, completion) in enumerate(zip(rates, spec.completion_bits)):
+            if not 0 <= completion <= completion_capacity(rate, cap):
+                raise GrammarError(
+                    f"terminal {spec.slot_id!r} column {column}: completion "
+                    f"{completion} exceeds capacity "
+                    f"{completion_capacity(rate, cap)} at rate {rate} (cap {cap})"
+                )
     if not 0 <= spec.released_positions <= geometry.positions:
         raise GrammarError(f"terminal {spec.slot_id!r}: release count out of range")
 
