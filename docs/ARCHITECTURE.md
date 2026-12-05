@@ -12373,7 +12373,7 @@ The arms are `TESSERA_BF16_K1` (`bf16_unquantized`, q256 1024), `TESSERA_E4M3_K1
 All cells require the measured ROCm image manifest, TP1, resident mode, eager execution and `graph_mode` none.
 Cell launch agreement binds credit to observed `world_size` against platform-scoped `tensor_parallel.world_size_receipts`, leaving TP2+ unattested on TP1-only cells; `validate_census_observations` validates complete, consistent rank identities before granting body or draft credit.
 The validator requires each scoped receipt and its cell to declare the same kernel build or both omit it.
-Census plans validate the platform token and omit incompatible decoders and unbacked families; RDNA decoder matching admits one-term dense Triton fallbacks only under census (`include_experimental=True`) and excludes CUDA-only dense and routed launches.
+Census plans validate the platform token and omit incompatible decoders and unbacked families; RDNA decoder matching admits one-term dense Triton fallbacks only under census (`include_experimental=True`) and excludes CUDA-only dense and routed launches (`TESSERA_E4M3_DECODE_ONCE=1` is refused on RDNA, including Triton fallback).
 The census checks the launch against the checkpoint operator for each body and draft target, including rungs without cells.
 Each cell names one RDNA register-direct pair. Eight rows in `contract._SCOPED_EXECUTION_RECEIPTS` bind the pairs to four eager LFM2.5-8B-A1B route censuses; `tests/test_gfx1201_v82_census.py` replays them.
 The live `tessera.numerics_summary.v2` receipt (`e8f364884ec674c3138d7bf201b0dbc9110deeee058663ab6b5efd991a12fd9a`) records 32 passes across 16 cells.

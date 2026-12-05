@@ -1969,6 +1969,7 @@ ts_py_library(
         ":serving/e4m3_prefill",
         ":serving/native_ops",
         ":serving/native_window",
+        ":serving/rdna_target",
         ":serving/residency",
         ":serving/scheme",
         ":serving/sharding",
