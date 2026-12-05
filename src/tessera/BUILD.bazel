@@ -1841,6 +1841,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/scheme",
         ":serving/telemetry",
+        ":vocab_gather",
         ":vocab_geometry",
         ":wire",
     ],
@@ -2918,6 +2919,13 @@ ts_py_library(
         ":alphabet",
         ":manifest",
         ":trellis",
+    ],
+)
+
+ts_py_library(
+    name = "vocab_gather",
+    srcs = [
+        "vocab_gather.py",
     ],
 )
 

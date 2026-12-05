@@ -5,18 +5,13 @@ import torch
 
 from ..compact_prep import _nibble_at, _window_codes, _window_cut_state, gather_packed_fields
 from ..embedding_layout import EmbeddingLayout
+from ..vocab_gather import require_token_ids
 from ..vocab_geometry import embedding_partition, require_untied_embedding
 from .._encode_tables import grid_vector_table
 from ..lane_planes import require_no_post_decode_transforms
 from ..planes import PlaneKind
 from ..wire import scales_from_lut, unpack_fp16
 from .scheme import STRUCTURE_EMBEDDING, parse_compact_blob_for_scheme
-
-
-def require_token_ids(ids, rows):
-    if ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError(f"embedding token IDs require int32 or int64, got {ids.dtype}")
-    torch._assert_async(((ids >= 0) & (ids < rows)).all(), "embedding token ID outside vocabulary")
 
 
 class EmbeddingShard(torch.nn.Module):

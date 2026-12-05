@@ -11418,6 +11418,7 @@ ts_py_library(
         "//src/tessera:unit_artifact.py",
         "//src/tessera:unit_codec.py",
         "//src/tessera:unit_types.py",
+        "//src/tessera:vocab_gather.py",
         "//src/tessera:vocab_geometry.py",
         "//src/tessera:window_cost.py",
         "//src/tessera:window_gemm.py",
