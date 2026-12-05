@@ -878,6 +878,7 @@ ts_py_library(
         ":errors",
         ":kernel_bits",
         ":tensor_storage",
+        ":trellis",
     ],
 )
 
