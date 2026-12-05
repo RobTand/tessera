@@ -606,3 +606,18 @@ def test_the_reach_report_counts_table_entries_not_grid_vectors():
     assert 0.0 < wide.saturated_fraction <= 1.0
     assert wide.saturated == round(wide.saturated_fraction * wide.size)
     assert window_table_reach(pair, 12, sigma=1.0).saturated_fraction == 0.0
+
+
+def test_window_table_cpu_returns_isolated_copy():
+    """Mutating a CPU table from ``window_table(..., device='cpu')`` must not poison the cache."""
+    from tessera.alphabet import E2M1_GRID
+
+    reach_before = window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16)
+    wt = window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16, device="cpu")
+    expected = wt.clone()
+    wt.zero_()
+    assert torch.equal(
+        window_table(E2M1_GRID, 6, sigma=1.0, seed=0, half=16, device="cpu"),
+        expected,
+    )
+    assert window_table_reach(E2M1_GRID, 6, sigma=1.0, seed=0, half=16) == reach_before

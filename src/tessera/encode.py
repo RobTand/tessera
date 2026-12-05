@@ -682,7 +682,7 @@ def window_table(
     if sigma is not None and not sigma > 0:
         raise GrammarError(f"the window source sigma must be positive, got {sigma}")
     table = _window_table_cpu(grid, int(window_bits), sigma, int(seed), int(half))
-    return table.to(device) if device is not None else table.clone()
+    return table.to(device=device, copy=True) if device is not None else table.clone()
 
 
 @dataclass(frozen=True)
