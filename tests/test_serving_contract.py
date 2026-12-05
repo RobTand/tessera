@@ -703,8 +703,8 @@ def test_measured_moe_scopes_are_eager_resident_and_without_expert_parallelism(c
                               cell["runtime"]["image"]), set()).add(cell["regime"])
         assert cell["requires_serve_flags"] == ["TESSERA_SERVE_MODE=resident"]
         assert cell["runtime"]["execution_modes"] == ["eager"]
-    historical_images = {_GLM_X_RUNTIME["image"], NIGHTLY_RUNTIME["image"]}
-    assert sorted(key for key in by_family if key[2] in historical_images) == sorted([
+    measured_images = {_GLM_X_RUNTIME["image"], NIGHTLY_RUNTIME["image"], GFX1201_RUNTIME["image"]}
+    assert sorted(key for key in by_family if key[2] in measured_images) == sorted([
         ("TESSERA_E4M3_K1", (768, 832, 864, 896, 928, 944, 960, 1024, 1088),
          _GLM_X_RUNTIME["image"]),
         ("TESSERA_E4M3_K1", (896, 928, 1024, 1088), NIGHTLY_RUNTIME["image"]),
@@ -952,14 +952,17 @@ def test_no_published_dense_cell_names_a_launch_the_build_cannot_make(contract):
     }
     # Contract v82: the RDNA register-direct dense launches each route emits on gfx1201.
     from tessera.serving import bf16_route, fp8_route
-    made_by_family["TESSERA_E4M3_K1"] |= {fp8_route.DENSE_RDNA_LAUNCH, fp8_route.DENSE_RDNA_T2_LAUNCH}
-    made_by_family["TESSERA_BF16_K1"] |= {bf16_route.DENSE_RDNA_LAUNCH}
+    rdna_dense = {"TESSERA_E4M3_K1": fp8_route.DENSE_RDNA_LAUNCH,
+                  "TESSERA_BF16_K1": bf16_route.DENSE_RDNA_LAUNCH}
     stale = {}
     for cell in contract["lane_eligibility"]["cells"]:
         if cell["structure"] != "dense" or cell["family"] not in made_by_family:
             continue
-        made = ({DENSE_FUSED_MMA_E4M3_T2_LAUNCH} if cell["activation_contract"] == FP8_T2
-                else made_by_family[cell["family"]])
+        two_term = cell["activation_contract"] == FP8_T2
+        if cell["platform"] == "gfx1201":
+            made = {fp8_route.DENSE_RDNA_T2_LAUNCH if two_term else rdna_dense[cell["family"]]}
+        else:
+            made = {DENSE_FUSED_MMA_E4M3_T2_LAUNCH} if two_term else made_by_family[cell["family"]]
         pairs = {(e["symbol"], e["decoder"]) for e in cell["executes"]}
         if pairs - made:
             stale[cell["id"]] = sorted(pairs - made)
