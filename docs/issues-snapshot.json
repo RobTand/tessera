@@ -28565,6 +28565,10 @@
     "state": "CLOSED",
     "title": "[P1] Validate recorded refit-pair proofs before issuing a promotion verdict"
    },
+   "2503": {
+    "state": "OPEN",
+    "title": "[P2+] Qwen4 GDN startup profiling leaves T2 projection input undefined on GB10"
+   },
    "251": {
     "state": "CLOSED",
     "title": "[P1] Propagate KL comparison failures from refit_trailing_serve.sh"
