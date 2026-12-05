@@ -126,7 +126,7 @@ _MAX_TARGETS = 33_333_331
 #: ``sm_121a``); the former ``(16, 4)`` spilled 292 regs per thread at ``LANES=512``
 #: (``319`` STL, ``292`` LDL) and ran ``_fit_lut`` 1.77x slower.
 _TILE_ENV = "TESSERA_LUT_FUSED_TILE"
-_TILE_DEFAULT = (8, 16)
+_TILE_DEFAULT = (16, 4)
 #: Targets per ``_suffix`` and ``_prefix`` program.
 _ELEMENTS = 4096
 
