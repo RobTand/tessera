@@ -1478,6 +1478,7 @@ ts_py_library(
         "//src/tessera:serving/contract",
         "//src/tessera:serving/ext",
         "//src/tessera:serving/scheme",
+        ":glm_nightly_cells",
     ],
 )
 
