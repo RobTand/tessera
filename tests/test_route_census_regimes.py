@@ -630,5 +630,48 @@ def test_eager_census_returns_problems_for_embedding_gather():
         families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=(f"{TESSERA_FP8}:",))
     assert result["records"] == {phase: rows[0] for phase, rows in phases.items()}
     for phase in phases:
-        assert any(problem.startswith(f"{phase}: {module} (symbol, decoder)=")
+        assert any(problem.startswith(f"{phase}: {module} structure='embedding_gather' kind='embedding_gather'")
                    for problem in result["problems"])
+
+
+@pytest.mark.parametrize(("structure", "kind"), [
+    pytest.param("embedding_gather", "dense", id="embedding-declaration"),
+    pytest.param("dense", "embedding_gather", id="embedding-record"),
+])
+def test_eager_census_refuses_dense_launch_with_embedding_structure(structure, kind):
+    from tessera.serving.dispatch_spec import launch_pairs
+    from tessera.serving.scheme import moe_census_symbol_base
+
+    tool = _tool()
+    family, operator = "TESSERA_BF16", "bf16_unquantized"
+    symbol, decoder = "tessera::fused_window_dense", "native_fused_window_dense_bf16"
+    cells = load_serving_contract()["lane_eligibility"]["cells"]
+    image = next(c["runtime"]["image"] for c in cells if c["platform"] == "sm_121"
+                 and c["family"] == PAYLOAD_FAMILY_BY_ROUTE[family] and c["structure"] == "dense"
+                 and any(x["symbol"] == symbol for x in c["executes"]))
+
+    def check(declared_structure, record_kind, *, fallback=False):
+        phases = {phase: [{_MODULE: _record(
+            1 if regime == "decode" else 8, kind=record_kind, policy=f"{family}:resident",
+            symbol=symbol, decoder=decoder, contract=operator)}] for phase, regime in CENSUS_PHASE_REGIMES.items()}
+        return tool.validate_census_observations(
+            phases_by_rank=phases, identities=[{"rank": 0}], refusals_by_rank=[{}],
+            declared={_MODULE: family}, declared_rungs={_MODULE: 1024},
+            module_schemes={_MODULE: {"structure": declared_structure}},
+            phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
+            runtime_image=image, execution_mode="eager", compiled=False, cells=cells,
+            contract_for={family: operator}, expected=lambda route, regime, _: launch_pairs(
+                route, structure="dense", regime=regime, platform="sm_121", include_experimental=True),
+            allow_fallback_decoder=fallback, symbol_for={family: symbol}, symbol_base=moe_census_symbol_base,
+            families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=(f"{family}:",))
+
+    control = check("dense", "dense")
+    assert (control["problems"], control["cell_launch_agreement"]["agrees"]) == ([], True)
+    result = check(structure, kind, fallback=True)
+    agreement = result["cell_launch_agreement"]
+    problems, agrees = result["problems"], agreement["agrees"]
+    assert problems and agrees is not True, (problems, agrees)
+    for phase in CENSUS_PHASE_REGIMES:
+        assert any(p.startswith(f"{phase}: {_MODULE} structure={structure!r} kind={kind!r}") for p in problems)
+    assert all(p["covered_by_cell"] == 0 for block in agreement["structures"].values()
+               for p in block["phases"].values())

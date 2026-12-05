@@ -1388,8 +1388,9 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     graph-only run keeps concrete shapes and states capture time only.
     """
     from tessera.metadata import module_activation_contract
-    from tessera.serving.dispatch_spec import STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, launch_pairs
-    from tessera.serving.census import join_rank_histograms, lane_engagement, phase_histogram, routed_group_problems
+    from tessera.serving.dispatch_spec import STRUCTURE_DENSE, STRUCTURES, launch_pairs
+    from tessera.serving.census import (
+        STRUCTURE_BY_RECORD_KIND, join_rank_histograms, lane_engagement, phase_histogram, routed_group_problems)
     from tessera.serving.scheme import eager_regime_problem
 
     phase_regimes = phase_plan["phase_regimes"]
@@ -1410,6 +1411,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     histogram_by_rank = []
     record_owner_by_rank = []
     tessera_by_rank = []
+    invalid_structures = set()
     trace = torch_trace_active(compiled=compiled, compilation_config=compilation_config)
     for rank in range(world_size):
         tag = "" if world_size == 1 else f"rank {rank} "
@@ -1429,13 +1431,21 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
             rank_owner[phase] = owner
             problems.extend(f"{tag}{phase}: {m}" for m in join_problems)
             for name, r in tess.items():
-                family = declared.get(owner.get(name, name))
+                target = owner.get(name, name)
+                scheme = (module_schemes or {}).get(target)
+                kind = r.get("kind")
+                observed = STRUCTURE_BY_RECORD_KIND.get(str(kind))
+                structure = scheme.get("structure", STRUCTURE_DENSE) if scheme is not None else observed
+                if structure not in STRUCTURES or observed != structure:
+                    problems.append(f"{tag}{phase}: {name} structure={structure!r} kind={kind!r} "
+                                    "must identify the same supported projection")
+                    invalid_structures.add((rank, phase, name))
+                    continue
+                family = declared.get(target)
                 if family is None:
                     problems.append(
                         f"{tag}{phase}: {name} took a Tessera route but the checkpoint declares none for it")
                     continue
-                target = owner.get(name, name)
-                scheme = (module_schemes or {}).get(target)
                 operator = module_activation_contract(family, scheme, target) if scheme else contract_for[family]
                 problems.extend(f"{tag}{phase}: {name} {p}" for p in routed_group_problems(r, scheme, world_size))
                 if r["state"] != "served":
@@ -1450,9 +1460,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # (``fp8_gemv.census_expected`` owns the sets), and a half-wise
                 # comparison would read either half as a refusal on every module
                 # that legitimately took the other launch.
-                want = expected(family, phase_regimes[phase], r.get("kind"))
-                structure = scheme.get("structure", STRUCTURE_DENSE) if scheme else None
-                if not trace and structure in (STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE):
+                want = expected(family, phase_regimes[phase], kind)
+                if not trace and scheme:
                     want = want & launch_pairs(
                         family, structure=structure, regime=phase_regimes[phase],
                         mode=mode, platform=platform, activation_contract=operator, include_experimental=True)
@@ -1460,8 +1469,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 # (``...modular_kernel:TRITON``), which no expectation of ours may
                 # pin; the entry point is what this compares and the histogram
                 # above keeps every exact string, backend and all.
-                got_symbol = (symbol_base(r["symbol"])
-                              if r.get("kind") == "moe" else r["symbol"])
+                got_symbol = symbol_base(r["symbol"]) if kind == "moe" else r["symbol"]
                 if ((got_symbol, r.get("decoder")) not in want
                         and not (allow_fallback_decoder and r["symbol"] == symbol_for[family])):
                     problems.append(
@@ -1511,7 +1519,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     record_owner_world = {
         phase: {_qualified(rank, n): owner
                 for rank, by_phase in enumerate(record_owner_by_rank)
-                for n, owner in by_phase[phase].items()}
+                for n, owner in by_phase[phase].items() if (rank, phase, n) not in invalid_structures}
         for phase in phases_by_rank}
     if compiled and not trace:
         problems.append(
@@ -1557,6 +1565,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         declared_rungs=declared_rungs, record_owners=record_owner_world,
         families_by_route=families_by_route,
         runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build)
+    if invalid_structures:
+        agreement["agrees"] = False
     problems.extend(agreement_problems)
     draft_receipt = None
     if draft is not None:
