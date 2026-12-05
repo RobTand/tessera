@@ -1724,7 +1724,8 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     if native_library is None:
         raise ValueError("native WINDOW residency requires its selected library")
     from tessera.resident_pricing import lut_stack_resident_bytes
-    from tessera.routed_fused import library_mma8, routed_table_plan
+    from tessera.routed_fused import library_mma8
+    from tessera.table_plan import routed_table_plan
     from tessera.window_geometry import TILE_ROWS
 
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
@@ -1866,7 +1867,7 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     T1 also retains three FP32 ratios per expert and two static input scales per stack.
     """
     from tessera.resident_pricing import held_table_bytes
-    from tessera.routed_fused import routed_table_plan
+    from tessera.table_plan import routed_table_plan
 
     layouts = list(layouts)
     units_total, parts, refused, fused_total = 0, set(), False, 0
