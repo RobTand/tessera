@@ -3598,7 +3598,227 @@ struct TermInputs {
 }  // namespace fp4
 #endif  // TESSERA_ROUTED_FUSED_FP4
 
+// ============================================================================
+// THE VOCABULARY GATHER (tessera#2434)
+// ============================================================================
+//
+// BF16 rows ``ids`` of one dense role, read from the planes its dense launch
+// reads, so a tied vocabulary keeps one allocation.  Thread (token, j) decodes
+// one weight: the column map is the dense launch's (``col_map``, ``col_map4``)
+// at a runtime rate, and the window state is the last 14 bits of the column's
+// stream ending after the row (the E2M1 family: the tuple), preceded by the
+// previous tile's last word, the cut's start state, or zero.  The value is the
+// table entry times the row scale (E2M1: e2m1 x (ue4m3 x global)), rounded once
+// to BF16.  An ID outside [0, N) writes a zero row and reads no plane; a run
+// pair or column rank that would address outside the role writes zeros, so the
+// launch never traps.  The descriptor bytes are a block permutation by
+// construction (``block_desc``, ``chunk_desc``).  One launch, no host synchronisation, graph-capturable.
+#if TESSERA_ROUTED_FUSED_FP4
+constexpr int GATHER_BK = fp4::BK, GATHER_DESC = fp4::DESC_WORDS;
+#else
+constexpr int GATHER_BK = BK, GATHER_DESC = BDESC_INTS;
+#endif
+constexpr int GATHER_THREADS = 256;
+
+struct GatherParams {
+    const void* ids;
+    uint16_t* out;                  // bf16 [tokens, K]
+    int64_t tokens, words;          // words: the role's int32 word count
+    int N, K, tile_words;
+    bool ids64;
+    const int32_t *w, *init, *has_init, *runs, *desc;
+    const void* table;              // the dense launch's table; E2M1: the code bytes
+    const float* scale;             // fp32 [N] row scale; E2M1: the fp32 [1] weight global
+    const uint8_t *plane, *lut;     // E2M1 only
+};
+
+struct GatherMap { int rate, p, col; int64_t cw0; };
+
+__device__ __forceinline__ bool gather_map(const GatherParams& g, int j, GatherMap& c) {
+    const int4 a = *reinterpret_cast<const int4*>(g.runs), b = *reinterpret_cast<const int4*>(g.runs + 4);
+    const int r_lo = a.x, n_lo = a.z, r_hi = b.x, n_hi = b.z, w_hi = b.w;
+    if (r_lo < RATE_MIN || r_lo + (n_hi > 0) > RATE_MAX || n_lo < 0 || n_hi < 0 || n_lo + n_hi != g.K
+        || 16 * (int64_t(n_lo) * r_lo + int64_t(n_hi) * r_hi) != g.tile_words
+        || (n_hi > 0 && (r_hi != r_lo + 1 || w_hi != 16 * int64_t(n_lo) * r_lo))) return false;
+    const int kc = j / GATHER_BK, m = j % GATHER_BK;
+    bool lo = true;
+    int rank = j;
+    c.col = j;
+    if (n_hi > 0) {
+        const int32_t* d = g.desc + int64_t(kc) * GATHER_DESC;
+#if TESSERA_ROUTED_FUSED_FP4
+        const uint32_t m0 = (uint32_t)d[0], word = m < 32 ? m0 : (uint32_t)d[1];
+        const int hi_in = __popc(word & ((1u << (m & 31)) - 1u)) + (m < 32 ? 0 : __popc(m0));
+        lo = !((word >> (m & 31)) & 1u);
+        rank = lo ? d[2] + (m - hi_in) : kc * GATHER_BK - d[2] + hi_in;
+#else
+        const int cib = (d[m >> 2] >> (8 * (m & 3))) & 0xFF;
+        if (cib >= GATHER_BK) return false;
+        c.col = kc * GATHER_BK + cib;
+        lo = m < d[9];
+        rank = lo ? d[8] + m : kc * GATHER_BK - d[8] + (m - d[9]);
+#endif
+    }
+    if (rank < 0 || rank >= (lo ? n_lo : n_hi)) return false;
+    c.rate = lo ? r_lo : r_hi;
+    c.p = lo ? rank : n_lo + rank;
+    c.cw0 = lo ? int64_t(rank) * 16 * r_lo : w_hi + int64_t(rank) * 16 * r_hi;
+    return true;
+}
+
+// The window state of step ``s`` (a row; E2M1: a tuple) in the mapped column.
+__device__ __forceinline__ bool gather_state(const GatherParams& g, const GatherMap& c, int s, uint32_t& state) {
+    const int tile = s / TILE_ROWS, t = s % TILE_ROWS;
+    if (c.cw0 + 16 * c.rate > g.tile_words || int64_t(tile + 1) * g.tile_words > g.words) return false;
+    const int32_t* col = g.w + int64_t(tile) * g.tile_words + c.cw0;
+    const int e = (t + 1) * c.rate, wb = (e - 1) >> 5;
+    const uint32_t before = wb > 0 ? (uint32_t)col[wb - 1]
+                          : tile > 0 ? (uint32_t)col[16 * c.rate - 1 - g.tile_words]
+                          : g.has_init[0] ? (uint32_t)g.init[c.p] : 0u;
+    state = uint32_t(((uint64_t(before) << 32) | (uint32_t)col[wb]) >> (32 * (wb + 1) - e)) & (TABLE_ENTRIES - 1);
+    return true;
+}
+
+__device__ __forceinline__ float gather_e4m3(uint32_t byte) {
+    return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t)byte, __NV_E4M3)));
+}
+
+// Weight (n, column c.col) as BF16 bits, or false when the planes cannot hold it.
+__device__ __forceinline__ bool gather_weight(const GatherParams& g, int n, int j, int& col, uint16_t& bits) {
+    GatherMap c;
+    uint32_t state;
+#if TESSERA_ROUTED_FUSED_FP4
+    if (!gather_map(g, j, c) || !gather_state(g, c, n >> 1, state)) return false;
+    const uint32_t code = static_cast<const uint8_t*>(g.table)[state];
+    const uint32_t nib = (n & 1) ? code & 15u : code >> 4, e = (nib >> 1) & 3u, mant = nib & 1u;
+    const float mag = e ? __uint_as_float(((e + 126u) << 23) | (mant << 22)) : 0.5f * float(mant);
+    const uint32_t sb = g.plane[int64_t(c.col >> 4) * (g.N >> 1) + (n >> 1)];
+    const float value = (nib & 8u) ? -mag : mag;
+    const float scale = __fmul_rn(gather_e4m3(g.lut[(n & 1) ? sb & 15u : sb >> 4]), g.scale[0]);
+#else
+    if (!gather_map(g, j, c) || !gather_state(g, c, n, state)) return false;
+    float value;
+    if constexpr (FAMILY_MMA8) value = gather_e4m3(static_cast<const uint8_t*>(g.table)[state]);
+    else if constexpr (FAMILY_FP8) value = __half2float(__ushort_as_half(static_cast<const uint16_t*>(g.table)[state]));
+    else value = bf16_bits_to_f32(static_cast<const uint16_t*>(g.table)[state]);
+    const float scale = g.scale[n];
+#endif
+    col = c.col;
+    bits = bf16_bits_rn(__fmul_rn(value, scale));
+    return true;
+}
+
+__global__ void __launch_bounds__(GATHER_THREADS) dense_gather_kernel(const GatherParams g) {
+    const uint64_t items = uint64_t(g.tokens) * unsigned(g.K);
+    for (uint64_t item = uint64_t(blockIdx.x) * GATHER_THREADS + threadIdx.x; item < items;
+         item += uint64_t(gridDim.x) * GATHER_THREADS) {
+        const int64_t token = int64_t(item / unsigned(g.K));
+        const int j = int(item % unsigned(g.K));
+        const int64_t id = g.ids64 ? static_cast<const int64_t*>(g.ids)[token] : static_cast<const int32_t*>(g.ids)[token];
+        int col = j;
+        uint16_t bits = 0;
+        if (id >= 0 && id < g.N && !gather_weight(g, int(id), j, col, bits)) col = j, bits = 0;
+        g.out[token * g.K + col] = bits;
+    }
+}
+
+// The host half: every ID, output and plane the kernel reads or writes by raw
+// pointer, refused by name before any launch (also at zero tokens).
+GatherParams gather_params(const torch::Tensor& ids, const torch::Tensor& out, const torch::Tensor& words,
+                           const torch::Tensor& init, const torch::Tensor& has_init, const torch::Tensor& runs,
+                           const torch::Tensor& desc, int64_t N, int64_t tile_words, int64_t steps) {
+    TORCH_CHECK(ids.is_cuda() && ids.dim() == 1 && ids.is_contiguous()
+                && (ids.scalar_type() == torch::kInt32 || ids.scalar_type() == torch::kInt64),
+                "gather ids must be contiguous int32 or int64 [tokens] on a CUDA device");
+    const int64_t K = init.dim() == 2 ? init.size(1) : 0;
+    TORCH_CHECK(N > 0 && N <= CLAIM_MAX && K > 0 && K <= CLAIM_MAX && K % GATHER_BK == 0,
+                "gather needs positive int32 rows and columns in whole ", GATHER_BK, "-column chunks");
+    TORCH_CHECK(out.scalar_type() == torch::kBFloat16 && out.is_contiguous() && out.dim() == 2
+                && out.size(0) == ids.size(0) && out.size(1) == K, "gather out must be contiguous bf16 [tokens, K]");
+    TORCH_CHECK(words.dim() == 2 && words.size(0) == 1 && words.scalar_type() == torch::kInt32 && words.is_contiguous()
+                && tile_words > 0 && tile_words <= CLAIM_MAX && words.size(1) >= ceil_blocks(steps, TILE_ROWS) * tile_words,
+                "gather words must be contiguous int32 [1, W] holding every ", TILE_ROWS, "-step tile");
+    TORCH_CHECK(init.size(0) == 1 && init.scalar_type() == torch::kInt32 && init.is_contiguous(),
+                "gather init must be contiguous int32 [1, K]");
+    TORCH_CHECK(has_init.numel() == 1 && has_init.scalar_type() == torch::kInt32 && has_init.is_contiguous(),
+                "gather has_init must be int32 [1]");
+    TORCH_CHECK(runs.dim() == 2 && runs.size(0) == 1 && runs.size(1) == 8 && runs.scalar_type() == torch::kInt32
+                && runs.is_contiguous(), "gather runs must be int32 [1, 8]");
+    check_alignment(runs, 16, "runs");
+    TORCH_CHECK(desc.dim() == 3 && desc.size(0) == 1 && desc.size(1) == K / GATHER_BK && desc.size(2) == GATHER_DESC
+                && desc.scalar_type() == torch::kInt32 && desc.is_contiguous(),
+                "gather desc must be int32 [1, K / ", GATHER_BK, ", ", GATHER_DESC, "]");
+    TORCH_CHECK(ids.size(0) <= std::numeric_limits<int64_t>::max() / K, "gather output must fit int64");
+    GatherParams g{};
+    g.ids = ids.data_ptr();
+    g.out = reinterpret_cast<uint16_t*>(out.data_ptr());
+    g.tokens = ids.size(0);
+    g.words = words.numel();
+    g.N = (int)N;
+    g.K = (int)K;
+    g.tile_words = (int)tile_words;
+    g.ids64 = ids.scalar_type() == torch::kInt64;
+    g.w = i32_ptr(words);
+    g.init = i32_ptr(init);
+    g.has_init = i32_ptr(has_init);
+    g.runs = i32_ptr(runs);
+    g.desc = i32_ptr(desc);
+    return g;
+}
+
+void gather_launch(const GatherParams& g, const torch::Tensor& out) {
+    if (!g.tokens) return;
+    const c10::cuda::CUDAGuard guard(out.device());
+    const int64_t blocks = std::min<int64_t>(ceil_blocks(g.tokens * g.K, GATHER_THREADS), CLAIM_MAX);
+    dense_gather_kernel<<<(unsigned)blocks, GATHER_THREADS, 0, at::cuda::getCurrentCUDAStream()>>>(g);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
+
+#if TESSERA_ROUTED_FUSED_FP4
+// BF16 rows ``ids`` of one dense E2M1 role (``dense_forward_fp4``'s planes) and its weight global.
+void dense_gather_fp4(torch::Tensor ids, torch::Tensor out, torch::Tensor words, torch::Tensor codes,
+                      torch::Tensor init, torch::Tensor has_init, torch::Tensor plane, torch::Tensor lut,
+                      torch::Tensor weight_global, torch::Tensor runs, torch::Tensor desc,
+                      int64_t N, int64_t tile_words) {
+    GatherParams g = gather_params(ids, out, words, init, has_init, runs, desc, N, tile_words, N / 2);
+    TORCH_CHECK(N % 2 == 0, "gather rows must hold whole E2M1 tuples");
+    TORCH_CHECK(codes.dim() == 2 && codes.size(0) == 1 && codes.size(1) == fp4::TABLE_BYTES
+                && codes.scalar_type() == torch::kUInt8 && codes.is_contiguous(), "gather codes must be uint8 [1, 16384]");
+    TORCH_CHECK(plane.dim() == 2 && plane.size(0) == 1 && plane.scalar_type() == torch::kUInt8 && plane.is_contiguous()
+                && plane.size(1) >= N * (g.K / 16) / 2, "gather plane must be contiguous uint8 [1, S], S >= N * K / 32");
+    TORCH_CHECK(lut.numel() == 16 && lut.scalar_type() == torch::kUInt8 && lut.is_contiguous(), "gather lut must be uint8 [1, 16]");
+    TORCH_CHECK(weight_global.numel() == 1 && weight_global.scalar_type() == torch::kFloat32
+                && weight_global.is_contiguous(), "gather weight_global must be fp32 [1]");
+    check_buffers(ids.device(), {{"out", out}},
+                  {{"ids", ids}, {"words", words}, {"codes", codes}, {"init", init}, {"has_init", has_init},
+                   {"plane", plane}, {"lut", lut}, {"weight_global", weight_global}, {"runs", runs}, {"desc", desc}});
+    g.table = codes.data_ptr();
+    g.plane = plane.data_ptr<uint8_t>();
+    g.lut = lut.data_ptr<uint8_t>();
+    g.scale = f32_ptr(weight_global);
+    gather_launch(g, out);
+}
+#else
+// BF16 rows ``ids`` of one dense role (``dense_forward``'s planes): table entry times row scale.
+void dense_gather(torch::Tensor ids, torch::Tensor out, torch::Tensor words, torch::Tensor table,
+                  torch::Tensor init, torch::Tensor has_init, torch::Tensor wscale, torch::Tensor runs,
+                  torch::Tensor bdesc, int64_t N, int64_t tile_words) {
+    GatherParams g = gather_params(ids, out, words, init, has_init, runs, bdesc, N, tile_words, N);
+    TORCH_CHECK(table.dim() == 2 && table.size(0) == 1 && table.size(1) == TABLE_ENTRIES
+                && table.scalar_type() == TABLE_DTYPE && table.is_contiguous(),
+                "gather table must be ", TABLE_DTYPE_NAME, " [1, ", TABLE_ENTRIES, "]");
+    TORCH_CHECK(wscale.numel() == N && wscale.scalar_type() == torch::kFloat32 && wscale.is_contiguous(),
+                "gather wscale must be contiguous fp32 [1, N]");
+    check_buffers(ids.device(), {{"out", out}},
+                  {{"ids", ids}, {"words", words}, {"table", table}, {"init", init}, {"has_init", has_init},
+                   {"wscale", wscale}, {"runs", runs}, {"bdesc", bdesc}});
+    g.table = table.data_ptr();
+    g.scale = f32_ptr(wscale);
+    gather_launch(g, out);
+}
+#endif
 
 #if !TESSERA_ROUTED_FUSED_FP4
 // One launch of the persistent kernel.  ``mode``: 0 gate/up + SwiGLU (out is
@@ -4330,6 +4550,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !TESSERA_ROUTED_FUSED_FP4
     m.def("routed_fused_forward", &routed_fused_forward);
     m.def("dense_forward", &dense_forward);
+    m.def("dense_gather", &dense_gather);
     m.def("dense_sb_group_size", [](int rows, int logical_rows, int row_bytes, int64_t weight_bytes, int l2_bytes) {
         TORCH_CHECK(rows >= 0 && logical_rows > 0 && row_bytes > 0 && weight_bytes >= 0, "invalid dense schedule dimensions");
         return dense_sb_group_size(rows, logical_rows, row_bytes, weight_bytes, l2_bytes);
@@ -4390,6 +4611,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("routed_fused_forward_fp4", &routed_fused_forward_fp4<>);
     m.def("routed_fused_forward_fp4_t2", &routed_fused_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
     m.def("dense_forward_fp4", &dense_forward_fp4<>);
+    m.def("dense_gather_fp4", &dense_gather_fp4);
     m.def("dense_forward_fp4_t2", &dense_forward_fp4<torch::Tensor, std::optional<torch::Tensor>>);
     m.attr("BM") = BM;
     m.attr("BN") = fp4::BN;
