@@ -793,9 +793,8 @@ def test_grid_cache_safety_semantics_fake_tensor_and_live_channel_reach(monkeypa
     assert meta_tbl.device.type == "meta"
     assert meta_tbl.shape == (E2M1_GRID.size, 1)
 
-    # In-memory grids with negative ranks, surrogate names, or huge ints bypass digest caching safely.
     neg_keys_grid = PayloadGrid("neg-keys", (0.0, 1.0, 2.0, 3.0), keys=((-1,), (0,), (1,), (2,)))
-    surrogate_grid = PayloadGrid("\ud800", (0.0, 1.0, 2.0, 3.0))
+    surrogate_grid = PayloadGrid(chr(0xD800), (0.0, 1.0, 2.0, 3.0))
     huge_int_grid = PayloadGrid("huge-int", (0.0, 1.0, 2.0, 10**400))
     assert grid_cache_key(huge_int_grid) is None
     huge_meta = grid_vector_table(huge_int_grid, device="meta")
