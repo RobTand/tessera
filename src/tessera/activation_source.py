@@ -631,6 +631,53 @@ class ActivationSource:
                 f"weights-only would raise nothing and quietly price a different "
                 f"artifact, so the export refuses instead"
             )
+        H, ldl, block = self._unit_metric(
+            key, in_features, device, rotation, with_diagonals, weight
+        )
+        kwargs: dict = {"refit_reach_floor": bool(self.refit_reach_floor)}
+        if ldl is not None:
+            kwargs["ldl"] = ldl
+            kwargs["ldl_block"] = block
+        objective = self.objective_for(scale_plane)
+        if objective == "hessian":
+            kwargs["refit_metric"] = H
+        elif objective != "plain":
+            alpha = float(objective.removeprefix("h^"))
+            h = H.diagonal()
+            kwargs["refit_metric"] = (h / h.mean()).pow(alpha)
+        trailing = self.trailing_objective_for(scale_plane)
+        # ``encode_unit`` has no sentinel for "the trailing leg is plain":
+        # ``refit_metric_trailing=None`` there means *inherit the base leg*,
+        # so a plain trailing objective over a weighted base leg cannot be
+        # expressed -- the encode would weight the last pass exactly like the
+        # inner ones while the config recorded ``"plain"``.  That is the
+        # config-lying-about-the-bytes failure #103 exists to prevent, and
+        # ``encode_unit``'s own contract says refuse rather than ignore.  A
+        # plain trailing leg over a plain base leg is the same encode by both
+        # readings and is legal -- which is the S6B row of
+        # ``DEFAULT_REFIT_OBJECTIVE``.
+        if trailing == "plain" and objective != "plain":
+            raise GrammarError(
+                f"refit_objective_trailing='plain' on the "
+                f"{_PLANE_NAMES.get(scale_plane, scale_plane)} plane, whose "
+                f"base objective is {objective!r}: the encoder has no way to "
+                "un-weight one leg -- an unset trailing metric there means "
+                "'use the base leg's', so the bytes would carry "
+                f"{objective!r} on every pass while the config recorded "
+                "'plain'. Set the base leg to 'plain' too, or name the "
+                "trailing weight you want.")
+        if trailing == "hessian":
+            kwargs["refit_metric_trailing"] = H
+        elif trailing is not None and trailing != "plain":
+            alpha = float(trailing.removeprefix("h^"))
+            h = H.diagonal()
+            kwargs["refit_metric_trailing"] = (h / h.mean()).pow(alpha)
+        kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
+        return kwargs
+
+    def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
+                     weight) -> tuple:
+        """``(H, ldl, block)`` for ``key`` in the encoder's working basis."""
         seal = self._seal()
         from .hessian_capture import REFERENCE_OWNER_TYPES
 
@@ -674,50 +721,14 @@ class ActivationSource:
             H = transport_metric(
                 H, rotation, rotation_block_for(rotation, in_features), fitted
             )
-        kwargs: dict = {"refit_reach_floor": bool(self.refit_reach_floor)}
+        ldl = block = None
         if self.ldlq_sigma is not None:
             from .compensate import block_ldl, regularize_hessian
 
             H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma))
             block = self.block_for(H_reg)
-            kwargs["ldl"] = block_ldl(H_reg, block)
-            kwargs["ldl_block"] = block
-        objective = self.objective_for(scale_plane)
-        if objective == "hessian":
-            kwargs["refit_metric"] = H
-        elif objective != "plain":
-            alpha = float(objective.removeprefix("h^"))
-            h = H.diagonal()
-            kwargs["refit_metric"] = (h / h.mean()).pow(alpha)
-        trailing = self.trailing_objective_for(scale_plane)
-        # ``encode_unit`` has no sentinel for "the trailing leg is plain":
-        # ``refit_metric_trailing=None`` there means *inherit the base leg*,
-        # so a plain trailing objective over a weighted base leg cannot be
-        # expressed -- the encode would weight the last pass exactly like the
-        # inner ones while the config recorded ``"plain"``.  That is the
-        # config-lying-about-the-bytes failure #103 exists to prevent, and
-        # ``encode_unit``'s own contract says refuse rather than ignore.  A
-        # plain trailing leg over a plain base leg is the same encode by both
-        # readings and is legal -- which is the S6B row of
-        # ``DEFAULT_REFIT_OBJECTIVE``.
-        if trailing == "plain" and objective != "plain":
-            raise GrammarError(
-                f"refit_objective_trailing='plain' on the "
-                f"{_PLANE_NAMES.get(scale_plane, scale_plane)} plane, whose "
-                f"base objective is {objective!r}: the encoder has no way to "
-                "un-weight one leg -- an unset trailing metric there means "
-                "'use the base leg's', so the bytes would carry "
-                f"{objective!r} on every pass while the config recorded "
-                "'plain'. Set the base leg to 'plain' too, or name the "
-                "trailing weight you want.")
-        if trailing == "hessian":
-            kwargs["refit_metric_trailing"] = H
-        elif trailing is not None and trailing != "plain":
-            alpha = float(trailing.removeprefix("h^"))
-            h = H.diagonal()
-            kwargs["refit_metric_trailing"] = (h / h.mean()).pow(alpha)
-        kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
-        return kwargs
+            ldl = block_ldl(H_reg, block)
+        return H, ldl, block
 
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,
