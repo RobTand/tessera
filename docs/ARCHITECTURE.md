@@ -12936,6 +12936,7 @@ They prepare it with `prepare_window_compact` or `prepare_window_lut_compact` on
 `MetalPlanes.words` is `Repacked.words` byte for byte. The scales, the permutation, the run table and the incoming window state are those preparers' fields.
 A wire is served only if its `(grid, body, span, plane, window_bits)` is in a `tessera_wire` format of the serving contract (`served_metal_formats`), and its post-decode transforms are refused by `lane_planes.require_no_post_decode_transforms`.
 The default rate bound is the contract's `max_rate` for the family; a routed stack uses `WINDOW_GEMM_RATE_MAX`.
+`validate_metal_planes` also ties `code_arity` and `run_tables` to the family's contract entry, and `validate_metal_routed_stack` enforces `WINDOW_GEMM_RATE_MAX`.
 
 Each distinct decode table is held once, in `MetalTableBank`, under `unit_codec.served_table_sha256`.
 The row is `served_table_row` unchanged: `uint8` for E2M1x2 and E4M3, `int16` bf16 bits for BF16. It is read-only and 16-byte aligned.
