@@ -12289,11 +12289,14 @@ it meant, and nothing here is a second serving code path.
   AMD lane is Tessera-16 WnA16 only, and **the document is what says so**, not
   this module.
 
-On HIP torch writes the hipified `.hip` beside the `.cu` it was handed, inside
-the checkout. Both loaders pass `keep_intermediates=False` so torch removes it
-after the build, and `.gitignore` carries
-`src/tessera/serving/csrc/*.hip` for the build that died before the cleanup
-ran. It is a build intermediate and never a tree artifact.
+On HIP torch writes the hipified `.hip` beside the `.cu` it was handed. The
+window GEMV loader therefore hands it a byte copy of `window_gemv.cu` in the
+build directory, as the RDNA loaders do (§5.3.2), so a read-only checkout
+builds and a warm build keeps its intermediates
+([issue 2544](https://github.com/RobTand/tessera/issues/2544)). A CUDA build
+reads the checkout's file, because nothing is generated there. `.gitignore`
+carries `src/tessera/serving/csrc/*.hip` for any loader that builds in place.
+It is a build intermediate and never a tree artifact.
 
 The HIP window GEMV sizes both shared input buffers from the widest item
 in the prepared table (`x_tile_cols`). For a unit planned at `M >= 5` with a

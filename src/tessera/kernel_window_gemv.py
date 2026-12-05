@@ -74,6 +74,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import os
+from pathlib import Path
 
 import torch
 
@@ -388,19 +389,19 @@ def _ext():
     verbose = bool(os.environ.get("TESSERA_WINDOW_GEMV_VERBOSE"))
     try:
         with serving_ext.jit_build_directory(build) as build:
+            source = WINDOW_GEMV_SOURCE  # the same file, by the check above; the roster test reads this line
+            if backend == "hip":
+                # Hipify writes the .hip beside its input. Build a private copy, so a read-only
+                # checkout stays untouched and a warm build keeps its intermediates (#2544).
+                data, source = Path(source).read_bytes(), Path(build) / Path(source).name
+                if not source.exists() or source.read_bytes() != data:
+                    source.write_bytes(data)
             module = load(
                 name="tessera_window_gemv",  # literal: the contract reader reads it statically
-                sources=[WINDOW_GEMV_SOURCE],  # the same file, by the check above; the roster test reads this line
+                sources=[str(source)],
                 build_directory=build,
                 extra_cuda_cflags=_window_gemv_cflags(backend, token, pf, verbose),
                 verbose=verbose,
-                # On HIP torch hipifies the source before compiling it and writes
-                # the .hip beside the .cu; asking it not to keep the intermediate
-                # removes that file from the checkout after the build.  (The
-                # .gitignore entry is the belt: a build killed mid-flight leaves
-                # one behind.)  Nothing is generated on the CUDA path, where the
-                # flag would be a no-op.
-                **({"keep_intermediates": False} if backend == "hip" else {}),
             )
     except Exception as exc:
         probed = _probed_or_none(probed_platform_token)

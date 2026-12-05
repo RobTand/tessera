@@ -450,6 +450,19 @@ def test_m2_is_not_routed_to_the_mt4_build():
         _m_tile(9)
 
 
+def _refused_budget(kg, dtype):
+    """This device's per-block shared memory when a ``dtype`` table at ``L`` cannot fit it.
+
+    That is the fp32 table on a 64 KiB part (#2544): the build serves L=14 only,
+    and the table alone fills the block at every M tile, so ``prepare_value_unit``
+    refuses it by name.  Where no budget binds (every CUDA part), this is None.
+    """
+    budget = kg.device_shared_mem_per_block()
+    if budget is not None and kg.plan_smem_bytes(1, table_dtype=dtype, window_bits=L, item_cols=1) > budget:
+        return budget
+    return None
+
+
 @cuda
 def test_prepare_value_unit_aligns_a_contiguous_table_view():
     kg = _kg()
@@ -458,6 +471,10 @@ def test_prepare_value_unit_aligns_a_contiguous_table_view():
     for dtype in (torch.bfloat16, torch.float32):
         values = torch.arange((1 << L) + 1, device=body.device).to(dtype)[1:]
         assert values.is_contiguous() and values.data_ptr() % 16 == values.element_size()
+        if budget := _refused_budget(kg, dtype):
+            with pytest.raises(GrammarError, match=f"grants {budget} B per block"):
+                kg.prepare_value_unit(body, (2, 2), L, values, table_dtype=dtype)
+            continue
         unit = kg.prepare_value_unit(body, (2, 2), L, values, table_dtype=dtype)
         assert unit.table.data_ptr() % 16 == 0, "prepared table must be 16-byte aligned"
         torch.testing.assert_close(unit.table, values, rtol=0, atol=0)
@@ -478,6 +495,10 @@ def test_native_gemv_refuses_invalid_storage(field, dtype, alignment):
     kg = _kg()
     body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
     values = torch.ones(1 << L, dtype=dtype, device=body.device)
+    if budget := _refused_budget(kg, dtype):
+        with pytest.raises(GrammarError, match=f"grants {budget} B per block"):
+            kg.prepare_value_unit(body, (4, 4), L, values, table_dtype=dtype)
+        return
     unit = kg.prepare_value_unit(body, (4, 4), L, values, table_dtype=dtype)
     x = torch.ones_like(body, dtype=torch.bfloat16)
     out = torch.zeros(1, 1, device=body.device)

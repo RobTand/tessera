@@ -25519,6 +25519,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:arithmetic_models",
+        "//src/tessera:kernel_roster",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:load_built",
         "//src/tessera:native_identity",
