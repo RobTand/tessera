@@ -3875,7 +3875,12 @@ accepted-here/refused-there sidecar disagreement is gone). Plans may declare
 `"schema": "tessera.serving_plan.v1"` at the top level. The validator
 accepts omission and rejects all other values, including `null`. The
 exporter records the declaration as `plan_schema` beside the published
-plan. The `producer_annotations` object replaces the `prismaquant_*`
+plan. For an explicit plan, the part manifest and sealed options must carry the same
+`plan_sha256` string of 64 lowercase hexadecimal digits or both omit the field.
+Legacy explicit-plan parts can declare `tessera.serving_plan.v1` in the manifest
+when the sealed options omit `plan_schema`. Without a plan, `plan_sha256` and
+`plan_schema` must be absent or `null` in both records.
+The `producer_annotations` object replaces the `prismaquant_*`
 annotation names. The exporter copies the object without reading it.
 The exporter derives its code root instead of counting parents (installed-wheel
 `export_identity` digests the package) and stamps the install's
