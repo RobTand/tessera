@@ -1,0 +1,228 @@
+"""One disk-backed unit is read and factored once for all the planes it is priced at.
+
+A campaign calls ``ActivationSource.for_unit`` for one unit at every format it
+prices, back to back.  ``(H, ldl, ldl_block)`` depend on the unit, its width,
+the device and the rotation -- never on the plane, the grid or the rate -- so
+a reference owner's unit is read, authenticated and factored once and held in
+one slot.  Every test here counts the owner's reads, because a test that never
+reaches a held unit says nothing about one.
+"""
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from tessera import compensate
+from tessera.activation_source import ActivationSource
+from tessera.errors import GrammarError
+from tessera.hessian_capture import ReferenceHessians
+from tessera.manifest import RotationState, ScalePlaneKind
+from reuse_authority_fixture import CANONICAL_CAPTURE
+from hessian_reference_support import build_reference
+
+PLANES = (ScalePlaneKind.LUT, ScalePlaneKind.CHANNEL, ScalePlaneKind.S6B)
+
+
+def _spd(seed):
+    """A dense SPD 4x4: its LDL factor is not the identity at any block."""
+    A = torch.randn(4, 4, generator=torch.Generator().manual_seed(seed))
+    return A @ A.T + torch.eye(4)
+
+
+@pytest.fixture
+def dense(tmp_path):
+    handoff, payload, H, canonical, _ = build_reference(
+        tmp_path, H={"a": _spd(1), "b": _spd(2)})
+    return handoff, payload["provenance"], H, canonical.parent / "inputs"
+
+
+def _source(handoff, **settings):
+    settings.setdefault("ldlq_block", 2)
+    return ActivationSource.from_capture(
+        handoff, canonical_capture=CANONICAL_CAPTURE, **settings)
+
+
+def _reads(monkeypatch):
+    """The unit names every reference owner reads, in order."""
+    reads = []
+    original = ReferenceHessians._read_and_verify
+
+    def counted(self, name):
+        reads.append(name)
+        return original(self, name)
+
+    monkeypatch.setattr(ReferenceHessians, "_read_and_verify", counted)
+    return reads
+
+
+def _same(got, want):
+    assert got.keys() == want.keys()
+    for name, value in want.items():
+        if isinstance(value, torch.Tensor):
+            assert got[name].dtype == value.dtype and torch.equal(got[name], value), name
+        else:
+            assert got[name] == value, name
+
+
+def test_every_plane_of_one_unit_reads_and_factors_it_once(dense, monkeypatch):
+    handoff, _, _, _ = dense
+    source = _source(handoff)
+    reads = _reads(monkeypatch)
+    factors = []
+    original = compensate.block_ldl
+    monkeypatch.setattr(compensate, "block_ldl",
+                        lambda H, block: factors.append(block) or original(H, block))
+    for plane in PLANES:
+        source.for_unit("a.weight", 4, "cpu", scale_plane=plane)
+    assert reads == ["a"]
+    assert factors == [2]
+    source.hessians.close()
+
+
+@pytest.mark.parametrize("rotation", [RotationState.NONE, RotationState.R_IN_ONLY])
+@pytest.mark.parametrize("settings", [
+    dict(refit_reach_floor=True, refit_objective_trailing="h^0.5",
+         refit_gauss_seidel={"lut16": True}),
+    dict(ldlq_block={"max_penalty": 1.02}),
+    dict(ldlq_block=1, refit_objective="hessian", refit_objective_trailing="hessian"),
+    dict(ldlq_sigma=None),
+])
+def test_a_held_unit_is_bit_exact_with_an_unheld_encode(dense, monkeypatch, settings, rotation):
+    """The oracle is a plain mapping over the same H, which is never held."""
+    handoff, provenance, H, _ = dense
+    source = _source(handoff, **settings)
+    oracle = ActivationSource(H, dict(provenance), **dict({"ldlq_block": 2}, **settings))
+    reads = _reads(monkeypatch)
+    for plane in PLANES + PLANES:
+        _same(source.for_unit("a.weight", 4, "cpu", scale_plane=plane, rotation=rotation),
+              oracle.for_unit("a.weight", 4, "cpu", scale_plane=plane, rotation=rotation))
+    assert reads == ["a"]
+    source.hessians.close()
+
+
+def test_a_held_unit_hands_out_copies(dense, monkeypatch):
+    handoff, provenance, H, _ = dense
+    source = _source(handoff, refit_objective_trailing="hessian")
+    want = ActivationSource(H, dict(provenance), ldlq_block=2,
+                            refit_objective_trailing="hessian").for_unit(
+        "a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    reads = _reads(monkeypatch)
+    for _ in range(2):
+        served = source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+        _same(served, want)
+        assert served["refit_metric"] is served["refit_metric_trailing"]
+        served["ldl"].fill_(float("nan"))
+        served["refit_metric"].fill_(float("nan"))
+    _same(source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL), want)
+    assert reads == ["a"]
+    source.hessians.close()
+
+
+def test_the_slot_holds_one_unit(dense, monkeypatch):
+    handoff, _, _, _ = dense
+    source = _source(handoff)
+    reads = _reads(monkeypatch)
+    for name, device in (("a", "cpu"), ("a", torch.device("cpu")), ("b", "cpu"),
+                         ("b", "cpu"), ("a", "cpu")):
+        source.for_unit(f"{name}.weight", 4, device, scale_plane=ScalePlaneKind.CHANNEL)
+    assert reads == ["a", "b", "a"]
+    source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL,
+                    rotation=RotationState.R_IN_ONLY)
+    assert reads == ["a", "b", "a", "a"]
+    with pytest.raises(GrammarError, match=r"H is \(4, 4\) for 8 input features"):
+        source.for_unit("a.weight", 8, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    source.hessians.close()
+
+
+def test_only_a_private_disk_read_is_held(dense, monkeypatch):
+    """A caller-owned H is proved again at every call, so an edit is refused."""
+    handoff, provenance, H, _ = dense
+    reads = _reads(monkeypatch)
+    disk = _source(handoff)
+    for plane in PLANES:
+        disk.for_unit("a.weight", 4, "cpu", scale_plane=plane)
+    assert reads == ["a"]
+
+    mapping = {name: value.clone() for name, value in H.items()}
+    plain = ActivationSource(mapping, dict(provenance), ldlq_block=2)
+    plain.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    mapping["a"][0, 0] += 1.0
+    with pytest.raises(GrammarError, match="digests to"):
+        plain.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.LUT)
+
+    resident = {name: value.clone() for name, value in H.items()}
+    bound = _source(handoff, resident_hessians=resident)
+    bound.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    resident["a"][0, 0] += 1.0
+    with pytest.raises(GrammarError, match="digests to"):
+        bound.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.LUT)
+    bound.hessians.close()
+
+    # Bound after a disk read: the held unit is not served past the binding.
+    disk.hessians.bind_resident({name: value * 2 for name, value in H.items()})
+    with pytest.raises(GrammarError, match="digests to"):
+        disk.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    assert reads == ["a", "a", "a", "a"]
+    disk.hessians.close()
+
+
+def test_a_closed_owner_refuses_a_held_unit(dense, monkeypatch):
+    handoff, _, _, _ = dense
+    source = _source(handoff)
+    reads = _reads(monkeypatch)
+    with source.hessians:
+        for plane in PLANES:
+            source.for_unit("a.weight", 4, "cpu", scale_plane=plane)
+    assert reads == ["a"]
+    with pytest.raises(GrammarError, match="owner is closed"):
+        source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+
+
+def test_with_diagonals_is_never_held(dense, monkeypatch):
+    """``Du`` is fitted to the weight, so the metric is not the unit's alone."""
+    handoff, provenance, H, _ = dense
+    source = _source(handoff)
+    oracle = ActivationSource(H, dict(provenance), ldlq_block=2)
+    reads = _reads(monkeypatch)
+    weight = torch.randn(8, 4, generator=torch.Generator().manual_seed(3))
+    calls = [{}, {}, dict(with_diagonals=True, weight=weight),
+             dict(with_diagonals=True, weight=weight * 2), {}, {}]
+    for extra in calls:
+        _same(source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL, **extra),
+              oracle.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL, **extra))
+    assert reads == ["a", "a", "a", "a"]
+    source.hessians.close()
+
+
+def test_a_plain_trailing_leg_is_refused_on_a_held_unit(dense, monkeypatch):
+    handoff, _, _, _ = dense
+    source = _source(handoff, refit_objective_trailing="plain")
+    reads = _reads(monkeypatch)
+    source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.S6B)
+    with pytest.raises(GrammarError, match="refit_objective_trailing='plain'"):
+        source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    assert reads == ["a"]
+    source.hessians.close()
+
+
+def test_a_held_unit_serves_its_verified_bytes_and_the_next_read_refuses_a_changed_file(
+        dense, monkeypatch):
+    """The held bytes are the committed ones; the changed file is caught on its read."""
+    handoff, provenance, H, inputs = dense
+    source = _source(handoff)
+    want = ActivationSource(H, dict(provenance), ldlq_block=2).for_unit(
+        "a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    reads = _reads(monkeypatch)
+    source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.LUT)
+    path = inputs / "a.pt"
+    raw = bytearray(path.read_bytes())
+    raw[-1] ^= 1
+    path.write_bytes(raw)
+    _same(source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL), want)
+    source.for_unit("b.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    with pytest.raises(GrammarError, match="checksum"):
+        source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    assert reads == ["a", "b", "a"]
+    source.hessians.close()
