@@ -86,11 +86,12 @@ def validate_serving_plan(entries) -> None:
         raise ValueError(
             "the serving plan must be a JSON object mapping tensor or stack "
             "names to entries")
-    declared = entries.get(SCHEMA_KEY)
-    if declared is not None and declared != SERVING_PLAN_SCHEMA:
-        raise ValueError(
-            f"has an invalid {SCHEMA_KEY!r} {declared!r}: this validator reads "
-            f"{SERVING_PLAN_SCHEMA}")
+    if SCHEMA_KEY in entries:
+        declared = entries[SCHEMA_KEY]
+        if type(declared) is not str or declared != SERVING_PLAN_SCHEMA:
+            raise ValueError(
+                f"has an invalid {SCHEMA_KEY!r} {declared!r}: this validator reads "
+                f"{SERVING_PLAN_SCHEMA}")
     for name, spec in entries.items():
         if name == SCHEMA_KEY:
             continue
