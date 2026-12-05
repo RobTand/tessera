@@ -3161,6 +3161,8 @@ The cell's platform must support all required lanes for the head's activation co
 Partition validation and assembly map the source, target and emitted wire to their runtime owners.
 All three owners must agree. The manifest and config must name the canonical LM head target.
 Validation and assembly also reject tensor keys that map to the same runtime parameter.
+Both operations check each selected head with the compact reader, even when the part requires no lanes.
+The compact and reference readers check grid compatibility and RELEASE counts in the shared metadata parser.
 The T16 and T4 head tests
 check sampled-row logits on both TP2 ranks. T16 uses decoded weights as its
 reference. T4 uses the stock W4A4 product with vLLM's FP4 activation quantizer.
