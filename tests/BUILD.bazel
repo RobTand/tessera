@@ -18987,6 +18987,7 @@ ts_py_library(
         "//src/tessera:serving/sharding",
         "//src/tessera:serving/telemetry",
         "//src/tessera:window_gemm_grouped",
+        "//src/tessera:wire",
         ":window_pack_reference",
     ],
 )

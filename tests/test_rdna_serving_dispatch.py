@@ -1601,3 +1601,164 @@ def test_empty_monolithic_checks_metadata(routing_method, boundary, field):
             else:
                 owner._op(x, None, None, None, *owner._projection_args(), *owner._input_globals, False, float("inf"),
                           router_logits=logits, **options)
+
+
+_GATHER_RATES = tuple(rate for rate in (8, 1, 7, 3, 6, 4, 2, 5) for _ in range(16))
+
+
+def _gather_case(family, rows=130, device="cpu"):
+    """Return (stack, BF16 vocabulary [rows, 128] from the full reference decoders, custom-op call)."""
+    from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+    from tessera.alphabet import E2M1_VALUES
+    from tessera.rdna_fragment_wire import decode_rdna_fragment
+    from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch
+    from tessera.wire import scales_from_lut
+
+    if family == "e2m1":
+        unit = _make_lut_unit(rows, 128, rates=_GATHER_RATES, row_offset=64, global_scale=0.75, seed=81)
+        stack = rdna_regdirect_a4.repack_a4_unit(unit, device="cpu")
+        nibbles = rdna_regdirect_a4.decode_a4_fragment(stack)[0, 0].long()
+        packed = unit.scale_plane.reshape(8, rows // 2).long()[:, torch.arange(rows) // 2]
+        index = torch.where(torch.arange(rows) % 2 == 0, packed >> 4, packed & 15).T
+        scale = scales_from_lut(index, unit.scale_lut, unit.global_scale)
+        want = torch.tensor(E2M1_VALUES)[nibbles].reshape(rows, 8, 16) * scale[..., None]
+        stack = stack.to(device)
+        return stack, want.reshape(rows, 128).bfloat16(), lambda ids: rdna_a4_dispatch._rdna_gather_e2m1(
+            ids, *stack.planes(), rows, 12)
+    unit = _make_channel_unit(rows, 128, family=family, rates=_GATHER_RATES, row_offset=64, seed=82)
+    if family == "value":
+        stack = rdna_regdirect_bf16.repack_bf16_unit(unit, device="cpu")
+        values = rdna_regdirect_bf16.dump(stack)[0, 0].float()
+        op = rdna_window_dispatch._rdna_gather_bf16
+    else:
+        stack = rdna_regdirect.repack_e4m3_unit(unit, device="cpu")
+        values = decode_rdna_fragment(stack.wire, stack.tables)[0, 0].view(torch.float8_e4m3fn).float()
+        op = rdna_window_dispatch._rdna_gather_e4m3
+    want = (values * stack.scales[0, 0, :, None]).bfloat16()
+    stack = type(stack)(stack.wire.to(device), stack.tables.to(device), stack.scales.to(device))
+    return stack, want, lambda ids: op(ids, *stack.wire.planes(), stack.tables, stack.scales, rows, 12)
+
+
+def _same_bits(got, want):
+    return got.shape == want.shape and got.dtype == torch.bfloat16 and torch.equal(
+        got.cpu().view(torch.int16), want.cpu().view(torch.int16))
+
+
+def _check_gather_contract(gather, want, device):
+    n = want.shape[0]
+    ids = torch.tensor([[0, n - 1, 64], [63, 1, n - 1]], device=device)
+    for dtype in (torch.int32, torch.int64):
+        assert _same_bits(gather(ids.to(dtype)), want[ids.cpu()])
+    assert _same_bits(gather(torch._neg_view(-ids)), want[ids.cpu()])
+    assert _same_bits(gather(ids[:0]), want[:0].reshape(0, 3, want.shape[1]))
+    with pytest.raises(ValueError, match="int32 or int64"):
+        gather(ids.float())
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
+def test_rdna_gather_cpu_matches_full_reference_decode(family):
+    stack, want, op = _gather_case(family)
+    _check_gather_contract(op, want, "cpu")
+    for bad in (-1, want.shape[0]):
+        with pytest.raises(RuntimeError, match="outside vocabulary"):
+            op(torch.tensor([0, bad]))
+
+
+def _gather_module(family, stacks, rows):
+    from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch
+
+    names = [f"role{i}" for i in range(len(stacks))]
+    common = dict(role_rows=[rows] * len(stacks), window_bits=[12] * len(stacks), columns=128, device="cpu")
+    if family == "e2m1":
+        return rdna_a4_dispatch.PreparedRdnaA4DenseModule(names, stacks, input_global=1.0, **common)
+    return rdna_window_dispatch.PreparedRdnaWindowDenseModule(names, stacks, family=family, **common)
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
+def test_rdna_dense_module_gathers_from_the_planes_apply_reads(monkeypatch, family):
+    from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch
+
+    stack, want, _ = _gather_case(family)
+    module = _gather_module(family, [stack], 130)
+    before = module.packed_bytes()
+    ids = torch.tensor([[129, 0, 64], [5, 5, 128]])
+    assert _same_bits(module.gather(ids), want[ids])
+    assert module.packed_bytes() == before
+    owner, name = ((rdna_a4_dispatch, "_rdna_gather_e2m1") if family == "e2m1" else
+                   (rdna_window_dispatch, {"value": "_rdna_gather_bf16", "e4m3": "_rdna_gather_e4m3"}[family]))
+    seen = []
+    monkeypatch.setattr(owner, name, lambda ids, *planes: seen.extend(
+        t.data_ptr() for t in planes if isinstance(t, torch.Tensor)))
+    module.gather(ids)
+    assert seen == [t.data_ptr() for _, t in module.named_tensors()]
+    with pytest.raises(ValueError, match="one-role module"):
+        _gather_module(family, [stack, stack], 130).gather(ids)
+
+
+def test_rdna_gather_fake_kernels_and_export_preserve_shape_dtype_and_ops():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    for family in ("value", "e4m3", "e2m1"):
+        stack, want, op = _gather_case(family)
+        planes = stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables, stack.scales)
+        with FakeTensorMode() as mode:
+            fake = [mode.from_tensor(t) for t in planes]
+            ids = mode.from_tensor(torch.zeros((2, 3), dtype=torch.int64))
+            target = {"value": "bf16", "e4m3": "e4m3", "e2m1": "e2m1"}[family]
+            fn = getattr(torch.ops.tessera, f"rdna_regdirect_gather_{target}")
+            y = fn(ids, *fake, 130, 12)
+            assert y.shape == (2, 3, 128) and y.dtype == torch.bfloat16
+            with pytest.raises(ValueError, match="int32 or int64"):
+                fn(ids.float(), *fake, 130, 12)
+
+        class Head(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                for i, t in enumerate(planes):
+                    self.register_buffer(f"p{i}", t)
+
+            def forward(self, ids):
+                return fn(ids, *(getattr(self, f"p{i}") for i in range(len(planes))), 130, 12)
+
+        ids = torch.tensor([[1, 129, 64]])
+        exported = torch.export.export(Head(), (ids,))
+        assert f"rdna_regdirect_gather_{target}" in str(exported.graph)
+        assert _same_bits(exported.module()(ids), want[ids])
+
+
+@pytest.mark.parametrize("rows", [130, 128000])
+@pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
+def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, rows):
+    _live_rdna()
+    from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+
+    device = torch.device("cuda:0")
+    stack, want, op = _gather_case(family, rows, device)
+    _check_gather_contract(op, want, device)
+    module = _gather_module(family, [stack], rows)
+    ids = torch.randint(0, rows, (4, 7), generator=torch.Generator().manual_seed(rows)).to(device)
+    assert _same_bits(module.gather(ids), want[ids.cpu()])
+    # The kernel itself zeroes out-of-range rows and reads no plane for them.
+    flat = torch.tensor([rows - 1, -1, rows, 0], device=device)
+    out = torch.empty((4, 128), device=device, dtype=torch.bfloat16)
+    if family == "e2m1":
+        rdna_regdirect_a4._extension(flat).gather(stack.planes(), flat, out, rows, 12)
+    else:
+        ext = (rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(flat)
+        ext.gather((*stack.wire.planes(), stack.tables), stack.scales, flat, out, rows, 12)
+    expect = want[[rows - 1, 0, 0, 0]].clone()
+    expect[1:3] = 0
+    assert _same_bits(out, expect)
+    static = torch.zeros(9, dtype=torch.int64, device=device)
+    module.gather(static)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = module.gather(static)
+    gen = torch.Generator().manual_seed(7)
+    for _ in range(3):
+        fresh = torch.randint(0, rows, (9,), generator=gen)
+        static.copy_(fresh)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert _same_bits(captured, want[fresh])
