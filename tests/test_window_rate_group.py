@@ -145,3 +145,12 @@ def test_overflowing_window_encode_refuses_bytes(count, refits, device):
         units = run()
         pytest.fail(f"overflowing LDLQ pass returned {len(units)} encoded units")
     assert type(error.value).__name__ == "NonFiniteWindowCost"
+
+
+def test_trellis_call_same_call_as_checks_table_provenance():
+    t = torch.zeros(4, 4)
+    a = _TrellisCall(body=BodyKind.WINDOW, rate=7, targets=t, weights=None,
+                     window_bits=14, window_table_key=("E2M1x2", 14, None, 0, 16))
+    b = _TrellisCall(body=BodyKind.WINDOW, rate=7, targets=t, weights=None,
+                     window_bits=14, window_table_key=("E2M1x2", 14, None, 1, 16))
+    assert not a.same_call_as(b)

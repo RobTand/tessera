@@ -3139,7 +3139,7 @@ def _encode_unit_steps(
     codes = torch.zeros(steps, cols, dtype=torch.long, device=device)
     vectors = grid_vector_table(grid, device)
     vectors_1d = vectors.squeeze(1) if arity == 1 else None
-    window_codes = window_vectors = window_index = None
+    window_codes = window_vectors = window_index = window_table_key = None
     if body is BodyKind.WINDOW:
         # Under a CHANNEL plane the table models the Gaussian the rows were
         # scaled to; under a block plane ``None`` models the amax-bounded
@@ -3150,6 +3150,7 @@ def _encode_unit_steps(
         # The MX plane's block is the group, and its branch above already
         # built (and cached) this exact table.
         table_half = group if scale_plane is ScalePlaneKind.MX else half
+        window_table_key = (grid, window_bits, table_sigma, window_seed, table_half)
         window_codes = window_table(
             grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
         )
@@ -3291,6 +3292,7 @@ def _encode_unit_steps(
                     targets=slice_targets(which, local_which),
                     weights=slice_weights(which, width),
                     window_vectors=window_vectors, window_bits=window_bits,
+                    window_table_key=window_table_key,
                 )
                 for present, which, local_which, width in present_cols
             )
@@ -3841,6 +3843,7 @@ class _TrellisCall:
     weights: "torch.Tensor | None"
     window_vectors: "torch.Tensor | None" = None
     window_bits: int = 0
+    window_table_key: "tuple | None" = None
     forest: "AnchorForest | None" = None
     code: "ConvCode | None" = None
     level: int = 0
@@ -3853,6 +3856,7 @@ class _TrellisCall:
             and tuple(self.targets.shape) == tuple(other.targets.shape)
             and (self.weights is None) == (other.weights is None)
             and self.window_bits == other.window_bits
+            and self.window_table_key == other.window_table_key
             and self.forest is other.forest
             and self.code == other.code
             and self.level == other.level
