@@ -6,6 +6,7 @@ process, so a target stays in seconds.
 """
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 from tessera.alphabet import grid_for_name
@@ -49,6 +50,34 @@ def reference(encoded_unit, forests):
     return reconstruct_unit(encoded_unit, forests, None).float().numpy()
 
 
+def bits(a):
+    """float32 values as their uint32 bits: ``-0.0`` and ``+0.0`` differ."""
+    return np.ascontiguousarray(a, np.float32).view(np.uint32)
+
+
+def zero_some_entries(table, grid_name, negative):
+    """The table with every fourth state's value ``+0.0`` (or ``-0.0``): a nibble at a time on the pair grid."""
+    table = table.copy()
+    zero = {"BF16": -(1 << 15), "E4M3": 0x80, "E2M1x2": 0x88}[grid_name] if negative else 0
+    table[::4] = zero
+    return table
+
+
+def swiglu(x, weights):
+    """Exact float64 SwiGLU chain ``down @ (silu(gate @ x) * (up @ x))``."""
+    g = weights["gate_proj"] @ x
+    return weights["down_proj"] @ (g / (1 + np.exp(-g)) * (weights["up_proj"] @ x))
+
+
+def tau_ids(planes):
+    """Rows at code row 0, inside the first ``tau`` codes, across the tile boundary and at the end."""
+    rate = int(planes.runs[-1, 0])
+    tau = -(-planes.window_bits // rate)
+    codes = [0, 1, tau - 1, tau, tau + 1, 509, 510, 511, 512, 513, 514, 515, planes.code_rows - 1]
+    rows = [c * planes.arity + o for c in codes if 0 <= c < planes.code_rows for o in range(planes.arity)]
+    return np.array(sorted(set(rows)), np.int64)
+
+
 def rung(family, kind):
     return RUNGS[family][kind]
 
@@ -67,16 +96,17 @@ def unit(family, kind="uniform", size="compact", seed=1, **kwargs):
 def routed_experts(family, n_experts=4, hidden=HIDDEN, inter=INTER, q256=None, odd_seed=None):
     """``[{"gate_proj": blob, ...}]`` and each unit's reference weights, per expert.
 
+    ``q256(expert, projection)`` is each unit's rung (default: the family's uniform rung).
     ``odd_seed`` gives expert 1's ``up_proj`` a window table of its own.
     """
-    q256 = q256 or rung(family, "uniform")
+    q256 = q256 or (lambda e, p: rung(family, "uniform"))
     shapes = {"gate_proj": (inter, hidden), "up_proj": (inter, hidden), "down_proj": (hidden, inter)}
     blobs, weights = [], []
     for e in range(n_experts):
         blobs.append({}), weights.append({})
         for p, (rows, cols) in shapes.items():
             extra = {"window_seed": odd_seed} if odd_seed is not None and (e, p) == (1, "up_proj") else {}
-            blobs[e][p], unit_e, forests = encoded(family, rows, cols, q256, 100 * e + len(p), **extra)
+            blobs[e][p], unit_e, forests = encoded(family, rows, cols, q256(e, p), 100 * e + len(p), **extra)
             weights[e][p] = reference(unit_e, forests)
     return blobs, weights
 
@@ -89,9 +119,14 @@ def fused_blob(family, names=("gate_proj", "up_proj"), kinds=None):
 def fused_blob_with_weights(family, names=("gate_proj", "up_proj"), kinds=None):
     """Fused container and each role's reference weights, optionally with per-role rungs."""
     kinds = kinds or ("uniform",) * len(names)
+    return fused_module(family, [(name, 16, rung(family, kind)) for name, kind in zip(names, kinds)])
+
+
+def fused_module(family, roles, cols=32):
+    """Fused container of ``roles`` ``[(name, rows, q256)]`` and each role's reference weights."""
     members, weights = [], {}
-    for i, (name, kind) in enumerate(zip(names, kinds)):
-        blob, unit_i, forests = encoded(family, 16, 32, rung(family, kind), 7 + i)
-        members.append((name, 16, blob))
+    for i, (name, rows, q256) in enumerate(roles):
+        blob, unit_i, forests = encoded(family, rows, cols, q256, 7 + i)
+        members.append((name, rows, blob))
         weights[name] = reference(unit_i, forests)
     return pack_fused(members), weights
