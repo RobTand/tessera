@@ -9,6 +9,7 @@ from .rdna_fragment_wire_a4 import (
     repack_a4_unit, resident_bytes,
 )
 from .lazy_neg import resolve_neg_float as _resolve_neg
+from .tensor_storage import views_overlap
 
 __all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "gather", "physical_table_counts",
            "prepared_bytes", "repack_a4_stack", "repack_a4_unit", "resident_bytes", "route", "routed_down",
@@ -210,6 +211,8 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
             out = a_codes.new_empty(shape, dtype=torch.bfloat16)
         elif out.shape != shape or out.dtype != torch.bfloat16 or out.device != device or out.stride(-1) != 1:
             raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
+        elif any(views_overlap(out, t) for t in (a_codes, a_scales, *wire.planes())):
+            raise GrammarError("out overlaps the activations or a weight plane")
     _extension(a_codes).run(_resolve_all(wire.planes()), _resolve_all((a_codes, a_scales)), _resolve_all(args),
                             out, wire.rows, wire.window_bits, top, inf if limit is None else limit, gs, bm, scales,
                             1. if output_global is None else output_global, sum_tokens, shared)

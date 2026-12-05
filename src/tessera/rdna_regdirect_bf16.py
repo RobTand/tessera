@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from .errors import GrammarError
 from .table_plan import physical_table_counts as _physical_table_counts
 from .lazy_neg import resolve_neg_float as _resolve_neg
+from .tensor_storage import views_overlap
 
 if TYPE_CHECKING:
     import torch
@@ -325,11 +326,13 @@ def _project(x, weight, p, routing, mode, limit, mul_weight, out=None):
                 raise GrammarError(f"{name} requires contiguous {dtype} [{length}] on the activation device")
     if count > 2**31-1 or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.shape != (m, 16*g):
         raise GrammarError("activations must be contiguous BF16 [M,K] with matching rows and columns")
-    ext = _extension(x)
     if out is None:
         out = x.new_empty((count, w.rows))
     elif out.shape != (count, w.rows) or out.dtype != torch.bfloat16 or out.device != x.device or out.stride(-1) != 1:
         raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
+    elif any(views_overlap(out, t) for t in (x, scales, tables, *w.planes())):
+        raise GrammarError("out overlaps the activations or a weight plane")
+    ext = _extension(x)
     ext.run((*w.planes(), _resolve_neg(tables)), (_resolve_neg(x), _resolve_neg(scales)),
             routes, out, w.rows, w.window_bits, top, mode, limit, bm)
     return out

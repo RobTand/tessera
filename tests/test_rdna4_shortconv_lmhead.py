@@ -42,8 +42,8 @@ def matmul(torch, a, w, value=lambda part: part.float()):
     return torch.cat([a @ value(part).T for part in w.split(16384)], 1)
 
 
-def a4_wire(torch, g, pairs, rate, table):
-    """One W4A4 role whose scale table reads 1.0 for every nibble, on the device."""
+def a4_wire(torch, g, pairs, rate, table, device="cuda"):
+    """One W4A4 role whose scale table reads 1.0 for every nibble."""
     from tessera.compact_prep import WindowLutUnit
     from tessera.kernel_window_gemv import repack_window_body
     from tessera.rdna_regdirect_a4 import repack_a4_unit
@@ -52,7 +52,23 @@ def a4_wire(torch, g, pairs, rate, table):
     return repack_a4_unit(WindowLutUnit(
         repack_window_body(pairs, (rate,) * K), table,
         torch.randint(256, (n // 2 * (K // 16),), generator=g, dtype=torch.uint8),
-        torch.full((16,), 0x38, dtype=torch.uint8), 1., WINDOW, n, K, 2, 16, torch.zeros(K, dtype=torch.int32), 0)).to("cuda")
+        torch.full((16,), 0x38, dtype=torch.uint8), 1., WINDOW, n, K, 2, 16, torch.zeros(K, dtype=torch.int32), 0)).to(device)
+
+
+def bf16_role(torch, g, rows, rate, device="cuda"):
+    from tessera.rdna_fragment_wire import repack_codes
+    from tessera.rdna_regdirect_bf16 import BF16Stack
+
+    wire = repack_codes(torch.randint(1 << rate, (rows, K), generator=g, dtype=torch.uint8), (rate,) * K,
+                        projection_group="down", window_bits=WINDOW)
+    return BF16Stack(wire.to(device), torch.randn(1, 1, 1 << WINDOW, generator=g).bfloat16().to(device),
+                     torch.rand(1, 1, rows, generator=g).to(device))
+
+
+def a4_role(torch, g, rows, rate, device="cuda"):
+    wire = a4_wire(torch, g, torch.randint(1 << rate, (rows // 2, K), generator=g, dtype=torch.uint8), rate,
+                   torch.randint(256, (1 << WINDOW,), generator=g, dtype=torch.uint8), device)
+    return replace(wire, scale_lut=torch.randint(0x30, 0x40, (1, 1, 16), generator=g, dtype=torch.uint8).to(device))
 
 
 def e2m1(nib):
@@ -122,26 +138,37 @@ def test_a4_dense_is_exact_and_batch_invariant(rate):
             assert torch.equal(rd.dense(rough, ar[:m], ar_scales[:m], input_global=.75), full[:m]), (n, m)
 
 
+def test_dense_refuses_an_output_over_its_activations_or_weights():
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_regdirect_a4 as a4
+    from tessera.errors import GrammarError
+    from tessera.rdna_regdirect_bf16 import dense
+
+    g, rows = torch.Generator().manual_seed(2482), 64
+    stack, wire = bf16_role(torch, g, rows, 4, "cpu"), a4_role(torch, g, rows, 4, "cpu")
+    x = torch.zeros(4, K).bfloat16()
+    codes, scales = torch.zeros(4, K // 2, dtype=torch.uint8), torch.full((4, K // 16), 0x38, dtype=torch.uint8)
+    for out in (x[:, :rows], stack.wire.words.view(torch.bfloat16)[:4 * rows].view(4, rows)):
+        with pytest.raises(GrammarError, match="overlaps"):
+            dense(x, stack, out=out)
+    for out in (codes.view(torch.bfloat16)[:, :rows], wire.words.view(torch.bfloat16)[:4 * rows].view(4, rows)):
+        with pytest.raises(GrammarError, match="overlaps"):
+            a4.dense(wire, codes, scales, out=out)
+
+
 def test_roles_write_their_own_columns_of_one_output():
     """short_conv.in_proj serves three 2048-row roles. Each writes its columns; the result equals the roles side by side."""
     torch, _ = live()
     from tessera import rdna_quant
     from tessera import rdna_regdirect_a4 as a4
-    from tessera.rdna_fragment_wire import repack_codes
-    from tessera.rdna_regdirect_bf16 import BF16Stack, dense
+    from tessera.rdna_regdirect_bf16 import dense
     from tessera.serving.rdna_a4_dispatch import _rdna_dense_e2m1
     from tessera.serving.rdna_window_dispatch import _rdna_dense_bf16
 
     g, rows, rate = torch.Generator().manual_seed(2482), 2048, 5
     x = torch.randn(max(BATCHES), K, generator=g).bfloat16().cuda()
-    bf16 = [BF16Stack(repack_codes(torch.randint(1 << rate, (rows, K), generator=g, dtype=torch.uint8), (rate,) * K,
-                                   projection_group="down", window_bits=WINDOW).to("cuda"),
-                      torch.randn(1, 1, 1 << WINDOW, generator=g).bfloat16().cuda(),
-                      torch.rand(1, 1, rows, generator=g).cuda()) for _ in range(3)]
-    e2m1_roles = [replace(a4_wire(torch, g, torch.randint(1 << rate, (rows // 2, K), generator=g, dtype=torch.uint8),
-                                  rate, torch.randint(256, (1 << WINDOW,), generator=g, dtype=torch.uint8)),
-                          scale_lut=torch.randint(0x30, 0x40, (1, 1, 16), generator=g, dtype=torch.uint8).cuda())
-                  for _ in range(3)]
+    bf16 = [bf16_role(torch, g, rows, rate) for _ in range(3)]
+    e2m1_roles = [a4_role(torch, g, rows, rate) for _ in range(3)]
     bf16_planes = [list(planes) for planes in zip(*((*s.wire.planes(), s.tables, s.scales) for s in bf16))]
     a4_planes = [list(planes) for planes in zip(*(w.planes() for w in e2m1_roles))]
     for m in BATCHES:
