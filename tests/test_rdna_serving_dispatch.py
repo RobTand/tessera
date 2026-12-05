@@ -1956,7 +1956,8 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
             del eo_alias
             with pytest.raises(RuntimeError, match="expert_offsets"):
                 ext.gather(raw_planes, stack.scales, flat, out, rows, 12)
-        # Post-capture kperm corruption inside a captured graph must zero every duplicated/missing slice.
+        # Post-capture index corruption inside a captured graph must zero every invalid slice rather
+        # than decoding with wrong widths/spans or leaving unwritten output memory.
         post_planes = [t.clone() for t in (stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables))]
         post_out = torch.full((2, 128), 3.25, device=device, dtype=torch.bfloat16)
         if family == "e2m1":
@@ -1970,8 +1971,30 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
                 ext.gather(post_planes, flat, post_out, rows, 12)
             else:
                 ext.gather(post_planes, stack.scales, flat, post_out, rows, 12)
+        saved_kp = post_planes[2].clone()
+        saved_ro = post_planes[3].clone()
+        # 1. Duplicate kperm.
         post_planes[2].zero_()
         post_out.fill_(3.25)
         g3.replay()
         torch.cuda.synchronize()
         assert _same_bits(post_out, torch.zeros_like(post_out))
+        post_planes[2].copy_(saved_kp)
+        # 2. Unsorted rate_offsets (rates [2, 1, 3, ...], valid 1..8 and unchanged total span).
+        post_planes[3][0, 1] = 2
+        post_out.fill_(3.25)
+        g3.replay()
+        torch.cuda.synchronize()
+        assert _same_bits(post_out, torch.zeros_like(post_out))
+        post_planes[3].copy_(saved_ro)
+        # 3. Shrunk total rate (sorted 1..7, 7; strictly smaller than expert_offsets word span).
+        post_planes[3][0, -1] = saved_ro[0, -1] - 1
+        post_out.fill_(3.25)
+        g3.replay()
+        torch.cuda.synchronize()
+        assert _same_bits(post_out, torch.zeros_like(post_out))
+        # Restoring valid planes restores bit-exact replay output.
+        post_planes[3].copy_(saved_ro)
+        g3.replay()
+        torch.cuda.synchronize()
+        assert _same_bits(post_out, want[flat.cpu()])

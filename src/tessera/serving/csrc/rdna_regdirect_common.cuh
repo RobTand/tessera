@@ -745,35 +745,42 @@ __device__ __forceinline__ void gather_rows(const GatherArgs& g, Decode decode) 
 
 struct GatherSlot { int slot, rate; int64_t eo0, p0, total_rate; };
 
-// Wave-uniform lookup of the unique sorted slot mapped to original K group `orig`, or -1 if absent/duplicated.
-__device__ __forceinline__ int gather_find_slot(const int32_t* kperm, int groups, int orig, int lane) {
-    int slot = -1, hits = 0;
-    for (int base = 0; base < groups; base += 32) {
-        const int idx = base + lane;
-        const unsigned m = __builtin_amdgcn_ballot_w32(idx < groups && kperm[idx] == orig);
-        hits += __builtin_popcount(m);
-        if (m) slot = base + __builtin_ctz(m);
-    }
-    return hits == 1 ? slot : -1;
-}
-
-// Validate unique kperm slot, expert_offsets interval, rate_offsets bounds, and optional 16-byte
+// Validate unique kperm slot for `orig`, kperm element bounds, nondecreasing rate_offsets in 1..8
+// across all groups, exact expert_offsets word span inside words_numel, and optional 16-byte
 // effective words alignment on all 32 lanes before any weight-plane load.
 __device__ __forceinline__ bool gather_validate_slot(
     const int32_t* kperm, const int32_t* prefix, const int64_t* expert_offsets, const void* words,
     int64_t words_numel, int rows, int groups, int orig, int words_per_slot_rate, bool align16,
     int lane, GatherSlot& s) {
-    const int slot = gather_find_slot(kperm, groups, orig, lane);
-    if (slot < 0) return false;
+    int slot = -1, hits = 0;
+    bool bad = false;
+    for (int base = 0; base < groups; base += 32) {
+        const int idx = base + lane;
+        const bool in = idx < groups;
+        const int kp = in ? kperm[idx] : 0;
+        const unsigned m = __builtin_amdgcn_ballot_w32(in && kp == orig);
+        hits += __builtin_popcount(m);
+        if (m) slot = base + __builtin_ctz(m);
+        bool err = false;
+        if (in) {
+            const int64_t cur = int64_t(prefix[idx + 1]) - int64_t(prefix[idx]);
+            err = kp < 0 || kp >= groups || cur < 1 || cur > 8;
+            if (idx > 0) {
+                const int64_t prev = int64_t(prefix[idx]) - int64_t(prefix[idx - 1]);
+                err = err || cur < prev;
+            }
+        }
+        if (__builtin_amdgcn_ballot_w32(err)) bad = true;
+    }
+    if (bad || hits != 1 || slot < 0 || slot >= groups) return false;
     const int64_t eo0 = expert_offsets[0], eo1 = expert_offsets[1];
     const int64_t tiles = (int64_t(rows) + 63) >> 6;
     const int64_t total_rate = prefix[groups];
     const int64_t p0 = prefix[slot], p1 = prefix[slot + 1];
     const int64_t r = p1 - p0;
     if (eo0 < 0 || eo0 > eo1 || eo1 > words_numel || prefix[0] != 0 ||
-        p0 < 0 || p1 < p0 || p1 > total_rate || r < 1 || r > 8 ||
         total_rate <= 0 || total_rate > int64_t(groups) * 8 ||
-        tiles * total_rate * words_per_slot_rate > eo1 - eo0) return false;
+        tiles * total_rate * words_per_slot_rate != eo1 - eo0) return false;
     if (align16 && ((reinterpret_cast<uintptr_t>(words) + size_t(eo0) * sizeof(int32_t)) & 15) != 0)
         return false;
     s = {slot, int(r), eo0, p0, total_rate};
