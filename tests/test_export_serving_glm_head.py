@@ -14,7 +14,8 @@ from safetensors.torch import load_file, save_file
 from export_serving_support import HIDDEN, STACK, _config, _declare_fixture_geometry, _write
 from tessera import cached_unit, export_serving as export
 from tessera.compact_prep import require_compact_cut
-from tessera.fused import parse_fused
+from tessera.fused import pack_fused, parse_fused
+from tessera.manifest import RotationState
 from tessera.serving import contract as serving_contract
 from tessera.serving.contract import (
     PAYLOAD_FAMILY_BY_ROUTE, construction_entry, validate_serving_contract, vllm_module_name,
@@ -1011,6 +1012,46 @@ def test_part_refuses_unsealed_lane_manifest(tmp_path, fused_value_head_part, me
 
     merged = tmp_path / "merged"
     with pytest.raises(ValueError, match="requires_lanes.*sealed export identity"):
+        if merge:
+            merge_serving_parts([part], merged, src)
+        else:
+            validate_serving_part(part, src, partition=(0, 1))
+    assert not merged.exists()
+
+
+@pytest.fixture(scope="module")
+def rotated_head_blob(fused_value_head_part):
+    src, _ = fused_value_head_part
+    head = load_file(src / "model.safetensors")[HEAD].float()
+    unit, _, _ = export.encode_linear_planes(
+        head, name=HEAD, grid=export.grid_for("BF16"), q256=BF16_CHOICE["q256"],
+        rotation=RotationState.R_IN_ONLY, scale_refit=0)
+    return pack_fused([("lm_head", unit.rows, unit.blob)])
+
+
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+def test_part_refuses_rotated_head_wire(tmp_path, fused_value_head_part, rotated_head_blob, merge):
+    src, control = fused_value_head_part
+    part = copytree(control, tmp_path / "part")
+    shard = part / "model.safetensors"
+    target = RUNTIME_HEAD.removesuffix(".weight")
+    key = f"{target}.wire_bytes"
+    cfg = json.loads((part / "tessera_part_config.json").read_text())
+    group, = cfg["quantization_config"]["config_groups"].values()
+    tensors = load_file(shard)
+    for blob, rotation in ((tensors[key].numpy().tobytes(), RotationState.NONE),
+                           (rotated_head_blob, RotationState.R_IN_ONLY)):
+        (_, wire), = parse_compact_blob_for_scheme(blob, group["scheme"], target, device="cpu", lm_head=True)
+        assert wire.metadata.rotation is rotation
+    tensors[key] = torch.frombuffer(bytearray(rotated_head_blob), dtype=torch.uint8)
+    save_file(tensors, shard)
+    path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["export_partition"]["output_sha256"][shard.name] = sha256_file(shard)
+    path.write_text(json.dumps(manifest))
+
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=r"tessera_routed_fused_value.*rotation R_IN_ONLY"):
         if merge:
             merge_serving_parts([part], merged, src)
         else:
