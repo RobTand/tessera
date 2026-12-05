@@ -145,7 +145,7 @@ def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, 
                 raise GrammarError("a row cut requires initial_state")
             row_tables.append(_unit_e4m3_table(u, size))
         byte_tables.append(row_tables)
-    codes = torch.stack([torch.stack([unpack_tile_words(u.rep).to(device="cpu", dtype=torch.uint8)
+    codes = torch.stack([torch.stack([unpack_tile_words(u.rep, device="cpu", dtype=torch.uint8)
                                       for u in pair]) for pair in pairs])
     starts = torch.stack([torch.stack([u.initial_state.cpu() if u.initial_state is not None
                                        else torch.zeros(k, dtype=torch.int32) for u in pair]) for pair in pairs])

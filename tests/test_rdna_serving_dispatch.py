@@ -216,6 +216,34 @@ def test_rdna_launch_spec_and_platform_filter():
 # E4M3 wire repacking parity in rdna_regdirect
 # --------------------------------------------------------------------------
 
+@pytest.mark.parametrize("family", ["value", "e4m3"])
+def test_repack_unit_uses_byte_codes_and_preserves_fragment_planes(family):
+    from torch.utils._python_dispatch import TorchDispatchMode
+    from tessera.rdna_fragment_wire import repack_codes
+    from tessera.rdna_regdirect import repack_e4m3_unit
+    from tessera.rdna_regdirect_bf16 import repack_bf16_unit
+
+    rows = 1200
+    rates = (6,) * 16 + (4,) * 16 + (5,) * 16
+    body = torch.arange(rows * len(rates)).reshape(rows, -1) % (1 << torch.tensor(rates))
+    unit = _make_channel_unit(rows, len(rates), family=family, rates=rates, row_offset=64)
+    unit = replace(unit, rep=_pack_rep(body, rates, "cpu"))
+    expected = repack_codes(body, rates, projection_group="down", window_bits=unit.window_bits,
+                            start_state=unit.initial_state)
+
+    class CheckCodeStorage(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if isinstance(result, torch.Tensor) and result.dtype == torch.int32:
+                assert result.numel() < body.numel(), "repack allocated a full int32 code plane"
+            return result
+
+    with CheckCodeStorage():
+        stack = (repack_bf16_unit if family == "value" else repack_e4m3_unit)(unit)
+    for actual, reference in zip(stack.wire.planes(), expected.planes(), strict=True):
+        assert torch.equal(actual, reference)
+
+
 def test_repack_e4m3_stack_matches_reference_decoder_with_row_cut_and_mixed_rates():
     from tessera.rdna_fragment_wire import decode_rdna_fragment
     from tessera.rdna_regdirect import (
