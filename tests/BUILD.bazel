@@ -7664,6 +7664,7 @@ ts_py_library(
         "//src/tessera:compact_prep",
         "//src/tessera:export_serving",
         "//src/tessera:fused",
+        "//src/tessera:manifest",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/head_route",

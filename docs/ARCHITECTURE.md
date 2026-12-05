@@ -8601,7 +8601,9 @@ which used to skip unknown fields. The block is read on both sides:
 - **Part validation.** Validation and assembly require each part's
   `requires_lanes` list to match the sealed `require_lane` option after
   removal of duplicate names. Assembly writes that verified list.
-  Both check the sealed option against the parsed head wire.
+  Both check the sealed option against the parsed head wire. The lane
+  predicate uses the wire's actual rates, window width, body, scale plane,
+  grid arity, release overrides, diagonals, start state, and rotation.
 - **Serve time.** `tools/tessera_route_census.py --require-lane` (or the
   artifact's own `requires_lanes`) makes an arm in which the lane took zero
   modules in every phase a REFUSAL, and writes a `lane_engagement` block

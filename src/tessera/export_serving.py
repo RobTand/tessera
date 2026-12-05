@@ -3324,7 +3324,7 @@ def _main(resources):
                                        plane=recipe.scale_plane, span=recipe.span, window_bits=recipe.window_bits,
                                        fit_tp_size=args.fit_tp_size,
                                        target_platform=args.target_platform, runtime_image=args.partition_runtime_image,
-                                       required_lanes=required_lanes)
+                                       required_lanes=required_lanes, wire_facts=None)
             except ValueError as exc:
                 raise SystemExit(f"{name}: {exc}") from exc
             partitions[module] = parts

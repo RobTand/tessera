@@ -601,13 +601,19 @@ def lane_wire_report(lane: str, facts: Mapping[str, Any],
 
 def require_lane_compatibility(lane: str, grid, q256: int, *, family: str, structure: str,
                                body, plane, window_bits: int, target: str,
+                               wire_facts: Mapping | None = None,
                                contract: Mapping | None = None) -> tuple[int, ...]:
-    """Check the extension's route and the recipe it must read."""
+    """Check the extension's route and the wire or recipe it must read."""
     from ..manifest import body_rate_cap
     from .contract import cached_serving_contract, require_lane_route
 
     contract = cached_serving_contract() if contract is None else contract
     require_lane_route(lane, family, structure, target, contract)
+    if wire_facts is not None:
+        report = lane_wire_report(lane, {**wire_facts, "structure": structure}, contract)
+        if report["refusals"]:
+            raise ValueError(f"{target}: lane {lane!r}: " + ". ".join(report["refusals"]))
+        return wire_facts["rates"]
     return refuse_unreachable_lane(
         lane, grid=grid.name, q256=q256, rate_cap=body_rate_cap(body, grid),
         body=body.name, plane=plane.name, window_bits=window_bits, target=target,
@@ -884,7 +890,7 @@ def require_head_source_shape(name, shape, config) -> None:
 
 
 def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, span, window_bits,
-                           fit_tp_size, target_platform, runtime_image, required_lanes) -> None:
+                           fit_tp_size, target_platform, runtime_image, required_lanes, wire_facts) -> None:
     """Apply the same rule to a planned head and to a parsed head wire."""
     from .contract import (PAYLOAD_FAMILY_BY_ROUTE, cached_serving_contract, cell_activation_contract,
                            cell_covers_rung, cell_matches_runtime_image, format_entry, platform_backs)
@@ -912,7 +918,7 @@ def require_head_admission(scheme, prefix, grid, source_shape, *, body, plane, s
     for lane in required_lanes or ():
         require_lane_compatibility(lane, grid, q256, family=family,
                                    structure=scheme.get("structure", STRUCTURE_DENSE), body=body, plane=plane,
-                                   window_bits=window_bits, target=prefix, contract=contract)
+                                   window_bits=window_bits, target=prefix, wire_facts=wire_facts, contract=contract)
     payload = PAYLOAD_FAMILY_BY_ROUTE[family]
     entry = format_entry(payload, contract)
     if (isinstance(target_platform, str) and target_platform in RDNA_REGDIRECT_PLATFORMS
