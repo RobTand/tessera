@@ -1839,10 +1839,13 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
                             "rates": tuple(int(r) for r in meta.rates),
                             "window_bits": int(meta.manifest.window_bits), "table_sha256": served_table_sha256(meta)})
         routed_table_keys(layouts, record["experts"])   # every projection and expert, exactly once
+        activation_contract = module_activation_contract(record["family"], record, name)
+        native_library = routed_native_library(
+            record["family"], {**record, "activation_contract": activation_contract}, name)
         price = functools.partial(
             routed_stack_resident_bytes, record["family"], record["experts"], layouts,
-            expert_classes=record["expert_classes"], native_library=record["native_library"],
-            activation_contract=record["activation_contract"], backend=backend)
+            expert_classes=record["expert_classes"], native_library=native_library,
+            activation_contract=activation_contract, backend=backend)
         old = record["resident_bytes_resident_mode"]
         try:
             record["resident_bytes_resident_mode"] = sum(price())

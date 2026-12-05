@@ -837,8 +837,9 @@ def test_the_repricer_refuses_a_wire_that_is_not_its_roles(exported_rdna):
 
 
 def test_the_repricer_refuses_a_library_or_contract_it_cannot_price(exported_rdna):
-    """An invalid ``native_library`` or ``activation_contract`` is refused rather than
-    written back."""
+    """An invalid ``native_library`` or ``activation_contract`` (including explicit ``null``)
+    is refused rather than written back, while a legacy omitted ``activation_contract``
+    resolves through the canonical validator."""
     import copy
 
     manifest, wires, _tensors = exported_rdna
@@ -847,6 +848,15 @@ def test_the_repricer_refuses_a_library_or_contract_it_cannot_price(exported_rdn
         broken["modules"][STACK][field] = "invalid"
         with pytest.raises(ValueError, match=field):
             export.reprice_routed_tables(broken, wires.__getitem__)
+    null_contract = copy.deepcopy(manifest)
+    null_contract["modules"][STACK]["activation_contract"] = None
+    with pytest.raises(ValueError, match="activation_contract"):
+        export.reprice_routed_tables(null_contract, wires.__getitem__)
+    omitted_contract = copy.deepcopy(manifest)
+    omitted_contract["modules"][STACK].pop("activation_contract")
+    repriced = export.reprice_routed_tables(omitted_contract, wires.__getitem__)
+    assert (repriced["modules"][STACK]["resident_bytes_resident_mode"]
+            == manifest["modules"][STACK]["resident_bytes_resident_mode"])
 
 
 def test_the_repricer_refuses_a_rank_roster_it_cannot_price(exported_rdna):
