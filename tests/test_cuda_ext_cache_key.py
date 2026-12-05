@@ -1,8 +1,9 @@
 """Each producer CUDA extension keys its JIT build on every ABI input (tessera#2527).
 
 ``window_viterbi``, ``lut_fused`` and ``tcq_fused`` can share one
-``TORCH_EXTENSIONS_DIR``. A library that one torch or Python built must not load
-into a process that has a different torch or Python. Thus the module name and the
+``TORCH_EXTENSIONS_DIR``. A library built under one ``torch.__version__`` or
+Python major.minor must not load into a process with a different
+``torch.__version__`` or Python major.minor. Thus the module name and the
 build directory change when the ``.cu`` bytes, the compute capability,
 ``torch.__version__`` or the Python major.minor changes, and stay the same when
 none of them changes. Each build also holds the process ``PATH`` lock, because
