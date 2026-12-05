@@ -1748,19 +1748,30 @@ def reprice_routed_tables(manifest: dict, read_wire, *, backend: str = "cuda") -
     rank's ``routed_moe_resident_mode_bytes``.  It does not write the file: a
     bound manifest's identity is its bytes, so the caller decides.
     """
+    from tessera.resident_pricing import routed_table_keys
+    from tessera.serving.scheme import _declared_members
+
     out = copy.deepcopy(manifest)
     prices = []
-    for record in out["modules"].values():
+    for name, record in out["modules"].items():
         if record.get("structure") != STRUCTURE_ROUTED_MOE:
             continue
+        if not record["roles"]:
+            raise ValueError(f"{name}: a routed module with no roles has no wires to price")
         layouts = []
         for role in record["roles"]:
-            (member,) = parse_fused(bytes(read_wire(role["wire"])))
+            # The serving reader's check: the container holds exactly this role at its rows.
+            (member,) = _declared_members(read_wire(role["wire"]), {"roles": [(role["role"], role["rows"])]},
+                                          f"{name} {role['wire']}")
             meta = parse_unit_metadata(member.blob)
+            if int(meta.columns) != role["cols"]:
+                raise ValueError(f"{name} {role['wire']}: the wire has {int(meta.columns)} columns, "
+                                 f"the manifest's role {role['cols']}")
             layouts.append({"expert": role["storage_expert"], "group": role["group"], "projection": role["role"],
                             "rows": int(meta.rows), "cols": int(meta.columns),
                             "rates": tuple(int(r) for r in meta.rates),
                             "window_bits": int(meta.manifest.window_bits), "table_sha256": served_table_sha256(meta)})
+        routed_table_keys(layouts, record["experts"])   # every projection and expert, exactly once
         price = functools.partial(
             routed_stack_resident_bytes, record["family"], record["experts"], layouts,
             expert_classes=record["expert_classes"], native_library=record["native_library"],

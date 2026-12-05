@@ -388,7 +388,7 @@ def lut_launch_bytes(window_bits, cols, table_element_bytes, backend):
 ROUTED_LUT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
 
 
-def _stack_table_keys(layouts, experts: int) -> list[tuple]:
+def routed_table_keys(layouts, experts: int) -> list[tuple]:
     """``keys[p][e]``: the ``table_sha256`` of projection ``p`` (gate, up,
     down) of expert ``e``.  Every projection and every expert ``0 ..
     experts - 1`` appears exactly once; anything else is refused by name."""
@@ -418,7 +418,7 @@ def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backen
     each layout's ``table_sha256`` (tessera#2560).  ``element_bytes`` is 2
     for the 16-bit LUT libraries and 1 for the E4M3 instruction and E2M1."""
     table = routed_fused_table_bytes(NATIVE_WINDOW_BITS, element_bytes=element_bytes, backend=backend)
-    plan = table_plan(_stack_table_keys(layouts, _exact_int(experts, "experts")))
+    plan = table_plan(routed_table_keys(layouts, _exact_int(experts, "experts")))
     return table * sum(rows for p, (rows, owner) in enumerate(plan) if owner == p)
 
 

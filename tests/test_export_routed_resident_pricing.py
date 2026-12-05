@@ -683,3 +683,19 @@ def test_a_manifest_priced_per_expert_table_is_repriced_from_its_wires(exported)
         row["total_bytes"] += extra
     assert stale != manifest
     assert export.reprice_routed_tables(stale, wires.__getitem__) == manifest
+
+
+def test_the_repricer_reads_each_role_as_the_serving_reader_does(exported):
+    """A wire that is not the manifest's role (gate's container under up's
+    name) is refused by the serving reader's own member check, and a routed
+    module with no roles has nothing to price: both refuse by name."""
+    import copy
+
+    manifest, wires, _tensors = exported
+    swapped = lambda name: wires[name.replace("up_proj", "gate_proj")]   # noqa: E731
+    with pytest.raises(ValueError, match=r"holds roles \[\('gate_proj'.*declares \[\('up_proj'"):
+        export.reprice_routed_tables(manifest, swapped)
+    empty = copy.deepcopy(manifest)
+    empty["modules"][STACK]["roles"] = []
+    with pytest.raises(ValueError, match="no roles has no wires to price"):
+        export.reprice_routed_tables(empty, wires.__getitem__)
