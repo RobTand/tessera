@@ -484,8 +484,8 @@ def unpack_fp16(data: bytes, count: int, device=None) -> torch.Tensor:
     return torch.from_numpy(array).to(device or "cpu")
 
 
-def require_legal_scale_base(scale_base: torch.Tensor, where: str) -> None:
-    """§6b's reserved base word, refused on the tensor path by name.
+def require_legal_scale_base(scale_base: torch.Tensor | bytes, where: str) -> None:
+    """§6b's reserved base word, refused on the packed and tensor paths.
 
     The scalar codec has always refused it -- ``fp8.e8m0_decode`` names 0xFF
     as E8M0's NaN, with no exponent and therefore no composed scale -- but
@@ -498,6 +498,10 @@ def require_legal_scale_base(scale_base: torch.Tensor, where: str) -> None:
     already on disk are accepted; the legal domain is the scalar codec's, not
     a restatement of it.
     """
+    if isinstance(scale_base, bytes):
+        if E8M0_NAN_BYTE not in scale_base:
+            return
+        scale_base = torch.frombuffer(bytearray(scale_base), dtype=torch.uint8)
     reserved = scale_base == E8M0_NAN_BYTE
     if bool(reserved.any()):
         raise ScaleCodecError(

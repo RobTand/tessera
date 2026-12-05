@@ -30,7 +30,7 @@ from ._encode_tables import _subset_table
 from .alphabet import AnchorForest, PayloadGrid, grid_digest, require_hardware_byte_grid
 from .encode import EncodedUnit, e2m1_value_table, grid_value_table, require_memory
 from .errors import GrammarError
-from .grammar import require_column_groups, superblock_count
+from .grammar import require_column_groups, require_release_counts
 from .manifest import BodyKind, RotationState, ScalePlaneKind
 from .shared_candidate import COMPONENT_NAMES, validate_pricing
 from .trellis import SUBSET_COUNT, ConvCode, TCQ, _ODS_GENERATORS  # noqa: F401
@@ -628,11 +628,7 @@ def release_order(
     whole unit writes one total and lets the reader respread it.
     """
     device = decoded.device
-    blocks = superblock_count(cols, superblock)
-    if len(counts) != blocks:
-        raise GrammarError(
-            f"{len(counts)} release counts for {blocks} superblocks"
-        )
+    require_release_counts(counts, decoded.numel() // cols, cols, superblock)
     flat = decoded.abs().reshape(-1)
     position = torch.arange(flat.numel(), device=device)
     block_of = (position % cols) // superblock
@@ -642,11 +638,6 @@ def release_order(
         if not count:
             continue
         members = position[block_of == index]
-        if count > members.numel():
-            raise GrammarError(
-                f"superblock {index} releases {count} of {members.numel()} "
-                "positions"
-            )
         order = torch.argsort(flat[members], descending=True, stable=True)
         chosen.append(members[order[:count]])
     if not chosen:

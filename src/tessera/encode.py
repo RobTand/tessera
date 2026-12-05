@@ -54,7 +54,7 @@ from .diagonals import (
 from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost
-from .grammar import release_quota, require_release_defined, require_scale_groups
+from .grammar import release_quota, require_release_counts, require_release_defined, require_scale_groups
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
 
@@ -2971,30 +2971,6 @@ def _encode_unit_steps(
             f"{rows} rows is not a whole number of arity-{arity} tuples; a "
             "k-tuple code spans k consecutive rows and cannot straddle the edge"
         )
-    # Two refusals stand between a caller and a released encode, and this one
-    # goes first because it is the substantive one: a k-tuple code stands for
-    # k positions, so there is no per-position code for an override to
-    # replace, and no width of RELEASE plane fixes that.  Asked after the
-    # width rule below, every tuple grid a recipe can select is told its
-    # problem is plane width instead -- E2M1x2 is 256 codes -- which is a
-    # reason a wider plane would remove and this one would not, and this
-    # refusal is left reachable only on a hand-built narrow tuple grid.
-    # Encoder-local on purpose: both readers carry their own arity refusal,
-    # and the width rule is the one tessera#180 gave a single home.
-    if released_positions and arity > 1:
-        raise GrammarError(
-            "release is not defined at arity > 1: an override replaces one "
-            "position's code, and a k-tuple code has no per-position code to "
-            "replace. The k-tuple trellis is what release was the alternative "
-            "to -- see docs/measurements/release-vs-tuple-trellis.md."
-        )
-    # A release stores a whole payload code and the RELEASE plane is one fixed
-    # width whatever the grid, so release is defined only where the grid's
-    # codes fit it.  The rule and its words live in ``grammar`` because the two
-    # readers owe the same refusal on the same bytes (tessera#180); asking here,
-    # before any work, is what keeps the message about release instead of the
-    # "value out of range for a 4-bit field" ``wire.pack_uniform`` would raise
-    # one call after the encoder that chose the codes.
     if released_positions:
         require_release_defined(grid)
 
@@ -4006,6 +3982,7 @@ def _canonical_release_order(
     """
     device = decoded.device
     counts = release_quota(total, cols, superblock)
+    require_release_counts(counts, decoded.numel() // cols, cols, superblock)
 
     flat = decoded.abs().reshape(-1)
     position = torch.arange(flat.numel(), device=device)
@@ -4016,22 +3993,6 @@ def _canonical_release_order(
         if not count:
             continue
         members = position[block_of == index]
-        if count > members.numel():
-            # Unreachable at any *legal* total: ``release_quota`` gives a
-            # superblock at most ``ceil(total * width / cols)`` releases, and
-            # ``total <= rows * cols`` bounds that by ``rows * width``, the
-            # positions the superblock has.  What it still catches is an
-            # illegal one -- more releases than the unit has positions -- and
-            # it catches it here, before ``layout``'s own range check, because
-            # the encoder places before it lays out.  It must never truncate:
-            # the reader regenerates this order from the placed count, so
-            # placing fewer releases than declared makes it respread a
-            # different total and recover a different set, corrupting exactly
-            # the positions release exists to protect.
-            raise GrammarError(
-                f"superblock {index} releases {count} of {members.numel()} "
-                "positions"
-            )
         magnitude = flat[members]
         # Stable descending sort: ties fall back to ascending position, which
         # makes the order total and so reproducible by the decoder.
