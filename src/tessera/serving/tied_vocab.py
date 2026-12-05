@@ -160,11 +160,17 @@ def build_tied_method(scheme, head, model):
         def embedding(self, layer, input_):
             prepared = layer.prepared
             result = prepared.gather(input_)
-            self.record(layer, prepared, "tied_vocab_gather", gather_pair(scheme["grid"]))
+            if input_.numel():
+                self.record(layer, prepared, "tied_vocab_gather", gather_pair(scheme["grid"]))
             return result
 
         def apply(self, layer, x, bias=None):
             prepared = layer.prepared
+            if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != prepared.device:
+                raise ValueError(
+                    f"{VOCAB_OWNER} projection expects BF16 [M, {cols}] on {prepared.device}, "
+                    f"got {x.dtype} {tuple(x.shape)} on {x.device}"
+                )
             if scheme["activation_contract"] == FP8_T1_UNFLOORED and x.shape[0]:
                 codes, scales = _unfloored_fp8(x)
                 result = prepared.apply(codes, a_scale=scales)
@@ -172,7 +178,8 @@ def build_tied_method(scheme, head, model):
                 result = prepared.apply(x)
             if bias is not None:
                 result = result + bias
-            self.record(layer, prepared, "tied_vocab_projection", prepared.launch_pair)
+            if x.shape[0]:
+                self.record(layer, prepared, "tied_vocab_projection", prepared.launch_pair)
             return result
 
     return TiedVocabularyMethod()

@@ -730,7 +730,12 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
         if target not in schemes:
             raise ValueError(f"explicit plan {name}: missing config scheme for {target}")
         scheme = schemes[target]
-        operator = module_activation_contract(record["family"], spec, name)
+        spec_for_operator = (
+            dict(spec, structure=record["structure"])
+            if "structure" in record and "structure" not in spec
+            else spec
+        )
+        operator = module_activation_contract(record["family"], spec_for_operator, name)
         if (module_activation_contract(record["family"], record, target) != operator
                 or module_activation_contract(scheme["family"], scheme, target) != operator):
             raise ValueError(f"explicit plan {name}: manifest or scheme differs from activation_contract {operator!r}")

@@ -138,23 +138,71 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
                     obj.quant_method.process_weights_after_loading(obj)
             assert not list(embed.parameters())
             assert storage_observation(root)["tied_vocab"]["retained_bf16_table_bytes"] == 0
-            with observe_routes() as events:
-                outputs.append(embed(ids))
+            from tools.tessera_served_kl import audit_pricing, audit_routes
+
+            spec = side["config_groups"]["tessera_model_embed_tokens"]["scheme"]
+            priced_bytes = (
+                manifest["modules"][OWNER]["resident_bytes_resident_mode"]
+                if tp == 1
+                else embed.prepared.packed_bytes()
+            )
+            rank_spec = dict(spec, resident_bytes_resident_mode=priced_bytes)
+            audit_pricing({embed: (OWNER, rank_spec)}, priced_bytes)
+
+            # Finding 1: both a retained full BF16 weight parameter and a 1-row BF16 view backed by
+            # the full table must fail BOTH audit_pricing and storage_observation.
+            full_bf16 = torch.empty(width, 64, dtype=torch.bfloat16, device=device)
+            embed.register_parameter("weight", torch.nn.Parameter(full_bf16, requires_grad=False))
+            try:
+                with pytest.raises(ValueError):
+                    audit_pricing({embed: (OWNER, rank_spec)}, priced_bytes)
+                with pytest.raises(ValueError, match="retained"):
+                    storage_observation(root)
+            finally:
+                del embed.weight
+            embed.register_buffer("leaked_row", full_bf16[:1], persistent=False)
+            try:
+                with pytest.raises(ValueError):
+                    audit_pricing({embed: (OWNER, rank_spec)}, priced_bytes)
+                with pytest.raises(ValueError, match="retained"):
+                    storage_observation(root)
+            finally:
+                del embed._buffers["leaked_row"]
+
+            # Finding 4: empty apply must validate width & dtype (on both tied method and underlying
+            # prepared dense op) and MUST NOT emit a served route event.
+            for bad_empty in (
+                torch.empty((0, 48), dtype=torch.bfloat16, device=device),
+                torch.empty((0, 64), dtype=torch.float32, device=device),
+            ):
+                with pytest.raises(ValueError):
+                    embed.quant_method.apply(embed, bad_empty)
+                with pytest.raises(ValueError):
+                    embed.prepared.apply(bad_empty)
+            with observe_routes() as empty_events:
                 assert embed(ids[:0]).shape == (0, 64)
                 assert embed.quant_method.apply(embed, ref[:0].to(device)).shape == (0, width)
+            assert empty_events == []
+
+            with observe_routes() as events:
+                outputs.append(embed(ids))
                 if device.type == "cuda":
                     projections.append(embed.quant_method.apply(embed, basis))
-            assert {event["kind"] for _, event in events} == {"tied_vocab_gather", "tied_vocab_projection"}
-            from tools.tessera_served_kl import audit_routes
-            spec = side["config_groups"]["tessera_model_embed_tokens"]["scheme"]
             routes = {"tied_vocab": dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})}
             def audit(records):
                 audit_routes(records, {embed: (OWNER, spec)}, events[0][1]["platform"], routes)
-            audit(events)
-            for mutation in ({"storage_id": "wrong"}, {"owner_id": 0}, {"symbol": "fallback"}):
-                with pytest.raises(ValueError):
-                    audit([*events[:-1], (embed, dict(events[-1][1], **mutation))])
-            assert len({(e["owner_id"], e["storage_id"]) for _, e in events}) == 1
+            if device.type == "cuda":
+                assert {event["kind"] for _, event in events} == {"tied_vocab_gather", "tied_vocab_projection"}
+                audit(events)
+                for mutation in ({"storage_id": "wrong"}, {"owner_id": 0}, {"symbol": "fallback"}):
+                    with pytest.raises(ValueError):
+                        audit([*events[:-1], (embed, dict(events[-1][1], **mutation))])
+                assert len({(e["owner_id"], e["storage_id"]) for _, e in events}) == 1
+            else:
+                # Without a nonempty projection dispatch, audit_routes must refuse gather-only events.
+                assert {event["kind"] for _, event in events} == {"tied_vocab_gather"}
+                with pytest.raises(ValueError, match="missing tied_vocab gather or projection"):
+                    audit(events)
             with pytest.raises(ValueError, match="token IDs"):
                 embed(torch.tensor([0.5], device=device))
             if device.type == "cpu":
@@ -258,3 +306,132 @@ def test_binding_refusals(tmp_path, monkeypatch, runtime_modules):
         with pytest.raises(ValueError, match="vocabulary keys"):
             dispatch.get_quant_method(head, "lm_head")
     lane.reset_for_tests()
+
+
+def test_default_fp8_tied_vocab_plan_matches_between_export_and_swap(tmp_path, monkeypatch):
+    from tessera.vocab_swap import swap_vocab
+
+    src, out = tmp_path / "source", tmp_path / "out"
+    src.mkdir()
+    source(src)
+    spec = {"grid": "E4M3", "q256": 1024}  # omitted activation_contract
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({KEY: spec}))
+    encode = embedding_export.encode_linear
+    monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: encode(*a, **dict(kw, scale_refit=0)))
+    monkeypatch.setattr(
+        sys, "argv",
+        ["export", str(src), str(out), "--device", "cpu", "--layers", "0",
+         "--allow-unserveable", "--target-platform", "gfx1201", "--plan-json", str(plan)],
+    )
+    export_serving.main()
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    cfg = json.loads((out / "config.json").read_text())
+    assert manifest["modules"][OWNER]["activation_contract"] == "e4m3_per_row_unfloored"
+    assert cfg["quantization_config"]["config_groups"]["tessera_model_embed_tokens"]["scheme"]["activation_contract"] == "e4m3_per_row_unfloored"
+
+    swapped = tmp_path / "swapped"
+    swap_vocab(out, src / "model.safetensors", swapped, spec, device="cpu")
+    swap_manifest = json.loads((swapped / "tessera_serving_manifest.json").read_text())
+    swap_cfg = json.loads((swapped / "config.json").read_text())
+    assert swap_manifest["modules"][OWNER]["activation_contract"] == "e4m3_per_row_unfloored"
+    assert swap_cfg["quantization_config"]["config_groups"]["tessera_model_embed_tokens"]["scheme"]["activation_contract"] == "e4m3_per_row_unfloored"
+
+
+def test_served_kl_score_accepts_tied_only_source_precision_body_and_rejects_retained_bf16(tmp_path):
+    import hashlib
+    import math
+    import numpy as np
+    from tessera.rdna_regdirect_launch import RDNA_DENSE_BF16_PAIR, gather_pair
+    from tessera.serving.storage import storage_identity
+    from tessera.serving.telemetry import emit_route
+    from tools import served_kl as kl
+    from tools.tessera_served_kl import score
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    gate = tmp_path / "gate.safetensors"
+    save_file({"input_ids": torch.tensor([[0, 1, 0]])}, str(gate))
+    teacher = np.log(np.array([[.75, .25], [.5, .5]]))
+    npy = tmp_path / "w0.npy"
+    np.save(npy, teacher)
+    t_manifest = tmp_path / "teacher_logits.json"
+    t_manifest.write_text(json.dumps({
+        "model": "bf16-teacher", "model_dtype": "bfloat16", "vocab_size": 2,
+        "model_sha256": "1" * 64, "gate_ids_sha256": digest(gate),
+        "windows": [{"path": "w0.npy", "sha256": digest(npy), "byte_count": npy.stat().st_size,
+                     "shape": [2, 2], "dtype": "float64"}],
+    }))
+    (tmp_path / "teacher_receipt.json").write_text(json.dumps({
+        "model": "bf16-teacher", "model_sha256": "1" * 64, "engine": {"dtype": "bfloat16"},
+        "teacher_logits_index_sha256": digest(t_manifest), "gate_ids_sha256": digest(gate),
+    }))
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    save_file({WIRE: torch.zeros(16, dtype=torch.uint8)}, ckpt / "model.safetensors")
+    (ckpt / "config.json").write_text(json.dumps({"vocab_size": 2}))
+    prepared_plane = torch.zeros(4, dtype=torch.int32)
+    priced = prepared_plane.nbytes
+    (ckpt / "tessera_serving_manifest.json").write_text(json.dumps({
+        "modules": {OWNER: {"structure": "tied_vocab", "grid": "BF16",
+                            "activation_contract": "bf16_unquantized",
+                            "resident_bytes_resident_mode": priced}},
+        "totals": {"resident_mode_bytes": priced},
+    }))
+
+    class TiedOnlyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            embed = torch.nn.Module()
+            embed.prepared = SimpleNamespace(named_tensors=lambda: [("plane", prepared_plane)])
+            embed.tied_storage_id = storage_identity([("plane", prepared_plane)])
+            embed.quant_method = SimpleNamespace(resident_tensors=lambda m: [("plane", prepared_plane)])
+            self.model.embed_tokens = embed
+            self.lm_head = embed
+
+        def forward(self, input_ids, positions):
+            embed = self.model.embed_tokens
+            emit_route(embed, kind="tied_vocab_gather", policy="TESSERA_BF16:resident",
+                       contract="bf16_unquantized", symbol=gather_pair("BF16")[0],
+                       decoder=gather_pair("BF16")[1], platform="gfx1201", state="served",
+                       prepared=embed.prepared)
+            return positions[:, None]
+
+        def compute_logits(self, hidden):
+            embed = self.lm_head
+            emit_route(embed, kind="tied_vocab_projection", policy="TESSERA_BF16:resident",
+                       contract="bf16_unquantized", symbol=RDNA_DENSE_BF16_PAIR[0],
+                       decoder=RDNA_DENSE_BF16_PAIR[1], platform="gfx1201", state="served",
+                       prepared=embed.prepared)
+            table = torch.tensor([[.5, .5], [.25, .75], [.75, .25]], dtype=torch.float64).log()
+            return table[hidden[:, 0]]
+
+        def generate(self, prompts, params, use_tqdm):
+            tokens = prompts[0]["prompt_token_ids"]
+            self(input_ids=torch.tensor(tokens), positions=torch.arange(len(tokens)))
+            sample = SimpleNamespace(token_ids=[0], logprobs=[{0: SimpleNamespace(logprob=math.log(.75))}])
+            logps = [None, {1: SimpleNamespace(logprob=math.log(.5))}, {0: SimpleNamespace(logprob=math.log(.25))}]
+            return [SimpleNamespace(outputs=[sample], prompt_logprobs=logps)]
+
+    model = TiedOnlyModel()
+    snapshot = kl.checkpoint_snapshot(ckpt)
+    out = tmp_path / "receipt.json"
+    args = SimpleNamespace(checkpoint=ckpt, gate_ids=gate, teacher_manifest=t_manifest,
+                           gate_ids_sha256=digest(gate), max_windows=1, out=out,
+                           mode="eager", platform="gfx1201", tessera_commit="2" * 40)
+    runtime = {"platform": "gfx1201"}
+    score(args, model, model, SimpleNamespace(prompt_logprobs=1), runtime, snapshot)
+    receipt = json.loads(out.read_text())
+    assert receipt["status"] == "pass"
+    assert set(receipt["routes"]) == {"tied_vocab", "dispatch_count", "fallback_count"}
+    assert receipt["pricing_audit"]["total_served_bytes"] == priced
+
+    # Retained BF16 parameter or 1-row view on embed must be rejected inside score().
+    bf16_table = torch.empty((128, 64), dtype=torch.bfloat16)
+    model.model.embed_tokens.register_buffer("leaked_view", bf16_table[:1], persistent=False)
+    args_leak = SimpleNamespace(**dict(vars(args), out=tmp_path / "receipt_leak.json"))
+    with pytest.raises(ValueError, match="pricing model\\.embed_tokens"):
+        score(args_leak, model, model, SimpleNamespace(prompt_logprobs=1), runtime, snapshot)
+    assert not (tmp_path / "receipt_leak.json").exists()

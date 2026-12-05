@@ -61,6 +61,12 @@ def _rdna_dense_e2m1(
     from ..rdna_fragment_wire_a4 import A4Fragment
 
     total = int(sum(role_rows))
+    cols = 16 * int(seeds[0].shape[3])
+    if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != words[0].device:
+        raise ValueError(
+            f"RDNA W4A4 dense expects BF16 [M, {cols}] on {words[0].device}, "
+            f"got {x.dtype} {tuple(x.shape)} on {x.device}"
+        )
     if int(x.shape[0]) == 0:
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x.contiguous(), float(input_global))

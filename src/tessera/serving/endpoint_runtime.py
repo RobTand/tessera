@@ -103,11 +103,15 @@ def storage_observation(model, worker_allocations=None):
         ew.require(head is embed, "tied_vocab lm_head has a different owner")
         storage = storage_identity(embed.prepared.named_tensors())
         ew.require(storage == head.tied_storage_id, "tied_vocab prepared storage changed")
-        retained = resident_storage_bytes((name, tensor) for module in (embed, head)
-            for name, tensor in planes(module) if tensor.dtype.is_floating_point
-            and tuple(tensor.shape) == (embed.num_embeddings_per_partition, embed.embedding_dim)
-            and str(tensor.dtype) == "torch.bfloat16")
-        ew.require(retained == 0, "tied_vocab retained BF16 table")
+        prepared_allocs = set(storage_allocations(embed.prepared.named_tensors()))
+        retained_allocs = {
+            alloc for module in (embed, head)
+            for alloc in storage_allocations(chain(module.named_parameters(recurse=False),
+                                                   module.named_buffers(recurse=False)))
+            if alloc not in prepared_allocs
+        }
+        retained = sum(size for _, _, size in retained_allocs)
+        ew.require(retained == 0, "tied_vocab retained non-prepared parameter or buffer storage")
         result["tied_vocab"] = {"owner_ids": [id(embed), id(head)], "storage_id": storage,
                                 "unique_resident_bytes": resident_storage_bytes(chain(planes(embed), planes(head))),
                                 "retained_bf16_table_bytes": retained}

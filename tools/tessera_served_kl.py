@@ -19,7 +19,7 @@ from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_P
 from tessera.metadata import FP8_T2
 from tessera.serving.rdna_target import rdna_launch_pair
 from tessera.serving.census import STRUCTURE_BY_RECORD_KIND
-from tessera.serving.storage import resident_storage_bytes, storage_identity
+from tessera.serving.storage import resident_storage_bytes, storage_allocations, storage_identity
 from tessera.serving.telemetry import observe_routes
 
 CHUNK_ROWS = 16
@@ -41,9 +41,13 @@ def live_modules(model, manifest):
 def audit_pricing(modules, manifest_total):
     total = 0
     for layer, (name, spec) in modules.items():
-        owned = list(layer.quant_method.resident_tensors(layer))
-        owned.extend((key, buf) for key, buf in layer.named_buffers(recurse=False) if key in ("row_scale", "scale_b"))
-        served = resident_storage_bytes(owned)
+        prepared = list(layer.quant_method.resident_tensors(layer))
+        params_and_buffers = [*layer.named_parameters(recurse=False), *layer.named_buffers(recurse=False)]
+        if spec.get("structure") == "tied_vocab":
+            prepared_allocs = set(storage_allocations(prepared))
+            extra = {alloc for alloc in storage_allocations(params_and_buffers) if alloc not in prepared_allocs}
+            kl.require(not extra, f"pricing {name}: tied_vocab retained non-prepared parameter or buffer storage")
+        served = resident_storage_bytes([*prepared, *params_and_buffers])
         priced = spec["resident_bytes_resident_mode"]
         kl.require(type(priced) is int and priced == served, f"pricing {name}: served {served}, priced {priced}")
         total += served
@@ -140,8 +144,13 @@ def score(args, llm, model, sampling, runtime, snapshot):
     if "model.safetensors.index.json" in files:
         checkpoint["weight_index_sha256"] = files["model.safetensors.index.json"]
     modules = live_modules(model, manifest)
+    for layer, (name, spec) in modules.items():
+        if spec.get("structure") == "tied_vocab":
+            kl.require(getattr(model, "lm_head", None) is layer, f"pricing {name}: tied_vocab lm_head has a different owner")
+    structures = {spec.get("structure", "dense") for _, spec in modules.values()}
+    required = structures if structures == {"tied_vocab"} else {"dense", "routed_moe"} | structures
     routes = {structure: dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
-              for structure in {"dense", "routed_moe"} | {spec.get("structure", "dense") for _, spec in modules.values()}}
+              for structure in sorted(required)}
     windows, anchors, chunks = [], [], []
     shape = (gate["rows"] - 1, teacher["vocab_size"])
     for i, record in enumerate(records):
