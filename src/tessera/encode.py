@@ -38,8 +38,13 @@ from ._encode_tables import (
     EncodedUnit,
     _canonical_release_order,
     _descendant_values,
+    _grid_peak,
+    _grid_peak_cached,
+    _grid_vector_table_cached,
+    _grid_vector_table_cpu,
     _lut_cost,
     _subset_table,
+    _torch_mode_active,
     _transition_tables,
     e2m1_value_table,
     grid_value_table,
@@ -51,8 +56,10 @@ from .alphabet import (
     GAUSSIAN_SOURCE,
     GROUP_SCALED_SOURCE,
     AnchorForest,
+    GridCacheKey,
     PayloadGrid,
     build_forest,
+    grid_cache_key,
 )
 from .diagonals import (
     Diagonals,
@@ -557,19 +564,15 @@ def viterbi_columns(
     return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
 
 
-@functools.lru_cache(maxsize=64)
-def _window_points_cpu(
-    grid: PayloadGrid, window_bits: int, sigma: "float | None", seed: int, half: int,
+def _build_window_points_cpu(
+    grid: PayloadGrid,
+    window_bits: int,
+    sigma: "float | None",
+    seed: int,
+    half: int,
+    peak: float,
 ) -> torch.Tensor:
-    """The table's points **before** they are snapped: ``[2^window_bits, arity]``.
-
-    Split out of ``_window_table_cpu`` so the spread a caller asked for can be
-    compared with the one the grid delivered (``window_table_reach``).  Both
-    halves are cached, so asking for the reach costs nothing a table build did
-    not already pay.
-    """
     size = 1 << window_bits
-    peak = max(abs(v) for v in grid.values)
     # Equal-mass quantiles of the modelled source, one set per coordinate.
     # ``sigma=None`` models what the per-half scale plane actually delivers
     # to the grid -- a Gaussian normalised by its own half's maximum, bounded
@@ -610,21 +613,119 @@ def _window_points_cpu(
 
 
 @functools.lru_cache(maxsize=64)
-def _window_table_cpu(
+def _window_points_cached(
+    key: GridCacheKey, window_bits: int, sigma: "float | None", seed: int, half: int,
+) -> torch.Tensor:
+    with torch.inference_mode(False), torch.no_grad():
+        return _build_window_points_cpu(
+            key.grid, window_bits, sigma, seed, half, _grid_peak_cached(key),
+        )
+
+
+def _window_points_cpu(
     grid: PayloadGrid, window_bits: int, sigma: "float | None", seed: int, half: int,
 ) -> torch.Tensor:
-    points = _window_points_cpu(grid, window_bits, sigma, seed, half)
-    vectors = grid_vector_table(grid, device="cpu").float()     # [codes, arity]
+    """The table's points **before** they are snapped: ``[2^window_bits, arity]``.
+
+    Split out of ``_window_table_cpu`` so the spread a caller asked for can be
+    compared with the one the grid delivered (``window_table_reach``).  Cached
+    through ``GridCacheKey`` so repeated calls on wide grids like BF16 never
+    hash ``grid.values``.
+    """
+    sigma_key = None if sigma is None else float(sigma)
+    key = None if _torch_mode_active() else grid_cache_key(grid)
+    if key is None:
+        return _build_window_points_cpu(
+            grid, int(window_bits), sigma_key, int(seed), int(half), _grid_peak(grid),
+        )
+    return _window_points_cached(key, int(window_bits), sigma_key, int(seed), int(half))
+
+
+def _window_reach_from_table(
+    points: torch.Tensor,
+    table: torch.Tensor,
+    vectors: torch.Tensor,
+    peak: float,
+) -> "WindowTableReach":
+    values = vectors[table.long()]
+    realised = float(values.abs().max())
+    requested = float(points.abs().max())
+    on_peak = int((values.abs().amax(dim=-1) >= peak - 1e-12).sum())
+    return WindowTableReach(
+        requested=requested,
+        realised=realised,
+        delivered=realised / requested if requested > 0 else 1.0,
+        saturated=on_peak,
+        # ``table`` is the code array -- one entry per table slot, shape
+        # ``[size]`` -- so its ``numel`` IS the entry count.  Dividing it by
+        # the arity halved ``size`` and doubled ``saturated_fraction`` on
+        # every arity>1 grid, where the fraction can then exceed 1.0.  It is
+        # the ``values`` array (``[size, arity]``) that carries the arity, and
+        # ``on_peak`` is already counted over its per-entry ``amax``.  This is
+        # a live path: ``E2M1X2_SUBCAP_RECIPE`` is a WINDOW body on the
+        # arity-2 grid and is what ``wire_recipe`` returns below the cap.
+        saturated_fraction=on_peak / float(table.numel()),
+        size=int(table.numel()),
+    )
+
+
+def _build_window_table_cpu(
+    grid: PayloadGrid,
+    points: torch.Tensor,
+    vectors: torch.Tensor,
+    values_f64: "torch.Tensor | None" = None,
+) -> torch.Tensor:
     # Nearest grid vector, ties to the lower code: E4M3's duplicate slots
     # (the two former NaNs, the negative zero) sit above the legal byte.
     if grid.arity == 1 and grid.size > 256:
-        codes = _nearest_scalar_code(points[:, 0], grid)
+        codes = _nearest_scalar_code(points[:, 0], grid, values=values_f64)
     else:
         codes = torch.cdist(points, vectors).argmin(dim=1)
     return codes.to(torch.uint8) if grid.size <= 256 else codes.to(torch.int32)
 
 
-def _nearest_scalar_code(points: torch.Tensor, grid: PayloadGrid) -> torch.Tensor:
+@functools.lru_cache(maxsize=64)
+def _window_table_and_reach_cached(
+    key: GridCacheKey, window_bits: int, sigma: "float | None", seed: int, half: int,
+) -> "tuple[torch.Tensor, tuple[float, float, float, int, float, int]]":
+    with torch.inference_mode(False), torch.no_grad():
+        grid = key.grid
+        points = _window_points_cached(key, window_bits, sigma, seed, half)
+        vectors = _grid_vector_table_cached(key, torch.float32)  # [codes, arity]
+        values_f64 = (
+            _grid_vector_table_cached(key, torch.float64).squeeze(1)
+            if grid.arity == 1 and grid.size > 256 else None
+        )
+        table = _build_window_table_cpu(grid, points, vectors, values_f64=values_f64)
+        reach = _window_reach_from_table(points, table, vectors, _grid_peak_cached(key))
+        return table, (
+            reach.requested,
+            reach.realised,
+            reach.delivered,
+            reach.saturated,
+            reach.saturated_fraction,
+            reach.size,
+        )
+
+
+def _window_table_cpu(
+    grid: PayloadGrid, window_bits: int, sigma: "float | None", seed: int, half: int,
+) -> torch.Tensor:
+    sigma_key = None if sigma is None else float(sigma)
+    key = None if _torch_mode_active() else grid_cache_key(grid)
+    if key is None:
+        points = _window_points_cpu(grid, int(window_bits), sigma_key, int(seed), int(half))
+        vectors = _grid_vector_table_cpu(grid, torch.float32)
+        return _build_window_table_cpu(grid, points, vectors)
+    return _window_table_and_reach_cached(key, int(window_bits), sigma_key, int(seed), int(half))[0]
+
+
+def _nearest_scalar_code(
+    points: torch.Tensor,
+    grid: PayloadGrid,
+    *,
+    values: "torch.Tensor | None" = None,
+) -> torch.Tensor:
     """``argmin_c |points - value(c)|``, ties to the lower code, exactly.
 
     The same answer ``cdist(...).argmin`` gives, computed the way a sorted
@@ -642,19 +743,21 @@ def _nearest_scalar_code(points: torch.Tensor, grid: PayloadGrid) -> torch.Tenso
     bf16 hardware's round-half-to-even; they differ only on exact midpoints
     of the table's Gaussian quantiles, which the receipt counts.
     """
-    values = torch.tensor(grid.values, device="cpu", dtype=torch.float64)
+    if values is None:
+        values = grid_vector_table(grid, device=points.device, dtype=torch.float64).squeeze(1)
+    dev = values.device
     order = torch.argsort(values, stable=True)
     ordered = values[order]
     # First code of each distinct value, in ascending value order.
-    keep = torch.ones(ordered.numel(), device="cpu", dtype=torch.bool)
+    keep = torch.ones(ordered.numel(), device=dev, dtype=torch.bool)
     keep[1:] = ordered[1:] != ordered[:-1]
-    uniq, ucode = ordered[keep], torch.zeros(int(keep.sum()), device="cpu", dtype=torch.long)
+    uniq, ucode = ordered[keep], torch.zeros(int(keep.sum()), device=dev, dtype=torch.long)
     # ``order`` is a stable sort, so among equal values the lowest code comes
     # first -- but only within the sort's own tie order, which is code order.
     ucode.scatter_reduce_(
         0, torch.cumsum(keep.long(), 0) - 1, order, reduce="amin", include_self=False
     )
-    p = points.double()
+    p = points.to(device=dev, dtype=torch.float64)
     right = torch.searchsorted(uniq, p).clamp(0, uniq.numel() - 1)
     left = (right - 1).clamp_min(0)
     dl, dr = (p - uniq[left]).abs(), (p - uniq[right]).abs()
@@ -743,30 +846,19 @@ def window_table_reach(
     the two, which is why it is reported beside the reach and not instead of
     it.
 
-    Costs nothing a table build did not already pay: both halves are cached.
+    Costs nothing a table build did not already pay: table and reach share one
+    cache entry.
     """
-    points = _window_points_cpu(grid, int(window_bits), sigma, int(seed), int(half))
-    table = _window_table_cpu(grid, int(window_bits), sigma, int(seed), int(half))
-    values = grid_vector_table(grid)[table.long()]
-    peak = max(abs(v) for v in grid.values)
-    realised = float(values.abs().max())
-    requested = float(points.abs().max())
-    on_peak = int((values.abs().amax(dim=-1) >= peak - 1e-12).sum())
+    sigma_key = None if sigma is None else float(sigma)
+    key = None if _torch_mode_active() else grid_cache_key(grid)
+    if key is None:
+        points = _window_points_cpu(grid, int(window_bits), sigma_key, int(seed), int(half))
+        table = _window_table_cpu(grid, int(window_bits), sigma_key, int(seed), int(half))
+        return _window_reach_from_table(
+            points, table, _grid_vector_table_cpu(grid, torch.float32), _grid_peak(grid),
+        )
     return WindowTableReach(
-        requested=requested,
-        realised=realised,
-        delivered=realised / requested if requested > 0 else 1.0,
-        saturated=on_peak,
-        # ``table`` is the code array -- one entry per table slot, shape
-        # ``[size]`` -- so its ``numel`` IS the entry count.  Dividing it by
-        # the arity halved ``size`` and doubled ``saturated_fraction`` on
-        # every arity>1 grid, where the fraction can then exceed 1.0.  It is
-        # the ``values`` array (``[size, arity]``) that carries the arity, and
-        # ``on_peak`` is already counted over its per-entry ``amax``.  This is
-        # a live path: ``E2M1X2_SUBCAP_RECIPE`` is a WINDOW body on the
-        # arity-2 grid and is what ``wire_recipe`` returns below the cap.
-        saturated_fraction=on_peak / float(table.numel()),
-        size=int(table.numel()),
+        *_window_table_and_reach_cached(key, int(window_bits), sigma_key, int(seed), int(half))[1]
     )
 
 
@@ -3025,7 +3117,7 @@ def _encode_unit_steps(
     )
     work = apply_diagonals(rotated, fitted) if fitted else rotated
 
-    peak = max(abs(v) for v in grid.values)
+    peak = _grid_peak(grid)
     scale_plane = ScalePlaneKind(scale_plane)
     # The reach spellings as told, before the CHANNEL branch resolves
     # ``channel_sigma=None`` to the grid default for its own arithmetic: the
@@ -3039,6 +3131,7 @@ def _encode_unit_steps(
     channel_rows = effective_rows = None
     body_reach = None
     table_reach = None
+    channel_window_codes = None
     if scale_plane is ScalePlaneKind.CHANNEL:
         from .scale_channel import default_channel_sigma, initial_channel_scale
 
@@ -3057,13 +3150,33 @@ def _encode_unit_steps(
         # re-imposes the bound after refit passes, and is off by default.
         if body is BodyKind.WINDOW:
             reach_sigma = channel_sigma if window_sigma is None else window_sigma
-            reach_codes = window_table(
-                grid, window_bits, sigma=reach_sigma, seed=window_seed, half=half, device=device,
-            )
-            reach = float(grid_vector_table(grid, device)[reach_codes.long()].abs().max())
-            table_reach = window_table_reach(
+            channel_window_codes = window_table(
                 grid, window_bits, sigma=reach_sigma, seed=window_seed, half=half,
             )
+            key = None if _torch_mode_active() else grid_cache_key(grid)
+            sigma_key = None if reach_sigma is None else float(reach_sigma)
+            cached_codes = cached_reach = None
+            if key is not None:
+                cached_codes, cached_reach = _window_table_and_reach_cached(
+                    key, int(window_bits), sigma_key, int(window_seed), int(half),
+                )
+            if (cached_codes is not None
+                    and channel_window_codes.device.type == "cpu"
+                    and channel_window_codes.dtype == cached_codes.dtype
+                    and torch.equal(channel_window_codes, cached_codes)):
+                table_reach = WindowTableReach(*cached_reach)
+            else:
+                points = _window_points_cpu(
+                    grid, int(window_bits), reach_sigma, int(window_seed), int(half),
+                )
+                vectors_live = grid_vector_table(grid, channel_window_codes.device)
+                table_reach = _window_reach_from_table(
+                    points.to(channel_window_codes.device),
+                    channel_window_codes,
+                    vectors_live,
+                    peak,
+                )
+            reach = table_reach.realised
         else:
             reach = max(
                 float(grid_vector_table(grid, device)[
@@ -3171,9 +3284,12 @@ def _encode_unit_steps(
         # built (and cached) this exact table.
         table_half = group if scale_plane is ScalePlaneKind.MX else half
         window_table_key = (grid, window_bits, table_sigma, window_seed, table_half)
-        window_codes = window_table(
-            grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
-        )
+        if channel_window_codes is not None:
+            window_codes = channel_window_codes.to(device=device)
+        else:
+            window_codes = window_table(
+                grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
+            )
         # The table as indices, once: ``trellis_pass`` reads a state's code
         # through it at every span of every pass, and converting the stored
         # uint8/int32 table there made a fresh copy per span, rate and unit.

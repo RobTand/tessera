@@ -34,7 +34,7 @@ from functools import lru_cache
 
 import torch
 
-from .alphabet import GAUSSIAN_SOURCE, PayloadGrid
+from .alphabet import GAUSSIAN_SOURCE, GridCacheKey, PayloadGrid, grid_cache_key
 from .errors import GrammarError
 
 __all__ = [
@@ -52,8 +52,12 @@ __all__ = [
 _FP16_MAX = 65504.0
 
 
-@lru_cache(maxsize=16)
-def _default_sigma(name: str, values: "tuple[float, ...]", arity: int) -> float:
+@lru_cache(maxsize=32)
+def _default_sigma_cached(key: GridCacheKey) -> float:
+    return _default_sigma(key.grid.values)
+
+
+def _default_sigma(values: "tuple[float, ...]") -> float:
     """The RTN-optimal Gaussian spread on the grid's scalar values, in grid units.
 
     Derived from the objective rather than chosen: over a **quarter-binade**
@@ -124,7 +128,17 @@ def default_channel_sigma(grid: PayloadGrid) -> float:
     (and a TCQ forest under this plane) models the same Gaussian.  It is the
     starting point the refit moves from, not a constraint on the fit.
     """
-    return _default_sigma(grid.name, tuple(grid.values), grid.arity)
+    # Check all three PyTorch mode stacks inline so scale_channel stays decoupled from _encode_tables.
+    if (
+        torch._C._len_torch_dispatch_stack()
+        or torch._C._len_torch_function_stack()
+        or torch._ops._len_torch_dispatch_stack_pre_dispatch()
+    ):
+        return _default_sigma(grid.values)
+    key = grid_cache_key(grid)
+    if key is None:
+        return _default_sigma(grid.values)
+    return _default_sigma_cached(key)
 
 
 def check_refit_metric(metric: torch.Tensor, cols: int) -> torch.Tensor:

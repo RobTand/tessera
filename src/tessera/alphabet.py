@@ -364,6 +364,9 @@ class PayloadGrid:
                     )
 
 
+_E2M1_PAIR_GRID: "PayloadGrid | None" = None
+
+
 def tuple_grid(base: PayloadGrid, k: int, partition: str = "coset") -> PayloadGrid:
     """``k`` consecutive positions quantised as one code over ``base**k``.
 
@@ -396,6 +399,12 @@ def tuple_grid(base: PayloadGrid, k: int, partition: str = "coset") -> PayloadGr
         )
     if k == 1:
         return base
+    if (k == 2 and partition == "coset"
+            and _E2M1_PAIR_GRID is not None and base is E2M1_GRID
+            and _registered_entry(base) is not None):
+        pair_entry = _registered_entry(_E2M1_PAIR_GRID)
+        if pair_entry is not None:
+            return _grid_from_fields(pair_entry[2])
     size = base.size**k
     if size > 1 << 16:
         raise GrammarError(
@@ -530,7 +539,121 @@ def _grid_digest_fields(grid: PayloadGrid) -> tuple:
 # Populated from the registry's already-computed digests after its construction.
 # Identity keys avoid PayloadGrid's generated hash walking the whole BF16 grid.
 # Strong references prevent object-id reuse; the roster bounds retained state.
+# Each entry holds ``(registered_grid, digest, immutable_fields_tuple)``.
 _REGISTERED_GRID_DIGESTS: dict[int, tuple[PayloadGrid, str, tuple]] = {}
+# Keyed by ``id(fields[1])`` (the immutable ``values`` tuple) so fresh shells
+# from ``tuple_grid(E2M1_GRID, 2)`` resolve in O(1) without exposing the
+# registered ``PayloadGrid`` instance in ``SERIALISABLE_GRIDS``.
+_REGISTERED_VALUES_DIGESTS: dict[int, tuple[PayloadGrid, str, tuple]] = {}
+
+
+def _grid_from_fields(fields: tuple) -> PayloadGrid:
+    """Construct a private ``PayloadGrid`` directly from validated wire fields."""
+    snap = object.__new__(PayloadGrid)
+    object.__setattr__(snap, "name", fields[0])
+    object.__setattr__(snap, "values", fields[1])
+    object.__setattr__(snap, "native", fields[2])
+    object.__setattr__(snap, "arity", fields[3])
+    object.__setattr__(snap, "keys", fields[4])
+    object.__setattr__(snap, "partition", fields[5])
+    return snap
+
+
+def _registered_entry(
+    grid: PayloadGrid,
+) -> "tuple[PayloadGrid, str, tuple] | None":
+    cached = _REGISTERED_GRID_DIGESTS.get(id(grid))
+    if cached is not None and cached[0] is grid:
+        if all(now is saved for now, saved in zip(_grid_digest_fields(grid), cached[2])):
+            return cached
+    if type(grid) is PayloadGrid:
+        cached = _REGISTERED_VALUES_DIGESTS.get(id(grid.values))
+        if cached is not None:
+            if all(now is saved for now, saved in zip(_grid_digest_fields(grid), cached[2])):
+                return cached
+    return None
+
+
+def _snapshot_fields(grid: PayloadGrid) -> "tuple | None":
+    """Snapshot an unregistered/modified grid iff every field is a wire-safe builtin.
+
+    Never coerces numeric subclasses (e.g. a ``float`` subclass whose
+    ``__float__`` disagrees with its stored C double) and declines in-memory
+    names/values/ranks/codes that ``grid_digest`` cannot pack: non-qualifying
+    payloads return ``None`` so callers bypass caching and read ``grid``
+    directly.
+    """
+    if not (type(grid.name) is str and type(grid.partition) is str and type(grid.arity) is int):
+        return None
+    try:
+        grid.name.encode("utf-8")
+        grid.partition.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    values = tuple(grid.values)
+    for value in values:
+        t = type(value)
+        if t is float:
+            continue
+        if t is int:
+            try:
+                float(value)
+            except OverflowError:
+                return None
+            continue
+        return None
+    native = None if grid.native is None else tuple(grid.native)
+    if native is not None and not all(type(code) is int and 0 <= code <= 0xFFFFFFFF for code in native):
+        return None
+    if grid.keys is None:
+        keys = None
+    elif type(grid.keys) is tuple and all(type(key) is tuple for key in grid.keys):
+        keys = grid.keys
+    else:
+        keys = tuple(tuple(key) for key in grid.keys)
+    if keys is not None and not all(
+        all(type(rank) is int and 0 <= rank <= 0xFFFFFFFF for rank in key) for key in keys
+    ):
+        return None
+    return (grid.name, values, native, grid.arity, keys, grid.partition)
+
+
+class GridCacheKey:
+    """Content-addressed LRU key carrying an immutable snapshot tuple."""
+
+    __slots__ = ("digest", "_fields")
+
+    def __init__(self, digest: str, fields: tuple) -> None:
+        self.digest = digest
+        self._fields = fields
+
+    @property
+    def grid(self) -> PayloadGrid:
+        """Fresh ``PayloadGrid`` shell over the immutable wire field tuple."""
+        return _grid_from_fields(self._fields)
+
+    def __hash__(self) -> int:
+        return hash(self.digest)
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, GridCacheKey) and self.digest == other.digest
+
+
+def grid_cache_key(grid: PayloadGrid) -> "GridCacheKey | None":
+    """Return a content-addressed ``GridCacheKey`` for ``grid``, or ``None`` if uncacheable.
+
+    Unmodified registered grids resolve in O(1) against an immutable field
+    tuple without walking ``grid.values``; unregistered builtin grids are
+    snapshotted once before digesting so concurrent list mutation cannot poison
+    any cache entry.
+    """
+    entry = _registered_entry(grid)
+    if entry is not None:
+        return GridCacheKey(entry[1], entry[2])
+    fields = _snapshot_fields(grid)
+    if fields is None:
+        return None
+    return GridCacheKey(grid_digest(_grid_from_fields(fields)), fields)
 
 
 def grid_digest(grid: PayloadGrid) -> str:
@@ -557,13 +680,9 @@ def grid_digest(grid: PayloadGrid) -> str:
     it is enforced at construction rather than re-stated here so the byte
     stream, and with it every registered digest, stays exactly what it was.
     """
-    cached = _REGISTERED_GRID_DIGESTS.get(id(grid))
-    if cached is not None and cached[0] is grid:
-        # All saved fields are recursively immutable builtins. Even an
-        # object.__setattr__ bypass of frozen=True invalidates this shortcut
-        # when it replaces a field. Unknown/mutable grids still hash values.
-        if all(now is saved for now, saved in zip(_grid_digest_fields(grid), cached[2])):
-            return cached[1]
+    entry = _registered_entry(grid)
+    if entry is not None:
+        return entry[1]
 
     import hashlib
     import struct
@@ -789,9 +908,10 @@ def GAUSSIAN_SOURCE(count: int = 1 << 14, sigma: float = 1.0) -> tuple[float, ..
 #: to the tensor and are not reproducible by a reader from any identifier, so
 #: admitting one needs the values themselves on the wire -- a VALUES plane, a
 #: second schema change.  That is a deferral, not an oversight.
+_E2M1_PAIR_GRID = tuple_grid(E2M1_GRID, 2)
 SERIALISABLE_GRIDS: "dict[str, PayloadGrid]" = {
     grid_digest(grid): grid
-    for grid in (E2M1_GRID, tuple_grid(E2M1_GRID, 2), E4M3_GRID, BF16_GRID)
+    for grid in (E2M1_GRID, _E2M1_PAIR_GRID, E4M3_GRID, BF16_GRID)
 }
 
 
@@ -803,21 +923,20 @@ def _registered_grid_digests() -> dict[int, tuple[PayloadGrid, str, tuple]]:
         # mutable numeric subclasses. Check the closed registry once, never
         # the payload on each read. Later registry additions remain uncached.
         if (type(grid) is PayloadGrid
-                and type(grid.name) is str and type(grid.partition) is str
-                and type(grid.arity) is int
                 and type(grid.values) is tuple
-                and all(type(value) in (float, int) for value in grid.values)
-                and (grid.native is None or (
-                    type(grid.native) is tuple
-                    and all(type(code) is int for code in grid.native)))
+                and (grid.native is None or type(grid.native) is tuple)
                 and type(grid.keys) is tuple
-                and all(type(key) is tuple and all(type(rank) is int for rank in key)
-                        for key in grid.keys)):
-            result[id(grid)] = (grid, digest, _grid_digest_fields(grid))
+                and all(type(key) is tuple for key in grid.keys)):
+            fields = _snapshot_fields(grid)
+            if fields is not None:
+                result[id(grid)] = (grid, digest, fields)
     return result
 
 
 _REGISTERED_GRID_DIGESTS = _registered_grid_digests()
+_REGISTERED_VALUES_DIGESTS = {
+    id(entry[2][1]): entry for entry in _REGISTERED_GRID_DIGESTS.values()
+}
 
 
 def _forest_plane_failure(grid: PayloadGrid) -> "str | None":
