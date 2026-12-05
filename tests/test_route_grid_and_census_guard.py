@@ -159,13 +159,13 @@ def test_census_guard_would_catch_a_decoder_short_map():
 
 
 def _expectation_guard(source):
-    """Read the unique direct family guard in main, not another function's local."""
-    main = next(node for node in ast.parse(source).body
-                if isinstance(node, ast.FunctionDef) and node.name == "main")
-    guards = [node for node in main.body if isinstance(node, ast.Assign)
+    """Read the unique direct family guard in the census body."""
+    census = next(node for node in ast.parse(source).body
+                  if isinstance(node, ast.FunctionDef) and node.name == "_run_census")
+    guards = [node for node in census.body if isinstance(node, ast.Assign)
               and any(isinstance(target, ast.Name) and target.id == "missing"
                       for target in node.targets)]
-    assert len(guards) == 1, "census main must expose one unambiguous family-map guard"
+    assert len(guards) == 1, "census body must expose one unambiguous family-map guard"
     return ast.unparse(guards[0])
 
 
@@ -173,7 +173,7 @@ def test_expectation_guard_ignores_an_unrelated_population_helper():
     source = '''def population_guard():
     missing = sorted(set(batch) ^ set(decode))
 
-def main():
+def _run_census():
     missing = sorted(set(TESSERA_FAMILIES) - (set(contract_for) & set(decoder_for)))
 '''
     assert "TESSERA_FAMILIES" in _expectation_guard(source)

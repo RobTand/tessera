@@ -3223,6 +3223,7 @@ ts_py_library(
         "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
         "test_pack_levels_zero_width_refusal.py",
+        "test_pack_verify_perf.py",
         "test_pack_window_planes.py",
         "test_packaging.py",
         "test_packed_stock_fixed_tolerance.py",
@@ -4315,16 +4316,13 @@ ts_py_test(
         "//experiments:t8r_speed/finalize_native_build",
         "//experiments:tessera385_bench",
         "//experiments:ts5_census_check",
-        "//experiments:ts5_lfm_served_bound",
         "//experiments:ts5_lfm_teacher_bound",
         "//experiments:window_gemv_load",
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
-        "//src/tessera:serving/build_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
-        "//tools:_flux_gpu_jobspec",
         "//tools:tessera_lane_preflight",
         ":test_census_engagement_lib",
         ":test_d41_e2m1_geometry_lib",
@@ -4486,16 +4484,13 @@ ts_py_test(
         "//experiments:t8r_speed/finalize_native_build",
         "//experiments:tessera385_bench",
         "//experiments:ts5_census_check",
-        "//experiments:ts5_lfm_served_bound",
         "//experiments:ts5_lfm_teacher_bound",
         "//experiments:window_gemv_load",
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:export_serving",
         "//src/tessera:identity",
-        "//src/tessera:serving/build_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
-        "//tools:_flux_gpu_jobspec",
         "//tools:tessera_lane_preflight",
         ":test_census_engagement_lib",
         ":test_d41_e2m1_geometry_lib",
@@ -4524,10 +4519,12 @@ ts_py_library(
     ],
     deps = [
         "//experiments:ts111_replay_cell_agreement",
+        "//experiments:ts5_lfm_served_bound",
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/runtime_image",
         "//tools:__init__",
+        "//tools:_flux_gpu_jobspec",
         "//tools:tessera_route_census",
     ],
 )
@@ -12185,6 +12182,7 @@ ts_py_library(
         "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
         "test_pack_levels_zero_width_refusal.py",
+        "test_pack_verify_perf.py",
         "test_pack_window_planes.py",
         "test_packaging.py",
         "test_packed_stock_fixed_tolerance.py",
@@ -16814,6 +16812,49 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:errors",
+        "//src/tessera:wire",
+    ],
+)
+
+ts_py_test(
+    name = "test_pack_verify_perf",
+    path = "tests/test_pack_verify_perf.py",
+    library = ":test_pack_verify_perf_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_pack_verify_perf.bytes",
+    path = "tests/test_pack_verify_perf.py",
+    library = ":test_pack_verify_perf_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_pack_verify_perf_lib",
+    srcs = [
+        "test_pack_verify_perf.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_encode_tables",
+        "//src/tessera:alphabet",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:kernel_wire",
+        "//src/tessera:lane_planes",
+        "//src/tessera:linear_encoding",
+        "//src/tessera:manifest",
+        "//src/tessera:trellis",
+        "//src/tessera:unit_codec",
         "//src/tessera:wire",
     ],
 )
@@ -30488,6 +30529,8 @@ ts_py_library(
     ],
     deps = [
         "//experiments:ts5_lfm_served_bound",
+        "//src/tessera:__init__",
+        "//src/tessera:checkpoint_identity",
     ],
 )
 
@@ -30527,7 +30570,9 @@ ts_py_library(
     deps = [
         "//experiments:ts5_census_check",
         "//src/tessera:__init__",
+        "//src/tessera:checkpoint_identity",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/scheme",
         "//tools:__init__",
         "//tools:tessera_route_census",

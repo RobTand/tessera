@@ -1,11 +1,13 @@
 """The census receives the selected image, including through shell wrappers."""
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 
@@ -50,6 +52,7 @@ def _plugin_runtime(tmp_path, reference=IMAGE, resolved=IMAGE):
     podman.write_text(f"#!{sys.executable}\n" + r'''
 import json, os, pathlib, sys
 args=sys.argv[1:]; root=pathlib.Path(os.environ['CONTROL'])
+with (root/'calls').open('a') as f: f.write(json.dumps(args)+'\n')
 if args[:2]==['image','inspect']: print('sha256:'+'0'*64+'\t'+json.dumps([os.environ['RESOLVED']]))
 elif args[0]=='info': print('true')
 elif args[0]=='create':
@@ -100,6 +103,59 @@ def test_the_wrapper_exports_the_resolved_digest_not_the_tag_it_was_asked_for(tm
     assert proc.returncode == 0, proc.stdout + proc.stderr
     payload = json.loads(proc.stdout.splitlines()[-1])
     assert payload['container_env'][CENSUS_IMAGE_ENV] == IMAGE
+
+
+DRIVER = ROOT / "experiments/ts5_lfm_served_bound.py"
+
+
+def test_census_options_pass_the_flux_launcher_parser(tmp_path):
+    tree = ast.parse(DRIVER.read_text())
+    assignment, = (node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                   and isinstance(node.value, ast.List) and node.value.elts
+                   and isinstance(node.value.elts[0], ast.Constant)
+                   and node.value.elts[0].value == "experiments/tessera_plugin_run.sh")
+    model = tmp_path / "model"
+    namespace = dict(NAME="old-census-name", model_real=model, local=tmp_path, commit="test-head")
+    exec(compile(ast.Module(body=[assignment], type_ignores=[]), str(DRIVER), "exec"), namespace)
+    command = namespace["command"]
+    parse = runpy.run_path(str(ROOT / "tools/_flux_gpu_jobspec.py"))["container_options"]
+    options, *_ = parse([*command[1:command.index("--")], "--entrypoint", "bash", "sha256:" + "0" * 64])
+    assert f"{model}:/model:ro" in options
+
+
+@pytest.mark.parametrize('driver, launches', [
+    ('moe', 1), ('gemv', 2), ('cache-A', 1), ('cache-B', 1),
+])
+def test_census_wrappers_pass_launcher_options(tmp_path, driver, launches):
+    env = _plugin_runtime(tmp_path)
+    out = Path(env['RUNS'])
+    model = tmp_path / 'model'
+    model.mkdir()
+    out.mkdir()
+    env.update(TS=str(ROOT), WT=str(ROOT), RUNS=str(out), EXT=str(out / 'ext'),
+               IMG=IMAGE, FLUX_SCRATCH=str(tmp_path / 'scratch'))
+    if driver == 'moe':
+        script = (ROOT / 'experiments/ts5_moe_served.sh').read_text()
+        invocation = script[script.index('"$HERE/tessera_plugin_run.sh"'):script.index('rc_census=${PIPESTATUS')]
+        env.update(HERE=str(ROOT / 'experiments'), load_model=str(model), OUT=str(out),
+                   census_dir=str(out), MODE='resident', COMMIT='test-head', CENSUS_MEM_UTIL='0.35')
+        command = ['bash', '-o', 'pipefail', '-c', invocation]
+    elif driver == 'gemv':
+        env.update(A=str(model), B=str(model))
+        command = ['bash', str(ROOT / 'experiments/ts104_gemv_census.sh')]
+    else:
+        env.update(MODEL=str(model), TS91_NO_LOCK='1')
+        command = ['bash', str(ROOT / 'experiments/ts91_cache_key_repro.sh'), driver[-1], 'fixture']
+    result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    calls = [json.loads(line) for line in (tmp_path / 'calls').read_text().splitlines()]
+    creates = [call for call in calls if call[0] == 'create']
+    assert len(creates) == launches, result.stdout + result.stderr
+    for create in creates:
+        assert f'{model}:/model:ro' in create
+        name = create[create.index('--name') + 1]
+        receipt = json.loads((out / f'container-{name}.json').read_text())
+        assert receipt['removed'] and receipt['scratch_removed']
 
 
 # --------------------------------------- the census checks its own claim ---

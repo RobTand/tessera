@@ -39,7 +39,7 @@
 set -euo pipefail
 WT=${WT:-$(cd "$(dirname "$0")/.." && pwd)}
 RUNS=${RUNS:-/home/rob/tessera-runs/ts91}
-MODEL=${MODEL:-/mnt/shared/tessera-runs/allocated/qwen3-0.6b-uniform-R1006}
+MODEL=$(realpath -e -- "${MODEL:-/mnt/shared/tessera-runs/allocated/qwen3-0.6b-uniform-R1006}")
 # The box GPU lock.  Set TS91_NO_LOCK=1 when the CALLER already holds it: the
 # chain below runs four censuses back to back, and re-queueing between them on
 # a box five agents are waiting on would spread one experiment over hours (and
@@ -76,9 +76,9 @@ echo "AOT keys before: [$before]"
 set +e
 EXT=$EXT_A "$GPULOCK" "$WT/experiments/tessera_plugin_run.sh" \
   -e TESSERA_SERVE_MODE=streamed \
-  -v "$RUNS":"$RUNS" -v /mnt/shared:/mnt/shared:ro -v "$CACHE":/root/.cache/vllm \
+  -v "$RUNS":"$RUNS" -v "$MODEL:/model:ro" -v "$CACHE":/root/.cache/vllm \
   $extra -- \
-  "python3 tools/tessera_route_census.py '$MODEL' '$out' --runtime-image \"\$TESSERA_CENSUS_RUNTIME_IMAGE\" --tessera-commit $COMMIT $flag" \
+  "python3 tools/tessera_route_census.py /model '$out' --runtime-image \"\$TESSERA_CENSUS_RUNTIME_IMAGE\" --tessera-commit $COMMIT $flag" \
   2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 set -e

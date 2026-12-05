@@ -28545,6 +28545,10 @@
     "state": "CLOSED",
     "title": "Persistent window Viterbi plans can reuse traceback storage across unordered CUDA streams"
    },
+   "2440": {
+    "state": "OPEN",
+    "title": "[P1] Emit engine-load checkpoint_identity in route_census/2 and support serve_checkpoint in tessera_plugin_served.sh"
+   },
    "245": {
     "state": "CLOSED",
     "title": "Generic packed window GEMV truncates BF16 and other wide ALPHABET codes to uint8"

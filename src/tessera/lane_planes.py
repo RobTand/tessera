@@ -14,7 +14,7 @@ from __future__ import annotations
 import torch
 
 from .alphabet import AnchorForest
-from .decode import _replay_tables
+from .decode import _replay_tables_ready
 from .errors import GrammarError
 from .manifest import RotationState
 from .trellis import ConvCode, SUBSET_COUNT
@@ -331,7 +331,7 @@ def build_history_lut(
     same 512 bytes either way.  Built from ``_replay_tables`` so it cannot
     disagree with the reference decoder.
     """
-    subsets, _table_next, table_sub = _replay_tables(forest, code, device)
+    subsets, _table_next, table_sub = _replay_tables_ready(forest, code, device)
     blocks = torch.tensor(forest.blocks, device=device, dtype=torch.uint8)
     points = subsets.shape[1]
     lut = torch.zeros((1 << (memory_bits := code.memory + 1)) * points,
@@ -380,7 +380,7 @@ def build_subset_values(
     no ``(label, point)`` table at all.  Same 2 KB per unit; the same
     permutation for every unit at a rate.
     """
-    subsets, _table_next, _table_sub = _replay_tables(forest, code, device)
+    subsets, _table_next, _table_sub = _replay_tables_ready(forest, code, device)
     arity = forest.grid.arity
     values = build_anchor_values(forest, device).reshape(-1, arity)
     return values[subsets.reshape(-1).long()].reshape(-1).contiguous()
@@ -402,7 +402,7 @@ def build_span2_luts(
     tables and the forest's block layout only, never on what a block
     reconstructs to, so every unit at a rate shares them.
     """
-    subsets, _table_next, table_sub = _replay_tables(forest, code, device)
+    subsets, _table_next, table_sub = _replay_tables_ready(forest, code, device)
     if len(forest.blocks) > (1 << 15):
         raise GrammarError(
             f"{len(forest.blocks)} anchors does not fit the int16 subset table; "
@@ -838,7 +838,7 @@ def build_subset_nibbles(forest: AnchorForest, code: ConvCode, device: str = "cu
     """
     from .stock import e2m1_nibbles
 
-    subsets, _table_next, _table_sub = _replay_tables(forest, code, device)
+    subsets, _table_next, _table_sub = _replay_tables_ready(forest, code, device)
     anchors = subsets.reshape(-1).tolist()
     codes = torch.tensor(
         [int(forest.blocks[anchor][0]) for anchor in anchors], dtype=torch.long

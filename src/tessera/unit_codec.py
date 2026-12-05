@@ -765,11 +765,13 @@ def read_unit_artifact(blob: bytes, device="cpu") -> torch.Tensor:
     return _read_container_artifact(parse(blob), device)
 
 
-def _read_container_artifact(art: ParsedArtifact, device="cpu") -> torch.Tensor:
+def _read_container_artifact(
+    art: ParsedArtifact, device="cpu", memo: "dict | None" = None
+) -> torch.Tensor:
     """Private half of ``read_unit_artifact``: decode tensors from a
     ``ParsedArtifact`` returned directly by ``container.parse`` (which has
     already verified container, terminal and plane digests)."""
-    parsed = _parse_container_artifact(art, device)
+    parsed = _parse_container_artifact(art, device, memo=memo)
     return reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
 
 
@@ -955,7 +957,9 @@ def _resolve_tcq_profile(manifest: Manifest, memo: "dict | None" = None) -> "tup
     return code, grid
 
 
-def _resolve_window_grid(manifest: Manifest) -> PayloadGrid:
+def _resolve_window_grid(
+    manifest: Manifest, memo: "dict | None" = None
+) -> PayloadGrid:
     """The payload grid a WINDOW body's profile id binds.
 
     No convolutional code to recover: the profile binds the body kind, the
@@ -966,14 +970,27 @@ def _resolve_window_grid(manifest: Manifest) -> PayloadGrid:
     plane = manifest.scale_plane
     body, window_bits = manifest.body, manifest.window_bits
     seed, wsigma, csigma = _reach_attrs(manifest)
+    rates = manifest.rates
+    key = None
+    if memo is not None:
+        key = (manifest.encoder_profile_id, span, plane.kind.name,
+               body.name, window_bits, seed, wsigma, csigma,
+               len(rates), hash(rates))
+        table = memo.get("__window_grid")
+        if table is not None:
+            stored = table.get(key)
+            if stored is not None and stored[1] == rates:
+                return stored[0]
     grid = None
     for known in SERIALISABLE_GRIDS.values():
         if encoder_profile_id(
-            None, manifest.rates, known, span, plane.kind, body, window_bits,
+            None, rates, known, span, plane.kind, body, window_bits,
             seed, wsigma, csigma,
         ) == manifest.encoder_profile_id:
             grid = known
             break
+    if grid is not None and memo is not None:
+        memo.setdefault("__window_grid", {})[key] = (grid, rates)
     if grid is None:
         raise GrammarError(
             "encoder_profile_id matches no payload grid this reader "
@@ -1148,7 +1165,7 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
     if body is BodyKind.WINDOW:
         # No convolutional code to recover: the profile binds the body kind,
         # the window width, the rates and the grid.
-        grid = _resolve_window_grid(manifest)
+        grid = _resolve_window_grid(manifest, memo)
         _require_plane_grid(plane.kind, grid)
         # A window position may spend the grid's whole width (``_plan_for``).
         validate_rate_schedule(rates, manifest.branch.root, grid.payload_bits,
@@ -1202,9 +1219,16 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
     )
     widths = completion_widths_for(rates, grid.rate_cap, completion_limit,
                                    memo=memo)
-    forests = _read_forest_planes(
-        rates, chunks[PlaneKind.ALPHABET], chunks[PlaneKind.DESCENDANT], grid
-    )
+    forest_cache = memo.setdefault("__forest_planes", {})
+    alphabet_bytes = chunks[PlaneKind.ALPHABET]
+    descendant_bytes = chunks[PlaneKind.DESCENDANT]
+    forest_key = (tuple(sorted(set(rates))), grid_digest(grid), alphabet_bytes, descendant_bytes)
+    cached_forests = forest_cache.get(forest_key)
+    if cached_forests is None:
+        forests = _read_forest_planes(rates, alphabet_bytes, descendant_bytes, grid)
+        forest_cache[forest_key] = tuple(forests.items())
+    else:
+        forests = dict(cached_forests)
     _check_scale_plane_shape(plane.kind, elements, geometry)
     return ParsedMetadata(
         manifest=manifest, terminal=terminal, body=body, code=code, grid=grid,
@@ -1230,8 +1254,10 @@ def parse_unit_artifact(blob: bytes, device="cpu") -> ParsedUnit:
     return _parse_container_artifact(parse(blob), device)
 
 
-def _parse_container_artifact(art: ParsedArtifact, device) -> ParsedUnit:
-    metadata = _metadata_from_container(art, device)
+def _parse_container_artifact(
+    art: ParsedArtifact, device, memo: "dict | None" = None
+) -> ParsedUnit:
+    metadata = _metadata_from_container(art, device, memo=memo)
     if metadata.body is BodyKind.WINDOW:
         return _window_unit(metadata, device)
     return _tcq_unit(metadata, device)
