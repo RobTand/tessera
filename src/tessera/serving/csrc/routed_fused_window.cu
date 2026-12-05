@@ -2442,11 +2442,10 @@ void check_words(const torch::Tensor& words, const char* name, int64_t N, int ti
                 " words must hold every ", tile_rows, "-row tile of each projection");
 }
 // The slot and shared-memory checks both host entries make.
-void check_slot(int mode, int64_t slot_words, const torch::Tensor& on, int bmt, bool paired = false,
-                bool shared = false) {
+void check_slot(int mode, int64_t slot_words, const torch::Tensor& on, int bmt, bool paired = false) {
     TORCH_CHECK(slot_words % 4 == 0 && slot_words >= 4 && slot_words <= SLOT_WORDS_MAX,
                 "slot_words must be a multiple of 4 in [4, ", SLOT_WORDS_MAX, "]");
-    const int need = launch_smem_bytes(mode, (int)slot_words, bmt, paired, shared);
+    const int need = launch_smem_bytes(mode, (int)slot_words, bmt, paired);
     const int have = max_dynamic_smem_bytes(on.device().index());
     TORCH_CHECK(need <= have, "the ", (mode == 2 ? "down/dense" : "gate/up"), " launch at ", slot_words,
                 "-word slots and ", bmt, "-route superblocks needs ", need,
@@ -3623,10 +3622,10 @@ void check_activation(const torch::Tensor& x, const torch::Tensor& sfa) {
                 && reinterpret_cast<uintptr_t>(sfa.data_ptr()) % 4 == 0,
                 "sfa must be the contiguous uint8 [rows, K / 16] UE4M3 scales (linear layout)");
 }
-void check_fp4_slot(int mode, int64_t slot_words, const torch::Tensor& on, bool shared = false) {
+void check_fp4_slot(int mode, int64_t slot_words, const torch::Tensor& on) {
     TORCH_CHECK(slot_words % 4 == 0 && slot_words >= 4 && slot_words <= SLOT_WORDS_MAX,
                 "slot_words must be a multiple of 4 in [4, ", SLOT_WORDS_MAX, "]");
-    const int need = smem_bytes(mode, (int)slot_words, shared);
+    const int need = smem_bytes(mode, (int)slot_words);
     const int have = max_dynamic_smem_bytes(on.device().index());
     TORCH_CHECK(need <= have, "the E2M1 ", (mode == 2 ? "down/dense" : "gate/up"), " launch at ", slot_words,
                 "-word slots needs ", need, " bytes of dynamic shared memory per block; device ",
@@ -3777,7 +3776,7 @@ void routed_fused_forward(
         && paired_k32_scope(FAMILY_FP8, FAMILY_MMA8, (int)mode, false, false,
                             schedule_pair.r_lo, schedule_pair.two, (int)bm, (int)K, x.size(0),
                             (int)slot_words);
-    check_slot((int)mode, slot_words, x, (int)bm, paired, p.gate_up_shared);
+    check_slot((int)mode, slot_words, x, (int)bm, paired);
     p.slot_words = (int)slot_words;
     p.K = (int)K;
     p.N = (int)N;
@@ -4126,7 +4125,7 @@ void routed_fused_forward_fp4(
          {"lut0", lut0}, {"lut1", lut1}, {"ratio0", ratio0}, {"ratio1", ratio1},
          {"runs0", runs0}, {"runs1", runs1}, {"desc0", desc0}, {"desc1", desc1},
          {"offsets", offsets}, {"flat_sorted", flat_sorted}, {"rw_sorted", rw_sorted}, {"item_off", item_off}});
-    fp4::check_fp4_slot((int)mode, slot_words, x, shared);
+    fp4::check_fp4_slot((int)mode, slot_words, x);
 
     fp4::Params p{};
     if constexpr (T2) p.globals = f32_ptr(terms.globals);
