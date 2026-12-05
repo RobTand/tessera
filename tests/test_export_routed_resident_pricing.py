@@ -812,6 +812,28 @@ def test_the_repricer_refuses_a_wire_that_is_not_its_roles(exported_rdna):
         moved["wire"] = roles[target]["wire"]
         with pytest.raises(ValueError, match="must read its own wire"):
             export.reprice_routed_tables(swapped, wires.__getitem__)
+    # A renamed tensor+wire pair under the same storage expert id must still match the declared projection.
+    spoofed = copy.deepcopy(manifest)
+    spoofed_wires = dict(wires)
+    moved = next(role for role in spoofed["modules"][STACK]["roles"]
+                 if (role["storage_expert"], role["role"]) == (1, "up_proj"))
+    moved["tensor"] = f"{STACK}.1.review_extra.weight"
+    moved["wire"] = f"{STACK}.1.review_extra.wire"
+    spoofed_wires[moved["wire"]] = wires[roles[0, "up_proj"]["wire"]]
+    with pytest.raises(ValueError, match="projection"):
+        export.reprice_routed_tables(spoofed, spoofed_wires.__getitem__)
+    # Legitimate shard aliases (e.g. w3 -> up_proj) remain accepted.
+    aliased = copy.deepcopy(manifest)
+    aliased_wires = dict(wires)
+    moved_alias = next(role for role in aliased["modules"][STACK]["roles"]
+                       if (role["storage_expert"], role["role"]) == (1, "up_proj"))
+    orig_wire = moved_alias["wire"]
+    moved_alias["tensor"] = f"{STACK}.1.w3.weight"
+    moved_alias["wire"] = f"{STACK}.1.w3.wire"
+    aliased_wires[moved_alias["wire"]] = wires[orig_wire]
+    assert export.reprice_routed_tables(aliased, aliased_wires.__getitem__)["modules"][STACK][
+        "resident_bytes_resident_mode"
+    ] == manifest["modules"][STACK]["resident_bytes_resident_mode"]
 
 
 def test_the_repricer_refuses_a_library_or_contract_it_cannot_price(exported_rdna):

@@ -2290,7 +2290,7 @@ def assign_expert_unit_rungs(record, assignments):
     inverse = inverse_expert_ids(record["expert_ids"])
     for unit in record["units"]:
         unit["storage_expert"] = inverse[unit["expert"]]
-        unit["wire"] = routed_role_wire(record["stack"], unit)
+        unit["wire"] = routed_role_wire(record["stack"], unit, unit["projection"])
     return record
 
 

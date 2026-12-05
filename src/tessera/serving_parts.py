@@ -591,15 +591,24 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     return (owned - consumed) | outputs
 
 
-def routed_role_wire(stack: str, role) -> str:
+def routed_role_wire(stack: str, role, declared: str | None = None) -> str:
     """The wire a routed role reads: its storage expert's slot of the projection its tensor
     names.  The writer names each wire by it; the plan check and the repricer hold each role
-    to it, so no role reads another expert's wire."""
+    to it, so no role reads another expert's or another projection's wire."""
+    from .serving.dispatch_spec import MOE_SHARD_PROJECTIONS
+
     prefix = f"{stack}.{role['expert']}."
     tensor = role.get("tensor", "")
     if not tensor.startswith(prefix) or not tensor.endswith(".weight"):
         raise ValueError(f"{stack}: tensor {tensor!r} must retain its original expert id {role['expert']}")
-    return f"{stack}.{role['storage_expert']}.{tensor.removeprefix(prefix).removesuffix('.weight')}.wire"
+    source_name = tensor.removeprefix(prefix).removesuffix(".weight")
+    want = role.get("role") if declared is None else declared
+    canonical = MOE_SHARD_PROJECTIONS.get(source_name, source_name)
+    if want not in MOE_SHARD_PROJECTIONS.values() or canonical != want:
+        raise ValueError(
+            f"{stack}: tensor {tensor!r} names projection {source_name!r} "
+            f"(canonical {canonical!r}), not declared role {want!r}")
+    return f"{stack}.{role['storage_expert']}.{source_name}.wire"
 
 
 def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None,
