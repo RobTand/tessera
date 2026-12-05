@@ -1127,6 +1127,14 @@ For E experts, P projections, G groups, N rows and T = ceil(N/64), it charges
 Sum rates across experts and groups. Et and Pt count physical tables along each axis.
 A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide table.
 
+The kernels use `kperm`, `rate_offsets` and `expert_offsets` as raw offsets. Before a forward or DUMP of W4A16, W4A8 or W4A4,
+`tessera.rdna_index_check.check_rdna_indices` refuses values that point outside the planes, by plane name ([issue 2517](https://github.com/RobTand/tessera/issues/2517)).
+`kperm` must hold each original group once. `rate_offsets` must start at zero and hold sorted rates in 1..8.
+`expert_offsets` must start at zero, end at the length of `words`, and give each expert the word span of its rates.
+The host reads the planes once for each tensor version. A later call on the same tensors reads nothing, including a wire that a custom op rebuilds and a HIP graph capture.
+An inference tensor has no version counter, so the check reads it on every call.
+`repack_bf16_stack` and `repack_e4m3_stack` make version-tracked planes and check them before they return.
+
 The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
 On `gfx1201`, each lane loads eight E4M3FN activation bytes. WMMA takes FP8 operands.
 On `gfx1151`, each lane loads the full 16-byte activation row. WMMA takes FP16 operands.
