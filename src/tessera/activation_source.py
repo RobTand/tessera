@@ -622,6 +622,8 @@ class ActivationSource:
         (``capture_sha256``): the seal is taken on the first read, whichever
         path reads first, and every unit consumed afterwards must digest to
         what the seal covered, or this refuses by name (tessera#302).
+        A disk-backed unit asked for again at another plane is served from
+        the one read ``_unit_metric`` holds; every refusal here still runs.
         """
         key = self.unit_name(tensor_name)
         if key not in self.hessians:
@@ -631,18 +633,113 @@ class ActivationSource:
                 f"weights-only would raise nothing and quietly price a different "
                 f"artifact, so the export refuses instead"
             )
+        H, ldl, block, held = self._unit_metric(
+            key, in_features, device, rotation, with_diagonals, weight
+        )
+        objective = self.objective_for(scale_plane)
+        trailing = self.trailing_objective_for(scale_plane)
+        # ``encode_unit`` has no sentinel for "the trailing leg is plain":
+        # ``refit_metric_trailing=None`` there means *inherit the base leg*,
+        # so a plain trailing objective over a weighted base leg cannot be
+        # expressed -- the encode would weight the last pass exactly like the
+        # inner ones while the config recorded ``"plain"``.  That is the
+        # config-lying-about-the-bytes failure #103 exists to prevent, and
+        # ``encode_unit``'s own contract says refuse rather than ignore.  A
+        # plain trailing leg over a plain base leg is the same encode by both
+        # readings and is legal -- which is the S6B row of
+        # ``DEFAULT_REFIT_OBJECTIVE``.
+        if trailing == "plain" and objective != "plain":
+            raise GrammarError(
+                f"refit_objective_trailing='plain' on the "
+                f"{_PLANE_NAMES.get(scale_plane, scale_plane)} plane, whose "
+                f"base objective is {objective!r}: the encoder has no way to "
+                "un-weight one leg -- an unset trailing metric there means "
+                "'use the base leg's', so the bytes would carry "
+                f"{objective!r} on every pass while the config recorded "
+                "'plain'. Set the base leg to 'plain' too, or name the "
+                "trailing weight you want.")
+        kwargs: dict = {"refit_reach_floor": bool(self.refit_reach_floor)}
+        if ldl is not None:
+            kwargs["ldl"] = ldl.clone() if held else ldl
+            kwargs["ldl_block"] = block
+        H_out = (
+            H.clone()
+            if (held and (objective == "hessian" or trailing == "hessian"))
+            else H
+        )
+        if objective == "hessian":
+            kwargs["refit_metric"] = H_out
+        elif objective != "plain":
+            alpha = float(objective.removeprefix("h^"))
+            h = H.diagonal()
+            kwargs["refit_metric"] = (h / h.mean()).pow(alpha)
+        if trailing == "hessian":
+            kwargs["refit_metric_trailing"] = H_out
+        elif trailing is not None and trailing != "plain":
+            alpha = float(trailing.removeprefix("h^"))
+            h = H.diagonal()
+            kwargs["refit_metric_trailing"] = (h / h.mean()).pow(alpha)
+        kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
+        return kwargs
+
+    def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
+                     weight) -> tuple:
+        """``(H, ldl, block, held)`` for ``key`` in the encoder's working basis.
+
+        ``ldl`` and ``block`` are ``None`` with LDLQ off.  When a caller asks
+        for one unit repeatedly across multiple planes, rates or row slices
+        (for example PrismaQuant's multi-format ``wire-shard`` loop, or
+        partitioned row slices in ``export_serving``), none of these three
+        depends on the plane, the grid or the rate.  So a disk-backed reference owner's unit is read, authenticated and
+        factored once, and held in ONE slot until a call asks for another
+        unit, width, device or rotation.  Only a read that returned a private,
+        just-verified clone from an unbound owner is held -- never a plain
+        mapping's or a resident binding's tensor, which belong to the caller
+        and are proved again at every call, and never a ``with_diagonals``
+        metric, whose ``Du`` is fitted to the weight.  Holding does not depend
+        on ``TESSERA_SEAL_PREFETCH``: with prefetch off, the miss runs the
+        inline seal digest and then holds the verified private metric.  When
+        ``held`` is ``True``, callers must clone any tensor they expose in
+        returned kwargs so an encode that writes into its kwargs cannot reach
+        the next call.
+
+        What a held unit does not do is re-read its source file.  Its bytes
+        are the ones the commitment named when they were read, and no other
+        code has held them since, so they are what shapes the wire.  A file
+        changed under a held unit is refused at the next read of that unit.
+        """
         seal = self._seal()
         from .hessian_capture import REFERENCE_OWNER_TYPES
 
-        if (isinstance(self.hessians, REFERENCE_OWNER_TYPES)
-                and getattr(self, "_seal_memo", None) is not None):
+        slot = None
+        if isinstance(self.hessians, REFERENCE_OWNER_TYPES):
+            if not with_diagonals and self.hessians.resident_mapping() is None:
+                slot = (key, in_features, torch.empty(0, device=device).device,
+                        rotation)
+                held = getattr(self, "_held_unit", None)
+                if held is not None and held[0] == slot:
+                    H, ldl, block, ready = held[1]
+                    if ready is not None:
+                        stream = torch.cuda.current_stream(H.device)
+                        stream.wait_event(ready)
+                        H.record_stream(stream)
+                        if ldl is not None:
+                            ldl.record_stream(stream)
+                    return H, ldl, block, True
+            object.__setattr__(self, "_held_unit", None)
             # ``_read_and_verify`` returns a fresh private clone and the sha256
-            # it just verified from disk; the tensor has never been exposed to
-            # external code, so ``_require_sealed_unit`` need not re-hash it.
+            # it just verified from disk; when seal prefetch is enabled the
+            # tensor has never been exposed to external code, so
+            # ``_require_sealed_unit`` need not re-hash it.
             H, verified_sha256 = self.hessians._read_and_verify(key)
         else:
             H, verified_sha256 = self.hessians[key], None
-        self._require_sealed_unit(seal, key, H, _verified_sha256=verified_sha256)
+        use_verified = (
+            verified_sha256
+            if getattr(self, "_seal_memo", None) is not None
+            else None
+        )
+        self._require_sealed_unit(seal, key, H, _verified_sha256=use_verified)
         H = H.to(device=device, dtype=torch.float32)
         if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] != in_features:
             raise GrammarError(
@@ -674,50 +771,22 @@ class ActivationSource:
             H = transport_metric(
                 H, rotation, rotation_block_for(rotation, in_features), fitted
             )
-        kwargs: dict = {"refit_reach_floor": bool(self.refit_reach_floor)}
+        ldl = block = None
         if self.ldlq_sigma is not None:
             from .compensate import block_ldl, regularize_hessian
 
             H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma))
             block = self.block_for(H_reg)
-            kwargs["ldl"] = block_ldl(H_reg, block)
-            kwargs["ldl_block"] = block
-        objective = self.objective_for(scale_plane)
-        if objective == "hessian":
-            kwargs["refit_metric"] = H
-        elif objective != "plain":
-            alpha = float(objective.removeprefix("h^"))
-            h = H.diagonal()
-            kwargs["refit_metric"] = (h / h.mean()).pow(alpha)
-        trailing = self.trailing_objective_for(scale_plane)
-        # ``encode_unit`` has no sentinel for "the trailing leg is plain":
-        # ``refit_metric_trailing=None`` there means *inherit the base leg*,
-        # so a plain trailing objective over a weighted base leg cannot be
-        # expressed -- the encode would weight the last pass exactly like the
-        # inner ones while the config recorded ``"plain"``.  That is the
-        # config-lying-about-the-bytes failure #103 exists to prevent, and
-        # ``encode_unit``'s own contract says refuse rather than ignore.  A
-        # plain trailing leg over a plain base leg is the same encode by both
-        # readings and is legal -- which is the S6B row of
-        # ``DEFAULT_REFIT_OBJECTIVE``.
-        if trailing == "plain" and objective != "plain":
-            raise GrammarError(
-                f"refit_objective_trailing='plain' on the "
-                f"{_PLANE_NAMES.get(scale_plane, scale_plane)} plane, whose "
-                f"base objective is {objective!r}: the encoder has no way to "
-                "un-weight one leg -- an unset trailing metric there means "
-                "'use the base leg's', so the bytes would carry "
-                f"{objective!r} on every pass while the config recorded "
-                "'plain'. Set the base leg to 'plain' too, or name the "
-                "trailing weight you want.")
-        if trailing == "hessian":
-            kwargs["refit_metric_trailing"] = H
-        elif trailing is not None and trailing != "plain":
-            alpha = float(trailing.removeprefix("h^"))
-            h = H.diagonal()
-            kwargs["refit_metric_trailing"] = (h / h.mean()).pow(alpha)
-        kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
-        return kwargs
+            ldl = block_ldl(H_reg, block)
+            del H_reg
+        if slot is None or verified_sha256 is None:
+            return H, ldl, block, False
+        ready = None
+        if H.is_cuda:
+            ready = torch.cuda.Event()
+            ready.record(torch.cuda.current_stream(H.device))
+        object.__setattr__(self, "_held_unit", (slot, (H, ldl, block, ready)))
+        return H, ldl, block, True
 
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,
