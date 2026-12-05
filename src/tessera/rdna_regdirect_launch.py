@@ -1,6 +1,8 @@
 """Launch identities and supported targets for RDNA register-direct serving."""
 from __future__ import annotations
 
+from .rdna_layout import RDNA_RATE_MAX, rdna_slot_rates
+
 RDNA_REGDIRECT_PLATFORMS: frozenset[str] = frozenset({"gfx1151", "gfx1201"})
 LANE_RDNA_REGDIRECT: str = "rdna_regdirect"
 
@@ -43,7 +45,7 @@ def rdna_shape_reason(rows: int, columns: int, *, paired: bool = False) -> str |
     return None
 
 
-def rdna_window_layout_reason(rows, cols, window_bits, rates, *, paired):
+def rdna_window_layout_reason(rows, cols, window_bits, rates, *, paired, rate_max=RDNA_RATE_MAX):
     """Check the shape and rate schedule for RDNA register-direct."""
     reason = rdna_shape_reason(rows, cols, paired=paired)
     if reason is not None:
@@ -52,12 +54,10 @@ def rdna_window_layout_reason(rows, cols, window_bits, rates, *, paired):
         return f"window_bits must be an integer in 10..14, got {window_bits!r}"
     if len(rates) != cols:
         return f"rate schedule length {len(rates)} disagrees with cols {cols}"
-    for group in range(0, cols, 16):
-        r0 = rates[group]
-        if type(r0) is not int or not 1 <= r0 <= 8:
-            return f"rate {r0!r} at column {group} is outside RDNA's supported 1..8 range"
-        if any(r != r0 for r in rates[group:group + 16]):
-            return f"rate changes inside 16-column group {group // 16}"
+    try:
+        rdna_slot_rates(rates, rate_max=rate_max)
+    except ValueError as exc:
+        return str(exc)
     return None
 
 

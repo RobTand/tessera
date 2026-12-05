@@ -19,7 +19,7 @@ from .serving_parts import (
     RDNA_TILE_ROWS,
     dense_resident_bytes_resident_mode,
     is_rdna_pricing_backend,
-    rdna_group_rates,
+    rdna_slot_rates,
     rdna_regdirect_stack_bytes,
     require_resident_pricing_backend,
     routed_fused_unit_bytes,
@@ -165,7 +165,7 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
                 f"{field}.window_bits must match the native window width {NATIVE_WINDOW_BITS}")
     if on_rdna:
         try:
-            rdna_group_rates(rates)
+            rdna_slot_rates(rates)
         except ValueError as exc:
             _refuse("invalid_storage", field + ".rates", f"{field}.rates: {exc}")
     else:

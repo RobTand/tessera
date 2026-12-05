@@ -636,7 +636,7 @@ def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_tp2_and_fra
     with pytest.raises(GrammarError, match="multiples? of 16"):
         moe_route._require_rdna_routed_t2_stack(72, 64, classes, 1)
     bad_frac = [{"start": 0, "end": 2, "q256": {"w13": [896, 896], "w2": [1024]}}]
-    with pytest.raises(GrammarError, match="16-column group"):
+    with pytest.raises(GrammarError, match="K=16 group"):
         moe_route._require_rdna_routed_t2_stack(64, 64, bad_frac, 1)
     bad_hi = [{"start": 0, "end": 2, "q256": {"w13": [2304, 2304], "w2": [1024]}}]
     with pytest.raises(GrammarError, match="1\\.\\.8"):

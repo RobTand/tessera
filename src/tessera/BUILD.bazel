@@ -1234,6 +1234,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":rdna_layout",
         ":rdna_quant",
         ":wire",
     ],
@@ -1249,7 +1250,15 @@ ts_py_library(
         ":errors",
         ":kernel_window_gemv",
         ":rdna_fragment_wire",
+        ":rdna_layout",
         ":table_plan",
+    ],
+)
+
+ts_py_library(
+    name = "rdna_layout",
+    srcs = [
+        "rdna_layout.py",
     ],
 )
 
@@ -1298,6 +1307,7 @@ ts_py_library(
         ":lazy_neg",
         ":moe_activation",
         ":rdna_fragment_wire",
+        ":rdna_layout",
         ":rdna_quant",
         ":routed_class_dispatch",
         ":serving/__init__",
@@ -1349,6 +1359,7 @@ ts_py_library(
         ":lazy_neg",
         ":moe_activation",
         ":rdna_fragment_wire",
+        ":rdna_layout",
         ":rdna_quant",
         ":routed_class_dispatch",
         ":serving/__init__",
@@ -1362,6 +1373,10 @@ ts_py_library(
     name = "rdna_regdirect_launch",
     srcs = [
         "rdna_regdirect_launch.py",
+    ],
+    deps = [
+        ":__init__",
+        ":rdna_layout",
     ],
 )
 
@@ -1464,6 +1479,10 @@ ts_py_library(
     name = "resident_pricing",
     srcs = [
         "resident_pricing.py",
+    ],
+    deps = [
+        ":__init__",
+        ":rdna_layout",
     ],
 )
 
@@ -2254,6 +2273,7 @@ ts_py_library(
         ":moe_execution",
         ":moe_layout",
         ":native_window_moe",
+        ":rdna_layout",
         ":rdna_quant",
         ":rdna_regdirect",
         ":rdna_regdirect_bf16",

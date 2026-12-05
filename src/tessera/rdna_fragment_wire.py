@@ -8,6 +8,7 @@ import torch
 
 from .errors import GrammarError
 from .rdna_quant import _window
+from .rdna_layout import rdna_slot_rates
 from .wire import unpack_body
 
 
@@ -47,19 +48,13 @@ def _projection_count(group):
 
 
 def _group_rates(rates, cols=None):
-    r = np.asarray(rates)
-    if r.ndim == 1:
-        r = r[None, :]
-    if cols is None and r.ndim == 2:
-        cols = r.shape[1]
-    if r.ndim != 2 or not r.shape[0] or not cols or cols % 16 or r.shape[1] != cols:
-        raise GrammarError("RDNA rates need one entry per column in complete K=16 groups")
-    if r.dtype.kind not in "iu" or np.any((r < 1) | (r > 8)):
-        raise GrammarError("RDNA rate must be an integer from 1 to 8")
-    r = r.reshape(len(r), -1, 16)
-    if np.any(r != r[:, :, :1]):
-        raise GrammarError("rate changes inside an original K=16 group")
-    return r[:, :, 0].astype(np.int32)
+    try:
+        groups, _ = rdna_slot_rates(np.asarray(rates).tolist())
+    except ValueError as exc:
+        raise GrammarError(str(exc)) from None
+    if cols is not None and 16 * len(groups[0]) != cols:
+        raise GrammarError(f"RDNA rates need one entry per column, got {16 * len(groups[0])} for {cols}")
+    return np.array(groups, dtype=np.int32)
 
 
 def _unsigned_cpu(tensor, name):

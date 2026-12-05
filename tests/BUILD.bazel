@@ -11810,6 +11810,7 @@ ts_py_library(
         "//src/tessera:provenance.py",
         "//src/tessera:rdna_fragment_wire.py",
         "//src/tessera:rdna_fragment_wire_a4.py",
+        "//src/tessera:rdna_layout.py",
         "//src/tessera:rdna_quant.py",
         "//src/tessera:rdna_regdirect.py",
         "//src/tessera:rdna_regdirect_a4.py",

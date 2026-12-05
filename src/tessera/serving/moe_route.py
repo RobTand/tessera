@@ -741,6 +741,7 @@ def _require_regdirect_device(device, prefix):
 def _require_rdna_routed_t2_stack(hidden, intermediate, classes, tp_size):
     from fractions import Fraction
     from ..grammar import bresenham_rate_schedule
+    from ..rdna_layout import rdna_slot_rates
 
     if tp_size != 1:
         raise GrammarError("routed FP8 T2 requires TP1 for full-logical-K down quantization")
@@ -755,13 +756,10 @@ def _require_rdna_routed_t2_stack(hidden, intermediate, classes, tp_size):
             raise GrammarError("register-direct gate and up must share one rate schedule")
         for group, cols in (("w13", hidden), ("w2", intermediate)):
             rung = int(span["q256"][group][0])
-            schedule = bresenham_rate_schedule(Fraction(rung, 256), cols, cap=None)
-            for start in range(0, cols, 16):
-                r0 = schedule[start]
-                if not 1 <= r0 <= 8 or any(r != r0 for r in schedule[start:start + 16]):
-                    raise GrammarError(
-                        f"RDNA register-direct {group} q256={rung}: rate outside 1..8 or changes inside a 16-column group"
-                    )
+            try:
+                rdna_slot_rates(bresenham_rate_schedule(Fraction(rung, 256), cols, cap=None))
+            except ValueError as exc:
+                raise GrammarError(f"RDNA register-direct {group} q256={rung}: {exc}") from None
 
 
 def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):

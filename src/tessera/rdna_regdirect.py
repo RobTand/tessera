@@ -111,7 +111,7 @@ def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, 
     """Pack E by P E4M3 WindowGemvUnits into resident Wave32 fragment planes."""
     import torch
     from .kernel_window_gemv import unpack_tile_words
-    from .rdna_fragment_wire import _group_rates, repack_codes
+    from .rdna_fragment_wire import repack_codes
 
     pairs = [tuple(item) if isinstance(item, (tuple, list)) else (item,) for item in experts]
     if not pairs or len(pairs[0]) not in (1, 2) or any(len(pair) != len(pairs[0]) for pair in pairs):
@@ -124,7 +124,6 @@ def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, 
     byte_tables = []
     for pair in pairs:
         schedule = tuple(pair[0].rep.rates)
-        _group_rates(schedule, k)
         if n <= 0 or len(schedule) != k:
             raise GrammarError("invalid rows or column rates")
         schedules.append(schedule)
@@ -181,20 +180,15 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, 
     Add Et*Pt*2**L table bytes and 4*E*P*N scale bytes. Et=1 or Pt=1 shares
     the corresponding table axis. Et=0 charges a table already counted in another layer.
     """
-    from .rdna_fragment_wire import _group_rates, _projection_count
+    from .rdna_layout import rdna_regdirect_stack_bytes
 
-    groups = _group_rates(rates)
-    rows = _count(rows, "rows")
-    e = len(groups) if experts is None else _count(experts, "experts")
-    p = _projection_count(projection_group)
-    te = e if table_experts is None else _count(table_experts, "table_experts")
-    nt = p if tables_per_expert is None else _count(tables_per_expert, "tables_per_expert")
-    if rows <= 0 or e <= 0 or len(groups) not in (1, e) or te not in (0, 1, e) or nt not in (1, p):
-        raise GrammarError("invalid RDNA rows, expert schedules or physical table counts")
-    g, tiles = groups.shape[1], (rows + 63) // 64
-    rate_sum = int(groups.sum()) * (e // len(groups))
-    return (128 * tiles * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
-            + te * nt * _window(window_bits) + 4 * e * p * rows)
+    try:
+        return rdna_regdirect_stack_bytes(
+            "TESSERA_FP8", rows, rates.tolist() if hasattr(rates, "tolist") else rates,
+            projection_group=projection_group, window_bits=window_bits, experts=experts,
+            table_experts=table_experts, tables_per_expert=tables_per_expert)
+    except (TypeError, ValueError) as exc:
+        raise GrammarError(str(exc)) from None
 
 
 def _extension(x):

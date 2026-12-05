@@ -9,6 +9,7 @@ from operator import index
 from struct import pack, unpack
 
 from .errors import GrammarError
+from .rdna_layout import rdna_regdirect_stack_bytes, rdna_slot_rates
 from .table_plan import physical_table_counts as _physical_table_counts
 
 
@@ -34,14 +35,11 @@ def _positive_fp32(value, name):
 
 
 def _groups(rates):
-    rates = tuple(_integer(r, "rate") for r in rates)
-    if not rates or len(rates) % 16:
-        raise GrammarError("rates need complete groups of 16 columns")
-    groups = rates[::16]
-    if any(not 1 <= r <= 8 for r in groups):
-        raise GrammarError("rate must be in 1..8")
-    if any(r != groups[k // 16] for k, r in enumerate(rates)):
-        raise GrammarError("rate changes inside an original K=16 group")
+    """E2M1 scales belong to the original K=16 groups, so the slots are those groups."""
+    try:
+        (groups,), _ = rdna_slot_rates(tuple(_integer(r, "rate") for r in rates))
+    except ValueError as exc:
+        raise GrammarError(str(exc)) from None
     return groups
 
 
@@ -81,26 +79,12 @@ def _table_axes(e, p, table_experts, tables_per_expert, bank_shape=None, *, exte
 def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None,
                    table_experts=None, tables_per_expert=None):
     """Price E × P tables by default. Pass the packing counts, or table_experts=0 for an external bank."""
-    t = _geometry(rows, window_bits)
-    if projection_group not in ("down", "gate_up"):
-        raise GrammarError("projection_group must be down or gate_up")
-    p = 2 if projection_group == "gate_up" else 1
-    rates = tuple(rates)
     try:
-        iter(rates[0]) if rates else iter(())
-    except TypeError:
-        rates = (rates,)
-    groups = tuple(map(_groups, rates))
-    e = len(groups) if experts is None else _integer(experts, "experts")
-    if not groups or e <= 0 or len(groups) not in (1, e):
-        raise GrammarError("rates need one schedule or one per expert")
-    g = len(groups[0])
-    if any(len(schedule) != g for schedule in groups):
-        raise GrammarError("expert schedules must have the same number of groups")
-    te, nt = _table_axes(e, p, table_experts, tables_per_expert, external=True)
-    rate_sum = sum(map(sum, groups)) * (e // len(groups))
-    return (64 * t * p * (rate_sum + e * g) + 4 * e * (2 * g + 1) + 8 * (e + 1)
-            + te * nt * (1 << window_bits) + 20 * e * p)
+        return rdna_regdirect_stack_bytes("TESSERA_NVFP4", rows, rates, projection_group=projection_group,
+                                          window_bits=window_bits, experts=experts, table_experts=table_experts,
+                                          tables_per_expert=tables_per_expert)
+    except (TypeError, ValueError) as exc:
+        raise GrammarError(str(exc)) from None
 
 
 @dataclass(frozen=True)

@@ -29,7 +29,7 @@ if __package__:
     from .resident_pricing import (
         NATIVE_WINDOW_BITS, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS,
         ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits,
-        is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates,
+        is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_resident_bytes, rdna_slot_rates,
         rdna_regdirect_stack_bytes, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
         FUSED_RATE_MAX, require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (

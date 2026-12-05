@@ -7,6 +7,7 @@ from operator import index
 from typing import TYPE_CHECKING
 
 from .errors import GrammarError
+from .rdna_layout import rdna_regdirect_stack_bytes
 from .table_plan import physical_table_counts as _physical_table_counts
 from .lazy_neg import resolve_neg_float as _resolve_neg
 
@@ -30,23 +31,14 @@ def _size(window_bits):
     return 1 << int(window_bits)
 
 
-def _rates(rates):
-    # Lists, NumPy arrays and tensor schedules all expose the same integer values.
+def _price(rows, rates, family, **layout):
+    """The pricing leaf's bytes, refused as a GrammarError."""
     if hasattr(rates, "tolist"):
         rates = rates.tolist()
     try:
-        rows = list(rates)
-        if rows and not hasattr(rows[0], "__iter__"):
-            rows = [rows]
-        rows = [tuple(_count(r, "rate") for r in schedule) for schedule in rows]
-    except TypeError:
-        raise GrammarError("rates require one schedule per expert") from None
-    if not rows or not rows[0] or len(rows[0]) % 16 or any(len(r) != len(rows[0]) for r in rows):
-        raise GrammarError("rates need one entry per column in complete 16-column groups")
-    for r in rows:
-        if any(not 1 <= rate <= 8 or rate != r[i//16*16] for i, rate in enumerate(r)):
-            raise GrammarError("rates must be integers in 1..8 and agree within each 16-column group")
-    return [r[::16] for r in rows]
+        return rdna_regdirect_stack_bytes(family, rows, rates, **layout)
+    except (TypeError, ValueError) as exc:
+        raise GrammarError(str(exc)) from None
 
 
 def _same_words(a, b):
@@ -78,19 +70,8 @@ def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None,
     Use table_experts=0 when another projection stack already owns the tables.
     Omitted counts price E by P physical tables. A single schedule can describe all experts.
     """
-    groups = _rates(rates)
-    n = _count(rows, "rows")
-    e = len(groups) if experts is None else _count(experts, "experts")
-    p = {"gate_up": 2, "down": 1}.get(projection_group)
-    if p is None:
-        raise GrammarError("projection_group must be gate_up or down")
-    if n <= 0 or e <= 0 or len(groups) not in (1, e):
-        raise GrammarError("invalid rows or expert schedules")
-    et, pt = _table_axes(e, p, table_experts, tables_per_expert)
-    tiles, g = (n + 63) // 64, len(groups[0])
-    total = sum(map(sum, groups)) * (e // len(groups))
-    return (128*tiles*p*(total + e*g) + 4*e*(2*g+1) + 8*(e+1)
-            + 2*et*pt*_size(window_bits) + 4*e*p*n)
+    return _price(rows, rates, "TESSERA_BF16", projection_group=projection_group, window_bits=window_bits,
+                  experts=experts, table_experts=table_experts, tables_per_expert=tables_per_expert)
 
 
 @dataclass(frozen=True)
@@ -164,7 +145,6 @@ def repack_bf16_stack(experts, *, device=None, tables=None, table_experts=None, 
     schedules = []
     for pair in pairs:
         schedule = tuple(pair[0].rep.rates)
-        _rates(schedule)
         if n <= 0 or len(schedule) != k:
             raise GrammarError("invalid rows or column rates")
         schedules.append(schedule)

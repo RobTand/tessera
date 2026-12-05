@@ -13,7 +13,7 @@ from .arithmetic_models import validate_platform_token
 from .e4m3_operands import CUDA_PLUGIN_MIN_CAPABILITY, library_for
 from .embedding_layout import EmbeddingLayout
 from .metadata import module_activation_contract, requires_input_global_scale
-from .resident_pricing import FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates
+from .resident_pricing import FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_slot_rates
 from .structure import STRUCTURE_TIED_VOCAB
 from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_partition, require_tied_vocab,
                              require_untied_embedding, require_vocab_keys, tied_partition)
@@ -45,7 +45,7 @@ class EmbeddingPlan:
 def _require_tied_serving(family, rows, columns, rates, backend):
     """Refuse a tied vocabulary that the selected platform's fused gather and projection cannot serve."""
     if is_rdna_pricing_backend(backend):
-        rdna_group_rates(rates)
+        rdna_slot_rates(rates)
         return
     reason = (e2m1_shape_reason if family == "TESSERA_NVFP4" else fused_dense_shape_reason)(rows, columns)
     if reason is None and (max(rates) > FUSED_RATE_MAX or max(rates) - min(rates) > 1):
