@@ -160,6 +160,13 @@ def _unit(family, rows, rates, bits=WINDOW_BITS, row=None):
         family=family, initial_state=torch.zeros(len(rates), dtype=torch.int32))
 
 
+def _table_row(family, tables, group, part, expert):
+    """The served table bytes of one unit: zero, or ``k`` in every byte."""
+    k = {"one": 0, "per_expert": expert,
+         "per_projection": ("gate_proj", "up_proj", "down_proj").index(part)}[tables]
+    return torch.full(((1 << WINDOW_BITS) * (2 if family == "value" else 1),), k, dtype=torch.uint8)
+
+
 def _retained_unit_bytes(unit):
     return (unit.rep.words.numel() * unit.rep.words.element_size()
             + unit.scale.numel() * unit.scale.element_size()
@@ -259,11 +266,18 @@ def _distinct_storage_bytes(tensors):
 ])
 @pytest.mark.parametrize("rungs", [(1024, 1024), (896, 1024)])
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_actual_native_owner_matches_exported_accounting(monkeypatch, native_cpu_control, family, choice, element_bytes, rungs, tp_size):
+@pytest.mark.parametrize("tables", ["one", "per_expert", "per_projection"])
+def test_actual_native_owner_matches_exported_accounting(monkeypatch, native_cpu_control, family, choice, element_bytes, rungs, tp_size, tables):
+    """The owner's retained bytes equal the exporter's price, with one table
+    for the stack, one per expert, or one per projection (tessera#2560)."""
     monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, choice)
     lane = FAMILY_OF[family]
     layouts, cuts, metadata = _stack_layouts(rungs, tp_size=tp_size)
-    units = {key: _unit(lane, cut["rows"], cut["rates"]) for key, cut in cuts.items()}
+    rows = {key: _table_row(lane, tables, *key) for key in cuts}
+    for layout in layouts:
+        key = layout["group"], layout["projection"], layout["expert"]
+        layout["table_sha256"] = hashlib.sha256(rows[key].numpy().tobytes()).hexdigest()
+    units = {key: _unit(lane, cut["rows"], cut["rates"], row=rows[key]) for key, cut in cuts.items()}
     packed = _prepared_stack(lane, units, 2, metadata["expert_classes"])
     adapter = packed.adapter()
     native = packed.native_owner()
@@ -478,9 +492,12 @@ def _layouts(wires: dict) -> dict:
     return layouts
 
 
-@pytest.mark.parametrize("anchor", ["reference", "runtime"])
+@pytest.mark.parametrize("anchor", ["reference", "runtime", "loader"])
 def test_routed_stack_bytes_are_the_native_owner_allocation(exported, anchor, monkeypatch, native_cpu_control):
-    """Verified wires set the retained TP1 allocation, including the selected native table."""
+    """Verified wires set the retained TP1 allocation, including the selected
+    native table.  ``loader``: the units come from the written wires through
+    the serving loader (``prepare_window_compact``), so the manifest's price is
+    tied to the owner the wires build, tables included (tessera#2560)."""
     manifest, wires, _tensors = exported
     record = manifest["modules"][STACK]
     assert record["family"] == "TESSERA_FP8"
@@ -489,10 +506,22 @@ def test_routed_stack_bytes_are_the_native_owner_allocation(exported, anchor, mo
     metadata = {key: record[key] for key in ("expert_ids", "expert_classes")}
     library = record["native_library"]
     monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "f16" if library == "e4m3" else "e4m3")
-    if anchor == "runtime":
-        actual = _native_runtime_bytes("e4m3", units, EXPERTS, metadata, library)
-    else:
+    if anchor == "loader":
+        from tessera import kernel_wire
+        from tessera.compact_prep import parse_compact_expert, prepare_window_compact
+
+        # The word repack is a CUDA kernel; its CPU stand-in leaves the
+        # destination (same allocation, same size) as allocated.  Residency
+        # counts allocations, so every other plane and the table stay real.
+        monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+        units = {(group, part, expert): prepare_window_compact(
+                     parse_compact_expert(wires[f"{STACK}.{expert}.{part}.wire"], device="cpu")[0],
+                     device="cpu", plan=kg.Plan())
+                 for group, part, expert in layouts}
+    if anchor == "reference":
         actual = _native_reference_bytes(units, EXPERTS, metadata, library)
+    else:
+        actual = _native_runtime_bytes("e4m3", units, EXPERTS, metadata, library)
     assert record["resident_bytes_resident_mode"] == actual
     for (group, part, _e), (rows, cols, rates, bits) in layouts.items():
         assert fused_routed_unit_shape_refusal(
@@ -587,7 +616,8 @@ def test_glm_per_rank_pricing_matches_the_measured_load_bench():
 
 @pytest.mark.parametrize("q256", [448, 896, 1024])
 @pytest.mark.parametrize("tp_size", [1, 2])
-def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_size):
+@pytest.mark.parametrize("tables", ["one", "per_expert"])
+def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_size, tables):
     """Priced == served for TESSERA_NVFP4 routed MoE: gs13 and gs2 (+8 B), no counter table."""
     from fractions import Fraction
     from tessera import routed_fused_e2m1 as fp4
@@ -597,15 +627,16 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
 
     hidden, inter, experts = 512, 512, 2
     layouts = []
-    cuts = {}
+    cuts, codes = {}, {}
     for group, projections in MOE_GROUP_PROJECTIONS.items():
         rows, cols = (inter, hidden) if group == "w13" else (hidden, inter)
         rates = bresenham_rate_schedule(Fraction(q256, 128), cols, cap=8)
         for projection in projections:
             for expert in range(experts):
+                codes[group, projection, expert] = _table_row("e2m1", tables, group, projection, expert)
                 full = {"group": group, "projection": projection, "expert": expert, "rows": rows,
                         "cols": cols, "rates": rates, "window_bits": WINDOW_BITS,
-                        "table_sha256": hashlib.sha256(bytes(1 << WINDOW_BITS)).hexdigest()}
+                        "table_sha256": hashlib.sha256(codes[group, projection, expert].numpy().tobytes()).hexdigest()}
                 layouts.append(full)
                 cuts[group, projection, expert] = export.routed_unit_rank_cut(full, tp_size, 0)
 
@@ -615,7 +646,7 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
         rows, cols, rates = cut["rows"], cut["cols"], cut["rates"]
         rep = pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), rates)
         unit = WindowLutUnit(
-            rep=rep, codes=torch.zeros(1 << WINDOW_BITS, dtype=torch.uint8),
+            rep=rep, codes=codes[group, projection, expert],
             scale_plane=torch.zeros(rows * cols // 32, dtype=torch.uint8),
             scale_lut=torch.zeros(16, dtype=torch.uint8), global_scale=1.0,
             window_bits=WINDOW_BITS, rows=rows, cols=cols, arity=2, half=16,
@@ -630,6 +661,7 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
     monkeypatch.setattr(fp4, "_ext", lambda: None)
     owner = fp4.FusedRoutedE2M1MoE.from_bundles(
         bundles.gate, bundles.up, bundles.down, gs13=2.0, gs2=4.0)
+    held = 1 if tables == "one" else experts      # gate, up and down read one [held, 2^14] tensor
     actual = _distinct_storage_bytes([tensor for _name, tensor in owner.named_tensors()])
     assert actual == owner.resident_bytes()
     assert not hasattr(owner, "counters")
@@ -643,9 +675,9 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
         + sum(routed_fused_unit_bytes(WINDOW_BITS, cut["cols"], family="TESSERA_NVFP4")
               for cut in cuts.values())
         + 8  # gs13 and gs2 static input scales only
-        + (1 << WINDOW_BITS)  # the one zero code table every unit serves, held once
+        + held * (1 << WINDOW_BITS)  # the code tables, each held once
     )
-    assert {tuple(owner.gate.codes_all.shape)} == {(1, 1 << WINDOW_BITS)}
+    assert tuple(owner.gate.codes_all.shape) == (held, 1 << WINDOW_BITS)
     assert owner.gate.codes_all is owner.up.codes_all is owner.down.codes_all
     assert priced[1] == expected_tables
     assert sum(priced) == actual
