@@ -40,6 +40,18 @@ def require_rdna_pricing_backend(backend: str) -> None:
         )
 
 
+def pricing_backend(target_platform: str | None) -> str:
+    """The pricing backend of a ``--target-platform`` token: ``"cuda"`` for none or ``sm_*``, else RDNA."""
+    if target_platform is None or (type(target_platform) is str and target_platform.startswith("sm_")):
+        return "cuda"
+    if is_rdna_pricing_backend(target_platform):
+        return target_platform
+    raise ValueError(
+        f"--target-platform {target_platform!r} has no resident byte pricing "
+        f"(supported: sm_* for CUDA, or {', '.join(sorted(RDNA_PRICING_PLATFORMS))} for RDNA)"
+    )
+
+
 def require_resident_pricing_backend(backend: str, *, allow_rdna: bool = False) -> None:
     if type(backend) is str and backend == "cuda":
         return
@@ -331,6 +343,10 @@ def rdna_routed_stack_resident_bytes(
     return units_bytes, stack_bytes
 
 
+#: The column rates the fused routed and tied-vocabulary window launches read.
+FUSED_RATE_MAX = 8
+
+
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
                                       *, window_bits: int, tile_rows: int, backend: str = "cuda") -> int:
     """Price packed words, weight scales, init and has_init for one rank-local projection."""
@@ -342,7 +358,7 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     if rows <= 0 or cols <= 0 or len(rates) != cols or tile <= 0 or tile % 8:
         raise ValueError("invalid native routed unit geometry")
     bits = _require_native_window_bits(window_bits, "invalid native routed window layout")
-    if any(rate < 1 or rate > 8 for rate in rates):
+    if any(rate < 1 or rate > FUSED_RATE_MAX for rate in rates):
         raise ValueError("invalid native routed window layout")
     if family == "TESSERA_NVFP4":
         if tile != 512 or rows % 2 or cols % 16:

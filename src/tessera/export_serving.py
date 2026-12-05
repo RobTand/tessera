@@ -200,8 +200,9 @@ from tessera.stock import (  # noqa: E402
     share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, unique_json_pairs  # noqa: E402
+from tessera.resident_pricing import pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
-    BODY_LAYER, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
+    BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
     partition_owner, per_rank_fit_items, rdna_group_rates, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
@@ -1651,15 +1652,10 @@ def _routed_unit_bytes(family, layout, activation_contract=None, *, backend: str
 
 
 def _pricing_backend(target_platform: str | None) -> str:
-    if target_platform is None or (type(target_platform) is str and target_platform.startswith("sm_")):
-        return "cuda"
-    if is_rdna_pricing_backend(target_platform):
-        return target_platform
-    supported = ", ".join(sorted(RDNA_PRICING_PLATFORMS))
-    raise SystemExit(
-        f"--target-platform {target_platform!r} has no resident byte pricing "
-        f"(supported: sm_* for CUDA, or {supported} for RDNA)"
-    )
+    try:
+        return pricing_backend(target_platform)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def priced_platforms(target_platform: str | None, contract=None) -> frozenset[str]:
@@ -2939,7 +2935,7 @@ def _main(resources):
                                  "--cached-units or --require-lane")
             try:
                 embedding = plan_embedding(args.src, shards, src_config, choice, args.fit_tp_size,
-                                           backend=_pricing_backend(args.target_platform))
+                                           platform=args.target_platform)
             except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{EMBEDDING_WEIGHT}: {exc}") from exc
     if not (shapes or expert_shapes or routed_shapes or selected_names):
@@ -3922,9 +3918,12 @@ def _main(resources):
                     vocab_tensors[name] = (*tensor.shape, tensor.element_size())
                 if name == EMBEDDING_WEIGHT and embedding is not None:
                     module = module_of(name)
-                    blob, scheme, record, reference = encode_embedding(
-                        tensor.to(args.device), embedding, verify=not args.no_verify,
-                        fit_tp=args.fit_tp_size, stock_twin=twin is not None)
+                    try:
+                        blob, scheme, record, reference = encode_embedding(
+                            tensor.to(args.device), embedding, verify=not args.no_verify,
+                            fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale)
+                    except GrammarError as exc:
+                        raise SystemExit(f"{EMBEDDING_WEIGHT}: {exc}") from exc
                     shard_payload[module + ".wire_bytes"] = blob
                     if embedding_scale is not None:
                         shard_payload[module + ".trellis_input_global_scale"] = torch.tensor(embedding_scale, dtype=torch.float32)

@@ -24,7 +24,7 @@ An omitted structure defaults to dense. Dense records must match the declaration
 A `routed_experts` child gets credit from a `routed_moe` declaration only when the record kind is `moe`.
 A mismatch or unsupported structure gives the record zero cell coverage and makes launch agreement false.
 
-## Tied RDNA vocabulary
+## Tied quantized vocabulary (RDNA and CUDA)
 
 For LFM2 MoE with `tie_word_embeddings: true`, an object plan entry for
 `model.embed_tokens.weight` selects one `tied_vocab` container. The
@@ -36,17 +36,54 @@ The pinned vLLM constructor offers the output head to the quantizer and calls
 its `tie_weights` method. That method removes the input embedding's initial
 BF16 parameter and returns the embedding module. Both names now refer to
 the same module. Each rank loads the container once, cuts its rows, preserves
-the WINDOW history, prepares its RDNA planes and releases the staging tensors.
-For BF16 and E4M3, the loader copies the packed tile words to CPU.
+the WINDOW history, prepares its platform's planes and releases the staging tensors.
+For BF16 and E4M3 on RDNA, the loader copies the packed tile words to CPU.
 It unpacks codes in chunks and copies the completed fragment planes to the GPU.
 This path requires PP1, resident mode, an unextended vocabulary and no padding.
+
+`--target-platform` selects the planes. On RDNA (gfx1201, gfx1151) the owner is
+the register-direct dense module, and the gather is
+`tessera::rdna_regdirect_gather_*`. On CUDA (no target or `sm_*`) the owner is
+one fused dense role: `FusedVocabulary` for BF16 and E4M3, `E2M1Vocabulary` for
+E2M1. The projection is `tessera::fused_window_dense`
+(`_t2` for two-term FP8, `_e2m1` for W4A4). The gather is
+`tessera::fused_window_gather` or `tessera::fused_window_gather_e2m1`. It reads the
+same words, table, start state, run pair, descriptors and scales, with no Triton
+planes and no decoded copy. Each gather value is the table entry times the row scale. For E2M1 it is e2m1
+times the UE4M3 group scale times the wire's weight global. The value is rounded once to BF16.
+An ID outside the shard writes a zero row and reads no plane. The gather runs in one launch
+that reads IDs only on the device, with no host synchronization and no device assertion, and
+replays under CUDA graph capture. Live NVIDIA GB10 (`sm_121`, `torch 2.13.0+cu130`, `--strict-cuda`)
+runs verified 26/26 `@cuda` gather parity (BF16, E4M3 T1/T2/f16, E2M1 one-run and two-run, TP1/TP2),
+CUDA graph capture/replay, and misplaced-operand refusal cases in `tests/test_audit_byte_baseline.py`
+(`ƒ6Z2yc7VEqm`, `sparky`, `cuda_surface.executed=31`, 0 skipped, 0 uncollected) and 23/23 tie, load,
+gather, projection, pricing, and swap tests in `tests/test_tied_vocab_serving.py`
+(`f6ZBpyyzr9d`, `sparklina`, `cuda_surface.executed=5`, 0 skipped, 0 uncollected); end-to-end
+served KL and throughput on a full CUDA checkpoint remain unmeasured (see `tessera#2558`). The tied method quantizes one-term E4M3 with
+the high term of the CUDA two-term quantizer (unfloored per-row E4M3) and passes the codes and scales
+to the role, so the role is admitted as prequantized and the load does not need vLLM's FP8 quantizer.
+The loader refuses a cached library binary without the gather entry.
+
+The exporter refuses at plan time a CUDA shard that the fused lane cannot serve
+(`fused_dense_shape_reason`, `e2m1_shape_reason`, rates other than one rate or two
+adjacent rates in 1..`FUSED_RATE_MAX`, and E2M1 on a target without block-scaled FP4 MMA).
+For W4A4 it refuses an input global scale whose weight-to-input ratio is not a finite positive FP32
+value. The scheme of a CUDA shard records the priced
+`native_library` (`value`, `e4m3`, `e4m3mma` or `e2m1`), and an RDNA scheme has none. The loader
+refuses a checkpoint priced for the other platform, and an E4M3 device that selects a different table width.
+`serving_parts.dense_resident_bytes_resident_mode(..., tied_vocab=True)` prices the
+owner per rank: the routed unit and launch-table terms for BF16 and E4M3, and the
+dense E2M1 role plus its 4-byte weight global. `tests/test_audit_byte_baseline.py`
+checks that price against the owner's storage and the gather against the stock
+twin, on both platforms at TP1 and TP2.
 The input hook validates global IDs before vLLM masks them. vLLM reduces the
 rank-local gathers and joins the vocabulary logits.
 
 The endpoint records unique storage bytes across parameters, buffers and
 prepared planes. The tied record identifies both owners and counts retained
-BF16 table bytes. The served-KL audit requires both operations on the same
-allocations. These observations do not qualify a runtime contract cell.
+BF16 table bytes. The served-KL audit (`tools/tessera_served_kl.py`) requires both
+operations on the same allocations. It knows only the RDNA route pairs, so it cannot
+audit a CUDA tied vocabulary yet. These observations do not qualify a runtime contract cell.
 
 Run `python -m tessera.vocab_swap SOURCE BF16_SAFETENSORS NEW_DIRECTORY --entry JSON`
 to change the vocabulary of a monolithic serving checkpoint. A source-precision

@@ -999,7 +999,7 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
         if "activation_contract" not in scheme or declared["activation_contract"] == NVFP4_T2:
             raise ValueError(f"{target}: tied_vocab requires a supported explicit activation_contract")
         if declared["columns"] % 16:
-            raise ValueError(f"{target}: RDNA tied_vocab requires complete 16-column groups")
+            raise ValueError(f"{target}: tied_vocab requires complete 16-column groups on every platform")
     declared["structure"] = structure
     return declared
 

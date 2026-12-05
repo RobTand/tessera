@@ -356,7 +356,9 @@ class TesseraConfig(QuantizationConfig):
         Loaders check route-specific requirements. ``runtime_contract.json``
         records which routes have serving evidence on each platform.
         """
-        return 89
+        from ..e4m3_operands import CUDA_PLUGIN_MIN_CAPABILITY
+
+        return CUDA_PLUGIN_MIN_CAPABILITY
 
     @staticmethod
     def get_config_filenames() -> list[str]:

@@ -1,4 +1,4 @@
-"""Shared metadata validation and row gather for RDNA register-direct vocabularies."""
+"""Shared metadata validation and row gather for RDNA register-direct and CUDA fused-window vocabularies."""
 import torch
 
 _INT32_MAX = (1 << 31) - 1
@@ -17,11 +17,11 @@ def _check_ids_and_geometry(ids, rows, window_bits, *, even_rows=False):
     return (rows + 63) // 64, 1 << window_bits
 
 
-def _check_plane(tensor, shape, dtype, device, name, *, allow_neg=False):
+def _check_plane(tensor, shape, dtype, device, name, *, allow_neg=False, platform="RDNA"):
     if (not isinstance(tensor, torch.Tensor) or tensor.shape != shape or tensor.dtype != dtype
             or tensor.device != device or not tensor.is_contiguous()
             or (not allow_neg and tensor.is_neg())):
-        raise ValueError(f"RDNA gather {name} requires contiguous {dtype} {tuple(shape)} on {device}")
+        raise ValueError(f"{platform} gather {name} requires contiguous {dtype} {tuple(shape)} on {device}")
 
 
 def validate_window_gather_metadata(
@@ -99,11 +99,82 @@ def validate_gather_indices(words, kperm, rate_offsets, expert_offsets, tiles, g
         raise ValueError("RDNA gather kperm must be a permutation of 0..groups-1")
 
 
+def validate_fused_gather_metadata(ids, rows, tile_words, words, init, has_init, runs, desc, planes, *, e2m1=False):
+    """Validate CUDA fused-window gather metadata identically across eager, empty, and FakeTensor paths.
+
+    ``planes(cols)`` lists the family's ``(name, tensor, shape, dtype)`` beside the shared window
+    planes.  Return the role's columns.
+    """
+    if not isinstance(ids, torch.Tensor) or ids.dtype not in (torch.int32, torch.int64):
+        got = getattr(ids, "dtype", type(ids).__name__)
+        raise ValueError(f"embedding token IDs require int32 or int64, got {got}")
+    chunk, desc_ints = (64, 4) if e2m1 else (32, 12)
+    cols = init.shape[-1] if isinstance(init, torch.Tensor) and init.ndim == 2 else 0
+    if (isinstance(rows, bool) or not isinstance(rows, int) or not 0 < rows <= _INT32_MAX or (e2m1 and rows % 2)
+            or not 0 < cols <= _INT32_MAX or cols % chunk):
+        raise ValueError(f"CUDA gather needs positive int32 rows{' in E2M1 tuples' if e2m1 else ''} "
+                         f"and columns in whole {chunk}-column chunks, got {rows!r} x {cols}")
+    steps = rows // 2 if e2m1 else rows
+    if isinstance(tile_words, bool) or not isinstance(tile_words, int) or not 0 < tile_words <= _INT32_MAX:
+        raise ValueError(f"CUDA gather tile_words must be a positive int32, got {tile_words!r}")
+    width = words.shape[-1] if isinstance(words, torch.Tensor) and words.ndim == 2 else 0
+    if width < -(-steps // 512) * tile_words:
+        raise ValueError(f"CUDA gather words must hold every 512-step tile of {steps} steps")
+    for name, tensor, shape, dtype in (
+        ("words", words, (1, width), torch.int32),
+        ("init", init, (1, cols), torch.int32),
+        ("has_init", has_init, (1,), torch.int32),
+        ("runs", runs, (1, 8), torch.int32),
+        ("desc", desc, (1, cols // chunk, desc_ints), torch.int32),
+        *planes(cols),
+    ):
+        _check_plane(tensor, shape, dtype, ids.device, name, platform="CUDA")
+    return cols
+
+
+def fused_window_states(words, init, has_init, runs, desc, tile_words, steps):
+    """The 14-bit window state of each step (row; E2M1: tuple) in ``steps`` at every original column.
+
+    The dense launch's column map (``col_map`` over 32-column blocks, ``col_map4`` over E2M1 64-column
+    chunks) and stream history (the previous tile's last word, the cut's start state, or zero).
+    """
+    cols = init.shape[-1]
+    r_lo, _, n_lo, _, r_hi, _, n_hi, w_hi = (int(v) for v in runs.reshape(8).tolist())
+    rate, perm, cw0 = torch.full((cols,), r_lo), torch.arange(cols), torch.arange(cols) * 16 * r_lo
+    if n_hi:
+        d = desc.reshape(-1, desc.shape[-1]).long()
+        chunk = cols // d.shape[0]
+        kc = torch.arange(d.shape[0])[:, None]
+        if chunk == 64:
+            bits = (((d[:, :2] & 0xFFFFFFFF)[:, :, None] >> torch.arange(32)) & 1).reshape(-1, 64)
+            hi, col = bits.bool(), kc * 64 + torch.arange(64)
+            before = bits.cumsum(1) - bits
+            rank = torch.where(hi, kc * 64 - d[:, 2:3] + before, d[:, 2:3] + torch.arange(64) - before)
+        else:
+            m = torch.arange(32)
+            col = kc * 32 + desc.reshape(-1, 12)[:, :8].contiguous().view(torch.uint8).long()
+            hi = m >= d[:, 9:10]
+            rank = torch.where(hi, kc * 32 - d[:, 8:9] + m - d[:, 9:10], d[:, 8:9] + m)
+        rate[col] = torch.where(hi, r_hi, r_lo)
+        perm[col] = torch.where(hi, n_lo + rank, rank)
+        cw0[col] = torch.where(hi, w_hi + rank * 16 * r_hi, rank * 16 * r_lo)
+    w = words.reshape(-1).long() & 0xFFFFFFFF
+    tile, t = steps[:, None] // 512, steps[:, None] % 512
+    base = tile * tile_words + cw0
+    e = (t + 1) * rate
+    wb = (e - 1) >> 5
+    start = init.reshape(-1)[perm].long() & 0xFFFFFFFF if int(has_init.reshape(())) else torch.zeros_like(perm)
+    prior = torch.where(tile > 0, w[(base - tile_words + 16 * rate - 1).clamp(min=0)], start)
+    before = torch.where(wb > 0, w[(base + wb - 1).clamp(min=0)], prior)
+    return (((before << 32) | w[base + wb]) >> (32 * (wb + 1) - e)) & 0x3FFF
+
+
 def gather_rows(ids, rows, cols, native, reference):
     """Return BF16 rows ``ids`` of a resident [rows, cols] vocabulary as [*ids.shape, cols].
 
     Out-of-range IDs (outside ``[0, rows)``) produce zero BF16 rows and read no weight planes on
-    both CPU and GPU, with one native Wave32 launch and zero device assertion kernels on GPU.
+    both CPU and GPU, with one native launch (RDNA Wave32 or CUDA fused window) and zero device
+    assertion kernels on GPU.
     """
     if not isinstance(ids, torch.Tensor) or ids.dtype not in (torch.int32, torch.int64):
         got = getattr(ids, "dtype", type(ids).__name__)

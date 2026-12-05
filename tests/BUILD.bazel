@@ -181,7 +181,10 @@ ts_py_library(
         "//src/tessera:compact_prep",
         "//src/tessera:decode",
         "//src/tessera:planes",
+        "//src/tessera:routed_fused",
+        "//src/tessera:routed_fused_e2m1",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/native_ops",
         "//src/tessera:serving/rdna_a4_dispatch",
         "//src/tessera:serving/rdna_target",
         "//src/tessera:serving/rdna_window_dispatch",
@@ -1793,6 +1796,7 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:compact_prep",
         "//src/tessera:container",
+        "//src/tessera:e4m3_operands",
         "//src/tessera:embedding_export",
         "//src/tessera:encoder_identity",
         "//src/tessera:export",
@@ -1801,9 +1805,12 @@ ts_py_library(
         "//src/tessera:manifest",
         "//src/tessera:planes",
         "//src/tessera:routed_fused",
+        "//src/tessera:routed_fused_e2m1",
         "//src/tessera:scale_channel",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
         "//src/tessera:serving/embedding",
+        "//src/tessera:serving/native_ops",
         "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/tied_vocab",
@@ -2034,6 +2041,7 @@ ts_py_test(
     deps = [
         "//experiments:merge_tessera_parts",
         "//experiments:t8_census/profile_unit_encode",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -2058,6 +2066,7 @@ ts_py_test(
     deps = [
         "//experiments:merge_tessera_parts",
         "//experiments:t8_census/profile_unit_encode",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -3616,6 +3625,7 @@ ts_py_test(
     deps = [
         "//experiments:glm53_508_graph_qual/eq-member-508",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -3636,6 +3646,7 @@ ts_py_test(
     deps = [
         "//experiments:glm53_508_graph_qual/eq-member-508",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -3683,6 +3694,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -3701,6 +3713,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7153,6 +7166,7 @@ ts_py_test(
     library = ":test_expert_classes_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7167,6 +7181,7 @@ ts_py_test(
     library = ":test_expert_classes_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7221,6 +7236,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7238,6 +7254,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7275,6 +7292,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7292,6 +7310,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7325,6 +7344,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7342,6 +7362,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7372,6 +7393,7 @@ ts_py_test(
     library = ":test_export_fail_fast_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7386,6 +7408,7 @@ ts_py_test(
     library = ":test_export_fail_fast_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7412,6 +7435,7 @@ ts_py_test(
     library = ":test_export_ignore_completeness_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7426,6 +7450,7 @@ ts_py_test(
     library = ":test_export_ignore_completeness_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7452,6 +7477,7 @@ ts_py_test(
     library = ":test_export_input_scale_join_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7466,6 +7492,7 @@ ts_py_test(
     library = ":test_export_input_scale_join_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7512,6 +7539,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7527,6 +7555,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7556,6 +7585,7 @@ ts_py_test(
     library = ":test_export_moe_layouts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7570,6 +7600,7 @@ ts_py_test(
     library = ":test_export_moe_layouts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7600,6 +7631,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7618,6 +7650,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7692,6 +7725,7 @@ ts_py_test(
     library = ":test_export_progress_contract_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7706,6 +7740,7 @@ ts_py_test(
     library = ":test_export_progress_contract_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7732,6 +7767,7 @@ ts_py_test(
     library = ":test_export_routed_resident_pricing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7747,6 +7783,7 @@ ts_py_test(
     library = ":test_export_routed_resident_pricing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7793,6 +7830,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7813,6 +7851,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7832,6 +7871,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7851,6 +7891,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7898,6 +7939,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -7917,6 +7959,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -7988,6 +8031,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -8006,6 +8050,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -9217,6 +9262,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -9234,6 +9280,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -9270,6 +9317,7 @@ ts_py_test(
     library = ":test_fused_qkv_architecture_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -9284,6 +9332,7 @@ ts_py_test(
     library = ":test_fused_qkv_architecture_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -9930,6 +9979,7 @@ ts_py_test(
     deps = [
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -9945,6 +9995,7 @@ ts_py_test(
     deps = [
         "//src/tessera:export_serving",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -10131,6 +10182,7 @@ ts_py_test(
     library = ":test_glm_routed_owner_inputs_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -10145,6 +10197,7 @@ ts_py_test(
     library = ":test_glm_routed_owner_inputs_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -10173,6 +10226,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -10191,6 +10245,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -11208,6 +11263,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -11226,6 +11282,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -11262,6 +11319,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -11280,6 +11338,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -11484,6 +11543,7 @@ ts_py_test(
     library = ":test_ig790_verify_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -11498,6 +11558,7 @@ ts_py_test(
     library = ":test_ig790_verify_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -13561,6 +13622,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -13578,6 +13640,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -13733,6 +13796,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -13748,6 +13812,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -14350,6 +14415,7 @@ ts_py_test(
     library = ":test_menu_selection_requirement_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -14364,6 +14430,7 @@ ts_py_test(
     library = ":test_menu_selection_requirement_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -14395,6 +14462,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -14414,6 +14482,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -14630,6 +14699,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -14645,6 +14715,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -14678,6 +14749,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -14695,6 +14767,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -15002,6 +15075,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving_parts",
     ],
     lane = "torch",
@@ -15038,6 +15112,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving_parts",
     ],
     lane = "bytes",
@@ -15085,6 +15160,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving_parts",
     ],
     lane = "torch",
@@ -15121,6 +15197,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving_parts",
     ],
     lane = "bytes",
@@ -15706,6 +15783,7 @@ ts_py_test(
     library = ":test_native_manifest_footprint_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -15720,6 +15798,7 @@ ts_py_test(
     library = ":test_native_manifest_footprint_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -16143,6 +16222,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -16162,6 +16242,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -16196,6 +16277,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -16218,6 +16300,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -16271,6 +16354,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -16294,6 +16378,7 @@ ts_py_test(
         "//experiments:step4_route_qualification",
         "//experiments:step4_tp2_peer",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -17376,6 +17461,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -17391,6 +17477,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -17418,6 +17505,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -17433,6 +17521,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -18096,6 +18185,7 @@ ts_py_test(
     library = ":test_plan_from_layer_config_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -18110,6 +18200,7 @@ ts_py_test(
     library = ":test_plan_from_layer_config_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -18250,6 +18341,7 @@ ts_py_test(
     library = ":test_pq2459_fixture_export_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -18264,6 +18356,7 @@ ts_py_test(
     library = ":test_pq2459_fixture_export_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -18329,6 +18422,7 @@ ts_py_test(
     library = ":test_priced_inputs_snapshot_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -18343,6 +18437,7 @@ ts_py_test(
     library = ":test_priced_inputs_snapshot_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -18516,6 +18611,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
+        "//src/tessera:serving/tied_vocab",
         "//tools:_flux_gpu_jobspec",
         "//tools:comparison_arm_identity",
         "//tools:tessera_construction_census",
@@ -18691,6 +18787,7 @@ ts_py_test(
         "//experiments:window_gemv_trace_summary",
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
+        "//src/tessera:serving/tied_vocab",
         "//tools:_flux_gpu_jobspec",
         "//tools:comparison_arm_identity",
         "//tools:tessera_construction_census",
@@ -18785,6 +18882,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -18803,6 +18901,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -19777,6 +19876,7 @@ ts_py_test(
     library = ":test_refit_trailing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -19791,6 +19891,7 @@ ts_py_test(
     library = ":test_refit_trailing_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -19822,6 +19923,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         ":test_refit_trailing_serve_lib",
     ],
     lane = "torch",
@@ -19854,6 +19956,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         ":test_refit_trailing_serve_lib",
     ],
     lane = "bytes",
@@ -19954,6 +20057,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         ":test_refit_trailing_bytes_lib",
     ],
     lane = "torch",
@@ -19987,6 +20091,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:serving/build_identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         ":test_refit_trailing_bytes_lib",
     ],
     lane = "bytes",
@@ -20977,6 +21082,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -20992,6 +21098,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -21193,6 +21300,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -21212,6 +21320,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -23081,6 +23190,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:provenance",
         "//src/tessera:rung_allowability",
+        "//src/tessera:serving/tied_vocab",
         "//tools:check_wheel",
         "//tools:ci/bazel_parity",
         "//tools:ci/gate_select",
@@ -23113,6 +23223,7 @@ ts_py_test(
         "//src/tessera:identity",
         "//src/tessera:provenance",
         "//src/tessera:rung_allowability",
+        "//src/tessera:serving/tied_vocab",
         "//tools:check_wheel",
         "//tools:ci/bazel_parity",
         "//tools:ci/gate_select",
@@ -23443,6 +23554,7 @@ ts_py_test(
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/backend",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:source_digest_cache",
         "//tools:_flux_gpu_jobspec",
         "//tools:tessera_lane_preflight",
@@ -23615,6 +23727,7 @@ ts_py_test(
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/backend",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:source_digest_cache",
         "//tools:_flux_gpu_jobspec",
         "//tools:tessera_lane_preflight",
@@ -24872,6 +24985,7 @@ ts_py_test(
     library = ":test_served_e2m1_window_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -24886,6 +25000,7 @@ ts_py_test(
     library = ":test_served_e2m1_window_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -25015,6 +25130,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -25033,6 +25149,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -25503,6 +25620,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -25520,6 +25638,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -25733,6 +25852,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -25748,6 +25868,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -25870,6 +25991,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//tools:_flux_gpu_jobspec",
         "//tools:tessera_lane_preflight",
         "//tools:tessera_route_census",
@@ -25898,6 +26020,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//tools:_flux_gpu_jobspec",
         "//tools:tessera_lane_preflight",
         "//tools:tessera_route_census",
@@ -26644,6 +26767,7 @@ ts_py_test(
     library = ":test_serving_parts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -26658,6 +26782,7 @@ ts_py_test(
     library = ":test_serving_parts_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -26694,6 +26819,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -26711,6 +26837,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -27201,6 +27328,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -27216,6 +27344,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -27546,6 +27675,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -27561,6 +27691,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -29229,6 +29360,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -29246,6 +29378,7 @@ ts_py_test(
     ],
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -29292,6 +29425,7 @@ ts_py_test(
         "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:source_digest_cache",
     ],
     lane = "torch",
@@ -29319,6 +29453,7 @@ ts_py_test(
         "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:source_digest_cache",
     ],
     lane = "bytes",
@@ -29729,6 +29864,7 @@ ts_py_test(
     library = ":test_tessera_producer_plan_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -29743,6 +29879,7 @@ ts_py_test(
     library = ":test_tessera_producer_plan_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -29829,19 +29966,30 @@ ts_py_library(
     srcs = [
         "test_tied_vocab_serving.py",
     ],
+    data = [
+        "//src/tessera:export.py",
+        "//src/tessera:serving/csrc/dense_schedule.cuh",
+        "//src/tessera:serving/csrc/routed_fused_window.cu",
+        "//src/tessera:serving/csrc/two_term_fp8_quant.cuh",
+        "//src/tessera:structure.py",
+    ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:e4m3_operands",
         "//src/tessera:embedding_export",
         "//src/tessera:export_serving",
         "//src/tessera:fused",
         "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/lane",
+        "//src/tessera:serving/native_window",
         "//src/tessera:serving/rdna_target",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/storage",
         "//src/tessera:serving/telemetry",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:unit_artifact",
         "//src/tessera:vocab_swap",
         "//tools:__init__",
@@ -29849,6 +29997,7 @@ ts_py_library(
         "//tools:tessera_served_kl",
         ":_tied_vocab",
         ":serving_dispatch_support",
+        ":window_nvfp4_serving_support",
     ],
 )
 
@@ -30846,6 +30995,7 @@ ts_py_test(
     deps = [
         "//experiments:ts5_sidecar_check",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -30861,6 +31011,7 @@ ts_py_test(
     deps = [
         "//experiments:ts5_sidecar_check",
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -31460,6 +31611,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -31475,6 +31627,7 @@ ts_py_test(
     deps = [
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -31610,6 +31763,7 @@ ts_py_test(
         "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:source_digest_cache",
         "//tools:_flux_gpu_jobspec",
     ],
@@ -31639,6 +31793,7 @@ ts_py_test(
         "//src/tessera:export_serving",
         "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
+        "//src/tessera:serving/tied_vocab",
         "//src/tessera:source_digest_cache",
         "//tools:_flux_gpu_jobspec",
     ],
@@ -31740,6 +31895,7 @@ ts_py_test(
     library = ":test_uniform_control_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -31755,6 +31911,7 @@ ts_py_test(
     library = ":test_uniform_control_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -31790,6 +31947,7 @@ ts_py_test(
     library = ":test_uniform_control_model_cli_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -31804,6 +31962,7 @@ ts_py_test(
     library = ":test_uniform_control_model_cli_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -32107,6 +32266,7 @@ ts_py_test(
     library = ":test_window_fp8_dense_serving_t2_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -32121,6 +32281,7 @@ ts_py_test(
     library = ":test_window_fp8_dense_serving_t2_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [
@@ -32461,6 +32622,7 @@ ts_py_test(
     library = ":test_window_nvfp4_serving_t2_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "torch",
     args = [
@@ -32475,6 +32637,7 @@ ts_py_test(
     library = ":test_window_nvfp4_serving_t2_lib",
     deps = [
         "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
     ],
     lane = "bytes",
     args = [

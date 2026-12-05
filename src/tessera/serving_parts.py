@@ -31,7 +31,7 @@ if __package__:
         ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits,
         is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates,
         rdna_regdirect_stack_bytes, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
-        require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
+        FUSED_RATE_MAX, require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
         FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
         manifest_role_source, module_activation_contract, require_manifest_roles,
@@ -261,8 +261,10 @@ def export_identity(source: Path, options: dict, runtime_image: str, root: Path,
             "runtime_image": runtime_image, "options": options}
 
 
-def static_input_scale_bytes(family, activation_contract):
+def static_input_scale_bytes(family, activation_contract, structure=None):
     fields = {} if activation_contract is None else {"activation_contract": activation_contract}
+    if structure is not None:
+        fields["structure"] = structure
     operator = module_activation_contract(family, fields, "resident pricing")
     return 4 if requires_input_global_scale(operator) else 0
 
@@ -270,8 +272,13 @@ def static_input_scale_bytes(family, activation_contract):
 def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                                      *, trellis_table_bytes: int = 0,
                                      native_roles=None, decoder: str = "native",
-                                     backend: str = "cuda", activation_contract: str | None = None) -> int:
+                                     backend: str = "cuda", activation_contract: str | None = None,
+                                     tied_vocab: bool = False, native_library: str | None = None) -> int:
     """Persistent tensors of the selected dense decoder, including row scales.
+
+    A tied vocabulary (``tied_vocab``) keeps one fused role per shard and no route row scale:
+    on CUDA its unit planes and launch tables, the E4M3 table at ``native_library``'s width, and
+    on E2M1 the wire's weight global for its gather.
 
     Native window roles carry their verified wire rates/window width and the
     runtime tile geometry. Count each fused role separately: padding, tables,
@@ -284,7 +291,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     require_resident_pricing_backend(backend, allow_rdna=True)
     if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
         raise ValueError(f"no resident-mode accounting for family {family!r}")
-    scale_bytes = static_input_scale_bytes(family, activation_contract)
+    scale_bytes = static_input_scale_bytes(family, activation_contract, "tied_vocab" if tied_vocab else None)
     if is_rdna_pricing_backend(backend):
         if decoder != "native":
             raise ValueError(f"RDNA dense resident accounting supports decoder='native', got {decoder!r}")
@@ -298,6 +305,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                 and native_roles and not rdna_roles_eligible(native_roles)):
             return rdna_dense_resident_bytes(
                 family, rows, cols, native_roles, backend=backend, activation_contract=activation_contract,
+                tied_vocab=tied_vocab,
             )
         for role in native_roles:
             tile = role.get("tile_rows")
@@ -315,7 +323,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
             raise ValueError("native E2M1 WINDOW roles retain no TCQ trellis tables")
         from .serving.scheme import e2m1_shape_reason
 
-        total, role_rows = scale_bytes, 0
+        total, role_rows = scale_bytes + (4 if tied_vocab else 0), 0
         for role in native_roles:
             count, width = int(role["rows"]), int(role["cols"])
             rates = tuple(int(rate) for rate in role["rates"])
@@ -325,7 +333,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
             reason = e2m1_shape_reason(count, width)
             if (reason is not None or arity != 2 or half != 16 or width != cols
                     or len(rates) != width or tile != 512
-                    or any(rate < 1 or rate > 8 for rate in rates)
+                    or any(rate < 1 or rate > FUSED_RATE_MAX for rate in rates)
                     or max(rates) - min(rates) > 1):
                 raise ValueError(f"invalid native E2M1 WINDOW role layout: {reason}")
             padded_steps = -(-(count // arity) // tile) * tile
@@ -341,6 +349,15 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         if role_rows != rows:
             raise ValueError("native E2M1 WINDOW role rows do not cover the fused module")
         return total
+    if tied_vocab:
+        libraries = ("value",) if family == "TESSERA_BF16" else ("e4m3mma", "e4m3")
+        if decoder != "native" or not native_roles or native_library not in libraries:
+            raise ValueError(f"a CUDA tied vocabulary needs native roles and native_library in {libraries}, "
+                             f"got {native_library!r}")
+        element = 1 if native_library == "e4m3mma" else 2
+        return sum(routed_window_unit_resident_bytes(family, r["rows"], r["cols"], r["rates"], backend=backend,
+                                                     window_bits=r["window_bits"], tile_rows=r["tile_rows"])
+                   + lut_launch_bytes(r["window_bits"], r["cols"], element, backend) for r in native_roles)
     if decoder == "torch_window":
         return rows * cols * (2 if family == "TESSERA_BF16" else 1) + rows * 4
     if decoder != "native":
@@ -462,7 +479,7 @@ def dense_static_scale_bytes(modules, *, backend: str = "cuda"):
     if is_rdna_pricing_backend(backend):
         return 0
     return sum(static_input_scale_bytes(m["family"], m.get("activation_contract"))
-               for m in modules.values() if m.get("structure") not in ("routed_moe", "embedding_gather"))
+               for m in modules.values() if m.get("structure") not in ("routed_moe", "embedding_gather", "tied_vocab"))
 
 
 def shared_candidate_pricing(modules: dict, module_groups: dict) -> dict:
