@@ -52,7 +52,7 @@ import threading
 
 import torch
 
-from .window_cost import WindowCost
+from .window_cost import WindowCost, traceback_dtype, traceback_row_bytes, window_chunk
 
 __all__ = [
     "IndexedWindowTable",
@@ -344,7 +344,8 @@ _WINDOW_GRAPH_MIN_CALLS = 2
 #: How many shapes hold buffers at once, per thread.  What one holds is its
 #: front (``nmax * 2^L`` floats) and its traceback (``nmax * steps * low``
 #: bytes, the larger of the two at every shipping rung); ``nmax`` is the
-#: call's width capped at ``chunk`` (512), so a batched call of 512 columns
+#: call's width capped at ``chunk`` (512, or fewer for a tall call:
+#: ``window_cost.window_chunk``), so a batched call of 512 columns
 #: over 1792 rows at L=14, R=7 holds ~117 MiB and one over 7168 rows ~470
 #: MiB. A persistent plan also owns full-call input buffers, including the
 #: optional metric weights, which grow with ``cols`` beyond ``chunk``. Eight
@@ -966,6 +967,15 @@ def _fan_tile(fan: int, low: int, bl: int, bc: int, warps: int, props,
     return 1, warps
 
 
+def _back_row_bytes(cuda_kind, fan: int, low: int) -> int:
+    """Traceback bytes per step and column: the a1 kernel packs ``fan <= 16`` in nibbles.
+
+    Delegates non-nibble sizing to ``window_cost.traceback_row_bytes`` so the
+    CUDA, Triton and reference paths share one width rule.
+    """
+    return traceback_row_bytes(fan, low, nibble=(cuda_kind == "a1" and fan <= 16))
+
+
 def _layout(device, low: int, cols: int, chunk: int):
     """Fit two fp32 buffers of class minima in the column budget.
 
@@ -1023,15 +1033,16 @@ class _WindowPlan:
         self.steps = steps = rows // arity
         self.fan = fan = 1 << rate
         self.low = low = size >> rate
-        self.back_u8 = back_u8 = fan <= 256
+        back_dtype = traceback_dtype(fan)
+        self.back_u8 = back_dtype == torch.uint8
 
         nmax, width, descs = _layout(device, low, cols, chunk)
         self.nmax, self.width = nmax, width
 
         if cuda_kind is not None:
             props = torch.cuda.get_device_properties(device)
-            back_row_bytes = (low // 2) if (cuda_kind == "a1" and fan <= 16) else low
-            self.back = torch.empty(nmax, steps, back_row_bytes, dtype=torch.uint8, device=device)
+            self.back = torch.empty(nmax, steps, _back_row_bytes(cuda_kind, fan, low),
+                                    dtype=torch.uint8, device=device)
             self.states_buf = torch.empty(steps, nmax, dtype=torch.long, device=device)
             self.final_cost = torch.empty(nmax, dtype=torch.float32, device=device)
             self.front_all = self.cur = self.nxt = None
@@ -1045,9 +1056,7 @@ class _WindowPlan:
             import triton
 
             self.front_all = torch.empty(nmax, size, dtype=torch.float32, device=device)
-            self.back = torch.empty(nmax, steps, low,
-                                    dtype=torch.uint8 if back_u8 else torch.int32,
-                                    device=device)
+            self.back = torch.empty(nmax, steps, low, dtype=back_dtype, device=device)
             self.cur = torch.empty(width, low, dtype=torch.float32, device=device)
             self.nxt = torch.empty(width, low, dtype=torch.float32, device=device)
             self.states_buf = self.final_cost = None
@@ -1313,13 +1322,14 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
 
 
 def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
-                         weights=None, chunk: int = 512, want_sse: bool = True,
+                         weights=None, chunk: int | None = None, want_sse: bool = True,
                          nonfinite: torch.Tensor | None = None):
     """The fused CUDA path behind ``encode.viterbi_window``.
 
     See the module contract for rounding and predecessor selection.
     Callers go through ``viterbi_window``; this entry point exists so the
-    tests can pin the implementation.
+    tests can pin the implementation. ``chunk=None`` is
+    ``window_cost.window_chunk`` over the traceback this call's kernel stores.
 
     The machine is picked by ``_plan_for_call`` and is never the answer: a
     per-call plan and a persistent one run the same ``one_batch`` over the same
@@ -1354,6 +1364,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
 
     has_u8_table = isinstance(vectors, IndexedWindowTable)
     cuda_kind = _select_cuda_kind(device, window_bits, rate, arity, has_u8_table)
+    if chunk is None:
+        chunk = window_chunk(steps, size, _back_row_bytes(cuda_kind, 1 << rate, low))
     gvec_rows = 256 if cuda_kind == "r7_u8" else 0
     dense_vectors = (
         None if cuda_kind == "r7_u8"
