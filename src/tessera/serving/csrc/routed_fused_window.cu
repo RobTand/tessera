@@ -2213,8 +2213,11 @@ void launch_variant(const Params& p, int grid, cudaStream_t stream) {
             return;
         }
     }
+    // One specialization serves shared and distinct gate/up tables, and the
+    // attribute is set once per device: opt in at the two-table size.
+    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED>>(
+        launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED));
     const int smem = launch_smem_bytes(MODE, p.slot_words, BMT, PAIRED, p.gate_up_shared);
-    opt_in_smem<routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED>>(smem);
     routed_fused_kernel<FP8, MODE, DENSE, SPLIT, RL, TWO, BMT, PM, PAIRED, T2, GROUPED><<<grid, THREADS, smem, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -3534,7 +3537,8 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms 
     const int smem = smem_bytes(MODE, p.slot_words, p.gate_up_shared);
     auto submit = [&](auto terms) {
         constexpr bool t2 = decltype(terms)::value;
-        opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>>(smem);
+        // Opt in at the two-table size, as the LUT launcher does.
+        opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>>(smem_bytes(MODE, p.slot_words));
         routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2><<<grid, THREADS, smem, stream>>>(p);
     };
     if (two_terms) submit(std::true_type{}); else submit(std::false_type{});

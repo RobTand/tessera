@@ -8071,6 +8071,7 @@ constant of each instantiation. When the host passes one tensor as both
 table: `launch_smem_bytes(..., shared=True)` is 32,768 B less on the 16-bit
 libraries and 16,384 B less on the E4M3 instruction. The E2M1 library does
 the same with its 16 KiB code tables (`fp4::smem_bytes(mode, slot, shared)`).
+Each launcher opts its specialization in at the two-table size, because the attribute is set once per device and a shared launch can come first.
 The word stages keep the two-table size, so sharing does not change the
 pipeline depth, `SMEM_FIXED` or the admitted rates. A table can be `[1,
 16384]`: every expert reads row 0 (expert stride 0), and a CTA loads it on its

@@ -90,6 +90,59 @@ def test_kernel_layout_holds_one_table_when_gate_and_up_share_it(tmp_path, libra
         {"value": 32768, "e4m3": 32768, "e4m3mma": 16384, "e2m1": 16384}[library]}
 
 
+def _compile(tmp_path, program, name, *defines):
+    compiler = shutil.which(os.environ.get("CXX", "c++"))
+    assert compiler, "these tests require a C++ compiler"
+    binary = tmp_path / name
+    subprocess.run([compiler, "-std=c++17", "-pthread", *defines, "-x", "c++", "-", "-o", str(binary)],
+                   input=program, text=True, check=True)
+    return subprocess.check_output([str(binary)], text=True)
+
+
+def test_one_specialization_opts_in_at_the_two_table_size(tmp_path):
+    """A shared gate/up launch needs one table less than a distinct one of
+    the same specialization, and the opt-in attribute is set once per device.
+    So the launchers opt in at the two-table size whichever launch comes
+    first, and launch at the size the tables need."""
+    import re
+
+    source = SOURCE.read_text()
+    start = source.index("\n}", source.index("int max_dynamic_smem_bytes(")) + 2
+    ceil_start = source.index("constexpr int64_t ceil_blocks(")
+    variant = source[start:source.index("\n}", source.index("void launch_variant(", start)) + 2]
+    fp4 = source.index("template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>\nvoid launch_pair(")
+    launchers = variant + "\n" + source[fp4:source.index("\n}", fp4) + 2]
+    launchers = re.sub(r"^ *routed_fused\w*kernel<.*<<<grid, THREADS, smem, stream>>>\(p\);", "launched.push_back(smem);",
+                       launchers, flags=re.MULTILINE)
+    program = r"""
+#include <cstdio>
+#include <mutex>
+#include <type_traits>
+#include <vector>
+namespace c10::cuda { int current_device() { return 0; } int device_count() { return 1; } }
+using cudaStream_t = int;
+struct Params { int slot_words, rows_x, dense_sb_group, gate_up_shared; };
+constexpr int cudaFuncAttributeMaxDynamicSharedMemorySize = 0;
+std::vector<int> opted, launched;
+template <auto...> void routed_fused_kernel() {}
+template <auto...> void routed_fused_fp4_kernel() {}
+int cudaFuncSetAttribute(void(*)(), int, int bytes) { opted.push_back(bytes); return 0; }
+#define C10_CUDA_CHECK(call) (void)(call)
+#define C10_CUDA_KERNEL_LAUNCH_CHECK()
+int launch_smem_bytes(int, int, int, bool, bool shared = false) { return 90000 - (shared ? 32768 : 0); }
+int smem_bytes(int, int, bool shared = false) { return 60000 - (shared ? 16384 : 0); }
+""" + source[ceil_start:source.index("\n}", ceil_start) + 2] + "\n" + launchers + r"""
+int main() {
+    for (int shared : {1, 0}) launch_variant<false,0,false,false,4,false,64,false>({8, 0, 0, shared}, 1, 0);
+    for (int shared : {1, 0}) launch_pair<0,false,false,4,false>({8, 0, 0, shared}, 1, 0);
+    for (int v : opted) std::printf("o%d ", v);
+    for (int v : launched) std::printf("l%d ", v);
+}
+"""
+    assert _compile(tmp_path, program, "opt-in").split() == [
+        "o90000", "o60000", "l57232", "l90000", "l43616", "l60000"]
+
+
 # ----------------------------------------------------------------------------- one table, held once
 
 def test_table_plan_holds_equal_rows_once_and_keeps_every_difference():
