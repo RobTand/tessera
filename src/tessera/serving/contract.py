@@ -109,6 +109,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from ..metadata import (
+    fused_module, glm_mtp_vocab_weights,
     ACTIVATION_OPERATORS, ROUTES, SUPPORTED_QUANT_METHODS,
     EVIDENCE_CONTROL_REFERENCES,
     EVIDENCE_SMOKE_FORMS,
@@ -124,7 +125,10 @@ from ..metadata import (
     decide_lane_requirements,
     derive_smoke_attribution,
     derive_smoke_status,
+    manifest_role_source,
+    module_activation_contract,
     parse_smoke_record,
+    require_manifest_roles,
     route_wire_spelling,
     smoke_status_is_derived,
 )
@@ -197,7 +201,7 @@ __all__ = [
     "cell_kernel_key", "cell_activation_contract", "cell_arithmetic_identity",
     "cell_key_compatibility",
     "platform_arithmetic_identities",
-    "cell_matches_runtime",
+    "cell_matches_runtime", "cell_matches_runtime_image",
     "cell_residency_modes",
     "cell_runtime_scope",
     "cell_runtime_id_suffix",
@@ -574,21 +578,25 @@ def cell_key_compatibility(cells) -> dict[str, tuple]:
     return {cell["id"]: cell_kernel_key(cell) for cell in cells}
 
 
+def cell_matches_runtime_image(cell, image, *, allow_portable=False) -> bool:
+    """Apply the image policy of a validated runtime cell."""
+    runtime = cell["runtime"]
+    return image == runtime["image"] or (allow_portable and not runtime.get("exact_image_only"))
+
+
 def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None,
                          activation_contract=None, graph_mode="none") -> bool:
     """Match the cell image policy and any supplied build key."""
-    recorded_image, modes = cell_runtime_scope(cell)
+    _, modes = cell_runtime_scope(cell)
     if graph_mode == "cuda_graph":
         graph_mode = "full_replay"
     if activation_contract is None:
         activation_contract = _legacy_activation(cell.get("family"))
     if (execution_mode not in modes or activation_contract != cell_activation_contract(cell)
-            or graph_mode != cell["runtime"].get("graph_mode", "none")
-            or (cell["runtime"].get("exact_image_only") and image != recorded_image)):
+            or graph_mode != cell["runtime"].get("graph_mode", "none")):
         return False
-    if kernel_build is not None:
-        return cell_kernel_build(cell) == kernel_build
-    return recorded_image == image
+    return (cell_matches_runtime_image(cell, image, allow_portable=kernel_build is not None)
+            and (kernel_build is None or cell_kernel_build(cell) == kernel_build))
 
 
 def _cell_runtime(cell, at, required):
@@ -1173,12 +1181,13 @@ def _validate_serving_loader(loaded_by: Any, at: str) -> None:
     """``loaded_by`` names a module of this serving package that exists."""
     from importlib import util as importlib_util
 
-    if not isinstance(loaded_by, str) or not loaded_by.startswith(f"{__package__}."):
+    published = PLUGIN_ENTRY_POINT.split()[-1].split(":", 1)[0] + "."
+    if not isinstance(loaded_by, str) or not loaded_by.startswith(published):
         raise ValueError(
             f"{at}.loaded_by is {loaded_by!r}; an entry belongs in this table only when the "
             f"library can be resident in a SERVING process, so it is loaded by a "
-            f"{__package__}.* module. A producer-side extension does not belong here.")
-    if importlib_util.find_spec(loaded_by) is None:
+            f"{published}* module. A producer-side extension does not belong here.")
+    if importlib_util.find_spec("." + loaded_by.removeprefix(published), __package__) is None:
         raise ValueError(f"{at}.loaded_by names no module in this build: {loaded_by!r}")
 
 
@@ -2314,14 +2323,51 @@ def extension_lane(module_name_prefix: str, contract: Mapping[str, Any] | None =
     asked a question with no answer, and the honest outcome is a refusal, not
     an empty dict that reads like "no requirements".
     """
+    return dict(_native_extension(module_name_prefix, contract)["lane"])
+
+
+def _native_extension(module_name_prefix: str, contract: Mapping[str, Any] | None) -> Mapping:
     payload = load_serving_contract() if contract is None else contract
     for entry in payload["native_extensions"]:
         if entry["module_name_prefix"] == module_name_prefix:
-            return dict(entry["lane"])
+            return entry
     known = [e["module_name_prefix"] for e in payload["native_extensions"]]
     raise ValueError(
         f"this build publishes no native extension {module_name_prefix!r}, so it publishes no "
         f"lane for it. Known: {known}.")
+
+
+def require_lane_route(lane: str, family: str, structure: str, target: str, contract: Mapping, *,
+                       platform: str | None = None, activation_contract: str | None = None,
+                       dense_shape: tuple[int, int] | None = None) -> None:
+    """Require a lane launch for the module's dispatch scope."""
+    from .dispatch_spec import (
+        STRUCTURES, STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE, WINDOW_GEMV_SYMBOL, dense_lane_shape_reason,
+        route_launches,
+    )
+
+    entry = _native_extension(lane, contract)
+    unscoped = platform is None and activation_contract is None
+    if family in entry["routes"] and structure in STRUCTURES:
+        launches = route_launches(family, structure=structure, platform=platform,
+                                  activation_contract=activation_contract, include_experimental=True)
+        reasons = []
+        for launch in launches:
+            if launch["lane"] != lane and launch["decoder"] != entry["lane"]["decoder"]:
+                continue
+            reason = None if dense_shape is None else dense_lane_shape_reason(launch["symbol"], *dense_shape)
+            if reason is None:
+                return
+            reasons.append(reason)
+        if reasons:
+            raise ValueError(f"{target}: lane {lane!r}: {reasons[0]}")
+        if unscoped and (
+            (structure == STRUCTURE_ROUTED_MOE and "column_rates_routed_moe" in entry["lane"].get("requires", {}))
+            or (structure == STRUCTURE_DENSE and lane == WINDOW_GEMV_SYMBOL.split("::")[0])
+        ):
+            return
+    scope = "" if unscoped else f" with platform={platform!r}, activation_contract={activation_contract!r}"
+    raise ValueError(f"{target}: lane {lane!r} does not back {family} with structure {structure!r}{scope}")
 
 
 def lane_decoder(module_name_prefix: str, contract: Mapping[str, Any] | None = None) -> str:
@@ -3626,6 +3672,148 @@ def _construction_entries(architectures, contract=None):
 def construction_entry(architectures, contract: Mapping[str, Any] | None = None):
     """The censused entry for a checkpoint's ``architectures``, or ``None``."""
     return next(_construction_entries(architectures, contract), None)
+
+
+def offered_head_owners(entry) -> set[str]:
+    return {row["prefix_pattern"] for row in (entry or {}).get("offered_non_linear", ())
+            if row["class"] == "ParallelLMHead"}
+
+
+def _mapped_parameters(entry, keys):
+    _require_replayable_mapper(entry.get("hf_to_vllm_mapper_unstacked") or {})
+    for key in keys:
+        try:
+            mapped = vllm_module_name(entry, key)
+        except ValueError:
+            continue  # The mapper drops this key.
+        yield key, mapped
+
+
+def is_lm_head_weight(key):
+    return key.rsplit(".", 2)[-2:] == ["lm_head", "weight"]
+
+
+def mapped_head_owner(entry, key, offered, *, required=False):
+    required = required and is_lm_head_weight(key)
+    if offered and key.endswith(".weight"):
+        try:
+            owner, _, field = vllm_module_name(entry, key).rpartition(".")
+        except ValueError:
+            if required:
+                raise
+        else:
+            if field == "weight" and owner in offered:
+                return owner
+    if required:
+        architecture = (entry or {}).get("architecture")
+        raise ValueError(f"{key}: no offered ParallelLMHead matches this key for architecture {architecture!r}")
+    return None
+
+
+def require_head_source_names(entry, keys, owners, config) -> None:
+    """Require an untied source and reserve the selected head's runtime parameters."""
+    sources = {owner: source for source, owner in owners.items()}
+    if len(sources) != len(owners):
+        raise ValueError(f"multiple plan keys target the same output head: {owners}")
+    text = config.get("text_config", config)
+    ties = [block["tie_word_embeddings"] for block in (config, text) if "tie_word_embeddings" in block]
+    if not ties or any(tie is not False for tie in ties):
+        raise ValueError(f"{sorted(owners)}: tie_word_embeddings must be explicitly false for independent head selection")
+    if entry["architecture"] == "Glm5NextForConditionalGeneration":
+        layers = int(text.get("num_nextn_predict_layers") or 0)
+        if layers > 0:
+            first = text.get("num_hidden_layers")
+            if type(first) is not int or first < 0:
+                raise ValueError("num_hidden_layers must be a nonnegative integer for a GLM MTP draft")
+            draft_heads = glm_mtp_vocab_weights(first, layers, head=True)
+            if aliases := draft_heads.intersection(keys):
+                raise ValueError(f"{sorted(aliases)}: the GLM MTP draft shares the selected LM head")
+    for key, mapped in _mapped_parameters(entry, keys):
+        owner = mapped.rpartition(".")[0]
+        if owner in sources and key != sources[owner]:
+            raise ValueError(f"{sources[owner]}: {key} also targets the selected head {owner}")
+
+
+def require_part_runtime_names(config, output_keys, *, source_keys=(), modules=None,
+                               plan=None, schemes=None, owned_source_keys=()) -> dict[str, str]:
+    """Bind runtime owners and return each selected head's exact source key."""
+    entry = construction_entry(config.get("architectures"))
+    offered = offered_head_owners(entry)
+    plan = plan if isinstance(plan, dict) else {}
+    selected = {
+        source for source, choice in plan.items()
+        if choice not in ("PASSTHROUGH", "BF16")
+        and mapped_head_owner(entry, source, offered, required=True) is not None
+    }
+    for source in sorted(selected):
+        if source not in source_keys:
+            raise ValueError(f"{source}: the selected head is missing from the checkpoint")
+    owners = {}
+    for name, module in (modules or {}).items():
+        roles = require_manifest_roles(module, name)
+        target = vllm_module_name(entry, name) if entry is not None else None
+        structure = module.get("structure")
+        for role in roles:
+            source = manifest_role_source(structure, role)
+            if entry is None:
+                mapped_head_owner(entry, source, offered, required=True)
+                continue
+            if structure == "routed_moe":
+                wire = role["tensor"].removesuffix(".weight") + ".wire"
+                owner = _mapped_part_stack(entry, source)
+                wire_owner = _mapped_part_stack(entry, wire)
+            else:
+                wire = name + ".wire_bytes"
+                fused = fused_module(source, entry["architecture"], config=config, tensor_names=source_keys)
+                owner = vllm_module_name(entry, fused[0] + ".weight" if fused else source).rpartition(".")[0]
+                wire_owner = vllm_module_name(entry, wire).rpartition(".")[0]
+                if owner in offered or is_lm_head_weight(source):
+                    if mapped_head_owner(entry, source, offered, required=True) != owner:
+                        raise ValueError(f"{source}: the LM head source must map to {owner}.weight")
+                    if name != owner:
+                        raise ValueError(f"{source}: manifest target {name!r} requires canonical LM head owner {owner!r}")
+                    choice = plan.get(source)
+                    if (not isinstance(choice, dict) or not isinstance(choice.get("grid"), str)
+                            or type(choice.get("q256")) is not int
+                            or (choice.get("grid"), choice["q256"]) != (role.get("grid"), role.get("q256"))):
+                        raise ValueError(f"{source}: the sealed plan must select the emitted LM head grid and q256")
+                    scheme = schemes[name]
+                    for field in ("grid", "q256"):
+                        value = scheme.get(field)
+                        if type(value) is not type(choice[field]) or value != choice[field]:
+                            raise ValueError(f"{source}: LM head scheme {field} disagrees with the sealed plan")
+                    family = scheme["family"]
+                    if (choice["grid"] not in ROUTES[family]["grids"]
+                            or family != module["family"] or family != role.get("family", family)):
+                        raise ValueError(f"{source}: LM head scheme family disagrees with the sealed plan or manifest")
+                    operator = module_activation_contract(family, scheme, name)
+                    if (operator != module_activation_contract(family, choice, source)
+                            or operator != role.get("activation_contract", operator)):
+                        raise ValueError(f"{source}: LM head scheme activation_contract disagrees with the sealed plan or role")
+                    if source in owners:
+                        raise ValueError(f"explicit plan tensor {source}: expected one emitted role, got more than one")
+                    owners[source] = owner
+            if target != owner or wire_owner != owner:
+                raise ValueError(f"{source}: expected runtime owner {owner!r}, but target {name!r} maps to "
+                                 f"{target!r} and wire {wire!r} maps to owner {wire_owner!r}")
+    if missing := selected.intersection(owned_source_keys) - owners.keys():
+        raise ValueError(f"explicit plan tensor {min(missing)}: expected one emitted role, got 0")
+    if entry is None:
+        return {}
+    if owners:
+        require_head_source_names(entry, source_keys, owners, config)
+    seen = {}
+    for key, mapped in _mapped_parameters(entry, output_keys):
+        if mapped in seen:
+            raise ValueError(f"{seen[mapped]} and {key} both map to runtime parameter {mapped}")
+        seen[mapped] = key
+    return {owner: source for source, owner in owners.items()}
+
+
+def _mapped_part_stack(entry, key):
+    mapped = vllm_module_name(entry, key)
+    prefix, marker, _ = mapped.rpartition(".experts.")
+    return prefix + marker.rstrip(".") if marker else mapped
 
 
 #: The ``WeightsMapper`` fields ``vllm_module_name`` replays, in vLLM's own

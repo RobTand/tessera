@@ -44,7 +44,7 @@ def _fixture(tmp_path, two_shards=False, *, manifest_indent=None):
             "quant_method": "tessera", "format": "mixed-precision", "config_groups": {},
             "ignore": [name.removesuffix(".weight") for name in owned]}}
         (path / "tessera_part_config.json").write_text(json.dumps(config))
-        manifest = {"source": str(source), "git": "abc", "modules": {},
+        manifest = {"source": str(source), "git": "abc", "modules": {}, "requires_lanes": [],
                     "totals": {"passthrough_bytes": len(owned) * 2},
                     "routed_moe": {"quantized_stacks": [], "modules": [],
                                    "packed_source_tensors": 0, "unpacked_source_tensors": 0,

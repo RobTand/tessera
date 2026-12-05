@@ -5,10 +5,9 @@ from numbers import Integral
 
 from .errors import GrammarError
 from .manifest import WINDOW_BITS_MAX
+from .window_layout import TILE_ROWS
 
 __all__ = ["TILE_ROWS", "MIN_BLOCK", "require_window_geometry", "require_block_sizes"]
-
-TILE_ROWS = 512
 
 #: ``tl.dot`` needs a 16-row minimum operand; any M is served by masking.
 MIN_BLOCK = 16

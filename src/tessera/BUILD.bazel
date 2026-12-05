@@ -257,16 +257,18 @@ ts_py_library(
         ":fused",
         ":kernel_a4",
         ":kernel_a4_wire",
+        ":kernel_roster",
         ":kernel_window_gemv",
         ":kernel_wire",
         ":lane_planes",
         ":manifest",
         ":planes",
-        ":slicing",
+        ":shard_geometry",
         ":stock",
         ":tensor_storage",
         ":unit_codec",
         ":window_geometry",
+        ":window_layout",
         ":wire",
     ],
 )
@@ -350,6 +352,17 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":manifest",
+    ],
+)
+
+ts_py_library(
+    name = "e2m1_scales",
+    srcs = [
+        "e2m1_scales.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
     ],
 )
 
@@ -528,8 +541,10 @@ ts_py_library(
         ":alphabet",
         ":bf16_route",
         ":cached_unit",
+        ":checkpoint_identity",
         ":container",
         ":control",
+        ":e2m1_scales",
         ":embedding_export",
         ":encoder_identity",
         ":errors",
@@ -540,7 +555,6 @@ ts_py_library(
         ":grammar",
         ":hessian_capture",
         ":historical_producer",
-        ":manifest",
         ":metadata",
         ":moe_execution",
         ":producer_authority",
@@ -551,7 +565,6 @@ ts_py_library(
         ":serving/backend",
         ":serving/contract",
         ":serving/dense_ownership",
-        ":serving/head_geometry",
         ":serving/scheme",
         ":serving_parts",
         ":serving_plan",
@@ -911,6 +924,7 @@ ts_py_library(
         ":grammar",
         ":manifest",
         ":scale_channel",
+        ":shard_geometry",
         ":stock",
         ":trellis",
         ":window_geometry",
@@ -1433,11 +1447,11 @@ ts_py_library(
         ":routed_window_op",
         ":serving/__init__",
         ":serving/backend",
+        ":serving/dispatch_spec",
         ":serving/ext",
         ":serving/native_ops",
         ":serving/residency",
-        ":serving/scheme",
-        ":window_geometry",
+        ":window_layout",
     ],
 )
 
@@ -1448,6 +1462,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":e2m1_scales",
         ":errors",
         ":kernel_a4",
         ":kernel_window_gemv",
@@ -2059,18 +2074,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "serving/head_geometry",
-    srcs = [
-        "serving/head_geometry.py",
-    ],
-    deps = [
-        ":__init__",
-        ":serving/__init__",
-        ":serving/scheme",
-    ],
-)
-
-ts_py_library(
     name = "serving/head_route",
     srcs = [
         "serving/head_route.py",
@@ -2078,9 +2081,9 @@ ts_py_library(
     deps = [
         ":__init__",
         ":serving/__init__",
-        ":serving/head_geometry",
         ":serving/lane",
         ":serving/moe_route",
+        ":serving/scheme",
     ],
 )
 
@@ -2218,6 +2221,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":metadata",
         ":serving/__init__",
         ":serving/head_route",
         ":serving/mtp_draft_shards",
@@ -2519,7 +2523,9 @@ ts_py_library(
         ":expert_classes",
         ":fused",
         ":grammar",
+        ":manifest",
         ":metadata",
+        ":rdna_regdirect_launch",
         ":serving/__init__",
         ":serving/contract",
         ":serving/dispatch_spec",
@@ -2729,15 +2735,23 @@ ts_py_library(
     deps = [
         ":__init__",
         ":checkpoint_identity",
+        ":e2m1_scales",
+        ":errors",
         ":expert_classes",
+        ":kernel_roster",
         ":metadata",
         ":moe_execution",
+        ":rdna_regdirect_launch",
         ":resident_pricing",
         ":serving/__init__",
+        ":serving/contract",
+        ":serving/dispatch_spec",
         ":serving/scheme",
         ":serving_plan",
+        ":shard_geometry",
         ":shared_candidate",
         ":vocab_geometry",
+        ":window_layout",
     ],
 )
 
@@ -2753,6 +2767,22 @@ ts_py_library(
         ":export",
         ":metadata",
         ":structure",
+    ],
+)
+
+ts_py_library(
+    name = "shard_geometry",
+    srcs = [
+        "shard_geometry.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":diagonals",
+        ":errors",
+        ":manifest",
+        ":planes",
+        ":trellis",
     ],
 )
 
@@ -2775,13 +2805,12 @@ ts_py_library(
     deps = [
         ":__init__",
         ":_encode_tables",
-        ":alphabet",
         ":decode",
         ":diagonals",
         ":errors",
         ":grammar",
         ":manifest",
-        ":planes",
+        ":shard_geometry",
         ":trellis",
         ":unit_types",
     ],
@@ -3004,6 +3033,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":grammar",
         ":structure",
     ],
 )
@@ -3083,6 +3113,18 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":manifest",
+        ":window_layout",
+    ],
+)
+
+ts_py_library(
+    name = "window_layout",
+    srcs = [
+        "window_layout.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
     ],
 )
 

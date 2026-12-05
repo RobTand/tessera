@@ -1,14 +1,15 @@
 """Whole-layer export ownership and checked assembly of serving checkpoints.
 
 A part has no config.json, so it cannot masquerade as a loadable checkpoint.
-The encoded containers are copied unchanged; only their index and summaries
-are assembled. This module deliberately needs no tensor runtime.
+Assembly copies the encoded containers unchanged. The compact CPU reader
+checks selected output heads without expanding their weight planes.
 """
 from __future__ import annotations
 
 import copy
 import hashlib
 import json
+import math
 import re
 import shutil
 import stat
@@ -16,6 +17,7 @@ import subprocess
 from pathlib import Path
 
 if __package__:
+    from .serving.contract import require_part_runtime_names
     from .vocab_geometry import vocab_parallel_rows
     from . import DISTRIBUTION
     from .checkpoint_identity import (  # noqa: F401 -- this module's public names before #1588
@@ -31,13 +33,15 @@ if __package__:
         rdna_regdirect_stack_bytes, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
         require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
-        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record, module_activation_contract,
+        FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
+        manifest_role_source, module_activation_contract, require_manifest_roles,
         requires_input_global_scale, routed_native_library)
 else:
     # A producer can import this file by path without installing Tessera.
     import ast
     import sys
     from importlib import import_module
+    from importlib.util import spec_from_file_location
     from types import ModuleType
 
     _directory = Path(__file__).parent
@@ -56,6 +60,8 @@ else:
     _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
     _siblings.__path__ = [str(_directory)]
     sys.modules[_namespace] = _siblings
+    __spec__ = spec_from_file_location(f"{_namespace}.serving_parts", __file__)
+    __package__ = _namespace
     _identity = import_module(".checkpoint_identity", _namespace)
     globals().update((name, value) for name, value in vars(_identity).items() if not name.startswith("__"))
     _pricing = import_module(".resident_pricing", _namespace)
@@ -65,10 +71,21 @@ else:
     SUPPORTED_QUANT_METHODS = _metadata.SUPPORTED_QUANT_METHODS
     activation_quant_method = _metadata.activation_quant_method
     fp4_predicate_record = _metadata.fp4_predicate_record
+    manifest_role_source = _metadata.manifest_role_source
     module_activation_contract = _metadata.module_activation_contract
+    require_manifest_roles = _metadata.require_manifest_roles
     requires_input_global_scale = _metadata.requires_input_global_scale
     routed_native_library = _metadata.routed_native_library
     vocab_parallel_rows = import_module(".vocab_geometry", _namespace).vocab_parallel_rows
+
+    def require_part_runtime_names(config, output_keys, **kwargs):
+        from runpy import run_path
+
+        _siblings.__version__ = run_path(str(_init))["__version__"]
+        contract = import_module(".serving.contract", _namespace)
+        return contract.require_part_runtime_names(config, output_keys, **kwargs)
+
+from .window_layout import DENSE_WINDOW_RATE_MAX as NATIVE_DENSE_WINDOW_RATE_MAX
 
 SCHEMA = "tessera.serving-part.v1"
 BODY_LAYER = re.compile(r"^model\.(?:[^.]+\.)*layers\.(\d+)\.")
@@ -155,7 +172,7 @@ def _installed_commit_id() -> "str | None":
         if not text:
             continue
         try:
-            info = json.loads(text)
+            info = json.loads(text, object_pairs_hook=unique_json_pairs)
         except ValueError:
             continue
         vcs = info.get("vcs_info") or {}
@@ -362,13 +379,6 @@ def routed_window_part_resident_bytes(experts: int, *, backend: str = "cuda") ->
     return 8 * (int(experts) + 1)
 
 
-#: The dense loader's column-rate bound (tessera#750 item 4: every rate a
-#: 14-bit window holds), restated from ``compact_prep.DENSE_WINDOW_RATE_MAX``
-#: so this module stays torch-free (``tests/test_export_routed_resident_
-#: pricing.py`` pins them equal).  The routed stacks' bound stays 8.
-NATIVE_DENSE_WINDOW_RATE_MAX = 14
-
-
 def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSERA_FP8",
                             table_element_bytes: "int | None" = None, backend: str = "cuda",
                             activation_contract: str | None = None) -> int:
@@ -501,7 +511,7 @@ def checkpoint_quant_method(config_groups):
 def _validate_part_schemes(qconfig, modules, rank, options):
     groups = qconfig["config_groups"]
     method = checkpoint_quant_method(groups)
-    if qconfig["quant_method"] != method:
+    if qconfig.get("quant_method") != method:
         raise ValueError(f"partition {rank}: activation_contract selections require quant_method {method!r}")
     declared = {}
     for group in groups.values():
@@ -526,6 +536,7 @@ def _validate_part_schemes(qconfig, modules, rank, options):
                 if (not isinstance(sealed, dict) or target not in sealed
                         or not (library == sealed[target] == module.get("native_library") == scheme.get("native_library"))):
                     raise ValueError(f"partition {rank}: {target} native_library disagrees with sealed export identity")
+    return declared
 
 
 def source_input_scale_key(tensor: str) -> str:
@@ -541,11 +552,12 @@ def wire_input_scale_key(wire: str) -> str:
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     consumed, outputs = set(), set()
     for name, module in modules.items():
+        roles = require_manifest_roles(module, name)
+        structure = module.get("structure")
         static = requires_input_global_scale(module_activation_contract(module["family"], module, name))
-        for role in module["roles"]:
-            consumed.add(role.get("source_tensor", role["tensor"]))
-        wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in module["roles"]]
-                 if module.get("structure") == "routed_moe" else [(name + ".wire_bytes", module)])
+        consumed.update(manifest_role_source(structure, role) for role in roles)
+        wires = ([(r["tensor"].removesuffix(".weight") + ".wire", r) for r in roles]
+                 if structure == "routed_moe" else [(name + ".wire_bytes", module)])
         for wire, record in wires:
             scale = wire_input_scale_key(wire)
             if static != ("input_global_scale" in record):
@@ -560,7 +572,8 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     return (owned - consumed) | outputs
 
 
-def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None) -> None:
+def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None,
+                           partition: tuple[int, int] | None = None) -> None:
     """An explicit rung is an obligation, including a whole expert population.
 
     Implicit/default dense planning has no complete plan roster to compare.
@@ -592,7 +605,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
         raise ValueError(f"explicit export plan {exc}") from exc
     requested, passthrough = {}, set()
     for name, spec in plan.items():
-        if name == SCHEMA_KEY:
+        if name == SCHEMA_KEY or (partition is not None and partition_owner(name, partition[1]) != partition[0]):
             continue
         if spec in ("PASSTHROUGH", "BF16"):
             passthrough.add(name)
@@ -639,7 +652,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     from .serving.scheme import expert_role_declarations
 
     for name, spec in requested.items():
-        wanted_grid, wanted_rung = spec["grid"], int(spec["q256"])
+        wanted_grid, wanted_rung = spec["grid"], spec["q256"]
         if wanted_grid == "E2M1x1":  # tuple_grid's arity-one spelling
             wanted_grid = "E2M1"
         if name in planned_stacks:
@@ -650,7 +663,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             from .expert_classes import inverse_expert_ids
 
             inverse = inverse_expert_ids(declared["expert_ids"])
-            if any(record.get(field) != declared[field]
+            if any(not _same_json(record.get(field), declared[field])
                    for field in ("expert_ids", "expert_classes")):
                 raise ValueError(f"explicit plan stack {name}: manifest expert metadata differs from config")
             expected_roles = {(expert, projection) for expert in range(experts)
@@ -659,7 +672,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             got_roles = [(r.get("expert"), r.get("role")) for r in roles]
             if len(got_roles) != len(expected_roles) or set(got_roles) != expected_roles:
                 raise ValueError(f"explicit plan stack {name}: emitted expert/projection coverage differs")
-            if record.get("experts") != experts:
+            if not _same_json(record.get("experts"), experts):
                 raise ValueError(f"explicit plan stack {name}: manifest expert count differs from config")
             if source_tensors is not None:
                 expected_sources = {n for n in source_tensors if n.startswith(name + ".")}
@@ -684,7 +697,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             selected_rungs = {by_unit.get(r["tensor"].removesuffix(".weight"), wanted_rung)
                               if by_unit else wanted_rung for r in roles}
             manifest_baseline = next(iter(selected_rungs)) if len(selected_rungs) == 1 else wanted_rung
-            if record.get("q256") != manifest_baseline:
+            if not _same_json(record.get("q256"), manifest_baseline):
                 raise ValueError(f"explicit plan stack {name}: manifest baseline rung differs from plan")
             for role in roles:
                 original = role["expert"]
@@ -698,11 +711,11 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 wire = f"{name}.{storage}.{tensor.removeprefix(prefix).removesuffix('.weight')}.wire"
                 if role.get("wire") != wire:
                     raise ValueError(f"explicit plan {name}: wire must name its storage expert id")
-                if role.get("source_slice", {}).get("expert", original) != original:
+                if not _same_json(role.get("source_slice", {}).get("expert", original), original):
                     raise ValueError(f"explicit plan {name}: source_slice must retain its original expert id")
                 want = (by_unit.get(role["tensor"].removesuffix(".weight"), wanted_rung)
                         if by_unit else wanted_rung)
-                if role.get("q256") != want:
+                if not _same_json(role.get("q256"), want):
                     raise ValueError(f"explicit plan {name}: manifest unit rung differs from plan")
                 if declared_rungs[role["expert"], role["role"]] != want:
                     raise ValueError(f"explicit plan {name}: declared unit rung differs from plan")
@@ -743,8 +756,28 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             overrides = spec.get("unit_q256", {})
             want = (overrides.get(role["tensor"].removesuffix(".weight"), wanted_rung)
                     if overrides else wanted_rung)
-            if role.get("grid") != wanted_grid or role.get("q256") != want:
+            if role.get("grid") != wanted_grid or not _same_json(role.get("q256"), want):
                 raise ValueError(f"explicit plan {name}: emitted role grid/rung differs from plan")
+
+def canonical_required_lanes(lanes):
+    if lanes is None:
+        return []
+    if not isinstance(lanes, list) or any(not isinstance(lane, str) for lane in lanes):
+        raise ValueError("require_lane: expected a list of lane names")
+    return list(dict.fromkeys(lanes))
+
+
+def _same_json(left, right):
+    if type(left) is not type(right):
+        return False
+    if type(left) is dict:
+        return left.keys() == right.keys() and all(_same_json(value, right[key]) for key, value in left.items())
+    if type(left) is list:
+        return len(left) == len(right) and all(_same_json(a, b) for a, b in zip(left, right))
+    if type(left) is float and left == right == 0.0:
+        return math.copysign(1.0, left) == math.copysign(1.0, right)
+    return left == right
+
 
 def _require_part_carriers(part, manifest):
     rank, count = part.get("index"), part.get("count")
@@ -752,9 +785,11 @@ def _require_part_carriers(part, manifest):
         raise ValueError("partition index/count must be integer carriers with 0 <= INDEX < COUNT")
     identity = part["identity"]
     if "producer" in manifest or "producer" in identity:
-        if not isinstance(identity.get("producer"), dict) or manifest.get("producer") != identity["producer"]:
+        if not isinstance(identity.get("producer"), dict) or not _same_json(manifest.get("producer"), identity["producer"]):
             raise ValueError(f"partition {rank}: producer disagrees with sealed export identity")
     options = identity["options"]
+    if manifest.get("requires_lanes") != canonical_required_lanes(options.get("require_lane")):
+        raise ValueError(f"partition {rank}: requires_lanes disagrees with sealed export identity")
     if manifest.get("target_platform") != options.get("target_platform"):
         raise ValueError(f"partition {rank}: target_platform disagrees with sealed export identity")
     if "encode_batch" in manifest or "encode_batch" in options:
@@ -780,7 +815,7 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     rank, count = part["index"], part["count"]
     if partition is not None and (rank, count) != partition:
         raise ValueError("manifest membership differs from requested partition")
-    if producer is not None and manifest.get("producer") != producer:
+    if producer is not None and not _same_json(manifest.get("producer"), producer):
         raise ValueError("manifest producer receipt differs from fresh authentication")
     if encode_batch is not None and manifest.get("encode_batch") != encode_batch:
         raise ValueError("manifest encode_batch differs from requested batch")
@@ -788,27 +823,29 @@ def validate_serving_part(path, source, *, partition=None, producer=None, encode
     whole = source_part_identity(source, stamped_files, digest_cache=source_digest_cache)
     prove_source_part(part["identity"]["source"], whole, f"partition {rank}")
     index = read_serving_manifest(path / "model.safetensors.index.json")
-    _prove_part_contents(rank, count, path, part, manifest, index, whole, sha256_file)
     config = read_serving_manifest(path / "tessera_part_config.json")
     source_config = read_serving_manifest(source / "config.json")
     source_config.pop("quantization_config", None)
-    if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
-        raise ValueError(f"partition {rank}: model config disagrees with source identity")
-    qconfig = config["quantization_config"]
-    _validate_part_schemes(qconfig, manifest["modules"], rank, part["identity"]["options"])
+    _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, sha256_file,
+                         config=config)
     return {"manifest_sha256": sha256_file(path / "tessera_serving_manifest.json"),
             "source_proof": source_digest_cache.receipt() if source_digest_cache is not None else None}
 
 
 def consumed_input_content(path, plan, hessian, authority, scales=None):
     """Current input snapshots must equal the identities consumed by this part."""
+    from .serving_plan import split_serving_plan
+
     manifest = read_serving_manifest(Path(path) / "tessera_serving_manifest.json")
     options = manifest["export_partition"]["identity"]["options"]
     plan_bytes = Path(plan).read_bytes()
     plan_sha256 = hashlib.sha256(plan_bytes).hexdigest()
     if manifest.get("plan_sha256") != plan_sha256 or options.get("plan_sha256") != plan_sha256:
         raise ValueError("consumed.plan_sha256: current bytes differ from the manifest's consumed plan snapshot")
-    if json.loads(plan_bytes, object_pairs_hook=unique_json_pairs) != options.get("plan"):
+    schema, entries = split_serving_plan(json.loads(plan_bytes.decode("utf-8"), object_pairs_hook=unique_json_pairs))
+    if not _same_json(schema, manifest.get("plan_schema")):
+        raise ValueError("consumed.plan_schema: current declaration differs from the manifest's plan_schema")
+    if not _same_json(entries, options.get("plan")):
         raise ValueError("consumed.plan: current allocation differs from the manifest's consumed plan")
     current = {"plan_sha256": plan_sha256,
                "hessian_sha256": sha256_file(Path(hessian)),
@@ -822,8 +859,141 @@ def consumed_input_content(path, plan, hessian, authority, scales=None):
     return current
 
 
-def _prove_part_contents(rank, count, path, part, manifest, index, whole, hash_file):
+def _prove_head_input_scale(shard, key, declared):
+    from safetensors import SafetensorError, safe_open
+
+    try:
+        with safe_open(str(shard), framework="np") as handle:
+            tensor = handle.get_slice(key)
+            if tensor.get_dtype() != "F32" or tensor.get_shape() != [1]:
+                raise ValueError(f"{key}: expected dtype F32 and shape [1]")
+            stored = handle.get_tensor(key).item()
+    except SafetensorError as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+    if not (math.isfinite(stored) and stored > 0.0):
+        raise ValueError(f"{key}: expected a finite positive scalar, got {stored!r}")
+    if type(declared) not in (int, float) or declared != stored:
+        raise ValueError(f"{key}: manifest input_global_scale={declared!r} must equal stored F32 scale {stored!r}")
+    return stored
+
+
+def _require_dense_head_layout(meta, local_rows, family, operator, options):
+    from .errors import GrammarError
+    from .kernel_roster import require_gemv_window_bits
+    from .rdna_regdirect_launch import (
+        RDNA_REGDIRECT_PLATFORMS, is_rdna_regdirect_decoder, rdna_window_layout_reason,
+    )
+    from .serving.dispatch_spec import (
+        FUSED_WINDOW_DENSE_SYMBOL, TESSERA_BF16, TESSERA_NVFP4, fused_dense_shape_reason, route_launches,
+    )
+    from .window_layout import (
+        DENSE_RATE_MAX, WINDOW_GEMM_RATE_MAX, require_window_rates, run_pair_values, window_column_runs,
+    )
+
+    fp4 = family == TESSERA_NVFP4
+    window_bits = meta.manifest.window_bits
+    require_window_rates(meta.rates, rate_max=WINDOW_GEMM_RATE_MAX if fp4 else NATIVE_DENSE_WINDOW_RATE_MAX)
+    if not fp4:
+        require_gemv_window_bits(window_bits)
+    platform = options.get("target_platform")
+    lanes = options.get("require_lane") or ()
+    required = route_launches(family, platform=platform, activation_contract=operator,
+                              lanes=lanes, include_experimental=True) if lanes else ()
+    native_only = fp4 or operator == FP8_T2
+    if (native_only and platform in RDNA_REGDIRECT_PLATFORMS
+            or any(is_rdna_regdirect_decoder(launch["decoder"]) for launch in required)):
+        reason = rdna_window_layout_reason(local_rows, meta.columns, window_bits, meta.rates, paired=fp4)
+    elif native_only or any(launch["symbol"] == FUSED_WINDOW_DENSE_SYMBOL for launch in required):
+        # The scheme and head admission already check E2M1 geometry.
+        reason = None if fp4 else fused_dense_shape_reason(local_rows, meta.columns)
+        if reason is None:
+            runs, _ = window_column_runs(meta.rates)
+            native_family = "value" if family == TESSERA_BF16 else "e4m3"
+            _, reason = run_pair_values(runs, meta.columns,
+                                        rate_max=WINDOW_GEMM_RATE_MAX if fp4 else DENSE_RATE_MAX[native_family])
+    else:
+        return  # The Triton loader reads every run the compact repack builds.
+    if reason is not None:
+        raise GrammarError(reason)
+
+
+def _prove_head_container(shard, scheme, module, target, source_shard, source_name, source_config, identity,
+                          *, input_global):
+    from safetensors import SafetensorError, safe_open
+
+    from .e2m1_scales import static_global_ratio
+    from .errors import TesseraError
+    from .serving.scheme import (TESSERA_NVFP4, parse_compact_blob_for_scheme, require_head_admission,
+                                 require_head_source_shape)
+    from .shard_geometry import require_compact_cut, require_no_post_decode_transforms
+    key = f"{target}.wire_bytes"
+    try:
+        with safe_open(str(shard), framework="pt") as handle:
+            tensor = handle.get_slice(key)
+            if tensor.get_dtype() != "U8" or len(tensor.get_shape()) != 1:
+                raise ValueError(f"{key}: expected a one-dimensional uint8 tensor")
+            blob = handle.get_tensor(key).numpy().tobytes()
+        wires = parse_compact_blob_for_scheme(blob, scheme, target, device="cpu", lm_head=True)
+    except (SafetensorError, TesseraError) as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+    roles = module["roles"]
+    if len(wires) != 1 or len(roles) != 1:
+        raise ValueError(f"{target}: expected one LM head role in the container and manifest")
+    (name, wire), = wires
+    meta = wire.metadata
+    shared = {"family": scheme["family"], "grid": meta.grid.name, "q256": scheme["q256"],
+              "rows": meta.rows, "cols": meta.columns, "wire_bytes": meta.terminal.exact_bytes}
+    for scope, record, expected in (
+        ("module", {"structure": "dense", **module},
+         {**shared, "structure": scheme.get("structure", "dense"), "container_bytes": len(blob)}),
+        ("role", roles[0], {**shared, "role": name, "blob_bytes": wire.blob_len,
+                            "padding_rows": 0, "row_offset": 0, "source_rows": meta.rows}),
+    ):
+        for field, value in expected.items():
+            actual = record.get(field)
+            if type(actual) is not type(value) or actual != value:
+                raise ValueError(f"{target}: manifest {scope} {field}={actual!r} disagrees with the head wire ({value!r})")
+    try:
+        with safe_open(str(source_shard), framework="np") as handle:
+            source_shape = tuple(handle.get_slice(source_name).get_shape())
+    except SafetensorError as exc:
+        raise ValueError(f"{source_name}: {exc}") from exc
+    require_head_source_shape(source_name, source_shape, source_config)
+    options = identity["options"]
+    plane = meta.manifest.scale_plane.kind
+    window_bits = meta.manifest.window_bits
+    operator = module_activation_contract(scheme["family"], scheme, target)
+    local_rows = require_head_admission(
+        {**scheme, "rows": meta.rows, "columns": meta.columns, "source_rows": roles[0]["source_rows"],
+         "padding_rows": roles[0]["padding_rows"],
+         "activation_contract": operator},
+        target, meta.grid, source_shape, body=meta.body, plane=plane,
+        span=meta.span, window_bits=window_bits, fit_tp_size=options.get("fit_tp_size"),
+        target_platform=options.get("target_platform"), runtime_image=identity.get("runtime_image"),
+        required_lanes=options.get("require_lane"),
+        wire_facts={"rates": meta.rates, "grid_arity": meta.grid.arity, "window_bits": window_bits,
+                    "body": meta.body.name, "plane": plane.name, "rotation": meta.rotation.name,
+                    "release_overrides": meta.release_positions, "diagonals": meta.has_diagonals,
+                    "start_state": meta.shard_state is not None},
+    )
+    try:
+        if input_global is not None:
+            static_global_ratio(meta.manifest.scale_plane.global_scale, input_global, f"role {name!r}")
+        _require_dense_head_layout(meta, local_rows, scheme["family"], operator, options)
+        memo = {}
+        for start in range(0, meta.rows, local_rows):
+            require_compact_cut(wire, rows=(start, start + local_rows), memo=memo)
+        if scheme["family"] == TESSERA_NVFP4:
+            require_no_post_decode_transforms(release_positions=meta.release_positions,
+                                             diagonals=meta.has_diagonals, rotation=meta.rotation)
+    except TesseraError as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+
+
+def _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, hash_file, *, config):
     """The single-part ownership and written-payload proof used by assembly."""
+    from .serving_plan import SERVING_PLAN_SCHEMA
+
     _require_part_carriers(part, manifest)
     owned = set(part["source_tensors"])
     expected = {n for n in whole["tensors"] if partition_owner(n, count) == rank}
@@ -835,7 +1005,48 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, hash_f
                          f"its source tensors live in: stamped "
                          f"{sorted(part['identity']['source']['files'])[:5]}, read {sorted(read)[:5]}")
     local_map = index["weight_map"]
-    if set(local_map) != _expected_outputs(owned, manifest["modules"]):
+    modules = manifest["modules"]
+    options = part["identity"]["options"]
+    plan = options.get("plan")
+    digest = manifest.get("plan_sha256")
+    if not _same_json(digest, options.get("plan_sha256")):
+        raise ValueError(f"partition {rank}: plan_sha256 disagrees with sealed export identity")
+    if plan is None:
+        if digest is not None:
+            raise ValueError(f"partition {rank}: plan_sha256 requires an explicit plan")
+    elif ("plan_sha256" in manifest or "plan_sha256" in options) and (
+        not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        raise ValueError(f"partition {rank}: plan_sha256 must contain 64 lowercase hex digits")
+    schema = manifest.get("plan_schema")
+    if schema is not None and (plan is None or not _same_json(schema, SERVING_PLAN_SCHEMA)):
+        raise ValueError(f"partition {rank}: unsupported plan_schema {schema!r}")
+    if not _same_json(schema, options.get("plan_schema", schema)):
+        raise ValueError(f"partition {rank}: plan_schema disagrees with sealed export identity")
+    qconfig = config["quantization_config"]
+    if not _same_json({k: v for k, v in config.items() if k != "quantization_config"}, source_config):
+        raise ValueError(f"partition {rank}: model config disagrees with source identity")
+    format_name = qconfig.get("format")
+    if type(format_name) is not str or not format_name.strip():
+        raise ValueError(f"partition {rank}: quantization_config.format must be a non-empty string")
+    if "tp_agnostic" in qconfig and type(qconfig["tp_agnostic"]) is not bool:
+        raise ValueError(f"partition {rank}: quantization_config.tp_agnostic must be a boolean")
+    if "schema_minor" in qconfig:
+        minor = qconfig["schema_minor"]
+        if type(minor) is not int or minor < 0:
+            raise ValueError(f"partition {rank}: quantization_config.schema_minor must be a non-negative integer")
+    ignore = qconfig.get("ignore")
+    if not isinstance(ignore, list) or any(not isinstance(target, str) for target in ignore):
+        raise ValueError(f"partition {rank}: quantization_config.ignore must be a list of strings")
+    if overlap := modules.keys() & ignore:
+        raise ValueError(f"partition {rank}: quantization_config.ignore contains declared targets {sorted(overlap)}")
+    schemes = _validate_part_schemes(qconfig, modules, rank, options)
+    heads = require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"],
+                                       modules=modules, plan=plan, schemes=schemes,
+                                       owned_source_keys=owned)
+    if "plan" in manifest and ("plan" not in options or not _same_json(manifest["plan"], plan)):
+        raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
+    if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
     if files != set(part["output_sha256"]):
@@ -856,7 +1067,29 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, hash_f
         raise ValueError(f"partition {rank}: output shard coverage disagrees with directory")
     if actual != local_map:
         raise ValueError(f"partition {rank}: index disagrees with actual tensor headers")
-    return owned, local_map, payloads
+    for target, source_name in heads.items():
+        wire = f"{target}.wire_bytes"
+        module = modules[target]
+        input_global = None
+        if "input_global_scale" in module:
+            key = wire_input_scale_key(wire)
+            input_global = _prove_head_input_scale(path / local_map[key], key, module["input_global_scale"])
+        _prove_head_container(path / local_map[wire], schemes[target], module, target,
+                              source / whole["tensors"][source_name], source_name, source_config, part["identity"],
+                              input_global=input_global)
+    validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
+
+    field = "research_selected_moe"
+    execution = None
+    if field in options or field in qconfig or field in manifest:
+        # The runtime-name check above loads the serving package for file-path callers.
+        from .moe_execution import ResearchSelectedMoeInput
+
+        execution = ResearchSelectedMoeInput.from_record(options[field]) if field in options else None
+        if (execution is None or not _same_json(qconfig.get(field), execution.config.as_checkpoint())
+                or not _same_json(manifest.get(field), execution.record())):
+            raise ValueError(f"partition {rank}: {field} disagrees with sealed export identity")
+    return owned, local_map, payloads, execution
 
 
 
@@ -902,8 +1135,6 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     reused. Without it the pass hashes every shard and no ``source_proof`` is
     written. Output shards are always hashed.
     """
-    from .moe_execution import ResearchSelectedMoeConfig, ResearchSelectedMoeInput
-
     out, source = Path(out), Path(source)
     if out.exists():
         raise ValueError(f"merge output already exists: {out}")
@@ -913,8 +1144,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         part = manifest.get("export_partition", {})
         if part.get("schema") != SCHEMA:
             raise ValueError(f"{path}: unsupported serving partition schema")
-        config = json.loads((path / "tessera_part_config.json").read_text())
-        index = json.loads((path / "model.safetensors.index.json").read_text())
+        config = read_serving_manifest(path / "tessera_part_config.json")
+        index = read_serving_manifest(path / "model.safetensors.index.json")
         loaded.append((part["index"], path, part, manifest, config, index))
     if not loaded:
         raise ValueError("no serving partitions supplied")
@@ -929,33 +1160,24 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # in the identity must be equal.
     shared = lambda ident: {k: v for k, v in ident.items() if k != "source"}
     identity = loaded[0][2]["identity"]
-    if any(shared(row[2]["identity"]) != shared(identity) for row in loaded[1:]):
+    shared_identity = shared(identity)
+    if any(not _same_json(shared(row[2]["identity"]), shared_identity) for row in loaded[1:]):
         raise ValueError("serving partition identity mismatch (plan, encoder or runtime)")
-    research_execution = None
-    if "research_selected_moe" in identity["options"]:
-        research_execution = ResearchSelectedMoeInput.from_record(
-            identity["options"]["research_selected_moe"])
-    execution_config = ({"research_selected_moe": research_execution.config.as_checkpoint()}
-                        if research_execution is not None else {})
-    execution_record = ({"research_selected_moe": research_execution.record()}
-                        if research_execution is not None else {})
     # The one pass over the whole source; every part's stamp is held to it.
     whole = source_part_identity(source, digest_cache=source_digest_cache)
     for rank, path, part, *_ in loaded:
         prove_source_part(part["identity"].get("source"), whole, f"partition {rank}")
     expected_source = set(whole["tensors"])
-    source_config = json.loads((source / "config.json").read_text())
+    source_config = read_serving_manifest(source / "config.json")
     source_config.pop("quantization_config", None)
-    base_format = loaded[0][4]["quantization_config"]["format"]
     # What the merged artifact says about slicing is what every part said, and
     # a part that says nothing is not overridden into saying something: the
     # keys travel only when the first part carries them, every part must agree,
     # and a merge of parts written before the declaration existed produces an
     # artifact that declares nothing -- which the loader gate then refuses
     # above one rank rather than reading as permission (tessera#328).
-    base_slicing = {k: loaded[0][4]["quantization_config"][k]
-                    for k in ("schema_minor", "tp_agnostic")
-                    if k in loaded[0][4]["quantization_config"]}
+    base_format = base_slicing = research_execution = None
+    plan_schema = loaded[0][3].get("plan_schema")
     modules, groups, weight_map, copies = {}, {}, {}, []
     ignore, covered = set(), set()
     passthrough_bytes = 0
@@ -964,36 +1186,24 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # loop hashed that file, so a refusal names the file it named before.
     with _HashAhead(_output_payloads(loaded)) as hashed:
         for rank, path, part, manifest, config, index in loaded:
-            owned, local_map, payloads = _prove_part_contents(
-                rank, count, path, part, manifest, index, whole, hashed.sha256)
+            owned, local_map, payloads, research_execution = _prove_part_contents(
+                rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, config=config)
+            if not _same_json(manifest.get("plan_schema"), plan_schema):
+                raise ValueError(f"partition {rank}: the parts disagree on plan_schema")
             if covered & owned:
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)
             qconfig = config["quantization_config"]
-            # Validate every carrier before equality: JSON floats and booleans can
-            # compare equal to the integer-only declaration in Python.
-            if "research_selected_moe" in qconfig:
-                ResearchSelectedMoeConfig.from_checkpoint(qconfig["research_selected_moe"])
-            if "research_selected_moe" in manifest:
-                ResearchSelectedMoeInput.from_record(manifest["research_selected_moe"])
-            if "research_selected_moe" in part["identity"]["options"]:
-                ResearchSelectedMoeInput.from_record(part["identity"]["options"]["research_selected_moe"])
-            if ({k: qconfig[k] for k in ("research_selected_moe",)
-                 if k in qconfig} != execution_config
-                    or {k: manifest[k] for k in ("research_selected_moe",) if k in manifest}
-                    != execution_record):
-                raise ValueError(f"partition {rank}: research_selected_moe disagrees with sealed export identity")
-            if {k: v for k, v in config.items() if k != "quantization_config"} != source_config:
-                raise ValueError(f"partition {rank}: model config disagrees with source identity")
+            slicing = {k: qconfig[k] for k in ("schema_minor", "tp_agnostic") if k in qconfig}
+            if rank == 0:
+                base_format, base_slicing = qconfig["format"], slicing
             if qconfig["format"] != base_format:
                 raise ValueError("partition quantization config disagrees")
-            if {k: qconfig[k] for k in ("schema_minor", "tp_agnostic")
-                    if k in qconfig} != base_slicing:
+            if not _same_json(slicing, base_slicing):
                 raise ValueError(
                     f"partition {rank}: the parts disagree about what their bytes admit at load "
                     "(schema_minor / tp_agnostic) -- they were written by different exporters, "
                     "and a merged artifact may not declare more than every part of it does")
-            _validate_part_schemes(qconfig, manifest["modules"], rank, part["identity"]["options"])
             if modules.keys() & manifest["modules"].keys() or groups.keys() & qconfig["config_groups"].keys():
                 raise ValueError("module or config group is claimed by two partitions")
             modules.update(manifest["modules"])
@@ -1007,6 +1217,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             passthrough_bytes += manifest["totals"]["passthrough_bytes"]
     if covered != expected_source:
         raise ValueError("source tensor coverage is incomplete")
+    require_part_runtime_names(source_config, weight_map)
     if ignore & modules.keys():
         raise ValueError("a merged target is also declared ignored")
     validate_explicit_plan(identity["options"].get("plan"), modules, groups,
@@ -1016,12 +1227,15 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         research_execution.config.require_targets(
             {target: group["scheme"] for group in groups.values() for target in group["targets"]},
             "resident")
+    execution_config = ({"research_selected_moe": research_execution.config.as_checkpoint()}
+                        if research_execution is not None else {})
     config["quantization_config"] = {"quant_method": checkpoint_quant_method(groups), "format": base_format,
                                       **base_slicing,
                                       **execution_config,
                                       "config_groups": groups, "ignore": sorted(ignore)}
     manifest = copy.deepcopy(loaded[0][3])
     manifest.pop("export_partition")
+    manifest["requires_lanes"] = canonical_required_lanes(identity["options"].get("require_lane"))
     if "vllm_fp4_predicate" in manifest:
         manifest["vllm_fp4_predicate"] = fp4_predicate_record(
             config["quantization_config"]["quant_method"], base_format, manifest["vllm_fp4_predicate"]["attested"])

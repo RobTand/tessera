@@ -43,8 +43,8 @@ writing a plan, without importing an entry point -- and ``family_for``, the
 grid-to-family statement that rule and the exporter share.
 """
 
-from tessera.metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract
-from tessera.structure import ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE
+from .metadata import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4, module_activation_contract
+from .structure import ROUTED_UNIT_ASSIGNMENT as ROUTED_UNIT_ASSIGNMENT, STRUCTURE_DENSE
 
 #: The schema identity a plan object declares, or is validated against.
 SERVING_PLAN_SCHEMA = "tessera.serving_plan.v1"
@@ -65,6 +65,13 @@ _OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contr
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
 
 
+def split_serving_plan(document) -> tuple[str | None, dict]:
+    """Validate a plan document and return its schema and entries."""
+    validate_serving_plan(document)
+    entries = dict(document)
+    return entries.pop(SCHEMA_KEY, None), entries
+
+
 def validate_serving_plan(entries) -> None:
     """Refuse a plan outside ``tessera.serving_plan.v1``, naming the entry.
 
@@ -79,11 +86,12 @@ def validate_serving_plan(entries) -> None:
         raise ValueError(
             "the serving plan must be a JSON object mapping tensor or stack "
             "names to entries")
-    declared = entries.get(SCHEMA_KEY)
-    if declared is not None and declared != SERVING_PLAN_SCHEMA:
-        raise ValueError(
-            f"has an invalid {SCHEMA_KEY!r} {declared!r}: this validator reads "
-            f"{SERVING_PLAN_SCHEMA}")
+    if SCHEMA_KEY in entries:
+        declared = entries[SCHEMA_KEY]
+        if type(declared) is not str or declared != SERVING_PLAN_SCHEMA:
+            raise ValueError(
+                f"has an invalid {SCHEMA_KEY!r} {declared!r}: this validator reads "
+                f"{SERVING_PLAN_SCHEMA}")
     for name, spec in entries.items():
         if name == SCHEMA_KEY:
             continue
@@ -117,8 +125,8 @@ def validate_serving_plan(entries) -> None:
                 f"grid names, got {spec['grid']!r}")
         # Torch-free homes: the control imports the encoder (torch), so the
         # validator resolves grid names through the alphabet (CI ``pure``).
-        from tessera.alphabet import grid_for_name
-        from tessera.errors import GrammarError
+        from .alphabet import grid_for_name
+        from .errors import GrammarError
         try:
             grid = grid_for_name(spec["grid"])
         except GrammarError as exc:
@@ -179,7 +187,7 @@ def module_scheme_key(grid, q256: int, structure: str = STRUCTURE_DENSE, *,
     # Lazy: ``tessera.export`` imports torch, and this module stays on the
     # torch-free side of that boundary (CI ``pure``) -- the key needs the
     # served recipe only here, never at import time.
-    from tessera.export import served_recipe
+    from .export import served_recipe
     recipe = served_recipe(grid, q256, structure)
     family = family_for(grid)
     fields = {} if activation_contract is None else {"activation_contract": activation_contract}
