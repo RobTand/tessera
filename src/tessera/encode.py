@@ -2821,15 +2821,18 @@ def encode_units(
 
     The batch axis of ``encode_unit`` (tessera#385).  Every unit runs exactly
     the per-unit encode -- its own scale plane, its own LDL feedback
-    (``residual @ ldl_factor`` at the same shapes and strides), its own scale
-    refit, its own ``sse`` -- and only the Viterbi is shared: at each point
-    where a unit would call ``viterbi_window`` or ``viterbi_columns`` on its
-    ``[rows, n]`` slice of columns, the batch joins the ``B`` slices along the
-    column axis and makes one ``[rows, B * n]`` call.  Columns are independent
-    inside both trellises (``viterbi_window``, ``viterbi_columns``: the branch
-    metric and the min-scan are per column, the traceback is per column), so
-    each unit's columns of the joined answer are the columns its own call would
-    have returned.  The wire per unit is therefore **byte-identical** to
+    (``residual @ ldl_factor`` at the same shapes, strides and alignment), its
+    own scale refit, its own ``sse``.  The trellis passes run as one
+    (``_run_pass``): the units are stacked on a leading axis, so each LDLQ
+    block's elementwise arithmetic, gathers and scatters are one launch for
+    the batch (tessera#2472), and at each point where a unit would call
+    ``viterbi_window`` or ``viterbi_columns`` on its ``[rows, n]`` slice of
+    columns, the batch makes one ``[rows, B * n]`` call on the ``B`` slices
+    joined along the column axis.  Columns are independent inside both
+    trellises (``viterbi_window``, ``viterbi_columns``: the branch metric and
+    the min-scan are per column, the traceback is per column), so each unit's
+    columns of the joined answer are the columns its own call would have
+    returned.  The wire per unit is therefore **byte-identical** to
     ``encode_unit`` on that unit alone, and ``encode_unit`` IS this function at
     ``B = 1`` -- there is one implementation, not a fast path and a reference.
 
@@ -2852,9 +2855,11 @@ def encode_units(
     device.  ``rows`` must match because the joined tensor is ``[rows, B * n]``;
     ``cols`` because the schedule is per column.
 
-    Memory is ``B`` times one unit's working set (``work``, the LDLQ ``base``
-    / ``ldlq_target`` / ``recon`` / ``targets`` in fp32) plus the joined
-    call's own buffers; the caller sizes ``B`` to the device.
+    Memory is ``B`` times one unit's working set (``work``, its fp32 LDLQ
+    copy, its scale and trellis weights) twice over during a pass, since the
+    pass stacks a copy of each beside the unit's own, plus the stacked
+    ``residual`` / ``units`` / ``ldlq_target`` and the joined calls' own
+    buffers; the caller sizes ``B`` to the device.
 
     Returns the ``EncodedUnit`` per unit, in order.
     """
@@ -2937,6 +2942,7 @@ def encode_units(
     deferred_sse: "list[torch.Tensor] | None" = (
         [] if (count > 1 and _LUT_LANDING_SINK is None) else None
     )
+    shared_tables: dict = {}
     steps = [
         _encode_unit_steps(
             weights[i], forest, rates, code,
@@ -2969,6 +2975,7 @@ def encode_units(
             refit_coupled_landing=refit_coupled_landing,
             _ldl_checked=ldl_checked,
             _deferred_sse=deferred_sse,
+            _shared_tables=shared_tables,
         )
         for i in range(count)
     ]
@@ -3022,17 +3029,17 @@ def _encode_unit_steps(
     nonfinite: torch.Tensor | None = None,
     _ldl_checked: bool = False,
     _deferred_sse: "list[torch.Tensor] | None" = None,
+    _shared_tables: "dict | None" = None,
 ):
-    """``encode_unit``'s body as a generator: every trellis call is yielded.
+    """``encode_unit``'s body as a generator: every trellis pass is yielded.
 
-    The per-unit encode, verbatim, except that where it would call the
-    Viterbi it yields a ``_TrellisCall`` and receives the answer for its own
-    columns.  A window span yields a tuple instead: one call per rate present
-    in the span, rates ascending, answered by a tuple in the same order.
-    ``encode_units`` drives one of these per unit in lock step and runs the
-    yielded calls joined along the column axis; the generator's return value
-    is the ``EncodedUnit``.  Not an entry point: ``encode_unit`` and
-    ``encode_units`` are.
+    The per-unit encode -- its validation, transforms, scale plane, refits
+    and release -- except that where it would run a trellis pass it yields a
+    ``_Pass`` and receives that pass's ``(units, ldlq_target)``, with its
+    planes rewritten.  ``encode_units`` drives one of these per unit in lock
+    step and runs each round's passes as one (``_run_pass``); the generator's
+    return value is the ``EncodedUnit``.  Not an entry point: ``encode_unit``
+    and ``encode_units`` are.
     """
     if weights.ndim != 2:
         raise GrammarError(f"expected a 2-D weight, got shape {tuple(weights.shape)}")
@@ -3284,9 +3291,15 @@ def _encode_unit_steps(
     body_bits = torch.zeros(steps, cols, dtype=body_dtype, device=device)
     completion_bits = torch.zeros(steps, cols, dtype=torch.long, device=device)
     codes = torch.zeros(steps, cols, dtype=torch.long, device=device)
-    vectors = grid_vector_table(grid, device)
+    if _shared_tables is not None:
+        vkey = ("vectors", id(grid), device)
+        vectors = _shared_tables.get(vkey)
+        if vectors is None:
+            vectors = _shared_tables[vkey] = grid_vector_table(grid, device)
+    else:
+        vectors = grid_vector_table(grid, device)
     vectors_1d = vectors.squeeze(1) if arity == 1 else None
-    window_codes = window_vectors = window_index = window_table_key = None
+    window_codes = window_table_key = None
     if body is BodyKind.WINDOW:
         # Under a CHANNEL plane the table models the Gaussian the rows were
         # scaled to; under a block plane ``None`` models the amax-bounded
@@ -3298,23 +3311,23 @@ def _encode_unit_steps(
         # built (and cached) this exact table.
         table_half = group if scale_plane is ScalePlaneKind.MX else half
         window_table_key = (grid, window_bits, table_sigma, window_seed, table_half)
-        if channel_window_codes is not None:
+        if _shared_tables is not None:
+            wkey = ("window_codes", id(grid), window_bits, table_sigma, window_seed, table_half, device)
+            window_codes = _shared_tables.get(wkey)
+            if window_codes is None:
+                window_codes = _shared_tables[wkey] = (
+                    channel_window_codes.to(device=device)
+                    if channel_window_codes is not None
+                    else window_table(
+                        grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
+                    )
+                )
+        elif channel_window_codes is not None:
             window_codes = channel_window_codes.to(device=device)
         else:
             window_codes = window_table(
                 grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
             )
-        # The table as indices, once: ``trellis_pass`` reads a state's code
-        # through it at every span of every pass, and converting the stored
-        # uint8/int32 table there made a fresh copy per span, rate and unit.
-        window_index = window_codes.long()
-        if (device.type == "cuda" and arity == 2
-                and window_codes.dtype == torch.uint8 and vectors.shape[0] == 256):
-            from .window_viterbi import IndexedWindowTable
-
-            window_vectors = IndexedWindowTable.from_codes(window_codes, vectors)
-        else:
-            window_vectors = vectors[window_index]              # [2^L, arity]
         # Under a block plane the CHANNEL branch above never ran, so this is
         # where the table's delivered spread is first known.  Recorded on
         # every window body and not only the one that needs the reach for a
@@ -3335,148 +3348,6 @@ def _encode_unit_steps(
         if scale_plane is ScalePlaneKind.MX:
             return torch.repeat_interleave(effective, group).reshape(rows, cols)
         return torch.repeat_interleave(effective, half).reshape(rows, cols)
-
-    # The columns each (range, rate) pair owns, computed once from the
-    # schedule instead of by a ``torch.nonzero`` per block per pass: the
-    # schedule is static, so the index is too, and ``nonzero`` is a
-    # device-to-host sync -- one per LDLQ block per rate per pass, which on
-    # the campaign's shapes was several hundred a unit (tessera#385).  The
-    # indices are exactly what ``nonzero`` returned: ascending, one per
-    # column whose rate is ``present`` inside the half-open range.  Columns
-    # forming an ascending arithmetic progression -- uniform-rate runs (step 1)
-    # and half-integer Bresenham mixes such as E4M3@896 (step 2) -- are a
-    # ``slice``: the same columns, read and written as a view, with no index
-    # gather and no index scatter.
-    column_index: dict = {}
-
-    def columns_of(
-        lo: int, hi: int, present: int
-    ) -> "tuple[slice | torch.Tensor, slice | torch.Tensor | None, int]":
-        key = (lo, hi, present)
-        found = column_index.get(key)
-        if found is None:
-            listed = [i for i in range(lo, hi) if rates[i] == present]
-            width = len(listed)
-            slc = _constant_stride_slice(listed)
-            if slc is not None:
-                l_start = slc.start - lo
-                l_stop = slc.stop - lo
-                l_step = slc.step
-                if l_start == 0 and l_stop == hi - lo and (l_step is None or l_step == 1):
-                    local = None
-                else:
-                    local = slice(l_start, l_stop, l_step)
-                found = (slc, local, width)
-                column_index[key] = found
-                return found
-            picked = torch.tensor(listed, dtype=torch.long)
-            local_picked = picked - lo
-            if device.type == "cuda":
-                # Through pinned memory, so the upload is enqueued and the
-                # host moves on.  A pageable host tensor copied to the device
-                # ends in a stream sync (the buffer must outlive the copy),
-                # and this is called at every LDLQ block of every unit: with
-                # the Viterbi no longer waiting per chunk, that sync would be
-                # where the pass stalled instead.  Same indices either way.
-                g_idx = picked.pin_memory().to(device, non_blocking=True)
-                l_idx = local_picked.pin_memory().to(device, non_blocking=True)
-            else:
-                g_idx = picked.to(device)
-                l_idx = local_picked.to(device)
-            found = (g_idx, l_idx, width)
-            column_index[key] = found
-        return found
-
-    def trellis_pass(
-        targets: torch.Tensor,
-        weights: "torch.Tensor | None" = None,
-        span_cols: "tuple[int, int] | None" = None,
-        local_targets: bool = False,
-        channel_weights_fn=None,
-    ):
-        # One Viterbi per rate: columns are independent, so a mixed-rate
-        # schedule is a partition of columns and not a harder problem.
-        # ``span_cols`` restricts the pass to a half-open range of columns and
-        # is the whole of what LDLQ needs from the trellis: because the Viterbi
-        # carries no state across columns, encoding a range is bit-identical to
-        # the same columns of a full pass over the same targets and scale.
-        #
-        # A generator, not a function: the Viterbi itself is not called here.
-        # Each call is YIELDED as a ``_TrellisCall`` to ``encode_units``, which
-        # runs it -- joined along the column axis with the same call from
-        # every other unit of its batch, since columns are independent -- and
-        # sends this unit's slice of the answer back.  The Viterbi's own cost
-        # is not returned: the unit's ``sse`` is computed once at the end,
-        # from the planes and codes the unit returns.
-        lo, hi = (0, cols) if span_cols is None else span_cols
-
-        def slice_targets(which, local_which):
-            if local_targets:
-                if local_which is None:
-                    return targets if targets.is_contiguous() else targets.contiguous()
-                return targets[:, local_which].contiguous()
-            return targets[:, which].contiguous()
-
-        def slice_weights(which, width):
-            if channel_weights_fn is not None:
-                return channel_weights_fn(width)
-            if weights is None:
-                return None
-            return weights[:, which].contiguous()
-
-        if body is BodyKind.WINDOW:
-            # One table for every rate: a state indexes the same entry
-            # whatever width the column's new bits have.
-            #
-            # Every rate's call of this span is yielded AT ONCE, as a tuple,
-            # and its answers come back as a tuple in the same order.  The
-            # rates partition the span's columns, each call reads only its own
-            # columns of ``targets``/``weights``, and each answer is written
-            # only into its own columns of the three planes -- so no call
-            # depends on another's answer, and the driver may run them
-            # concurrently (``_run_group``: one CUDA stream per rate).  The
-            # gathers now all precede the Viterbi calls and the scatters all
-            # follow them; every tensor holds the values the one-rate-at-a-time
-            # loop gave it.
-            present_cols = [(present, *columns_of(lo, hi, present))
-                            for present in sorted(set(rates[lo:hi]))]
-            if not present_cols:
-                return
-            states = yield tuple(
-                _TrellisCall(
-                    body=body, rate=present,
-                    targets=slice_targets(which, local_which),
-                    weights=slice_weights(which, width),
-                    window_vectors=window_vectors, window_bits=window_bits,
-                    window_table_key=window_table_key,
-                )
-                for present, which, local_which, width in present_cols
-            )
-            for (present, which, _local, _width), state in zip(present_cols, states):
-                anchors[:, which] = state
-                body_bits[:, which] = (state & ((1 << present) - 1)).to(body_dtype)
-                codes[:, which] = window_index[state]
-            return
-        for present in sorted(set(rates[lo:hi])):
-            picked = forests[present]
-            depth = picked.cap - present
-            level = depth if completion is None else min(completion, depth)
-            which, local_which, width = columns_of(lo, hi, present)
-            sub = slice_targets(which, local_which)
-            sub_w = slice_weights(which, width)
-            a, b = yield _TrellisCall(
-                body=body, rate=present, targets=sub, weights=sub_w,
-                forest=picked, code=code, level=level, span=span,
-            )
-            blocks = _anchor_block_table(picked, device)
-            reachable = blocks[:, :: 1 << (depth - level)]
-            per_pos = vectors[reachable][a]              # [steps, n, D, arity]
-            want = sub.reshape(steps, arity, -1).permute(0, 2, 1).unsqueeze(2)
-            c_bits = _completion_choice(want, per_pos, sub_w, steps, arity)
-            anchors[:, which] = a
-            body_bits[:, which] = b.to(body_dtype)
-            completion_bits[:, which] = c_bits
-            codes[:, which] = reachable[a, c_bits]
 
     # The amax plane and the trellis are each set without knowledge of the
     # other.  ``scale_refit`` alternates them: re-fit every half's scale to
@@ -3725,13 +3596,14 @@ def _encode_unit_steps(
         # fixed plane whatever its column granularity.  The schedule and the
         # plane never interleave, and the identity-factor tests pin that on the
         # LUT plane's two bodies as they already did on CHANNEL.
-        ldl_factor = ldl.to(device=device, dtype=torch.float32)
-        # Descending block starts.  No block is ever short: ``cols %
-        # ldl_block`` is refused above, so ``max(..., 0)`` is the floor on a
-        # case this function cannot reach, not a short trailing block.
-        block_spans = [
-            (max(stop - ldl_block, 0), stop) for stop in range(cols, 0, -ldl_block)
-        ]
+    schedule = _Schedule(
+        rates=rates, rows=rows, arity=arity, body=body, body_dtype=body_dtype,
+        vectors=vectors, forests=forests, code=code, completion=completion, span=span,
+        window_codes=window_codes, window_bits=window_bits, window_table_key=window_table_key,
+        ldl_block=ldl_block, reach_floor=refit_reach_floor,
+    )
+    planes = (anchors, body_bits, completion_bits, codes)
+    ldl_factor = None if ldl is None else ldl.to(device=device, dtype=torch.float32)
     ldlq_target = None
     units = None
     ldlq_base = work.float() if ldl is not None else None
@@ -3743,84 +3615,27 @@ def _encode_unit_steps(
         last = scale_refit > 0 and p == passes - 1
         metric_now = (refit_metric_trailing if last and refit_metric_trailing is not None
                       else refit_metric)
-        row_scale = None
-        weights = None
-        channel_weights_fn = None
+        # The scale the trellis quantises against: a CHANNEL plane's ``[rows,
+        # 1]`` row scale, or a block plane's ``[rows, cols]`` position scale.
         if scale_plane is ScalePlaneKind.CHANNEL:
-            row_scale = (channel_rows.float() * float(global_scale)).view(rows, 1)
-            scale = row_scale.expand(rows, cols)
-            if trellis_weighting == "scale":
-                # Every column of a CHANNEL plane shares one per-row scale, so
-                # the normalised weights depend only on row and width.
-                row_w = (row_scale / row_scale.amax(dim=0, keepdim=True)) ** 2
-                w_cache: dict = {}
-
-                def channel_weights_fn(w_cols: int, _rw=row_w, _cache=w_cache):
-                    cached = _cache.get(w_cols)
-                    if cached is None:
-                        cached = _rw.expand(rows, w_cols).contiguous()
-                        _cache[w_cols] = cached
-                    return cached
+            scale = (channel_rows.float() * float(global_scale)).view(rows, 1)
         else:
             scale = current_scale()
-            if trellis_weighting == "scale":
-                # One weight per POSITION (a half is sixteen columns of one row,
-                # so every position of a trellis column has its own scale).
-                # Normalised to the column's loudest position so the fp32 path
-                # costs stay O(1); a per-column constant moves no argmin.
-                weights = (scale / scale.amax(dim=0, keepdim=True)) ** 2
-        # ``trellis_pass`` writes ``codes``/``anchors``/``body_bits`` from the
-        # yielded Viterbi answers. The driver discards the trellis's cost;
-        # the unit's ``sse`` is computed once at the end, from the planes and
-        # codes the unit returns.
-        if ldl is None:
-            units = None
-            targets = work / (row_scale if row_scale is not None else scale)
-            yield from trellis_pass(
-                targets, weights, channel_weights_fn=channel_weights_fn,
-            )
-        else:
-            # LDLQ: quantise column blocks last to first, and push each
-            # block's reconstruction residual into the blocks still to come.
-            # Maintain ``residual`` incrementally in O(cols) per pass instead of
-            # recomputing ``base[:, stop:] - recon[:, stop:]`` on every block,
-            # and keep the decoded ``units`` directly for refit and final SSE.
-            residual = torch.empty_like(ldlq_base)
-            ldlq_target = ldlq_base.clone() if refit_reach_floor else None
-            units = torch.empty_like(ldlq_base)
-            for start, stop in block_spans:
-                if stop < cols:
-                    block_target = (
-                        ldlq_base[:, start:stop]
-                        + residual[:, stop:] @ ldl_factor[stop:, start:stop]
-                    )
-                else:
-                    block_target = ldlq_base[:, start:stop]
-                if ldlq_target is not None:
-                    ldlq_target[:, start:stop] = block_target
-                block_scale = row_scale if row_scale is not None else scale[:, start:stop]
-                block_targets = block_target / block_scale
-                yield from trellis_pass(
-                    block_targets, weights, span_cols=(start, stop),
-                    local_targets=True, channel_weights_fn=channel_weights_fn,
-                )
-                if arity == 1:
-                    block_units = vectors_1d[codes[:, start:stop]]
-                else:
-                    block_units = (
-                        vectors[codes[:, start:stop]].permute(0, 2, 1).reshape(rows, stop - start)
-                    )
-                units[:, start:stop] = block_units
-                if start > 0:
-                    residual[:, start:stop] = ldlq_base[:, start:stop] - block_units * block_scale
-            del residual
+        # One trellis weight per scale entry, normalised to the column's
+        # loudest position so the fp32 path costs stay O(1); a per-column
+        # constant moves no argmin.  Under CHANNEL every column shares the
+        # row scale, so the weights are per row and broadcast along a call.
+        weights = ((scale / scale.amax(dim=0, keepdim=True)) ** 2
+                   if trellis_weighting == "scale" else None)
+        # The pass writes ``planes`` and returns this pass's decoded ``units``
+        # and, under a reach floor, the LDLQ target the trellis saw.  The
+        # trellis's cost is discarded; the unit's ``sse`` is computed once at
+        # the end, from the planes and codes the unit returns.
+        units, ldlq_target = yield _Pass(
+            schedule, work if ldl is None else ldlq_base, scale, weights, ldl_factor, planes,
+        )
         if scale_refit == 0:
             break
-        if units is None:
-            units = (
-                vectors_1d[codes] if arity == 1
-                else vectors[codes].permute(0, 2, 1).reshape(rows, cols)
-            )
         if scale_plane is ScalePlaneKind.CHANNEL:
             from .scale_channel import refit_channel_scale
 
@@ -3971,7 +3786,8 @@ def _encode_unit_steps(
         scale_global=global_scale,
         body=body,
         window_bits=window_bits,
-        window_codes=window_codes,
+        window_codes=(None if window_codes is None
+                      else window_codes.clone() if _shared_tables is not None else window_codes),
         scale_rows=channel_rows,
         window_seed=reach_seed,
         window_sigma=reach_window_sigma,
@@ -3980,78 +3796,406 @@ def _encode_unit_steps(
     )
 
 
-@dataclass(frozen=True, eq=False)
-class _TrellisCall:
-    """One unit's Viterbi call, as ``_encode_unit_steps`` yields it.
+@dataclass(eq=False)
+class _Schedule:
+    """What every unit of a batch shares in a pass, and what is derived from it.
 
-    A window span yields a tuple of these, one per rate present in the span;
-    every other yield is a single call.
-    ``targets``/``weights`` are this unit's ``[rows, n]`` column slice.  A
-    WINDOW call names its table; a TCQ call its forest, code, completion level
-    and span.  ``same_call_as`` is the check that two units' calls can be
-    joined: the shared arguments make them the same call by construction, and
-    this is where that construction is asserted rather than assumed.
+    Each unit's ``_encode_unit_steps`` builds one from the same shared
+    arguments -- one grid and forests, one rate schedule, one body, one
+    ``ldl_block`` -- so they are equal by construction, and ``key`` is where
+    that construction is asserted rather than assumed.  ``_run_pass`` reads
+    the lead unit's, which is why the tables and column indices below are
+    built once per batch and kept across its passes.
     """
 
+    rates: "tuple[int, ...]"
+    rows: int
+    arity: int
     body: BodyKind
-    rate: int
-    targets: torch.Tensor
-    weights: "torch.Tensor | None"
-    window_vectors: "object | None" = None
-    window_bits: int = 0
-    window_table_key: "tuple | None" = None
-    forest: "AnchorForest | None" = None
-    code: "ConvCode | None" = None
-    level: int = 0
-    span: int = 1
+    body_dtype: torch.dtype
+    vectors: torch.Tensor
+    forests: dict
+    code: ConvCode
+    completion: "int | None"
+    span: int
+    window_codes: "torch.Tensor | None"
+    window_bits: int
+    window_table_key: "tuple | None"
+    ldl_block: int
+    reach_floor: bool
 
-    def same_call_as(self, other: "_TrellisCall") -> bool:
-        return (
-            self.body is other.body
-            and self.rate == other.rate
-            and tuple(self.targets.shape) == tuple(other.targets.shape)
-            and (self.weights is None) == (other.weights is None)
-            and self.window_bits == other.window_bits
-            and self.window_table_key == other.window_table_key
-            and type(self.window_vectors) is type(other.window_vectors)
-            and self.forest is other.forest
-            and self.code == other.code
-            and self.level == other.level
-            and self.span == other.span
-        )
+    def __post_init__(self):
+        self._columns: dict = {}
+        self._tcq: dict = {}
+
+    @functools.cached_property
+    def key(self) -> tuple:
+        """Everything two units' passes must share to run as one."""
+        return (self.rates, self.rows, self.arity, self.body, self.body_dtype,
+                tuple((rate, id(forest)) for rate, forest in sorted(self.forests.items())),
+                self.code, self.completion, self.span, self.window_bits,
+                self.window_table_key, self.ldl_block, self.reach_floor)
+
+    def same_schedule_as(self, other: "_Schedule") -> bool:
+        """Check schedule metadata plus actual ``vectors`` and ``window_codes`` compatibility."""
+        if self.key != other.key:
+            return False
+        if self.vectors is not other.vectors:
+            if (self.vectors.shape != other.vectors.shape
+                    or self.vectors.dtype != other.vectors.dtype
+                    or self.vectors.device != other.vectors.device
+                    or not torch.equal(self.vectors, other.vectors)):
+                return False
+        if self.window_codes is not other.window_codes:
+            if (self.window_codes is None) != (other.window_codes is None):
+                return False
+            if self.window_codes is not None and (
+                    self.window_codes.shape != other.window_codes.shape
+                    or self.window_codes.dtype != other.window_codes.dtype
+                    or self.window_codes.device != other.window_codes.device
+                    or not torch.equal(self.window_codes, other.window_codes)):
+                return False
+        return True
+
+    @functools.cached_property
+    def window_index(self) -> torch.Tensor:
+        # The table as indices, once: a pass reads a state's code through it
+        # at every span, and converting the stored uint8/int32 table there
+        # made a fresh copy per span and rate.
+        return self.window_codes.long()
+
+    @functools.cached_property
+    def window_vectors(self) -> object:
+        vectors = self.vectors
+        if (vectors.device.type == "cuda" and self.arity == 2
+                and self.window_codes.dtype == torch.uint8 and vectors.shape[0] == 256):
+            from .window_viterbi import IndexedWindowTable
+
+            return IndexedWindowTable.from_codes(self.window_codes, vectors)
+        return vectors[self.window_index]                       # [2^L, arity]
+
+    def columns_of(
+        self, lo: int, hi: int, present: int
+    ) -> "tuple[slice | torch.Tensor, slice | torch.Tensor | None, int]":
+        """The columns of rate ``present`` in ``[lo, hi)``: global, local to ``lo``, count.
+
+        Computed once from the schedule instead of by a ``torch.nonzero`` per
+        block per pass: the schedule is static, so the index is too, and
+        ``nonzero`` is a device-to-host sync -- one per LDLQ block per rate per
+        pass, which on the campaign's shapes was several hundred a unit
+        (tessera#385).  The indices are exactly what ``nonzero`` returned:
+        ascending, one per column whose rate is ``present`` inside the
+        half-open range.  Columns forming an ascending arithmetic progression
+        -- uniform-rate runs (step 1) and half-integer Bresenham mixes such as
+        E4M3@896 (step 2) -- are a ``slice``: the same columns, read and
+        written as a view, with no index gather and no index scatter.  A local
+        ``None`` is the whole range.
+        """
+        key = (lo, hi, present)
+        found = self._columns.get(key)
+        if found is None:
+            listed = [i for i in range(lo, hi) if self.rates[i] == present]
+            slc = _constant_stride_slice(listed)
+            if slc is not None:
+                local = slice(slc.start - lo, slc.stop - lo, slc.step)
+                if local.start == 0 and local.stop == hi - lo and local.step in (None, 1):
+                    local = None
+                found = (slc, local, len(listed))
+            else:
+                picked = torch.tensor(listed, dtype=torch.long, device="cpu")
+                device = self.vectors.device
+                # Through pinned memory on CUDA, so the upload is enqueued and
+                # the host moves on.  A pageable host tensor copied to the
+                # device ends in a stream sync (the buffer must outlive the
+                # copy), and that sync would be where the pass stalled.
+                # Same indices either way.
+                upload = ((lambda t: t.pin_memory().to(device, non_blocking=True))
+                          if device.type == "cuda" else (lambda t: t.to(device)))
+                found = (upload(picked), upload(picked - lo), len(listed))
+            self._columns[key] = found
+        return found
+
+    def tcq_rate(self, present: int) -> "tuple[AnchorForest, int, torch.Tensor]":
+        """A rate's forest, completion level and reachable codes.
+
+        At level 0 -- every rung at its body cap -- each anchor reaches one
+        code, kept as the 1-D ``[n_anchors]`` table the codes are read from.
+        """
+        found = self._tcq.get(present)
+        if found is None:
+            picked = self.forests[present]
+            depth = picked.cap - present
+            level = depth if self.completion is None else min(self.completion, depth)
+            blocks = _anchor_block_table(picked, self.vectors.device)
+            reachable = (blocks[:, 0].contiguous() if level == 0
+                         else blocks[:, :: 1 << (depth - level)])
+            found = self._tcq[present] = (picked, level, reachable)
+        return found
 
 
-def _run_joined(calls: "list[_TrellisCall]", nonfinite):
-    """Run one Viterbi over every call's columns; return each call's answer.
+@dataclass(frozen=True, eq=False)
+class _Pass:
+    """One unit's trellis pass, as ``_encode_unit_steps`` yields it.
 
-    At one call the tensor handed to the Viterbi IS that call's tensor -- no
-    copy, no view -- so ``encode_unit`` runs the same object through the same
-    plan cache as it did before the batch axis existed.
+    ``base`` is the ``[rows, cols]`` matrix the pass quantises: the working
+    weight, or its fp32 copy under LDLQ.  ``scale`` is a CHANNEL plane's
+    ``[rows, 1]`` row scale or a block plane's ``[rows, cols]`` position
+    scale, and ``weights`` (the trellis weighting, or ``None``) has its shape.
+    ``ldl`` is the fp32 LDL factor or ``None``.  ``planes`` are the unit's own
+    ``(anchors, body_bits, completion_bits, codes)``, which the pass rewrites.
     """
-    lead = calls[0]
-    n = lead.targets.shape[1]
-    if len(calls) == 1:
-        joined, joined_w = lead.targets, lead.weights
-    else:
-        joined = torch.cat([c.targets for c in calls], dim=1)
-        joined_w = (None if lead.weights is None
-                    else torch.cat([c.weights for c in calls], dim=1))
-    if lead.body is BodyKind.WINDOW:
-        # The unit computes its SSE from the codes after this pass.
-        state, _ = viterbi_window(
-            joined, lead.window_vectors, lead.window_bits, lead.rate, weights=joined_w,
-            want_sse=False, nonfinite=nonfinite,
+
+    schedule: _Schedule
+    base: torch.Tensor
+    scale: torch.Tensor
+    weights: "torch.Tensor | None"
+    ldl: "torch.Tensor | None"
+    planes: tuple
+
+    def same_pass_as(self, other: "_Pass") -> bool:
+        return (
+            self.schedule.same_schedule_as(other.schedule)
+            and self.base.device == other.base.device
+            and self.base.shape == other.base.shape
+            and self.scale.shape == other.scale.shape
+            and (self.weights is None) == (other.weights is None)
+            and (self.ldl is None) == (other.ldl is None)
         )
-        if len(calls) == 1:
-            return [state]
-        return [state[:, i * n:(i + 1) * n] for i in range(len(calls))]
-    a, b, _ = viterbi_columns(
-        joined, lead.forest, lead.code, lead.level, span=lead.span, weights=joined_w,
-        want_sse=False,
-    )
-    if len(calls) == 1:
-        return [(a, b)]
-    return [(a[:, i * n:(i + 1) * n], b[:, i * n:(i + 1) * n]) for i in range(len(calls))]
+
+
+#: The CUDA caching allocator's block granule in bytes: a fresh tensor starts
+#: on one.  It is a multiple of the CPU allocator's 64-byte alignment.
+_ALLOC_GRANULE = 512
+
+
+def _pitched(count: int, rows: int, cols: int, device) -> torch.Tensor:
+    """``[count, rows, cols]`` fp32 whose every ``[rows, cols]`` slab starts on a granule.
+
+    Slab ``i`` has the strides and the alignment of ``torch.empty(rows,
+    cols)``, so a matmul or reduction that reads or writes it is the call the
+    unit makes alone.  A contiguous stack would start slab ``i`` wherever
+    ``i * rows * cols`` floats fall, and a BLAS or a reduction may choose its
+    kernel, and with it the summation order, from operand alignment.
+    """
+    pitch = -(-rows * cols * 4 // _ALLOC_GRANULE) * _ALLOC_GRANULE // 4
+    return torch.empty(count * pitch, dtype=torch.float32, device=device).as_strided(
+        (count, rows, cols), (pitch, cols, 1))
+
+
+def _run_pass(passes: "list[_Pass]", nonfinite) -> list:
+    """Run one trellis pass for a batch of units, the units stacked on a leading axis.
+
+    This is the per-unit pass -- LDLQ blocks last to first, each block's
+    reconstruction residual pushed into the blocks still to come -- written
+    over ``[B, rows, n]`` tensors.  Every elementwise op, gather and scatter
+    runs once for the batch and computes each unit's elements exactly as the
+    unit's own op would.  Two steps run per unit, at the unit's own shapes,
+    strides and alignment: the LDL feedback (``residual @ ldl_factor``: one
+    ``mm`` per unit into ``_pitched`` slabs for contiguous bases when autocast
+    is off, ``@`` when autocast is active, and ``empty_like`` slabs when any
+    base is non-contiguous, since each unit has its own factor and a matmul's
+    summation order is the BLAS's choice) and, above completion level 0,
+    ``_completion_choice``.
+
+    The Viterbi is one call per rate on the ``B`` units' columns joined along
+    the column axis, ``[rows, B * n]``.  Columns are independent inside both
+    trellises (``viterbi_window``, ``viterbi_columns``: the branch metric and
+    the min-scan are per column, the traceback is per column), so each unit's
+    columns of the joined answer are the columns its own call would return.
+
+    Returns ``(units, ldlq_target)`` per unit: the decoded grid units of the
+    pass and, under a reach floor with LDLQ, the target the trellis saw.
+    """
+    s = passes[0].schedule
+    count, rows, cols, arity = len(passes), s.rows, len(s.rates), s.arity
+    device = passes[0].base.device
+    steps = rows // arity
+    per_unit = list(zip(*(p.planes for p in passes)))
+    with torch.no_grad():
+        bases = [p.base.detach() for p in passes]
+        scales = [p.scale.detach() for p in passes]
+        ldls = None if passes[0].ldl is None else [p.ldl.detach() for p in passes]
+        weights_list = None if passes[0].weights is None else [p.weights.detach() for p in passes]
+        mixed_scale = count > 1 and len({sc.dtype for sc in scales}) > 1
+        mixed_weights = count > 1 and weights_list is not None and len({w.dtype for w in weights_list}) > 1
+        if count == 1:
+            base = bases[0].unsqueeze(0)
+            scale = scales[0].unsqueeze(0)
+            weights = None if weights_list is None else weights_list[0].unsqueeze(0)
+            anchors, body_bits, completion_bits, codes = (pl.unsqueeze(0) for pl in passes[0].planes)
+        else:
+            mixed_base = ldls is None and len({b.dtype for b in bases}) > 1
+            base = None if mixed_base else torch.stack(bases)
+            scale = None if mixed_scale else torch.stack(scales)
+            weights = None if weights_list is None else torch.stack(weights_list)
+            anchors, body_bits, completion_bits, codes = (torch.stack(plane) for plane in per_unit)
+        row_weights: dict = {}
+
+        def join(x):            # [B, rows, n] -> [rows, B * n], unit-major columns
+            return x.permute(1, 0, 2).reshape(rows, count * x.shape[2]).contiguous()
+
+        def split(x):           # [steps, B * n] -> [B, steps, n]
+            return x.reshape(x.shape[0], count, x.shape[1] // count).permute(1, 0, 2)
+
+        def joined_weights(which, width):
+            if weights is None:
+                return None
+            if weights.shape[2] > 1:
+                return join(weights[:, :, which])
+            # A row weight depends only on the call's width.
+            found = row_weights.get(width)
+            if found is None:
+                found = row_weights[width] = join(weights.expand(count, rows, width))
+            return found
+
+        def decode(c):          # [B, steps, n] codes -> [B, rows, n] grid units
+            if arity == 1:
+                return s.vectors.squeeze(1)[c]
+            return s.vectors[c].permute(0, 1, 3, 2).reshape(count, rows, c.shape[2])
+
+        def trellis(targets, lo, hi, unit_targets=None):
+            # One Viterbi per rate on ``targets``, the ``[B, rows, hi - lo]``
+            # columns ``[lo, hi)``: a mixed-rate schedule is a partition of
+            # columns and not a harder problem.  Encoding a range is
+            # bit-identical to the same columns of a full pass, which is all
+            # LDLQ needs from the trellis.
+            present_cols = [(rate, *s.columns_of(lo, hi, rate)) for rate in sorted(set(s.rates[lo:hi]))]
+
+            def joined(local):
+                return join(targets if local is None else targets[:, :, local])
+
+            if s.body is BodyKind.WINDOW:
+                states = _run_group(
+                    [(rate, joined(local), joined_weights(which, width))
+                     for rate, which, local, width in present_cols],
+                    s, nonfinite,
+                )
+                for (rate, which, _, _), state in zip(present_cols, states):
+                    state = split(state)
+                    anchors[:, :, which] = state
+                    body_bits[:, :, which] = (state & ((1 << rate) - 1)).to(s.body_dtype)
+                    codes[:, :, which] = s.window_index[state]
+                return
+            for rate, which, local, width in present_cols:
+                forest, level, reachable = s.tcq_rate(rate)
+                sub, sub_w = joined(local), joined_weights(which, width)
+                a, b, _ = viterbi_columns(
+                    sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False,
+                )
+                anchors[:, :, which] = split(a)
+                body_bits[:, :, which] = split(b.to(s.body_dtype))
+                if reachable.ndim == 1:
+                    # One reachable descendant: the choice is index 0 whatever
+                    # the metric says, and ``completion_bits`` stays zero.
+                    codes[:, :, which] = split(reachable[a])
+                    continue
+                per_code = s.vectors[reachable]               # [n_anchors, D, arity]
+                c_bits = torch.cat([
+                    _completion_choice(
+                        (
+                            (unit_targets[i] if local is None else unit_targets[i][:, local])
+                            if unit_targets is not None
+                            else sub[:, i * width : (i + 1) * width]
+                        ).contiguous().reshape(steps, arity, width).permute(0, 2, 1).unsqueeze(2),
+                        per_code[a[:, i * width : (i + 1) * width]],
+                        (
+                            None if weights_list is None
+                            else (
+                                (weights_list[i][:, which] if weights_list[i].shape[1] > 1
+                                 else weights_list[i].expand(rows, width))
+                                if mixed_weights
+                                else sub_w[:, i * width : (i + 1) * width]
+                            ).contiguous()
+                        ),
+                        steps, arity,
+                    )
+                    for i in range(count)
+                ], dim=1)
+                completion_bits[:, :, which] = split(c_bits)
+                codes[:, :, which] = split(reachable[a, c_bits])
+
+        # What each unit gets back starts on a granule too: its refit reduces
+        # over it, and a reduction may vectorise its loads by alignment.
+        ldlq_target = None
+        if ldls is None:
+            units = _pitched(count, rows, cols, device)
+            if base is None or scale is None:
+                unit_targets = [b / sc for b, sc in zip(bases, scales)]
+                targets = torch.stack(unit_targets)
+            else:
+                unit_targets = None
+                targets = base / scale
+            trellis(targets, 0, cols, unit_targets=unit_targets)
+            units.copy_(decode(codes))
+        else:
+            block = s.ldl_block
+            contiguous_base = all(b.is_contiguous() for b in bases)
+            autocast_active = (
+                torch.amp.is_autocast_available(device.type)
+                and torch.is_autocast_enabled(device.type)
+            )
+            units = (_pitched(count, rows, cols, device) if contiguous_base
+                     else [torch.empty_like(b) for b in bases])
+            residual = (_pitched(count, rows, cols, device) if contiguous_base
+                        else [torch.empty_like(b) for b in bases])
+            feedback = None if autocast_active else _pitched(count, rows, block, device)
+            if s.reach_floor:
+                ldlq_target = (_pitched(count, rows, cols, device) if contiguous_base
+                               else [torch.empty_like(b) for b in bases])
+            # ``cols % ldl_block`` is refused per unit, so no block is short.
+            for stop in range(cols, 0, -block):
+                start = stop - block
+                block_target = base[:, :, start:stop]
+                if stop < cols:
+                    if autocast_active:
+                        fb = [
+                            (residual[i, :, stop:] if contiguous_base else residual[i][:, stop:])
+                            @ ldl_i[stop:, start:stop]
+                            for i, ldl_i in enumerate(ldls)
+                        ]
+                        block_target = block_target + torch.stack(fb)
+                    else:
+                        for i, ldl_i in enumerate(ldls):
+                            r_slice = residual[i, :, stop:] if contiguous_base else residual[i][:, stop:]
+                            torch.mm(r_slice, ldl_i[stop:, start:stop], out=feedback[i])
+                        block_target = block_target + feedback
+                if ldlq_target is not None:
+                    if contiguous_base:
+                        ldlq_target[:, :, start:stop] = block_target
+                    else:
+                        for i in range(count):
+                            ldlq_target[i][:, start:stop] = block_target[i]
+                if scale is not None:
+                    block_scale = scale if scale.shape[2] == 1 else scale[:, :, start:stop]
+                    unit_targets = None
+                    targets = block_target / block_scale
+                else:
+                    block_scales = [sc if sc.shape[1] == 1 else sc[:, start:stop] for sc in scales]
+                    unit_targets = [block_target[i] / block_scales[i] for i in range(count)]
+                    targets = torch.stack(unit_targets)
+                trellis(targets, start, stop, unit_targets=unit_targets)
+                block_units = decode(codes[:, :, start:stop])
+                if contiguous_base:
+                    units[:, :, start:stop] = block_units
+                else:
+                    for i in range(count):
+                        units[i][:, start:stop] = block_units[i]
+                if start > 0:
+                    if scale is not None and contiguous_base:
+                        residual[:, :, start:stop] = base[:, :, start:stop] - block_units * block_scale
+                    else:
+                        for i in range(count):
+                            sc_i = scales[i] if scales[i].shape[1] == 1 else scales[i][:, start:stop]
+                            r_val = bases[i][:, start:stop] - block_units[i] * sc_i
+                            if contiguous_base:
+                                residual[i, :, start:stop] = r_val
+                            else:
+                                residual[i][:, start:stop] = r_val
+        if count > 1:
+            for planes, stacked in zip(per_unit, (anchors, body_bits, completion_bits, codes)):
+                for plane, value in zip(planes, stacked):
+                    plane.copy_(value)
+        return [(units[i], None if ldlq_target is None else ldlq_target[i]) for i in range(count)]
 
 
 #: ``0`` runs a window span's rate calls one after another on the caller's
@@ -4079,68 +4223,62 @@ def _rate_streams(device: torch.device, count: int) -> "list[torch.cuda.Stream]"
     return held[:count]
 
 
-def _run_group(groups: "list[list[_TrellisCall]]", nonfinite) -> list:
-    """Run each rate's joined call and return each one's per-call answers.
+def _run_group(calls: "list[tuple]", schedule: _Schedule, nonfinite) -> list:
+    """Run each rate's joined window call ``(rate, targets, weights)``; return each one's states.
 
-    ``groups[k]`` is rate ``k``'s call from every unit.  On CUDA each rate
-    runs on its own side stream, forked from and joined back to the caller's
-    stream. Each rate records invalid costs on its own stream. The calls are the ones
-    ``_run_joined`` makes one at a time -- same tensors, same plans, same
-    kernels -- and share nothing: each reads its own columns and each rate
-    has its own plan (the plan key carries the rate), so the answers are the
-    serial loop's answers.
+    On CUDA each rate runs on its own side stream, forked from and joined
+    back to the caller's stream, and records invalid costs on its own flag.
+    The calls are the ones a serial loop makes -- same tensors, same plans,
+    same kernels -- and share nothing: each reads its own columns and each
+    rate has its own plan (the plan key carries the rate), so the answers are
+    the serial loop's answers.
 
     Allocator ordering across the fork: the inputs were allocated on the
     caller's stream and are read on a side stream, and the answers are the
     reverse, so each is recorded on the stream that reads it; a block is then
     not reused until that stream's reader has run.
     """
-    lead = groups[0][0]
-    if (len(groups) < 2 or not lead.targets.is_cuda
+    vectors, bits = schedule.window_vectors, schedule.window_bits
+
+    def run(rate, targets, weights, flag):
+        state, _ = viterbi_window(targets, vectors, bits, rate, weights=weights,
+                                  want_sse=False, nonfinite=flag)
+        return state
+
+    lead = calls[0][1]
+    if (len(calls) < 2 or not lead.is_cuda
             or os.environ.get(_RATE_STREAMS_ENV, "") == "0"):
-        return [_run_joined(calls, nonfinite) for calls in groups]
-    device = lead.targets.device
-    main = torch.cuda.current_stream(device)
-    streams = _rate_streams(device, len(groups))
+        return [run(*call, nonfinite) for call in calls]
+    main = torch.cuda.current_stream(lead.device)
+    streams = _rate_streams(lead.device, len(calls))
     ready = main.record_event()
     out = []
     flags = []
-    for stream, calls in zip(streams, groups):
+    for stream, (rate, targets, weights) in zip(streams, calls):
         stream.wait_event(ready)
-        for call in calls:
-            call.targets.record_stream(stream)
-            if call.weights is not None:
-                call.weights.record_stream(stream)
-            if call.window_vectors is not None:
-                call.window_vectors.record_stream(stream)
+        targets.record_stream(stream)
+        if weights is not None:
+            weights.record_stream(stream)
+        vectors.record_stream(stream)
         with torch.cuda.stream(stream):
             flag = torch.zeros_like(nonfinite)
             flags.append(flag)
-            out.append(_run_joined(calls, flag))
-    for stream, answers, flag in zip(streams, out, flags):
+            out.append(run(rate, targets, weights, flag))
+    for stream, state, flag in zip(streams, out, flags):
         main.wait_stream(stream)
         nonfinite.logical_or_(flag)
         flag.record_stream(main)
-        for answer in answers:
-            answer.record_stream(main)
+        state.record_stream(main)
     return out
 
 
-def _same_request(a, b) -> bool:
-    """``same_call_as`` over one yield: a single call, or a span's rate tuple."""
-    if isinstance(a, tuple) or isinstance(b, tuple):
-        return (isinstance(a, tuple) and isinstance(b, tuple) and len(a) == len(b)
-                and all(x.same_call_as(y) for x, y in zip(a, b)))
-    return a.same_call_as(b)
-
-
 def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
-    """Advance every unit's generator together, joining each round's calls.
+    """Advance every unit's generator together, running each round's passes as one.
 
     Every unit runs the same schedule -- the same passes over the same blocks
-    at the same rates -- so the generators yield the same call at the same
-    time and finish together.  A batch that falls out of step is a bug in
-    that construction, and it is refused by name rather than run.
+    at the same rates -- so the generators yield a pass at the same time and
+    finish together.  A batch that falls out of step is a bug in that
+    construction, and it is refused by name rather than run.
     """
     count = len(steps)
     results: list = [None] * count
@@ -4162,24 +4300,15 @@ def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
         if len(live) != count:
             raise GrammarError(
                 f"batch fell out of step: {count - len(live)} of {count} units "
-                "finished while the rest still had trellis calls to make"
+                "finished while the rest still had trellis passes to make"
             )
-        lead = pending[0]
         for i in live[1:]:
-            if not _same_request(pending[i], lead):
+            if not pending[i].same_pass_as(pending[0]):
                 raise GrammarError(
                     f"batch fell out of step: unit {i} asked for a different "
-                    "trellis call than unit 0 at the same point of the schedule"
+                    "trellis pass than unit 0 at the same point of the schedule"
                 )
-        if isinstance(lead, tuple):
-            # A window span's rate calls, yielded together: join each rate
-            # across the units, run the rates as a group, hand each unit its
-            # tuple of answers back in its own order.
-            per_rate = _run_group([[pending[i][k] for i in live] for k in range(len(lead))], nonfinite)
-            answers = [tuple(rate[j] for rate in per_rate) for j in range(len(live))]
-        else:
-            answers = _run_joined([pending[i] for i in live], nonfinite)
-        for i, answer in zip(live, answers):
+        for i, answer in zip(live, _run_pass([pending[i] for i in live], nonfinite)):
             advance(i, answer)
     return results
 
@@ -4200,11 +4329,11 @@ def _completion_choice(
 
     ``per_pos`` is ``[steps, n, D, arity]`` and ``D`` is the reachable set.  At
     ``completion=0`` -- the exporter's default, and every rung at its body cap
-    -- ``D`` is 1 and this returns zeros whatever the metric says, which is the
-    reason a fixture at a rung with headroom is the only thing that watches it
-    (tessera#143).
+    -- ``D`` is 1, the answer is zeros whatever the metric says, and the
+    encoder does not call this (tessera#2472).  A fixture at a rung with
+    headroom is the only thing that watches it (tessera#143).
     """
     err = (want - per_pos) ** 2
     if weights is not None:
-        err = err * weights.reshape(steps, arity, -1).permute(0, 2, 1).unsqueeze(2)
+        err = err * weights.reshape(steps, arity, want.shape[1]).permute(0, 2, 1).unsqueeze(2)
     return err.sum(dim=3).argmin(dim=2)
