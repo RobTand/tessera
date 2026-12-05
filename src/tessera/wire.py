@@ -21,12 +21,19 @@ would no longer be decodable without a per-position rate lookup.
 
 from __future__ import annotations
 
+from itertools import repeat
+from operator import is_
+
 import numpy as np
 import torch
 
 from .errors import GrammarError, ScaleCodecError
 from .fp8 import E8M0_NAN_BYTE
-from .trellis import body_bits as _body_bits, require_body_super_symbols
+from .trellis import (
+    body_bits as _body_bits,
+    body_bits_total as _body_bits_total,
+    require_body_super_symbols,
+)
 
 __all__ = [
     "refuse_dirty_slack",
@@ -412,7 +419,7 @@ def unpack_body(
     data: bytes, rates: "tuple[int, ...]", rows: int, device=None, span: int = 1
 ) -> torch.Tensor:
     require_body_super_symbols(rows, span)
-    total = sum(_body_bits(rate, rows, span) for rate in rates)
+    total = _body_bits_total(rates, rows, span)
     # The size and canonical-slack refusals read the PACKED plane, for both
     # paths: the CUDA kernel takes these bytes directly and expands them on
     # the device, so expanding them on the host first (``np.unpackbits`` made
@@ -430,11 +437,21 @@ def unpack_body(
     # tensor is a boolean mask in torch, which fails loudly here and would not
     # elsewhere.  A stored-label position carries ``rate + 1`` bits, which still
     # fits a byte at every serialisable grid's cap (7 + 1).
-    widest = max((max(field_widths(rate, span)) for rate in rates), default=0)
+    if (type(rates) is tuple or type(rates) is list) and all(
+        map(is_, map(type, rates), repeat(int))
+    ):
+        distinct = set(rates)
+        widest = max((max(field_widths(rate, span)) for rate in distinct), default=0)
+        all_nonneg = (not distinct) or min(distinct) >= 0
+        all_pos = (not distinct) or min(distinct) > 0
+    else:
+        widest = max((max(field_widths(rate, span)) for rate in rates), default=0)
+        all_nonneg = all(rate >= 0 for rate in rates)
+        all_pos = all(rate > 0 for rate in rates)
     target = torch.device(device or "cpu")
     if (target.type == "cuda" and widest <= 8
-            and all(rate >= 0 for rate in rates)
-            and (span == 1 or all(rate > 0 for rate in rates))):
+            and all_nonneg
+            and (span == 1 or all_pos)):
         try:
             from .kernel_wire import unpack_body_cuda
         except ModuleNotFoundError as exc:

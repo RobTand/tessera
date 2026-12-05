@@ -22,8 +22,12 @@ structurally only.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
+from itertools import repeat
+from operator import is_
 
 from .errors import GrammarError
 
@@ -121,6 +125,13 @@ def forest_plane_bytes(
     return alphabet, descendant
 
 
+def _is_exact_int_seq(seq) -> bool:
+    """True when ``seq`` is a ``tuple`` or ``list`` of exact ``int`` values."""
+    return (type(seq) is tuple or type(seq) is list) and all(
+        map(is_, map(type, seq), repeat(int))
+    )
+
+
 def completion_widths(
     rates: "tuple[int, ...]", cap: int = C_FULL_BITS, limit: "int | None" = None,
     memo: "dict | None" = None,
@@ -141,13 +152,32 @@ def completion_widths(
             stored = table.get(key)
             if stored is not None and stored[1] == rates:
                 return stored[0]
-    caps = tuple(completion_capacity(rate, cap) for rate in rates)
-    if limit is None:
-        result = caps
-    elif limit < 0:
-        raise GrammarError(f"completion limit {limit} is negative")
+    if _is_exact_int_seq(rates) and type(cap) is int and (limit is None or type(limit) is int):
+        distinct = set(rates)
+        try:
+            by_rate = {rate: completion_capacity(rate, cap) for rate in distinct}
+        except GrammarError:
+            tuple(completion_capacity(rate, cap) for rate in rates)
+            raise  # pragma: no cover - unreachable; re-raises first offending rate
+        if limit is not None and limit < 0:
+            raise GrammarError(f"completion limit {limit} is negative")
+        if not rates:
+            result: "tuple[int, ...]" = ()
+        elif len(by_rate) == 1:
+            c = next(iter(by_rate.values()))
+            w = c if limit is None else min(limit, c)
+            result = (w,) * len(rates)
+        else:
+            mapped = by_rate if limit is None else {r: min(limit, c) for r, c in by_rate.items()}
+            result = tuple(map(mapped.__getitem__, rates))
     else:
-        result = tuple(min(limit, c) for c in caps)
+        caps = tuple(completion_capacity(rate, cap) for rate in rates)
+        if limit is None:
+            result = caps
+        elif limit < 0:
+            raise GrammarError(f"completion limit {limit} is negative")
+        else:
+            result = tuple(min(limit, c) for c in caps)
     if memo is not None:
         table = memo.setdefault("__completion_widths", {})
         table[(cap, limit, _rates_signature(rates))] = (result, rates)
@@ -173,6 +203,24 @@ def completion_limit_from_elements(
             stored = table.get(key)
             if stored is not None and stored[1] == rates:
                 return stored[0]
+    if _is_exact_int_seq(rates) and type(cap) is int:
+        counts = Counter(rates)
+        try:
+            cap_counts = tuple((completion_capacity(r, cap), cnt) for r, cnt in counts.items())
+        except GrammarError:
+            [completion_capacity(rate, cap) for rate in rates]
+            raise  # pragma: no cover - unreachable; re-raises first offending rate
+        ceiling = max((c for c, _ in cap_counts), default=0)
+        if steps <= 0 or not cap_counts:
+            return None if elements == 0 else _unrecoverable(elements, steps)
+        for limit in range(ceiling + 1):
+            if sum(min(limit, c) * cnt for c, cnt in cap_counts) * steps == elements:
+                result = None if limit == ceiling else limit
+                if memo is not None:
+                    table = memo.setdefault("__completion_limit", {})
+                    table[(elements, steps, cap, _rates_signature(rates))] = (result, rates)
+                return result
+        return _unrecoverable(elements, steps)
     caps = [completion_capacity(rate, cap) for rate in rates]
     ceiling = max(caps, default=0)
     if steps <= 0 or not caps:
@@ -202,6 +250,17 @@ def completion_level_counts(
     """
     if steps < 0:
         raise GrammarError(f"negative step count: {steps}")
+    if _is_exact_int_seq(widths) and type(steps) is int:
+        if not widths:
+            return ()
+        counts = Counter(widths)
+        if min(counts) < 0:
+            raise GrammarError(f"negative completion width in {widths}")
+        depth = max(counts)
+        return tuple(
+            steps * sum(cnt for w, cnt in counts.items() if w >= level)
+            for level in range(1, depth + 1)
+        )
     if any(width < 0 for width in widths):
         raise GrammarError(f"negative completion width in {widths}")
     depth = max(widths, default=0)
@@ -326,6 +385,23 @@ class RateSchedule:
         validate_rate_schedule(self.rates, self.root, self.cap)
 
 
+@lru_cache(maxsize=512)
+def _bresenham_sequence(lower: int, upper: int, n_upper: int, n_columns: int) -> tuple[int, ...]:
+    """Cached pure-integer Bresenham sequence; validation stays live in callers."""
+    if n_upper == 0:
+        return (lower,) * n_columns
+    schedule = []
+    accumulator = 0
+    for _ in range(n_columns):
+        accumulator += n_upper
+        if accumulator >= n_columns:
+            accumulator -= n_columns
+            schedule.append(upper)
+        else:
+            schedule.append(lower)
+    return tuple(schedule)
+
+
 def bresenham_rate_schedule(
     root: Fraction, n_columns: int, cap: "int | None" = C_FULL_BITS
 ) -> tuple[int, ...]:
@@ -365,6 +441,8 @@ def bresenham_rate_schedule(
 
     # Bresenham: column i takes the upper rate when the accumulated ideal count
     # crosses an integer boundary. Deterministic and evenly spread.
+    if type(lower) is int and type(upper) is int and type(n_upper) is int and type(n_columns) is int:
+        return _bresenham_sequence(lower, upper, n_upper, n_columns)
     schedule = []
     accumulator = 0
     for _ in range(n_columns):
@@ -423,8 +501,17 @@ def validate_rate_schedule(
             stored = table.get(key)
             if stored is not None and stored[0] == rates:
                 return
-    for rate in rates:
-        _check_rate(rate, cap)
+    if _is_exact_int_seq(rates) and (cap is None or type(cap) is int):
+        try:
+            for rate in set(rates):
+                _check_rate(rate, cap)
+        except GrammarError:
+            for rate in rates:
+                _check_rate(rate, cap)
+            raise  # pragma: no cover - unreachable; re-raises first offending rate
+    else:
+        for rate in rates:
+            _check_rate(rate, cap)
     total = sum(rates)
     exact = root * len(rates)
     if exact.denominator != 1 or total != int(exact):
