@@ -169,6 +169,7 @@ def test_v72_operator_scope_and_overlap(monkeypatch):
     receipt = dict(platform=cell["platform"], family=cell["family"], structure=cell["structure"],
                    regimes=(cell["regime"],), residencies=contract.cell_residency_modes(cell),
                    image=cell["runtime"]["image"], execution_modes=tuple(cell["runtime"]["execution_modes"]),
+                   kernel_build=cell["runtime"]["kernel_build"],
                    activation_contract=cell["activation_contract"], rungs_q256=tuple(cell["rungs_q256"]),
                    pair=("test.measured", "test_t2"))
     monkeypatch.setattr(contract, "_SCOPED_EXECUTION_RECEIPTS",
@@ -263,6 +264,11 @@ def test_activation_fields_name_bad_values_when_present(version, block):
         for name, platform in payload["lane_eligibility"]["platforms"].items():
             if block != "platform" or name != "sm_121":
                 del platform["activation_contracts"]
+        # A v71 document predates per-platform operators, so it holds no cell on a
+        # non-default one (the v82 gfx1201 T2 cells are the first).
+        payload["lane_eligibility"]["cells"] = [
+            c for c in payload["lane_eligibility"]["cells"]
+            if contract.cell_activation_contract(c) == contract._legacy_activation(c["family"])]
     contract.validate_serving_contract(payload)
     operator = "e4m3_per_row_unfloored_t2"
     if block == "supported_quant_methods":

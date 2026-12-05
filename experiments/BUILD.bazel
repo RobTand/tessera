@@ -4966,6 +4966,7 @@ ts_py_library(
     data = [
         "//:docs/measurements/construction/glm53-flash-4layer.json",
         "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
+        "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
         "//:docs/measurements/construction/qwen3-0.6b.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
     ],

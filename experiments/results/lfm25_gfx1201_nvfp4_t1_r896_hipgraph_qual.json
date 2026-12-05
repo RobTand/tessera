@@ -1,0 +1,893 @@
+{
+  "arm": "nvfp4_t1_r896",
+  "benchmark": {
+    "M1": {
+      "batch_size": 1,
+      "max_ms": 9.307853,
+      "median_ci95_ms": [
+        9.195371000000002,
+        9.230512
+      ],
+      "median_ms": 9.2094265,
+      "min_ms": 9.175371,
+      "p95_ms": 9.304613,
+      "prompt_length": 1,
+      "samples_ms": [
+        9.303533,
+        9.242103,
+        9.228492,
+        9.228352,
+        9.205352,
+        9.242342,
+        9.230512,
+        9.197441,
+        9.185631,
+        9.196901,
+        9.213501,
+        9.195941,
+        9.188471,
+        9.175371,
+        9.193841,
+        9.307853
+      ],
+      "timed_reps": 16,
+      "tokens_per_s": 108.44837440868608,
+      "warmup_reps": 4,
+      "work_tokens_per_step": 1
+    },
+    "M4": {
+      "batch_size": 4,
+      "max_ms": 13.749842,
+      "median_ci95_ms": [
+        13.081257,
+        13.208134000000001
+      ],
+      "median_ms": 13.095207,
+      "min_ms": 12.936133,
+      "p95_ms": 13.60703825,
+      "prompt_length": 1,
+      "samples_ms": [
+        13.749842,
+        13.559437,
+        13.492405,
+        13.095617,
+        13.201899,
+        13.090017,
+        13.082446,
+        12.961214,
+        13.081257,
+        12.936133,
+        13.122367,
+        12.957124,
+        13.016005,
+        13.094797,
+        13.199929,
+        13.293901
+      ],
+      "timed_reps": 16,
+      "tokens_per_s": 303.4118808222784,
+      "warmup_reps": 4,
+      "work_tokens_per_step": 4
+    },
+    "M8": {
+      "batch_size": 8,
+      "max_ms": 30.60147,
+      "median_ci95_ms": [
+        14.982557,
+        17.420391
+      ],
+      "median_ms": 15.039329,
+      "min_ms": 14.888967,
+      "p95_ms": 26.20117575,
+      "prompt_length": 1,
+      "samples_ms": [
+        15.55407,
+        24.734411,
+        30.60147,
+        19.823244,
+        18.410323,
+        17.420391,
+        15.100431,
+        14.983608,
+        14.942807,
+        14.989869,
+        14.914186,
+        14.956808,
+        15.045799,
+        14.888967,
+        14.982557,
+        15.032859
+      ],
+      "timed_reps": 16,
+      "tokens_per_s": 463.1274562941554,
+      "warmup_reps": 4,
+      "work_tokens_per_step": 8
+    }
+  },
+  "bos_sanity": {
+    "output_text": " Berlin. city of Berlin is located in the middle of the<think>\nWe have a user: \"The capital of",
+    "prompt_ids": [
+      124894,
+      597,
+      5205,
+      302,
+      3980,
+      355
+    ]
+  },
+  "checkpoint_config_sha256": "c99aaad17d9d368233442cf9fa346dc5b48ce7eae965d72b74f5b9391d3758cc",
+  "checkpoint_dir": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/checkpoints/nvfp4_t1_r896",
+  "checkpoint_manifest_sha256": "de40af10d2b577d03cd505c3b424dc13339613006c15e1ea400f63b84cd25117",
+  "engine": {
+    "async_scheduling": false,
+    "compilation_config": {
+      "cudagraph_mode": "FULL_DECODE_ONLY",
+      "mode": "NONE"
+    },
+    "disable_log_stats": true,
+    "distributed_executor_backend": "uni",
+    "dtype": "bfloat16",
+    "enable_chunked_prefill": false,
+    "enable_prefix_caching": false,
+    "enforce_eager": false,
+    "gpu_memory_utilization": 0.7,
+    "max_model_len": 1024,
+    "max_num_batched_tokens": 2048,
+    "max_num_seqs": 8,
+    "model": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/checkpoints/nvfp4_t1_r896",
+    "tensor_parallel_size": 1
+  },
+  "gate_ids_sha256": "f3f336dc13a3c67d2e00145edd23343469996e68131fa31fb100f19ef5e9111f",
+  "kl_and_ppl": {
+    "anchors_all_ok": true,
+    "nll_per_sample": [
+      4.386094052239379,
+      3.5220051431196437
+    ],
+    "per_window": [
+      {
+        "kl_cel_to_student_mean": 0.5537451038956281,
+        "kl_gb10_to_student_mean": 0.5552674231597038,
+        "nll": 4.386094052239379,
+        "top1_vs_cel": 0.6418786692759295,
+        "top1_vs_gb10": 0.6360078277886497,
+        "window": 0
+      },
+      {
+        "kl_cel_to_student_mean": 0.3025211595410191,
+        "kl_gb10_to_student_mean": 0.29056336903390473,
+        "nll": 3.5220051431196437,
+        "top1_vs_cel": 0.7299412915851272,
+        "top1_vs_gb10": 0.7338551859099804,
+        "window": 1
+      }
+    ],
+    "positions": 1022,
+    "ppl": 52.146110601581675,
+    "sampler_anchors": [
+      {
+        "abs_delta": 0.0,
+        "argmax_agrees": true,
+        "head_logp": -2.6939048767089844,
+        "ok": true,
+        "served_logp": -2.6939048767089844,
+        "token": 4104,
+        "window": 0
+      },
+      {
+        "abs_delta": 2.384185791015625e-07,
+        "argmax_agrees": true,
+        "head_logp": -1.0292396545410156,
+        "ok": true,
+        "served_logp": -1.0292398929595947,
+        "token": 29071,
+        "window": 1
+      }
+    ],
+    "vs_celestia_bf16": {
+      "kl_student_to_teacher": {
+        "max": 5.660119217384459,
+        "mean": 0.43804388422513457,
+        "min": 0.0005385325712822831,
+        "p95": 1.3905470929585293,
+        "p99": 2.518359144495075
+      },
+      "kl_teacher_to_student": {
+        "max": 5.717545077887082,
+        "mean": 0.4281331317183236,
+        "min": 0.00046464989180010547,
+        "p95": 1.2518814903257562,
+        "p99": 2.6944336220813776
+      },
+      "positions": 1022,
+      "top1_agree_count": 701,
+      "top1_agreement": 0.6859099804305284
+    },
+    "vs_gb10_bf16": {
+      "kl_student_to_teacher": {
+        "max": 5.14453205967078,
+        "mean": 0.438799055273807,
+        "min": 0.00046687308061244773,
+        "p95": 1.4568113999137586,
+        "p99": 2.3799897185408363
+      },
+      "kl_teacher_to_student": {
+        "max": 5.8287306267409,
+        "mean": 0.42291539609680423,
+        "min": 0.00044635968256798186,
+        "p95": 1.239382919452305,
+        "p99": 2.6215047356859142
+      },
+      "positions": 1022,
+      "top1_agree_count": 700,
+      "top1_agreement": 0.684931506849315
+    },
+    "windows": 2
+  },
+  "mode": "hipgraph",
+  "pricing_audit": {
+    "exact_match_all_modules": true,
+    "extra_live_modules": [],
+    "live_tessera_modules": 38,
+    "manifest_modules": 38,
+    "manifest_totals_resident_mode_bytes": 3987577104,
+    "mismatches": [],
+    "per_module": {
+      "model.layers.0.feed_forward.w13": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 14714960,
+        "served_bytes": 14714960
+      },
+      "model.layers.0.feed_forward.w2": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 9,
+        "priced_bytes": 7360040,
+        "served_bytes": 7360040
+      },
+      "model.layers.1.feed_forward.w13": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 14714960,
+        "served_bytes": 14714960
+      },
+      "model.layers.1.feed_forward.w2": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 9,
+        "priced_bytes": 7360040,
+        "served_bytes": 7360040
+      },
+      "model.layers.10.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.10.self_attn.out_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 9,
+        "priced_bytes": 2114600,
+        "served_bytes": 2114600
+      },
+      "model.layers.10.self_attn.qkv_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 27,
+        "priced_bytes": 3198072,
+        "served_bytes": 3198072
+      },
+      "model.layers.11.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.12.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.13.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.14.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.14.self_attn.out_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 9,
+        "priced_bytes": 2114600,
+        "served_bytes": 2114600
+      },
+      "model.layers.14.self_attn.qkv_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 27,
+        "priced_bytes": 3198072,
+        "served_bytes": 3198072
+      },
+      "model.layers.15.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.16.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.17.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.18.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.18.self_attn.out_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 9,
+        "priced_bytes": 2114600,
+        "served_bytes": 2114600
+      },
+      "model.layers.18.self_attn.qkv_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 27,
+        "priced_bytes": 3198072,
+        "served_bytes": 3198072
+      },
+      "model.layers.19.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.2.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.2.self_attn.out_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 9,
+        "priced_bytes": 2114600,
+        "served_bytes": 2114600
+      },
+      "model.layers.2.self_attn.qkv_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 27,
+        "priced_bytes": 3198072,
+        "served_bytes": 3198072
+      },
+      "model.layers.20.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.21.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.21.self_attn.out_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 9,
+        "priced_bytes": 2114600,
+        "served_bytes": 2114600
+      },
+      "model.layers.21.self_attn.qkv_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 27,
+        "priced_bytes": 3198072,
+        "served_bytes": 3198072
+      },
+      "model.layers.22.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.23.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.3.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.4.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.5.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.6.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.6.self_attn.out_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 9,
+        "priced_bytes": 2114600,
+        "served_bytes": 2114600
+      },
+      "model.layers.6.self_attn.qkv_proj": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {},
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 27,
+        "priced_bytes": 3198072,
+        "served_bytes": 3198072
+      },
+      "model.layers.7.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.8.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      },
+      "model.layers.9.feed_forward.experts": {
+        "activation_contract": "e2m1_group16_ue4m3_static",
+        "delta_bytes": 0,
+        "extra_registered_tensors": {
+          "param.e_score_correction_bias": 128,
+          "param.w13_input_scale": 0,
+          "param.w13_weight": 0,
+          "param.w13_weight_scale": 0,
+          "param.w13_weight_scale_2": 0,
+          "param.w2_input_scale": 0,
+          "param.w2_weight": 0,
+          "param.w2_weight_scale": 0,
+          "param.w2_weight_scale_2": 0
+        },
+        "family": "TESSERA_NVFP4",
+        "num_owned_tensors": 18,
+        "priced_bytes": 177797776,
+        "served_bytes": 177797776
+      }
+    },
+    "total_delta_bytes": 0,
+    "total_priced_bytes": 3987577104,
+    "total_served_bytes": 3987577104
+  },
+  "routes_after_decode": {
+    "fallbacks": [],
+    "histogram": {
+      "TESSERA_NVFP4:resident|None|tessera::rdna_regdirect_dense_e2m1|native_rdna_regdirect_dense_e2m1|gfx1201|served": 16,
+      "TESSERA_NVFP4:resident|None|tessera::rdna_regdirect_routed_e2m1|native_rdna_regdirect_routed_e2m1|gfx1201|served": 22
+    },
+    "module_count": 38,
+    "non_rdna": []
+  },
+  "routes_after_prefill": {
+    "fallbacks": [],
+    "histogram": {
+      "TESSERA_NVFP4:resident|None|tessera::rdna_regdirect_dense_e2m1|native_rdna_regdirect_dense_e2m1|gfx1201|served": 16,
+      "TESSERA_NVFP4:resident|None|tessera::rdna_regdirect_routed_e2m1|native_rdna_regdirect_routed_e2m1|gfx1201|served": 22
+    },
+    "module_count": 38,
+    "non_rdna": []
+  },
+  "runtime": {
+    "cuda_max_allocated_bytes": 11205319168,
+    "cuda_max_reserved_bytes": 11446255616,
+    "debug_clr_graph_packet_capture": "0",
+    "device": "AMD Radeon RX 9070 XT",
+    "gcn_arch": "gfx1201",
+    "hip": "7.2.53211",
+    "host": "52adc64df899",
+    "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+    "image_declaration": {
+      "fix": null,
+      "gated": true,
+      "local_id": "72394e46f61665be694b8f670f1778269251121d1f5233d39be92e7db7f63090",
+      "pinned": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+      "present": true,
+      "reason": "explicit_digest",
+      "refused": false,
+      "repo_digests": [
+        "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+        "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:6694348b5bb07fb831821347c49b75077564fc28c21e90a5b429540831ba4830"
+      ],
+      "requested": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "requested_tag": null,
+      "required": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "resolved_digest": "sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "resolved_reference": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "schema": "tessera.runtime_image/1"
+    },
+    "load_seconds": 38.75938153266907,
+    "python": "3.12.14",
+    "tessera_commit": "fb0b04a2e517ad7a7b806112ff595c12ce7f5139",
+    "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+    "total_memory_bytes": 17095983104,
+    "vllm": "0.30.0.dev0"
+  },
+  "schema": "tessera.gfx1201-arm-qual/1",
+  "status": "ok",
+  "steady_decode": {
+    "decode_b1_64tok": {
+      "batch_size": 1,
+      "decode_steps": 63,
+      "max_step_ms": 9.349335,
+      "mean_tok_per_s": 109.71923572074331,
+      "median_step_ms": 9.1102,
+      "median_tok_per_s": 109.76707426840244,
+      "min_step_ms": 9.044138,
+      "p95_step_ms": 9.19412,
+      "prompt_len": 128
+    },
+    "decode_b4_64tok": {
+      "batch_size": 4,
+      "decode_steps": 63,
+      "max_step_ms": 15.210433,
+      "mean_tok_per_s": 280.9109799503065,
+      "median_step_ms": 14.207351,
+      "median_tok_per_s": 281.54439205450757,
+      "min_step_ms": 13.586718,
+      "p95_step_ms": 14.696832899999999,
+      "prompt_len": 128
+    },
+    "decode_b8_64tok": {
+      "batch_size": 8,
+      "decode_steps": 63,
+      "max_step_ms": 18.919514,
+      "mean_tok_per_s": 443.01877019371193,
+      "median_step_ms": 18.103836,
+      "median_tok_per_s": 441.8952977700416,
+      "min_step_ms": 17.033782,
+      "p95_step_ms": 18.729227899999998,
+      "prompt_len": 128
+    }
+  }
+}

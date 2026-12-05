@@ -886,7 +886,8 @@ def grid_for(name: str):
 def check_recipe(grid, q256: int, where: "str | None" = None, *,
                  allow_unserveable: bool = False, overrides: "list | None" = None,
                  structure: str = STRUCTURE_DENSE, research_selected=None,
-                 research_records: "list | None" = None):
+                 research_records: "list | None" = None,
+                 platforms: "frozenset[str] | None" = None):
     """The recipe this plugin build publishes a decode for, or a refusal.
 
     THE SEAM IS HERE, and it is the export-time half of the load-time gate.
@@ -946,7 +947,7 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
         # grid, with the winner decided by dict order (#51).
         refuse_unserveable_wire(grid.name, q256, recipe.body.name, recipe.scale_plane.name,
                                 family=family_for(grid), span=recipe.span, target=target,
-                                structure=structure)
+                                structure=structure, platforms=platforms)
     except ValueError as exc:
         if not allow_unserveable:
             raise SystemExit(
@@ -1661,6 +1662,18 @@ def _pricing_backend(target_platform: str | None) -> str:
     )
 
 
+def priced_platforms(target_platform: str | None, contract=None) -> frozenset[str]:
+    """The contract platforms an export priced for ``target_platform`` serves on.
+
+    An RDNA target is its own platform; anything else is priced for CUDA, so it
+    serves on the CUDA platforms. Gates that read operators or cells read only these.
+    """
+    backend = _pricing_backend(target_platform)
+    platforms = (load_serving_contract() if contract is None else contract)["lane_eligibility"]["platforms"]
+    return frozenset(key for key, platform in platforms.items()
+                     if (key == backend if is_rdna_pricing_backend(backend) else platform["backend"] == "cuda"))
+
+
 def _check_target_platform_backing(target_platform: str | None, family: str, target: str, *,
                                    allow_unserveable: bool, overrides: list | None = None) -> None:
     """Refuse exporting a family that --target-platform marks unbacked in runtime_contract.json."""
@@ -1765,6 +1778,7 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     """
     if is_rdna_pricing_backend(target_platform):
         from tessera.grammar import bresenham_rate_schedule, root_from_q256
+        from tessera.manifest import body_rate_cap
 
         if type(fit_tp_size) is not int or fit_tp_size < 1:
             raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
@@ -1787,7 +1801,11 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
                         for rank in range(tp_size):
                             why = None
                             try:
-                                rates = bresenham_rate_schedule(root_from_q256(rung), geometry["columns"], cap=8)
+                                recipe = served_recipe(record["grid"], rung, STRUCTURE_ROUTED_MOE)
+                                code_rung = int(rung) * int(record["grid"].arity)
+                                cap = body_rate_cap(recipe.body, record["grid"])
+                                rates = bresenham_rate_schedule(
+                                    root_from_q256(code_rung), geometry["columns"], cap=cap)
                                 layout = {"group": group, "projection": projection, "rows": geometry["rows_each"],
                                           "cols": geometry["columns"], "rates": rates}
                                 cut = routed_unit_rank_cut(layout, tp_size, rank)
@@ -2868,8 +2886,11 @@ def _main(resources):
     gate_overrides: list = []
     research_gate_records: list = []
     required_lanes = canonical_required_lanes(args.require_lane)
+    contract = load_serving_contract()
+    serves_on = priced_platforms(args.target_platform, contract)
     check_recipe(default_grid, args.q256,
-                 allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
+                 allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+                 platforms=serves_on)
     if plan_snapshot is None:
         check_lanes(required_lanes, default_grid, args.q256)
     _pricing_backend(args.target_platform)
@@ -2964,6 +2985,7 @@ def _main(resources):
                 if name not in selected_heads:
                     check_recipe(g, int(spec["q256"]), where=name, structure=structure,
                                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+                                 platforms=serves_on,
                                  research_selected=(research_execution.config
                                                     if research_execution is not None else None),
                                  research_records=research_gate_records)
@@ -3071,6 +3093,7 @@ def _main(resources):
                 rung = expert_unit_q256(record, unit)
                 check_recipe(grid, rung, where=unit["tensor"], structure=STRUCTURE_ROUTED_MOE,
                              allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
+                             platforms=serves_on,
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
                              research_records=research_gate_records)
@@ -3439,10 +3462,11 @@ def _main(resources):
     if sliced_modules:
         print(f"  {len(sliced_modules)} merged module(s) use row-sliced roles for the attested output partitions", flush=True)
 
-    contract = load_serving_contract()
+    backend = _pricing_backend(args.target_platform)
     admitted = {(family, operator)
-                for platform in contract["lane_eligibility"]["platforms"].values()
-                for family, operators_for_family in platform["activation_contracts"].items()
+                for key in serves_on
+                for family, operators_for_family in
+                contract["lane_eligibility"]["platforms"][key]["activation_contracts"].items()
                 for operator in operators_for_family}
     selections = {module: (family_for(plan[first][0]), operators[first])
                   for module, (first, *_) in modules.items() if module not in head_modules}
@@ -3452,8 +3476,8 @@ def _main(resources):
         family = PAYLOAD_FAMILY_BY_ROUTE[route]
         if (family, operator) in admitted:
             continue
-        refusal = (f"{target}: no platform in runtime_contract.json admits "
-                   f"activation_contract {operator!r} for {family}")
+        refusal = (f"{target}: no {backend if is_rdna_pricing_backend(backend) else 'CUDA'} platform "
+                   f"in runtime_contract.json admits activation_contract {operator!r} for {family}")
         if not args.allow_unserveable:
             raise SystemExit(f"{refusal}. Pass --allow-unserveable to record this override.")
         gate_overrides.append({"target": target, "activation_contract": operator, "refusal": refusal})
@@ -3787,7 +3811,7 @@ def _main(resources):
                            "attested_by": [
                                cell["id"] for cell in attested_cells(
                                    PAYLOAD_FAMILY_BY_ROUTE[record["family"]],
-                                   STRUCTURE_ROUTED_MOE)
+                                   STRUCTURE_ROUTED_MOE, platforms=serves_on)
                                if cell_activation_contract(cell) == record["activation_contract"] and cell_covers_rung(
                                    cell, int(record["q256"]),
                                    format_entry(PAYLOAD_FAMILY_BY_ROUTE[record["family"]]))],

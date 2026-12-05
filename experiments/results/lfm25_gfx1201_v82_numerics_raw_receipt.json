@@ -1,0 +1,3724 @@
+{
+  "all_pass": true,
+  "cases": [
+    {
+      "acc_factor": 0.0002136458213281901,
+      "activation_contract": "bf16_unquantized",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+      "cell": "tessera_bf16_k1_dense_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_BF16_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.4960406574220464,
+        "elements": 2048,
+        "finite": true,
+        "max_abs_error": 0.24776423409473125,
+        "max_error_to_bound_ratio": 0.5207941931567996,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0002136458213281901,
+      "activation_contract": "bf16_unquantized",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+      "cell": "tessera_bf16_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_BF16_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.6692334977675106,
+        "elements": 34816,
+        "finite": true,
+        "max_abs_error": 0.24976906315623637,
+        "max_error_to_bound_ratio": 0.5904354554161542,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0002136458213281901,
+      "activation_contract": "bf16_unquantized",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+      "cell": "tessera_bf16_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_BF16_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.5753724877790214,
+        "elements": 131072,
+        "finite": true,
+        "max_abs_error": 0.24979491667568254,
+        "max_error_to_bound_ratio": 0.6214256073645966,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "structure": "dense"
+    },
+    {
+      "activation_contract": "bf16_unquantized",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+      "cell": "tessera_bf16_k1_routed_moe_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_BF16_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 2,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 2,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 65536,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 84.20194318484634,
+          "elements": 8192,
+          "finite": true,
+          "max_abs_error": 63.96158743552223,
+          "max_error_to_bound_ratio": 0.759621274952159,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 7168,
+          "finite": true,
+          "max_abs_deviation_from_mid": 17.474782564199813,
+          "max_half_width": 108.78585180912978,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 136.38304790109396,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 96.0,
+          "max_error_to_bound_ratio": 0.9960280903358467,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "bf16_unquantized",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+      "cell": "tessera_bf16_k1_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_BF16_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 2,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 65536,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 131.17590396776313,
+          "elements": 139264,
+          "finite": true,
+          "max_abs_error": 63.950868836807786,
+          "max_error_to_bound_ratio": 0.7849602663836119,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 121856,
+          "finite": true,
+          "max_abs_deviation_from_mid": 58.182276597666714,
+          "max_half_width": 203.44035982559217,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 128.50590524077415,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 128.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "bf16_unquantized",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:bf16",
+      "cell": "tessera_bf16_k1_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_BF16_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 2,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 65536,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 64,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 89.51829143914941,
+          "elements": 524288,
+          "finite": true,
+          "max_abs_error": 63.996813606576325,
+          "max_error_to_bound_ratio": 0.8201826627493285,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 458752,
+          "finite": true,
+          "max_abs_deviation_from_mid": 48.13495027581121,
+          "max_half_width": 193.62121407929044,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 152.50700816512108,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 128.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "acc_factor": 0.0002136458213281901,
+      "activation_contract": "e2m1_group16_ue4m3_static",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+      "cell": "tessera_e2m1_k2_dense_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 896
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E2M1_K2",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.39348077965868794,
+        "elements": 2048,
+        "finite": true,
+        "input_quant": {
+          "code_bytes": 1024,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 128,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "max_abs_error": 0.22552490234375,
+        "max_error_to_bound_ratio": 0.5731535414242449,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0002136458213281901,
+      "activation_contract": "e2m1_group16_ue4m3_static",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+      "cell": "tessera_e2m1_k2_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 896
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E2M1_K2",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.4071608264410204,
+        "elements": 34816,
+        "finite": true,
+        "input_quant": {
+          "code_bytes": 17408,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 2176,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "max_abs_error": 0.2499237060546875,
+        "max_error_to_bound_ratio": 0.6464249103430892,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0002136458213281901,
+      "activation_contract": "e2m1_group16_ue4m3_static",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+      "cell": "tessera_e2m1_k2_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 896
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E2M1_K2",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.4896412344361551,
+        "elements": 131072,
+        "finite": true,
+        "input_quant": {
+          "code_bytes": 65536,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 8192,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "max_abs_error": 0.2497100830078125,
+        "max_error_to_bound_ratio": 0.6610123906277475,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "structure": "dense"
+    },
+    {
+      "activation_contract": "e2m1_group16_ue4m3_static",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+      "cell": "tessera_e2m1_k2_routed_moe_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 896
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E2M1_K2",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 8,
+          "groups": 112,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 8,
+          "groups": 112,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 94.64120171602082,
+          "elements": 8192,
+          "finite": true,
+          "max_abs_error": 61.75390625,
+          "max_error_to_bound_ratio": 0.7286644552298506,
+          "pass": true,
+          "violations": 0
+        },
+        "fused_quant_cpu": {
+          "code_bytes": 3584,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 448,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "fused_quant_exact": true,
+        "fused_sum_exact": true,
+        "gate_up": {
+          "elements": 7168,
+          "finite": true,
+          "max_abs_deviation_from_mid": 21.3464953452185,
+          "max_half_width": 165.92323871362805,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "input_quant": {
+          "code_bytes": 1024,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 128,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "pass": true,
+        "routed_down_sum": {
+          "bound_at_max_error": 133.44363214448094,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 112.0,
+          "max_error_to_bound_ratio": 0.9960204325572316,
+          "pass": true,
+          "violations": 0
+        },
+        "routed_down_sum_end_to_end": {
+          "elements": 2048,
+          "finite": true,
+          "max_abs_deviation_from_mid": 1711.77001953125,
+          "max_half_width": 10547.857994199694,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "standalone_quant_cpu": {
+          "code_bytes": 3584,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 448,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "token_sum": {
+          "bound_at_max_error": 133.44363214448094,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 112.0,
+          "max_error_to_bound_ratio": 0.9960204325572316,
+          "pass": true,
+          "violations": 0
+        },
+        "token_sum_end_to_end": {
+          "elements": 2048,
+          "finite": true,
+          "max_abs_deviation_from_mid": 1711.77001953125,
+          "max_half_width": 10547.857994199694,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e2m1_group16_ue4m3_static",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+      "cell": "tessera_e2m1_k2_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 896
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E2M1_K2",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 93.72911467771634,
+          "elements": 139264,
+          "finite": true,
+          "max_abs_error": 63.412109375,
+          "max_error_to_bound_ratio": 0.8050511604631996,
+          "pass": true,
+          "violations": 0
+        },
+        "fused_quant_cpu": {
+          "code_bytes": 60928,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 7616,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "fused_quant_exact": true,
+        "fused_sum_exact": true,
+        "gate_up": {
+          "elements": 121856,
+          "finite": true,
+          "max_abs_deviation_from_mid": 43.54561915176782,
+          "max_half_width": 182.58236405805292,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "input_quant": {
+          "code_bytes": 17408,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 2176,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "pass": true,
+        "routed_down_sum": {
+          "bound_at_max_error": 145.50668647885323,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 128.0,
+          "max_error_to_bound_ratio": 0.9960589897782297,
+          "pass": true,
+          "violations": 0
+        },
+        "routed_down_sum_end_to_end": {
+          "elements": 34816,
+          "finite": true,
+          "max_abs_deviation_from_mid": 2147.5166015625,
+          "max_half_width": 11173.348766991649,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "standalone_quant_cpu": {
+          "code_bytes": 60928,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 7616,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "token_sum": {
+          "bound_at_max_error": 145.50668647885323,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 128.0,
+          "max_error_to_bound_ratio": 0.9960589897782297,
+          "pass": true,
+          "violations": 0
+        },
+        "token_sum_end_to_end": {
+          "elements": 34816,
+          "finite": true,
+          "max_abs_deviation_from_mid": 2147.5166015625,
+          "max_half_width": 11173.348766991649,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e2m1_group16_ue4m3_static",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:folded_f16",
+      "cell": "tessera_e2m1_k2_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 896
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E2M1_K2",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 6,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16896,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 64,
+          "tile_width": 64,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 6,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16896,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 64,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 82.85494908693218,
+          "elements": 524288,
+          "finite": true,
+          "max_abs_error": 63.955078125,
+          "max_error_to_bound_ratio": 0.7842865599581522,
+          "pass": true,
+          "violations": 0
+        },
+        "fused_quant_cpu": {
+          "code_bytes": 229376,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 28672,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "fused_quant_exact": true,
+        "fused_sum_exact": true,
+        "gate_up": {
+          "elements": 458752,
+          "finite": true,
+          "max_abs_deviation_from_mid": 52.70680681947579,
+          "max_half_width": 187.70795714124324,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "input_quant": {
+          "code_bytes": 65536,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 8192,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "pass": true,
+        "routed_down_sum": {
+          "bound_at_max_error": 145.50668647885323,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 128.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        },
+        "routed_down_sum_end_to_end": {
+          "elements": 131072,
+          "finite": true,
+          "max_abs_deviation_from_mid": 2184.8076171875,
+          "max_half_width": 12032.324214513766,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "standalone_quant_cpu": {
+          "code_bytes": 229376,
+          "codes_mismatch_count": 0,
+          "pass": true,
+          "scale_bytes": 28672,
+          "scales_mismatch_count": 0,
+          "shape_match": true
+        },
+        "token_sum": {
+          "bound_at_max_error": 145.50668647885323,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 128.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        },
+        "token_sum_end_to_end": {
+          "elements": 131072,
+          "finite": true,
+          "max_abs_deviation_from_mid": 2184.8076171875,
+          "max_half_width": 12032.324214513766,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.38156385586388447,
+        "elements": 2048,
+        "finite": true,
+        "max_abs_error": 0.234433069148281,
+        "max_error_to_bound_ratio": 0.6243028835914378,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP1",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.3702288585590302,
+        "elements": 34816,
+        "finite": true,
+        "max_abs_error": 0.24996527413091485,
+        "max_error_to_bound_ratio": 0.6751642081706059,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP1",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.38607277336275314,
+        "elements": 131072,
+        "finite": true,
+        "max_abs_error": 0.24827682539624618,
+        "max_error_to_bound_ratio": 0.6762558050047632,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP1",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 16,
+          "groups": 128,
+          "k_split": 16,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.38156385586388447,
+        "elements": 1024,
+        "finite": true,
+        "max_abs_error": 0.234433069148281,
+        "max_error_to_bound_ratio": 0.6144006187837415,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank0_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 64,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.1524554618277163,
+        "elements": 2048,
+        "finite": true,
+        "max_abs_error": 0.12131211150121146,
+        "max_error_to_bound_ratio": 0.8105219268341513,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank0_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.3702288585590302,
+        "elements": 17408,
+        "finite": true,
+        "max_abs_error": 0.24996527413091485,
+        "max_error_to_bound_ratio": 0.6751642081706059,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank0_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.37081453231951883,
+        "elements": 65536,
+        "finite": true,
+        "max_abs_error": 0.24773359964443387,
+        "max_error_to_bound_ratio": 0.668079533169347,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank0_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 64,
+          "k_split": 4,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.3080170463118287,
+        "elements": 34816,
+        "finite": true,
+        "max_abs_error": 0.21370046055615433,
+        "max_error_to_bound_ratio": 0.8200989399776895,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank0_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 2,
+          "groups": 64,
+          "k_split": 2,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.29472540757329296,
+        "elements": 131072,
+        "finite": true,
+        "max_abs_error": 0.24335633601592122,
+        "max_error_to_bound_ratio": 0.8499670444986127,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank0_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 16,
+          "groups": 128,
+          "k_split": 16,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.4485081327331589,
+        "elements": 1024,
+        "finite": true,
+        "max_abs_error": 0.16732517404282987,
+        "max_error_to_bound_ratio": 0.5205323546766519,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank1_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 64,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.1999664150823286,
+        "elements": 2048,
+        "finite": true,
+        "max_abs_error": 0.12299227158837311,
+        "max_error_to_bound_ratio": 0.7718181465161804,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank1_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.427737569188672,
+        "elements": 17408,
+        "finite": true,
+        "max_abs_error": 0.24769050860390962,
+        "max_error_to_bound_ratio": 0.6234453704700782,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank1_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.365698688575562,
+        "elements": 65536,
+        "finite": true,
+        "max_abs_error": 0.24805191066630528,
+        "max_error_to_bound_ratio": 0.6802489123907868,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank1_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 64,
+          "k_split": 4,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.28222011314442946,
+        "elements": 34816,
+        "finite": true,
+        "max_abs_error": 0.24647798643286478,
+        "max_error_to_bound_ratio": 0.873353722690653,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank1_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 2,
+          "groups": 64,
+          "k_split": 2,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.2872463998846006,
+        "elements": 131072,
+        "finite": true,
+        "max_abs_error": 0.17885084358931636,
+        "max_error_to_bound_ratio": 0.84036807705493,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank1_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 8,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.39269206569988674,
+        "elements": 2048,
+        "finite": true,
+        "max_abs_error": 0.19766253625964225,
+        "max_error_to_bound_ratio": 0.585283647073145,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP1",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.376945772919067,
+        "elements": 34816,
+        "finite": true,
+        "max_abs_error": 0.24977035486223542,
+        "max_error_to_bound_ratio": 0.6638274419426684,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP1",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 2,
+          "groups": 128,
+          "k_split": 2,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.3818318406637162,
+        "elements": 131072,
+        "finite": true,
+        "max_abs_error": 0.24880711194857952,
+        "max_error_to_bound_ratio": 0.7317834715114719,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP1",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 16,
+          "groups": 128,
+          "k_split": 16,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 8,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.38141203909401783,
+        "elements": 1024,
+        "finite": true,
+        "max_abs_error": 0.19013410084690463,
+        "max_error_to_bound_ratio": 0.585283647073145,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank0_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 64,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 8,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.16292822815876618,
+        "elements": 2048,
+        "finite": true,
+        "max_abs_error": 0.12463002039108773,
+        "max_error_to_bound_ratio": 0.7856446071276577,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank0_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.37609969010037186,
+        "elements": 17408,
+        "finite": true,
+        "max_abs_error": 0.2493276872006902,
+        "max_error_to_bound_ratio": 0.662929786339762,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank0_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.3818318406637162,
+        "elements": 65536,
+        "finite": true,
+        "max_abs_error": 0.24880711194857952,
+        "max_error_to_bound_ratio": 0.6671420348221397,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank0_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 64,
+          "k_split": 4,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.3086522941831378,
+        "elements": 34816,
+        "finite": true,
+        "max_abs_error": 0.19019059915919456,
+        "max_error_to_bound_ratio": 0.7959573136822166,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank0_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 1,
+          "groups": 64,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.2812145463529397,
+        "elements": 131072,
+        "finite": true,
+        "max_abs_error": 0.19109390321666808,
+        "max_error_to_bound_ratio": 0.8474901990558985,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank0_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 16,
+          "groups": 128,
+          "k_split": 16,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 8,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.40793506768843,
+        "elements": 1024,
+        "finite": true,
+        "max_abs_error": 0.24602329859875738,
+        "max_error_to_bound_ratio": 0.6030942620178549,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank1_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 64,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 1,
+          "superblock_width": null,
+          "tile_width": 8,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.19741160400960256,
+        "elements": 2048,
+        "finite": true,
+        "max_abs_error": 0.12013562359377516,
+        "max_error_to_bound_ratio": 0.7554704732036958,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank1_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 8,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.3688132668406361,
+        "elements": 17408,
+        "finite": true,
+        "max_abs_error": 0.24303556738938425,
+        "max_error_to_bound_ratio": 0.658966445191354,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank1_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 0.0001678607116959426,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 2048,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 4,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 1024,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.3985856760974618,
+        "elements": 65536,
+        "finite": true,
+        "max_abs_error": 0.2454487365838247,
+        "max_error_to_bound_ratio": 0.6721701327938686,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 1024,
+      "slice_kind": "TP2/rank1_row",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 4,
+          "groups": 64,
+          "k_split": 4,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 17,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.28673331649884404,
+        "elements": 34816,
+        "finite": true,
+        "max_abs_error": 0.19500794809643196,
+        "max_error_to_bound_ratio": 0.8340486656260182,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank1_col",
+      "structure": "dense"
+    },
+    {
+      "acc_factor": 8.392683399123941e-05,
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_dense_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "family": "TESSERA_E4M3_K1",
+      "launches": [
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1024,
+          "experts": 1,
+          "grid_splits": 1,
+          "groups": 64,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "dense",
+          "routes": 64,
+          "superblock_width": null,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "bound_at_max_error": 0.2849525440952355,
+        "elements": 131072,
+        "finite": true,
+        "max_abs_error": 0.24765986558469422,
+        "max_error_to_bound_ratio": 0.8691267044870549,
+        "pass": true,
+        "violations": 0
+      },
+      "out_features": 2048,
+      "slice_kind": "TP2/rank1_col",
+      "structure": "dense"
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 8,
+          "groups": 112,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 22.27007410598435,
+          "elements": 8192,
+          "finite": true,
+          "max_abs_error": 15.92848920509823,
+          "max_error_to_bound_ratio": 0.7562702664335679,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 7168,
+          "finite": true,
+          "max_abs_deviation_from_mid": 11.469478559674371,
+          "max_half_width": 41.456071362623106,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 40.12684395164251,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9959385195017791,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 42.9069227048391,
+          "elements": 139264,
+          "finite": true,
+          "max_abs_error": 31.47877611146032,
+          "max_error_to_bound_ratio": 0.8122638375648531,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 121856,
+          "finite": true,
+          "max_abs_deviation_from_mid": 25.795621256049344,
+          "max_half_width": 79.65346974588101,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 33.8765567317605,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960560511320526,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 64,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 38.311243905123,
+          "elements": 524288,
+          "finite": true,
+          "max_abs_error": 31.943526925493643,
+          "max_error_to_bound_ratio": 0.8362949520365962,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 458752,
+          "finite": true,
+          "max_abs_deviation_from_mid": 21.94085744152835,
+          "max_half_width": 77.69966804061733,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 68.28438787721097,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 56.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 56,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 17.3175502647907,
+          "elements": 8192,
+          "finite": true,
+          "max_abs_error": 15.605918054057838,
+          "max_error_to_bound_ratio": 0.9011619897409578,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 3584,
+          "finite": true,
+          "max_abs_deviation_from_mid": 10.575470232560747,
+          "max_half_width": 34.978992108590546,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 38.34551209397614,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 24.0,
+          "max_error_to_bound_ratio": 0.9959221385074358,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 56,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 23.633379790230943,
+          "elements": 139264,
+          "finite": true,
+          "max_abs_error": 15.974969081940799,
+          "max_error_to_bound_ratio": 0.9206596602787538,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 60928,
+          "finite": true,
+          "max_abs_deviation_from_mid": 25.795621256049344,
+          "max_half_width": 79.65346974588101,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 35.87708234414458,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 56,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 64,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 34.44974006782323,
+          "elements": 524288,
+          "finite": true,
+          "max_abs_error": 25.567208433956694,
+          "max_error_to_bound_ratio": 0.9220562717821873,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 229376,
+          "finite": true,
+          "max_abs_deviation_from_mid": 21.94085744152835,
+          "max_half_width": 61.782790224412565,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 49.62728052586317,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_decode_resident",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 56,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 17.261741100518254,
+          "elements": 8192,
+          "finite": true,
+          "max_abs_error": 15.88797944005455,
+          "max_error_to_bound_ratio": 0.9204158113330492,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 3584,
+          "finite": true,
+          "max_abs_deviation_from_mid": 7.37969375115722,
+          "max_half_width": 45.12546251359163,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 33.6382645315025,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 29.0,
+          "max_error_to_bound_ratio": 0.9960565409052113,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 56,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 17.42106907442992,
+          "elements": 139264,
+          "finite": true,
+          "max_abs_error": 15.93103185019936,
+          "max_error_to_bound_ratio": 0.9144692430835036,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 60928,
+          "finite": true,
+          "max_abs_deviation_from_mid": 14.484206444917618,
+          "max_half_width": 58.164139038887924,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 37.37671757489443,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "fp8_per_token_dynamic",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 56,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 64,
+          "tile_width": 64,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 24.81447171148453,
+          "elements": 524288,
+          "finite": true,
+          "max_abs_error": 15.999792989107846,
+          "max_error_to_bound_ratio": 0.9214212227813825,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 229376,
+          "finite": true,
+          "max_abs_deviation_from_mid": 26.075820701888006,
+          "max_half_width": 72.0868578478553,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 32.12647631019354,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 8,
+          "tile_width": 8,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 8,
+          "groups": 112,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 8,
+          "tile_width": 8,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 27.223339650826063,
+          "elements": 8192,
+          "finite": true,
+          "max_abs_error": 15.930325519615508,
+          "max_error_to_bound_ratio": 0.7908410038649285,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 7168,
+          "finite": true,
+          "max_abs_deviation_from_mid": 8.974142284749178,
+          "max_half_width": 41.50055206373895,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 35.617862855724525,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 29.75,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 40.317209722235766,
+          "elements": 139264,
+          "finite": true,
+          "max_abs_error": 31.886389408669856,
+          "max_error_to_bound_ratio": 0.8076585769903636,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 121856,
+          "finite": true,
+          "max_abs_deviation_from_mid": 18.828628374061736,
+          "max_half_width": 80.82842198946992,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 65.72177011705935,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 56.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 1792,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 1792,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 1792,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 112,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 39.86761764077151,
+          "elements": 524288,
+          "finite": true,
+          "max_abs_error": 31.983671004900316,
+          "max_error_to_bound_ratio": 0.8443603217022069,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 458752,
+          "finite": true,
+          "max_abs_deviation_from_mid": 18.830590805852808,
+          "max_half_width": 77.44205602211105,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 66.75306750833988,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 64.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 8,
+          "tile_width": 8,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 56,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 8,
+          "tile_width": 8,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 17.43912853031937,
+          "elements": 8192,
+          "finite": true,
+          "max_abs_error": 14.067713666589043,
+          "max_error_to_bound_ratio": 0.8746022205194616,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 3584,
+          "finite": true,
+          "max_abs_deviation_from_mid": 8.974142284749178,
+          "max_half_width": 34.670155530613556,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 34.62659119814634,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9883715676225826,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 56,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 17.703721763516022,
+          "elements": 139264,
+          "finite": true,
+          "max_abs_error": 15.984571483232685,
+          "max_error_to_bound_ratio": 0.9113878854320956,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 60928,
+          "finite": true,
+          "max_abs_deviation_from_mid": 18.828628374061736,
+          "max_half_width": 80.82842198946992,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 34.12668885290623,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank0",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 56,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 34.424316914993646,
+          "elements": 524288,
+          "finite": true,
+          "max_abs_error": 25.33353647304466,
+          "max_error_to_bound_ratio": 0.9281214729145894,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 229376,
+          "finite": true,
+          "max_abs_deviation_from_mid": 18.830590805852808,
+          "max_half_width": 63.40984459368042,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 34.876602686941624,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_decode_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 1,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 8,
+          "groups": 128,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 4,
+          "superblock_width": 8,
+          "tile_width": 8,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 4,
+          "groups": 56,
+          "k_split": 2,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 4,
+          "superblock_width": 8,
+          "tile_width": 8,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 18.684146660879698,
+          "elements": 8192,
+          "finite": true,
+          "max_abs_error": 15.65934662883592,
+          "max_error_to_bound_ratio": 0.886829543048268,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 3584,
+          "finite": true,
+          "max_abs_deviation_from_mid": 13.54622692758494,
+          "max_half_width": 44.52587885138496,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 34.18711787799839,
+          "elements": 2048,
+          "finite": true,
+          "max_abs_error": 16.5,
+          "max_error_to_bound_ratio": 0.9959841042351629,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 17,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 68,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 56,
+          "k_split": 1,
+          "last_tile_partial": true,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 68,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 25.096454377889057,
+          "elements": 139264,
+          "finite": true,
+          "max_abs_error": 15.980068580282023,
+          "max_error_to_bound_ratio": 0.8991450427540559,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 60928,
+          "finite": true,
+          "max_abs_deviation_from_mid": 16.6302474588756,
+          "max_half_width": 58.52489363997256,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 41.626912884414196,
+          "elements": 34816,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    },
+    {
+      "activation_contract": "e4m3_per_row_unfloored_t2",
+      "arithmetic_identity": "gfx1201.wmma.rne.v1:fp8_fp8",
+      "cell": "tessera_e4m3_k1_routed_moe_gfx1201_batch_resident_e4m3_per_row_unfloored_t2",
+      "config": {
+        "rows": 64,
+        "rung": 1024
+      },
+      "cut": "TP2/rank1",
+      "experts": 4,
+      "family": "TESSERA_E4M3_K1",
+      "hidden": 2048,
+      "inter": 896,
+      "launches": [
+        {
+          "active_blocks_per_wgp": 4,
+          "cols": 2048,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 128,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 32768,
+          "output_rows": 896,
+          "projection": "gate_up",
+          "routes": 256,
+          "superblock_width": 16,
+          "tile_width": 16,
+          "wgps": 32
+        },
+        {
+          "active_blocks_per_wgp": 8,
+          "cols": 896,
+          "experts": 4,
+          "grid_splits": 1,
+          "groups": 56,
+          "k_split": 1,
+          "last_tile_partial": false,
+          "lds_bytes": 16384,
+          "output_rows": 2048,
+          "projection": "down",
+          "routes": 256,
+          "superblock_width": 32,
+          "tile_width": 32,
+          "wgps": 32
+        }
+      ],
+      "metrics": {
+        "down": {
+          "bound_at_max_error": 17.10577824691328,
+          "elements": 524288,
+          "finite": true,
+          "max_abs_error": 15.994227187418801,
+          "max_error_to_bound_ratio": 0.9350189717503757,
+          "pass": true,
+          "violations": 0
+        },
+        "gate_up": {
+          "elements": 229376,
+          "finite": true,
+          "max_abs_deviation_from_mid": 29.275871790629026,
+          "max_half_width": 72.41333027888504,
+          "max_interval_excess": 0.0,
+          "pass": true,
+          "violations": 0
+        },
+        "pass": true,
+        "token_sum": {
+          "bound_at_max_error": 35.376625664532185,
+          "elements": 131072,
+          "finite": true,
+          "max_abs_error": 32.0,
+          "max_error_to_bound_ratio": 0.9960631751527195,
+          "pass": true,
+          "violations": 0
+        }
+      },
+      "structure": "routed_moe",
+      "top_k": 4
+    }
+  ],
+  "commit": "518a221be6392173e4e10939929b4e2e01b93f1a",
+  "device": "AMD Radeon RX 9070 XT",
+  "elapsed_seconds": 18.61,
+  "image_digest": "sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+  "platform": "gfx1201",
+  "producer_script_path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/scripts/measure_gfx1201_numerics_v2.py",
+  "producer_script_sha256": "cdb5b4f7fd8ae5332727634047036088fbd0fe7fbf6e0d18d0d2eba21efc2395",
+  "rule_sha256": "493092df16eae258d1a224c50a031788e5ec91d24c08634a68f48c13ecf4a7fd",
+  "schema": "tessera.numerics_raw_receipt.v2",
+  "serving_source_sha256": "edaf3523ed4928faa771d73f9a58f7154c7ee594c55528ca186733fcc089ff13",
+  "silicon_receipt_sha256": "fcf6cd3e4f84dc706e35086aa3f4ef81d31319d1d6e2f041ef719b1bbc0655da",
+  "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+  "total_cases": 60,
+  "vllm": "0.30.0.dev0+rocm714"
+}

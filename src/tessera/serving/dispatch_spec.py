@@ -6,9 +6,9 @@ from typing import Any
 
 from ..e4m3_operands import DENSE_F16_DECODER, decoder_matches_platform
 from ..rdna_regdirect_launch import (
-    RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
+    is_rdna_regdirect_decoder, RDNA_DENSE_A4_PAIR, RDNA_DENSE_BF16_PAIR, RDNA_DENSE_FP8_PAIR, RDNA_DENSE_FP8_T2_PAIR,
     RDNA_REGDIRECT_A4_MODULE_PREFIX, RDNA_REGDIRECT_BF16_MODULE_PREFIX,
-    RDNA_REGDIRECT_E4M3_MODULE_PREFIX, RDNA_REGDIRECT_PAIRS, RDNA_ROUTED_A4_PAIR,
+    RDNA_REGDIRECT_E4M3_MODULE_PREFIX, RDNA_ROUTED_A4_PAIR,
     RDNA_ROUTED_BF16_PAIR, RDNA_ROUTED_FP8_PAIR, RDNA_ROUTED_FP8_T2_PAIR,
     rdna_shape_reason,
 )
@@ -683,11 +683,18 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
 #: (tessera#931), default-off, restored by tessera#1736. It leaves when a served census of a T-8
 #: projection artifact with ``TESSERA_E4M3_DECODE_ONCE=1`` records it.
 #:
+#: EIGHT PAIRS LEFT at contract v82: the RDNA register-direct launches
+#: (``RDNA_REGDIRECT_PAIRS``), which entered at v79. Four eager served censuses of
+#: LFM2.5-8B-A1B on gfx1201 recorded every pair in both regimes, and the sixteen
+#: ``tessera_*_gfx1201_*_resident`` cells name them in the same change
+#: (``tests/test_gfx1201_v82_census.py``, tessera#2422). Leaving is per pair with
+#: no platform axis, so the default query lists them on gfx1151 too; the scoped
+#: receipts match on platform, so a gfx1151 cell naming one is still refused.
+#:
 # v68 scopes BF16 dense and class receipts to TP1, IMG-N and the named rungs.
 EXPERIMENTAL_LAUNCHES: frozenset = frozenset({
     DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_FP8_E4M3MMA_T2,
     REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_F16,
-    *RDNA_REGDIRECT_PAIRS,
     (DECODE_ONCE_DENSE_SYMBOL, _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3),
     (WINDOW_GEMM_SYMBOL, _DECODER_NATIVE_WINDOW_GEMM_BF16),
     (FUSED_WINDOW_DENSE_SYMBOL, _DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16),
@@ -735,7 +742,9 @@ def _narrow_launches(launches, *, structure=STRUCTURE_DENSE, regime=None, mode=N
     kept = []
     for launch in launches:
         if (not include_experimental
-                and (launch["symbol"], launch["decoder"]) in EXPERIMENTAL_LAUNCHES):
+                and ((launch["symbol"], launch["decoder"]) in EXPERIMENTAL_LAUNCHES
+                     or (platform and platform.startswith("gfx")
+                         and not is_rdna_regdirect_decoder(launch["decoder"])))):
             continue
         if structure not in launch["structures"] or not decoder_matches_platform(launch["decoder"], platform):
             continue

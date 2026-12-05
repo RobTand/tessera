@@ -149,7 +149,8 @@ def coverage_manifest():
             if reason:
                 raise ValueError(f"coverage shape {name}: {reason}")
         regime = regime_of_m(m)
-        launch, = route_launches(TESSERA_NVFP4, structure=structure, regime=regime)
+        # T4 serves on sm_121; another platform's launches are not this owner's.
+        launch, = route_launches(TESSERA_NVFP4, structure=structure, regime=regime, platform="sm_121")
         cells.append({**key, "rows": rows, "columns": cols, "mode": mode, "regime": regime,
                       "routing": key.get("routing", "balanced" if kind == "routed" else "none"),
                       "tcq_symbol": A4_GROUPED_GEMM_SYMBOL if kind == "routed" else A4_DENSE_GEMM_SYMBOL,

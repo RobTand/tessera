@@ -6,8 +6,9 @@ import json
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from ..arithmetic_models import validate_platform_token
 from . import scheme
-from .contract import (EXECUTION_MODES, contract_path, reader_accepts,
+from .contract import (EXECUTION_MODES, PAYLOAD_FAMILY_BY_ROUTE, contract_path, platform_backs, reader_accepts,
                        reader_rate_grid, validate_serving_contract)
 
 PLAN_SCHEMA = "tessera.native_census_plan.v1"
@@ -35,7 +36,8 @@ def _request_scope(request: Mapping[str, Any]) -> dict[str, Any]:
     extra = request.keys() - _REQUEST_FIELDS
     if missing or extra:
         raise ValueError(f"request fields: missing={sorted(missing)}, extra={sorted(extra)}")
-    for field in _REQUEST_FIELDS - {"shape", "q256", "tp_degree"}:
+    validate_platform_token(request["requested_platform"], where="requested_platform")
+    for field in _REQUEST_FIELDS - {"shape", "q256", "tp_degree", "requested_platform"}:
         if not isinstance(request[field], str) or not request[field].strip():
             raise ValueError(f"{field} must be a nonempty string")
     route = request["route"]
@@ -116,8 +118,11 @@ def _build_validated_census_plan(requests: Iterable[Mapping[str, Any]], *,
             reader = {"family": family, "low_q256": low, "high_q256": high,
                       "step_q256": step,
                       "accepts_q256": reader_accepts(scope["q256"], low, high, step)}
-        pairs = scheme.launch_pairs(scope["route"], structure=scope["structure"],
-                                    regime=scope["regime"], mode=scope["mode"])
+        platform = scope["requested_platform"]
+        pairs = set()
+        if platform_backs(PAYLOAD_FAMILY_BY_ROUTE[scope["route"]], platform, contract):
+            pairs = scheme.launch_pairs(scope["route"], structure=scope["structure"], regime=scope["regime"],
+                                        mode=scope["mode"], platform=platform)
         rows.append({"id": row_id, "scope": scope,
                      "published_dense_reader": reader,
                      "reader_scope": "dense_range_only_not_routed_admission",

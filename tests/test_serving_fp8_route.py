@@ -372,3 +372,55 @@ def test_route_record_names_the_family_mode_contract_and_decoder(monkeypatch, fu
         assert rec["decoder"] == (telemetry.DECODER_NATIVE_WINDOW_GEMM_F16 if torch.cuda.get_device_capability() < (8, 9)
                                   else telemetry.DECODER_NATIVE_WINDOW_GEMM)
     assert rec["decoder"] in telemetry.DECODERS
+
+
+def test_rdna_triton_fallback_refuses_decode_once(monkeypatch):
+    """On RDNA, even a one-term FP8 Triton fallback refuses TESSERA_E4M3_DECODE_ONCE=1."""
+    from types import SimpleNamespace
+
+    from tessera.serving import compile_identity, e4m3_prefill, flags, native_ops, rdna_target
+    from tessera.serving.native_window import PreparedDenseNativeModule
+
+    compile_identity.reset_for_tests()
+    flags.reset_for_tests(e4m3_prefill.FLAG)
+    try:
+        _install_vllm_stubs(monkeypatch)
+        monkeypatch.setenv(e4m3_prefill.FLAG, "1")
+        bundle = SimpleNamespace(
+            rows=128, cols=128, device=torch.device("cpu"), family="e4m3",
+            scale=torch.ones(128, dtype=torch.float32))
+        native = PreparedDenseNativeModule(
+            [SimpleNamespace(name="weight", rows=bundle.rows, bundle=bundle)],
+            rows=bundle.rows, columns=bundle.cols, device=bundle.device, family=bundle.family,
+            lane="triton", fused_roles=None)
+        monkeypatch.setattr(route, "parse_compact_blob_for_scheme", lambda *a, **k: ())
+        monkeypatch.setattr(route, "prepare_dense_native_module", lambda *a, **k: native)
+        monkeypatch.setattr(native_ops, "require_native_fp8_quant", lambda *a: None)
+        decoded_roles = []
+        monkeypatch.setattr(
+            e4m3_prefill, "_decode_role",
+            lambda unit, chunk: decoded_roles.append(unit) or torch.zeros(unit.rows, unit.cols, dtype=torch.float8_e4m3fn))
+        config = SimpleNamespace(
+            additional_config={},
+            compilation_config=SimpleNamespace(mode=SimpleNamespace(name="NONE")))
+        compile_identity.declare_compile_identity_in(config, serve_mode=MODE_RESIDENT)
+        monkeypatch.setattr(compile_identity, "_current_vllm_config", lambda: None)
+        method = route.build_tessera_fp8_method(_scheme(rows=bundle.rows, columns=bundle.cols), "test.layer", MODE_RESIDENT)
+
+        class Layer(torch.nn.Module):
+            tp_rank, tp_size = 0, 1
+
+        layer = Layer()
+        method.create_weights(layer, input_size_per_partition=bundle.cols,
+                              output_partition_sizes=[bundle.rows], input_size=bundle.cols,
+                              output_size=bundle.rows, params_dtype=torch.bfloat16)
+        layer.wire_bytes.data.zero_()
+        monkeypatch.setattr(rdna_target, "is_rdna_device", lambda _dev: True)
+        with pytest.raises(RuntimeError, match=f"{e4m3_prefill.FLAG}=1 is not supported on RDNA"):
+            method.process_weights_after_loading(layer)
+        assert decoded_roles == [] and native.decoded is None
+        with pytest.raises(ValueError, match="not supported on RDNA"):
+            native.attach_decoded(e4m3_prefill.decode_e4m3(native))
+    finally:
+        compile_identity.reset_for_tests()
+        flags.reset_for_tests(e4m3_prefill.FLAG)

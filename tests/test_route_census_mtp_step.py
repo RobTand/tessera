@@ -94,7 +94,7 @@ def _replay(fixture, *, plan, with_draft=True):
         contract_for={TESSERA_NVFP4: nvfp4_route.ACTIVATION_CONTRACT,
                       TESSERA_FP8: fp8_route.ACTIVATION_CONTRACT,
                       TESSERA_BF16: bf16_route.ACTIVATION_CONTRACT},
-        expected=lambda family, regime, kind: {
+        expected=lambda family, regime, kind, op: {
             (launch["symbol"], launch["decoder"])
             for cell in cells if cell["family"] == PAYLOAD_FAMILY_BY_ROUTE[family]
             and cell["regime"] == regime
@@ -185,7 +185,8 @@ def test_draft_census_checks_declared_structure(fields, kind, child, agrees):
                 and "eager" in c["runtime"]["execution_modes"]
                 and c["activation_contract"] == operator and "5be13705" in c["runtime"]["image"])
     symbol, decoder = (cell["executes"][0][k] for k in ("symbol", "decoder"))
-    identity = {"rank": 0, "world_size": 1}
+    identity = {"rank": 0, "local_rank": 0, "world_size": 1,
+                "platform_token": cell["platform"], "runtime_image": cell["runtime"]["image"]}
 
     def records(target, m, observed):
         return {target: {"kind": observed, "state": "served", "policy": f"{family}:resident",
@@ -237,6 +238,66 @@ def test_draft_census_checks_declared_structure(fields, kind, child, agrees):
             for phase in CENSUS_PHASE_REGIMES:
                 assert any(p.startswith(f"{phase}: {body_name} structure='dense' kind='dense'")
                            for p in result["problems"])
+
+
+@pytest.mark.parametrize(("target_drop", "mutation", "expected_fragment"), [
+    ((), {"world_size": 2}, "world size differs from target TP1"),
+    ((), {"local_rank": 1}, "local_rank differs from the target worker"),
+    ((), {"local_rank": False}, "local_rank differs from the target worker"),
+    ((), {"local_rank": None}, "local_rank differs from the target worker"),
+    (("local_rank",), {"local_rank": None}, "local_rank differs from the target worker"),
+], ids=["world_size", "local_rank_int", "local_rank_bool", "local_rank_none", "target_absent_draft_null"])
+def test_draft_world_size_mismatch_refuses_draft_cell_credit(target_drop, mutation, expected_fragment):
+    """A draft worker declaring a mismatched topology or local_rank must fail and earn zero draft credit."""
+    tool, fixture = _tool(), _fixture()
+    plan = _k1_plan(tool, fixture)
+    cell = next(c for c in load_serving_contract()["lane_eligibility"]["cells"]
+                if c["platform"] == "sm_121" and c["family"] == "TESSERA_E4M3_K1"
+                and c["structure"] == "dense" and c["regime"] == "batch"
+                and not c["runtime"].get("exact_image_only"))
+    family, operator = "TESSERA_FP8", cell["activation_contract"]
+    symbol, decoder = cell["executes"][0]["symbol"], cell["executes"][0]["decoder"]
+    target_identity = {"rank": 0, "local_rank": 0, "world_size": 1, "node": "sparky", "device": "cuda:0",
+                       "platform_token": cell["platform"], "runtime_image": cell["runtime"]["image"]}
+    draft_identity = dict(target_identity, **mutation)
+    for key in target_drop:
+        target_identity.pop(key, None)
+    source = "model.language_model.layers.45.mlp.w"
+    module = "model.layers.45.mtp_block.mlp.w"
+    fields = {"structure": "dense", "q256": 1024, "activation_contract": operator}
+
+    def records(target, m):
+        return {target: {"kind": "dense", "state": "served", "policy": f"{family}:resident",
+                         "contract": operator, "shape": f"M{m}:N64:K64",
+                         "symbol": symbol, "decoder": decoder}}
+
+    prefill_m, generation_m = (plan["expected_m"][p] for p in (PREFILL, GENERATION))
+    mapping = {source: module}
+    row = {"identity": draft_identity, "name_mapping": mapping, "lane_refusals": {},
+           "calls": 2, "unclassified_calls": 0, "mixed_shape_calls": 0,
+           "by_regime": {"batch": {"calls": 2, "first_m": prefill_m, "latest_m": generation_m,
+                                   "first": records(module, prefill_m),
+                                   "latest": records(module, generation_m)}}}
+    result = tool.validate_census_observations(
+        phases_by_rank={p: [records("body", m)] for p, m in plan["expected_m"].items()},
+        identities=[target_identity], refusals_by_rank=[{}], declared={"body": family},
+        declared_rungs={"body": 1024}, module_schemes={"body": dict(fields, family=family)},
+        phase_plan=plan, mode="resident", platform=cell["platform"],
+        runtime_image=cell["runtime"]["image"], execution_mode="eager", compiled=False, cells=[cell],
+        contract_for={family: operator}, expected=lambda *_: {(symbol, decoder)},
+        symbol_for={}, symbol_base=lambda value: value, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+        policy_prefixes=(f"{family}:",),
+        draft={"arms": {"decode_arm": [row]}, "declared": {source: family}, "rungs": {source: 1024},
+               "structures": tool.draft_declared_structures({source: fields}, mapping),
+               "source_to_module": mapping,
+               "batch_prompts": 0, "speculative_config": fixture["draft"]["speculative_config"],
+               "native_decoder": lambda _: decoder, "supported_families": {family}})
+    assert any(expected_fragment in p for p in result["problems"]), result["problems"]
+    agreement = result["draft"]["cell_launch_agreement"]
+    assert agreement["agrees"] is False
+    for phase in CENSUS_PHASE_REGIMES:
+        detail = agreement["structures"]["dense"]["phases"][phase]
+        assert detail["covered_by_cell"] == 0 and detail["cells"] == {}
 
 
 def test_the_r5_records_replay_clean_under_the_k1_plan():
