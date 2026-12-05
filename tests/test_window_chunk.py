@@ -19,7 +19,7 @@ import torch
 
 from tessera import encode, window_cost
 from tessera import window_viterbi as wv
-from tessera.errors import NonFiniteWindowCost
+from tessera.errors import GrammarError, NonFiniteWindowCost
 
 LM_HEAD_ROWS = 248320
 BUDGET = 1 << 32
@@ -190,6 +190,16 @@ def test_a_non_finite_column_stays_invalid_across_capped_chunks(monkeypatch, pat
     assert seen == [3, 3]
     clean[:, [0, 7]] = -1
     assert torch.equal(states, clean) and sse is None and bool(flag)
+
+
+@pytest.mark.parametrize("bad_chunk", [0, -1, False, 1.5])
+@pytest.mark.parametrize("entry", ["encode", "fused"])
+def test_non_positive_explicit_chunk_is_refused(entry, bad_chunk):
+    targets = torch.zeros(16, 4)
+    vectors = torch.zeros(1 << 8, 1)
+    fn = encode.viterbi_window if entry == "encode" else wv.viterbi_window_fused
+    with pytest.raises(GrammarError, match="chunk must be a positive int"):
+        fn(targets, vectors, 8, 3, chunk=bad_chunk)
 
 
 def _cuda_ext():
