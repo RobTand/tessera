@@ -3495,6 +3495,7 @@ ts_py_library(
         "test_window_viterbi_two_step.py",
         "test_wire.py",
         "test_wire_device_unpack.py",
+        "test_wire_framing_fastpaths.py",
         "test_wire_pack_cost.py",
         "test_wire_packed_uniform.py",
         "test_wire_rs_parity.py",
@@ -12474,6 +12475,7 @@ ts_py_library(
         "test_window_viterbi_two_step.py",
         "test_wire.py",
         "test_wire_device_unpack.py",
+        "test_wire_framing_fastpaths.py",
         "test_wire_pack_cost.py",
         "test_wire_packed_uniform.py",
         "test_wire_rs_parity.py",
@@ -32802,6 +32804,44 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:errors",
+        "//src/tessera:wire",
+    ],
+)
+
+ts_py_test(
+    name = "test_wire_framing_fastpaths",
+    path = "tests/test_wire_framing_fastpaths.py",
+    library = ":test_wire_framing_fastpaths_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_wire_framing_fastpaths.bytes",
+    path = "tests/test_wire_framing_fastpaths.py",
+    library = ":test_wire_framing_fastpaths_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_wire_framing_fastpaths_lib",
+    srcs = [
+        "test_wire_framing_fastpaths.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:grammar",
+        "//src/tessera:layout",
+        "//src/tessera:manifest",
+        "//src/tessera:planes",
         "//src/tessera:wire",
     ],
 )
