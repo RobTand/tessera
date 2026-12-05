@@ -68,12 +68,18 @@ def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
         assert torch.equal(kwargs['refit_metric_trailing'], torch.ones(4))
 
 
-def test_diagonal_refit_preserves_subnormal_hessian():
-    H = torch.diag(torch.tensor([2**-149, 0.0, 0.0, 0.0], dtype=torch.float32))
+@pytest.mark.parametrize('flush_denormal', [False, True], ids=['preserve', 'flush'])
+def test_diagonal_refit_preserves_subnormal_hessian(flush_denormal):
+    H = torch.diag(torch.tensor([1, 0, 0, 0], dtype=torch.int32)).view(torch.float32)
     provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64, fit_tokens=8)
     source = ActivationSource({'a': H}, provenance, ldlq_sigma=None)
-    metric = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)['refit_metric']
-    expected = torch.tensor([float('inf'), float('nan'), float('nan'), float('nan')])
+    try:
+        flushing = torch.set_flush_denormal(flush_denormal) and flush_denormal
+        metric = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)['refit_metric']
+    finally:
+        torch.set_flush_denormal(False)
+    first = float('nan') if flushing else float('inf')
+    expected = torch.tensor([first, float('nan'), float('nan'), float('nan')])
     torch.testing.assert_close(metric, expected, rtol=0, atol=0, equal_nan=True)
 
 

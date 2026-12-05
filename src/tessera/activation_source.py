@@ -233,10 +233,20 @@ def _check_refit_objective(obj: str) -> None:
             raise GrammarError(f"{obj!r} is not a diagonal power h^ALPHA") from None
 
 
-def _diagonal_refit_metric(H, objective):
+def _diagonal_refit_metric(H, objective, captured):
+    # Inspect the captured magnitude bits so casts and denormal modes cannot hide them.
+    word_dtype = {
+        torch.float32: torch.int32,
+        torch.float64: torch.int64,
+        torch.float16: torch.int16,
+        torch.bfloat16: torch.int16,
+    }.get(captured.dtype)
+    if word_dtype is None:
+        captured, word_dtype = H, torch.int32
+    words = captured.contiguous().view(word_dtype)
+    nonzero = (words & torch.iinfo(word_dtype).max).any().to(H.device)
     h = H.diagonal()
     mean = h.mean()
-    nonzero = torch.count_nonzero(H) != 0
     normalized = torch.where(nonzero, h, 1.0) / torch.where(nonzero, mean, 1.0)
     return normalized.pow(float(objective.removeprefix("h^")))
 
@@ -651,6 +661,7 @@ class ActivationSource:
         else:
             H, verified_sha256 = self.hessians[key], None
         self._require_sealed_unit(seal, key, H, _verified_sha256=verified_sha256)
+        captured = H
         H = H.to(device=device, dtype=torch.float32)
         if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] != in_features:
             raise GrammarError(
@@ -694,7 +705,7 @@ class ActivationSource:
         if objective == "hessian":
             kwargs["refit_metric"] = H
         elif objective != "plain":
-            kwargs["refit_metric"] = _diagonal_refit_metric(H, objective)
+            kwargs["refit_metric"] = _diagonal_refit_metric(H, objective, captured)
         trailing = self.trailing_objective_for(scale_plane)
         # ``encode_unit`` has no sentinel for "the trailing leg is plain":
         # ``refit_metric_trailing=None`` there means *inherit the base leg*,
@@ -719,7 +730,7 @@ class ActivationSource:
         if trailing == "hessian":
             kwargs["refit_metric_trailing"] = H
         elif trailing is not None and trailing != "plain":
-            kwargs["refit_metric_trailing"] = _diagonal_refit_metric(H, trailing)
+            kwargs["refit_metric_trailing"] = _diagonal_refit_metric(H, trailing, captured)
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
         return kwargs
 
