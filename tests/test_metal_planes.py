@@ -251,6 +251,15 @@ def test_one_expert_with_its_own_table_falls_back_to_a_row_per_expert(family):
     mp.validate_metal_routed_stack(stack, bank)
 
 
+def test_a_routed_stack_whose_projections_differ_in_family_is_refused():
+    """``w13`` and ``w2`` are groups of one expert stack, so they share its family (``FUSED_MODULE_FIELDS``)."""
+    gate_up, _ = fx.routed_experts("TESSERA_E4M3_K1", n_experts=2)
+    down, _ = fx.routed_experts("TESSERA_BF16_K1", n_experts=2)
+    blobs = [{**g, "down_proj": d["down_proj"]} for g, d in zip(gate_up, down)]
+    with pytest.raises(GrammarError, match="down TESSERA_BF16_K1: a routed stack's projections share one family"):
+        mp.prepare_metal_routed(blobs, mp.MetalTableBank())
+
+
 @pytest.fixture(scope="module")
 def routed():
     family = "TESSERA_BF16_K1"

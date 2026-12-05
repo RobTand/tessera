@@ -402,6 +402,9 @@ def validate_metal_routed_stack(stack: MetalRoutedStack, bank: MetalTableBank) -
             if (planes.rows, planes.cols, planes.family) != (first.rows, first.cols, first.family):
                 raise GrammarError(f"{name}.experts[{e}]: rows/cols/family differ from expert 0")
     gate, up, down = (p.experts[0] for p in stack.projections)
+    if len({gate.family, up.family, down.family}) != 1:
+        raise GrammarError(f"gate {gate.family}, up {up.family}, down {down.family}: a routed stack's "
+                           "projections share one family (routed_fused.fused_routed_window_supported)")
     if (gate.rows, gate.cols) != (up.rows, up.cols) or (down.cols, down.rows) != (gate.rows, gate.cols):
         raise GrammarError(
             f"gate {gate.rows}x{gate.cols}, up {up.rows}x{up.cols}, down {down.rows}x{down.cols}: "
