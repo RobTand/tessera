@@ -914,7 +914,9 @@ The routed operator is `tessera::stock_nvfp4_routed_moe_t2`.
 Its decoder is `stock_nvfp4_multi_term_t2`. It uses two `e2m1_group16_ue4m3_dynamic_t2` terms.
 Stock NVFP4 T2 uses the same validated runtime mask as WINDOW T2 when `VLLM_MOE_SKIP_PADDING` is enabled.
 The forward uses the router's weights and indices on the current stream.
-The stock NVFP4 T2 adapter and all native `tessera_activation_v1` two-term routes share the inspected IMG-N `ShortConv.forward_cuda` guard.
+The stock NVFP4 T2 adapter and all native `tessera_activation_v1` two-term routes share the `ShortConv.forward_cuda` guard.
+Tied-vocabulary projections also install it for `e4m3_per_row_unfloored` and `e4m3_per_row_unfloored_t2`.
+CUDA IMG-N and the pinned gfx1201 ROCm serve image contain the same inspected `short_conv.py` (SHA-256 `228494efab185ee17374f762874f4c8b9a26aac9decfa8c906ce38446e0de51a`).
 During profiling, the guard copies returned states into the caller's output. During serving, ShortConv writes that output directly.
 
 An observer can enable per-layer counters before capture. The reducer reports calls and token counts.

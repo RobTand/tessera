@@ -20,6 +20,7 @@ from tessera.native_window_moe import WindowUnitAxis
 from tessera.serving import nvfp4_moe_route as route
 from tessera.serving.scheme import validate_tessera_moe_scheme
 
+from _short_conv import assert_profile_output, short_conv
 from window_lut_reference import prepare_reference, window_blob
 
 from serving_nvfp4_moe_route_support import _classes, _layer, _load_wires, _stack, EXPERTS, HIDDEN, INTER, PARTS, SHARDS
@@ -275,6 +276,26 @@ def test_plan_rate_guard_keeps_down_rate_independent():
     assert e2m1_expert_rate_reason([[896, 896, 512], [896, 896, 512]]) is None
     assert "one tile stride" in e2m1_expert_rate_reason([[896, 768, 512], [896, 768, 512]])
     assert "one schedule per stack" in e2m1_expert_rate_reason([[896, 896, 512], [896, 896, 896]])
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_load_short_conv(stack, runtime, monkeypatch, short_conv, two_term):
+    from tessera.metadata import NVFP4_T2
+    from tessera.routed_fused_e2m1 import FusedRoutedE2M1MoE
+    from tessera.serving import native_ops
+
+    monkeypatch.setattr(native_ops, "require_window_nvfp4_t2_device", lambda *_: None)
+    monkeypatch.setattr(FusedRoutedE2M1MoE, "from_bundles",
+                        lambda *a, **kw: types.SimpleNamespace(launch_pair=("symbol", "decoder")))
+    wires, scheme, _ = stack
+    layer = _layer()
+    method = _build(dict(scheme, activation_contract=NVFP4_T2) if two_term else scheme, layer)
+    _load(method, layer, wires)
+    if not two_term:
+        layer.w13_input_global_scale.data.fill_(1)
+        layer.w2_input_global_scale.data.fill_(1)
+    method.process_weights_after_loading(layer)
+    assert_profile_output(short_conv, two_term)
 
 
 def test_t2_routed_admission(stack, runtime):
