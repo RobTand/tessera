@@ -204,6 +204,43 @@ def test_part_refuses_changed_plan_metadata(tmp_path, merge, field, value, seale
     assert not out.exists()
 
 
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.mark.parametrize("explicit, field, value", [
+    pytest.param(True, "plan_sha256", False, id="explicit-false-digest"),
+    pytest.param(True, "plan_sha256", None, id="explicit-null-digest"),
+    pytest.param(False, "plan_schema", "tessera.serving_plan.v1", id="no-plan-schema"),
+    pytest.param(False, "plan_sha256", "0" * 64, id="no-plan-digest"),
+])
+def test_part_refuses_invalid_plan_provenance(tmp_path, merge, explicit, field, value):
+    source, paths = _fixture(tmp_path)
+
+    def legacy(manifest):
+        options = manifest["export_partition"]["identity"]["options"]
+        if not explicit:
+            options["plan"] = None
+            if field == "plan_sha256":
+                manifest["plan_schema"] = options["plan_schema"] = None
+
+    def tamper(manifest):
+        manifest[field] = value
+        if field == "plan_sha256":
+            manifest["export_partition"]["identity"]["options"][field] = value
+
+    for path in paths:
+        _change(path, legacy)
+        parts.validate_serving_part(path, source)
+    parts.merge_serving_parts(paths, tmp_path / "control", source)
+    for path in paths:
+        _change(path, tamper)
+    out = tmp_path / "rejected"
+    with pytest.raises(ValueError, match=field):
+        if merge:
+            parts.merge_serving_parts(paths, out, source)
+        else:
+            parts.validate_serving_part(paths[0], source)
+    assert not out.exists()
+
+
 def test_merge_refuses_legacy_parts_with_different_plan_schemas(tmp_path):
     source, paths = _fixture(tmp_path)
     schema = "tessera.serving_plan.v1"
