@@ -7041,7 +7041,8 @@ minimal final state and traceback -- with no host synchronization.
   kernel takes more.
 - `tcq_viterbi_general_kernel` takes every other shape in one launch of one
   256-thread CTA per column: arity 1 and 2, span 1 to 3, power-of-two `S` in
-  `[4, 256]`, `P` up to 256 and any `J`. It folds the four super-labels
+  `[4, 256]`, power-of-two `P` in `[1, 256]`, and `J` in `[1, INT_MAX // 2]`.
+  It folds the four super-labels
   across lanes `0..3` via warp shuffle into a 4-float shared buffer with a
   second barrier, so all 12 specializations compile with zero register
   spills. Its branch bits, points and fold labels use dynamic shared memory
@@ -7053,14 +7054,44 @@ torch's sum as before. The contract is unchanged: the anchors, body field and
 `sse` float of `_TCQPlan.run`, against the reference and the Triton path
 (`tests/test_tcq_viterbi_cuda.py`, which counts the extension's calls so a
 failed build cannot pass through Triton, takes the hot shape across each
-branch-bit regime edge, and pins `0` FFMA, `LDL` and `STL` for all three
-kernels in `cuobjdump --dump-sass`). The Triton path answers when
-`nvcc`/`ninja` is absent, the build fails, the shape is outside the kernel's
-range, or a Triton knob (`TESSERA_TCQ_FUSED_SUPERS`, `_TILE`, `_UNROLL`) or a
-spy on `_CACHE["k"]` is set. `tcq_fused._tables` builds its tables outside
-inference mode and bound-checks the predecessor and subset tables the kernels
-use as shared-memory indices. `tcq_fused` stays outside `tessera.serving`'s
-import closure, so this extension has no `runtime_contract.json` entry.
+branch-bit regime edge, and pins `0` FFMA, `LDL` and `STL` across all 17
+compiled CUDA entry functions in `cuobjdump --dump-sass`). The Triton path
+answers when `nvcc`/`ninja` is absent, the build fails, the shape is outside
+the Python gate's range (`span <= 3`, `S` in `[4, 256]`,
+power-of-two `P` in `[1, 256]`), or a Triton knob (`TESSERA_TCQ_FUSED_SUPERS`,
+`_TILE`, `_UNROLL`) or a spy on `_CACHE["k"]` is set. `tcq_fused._tables` builds and bound-checks its tables on
+CPU outside inference mode before uploading to CUDA; `prepare_tcq_tables`
+refuses stream capture and performs D2H validation copies on first prepare. On
+builds supporting `torch.cuda.Event(external=True)`, `_tables` records an
+external readiness event on the producer stream so cross-stream eager and
+captured consumers order after the upload without a host sync; on builds where
+`Event(external=True)` raises `TypeError` (verified by simulating that
+`TypeError` under `torch 2.11.0+cu130`), `_tables` synchronizes the one-time
+upload at creation outside capture, cross-stream capture fails closed on any
+still-pending non-external upload, and one eager call outside capture completes
+the recovery. Primary CUDA C++ graph captures retain native table allocations
+for the `cudaGraph_t` lifetime via `cudaGraphRetainUserObject` and a lock-free
+retired stack auto-drained on non-capturing launches (eager launches call
+`recordStream`); captured Triton fallback graphs retain only the compact table
+tensors and readiness event `(dsub, anchor, prev, subset, ready)` for the
+process lifetime in `_CAPTURED_TRITON_REFS` keyed by `id(tabs.dsub)` (leaving
+`cuda_tables` collectible so eviction + recapture cannot collide or drop an
+earlier graph's tables). `tcq_fused` stays outside `tessera.serving`'s import
+closure, so this extension has no `runtime_contract.json` entry. On GB10
+(`sm_121a`, `961b91505`, `sparky`, `waitstatus=0`, `payload-exit=0`,
+`cleanup=absent`; Flux `ƒ6WzrzhdKE7`: Commit 1 `459a81df7` standalone `207/207`
+`--strict-cuda` `verified`, all 5 pre-fix REDs + 9 mutations RED including
+legacy-recovery sync and auto-drain, raw `nvcc -Xptxas=-v -Wall -Wextra`
+`COMPILER_WARNING_COUNT=0` and `17/17` kernels `0` stack / `0` spills / `0`
+`FFMA`/`LDL`/`STL`; Flux `ƒ6X5PKueaW3`: Commit 2 `961b91505` `486/486`
+`--strict-cuda -n 4 --dist worksteal` `verified` with `463` CUDA-allocating and
+`0` skips; BuildBuddy CPU 7/7 `1f94a766` / `41f6704f`), interleaved ABBA against
+`28a591b43` (`ƒ6X46QEfm9Z`, `ALL_SHA256_EXACT=True`) improves `E2M1x2_896`
+`moe_down B=16` `518.93 → 449.29 ms` (`1.155×`, `vc: 105.79 → 40.86 ms`,
+`2.59×`, `10.65 → 9.35 J`, `1.14× work/J`), `moe_down B=32` `939.74 → 878.27 ms`
+(`1.070×`, `vc: 118.69 → 51.81 ms`, `2.29×`, `20.52 → 19.12 J`, `1.07× work/J`),
+and `moe_up B=16` `389.01 → 315.30 ms` (`1.234×`, `vc: 106.59 → 33.45 ms`,
+`3.19×`, `7.89 → 6.54 J`, `1.21× work/J`).
 
 **The fused window body is an NVPTX path, and a ROCm build takes the
 reference (2026-09-13, #472).** `window_viterbi._build`'s `_mul` is
