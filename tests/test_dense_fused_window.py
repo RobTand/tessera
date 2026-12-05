@@ -674,6 +674,24 @@ def test_the_launch_shape_selects_the_split_model_and_the_setting_only_the_e4m3_
             rf.dense_module_launch_enabled()
 
 
+@pytest.mark.parametrize("bad", ["2", "yes", ""])
+def test_dense_op_refuses_bad_module_launch_on_value_family(bad, monkeypatch):
+    """Value-family dense launches must still fail closed on a malformed TESSERA_DENSE_MODULE_LAUNCH."""
+    from tessera.serving import native_window
+
+    monkeypatch.setenv(rf.ENV_DENSE_MODULE, bad)
+    called = []
+    monkeypatch.setattr(rf, "dense_forward", lambda *a, **kw: called.append(a))
+    empty = torch.empty(0)
+    with pytest.raises(GrammarError, match="TESSERA_DENSE_MODULE_LAUNCH"):
+        native_window._run_dense(
+            torch.zeros(1, 128, dtype=torch.bfloat16), None,
+            [empty], [torch.zeros(1, dtype=torch.int16)], [empty], [False],
+            [empty], [empty], [empty], [128], [1], [1], 128, False, two_term=False,
+        )
+    assert called == []
+
+
 def test_the_k_split_model_is_the_makespan_model():
     """Pure arithmetic: the integer minimiser, smaller ``S`` on a tie, of
     ``ceil(S items0 / sms) sms (item ceil(nk / S) / nk + c) + [S > 1] 2 S M N 4``
