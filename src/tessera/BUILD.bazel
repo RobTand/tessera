@@ -373,6 +373,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":errors",
         ":rdna_regdirect_launch",
         ":regdirect_launch",
     ],
