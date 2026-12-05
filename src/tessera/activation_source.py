@@ -236,8 +236,7 @@ def _check_refit_objective(obj: str) -> None:
 def _diagonal_refit_metric(H, objective):
     h = H.diagonal()
     mean = h.mean()
-    # Use uniform weights when the capture supplies no diagonal weight.
-    nonzero = mean != 0
+    nonzero = torch.count_nonzero(H) != 0
     normalized = torch.where(nonzero, h, 1.0) / torch.where(nonzero, mean, 1.0)
     return normalized.pow(float(objective.removeprefix("h^")))
 

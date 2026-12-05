@@ -5180,18 +5180,20 @@ canonical capture manifest and census, full-census counts, per-unit tensor
 commitments and each priced row's existing v1 capture seal. The aggregate seal
 uses the unchanged `tessera.hessian_capture.v1` grammar. Metadata intake verifies
 commitments; it does not claim unconsumed H payloads have been verified.
-Unbound, every H lookup, including cached-wire input identity, verifies the
-bounded original file and actual H bytes through a held descriptor before
-returning a detached H. The reader retains metadata and descriptors, never H/X
-tensors.
+Each unbound tensor lookup verifies the bounded source file and the Hessian
+bytes through a held descriptor, then returns a detached H. In the default
+`committed` mode for cached-wire input identity, the reader reads and digests
+one witness unit and checks its identity against the commitment. It then uses
+the stored commitments for the remaining units. An unbound reader retains
+metadata and descriptors.
 
 The reference and the census record non-negative integer counts. At zero count,
 the census and source file must record a finite `max_abs` equal to zero. The
 source file must hold contiguous float32 tensors of shapes `[0, columns]` for
 inputs and `[columns, columns]` for the Hessian. Each Hessian element must be
 `+0.0` exactly. LDLQ regularizes the all-zero Hessian to
-`(1 + sigma_reg) * I`. The diagonal-power refit uses uniform weights when the
-diagonal mean is zero.
+`(1 + sigma_reg) * I`. The diagonal-power refit uses uniform weights for an
+all-zero Hessian.
 
 Re-stamped 2026-09-26 for disjoint reference composition (tessera#625).
 `ReferenceHessianCollection` opens and holds each existing reference owner,

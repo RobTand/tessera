@@ -68,6 +68,15 @@ def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
         assert torch.equal(kwargs['refit_metric_trailing'], torch.ones(4))
 
 
+def test_diagonal_refit_preserves_subnormal_hessian():
+    H = torch.diag(torch.tensor([2**-149, 0.0, 0.0, 0.0], dtype=torch.float32))
+    provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64, fit_tokens=8)
+    source = ActivationSource({'a': H}, provenance, ldlq_sigma=None)
+    metric = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)['refit_metric']
+    expected = torch.tensor([float('inf'), float('nan'), float('nan'), float('nan')])
+    torch.testing.assert_close(metric, expected, rtol=0, atol=0, equal_nan=True)
+
+
 @pytest.mark.parametrize('resident', [False, True], ids=['streaming', 'resident'])
 @pytest.mark.parametrize('edit,match', [
     pytest.param({'count': -1}, 'counts/roster', id='negative-count'),
