@@ -7232,7 +7232,7 @@ the mean SM clock falls from about 2 400 to 2 260 MHz
 bytes against the serial control's.
 
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
-shipping `L = 14` window rungs (`R in {3, 4, 5}` at arity 1 and `R = 7` at
+shipping `L = 14` window rungs (`R in 2..8` at arity 1 and `R in 3..8` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
 holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
 which both the CUDA kernel and any reference/Triton fallback derive their
@@ -7245,8 +7245,8 @@ first-minimal argmin reduction, winning cost writeout, and in-CTA traceback
 inside one CTA per column group while reading and bounds-checking
 `(goff, loff, m)` from `plan.ctl` (trapping fail-closed on out-of-range
 descriptors) so persistent CUDA graph capture and replay stay identical.
-`R in {3, 4}` nibble-pack 4-bit backpointers (halving traceback VRAM and DRAM
-writes). Arity 1 selects one launch specialization per `(R, BC)` (`A1Spec` in
+Every rate with `2^R <= 16` nibble-packs 4-bit backpointers at both arities
+(halving traceback VRAM and DRAM writes). Arity 1 at `R in 2..5` selects one launch specialization per `(R, BC)` (`A1Spec` in
 `window_viterbi.cu`), overlays the final-step reduction scratch on the class
 minima so static shared memory is exactly `BUFS * BC * LOW * 4` bytes, and
 hoists the uniform per-CTA exact-BF16 check outside the unrolled fan loop
@@ -7273,7 +7273,7 @@ tessera#2472), `E4M3_896` B=16 drops `1416 → 1312 ms` (`1.079×`),
 `1216 → 1155 ms` (`1.053×`), and `BF16_1024` B=16 drops `1558 → 1499 ms`
 (`1.039×`), with a `+1.9%` (`2427 → 2474 ms`) side-stream SMEM co-residency
 trade only on `E4M3_896` B=32 (`width = 512` mixed `R = 3 + R = 4`).
-`R = 7` stages the
+Arity 2 stages the
 16 KiB `uint8` code table and 2 KiB `float2` 256-entry grid vectors in shared
 memory. Joined passes (`encode._Pass.same_pass_as`) require identical
 `window_table_key` provenance before sharing a batch. Because `tessera.serving`
@@ -7285,6 +7285,35 @@ states and SSE when `nvcc`/`ninja` is absent, if JIT compilation fails, or for
 any other `(L, R, arity)` shape or explicit Triton measurement knob
 (`TESSERA_WINDOW_BEST_TILE`, `TESSERA_WINDOW_SCAN_UNROLL`); the CUDA test suite
 inspects `_cuda_ext_status` directly and fails loudly on `build_failed`.
+
+**The whole L = 14 ladder in CUDA C++ (2026-12-05, PR 4B).** Qwen4 Stage 1
+(`wire-shard`) encodes `E2M1_K2` at `R in {4, 5, 6, 8}` and `E4M3_K1` / `BF16_K1`
+at `R in {2, 6, 7, 8}`. Those rates used the Triton `_run_best` kernel. On GB10
+the `R = 4` `E2M1x2_512` MoE down shape spent `740 ms` of its `892 ms` encode
+there (`/mnt/shared/flux-jobs/tessera-2472-w5-profile-20261205`).
+`viterbi_fan_kernel` (`FanSpec`, `FanOf`) replaces the arity-2 `R = 7` kernel.
+It covers arity 2 at `R in 3..8` and arity 1 at `R in 6..8`. A thread owns `K`
+classes of `BC` columns and one of `BF` fan partitions. `THREADS` (256 at
+`BC = 4`, else 512) sets the split: `K = LOW / THREADS` when `LOW >= THREADS`,
+else `BF = THREADS / LOW` and `K = 1`. Partition minima combine in ascending
+order with a strict `<`, so the first minimal predecessor wins. Class minima
+are double-buffered only when `BF = 1` and both buffers fit. A `static_assert`
+holds static shared memory at or below 48 KiB per spec, with no dynamic shared
+memory. Arity 1 at `R = 2` is a new `A1Spec` of the unchanged
+`viterbi_a1_kernel` (1024 threads, `K = 4`, FP32 `__ldg`, 32 KiB).
+`_select_cuda_kind` routes `a1` at `R in 2..8` and `a2_u8` at `R in 3..8`
+(`_CUDA_RATES`), and `_cuda_bc` caps `BC` at 2 for `R <= 3`. On CPU,
+`tests/test_window_viterbi_cuda.py` reads the `(kind, rate, bc)` arms from
+`window_viterbi.cu` and requires routing and `_cuda_bc` to reach exactly those
+arms. Receipt: the x86 compile gate, Flux `ƒ6baAQbz8ym` on `dl380g10` (nvcc
+13.0.88, the JIT's flags plus `-Wall -Wextra`, `sm_121a` and `sm_121`), against
+base `1223fc248` (`ƒ6bPs3NUNfh`). It compiled 72 kernels, each with `0` stack,
+`0` spill bytes, `0` LDL, `0` STL and `0` FFMA, and `0` new warnings. The 16
+arity-1 `R in 3..5` kernels compile to SASS byte-identical to base. One x86
+nvcc pass took `79 s` to `137 s` per arch (base `61 s`), and the first encode
+on a box pays the GB10 equivalent as JIT time. **Not measured yet:** GB10 bit-exact parity, CUDA-graph replay and ABBA
+timing. The job in `/mnt/shared/flux-jobs/tessera-w5-pr4b-ready/` waits for a
+GB10 window. No speedup is claimed until it runs.
 
 **Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
 `tcq_fused.viterbi_columns_fused` now JIT-builds
