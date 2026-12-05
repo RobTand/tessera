@@ -822,7 +822,6 @@ def _validate_world_size_receipt(receipt: Any, where: str, platforms: Mapping[st
     serves = receipt["serves"]
     if not isinstance(serves, list) or not serves:
         raise ValueError(f"{where}.serves must be a non-empty list of serve records")
-    traces_seen: set = set()
     for j, serve in enumerate(serves):
         at = f"{where}.serves[{j}]"
         _require_keys(serve, at, required={"role", "image", "tessera_tree", "hosts", "flags",
@@ -851,11 +850,11 @@ def _validate_world_size_receipt(receipt: Any, where: str, platforms: Mapping[st
             raise ValueError(
                 f"{at}.route_traces must name one route trace per rank, {world} of them, "
                 f"got {traces!r}")
+        traces_seen: set = set()
         for k, trace in enumerate(traces):
             _require_data_path(trace, f"{at}.route_traces[{k}]")
             if trace in traces_seen:
-                raise ValueError(f"{at}.route_traces[{k}] {trace!r} is named twice; each rank of "
-                                 "each serve writes its own trace")
+                raise ValueError(f"{at}.route_traces[{k}] repeats {trace!r} in this serve")
             traces_seen.add(trace)
     executed = _require_distinct_strings(receipt["executed_units"], f"{where}.executed_units")
     undeclared = sorted(set(executed) - declared_units)
