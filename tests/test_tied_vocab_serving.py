@@ -515,6 +515,10 @@ def test_cuda_tied_vocab_plan_enforces_plugin_min_capability(tmp_path):
             with pytest.raises(ValueError, match="sm_89"):
                 embedding_export.plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CUDA_CONFIG, choice, 1,
                                                 platform=platform)
+    for bad in ("sm_\uff18\uff19", "sm_abc", "sm_"):
+        with pytest.raises(ValueError, match="platform token"):
+            embedding_export.plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CUDA_CONFIG, CHOICES[0], 1,
+                                            platform=bad)
 
 
 def test_fused_vocabulary_apply_normalizes_noncontiguous_and_negative_activations(monkeypatch):
@@ -559,4 +563,7 @@ def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path
     swap_cfg = json.loads((swapped / "config.json").read_text())
     scheme = swap_cfg["quantization_config"]["config_groups"]["tessera_model_embed_tokens"]["scheme"]
     assert scheme["native_library"] == "e4m3mma"
-
+    bad_manifest = dict(manifest, target_platform="sm_\uff18\uff19")
+    (out / "tessera_serving_manifest.json").write_text(json.dumps(bad_manifest))
+    with pytest.raises(ValueError, match="platform token"):
+        swap_vocab(out, src / "model.safetensors", tmp_path / "swapped_bad", CHOICES[1], device="cpu")

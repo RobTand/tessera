@@ -387,6 +387,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":alphabet",
+        ":arithmetic_models",
         ":e2m1_scales",
         ":e4m3_operands",
         ":embedding_layout",
