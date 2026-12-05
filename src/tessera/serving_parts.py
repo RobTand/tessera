@@ -869,7 +869,10 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
     from safetensors import SafetensorError, safe_open
 
     from .errors import TesseraError
-    from .serving.scheme import parse_compact_blob_for_scheme, require_head_admission, require_head_source_shape
+    from .kernel_roster import require_gemv_window_bits
+    from .serving.scheme import (TESSERA_NVFP4, parse_compact_blob_for_scheme, require_head_admission,
+                                 require_head_source_shape)
+    from .shard_geometry import require_compact_cut, require_no_post_decode_transforms
     key = f"{target}.wire_bytes"
     try:
         with safe_open(str(shard), framework="pt") as handle:
@@ -906,7 +909,7 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
     options = identity["options"]
     plane = meta.manifest.scale_plane.kind
     window_bits = meta.manifest.window_bits
-    require_head_admission(
+    local_rows = require_head_admission(
         {**scheme, "rows": meta.rows, "columns": meta.columns, "source_rows": roles[0]["source_rows"],
          "padding_rows": roles[0]["padding_rows"],
          "activation_contract": module_activation_contract(scheme["family"], scheme, target)},
@@ -919,6 +922,17 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
                     "release_overrides": meta.release_positions, "diagonals": meta.has_diagonals,
                     "start_state": meta.shard_state is not None},
     )
+    try:
+        memo = {}
+        for start in range(0, meta.rows, local_rows):
+            require_compact_cut(wire, rows=(start, start + local_rows), memo=memo)
+        if scheme["family"] == TESSERA_NVFP4:
+            require_no_post_decode_transforms(release_positions=meta.release_positions,
+                                             diagonals=meta.has_diagonals, rotation=meta.rotation)
+        else:
+            require_gemv_window_bits(window_bits)
+    except TesseraError as exc:
+        raise ValueError(f"{key}: {exc}") from exc
 
 
 def _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, hash_file, *, qconfig):
