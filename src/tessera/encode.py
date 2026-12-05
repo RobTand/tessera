@@ -106,7 +106,8 @@ def _anchor_block_table(forest: AnchorForest, device):
     ...)`` per call, which is a Python tuple-of-tuples walked on the host and
     copied over the bus -- once per LDLQ column block per refit pass.
     """
-    return torch.tensor(forest.blocks, device=device, dtype=torch.long)
+    with torch.inference_mode(False), torch.no_grad():
+        return torch.tensor(forest.blocks, device=device, dtype=torch.long)
 
 
 #: Whether the TCQ Viterbi's step loop is replayed as a CUDA graph, on every
@@ -249,24 +250,33 @@ class _TCQPlan:
         self.graph = None
 
     def bind(self, targets, weights):
-        """Point the plan at this call's targets, copying only if it owns them."""
-        if self.targets is None:
-            source_t, source_w = targets, weights
-        else:
-            self.targets.copy_(targets)
-            source_t = self.targets
-            if weights is None:
-                source_w = None
-            else:
-                self.weights.copy_(weights)
-                source_w = self.weights
-        # [steps, arity, cols]: a tuple is ``arity`` CONSECUTIVE ROWS of one
-        # column, because the trellis runs down columns and the k positions of
-        # a code have to share one branch decision.
-        self.tuples = source_t.reshape(self.steps, self.arity, self.cols)
-        self.wrows = (None if source_w is None
-                      else source_w.reshape(self.steps, self.arity, self.cols))
+        """Point the plan at this call's targets, copying only if it owns them.
 
+        Staging runs under ``no_grad()`` with detached inputs so grad-bearing
+        callers never attach autograd history to cached buffers or trip
+        ``torch.min(..., out=...)`` during eager execution or capture.
+        """
+        with torch.no_grad():
+            t = targets.detach()
+            w = None if weights is None else weights.detach()
+            if self.targets is None:
+                source_t, source_w = t, w
+            else:
+                self.targets.copy_(t)
+                source_t = self.targets
+                if w is None:
+                    source_w = None
+                else:
+                    self.weights.copy_(w)
+                    source_w = self.weights
+            # [steps, arity, cols]: a tuple is ``arity`` CONSECUTIVE ROWS of one
+            # column, because the trellis runs down columns and the k positions of
+            # a code have to share one branch decision.
+            self.tuples = source_t.reshape(self.steps, self.arity, self.cols)
+            self.wrows = (None if source_w is None
+                          else source_w.reshape(self.steps, self.arity, self.cols))
+
+    @torch.no_grad()
     def run(self):
         """The exact Viterbi, writing into this plan's tensors."""
         cols, arity, span = self.cols, self.arity, self.span

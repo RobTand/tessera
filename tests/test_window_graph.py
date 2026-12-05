@@ -366,34 +366,167 @@ def test_a_call_that_discards_the_cost_returns_the_same_states_and_no_float():
     assert none is None
 
 
-def test_persistent_plan_survives_inference_mode_transition():
-    """A cached plan allocated inside ``torch.inference_mode()`` must remain
-    reusable outside it, and vice versa (#2509)."""
+def test_persistent_plan_survives_inference_mode_transition(monkeypatch):
+    """A cached plan and shared window table caches populated inside
+    ``torch.inference_mode()`` must remain reusable outside it (and vice versa),
+    and grad-bearing inputs must not attach autograd history to cached buffers (#2509)."""
+    from tessera.alphabet import E4M3_GRID
+    from tessera.encode import (
+        _window_points_cached,
+        _window_points_cpu,
+        _window_table_and_reach_cached,
+        _window_table_cpu,
+    )
+
+    monkeypatch.delenv("TESSERA_WINDOW_GRAPH", raising=False)
     first, vectors, weights = _case(12, 4, 1, 64, 32, True, seed=91)
     second, _, weights2 = _case(12, 4, 1, 64, 32, True, seed=92)
     want_first = viterbi_window(first, vectors, 12, 4, weights=weights, impl="reference")
     want_second = viterbi_window(second, vectors, 12, 4, weights=weights2, impl="reference")
 
-    # Direction 1: populate persistent cache inside inference_mode, then hit outside it.
+    # Direction 1: populate shared CPU table caches and persistent plan cold inside inference_mode.
     window_plan_cache_clear()
+    _window_points_cached.cache_clear()
+    _window_table_and_reach_cached.cache_clear()
     with torch.inference_mode():
+        _ = _window_points_cpu(E4M3_GRID, 6, None, 0, 16)
+        _ = _window_table_cpu(E4M3_GRID, 6, None, 0, 16)
         inf_first = first.clone()
         inf_weights = weights.clone()
         inf_vectors = vectors.clone()
         for _ in range(2):
             got = viterbi_window(inf_first, inf_vectors, 12, 4, weights=inf_weights, impl="fused")
             assert torch.equal(got[0], want_first[0]) and got[1] == want_first[1]
+    assert not _window_points_cpu(E4M3_GRID, 6, None, 0, 16).is_inference()
+    assert not _window_table_cpu(E4M3_GRID, 6, None, 0, 16).is_inference()
     assert len(_window_maps()[0]) == 1
+    plan = next(iter(_window_maps()[0].values()))
+    assert plan.graph is not None and not plan.tuples.is_inference()
     got = viterbi_window(second, vectors, 12, 4, weights=weights2, impl="fused")
     assert torch.equal(got[0], want_second[0]) and got[1] == want_second[1]
+    assert next(iter(_window_maps()[0].values())) is plan
 
-    # Direction 2: populate persistent cache outside inference_mode, then hit inside it.
+    # Grad-bearing inputs on both cache miss and cache hit must not attach grad_fn.
+    grad_t = second.clone().requires_grad_(True)
+    grad_w = weights2.clone().requires_grad_(True)
+    grad_v = vectors.clone().requires_grad_(True)
+    got = viterbi_window(grad_t, grad_v, 12, 4, weights=grad_w, impl="fused")
+    assert torch.equal(got[0], want_second[0]) and got[1] == want_second[1]
+    assert plan.tuples.grad_fn is None and plan.wrows.grad_fn is None and plan.table.grad_fn is None
+
+    # Direction 2: populate persistent cache outside inference_mode (grad-bearing on both
+    # the temporary miss and the first persistent bind/capture), then hit inside inference_mode.
     window_plan_cache_clear()
     for _ in range(2):
-        got = viterbi_window(first, vectors, 12, 4, weights=weights, impl="fused")
+        src = first.clone().requires_grad_(True)
+        got = viterbi_window(src, vectors.clone().requires_grad_(True), 12, 4,
+                             weights=weights.clone().requires_grad_(True), impl="fused")
         assert torch.equal(got[0], want_first[0]) and got[1] == want_first[1]
     assert len(_window_maps()[0]) == 1
+    plan2 = next(iter(_window_maps()[0].values()))
+    assert (plan2.graph is not None and plan2.tuples.grad_fn is None
+            and plan2.wrows.grad_fn is None and plan2.table.grad_fn is None)
     with torch.inference_mode():
         got = viterbi_window(second.clone(), vectors.clone(), 12, 4, weights=weights2.clone(), impl="fused")
         assert torch.equal(got[0], want_second[0]) and got[1] == want_second[1]
+    assert next(iter(_window_maps()[0].values())) is plan2
+    window_plan_cache_clear()
+
+
+def test_persistent_native_a1_and_r7_plans_survive_inference_mode_and_grad(monkeypatch):
+    """Persistent native CUDA ``a1`` (L=14, R=4) and ``r7_u8`` (L=14, R=7, arity=2)
+    plans allocated inside ``torch.inference_mode()`` stay reusable outside it
+    and detach grad-bearing staging (#2509)."""
+    from tessera.window_viterbi import (
+        IndexedWindowTable,
+        _BEST_TILE_ENV,
+        _SCAN_UNROLL_ENV,
+        _WindowPlan,
+        _cuda_ext_status,
+    )
+
+    monkeypatch.delenv(_BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(_SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.delenv("TESSERA_WINDOW_GRAPH", raising=False)
+    ext_loaded = _cuda_ext_status(torch.device("cuda"))[0] == "loaded"
+
+    # Native a1 path (L=14, R=4, arity=1).
+    a1_t1, a1_vec, a1_w1 = _case(14, 4, 1, 16, 16, True, seed=95)
+    a1_t2, _, a1_w2 = _case(14, 4, 1, 16, 16, True, seed=96)
+    a1_want1 = viterbi_window(a1_t1, a1_vec, 14, 4, weights=a1_w1, impl="reference")
+    a1_want2 = viterbi_window(a1_t2, a1_vec, 14, 4, weights=a1_w2, impl="reference")
+
+    window_plan_cache_clear()
+    with torch.inference_mode():
+        for _ in range(2):
+            got = viterbi_window(a1_t1.clone(), a1_vec.clone(), 14, 4, weights=a1_w1.clone(), impl="fused")
+            assert torch.equal(got[0], a1_want1[0]) and got[1] == a1_want1[1]
+    assert len(_window_maps()[0]) == 1
+    plan_a1 = next(iter(_window_maps()[0].values()))
+    if ext_loaded:
+        assert plan_a1.cuda_kind == "a1"
+    assert plan_a1.graph is not None and not plan_a1.tuples.is_inference() and not plan_a1.table.is_inference()
+    got = viterbi_window(
+        a1_t2.clone().requires_grad_(True), a1_vec.clone().requires_grad_(True),
+        14, 4, weights=a1_w2.clone().requires_grad_(True), impl="fused",
+    )
+    assert torch.equal(got[0], a1_want2[0]) and got[1] == a1_want2[1]
+    assert next(iter(_window_maps()[0].values())) is plan_a1
+    assert plan_a1.tuples.grad_fn is None and plan_a1.wrows.grad_fn is None and plan_a1.table.grad_fn is None
+
+    # Native r7_u8 path (L=14, R=7, arity=2, IndexedWindowTable).
+    g = torch.Generator().manual_seed(97)
+    first = torch.randn(32, 16, generator=g).cuda()
+    second = torch.randn(32, 16, generator=g).cuda()
+    weights1 = (torch.rand(32, 16, generator=g) + 0.5).cuda()
+    weights2 = (torch.rand(32, 16, generator=g) + 0.5).cuda()
+    wcodes = torch.randint(0, 256, (1 << 14,), generator=g, dtype=torch.uint8).cuda()
+    gvecs = torch.randn(256, 2, generator=g).cuda()
+    table = IndexedWindowTable.from_codes(wcodes, gvecs)
+    want1 = viterbi_window(first, table, 14, 7, weights=weights1, impl="reference")
+    want2 = viterbi_window(second, table, 14, 7, weights=weights2, impl="reference")
+
+    window_plan_cache_clear()
+    with torch.inference_mode():
+        inf_table = IndexedWindowTable.from_codes(wcodes.clone(), gvecs.clone())
+        for _ in range(2):
+            got = viterbi_window(first.clone(), inf_table, 14, 7, weights=weights1.clone(), impl="fused")
+            assert torch.equal(got[0], want1[0]) and got[1] == want1[1]
+    assert len(_window_maps()[0]) == 1
+    plan = next(iter(_window_maps()[0].values()))
+    if ext_loaded:
+        assert plan.cuda_kind == "r7_u8"
+    assert plan.graph is not None and not plan.tuples.is_inference()
+    if plan.cuda_kind == "r7_u8":
+        assert not plan.wcodes.is_inference() and not plan.gvecs.is_inference()
+    got = viterbi_window(
+        second.clone().requires_grad_(True), table,
+        14, 7, weights=weights2.clone().requires_grad_(True), impl="fused",
+    )
+    assert torch.equal(got[0], want2[0]) and got[1] == want2[1]
+    assert next(iter(_window_maps()[0].values())) is plan
+    assert plan.tuples.grad_fn is None and plan.wrows.grad_fn is None
+    if plan.cuda_kind == "r7_u8":
+        # Exercise bind()'s own grad detach directly on a borrowing plan
+        # (owns_input=False) with aligned contiguous CUDA FP32 inputs so
+        # omitting .detach() would leave requires_grad=True on staged tensors.
+        grad_gvecs = gvecs.clone().requires_grad_(True)
+        assert (
+            grad_gvecs.is_cuda
+            and grad_gvecs.dtype == torch.float32
+            and grad_gvecs.is_contiguous()
+            and grad_gvecs.data_ptr() % 8 == 0
+        )
+        borrow = _WindowPlan(
+            device=first.device, rows=32, cols=16, arity=2, size=1 << 14,
+            rate=7, chunk=512, has_weights=True, owns_input=False,
+            cuda_kind="r7_u8", gvec_rows=256,
+        )
+        borrow.bind(
+            second.clone().requires_grad_(True), None, weights2.clone().requires_grad_(True),
+            window_codes=wcodes, grid_vectors=grad_gvecs,
+        )
+        assert not borrow.gvecs.requires_grad and borrow.gvecs.grad_fn is None
+        assert not borrow.tuples.requires_grad and borrow.tuples.grad_fn is None
+        assert not borrow.wrows.requires_grad and borrow.wrows.grad_fn is None
     window_plan_cache_clear()

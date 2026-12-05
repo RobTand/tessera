@@ -1092,38 +1092,45 @@ class _WindowPlan:
         the way ``.float()`` does, and an fp32 source is moved unchanged.  So
         both spellings hand the kernels the identical bits, which is what lets
         ``tests/test_window_graph`` demand byte equality rather than a
-        tolerance.
+        tolerance.  Staging runs under ``no_grad()`` with detached sources so
+        grad-bearing callers never attach autograd history to cached buffers.
         """
         steps, arity, cols = self.steps, self.arity, self.cols
-        if self.owns_input:
-            self.tuples.copy_(targets.reshape(steps, arity, cols))
-            if self.wrows is not None:
-                self.wrows.copy_(weights.reshape(steps, arity, cols))
-            if self.cuda_kind == "r7_u8":
-                self.wcodes.copy_(window_codes)
-                self.gvecs.copy_(grid_vectors)
+        with torch.no_grad():
+            t = targets.detach()
+            v = None if vectors is None else vectors.detach()
+            w = None if weights is None else weights.detach()
+            wc = None if window_codes is None else window_codes.detach()
+            gv = None if grid_vectors is None else grid_vectors.detach()
+            if self.owns_input:
+                self.tuples.copy_(t.reshape(steps, arity, cols))
+                if self.wrows is not None:
+                    self.wrows.copy_(w.reshape(steps, arity, cols))
+                if self.cuda_kind == "r7_u8":
+                    self.wcodes.copy_(wc)
+                    self.gvecs.copy_(gv)
+                else:
+                    self.table.copy_(v)
             else:
-                self.table.copy_(vectors)
-        else:
-            self.tuples = targets.float().reshape(steps, arity, cols).contiguous().resolve_neg()
-            self.wrows = (None if weights is None else
-                          weights.float().reshape(steps, arity, cols).contiguous().resolve_neg())
-            if self.cuda_kind == "r7_u8":
-                wcodes = window_codes.to(device=self.device, dtype=torch.uint8).contiguous()
-                if wcodes.data_ptr() % 4 != 0:
-                    wcodes = wcodes.clone()
-                gvecs = grid_vectors.float().to(self.device).contiguous().resolve_neg()
-                if gvecs.data_ptr() % 8 != 0:
-                    gvecs = gvecs.clone()
-                self.wcodes = wcodes
-                self.gvecs = gvecs
-                self.table = None
-            else:
-                tbl = vectors.float().to(self.device).contiguous().resolve_neg()
-                if self.cuda_kind == "a1" and tbl.data_ptr() % 16 != 0:
-                    tbl = tbl.clone()
-                self.table = tbl
-                self.wcodes = self.gvecs = None
+                self.tuples = t.float().reshape(steps, arity, cols).contiguous().resolve_neg()
+                self.wrows = (None if w is None else
+                              w.float().reshape(steps, arity, cols).contiguous().resolve_neg())
+                if self.cuda_kind == "r7_u8":
+                    wcodes = wc.to(device=self.device, dtype=torch.uint8).contiguous()
+                    if wcodes.data_ptr() % 4 != 0:
+                        wcodes = wcodes.clone()
+                    gvecs = gv.float().to(self.device).contiguous().resolve_neg()
+                    if gvecs.data_ptr() % 8 != 0:
+                        gvecs = gvecs.clone()
+                    self.wcodes = wcodes
+                    self.gvecs = gvecs
+                    self.table = None
+                else:
+                    tbl = v.float().to(self.device).contiguous().resolve_neg()
+                    if self.cuda_kind == "a1" and tbl.data_ptr() % 16 != 0:
+                        tbl = tbl.clone()
+                    self.table = tbl
+                    self.wcodes = self.gvecs = None
 
     def one_batch(self):
         """Carry class minima through every step in one launch. Write full state costs once at the end."""

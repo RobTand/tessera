@@ -28799,6 +28799,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:_encode_tables",
         "//src/tessera:alphabet",
         "//src/tessera:encode",
         "//src/tessera:errors",
