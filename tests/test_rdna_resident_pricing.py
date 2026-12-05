@@ -195,7 +195,7 @@ def _assert_served_equals_priced(device: torch.device, platform: str, *, warm=No
             owner = rd_a4.prepare_rdna_a4_moe_from_units(
                 g, u, d, device=device, gs13=1.25, gs2=0.75, warm=warm,
             )
-            expected_stack = 0
+            expected_stack = 4 * experts
         else:
             g = [_channel_unit(64, 64, family=family, rates=rates_gu[e], seed=30 + e, device=device) for e in range(experts)]
             u = [_channel_unit(64, 64, family=family, rates=rates_gu[e], seed=40 + e, device=device) for e in range(experts)]

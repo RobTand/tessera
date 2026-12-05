@@ -427,6 +427,119 @@ def test_moe_route_t2_stack_admits_fractional_strata_and_refuses_split_slots():
         moe_route._require_rdna_routed_t2_stack(48, 64, classes, 1)
 
 
+def test_nvfp4_intake_resolves_each_storage_experts_own_rungs(monkeypatch):
+    from tessera.serving import nvfp4_moe_route
+
+    facts = dict(family="TESSERA_NVFP4", grid="E2M1x2", body="WINDOW", plane="lut16", wire_stride=8)
+    groups = {
+        "w13": {**facts, "columns": 128, "roles": [["gate_proj", 64], ["up_proj", 64]],
+                "role_q256": [1024, 1024], "expert_role_q256": [[640, 640], [896, 896]]},
+        "w2": {**facts, "columns": 64, "roles": [["down_proj", 128]], "role_q256": [1024],
+               "expert_role_q256": [[1024], [768]]},
+    }
+    monkeypatch.setattr(nvfp4_moe_route, "_packed_group_shard_plan", lambda *a: None)
+    intake = nvfp4_moe_route._ExpertIntake({"groups": groups}, "m.experts", 0, 1)
+    seen = []
+
+    def parse(blob, role, target, **kw):
+        seen.append(role["q256"])
+        raise GrammarError("stop")
+
+    monkeypatch.setattr("tessera.serving.scheme.parse_compact_tessera_expert_blob", parse)
+    for expert in (0, 1):
+        for group, index in (("w13", 0), ("w13", 1), ("w2", 0)):
+            with pytest.raises(GrammarError, match="stop"):
+                intake.take(group, index, expert, b"", "cpu")
+    assert seen == [640, 640, 1024, 896, 896, 768]
+
+
+def lut_unit(rows, rates, *, seed):
+    """A compact E2M1x2 LUT unit (rows are weight rows; codes cover row pairs) and its codes."""
+    from tessera.compact_prep import WindowLutUnit
+    from tessera.lane_planes import pack_scale_nibbles
+    from window_pack_reference import pack_bitstream
+
+    gen = torch.Generator().manual_seed(seed)
+    cols = len(rates)
+    codes = torch.stack([torch.randint(0, 1 << r, (rows // 2,), generator=gen, dtype=torch.int32)
+                         for r in rates], 1)
+    scale_plane = pack_scale_nibbles(torch.randint(0, 16, (rows, cols // 16), generator=gen), rows, cols)
+    unit = WindowLutUnit(
+        rep=pack_bitstream(codes, tuple(rates)), codes=torch.randint(0, 256, (1 << 14,), generator=gen,
+                                                                       dtype=torch.uint8),
+        scale_plane=scale_plane.contiguous(), scale_lut=torch.randint(0x20, 0x48, (16,), generator=gen,
+                                                                      dtype=torch.uint8),
+        global_scale=0.5, window_bits=14, rows=rows, cols=cols, arity=2, half=16,
+        initial_state=torch.zeros(cols, dtype=torch.int32), row_offset=0)
+    return unit, codes
+
+
+def test_nvfp4_strata_load_through_flat_bundles_to_the_rdna_owner(cpu_rdna):
+    """Two E2M1 strata: the intake's declared sizes fit the real units, and the RDNA owner holds the price."""
+    from types import SimpleNamespace
+
+    from tessera.kernel_window_gemv import unpack_tile_words
+    from tessera.native_window_moe import PackedWindowMoeBundles, WindowUnitAxis
+    from tessera.resident_pricing import rdna_routed_stack_resident_bytes
+    from tessera.serving import rdna_a4_dispatch, rdna_target
+    from tessera.serving.moe_route import _mixed_axis_word_runs
+    from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
+
+    hidden, inter, experts = 128, 64, 3
+    # Storage order: stratum 0 (expert 0) at 640/1024, stratum 1 (experts 1, 2) at 896/768.
+    q13, q2 = [[640, 640], [896, 896], [896, 896]], [[1024], [768], [768]]
+    facts = dict(grid="E2M1x2", body="WINDOW", plane="lut16", family="TESSERA_NVFP4", wire_stride=8)
+    declared = {"groups": {
+        "w13": {**facts, "columns": hidden, "roles": [["gate_proj", inter], ["up_proj", inter]],
+                "expert_role_q256": q13},
+        "w2": {**facts, "columns": inter, "roles": [["down_proj", hidden]], "expert_role_q256": q2}}}
+    sizes = _mixed_axis_word_runs(declared, {"w13": SimpleNamespace(axis=None), "w2": SimpleNamespace(axis=None)})
+    units, truth = {"gate_proj": [], "up_proj": [], "down_proj": []}, {}
+    for e in range(experts):
+        for part, rows, cols, q in (("gate_proj", inter, hidden, q13[e][0]), ("up_proj", inter, hidden, q13[e][1]),
+                                    ("down_proj", hidden, inter, q2[e][0])):
+            unit, codes = lut_unit(rows, schedule(2 * q, cols), seed=100 * e + len(part))
+            units[part].append(unit)
+            truth[part, e] = codes
+    axes = {"w13": WindowUnitAxis(experts, ("gate_proj", "up_proj"), family="e2m1", word_runs=sizes["w13"]),
+            "w2": WindowUnitAxis(experts, ("down_proj",), family="e2m1", word_runs=sizes["w2"])}
+    for part, group in (("gate_proj", "w13"), ("up_proj", "w13"), ("down_proj", "w2")):
+        for e, unit in enumerate(units[part]):
+            axes[group].put(part, e, unit)
+    soa = {group: axis.finish() for group, axis in axes.items()}
+
+    def wrap(slot):
+        return prepare_grouped_window_gemm_from_soa(
+            words_all=slot["words"], table_all=slot["table"], codes_all=slot["codes"], native_all=slot["native"],
+            scale_all=slot["scale"], runs_all=slot["runs"], init_all=slot["init"], has_init=slot["has_init"],
+            word_off=slot["word_off"], tile_words=slot["tile_words"], total_words=slot["total_words"],
+            run_off=slot["run_off"], perm_all=slot["perm"], rows=slot["rows"], cols=slot["cols"],
+            experts=experts, window_bits=slot["window_bits"], family="e2m1",
+            scale_plane_all=slot["scale_plane"], scale_lut_all=slot["scale_lut"], global_all=slot["global_scale"],
+            word_layout=str(slot.get("word_layout", "legacy")))
+
+    classes = [{"start": 0, "end": 1, "q256": {"w13": [640, 640], "w2": [1024]}},
+               {"start": 1, "end": 3, "q256": {"w13": [896, 896], "w2": [768]}}]
+    bundles = PackedWindowMoeBundles(gate=wrap(soa["w13"]["gate_proj"]), up=wrap(soa["w13"]["up_proj"]),
+                                     down=wrap(soa["w2"]["down_proj"]), family="e2m1", expert_classes=classes)
+    for part, bundle in (("gate_proj", bundles.gate), ("down_proj", bundles.down)):
+        for e, unit in enumerate(rdna_target.units_from_grouped_bundle(bundle, "strata")):
+            assert unit.rep.rates == units[part][e].rep.rates, (part, e)
+            assert torch.equal(unpack_tile_words(unit.rep).long(), truth[part, e].long()), (part, e)
+    # The CUDA E2M1 lane reads one run table per stack, so it refuses these strata by name.
+    from tessera.routed_fused import _run_stack_reason
+    for name, bundle in (("gate", bundles.gate), ("up", bundles.up), ("down", bundles.down)):
+        assert isinstance(_run_stack_reason(name, bundle, experts), str), name
+    owner = rdna_a4_dispatch.prepare_rdna_a4_moe_from_packed(bundles, gs13=1.25, gs2=0.75, warm=cpu_rdna)
+    layouts = [{"expert": e, "group": group, "projection": part, "rows": unit.rows, "cols": unit.cols,
+                "rates": unit.rep.rates, "window_bits": 14}
+               for part, group in (("gate_proj", "w13"), ("up_proj", "w13"), ("down_proj", "w2"))
+               for e, unit in enumerate(units[part])]
+    units_bytes, stack_bytes = rdna_routed_stack_resident_bytes("TESSERA_NVFP4", experts, layouts, backend="gfx1201")
+    assert units_bytes == owner.resident_bytes()
+    assert stack_bytes == 4 * experts
+
+
 # ---------------------------------------------------------------------------
 # Host-compiled helpers: wide bit extraction and Qwen4 E=256, top_k=8 routing
 # ---------------------------------------------------------------------------

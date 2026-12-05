@@ -150,8 +150,8 @@ def rdna_routed_stack_resident_bytes(
 
     ``units_bytes`` matches ``ResidentRdnaWindowMoE.resident_bytes()`` (or
     ``ResidentRdnaA4MoE.resident_bytes()``) across the packed ``w13`` and ``w2``
-    stacks. ``stack_bytes`` counts ``moe_route._expert_inverse`` (``4 * experts``)
-    for ``TESSERA_BF16``/``TESSERA_FP8`` and ``0`` for ``TESSERA_NVFP4``.
+    stacks. ``stack_bytes`` counts the int32 expert inverse every RDNA routed route holds
+    (``4 * experts``): ``moe_route._expert_inverse`` and ``layer.tessera_expert_inverse``.
     """
     require_rdna_pricing_backend(backend)
     if family not in _WINDOW_FAMILIES:
@@ -235,7 +235,7 @@ def rdna_routed_stack_resident_bytes(
             window_bits=NATIVE_WINDOW_BITS, experts=experts, backend=backend,
         )
 
-    stack_bytes = 0 if family == "TESSERA_NVFP4" else 4 * experts
+    stack_bytes = 4 * experts
     return units_bytes, stack_bytes
 
 

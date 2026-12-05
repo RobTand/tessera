@@ -978,7 +978,7 @@ def test_route_level_rdna_moe_intake_refusals_and_dispatch_wiring(monkeypatch):
     monkeypatch.setattr(nvfp4_moe_route, "_bind_module_prefix", lambda *a, **k: None)
     monkeypatch.setattr(nvfp4_moe_route, "validate_moe_wire_lengths", lambda *a, **k: None)
     monkeypatch.setattr(nvfp4_moe_route, "_window_bundles",
-                        lambda *a, **k: SimpleNamespace(device=cuda_dev, family="e2m1"))
+                        lambda *a, **k: SimpleNamespace(device=torch.device("cpu"), family="e2m1"))
     monkeypatch.setattr(nvfp4_moe_route, "_static_input_global", lambda scales, dev: float(scales.reshape(-1)[0]))
     sentinel_a4 = SimpleNamespace(launch_pair=("tessera::rdna_regdirect_routed_e2m1", "native_rdna_regdirect_routed_e2m1"))
     seen_a4 = []
@@ -1005,6 +1005,7 @@ def test_route_level_rdna_moe_intake_refusals_and_dispatch_wiring(monkeypatch):
     a4_method._decode_device = lambda: cuda_dev
     a4_method.process_weights_after_loading(a4_layer)
     assert a4_layer.tessera_routed_fused is sentinel_a4
+    assert a4_layer.tessera_expert_inverse.tolist() == [0]
     assert len(seen_a4) == 1 and seen_a4[0][1]["gs13"] == 1.25 and seen_a4[0][1]["gs2"] == 0.75
 
     # Two-term W4A4 routed experts must fail closed on RDNA.
@@ -1393,7 +1394,7 @@ def _check_monolithic_policy(monkeypatch, layer, model, owner, method, router):
 
 @pytest.fixture(params=[
     ("value", False, [0, 1, 2]), ("e4m3", False, [2, 0, 1]),
-    ("e4m3", True, [1, 2, 0]), ("e2m1", False, [0, 1, 2]),
+    ("e4m3", True, [1, 2, 0]), ("e2m1", False, [1, 2, 0]),
 ])
 def routing_method(request, monkeypatch):
     family, two_term, permutation = request.param
@@ -1519,8 +1520,7 @@ def test_monolithic_method_routes_live_logits(monkeypatch, routing_method):
     ids = torch.repeat_interleave(torch.arange(3), planes[0].diff().long())[order].reshape(-1, 2)
     weights = planes[2][order].reshape(-1, 2)
     modular = method.apply(layer, x, weights, ids, None, None)
-    if not a4:
-        monkeypatch.setattr(route, "storage_expert_ids", lambda *a: pytest.fail("extra remap"))
+    monkeypatch.setattr(route, "storage_expert_ids", lambda *a: pytest.fail("extra remap"))
     from torch.utils._python_dispatch import TorchDispatchMode
 
     invoked = []

@@ -27,6 +27,7 @@ from .padding_mask import local_routed_inputs, require_routing_shape
 from .rdna_routing import RdnaRoutingMethod, routing_model_config
 from .short_conv_profile import install_short_conv_profile_output
 from ..errors import GrammarError
+from ..expert_classes import inverse_expert_ids, storage_expert_ids
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .scheme import MODE_RESIDENT, MODES
 from .residency import layer_resident_tensors
@@ -50,7 +51,7 @@ __all__ = [
 ACTIVATION_CONTRACT = ROUTES[TESSERA_NVFP4]["activation_contract"]
 
 # The owner declares its actual bundles, descriptors, ratios and static scales.
-RESIDENT_ATTRIBUTES = ("tessera_routed_fused",)
+RESIDENT_ATTRIBUTES = ("tessera_routed_fused", "tessera_expert_inverse")
 GEMM_SYMBOL = ROUTED_FUSED_WINDOW_E2M1_SYMBOL
 #: The contract's payload family for this route's wires -- the name the
 #: platform gate and the census expectation are keyed by (#457).
@@ -93,6 +94,7 @@ class _ExpertIntake:
 
     def __init__(self, declared, target, tp_rank, tp_size):
         self.target = target
+        self.groups = declared["groups"]
         self.plans = {g: _packed_group_shard_plan(declared, g, target, tp_rank, tp_size)
                       for g in MOE_GROUPS}
         self.roles = {g: expert_role_declarations(declared["groups"][g]) for g in MOE_GROUPS}
@@ -103,7 +105,8 @@ class _ExpertIntake:
         from ..compact_prep import prepare_window_lut_compact
         from .scheme import parse_compact_tessera_expert_blob
 
-        declared_role = self.roles[group][index]
+        # An expert stratum carries its own rungs (expert_role_q256); resolve this storage expert's.
+        declared_role = expert_role_declarations(self.groups[group], expert=expert)[index]
         validated = parse_compact_tessera_expert_blob(
             blob, declared_role, f"{self.target} {group} expert {expert}",
             device=device, memo=self._memo)
@@ -133,8 +136,9 @@ class _ExpertIntake:
 def _window_bundles(axes, experts, expert_classes):
     """Wrap finished e2m1 SoA tensors by reference, never choose an adapter.
 
-    ``expert_classes`` is the scheme's declared class table. An E2M1 stack
-    has one class: its validator refuses experts with different run tables.
+    ``expert_classes`` is the scheme's declared class table. Expert strata
+    differ in run tables; their sizes are the axes' declared ``word_runs``.
+    The CUDA E2M1 lane serves one class, the RDNA owner every class.
     """
     from ..native_window_moe import PackedWindowMoeBundles
     from ..window_gemm_grouped import prepare_grouped_window_gemm_from_soa
@@ -245,6 +249,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             self._tiles = None
             self._w13_len = self._w2_len = None
             self._input_global = None
+            # Router ids equal storage ids until finalisation reads expert_ids.
+            self._identity_inverse = True
 
         @property
         def supports_eplb(self) -> bool:
@@ -332,11 +338,14 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             self._w2_len = layer.tessera_w2_wire_len
             self._intake = _ExpertIntake(declared, prefix, self._tp_rank, self._tp_size)
             from ..native_window_moe import WindowUnitAxis
+            from .moe_route import _mixed_axis_word_runs
 
+            # Expert strata hold different rungs, so each expert's words and runs are declared sizes.
+            word_runs = _mixed_axis_word_runs(declared, self._intake.plans) or {}
             self._axes = {
                 group_name: WindowUnitAxis(
                     experts, [role["roles"][0][0] for role in self._intake.roles[group_name]],
-                    family="e2m1")
+                    family="e2m1", word_runs=word_runs.get(group_name))
                 for group_name in MOE_GROUPS
             }
             layer.tessera_mode = mode
@@ -488,11 +497,15 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
             from . import rdna_a4_dispatch as rd_a4
             from . import rdna_target as rd_target
 
+            inverse = inverse_expert_ids(declared["expert_ids"])
+            self._identity_inverse = inverse == list(range(len(inverse)))
             if rd_target.is_rdna_device(bundles.device):
                 if two_term:
                     raise ValueError(
                         f"tessera target {prefix!r}: two-term W4A4 routed experts are not supported on RDNA"
                     )
+                # Router ids are global; the stack is storage-ordered by expert stratum.
+                layer.tessera_expert_inverse = torch.tensor(inverse, dtype=torch.int32, device=bundles.device)
 
                 def _warm_rdna_a4(dev):
                     from .. import rdna_quant, rdna_regdirect_a4
@@ -506,6 +519,10 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     context=prefix, warm=_warm_rdna_a4,
                 )
             else:
+                if not self._identity_inverse:
+                    raise ValueError(
+                        f"tessera target {prefix!r}: the CUDA E2M1 lane serves one expert class in global "
+                        "expert order; this stack's expert_ids permute its storage")
                 layer.tessera_routed_fused = FusedRoutedE2M1MoE.from_bundles(
                     bundles.gate, bundles.up, bundles.down, gs13=globals_.get("w13"), gs2=globals_.get("w2"),
                     two_term_act=two_term)
@@ -566,6 +583,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     f"[tokens, {hidden}], got {tuple(x.shape)}")
             require_routing_shape(self.moe, x, topk_ids, topk_weights)
             x, topk_ids, topk_weights = local_routed_inputs(self.moe, x, topk_ids, topk_weights)
+            if x.shape[0] and not self._identity_inverse:
+                topk_ids = storage_expert_ids(layer.tessera_expert_inverse, topk_ids)
             out = layer.tessera_routed_fused(
                 x, topk_ids, topk_weights,
                 apply_router_weight_on_input=bool(getattr(layer, "apply_router_weight_on_input", False)),
@@ -577,7 +596,9 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
         def apply_monolithic(self, layer, x, router_logits, input_ids=None):
             options = self._require_routing(layer)
             owner = layer.tessera_routed_fused
-            out = owner.apply_monolithic(x, router_logits, swiglu_limit=getattr(layer, "swiglu_limit", None), **options)
+            inverse = None if self._identity_inverse else layer.tessera_expert_inverse
+            out = owner.apply_monolithic(x, router_logits, swiglu_limit=getattr(layer, "swiglu_limit", None),
+                                         expert_inverse=inverse, **options)
             if x.shape[0]:
                 self._record(layer, x)
             return out

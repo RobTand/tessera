@@ -162,13 +162,13 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
                 activation_contract=NVFP4_T2, backend=platform,
             )
 
-        # Priced bytes match exact RDNA stack bytes + moe_route inverse (0 for NVFP4),
+        # Priced bytes match exact RDNA stack bytes + the int32 expert inverse every RDNA route holds,
         # accepting every portable native_library value without rejecting NVIDIA tokens.
         for family, contract, libs, exp_stack in (
             ("TESSERA_BF16", BF16_ACTIVATION_CONTRACT, ("value", None), 4 * 2),
             ("TESSERA_FP8", "fp8_per_token_dynamic", ("e4m3mma", "e4m3", None), 4 * 2),
             ("TESSERA_FP8", FP8_T2, ("tessera_regdirect_routed", "e4m3mma", None), 4 * 2),
-            ("TESSERA_NVFP4", "e2m1_group16_ue4m3_static", (None,), 0),
+            ("TESSERA_NVFP4", "e2m1_group16_ue4m3_static", (None,), 4 * 2),
         ):
             want_units = (
                 rdna_regdirect_stack_bytes(family, 64, [rates, rates], projection_group="gate_up",

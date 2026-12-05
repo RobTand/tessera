@@ -2395,6 +2395,7 @@ ts_py_library(
         ":__init__",
         ":compact_prep",
         ":errors",
+        ":expert_classes",
         ":moe_layout",
         ":native_window_moe",
         ":rdna_quant",
