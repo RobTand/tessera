@@ -12950,3 +12950,8 @@ A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 Both equal `decode.reconstruct_unit` bit for bit (`tests/test_metal_reference.py`), `-0.0` included, over the three served families, mixed rates, row and column cuts with a non-zero incoming state, and more than one tile.
 `dense_a16_reference`, `routed_swiglu_a16_reference` and `higham_gemv_bound` give the `W_tessera A16` product in float64 and its error bound.
 Planes and oracle are screens of the weight values. They say nothing about served KL or about Metal execution.
+
+`metal_pull.pull` links one Hugging Face revision, pinned to its 40-hex commit SHA, into a directory of symlinks to the shared blob cache. It selects no tier: a custom budget is prismaquant's `CheckpointCatalog.select` (prismaquant#5869).
+It refuses, before any link, a fetched path that is not a regular file, a file whose size differs from the revision's listing, an index shard that the revision does not hold or that is not a local filename, and a non-empty output directory holding a different pull.
+The manifest's `optional_heads` declares the heads. A requested head that is absent is refused. Any declared head that was not requested is skipped by the caller's `head_of(tensor)` rule, shard by shard on an indexed revision, so requested heads and mixed shards are kept; without an index and `head_of`, the pull is refused. The linked index and manifest remain unchanged and still name any skipped shards, so readers take `skipped_files` from the pull receipt.
+It imports no `torch`, `numpy`, `mlx` or `huggingface_hub`; only the CLI `main` imports `huggingface_hub`, and the receipt records the requested ref and its SHA.

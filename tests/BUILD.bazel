@@ -3223,6 +3223,7 @@ ts_py_library(
         "test_merged_linear_partitions.py",
         "test_metadata.py",
         "test_metal_planes.py",
+        "test_metal_pull.py",
         "test_metal_reference.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
@@ -11796,6 +11797,7 @@ ts_py_library(
         "//src/tessera:manifest.py",
         "//src/tessera:metadata.py",
         "//src/tessera:metal_planes.py",
+        "//src/tessera:metal_pull.py",
         "//src/tessera:metal_reference.py",
         "//src/tessera:moe_activation.py",
         "//src/tessera:moe_execution.py",
@@ -12275,6 +12277,7 @@ ts_py_library(
         "test_merged_linear_partitions.py",
         "test_metadata.py",
         "test_metal_planes.py",
+        "test_metal_pull.py",
         "test_metal_reference.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
@@ -14935,6 +14938,40 @@ ts_py_library(
         "//src/tessera:serving/contract",
         "//src/tessera:unit_codec",
         ":_metal_fixtures",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_pull",
+    path = "tests/test_metal_pull.py",
+    library = ":test_metal_pull_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_pull.bytes",
+    path = "tests/test_metal_pull.py",
+    library = ":test_metal_pull_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_pull_lib",
+    srcs = [
+        "test_metal_pull.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:checkpoint_files",
+        "//src/tessera:metal_pull",
     ],
 )
 
