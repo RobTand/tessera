@@ -1185,7 +1185,7 @@ def test_held_code_tables_serve_the_bits_of_distinct_tables(layout, rows, monkey
     ids, rw = _routing(61)
     x = _x(ids.size(0), H, "random", 62)
     first = (held(x, ids, rw), held.gate_up(x, ids, rw))
-    monkeypatch.setattr(fe, "shared_tables", lambda tables: tuple(t.clone() for t in tables))
+    monkeypatch.setattr(fe, "shared_tables", lambda tables, experts: tuple(t.expand(experts, -1).clone() for t in tables))
     distinct = fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=1.0, gs2=1.0)
     assert all(b.codes_all.shape[0] == E for b in (distinct.gate, distinct.up, distinct.down))
     for got, want in zip(first, (distinct(x, ids, rw), distinct.gate_up(x, ids, rw))):

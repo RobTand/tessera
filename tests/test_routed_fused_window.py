@@ -1271,7 +1271,7 @@ def test_shared_tables_serve_the_bits_of_distinct_tables(family, q256, layout, r
     if layout != "natural":
         assert (fused.table_gate is fused.table_up) == (layout in ("shared", "gate_up"))
         assert (fused.table_down is fused.table_gate) == (layout != "gate_up")
-    monkeypatch.setattr(rf, "shared_tables", lambda tables: tuple(t.clone() for t in tables))
+    monkeypatch.setattr(rf, "shared_tables", lambda tables, experts: tuple(t.expand(experts, -1).clone() for t in tables))
     distinct = _fused(bundles)
     assert all(int(t.shape[0]) == EXPERTS for t in (distinct.table_gate, distinct.table_up, distinct.table_down))
     assert distinct.table_gate.data_ptr() != distinct.table_up.data_ptr()

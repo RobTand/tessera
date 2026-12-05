@@ -790,20 +790,25 @@ def routed_table_plan(keys) -> "tuple[tuple[int, int], ...]":
     return tuple((len(rows), held.index(rows)) for rows in held)
 
 
-def shared_tables(tables) -> "tuple[torch.Tensor, ...]":
-    """Hold each composed ``[E, 2^L]`` table once (tessera#2560).
+def shared_tables(tables, experts: int) -> "tuple[torch.Tensor, ...]":
+    """Hold each ``[1 or E, 2^L]`` table of an ``experts``-deep stack once (tessera#2560).
 
-    The rows are compared bit for bit on the device (integer views, so +0 and
-    -0 differ) and held by :func:`routed_table_plan`, the rule the
-    exporter prices: a projection whose experts read one row keeps a ``[1,
-    2^L]`` copy, and a projection whose table equals an earlier one's returns
-    that same tensor, which the kernel reads as one shared-memory table.
+    A ``[1, 2^L]`` table is every expert's row.  The rows are compared bit
+    for bit on the device (integer views, so +0 and -0 differ) and held by
+    :func:`routed_table_plan`, the rule the exporter prices: a projection
+    whose experts read one row keeps a ``[1, 2^L]`` table, and a projection
+    whose table equals an earlier one's returns that same tensor, which the
+    kernel reads as one shared-memory table.  Any other row count is refused.
     """
-    experts = int(tables[0].shape[0])
-    _, inverse = torch.unique(torch.cat(tables), dim=0, return_inverse=True)
+    for index, table in enumerate(tables):
+        if table.dim() != 2 or int(table.shape[0]) not in (1, experts):
+            raise GrammarError(f"routed table {index} is {list(table.shape)}; the stack of {experts} "
+                               f"experts takes [1 or {experts}, {TABLE_ENTRIES}]")
+    _, inverse = torch.unique(torch.cat([t.expand(experts, -1) for t in tables]), dim=0, return_inverse=True)
     held = []
     for table, (rows, owner) in zip(tables, routed_table_plan(inverse.view(len(tables), experts).tolist())):
-        held.append(held[owner] if owner < len(held) else table if rows == experts else table[:1].clone())
+        held.append(held[owner] if owner < len(held) else
+                    table if rows == int(table.shape[0]) else table[:1].clone())
     return tuple(held)
 
 
@@ -1343,7 +1348,7 @@ class FusedRoutedWindowMoE:
             views.append((desc, g, u, d))
         # Build at load. There is no compact substitute or late-forward build.
         module = _ext(library)
-        tables = shared_tables([compose_table(b, library) for b in (gate, up, down)])
+        tables = shared_tables([compose_table(b, library) for b in (gate, up, down)], int(down.experts))
         classes = []
         for desc, g, u, d in views:
             start, end = desc["start"], desc["end"]

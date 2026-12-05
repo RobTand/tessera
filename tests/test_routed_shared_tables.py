@@ -268,3 +268,50 @@ def test_a_library_built_before_the_shared_table_layout_is_refused_at_load(monke
         fe._check_library(SimpleNamespace(SHARED_TABLE_LAYOUT=0), 0)
     with pytest.raises(GrammarError, match="was built with BM=None"):
         fe._check_library(SimpleNamespace(SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT), 0)
+
+
+def _e2m1_bundles(experts=2, rows=512, cols=512, rates=(4,) * 512):
+    """A CPU E2M1 stack through the loader's axis (zero weights)."""
+    from tessera.compact_prep import WindowLutUnit
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.serving import nvfp4_moe_route
+    from window_pack_reference import pack_bitstream
+
+    roles = {"w13": ("gate_proj", "up_proj"), "w2": ("down_proj",)}
+    axes = {group: WindowUnitAxis(experts, parts, family="e2m1") for group, parts in roles.items()}
+    for group, parts in roles.items():
+        for part in parts:
+            for expert in range(experts):
+                axes[group].put(part, expert, WindowLutUnit(
+                    rep=pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), rates),
+                    codes=torch.zeros(1 << 14, dtype=torch.uint8),
+                    scale_plane=torch.zeros(rows * cols // 32, dtype=torch.uint8),
+                    scale_lut=torch.zeros(16, dtype=torch.uint8), global_scale=1.0, window_bits=14,
+                    rows=rows, cols=cols, arity=2, half=16,
+                    initial_state=torch.zeros(cols, dtype=torch.int32), row_offset=0))
+    classes = [{"start": 0, "end": experts, "q256": {"w13": [512, 512], "w2": [512]}}]
+    return nvfp4_moe_route._window_bundles(axes, experts, classes)
+
+
+def test_mixed_table_shapes_are_one_contract(monkeypatch):
+    """The E2M1 admission takes each projection's ``[1 or E, 2^L]`` code table
+    on its own, so gate ``[1]``, up ``[E]`` and down ``[1]`` reach the
+    constructor; the held-table rule reads the same contract (a ``[1]`` table
+    is every expert's row) and refuses any other row count by name."""
+    import dataclasses
+
+    from tessera.errors import GrammarError
+
+    monkeypatch.setattr(fe, "fused_routed_e2m1_supported", lambda *_args: None)
+    monkeypatch.setattr(fe, "_ext", lambda: None)
+    bundles = _e2m1_bundles()
+    row = torch.arange(1 << 14, dtype=torch.int32).to(torch.uint8)
+    gate, up, down = (dataclasses.replace(b, codes_all=c) for b, c in zip(
+        (bundles.gate, bundles.up, bundles.down), (row[None].clone(), torch.stack([row, row.flip(0)]),
+                                                   row[None].clone())))
+    owner = fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=1.0, gs2=1.0)
+    assert [int(b.codes_all.shape[0]) for b in (owner.gate, owner.up, owner.down)] == [1, 2, 1]
+    assert owner.down.codes_all is owner.gate.codes_all
+    assert torch.equal(owner.up.codes_all, up.codes_all)
+    with pytest.raises(GrammarError, match=r"routed table 1 is \[3, 16384\]; the stack of 2 experts"):
+        rf.shared_tables([gate.codes_all, torch.zeros(3, 1 << 14, dtype=torch.uint8), down.codes_all], 2)

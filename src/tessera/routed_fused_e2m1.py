@@ -408,7 +408,7 @@ class FusedRoutedE2M1MoE:
         # Hold equal code tables once (tessera#2560): the kernel reads a
         # [1, 16384] table once per CTA and one table for gate and up.
         gate, up, down = (dataclasses.replace(b, codes_all=c) for b, c in zip(
-            (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)])))
+            (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)], int(down.experts))))
         device = down.device
         if two_term_act:
             for field, value in (("gs13", gs13), ("gs2", gs2)):

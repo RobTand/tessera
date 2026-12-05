@@ -22200,14 +22200,17 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
         "//src/tessera:errors",
         "//src/tessera:native_window_moe",
         "//src/tessera:resident_pricing",
         "//src/tessera:routed_fused",
         "//src/tessera:routed_fused_e2m1",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/residency",
         ":routed_window_classes_support",
+        ":window_pack_reference",
     ],
 )
 
