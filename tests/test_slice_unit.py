@@ -1229,6 +1229,10 @@ def test_the_reader_refuses_a_released_shard_written_without_its_counts(
     forged = serialize(_replace(manifest, planes=planes), art.plane_region)
     with pytest.raises(GrammarError, match="per-superblock counts"):
         _cpu_parse(forged)
+    from tessera.unit_codec import parse_unit_metadata
+
+    with pytest.raises(GrammarError, match="per-superblock counts"):
+        parse_unit_metadata(forged)
 
 
 def test_the_reslice_the_issue_refused_builds(cpu_units):
@@ -1550,6 +1554,10 @@ def test_release_is_refused_at_read_on_a_grid_wider_than_the_plane(body, plane, 
 
     with pytest.raises(GrammarError, match=f"stores {RELEASE_BITS} bits"):
         parse_unit_artifact(blob)
+    from tessera.unit_codec import parse_unit_metadata
+
+    with pytest.raises(GrammarError, match=f"stores {RELEASE_BITS} bits"):
+        parse_unit_metadata(blob)
 
 
 @pytest.mark.parametrize(

@@ -27,6 +27,7 @@ from tessera.serving_parts import (
     merge_serving_parts, sha256_file, source_identity, source_part_identity, validate_serving_part,
     wire_input_scale_key,
 )
+from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
 
 HEAD = "lm_head.weight"
 QWEN4 = "Qwen4MoeForConditionalGeneration"
@@ -1147,17 +1148,10 @@ def test_part_refuses_rotated_head_wire(tmp_path, rotated_head_control, rotated_
     assert not merged.exists()
 
 
-def test_tp1_part_refuses_unsupported_head_window(tmp_path, bf16_head_control):
-    src, control, _ = bf16_head_control
-    part = copytree(control, tmp_path / "part")
+def replace_head_wire(part, blob, plane_bytes, member_bytes):
     target = RUNTIME_HEAD.removesuffix(".weight")
     shard = part / "model.safetensors"
     key = f"{target}.wire_bytes"
-    head = load_file(src / shard.name)[HEAD].float()
-    unit, _, _ = export.encode_linear_planes(
-        head, name=HEAD, grid=export.grid_for("BF16"), q256=BF16_CHOICE["q256"],
-        window_bits=13, scale_refit=0)
-    blob = pack_fused([("lm_head", unit.rows, unit.blob)])
     save_file({key: torch.frombuffer(bytearray(blob), dtype=torch.uint8)}, shard)
     config_path = part / "tessera_part_config.json"
     cfg = json.loads(config_path.read_text())
@@ -1168,10 +1162,68 @@ def test_tp1_part_refuses_unsupported_head_window(tmp_path, bf16_head_control):
     manifest = json.loads(manifest_path.read_text())
     assert manifest["requires_lanes"] == []
     module = manifest["modules"][target]
-    module.update(wire_bytes=unit.exact_bytes, container_bytes=len(blob))
+    module.update(wire_bytes=plane_bytes, container_bytes=len(blob))
     role, = module["roles"]
-    role.update(wire_bytes=unit.exact_bytes, blob_bytes=len(unit.blob))
+    role.update(wire_bytes=plane_bytes, blob_bytes=member_bytes)
     manifest["export_partition"]["output_sha256"][shard.name] = sha256_file(shard)
     manifest_path.write_text(json.dumps(manifest))
+    return group["scheme"]
+
+
+def test_tp1_part_refuses_unsupported_head_window(tmp_path, bf16_head_control):
+    src, control, _ = bf16_head_control
+    part = copytree(control, tmp_path / "part")
+    head = load_file(src / "model.safetensors")[HEAD].float()
+    unit, _, _ = export.encode_linear_planes(
+        head, name=HEAD, grid=export.grid_for("BF16"), q256=BF16_CHOICE["q256"],
+        window_bits=13, scale_refit=0)
+    blob = pack_fused([("lm_head", unit.rows, unit.blob)])
+    replace_head_wire(part, blob, unit.exact_bytes, len(unit.blob))
 
     assert_part_refused([part], src, tmp_path / "merged", "window_bits 13: this build instantiates")
+
+
+@pytest.fixture(scope="module")
+def t8_release_part(tmp_path_factory):
+    src = qwen4_source(tmp_path_factory.mktemp("t8-release"), 64, 128)
+    control = head_part(src, CHOICE, "--fit-tp-size", "2")
+    assert merge_control(control, src)["requires_lanes"] == []
+    target = RUNTIME_HEAD.removesuffix(".weight")
+    group, = json.loads((control / "tessera_part_config.json").read_text())[
+        "quantization_config"]["config_groups"].values()
+    assert group["scheme"]["family"] == "TESSERA_FP8"
+    blob = load_file(control / "model.safetensors")[target + ".wire_bytes"].numpy().tobytes()
+    (_, wire), = parse_compact_blob_for_scheme(blob, group["scheme"], target, device="cpu", lm_head=True)
+    for rows in ((0, 32), (32, 64)):
+        assert require_compact_cut(wire, rows=rows) == (rows, (0, 128))
+
+    member, = parse_fused(blob)
+    parsed = parse_unit_artifact(member.blob)
+    parsed.unit.release_index = torch.tensor([0])
+    parsed.unit.release_code = torch.tensor([1])
+    manifest, region, unit = build_unit_artifact(
+        parsed.unit, parsed.manifest.branch.unit_id, parsed.forests,
+        parsed.manifest.branch.root_q256, fixture_id=parsed.manifest.encoder_fixture_id)
+    reason = r"release is not defined over grid E4M3: .*256 codes"
+    with pytest.raises(GrammarError, match=reason):
+        parse_unit_artifact(unit)
+    part = copytree(control, control.parent / "with-release")
+    blob = pack_fused([("lm_head", manifest.geometry.rows, unit)])
+    scheme = replace_head_wire(part, blob, len(region), len(unit))
+    return src, part, target, blob, scheme, reason
+
+
+@pytest.mark.parametrize("entry", ["compact", "validate", "merge"])
+def test_qwen4_t8_tp2_refuses_release(tmp_path, t8_release_part, entry):
+    src, part, target, blob, scheme, reason = t8_release_part
+    if entry == "compact":
+        with pytest.raises(GrammarError, match=reason):
+            parse_compact_blob_for_scheme(blob, scheme, target, device="cpu", lm_head=True)
+        return
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=reason):
+        if entry == "validate":
+            validate_serving_part(part, src, partition=(0, 1))
+        else:
+            merge_serving_parts([part], merged, src)
+    assert not merged.exists()
