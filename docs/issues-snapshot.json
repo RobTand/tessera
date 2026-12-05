@@ -31916,6 +31916,10 @@
    "2451": {
     "state": "OPEN",
     "title": "[P2] routed_fused_window.cu: nvcc #549-D on cm_nxt blocks the zero-warning kernel gate"
+   },
+   "2431": {
+    "state": "OPEN",
+    "title": "[P2] Measure GB10 B1 worker and client decode time for Tessera and EXL3 on matched tokens"
    }
   }
  }

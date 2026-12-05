@@ -174,3 +174,50 @@ The GB10 `sass` phase (the binaries that the Spark built, `cuobjdump` from the s
 The green run is every test file whose graph closure holds a file that the branch changes (`tools/bazel/graph.py` selectors: 370 files), `-n 8`. `build_files --check` and `graph_impact check --base b69f2b270` passed (SCC max 1 → 1).
 
 The CUDA-gated tests that these commits add (`test_route_worklist.py` parity, graph replay and refusals; `test_routed_claim_schedule.py`) have not run. They have no pre-fix failure line from this box. The harness `gputest` (`GPUTEST=kernels`), `kparity` and `sass` phases cover them on GB10.
+
+## 7. Addendum: GB10 results (4-5 December)
+
+Harness: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` (`campaign/LEDGER.tsv` lists every job; `campaign/DECISION-RULE.md` was written before the first timed period). One Spark GPU job at a time through Flux. Timing pairs: the frozen Phase 1 plan, four blocks ABBA, BAAB, ABBA, BAAB, all on `sparklina`, uninstrumented fixed-token periods, `WIDTHS=1,4,8,16,32`. Power is the 30 Hz NVML rail over the decode span; GB10 `gpu_utilization` is not read.
+
+**Correctness, all on GB10 (`--strict-cuda`, 0 skipped, 0 uncollected).**
+
+| Check | Commit | Result |
+|---|---|---|
+| `kernels1` gputest `ƒ6SmfT354zj` | measured winner `4dc606c5b` | 998 passed, 912 allocated on the device |
+| `dense` gputest `ƒ6SoKiCWQVM` | `4dc606c5b` | 354 passed, 335 allocated |
+| kparity `ƒ6Sm3CfDXd1` | `4dc606c5b` | 144 worklist cases equal the torch tables; 36 grid checks equal; 36 routed output hashes equal `b69f2b270`'s |
+| sass `ƒ6SkmkWfejh` vs `ƒ6Ss8FSmuyH` | `4dc606c5b` vs `0ef112511` | 0 stack, local, `LDL`, `STL`; 884 functions; 0 register and 0 opcode-histogram moves |
+| RED `ƒ6RzqkCM8po` | `b69f2b270` + `test_route_worklist.py` | 173 failed, API only: `TypeError: _routing_tables() takes 5 positional arguments but 6 were given` (131), missing `WORKLIST_EXPERTS_MAX` (33), `route_worklist` (8), `claim` (1) |
+| RED `ƒ6S2kGuBaqD` | `fdd0807e8` + the capacity test | 1 failed, behavioral: `RuntimeError: the route worklist serves 1 .. 1228 experts in 49152 bytes of shared memory, not 1229` |
+
+**Measured source and shipped source.** The GB10 jobs above ran `4dc606c5b` (the kept commits on master `ef6a5b644`). The branch is rebased on a later master, whose only change to the routed build is that `routed_fused._cflags` no longer passes `-std=c++17`. The x86 sm_121 compile gate (nvcc 13.0.88, the loaders' own flags) built both trees: `ƒ6WrhttQ3aP` (`4dc606c5b`) and `ƒ6WvRbgBR4s` (the rebased tree). All 884 functions match under normalized names, with 0 register deltas, 0 opcode-histogram moves, 0 stack, spill, `LDL` and `STL`, and no new warning. That is an x86 screen of the routed kernel binary only. The later master also changed host code (`routed_fused.py`, `routed_fused_e2m1.py` and files under `src/tessera/serving/`), and the CPU runs skip the CUDA surface, so the GB10 strict-CUDA, kparity and sass receipts at the rebased tree are still owed.
+
+**Kept: `0ef112511` (route worklist).** Paired ABBA against `b69f2b270`:
+
+| B | tok/s | ITL p50 ms | W | tok/J |
+|---|---|---|---|---|
+| 1 | 66.4 -> 69.4 (+4.5% ± 1.2) | 15.04 -> 14.39 | 31.0 -> 31.8 | 2.142 -> 2.185 (+2.0% ± 0.4) |
+| 4 | 188.3 -> 192.5 (+2.2% ± 0.3) | 21.24 -> 20.78 | 41.5 -> 42.0 | 4.533 -> 4.582 (+1.1% ± 0.4) |
+| 8 | 298.6 -> 304.3 (+1.9% ± 0.1) | 26.81 -> 26.30 | 47.1 -> 47.6 | 6.333 -> 6.397 (+1.0% ± 0.5) |
+| 16 | 485.6 -> 493.3 (+1.6% ± 0.1) | 32.96 -> 32.45 | 50.8 -> 51.1 | 9.564 -> 9.652 (+0.9% ± 0.3) |
+| 32 | 850.9 -> 863.2 (+1.5% ± 0.1) | 37.65 -> 37.10 | 52.4 -> 52.8 | 16.247 -> 16.341 (+0.6% ± 0.4) |
+
+Prefill (single jobs, base repeated): M512 TTFT 73.84 / 73.55 ms (`b69f2b270`, two jobs) -> 72.68 ms; M2048 212.04 / 211.73 -> 209.74 ms. The attest timelines put the gain in routing preparation: 977 -> 497 launches per decode step, the routing-preparation family and its glue 539 -> 61 launches and 0.62 -> 0.16 ms of kernel time per step at B1 (0.84 -> 0.32 ms with the preceding gaps, an upper bound under the profiler); routed projections unchanged.
+
+**Dropped: `0e954f95f` (run claims) and `ba37cb629` (L2 prefetch).** Both are bit-exact. The drop rests on the decision rule's prefill criterion: against a base spread of 0.4%, run claims add 41% (M512) and 73% (M2048) to TTFT and the prefetch alone adds 10% and 6%. Neither has a paired decode ABBA (the planned pairs are in `fixed/chain-dropped/`); the decode columns below are single-slot attest screens, not paired results:
+
+| Commit | routed-proj kernel ms/step B1 / B8 / B32 | decode tok/s B1 / B8 / B32 | prefill TTFT M512 / M2048 ms |
+|---|---|---|---|
+| `0ef112511` | 4.72 / 17.11 / 26.15 | 68.3 / 299.9 / 866.6 | 72.7 / 209.7 |
+| `0e954f95f` (+ run claims) | 5.46 / 24.89 / 38.06 | 65.0 / 233.1 / 655.5 | 102.5 / 363.4 |
+| `35ee7677e` (`0ef112511` + the prefetch hunks only) | 5.46 / 19.43 / 30.30 | 64.9 / 274.7 / 778.2 | 80.0 / 222.0 |
+
+So candidate 1b's premise (that table restaging dominates) does not hold on GB10, and candidate 1a's prefetch costs more than it hides. The kernel A/B pair for each was not run, because the kernel timeline and the screen agree in sign at every width.
+
+**`TESSERA_DENSE_MODULE_LAUNCH` (not promoted).** Paired ABBA, `0` -> `1` at `4dc606c5b`: tok/s +1.5% (B1), +1.1% (B4), +0.8% (B8), +0.3% (B16, neutral), +0.6% (B32); tok/J neutral at B1-B16, +0.6% at B32. The dense parity phase (`ƒ6Sp5esbkDm`, 540 checks, 0 failures) holds the forced splits bitwise equal, but at the natural splits the module launch takes other K splits and differs by up to 7 bf16 ulps (E4M3 T2) and 23 ulps (E4M3 T1). Served KL against the BF16 teacher, one replay each: 0.19177 (`0`, `ƒ6SpBCiKqTV`) and 0.19342 (`1`, `ƒ6Sqft2LSmV`). The rule promotes only a bit-exact or strictly KL-dominating win; this is a speed-for-KL trade and stays a switch.
+
+**Inductor (`VLLM_COMPILE`, `FULL_DECODE_ONLY` kept).** Paired ABBA against the graph mode at `4dc606c5b`: tok/s +0.3% (B1, neutral), -0.15% (B4, neutral), +1.1% (B8), +1.7% (B16), +2.8% (B32); tok/J neutral at every width. Not measured: prefill and output bits under compile. A serving-configuration choice, not a code change.
+
+**vLLM AWQ Marlin W4A16 (competitive reference).** Paired ABBA, Tessera `wm0` -> `awq`: tok/s +23.6% (B1), +34.7% (B4), +39.2% (B8), +44.1% (B16), +46.8% (B32); tok/J +56% to +122%; AWQ draws 21-37% less power. The EXL3 reference (B1/B4/B8 only, exllamav3 in process) stays `receipts/nvidia-sm121-exl3`.
+
+**Not measured.** The #2431 worker-versus-client timing phase (`w2431`, CUDA events around `run_fullgraph` and host time of `execute_model` and `sample_tokens`) is built and planned (`fixed/chain/p4-w2431`) but has not run.
