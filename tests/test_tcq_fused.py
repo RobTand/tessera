@@ -419,3 +419,23 @@ def test_fused_want_sse_false_matches_states_and_returns_none():
     ea, eb, esse = viterbi_columns(empty, forest, CODE, 0, span=2,
                                    impl="fused", want_sse=False)
     assert esse is None and ea.shape == (0, 8) and eb.shape == (0, 8)
+
+
+@pytest.mark.parametrize("memory,cols", [(6, 64), (8, 41)], ids=["S64-4warps", "S256-4warps"])
+def test_triton_forward_span3_multiwarp_matches_reference(monkeypatch, memory, cols):
+    """Exercise multi-warp span-3 folding (oo >= 2 in-place accbuf barriers) in Triton."""
+    from tessera import tcq_fused
+
+    forest = forest_for("E2M1x2", 5)
+    code = ConvCode(memory=memory)
+    g = torch.Generator().manual_seed(700 + memory)
+    targets = (torch.randn(72 * 2, cols, generator=g) * 2.0).cuda()
+    weights = (torch.rand(72 * 2, cols, generator=g) + 0.5).cuda()
+    ref = viterbi_columns(targets, forest, code, 2, span=3, weights=weights, impl="reference")
+    with monkeypatch.context() as m:
+        if hasattr(tcq_fused, "_cuda_ext"):
+            m.setattr(tcq_fused, "_cuda_ext", lambda device: None)
+        triton = tcq_fused.viterbi_columns_fused(targets, weights, forest, code, 2, 3)
+    assert torch.equal(triton[0], ref[0]), f"triton span=3 S={1 << memory} cols={cols}: anchors differ"
+    assert torch.equal(triton[1], ref[1]), f"triton span=3 S={1 << memory} cols={cols}: bits differ"
+    assert triton[2] == ref[2], f"triton span=3 S={1 << memory} cols={cols}: sse {triton[2]} != {ref[2]}"

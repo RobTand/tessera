@@ -491,10 +491,12 @@ def viterbi_columns(
     the states, the body field and the ``sse`` float are the same object graph
     evaluated the same way -- the difference is the launch stream, which is
     what issue #13 measured and what a graph removes.  ``"fused"`` is the
-    three-launch Triton trellis in ``tcq_fused`` (tessera#486), which returns
-    the identical anchors, body field and ``sse`` float by construction and
-    by test; it takes float32, float16 and bfloat16 inputs at arity 1 and 2
-    on CUDA, and refuses anything else by name.  ``"auto"`` is ``"fused"``
+    fused CUDA C++ trellis in ``tcq_fused`` (tessera#2472), falling back to
+    its three-launch Triton path (tessera#486) when ``nvcc``/``ninja`` is
+    absent or a shape/knob requests Triton, returning the identical anchors,
+    body field and ``sse`` float by construction and by test; it takes
+    float32, float16 and bfloat16 inputs at arity 1 and 2 on CUDA, and
+    refuses anything else by name.  ``"auto"`` is ``"fused"``
     wherever that path admits the call (unless ``TESSERA_TCQ_FUSED=0``), then
     ``"graph"`` on CUDA once a shape has been asked for
     ``_TCQ_GRAPH_MIN_CALLS`` times, and ``"reference"`` before that and on

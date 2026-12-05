@@ -3442,6 +3442,7 @@ ts_py_library(
         "test_t8r_wrapper_extensions.py",
         "test_tcq_fused.py",
         "test_tcq_graph.py",
+        "test_tcq_viterbi_cuda.py",
         "test_tessera1175_power_bounds.py",
         "test_tessera_producer_plan.py",
         "test_test_imports.py",
@@ -12412,6 +12413,7 @@ ts_py_library(
         "test_t8r_wrapper_extensions.py",
         "test_tcq_fused.py",
         "test_tcq_graph.py",
+        "test_tcq_viterbi_cuda.py",
         "test_tessera1175_power_bounds.py",
         "test_tessera_producer_plan.py",
         "test_test_imports.py",
@@ -29533,6 +29535,42 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:encode",
         "//src/tessera:errors",
+        "//src/tessera:trellis",
+    ],
+)
+
+ts_py_test(
+    name = "test_tcq_viterbi_cuda",
+    path = "tests/test_tcq_viterbi_cuda.py",
+    library = ":test_tcq_viterbi_cuda_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_tcq_viterbi_cuda.bytes",
+    path = "tests/test_tcq_viterbi_cuda.py",
+    library = ":test_tcq_viterbi_cuda_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_tcq_viterbi_cuda_lib",
+    srcs = [
+        "test_tcq_viterbi_cuda.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:encode",
+        "//src/tessera:tcq_fused",
         "//src/tessera:trellis",
     ],
 )
