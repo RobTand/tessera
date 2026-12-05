@@ -431,3 +431,58 @@ def test_gpu_probes_use_the_one_serve_lock_protocol(name: str) -> None:
     body = (ROOT / "experiments" / name).read_text()
     assert "serve_lock_acquire" in body
     assert 'until mkdir "$SERVE_LOCK"' not in body
+
+
+@pytest.mark.parametrize(("owner", "opt_in", "unrelated", "recovered"), [
+    ("dead", True, False, True),
+    ("dead", False, False, False),
+    ("dead", True, True, False),
+    ("live", True, False, False),
+])
+def test_serve_lock_reaps_only_opted_in_dead_owners_container(
+        tmp_path, owner, opt_in, unrelated, recovered):
+    env = _environment(tmp_path)
+    docker = tmp_path / "bin" / "docker"
+    docker.write_text(r'''#!/bin/bash
+set -eu
+case "$1" in
+  ps)
+    [ -e "$STATE" ] || exit 0
+    if [ "$2" = -q ]; then echo deadbeef; exit 0; fi
+    printf '%s\n' 'deadbeef stale'
+    [ "$UNRELATED" = 0 ] || printf '%s\n' '00abcdef other' ;;
+  stop|wait|rm)
+    [ "$2" = deadbeef ]
+    echo "$1" >> "$STATE.events"
+    case "$1" in
+      wait) echo 137 ;;
+      rm) rm "$STATE" ;;
+    esac ;;
+  *) exit 64 ;;
+esac
+''')
+    date = tmp_path / "bin" / "date"
+    date.write_text('#!/bin/bash\nif [ -e "$STATE.clock" ]; then echo 1; else touch "$STATE.clock"; echo 0; fi\n')
+    date.chmod(0o755)
+    state = tmp_path / "container"
+    state.touch()
+    env.update(STATE=str(state), UNRELATED=str(int(unrelated)), SERVE_LOCK=str(tmp_path / "lock"),
+               SERVE_LOCK_REAP_CONTAINER="stale" if opt_in else "", SERVE_LOCK_TIMEOUT="1")
+    result = subprocess.run(["bash", "-euo", "pipefail", "-c", r'''
+source "$1"
+if [ "$2" = live ]; then
+    pid=$$; start=$(_serve_lock_proc_start "$$")
+else
+    pid=999999999; start=1
+fi
+ln -sT "$pid:$start:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "$SERVE_LOCK"
+serve_lock_acquire
+serve_lock_release
+''', "bash", str(HELPER), owner], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == (0 if recovered else 3), result.stderr
+    assert state.exists() != recovered
+    assert (tmp_path / "lock").is_symlink() != recovered
+    events = tmp_path / "container.events"
+    assert (events.read_text().splitlines() if events.exists() else []) == (
+        ["stop", "wait", "rm"] if recovered else []
+    )

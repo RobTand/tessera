@@ -9,8 +9,10 @@
 # "<pid>:<proc-start-ticks>:<nonce>": PID alone is not ownership because Linux
 # can reuse it.  There is no mkdir-then-write gap for SIGKILL to strand, and
 # release unlinks only the exact token this process published.  A dead token is
-# reaped only when the PID/start pair no longer names its owner AND Docker has
-# no running container.  The pathname still excludes old mkdir-based clients;
+# reaped only when the PID/start pair no longer names its owner and Docker has
+# no running container. A caller can set SERVE_LOCK_REAP_CONTAINER to stop and
+# remove its own container if it is the only one running.
+# The pathname still excludes old mkdir-based clients;
 # legacy lock directories are recognized and reaped by their conservative
 # hour-old/no-live-owner/no-container rule during a rolling transition.
 SERVE_LOCK=${SERVE_LOCK:-/home/rob/tessera-runs/serve.lock}
@@ -44,14 +46,35 @@ _serve_lock_describe() {
 }
 
 _serve_lock_atomic_owner_is_dead() {
-  local token=$1 live_start
+  local token=$1 pid start live_start
   if [[ ! "$token" =~ ^([0-9]+):([0-9]+):([0-9a-f]{32})$ ]]; then
     return 1
   fi
-  if live_start=$(_serve_lock_proc_start "${BASH_REMATCH[1]}"); then
-    [ "$live_start" != "${BASH_REMATCH[2]}" ] || return 1
+  pid=${BASH_REMATCH[1]}
+  start=${BASH_REMATCH[2]}
+  if live_start=$(_serve_lock_proc_start "$pid" 2>/dev/null); then
+    [ "$live_start" != "$start" ]
+  else
+    [ ! -e "/proc/$pid" ] && ! kill -0 "$pid" 2>/dev/null
   fi
-  _serve_lock_no_containers
+}
+
+_serve_lock_reap_container() {
+  # Docker wait prints the container's exit code, including 137 after a kill.
+  docker stop "$1" >/dev/null && docker wait "$1" >/dev/null && docker rm "$1" >/dev/null
+}
+
+_serve_lock_clear_dead_owner_containers() {
+  local running id
+  if [ -z "${SERVE_LOCK_REAP_CONTAINER:-}" ]; then
+    _serve_lock_no_containers
+    return
+  fi
+  running=$(docker ps --no-trunc --format '{{.ID}} {{.Names}}') || return 1
+  [ -n "$running" ] || return 0
+  id=${running%% *}
+  [[ "$id" =~ ^[0-9a-f]+$ && "$running" = "$id $SERVE_LOCK_REAP_CONTAINER" ]] || return 1
+  _serve_lock_reap_container "$id" && _serve_lock_no_containers
 }
 
 _serve_lock_reap_legacy_directory() {
@@ -132,7 +155,7 @@ serve_lock_acquire() {
         observed=$(readlink -- "$SERVE_LOCK" 2>/dev/null || true)
         if _serve_lock_atomic_owner_is_dead "$observed"; then
           current=$(readlink -- "$SERVE_LOCK" 2>/dev/null || true)
-          if [ "$current" = "$observed" ]; then
+          if [ "$current" = "$observed" ] && _serve_lock_clear_dead_owner_containers; then
             echo "serve_lock: removing dead atomic owner $observed" >&2
             if unlink -- "$SERVE_LOCK" 2>/dev/null; then
               reaped=1

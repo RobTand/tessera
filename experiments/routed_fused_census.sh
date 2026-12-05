@@ -15,6 +15,7 @@
 # point, read rather than retyped -- and puts it on PYTHONPATH beside
 # /work/src.  The package the entry point names is this checkout's.
 #   routed_fused_census.sh <checkout> <out_dir> <model_dir> [census args...]
+# Use paths under /model for checkpoint files in census arguments.
 # Environment:
 #   ORACLE_IMAGE          the immutable image reference (required)
 #   TESSERA_SERVE_MODE    residency the serve declares (default resident)
@@ -67,7 +68,7 @@ STATE=${TESSERA_STATE:-$(git -C "$CHECKOUT" status --short 2>/dev/null | tr '\n'
 echo "host=$(hostname) cpus=$CPUS head=$HEAD state=[$STATE] image=$IMAGE_REF model=$MODEL"
 python3 "$CHECKOUT/tools/_flux_gpu_jobspec.py" run --out "$OUT" --scratch-root "${FLUX_SCRATCH:-/tmp/flux-vanilla}" -- \
   --user "$(id -u):$(id -g)" \
-  -v "$CHECKOUT":/work:ro -v "$OUT":"$OUT" -v "$MODEL":"$MODEL":ro \
+  -v "$CHECKOUT":/work:ro -v "$OUT":"$OUT" -v "$MODEL:/model:ro" \
   -e HOME="$OUT/home" -e TRITON_CACHE_DIR="$OUT/triton" \
   -e TORCH_EXTENSIONS_DIR="$OUT/torch-ext" -e PYTHONDONTWRITEBYTECODE=1 \
   -e PYTHONPATH=/work/src:"$OUT/plugin-sp" \
@@ -82,4 +83,4 @@ python3 "$CHECKOUT/tools/_flux_gpu_jobspec.py" run --out "$OUT" --scratch-root "
   -c 'source /work/experiments/cuda_home_shadow.sh "$TMPDIR/.." && exec python3 \
   /work/tools/tessera_route_census.py "$1" "$2" \
   --runtime-image "$TESSERA_CENSUS_RUNTIME_IMAGE" --tessera-commit "$3" "${@:4}"' bash \
-  "$MODEL" "$OUT/census.json" "$HEAD" "$@"
+  /model "$OUT/census.json" "$HEAD" "$@"

@@ -127,7 +127,10 @@ import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
+
+from tessera.checkpoint_identity import CHECKPOINT_SIDECAR_NAMES
 
 
 #: The regimes this tool can actually drive, in the contract's vocabulary: one
@@ -136,23 +139,17 @@ from types import SimpleNamespace
 #: regime declared there and absent here is a refusal below rather than a
 #: silently unobserved cell.
 DRIVEN_REGIMES = ("batch", "decode")
-CHECKPOINT_SIDECAR_NAMES = ("config.json", "tessera_serving_manifest.json")
+_LOAD_OVERRIDES = (
+    "VLLM_MODEL_REDIRECT_PATH", "VLLM_USE_MODELSCOPE", "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+    "VLLM_LORA_RESOLVER_CACHE_DIR", "VLLM_LORA_RESOLVER_HF_REPO_LIST", "VLLM_TEST_FORCE_LOAD_FORMAT",
+)
 
 
 def checkpoint_sidecar_hashes(checkpoint, *, expected=None):
-    """Exact sidecar bytes observed by this process, independent of mount names.
+    """Hash sidecars for the campaign checker, which can inspect older exports."""
+    from tessera.checkpoint_identity import checkpoint_sidecar_bytes, checkpoint_sidecar_digests
 
-    Config is required by every census. A generic census may legitimately have
-    no serving manifest; publish that absence rather than inventing a digest.
-    Campaign orchestration holds the assembled artifact unchanged through the
-    serve. These hashes do not replace the assembly's tensor/wire audit.
-    """
-    from pathlib import Path
-    from tessera.checkpoint_identity import sha256_file
-    checkpoint = Path(checkpoint)
-    config, manifest = (checkpoint / name for name in CHECKPOINT_SIDECAR_NAMES)
-    observed = {config.name: sha256_file(config),
-                manifest.name: sha256_file(manifest) if manifest.is_file() else None}
+    observed = checkpoint_sidecar_digests(checkpoint_sidecar_bytes(checkpoint))
     if expected is not None and observed != expected:
         raise ValueError("checkpoint sidecars changed during census; no served receipt is valid")
     return observed
@@ -171,7 +168,14 @@ def census(model):
     return out
 
 
-def rank_identity(model):
+def _load_view_binding(path):
+    info = os.stat(path, follow_symlinks=False)
+    return {"device": info.st_dev, "inode": info.st_ino,
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            "mount_namespace": os.stat("/proc/self/ns/mnt").st_ino}
+
+
+def rank_identity(model, load_path=None):
     """Runs inside the worker: which rank read the records beside this, and where.
 
     A route record says what a module executed; it never says which rank's
@@ -220,6 +224,7 @@ def rank_identity(model):
         "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
         "platform_token": platform_of_this_process(torch),
         "runtime_image": os.environ.get(CENSUS_IMAGE_ENV),
+        **({"load_view_binding": _load_view_binding(load_path)} if load_path is not None else {}),
     }
 
 
@@ -1747,7 +1752,7 @@ def parse_args(argv=None, env=None):
     ap.add_argument("--kv-cache-dtype", default=None, metavar="DTYPE",
                     help="vLLM's kv_cache_dtype engine argument, passed unchanged (the GLM53 "
                          "NoPE backend accepts only fp8_ds_mla); unset leaves vLLM's default")
-    ap.add_argument("--tokenizer", help="Tokenizer path or repository for the serving engine.")
+    ap.add_argument("--tokenizer", help="Local tokenizer path inside the checkpoint.")
     ap.add_argument("--tokenizer-mode", help="Tokenizer mode for the serving engine.")
     ap.add_argument("--engram-config", type=_json_object, metavar="JSON",
                     help="Engram configuration object for the serving engine.")
@@ -1851,7 +1856,70 @@ def main() -> int:
     if any(flag in sys.argv[1:] for flag in _WITNESS_FLAGS):
         return witness_main()
     args = parse_args()
+    if (args.nnodes or 1) != 1:
+        raise ValueError("multi-node census requires worker checkpoint attestation before load")
+    for name in _LOAD_OVERRIDES:
+        if os.environ.get(name):
+            raise ValueError(f"checkpoint load override is forbidden: {name}")
 
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    source = Path(args.model).resolve(strict=True)
+    tokenizer = None
+    if args.tokenizer is not None:
+        try:
+            tokenizer = Path(args.tokenizer).resolve(strict=True).relative_to(source)
+        except (OSError, ValueError) as exc:
+            raise ValueError("--tokenizer must name a path inside the checkpoint") from exc
+    with open_census_checkpoint(source, tokenizer=tokenizer,
+                                weight_manifest_schema="prismaquant.weight_content_manifest/1") as checkpoint:
+        if tokenizer is not None:
+            path = checkpoint[0] / tokenizer
+            if not path.exists():
+                raise ValueError("--tokenizer must name a path in the verified load view")
+            args.tokenizer = str(path)
+        return _run_census(args, checkpoint)
+
+
+def _verify_loaded_engine_binding(llm, load_path, tokenizer, spec):
+    engine = getattr(llm, "llm_engine", None)
+    config = getattr(engine, "vllm_config", None)
+    if config is None or not hasattr(config, "speculative_config"):
+        raise ValueError("missing resolved vLLM engine configuration")
+
+    def check_path(value, expected, label):
+        if not isinstance(value, str) or Path(value) != expected or expected.resolve() != expected:
+            raise ValueError(f"resolved vLLM {label} differs from the verified load view")
+
+    def check_model(model, label):
+        check_path(getattr(model, "model", None), load_path, label)
+        check_path(getattr(model, "tokenizer", None), tokenizer, f"{label} tokenizer")
+        for name in ("hf_config_path", "model_weights"):
+            value = getattr(model, name, None)
+            if value is not None and (name != "model_weights" or value != ""):
+                check_path(value, load_path, f"{label} {name}")
+
+    check_model(getattr(config, "model_config", None), "model")
+    if hasattr(engine, "model_config"):
+        check_model(engine.model_config, "engine model")
+    resolved = config.speculative_config
+    if (resolved is None) != (spec is None):
+        raise ValueError("resolved vLLM speculative configuration differs from the request")
+    if resolved is not None:
+        for name in ("method", "num_speculative_tokens"):
+            if getattr(resolved, name, None) != spec[name]:
+                raise ValueError(f"resolved vLLM speculative {name} differs from the request")
+        for name in ("target_model_config", "draft_model_config"):
+            model = getattr(resolved, name, None)
+            if model is not None:
+                check_model(model, f"speculative {name}")
+        model = getattr(resolved, "model", None)
+        if model is not None:
+            check_path(model, load_path, "speculative model")
+
+
+def _run_census(args, checkpoint):
+    load_path, config_raw, manifest, sidecars, verify_checkpoint = checkpoint
     # The census function must run in the process that holds the model.
     os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
@@ -1975,11 +2043,8 @@ def main() -> int:
     # types the census command.
     required_lanes = list(args.require_lane or ())
     manifest_lanes = []
-    sidecars = checkpoint_sidecar_hashes(args.model)
-    manifest_path = os.path.join(args.model, "tessera_serving_manifest.json")
-    if not args.no_manifest_lanes and os.path.isfile(manifest_path):
-        with open(manifest_path) as fh:
-            manifest_lanes = list(json.load(fh).get("requires_lanes") or ())
+    if not args.no_manifest_lanes:
+        manifest_lanes = list(manifest.get("requires_lanes") or ())
     for lane in manifest_lanes:
         if lane not in required_lanes:
             required_lanes.append(lane)
@@ -1993,8 +2058,7 @@ def main() -> int:
               + (f" (declared by the artifact: {manifest_lanes})" if manifest_lanes else ""),
               flush=True)
 
-    with open(os.path.join(args.model, "config.json")) as fh:
-        cfg = json.load(fh)
+    cfg = json.loads(config_raw)
     qc = cfg.get("quantization_config", {})
     groups = qc.get("config_groups", {})
     tessera_groups = {k: g for k, g in groups.items()
@@ -2019,15 +2083,18 @@ def main() -> int:
 
     problems = []
     t0 = time.time()
+    checkpoint_binding = _load_view_binding(load_path)
     # THE TOPOLOGY REACHES THE ENGINE UNCHANGED.  At the default single-process
     # topology these kwargs are ``tensor_parallel_size=1`` and nothing else --
     # the engine's own default -- so a command line written before the topology
     # group existed builds the same engine it always did.
-    llm = LLM(model=args.model, enforce_eager=not args.compiled, max_model_len=args.max_model_len,
+    llm = LLM(model=str(load_path), enforce_eager=not args.compiled, max_model_len=args.max_model_len,
               seed=0, **memory_budget_kwargs(args), **scheduler_kwargs(args),
               **compilation_kwargs(args), **engine_backend_kwargs(args), **engine_scope_kwargs(args),
               **topology_kwargs(args),
               **({"speculative_config": args.speculative_config} if args.draft_routes else {}))
+    _verify_loaded_engine_binding(llm, load_path, Path(args.tokenizer or load_path),
+                                  args.speculative_config if args.draft_routes else None)
 
     # CHECKPOINT NAMES ARE NOT MODULE NAMES, and this join is made in module
     # space.  ``config_groups`` targets are written in the CHECKPOINT's
@@ -2115,7 +2182,11 @@ def main() -> int:
     # Load facts, so once and after the forwards: which modules' lane refused
     # to prepare, and why.  Same for every phase by construction.
     refusals_by_rank = llm.collective_rpc(on_every_rank_model(lane_refusals))
-    identities = llm.collective_rpc(on_every_rank_model(rank_identity))
+    identities = llm.collective_rpc(on_every_rank_model(rank_identity, str(load_path)))
+    for identity in identities:
+        if (identity.get("node") != os.uname().nodename
+                or identity.get("load_view_binding") != checkpoint_binding):
+            raise ValueError(f"worker checkpoint attestation failed for rank {identity.get('rank')}")
     world_size = len(identities)
     ranks_seen = sorted(int(identity["rank"]) for identity in identities)
     if ranks_seen != list(range(world_size)):
@@ -2170,13 +2241,10 @@ def main() -> int:
     record_owner, engagement = checked["record_owner"], checked["lane_engagement"]
     decoder_coverage, agreement = checked["decoder_coverage"], checked["cell_launch_agreement"]
     draft_receipt = checked["draft"]
-    # The controller holds the checked artifact immutable; verify that seal
-    # again after both forwards, before publishing any served receipt.
-    checkpoint_sidecar_hashes(args.model, expected=sidecars)
-
     receipt = {
         "schema": "tessera.serving.route_census/2",
         "checkpoint": os.path.abspath(args.model),
+        "checkpoint_identity": verify_checkpoint(),
         "quant_method": qc.get("quant_method"),
         "compiled": bool(args.compiled),
         "runtime": {"image": args.runtime_image, "execution_mode": args.execution_mode},
