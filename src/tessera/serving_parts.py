@@ -651,7 +651,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
     from .serving.scheme import expert_role_declarations
 
     for name, spec in requested.items():
-        wanted_grid, wanted_rung = spec["grid"], int(spec["q256"])
+        wanted_grid, wanted_rung = spec["grid"], spec["q256"]
         if wanted_grid == "E2M1x1":  # tuple_grid's arity-one spelling
             wanted_grid = "E2M1"
         if name in planned_stacks:
@@ -662,7 +662,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             from .expert_classes import inverse_expert_ids
 
             inverse = inverse_expert_ids(declared["expert_ids"])
-            if any(record.get(field) != declared[field]
+            if any(not _same_json(record.get(field), declared[field])
                    for field in ("expert_ids", "expert_classes")):
                 raise ValueError(f"explicit plan stack {name}: manifest expert metadata differs from config")
             expected_roles = {(expert, projection) for expert in range(experts)
@@ -671,7 +671,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             got_roles = [(r.get("expert"), r.get("role")) for r in roles]
             if len(got_roles) != len(expected_roles) or set(got_roles) != expected_roles:
                 raise ValueError(f"explicit plan stack {name}: emitted expert/projection coverage differs")
-            if record.get("experts") != experts:
+            if not _same_json(record.get("experts"), experts):
                 raise ValueError(f"explicit plan stack {name}: manifest expert count differs from config")
             if source_tensors is not None:
                 expected_sources = {n for n in source_tensors if n.startswith(name + ".")}
@@ -696,7 +696,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             selected_rungs = {by_unit.get(r["tensor"].removesuffix(".weight"), wanted_rung)
                               if by_unit else wanted_rung for r in roles}
             manifest_baseline = next(iter(selected_rungs)) if len(selected_rungs) == 1 else wanted_rung
-            if record.get("q256") != manifest_baseline:
+            if not _same_json(record.get("q256"), manifest_baseline):
                 raise ValueError(f"explicit plan stack {name}: manifest baseline rung differs from plan")
             for role in roles:
                 original = role["expert"]
@@ -710,11 +710,11 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 wire = f"{name}.{storage}.{tensor.removeprefix(prefix).removesuffix('.weight')}.wire"
                 if role.get("wire") != wire:
                     raise ValueError(f"explicit plan {name}: wire must name its storage expert id")
-                if role.get("source_slice", {}).get("expert", original) != original:
+                if not _same_json(role.get("source_slice", {}).get("expert", original), original):
                     raise ValueError(f"explicit plan {name}: source_slice must retain its original expert id")
                 want = (by_unit.get(role["tensor"].removesuffix(".weight"), wanted_rung)
                         if by_unit else wanted_rung)
-                if role.get("q256") != want:
+                if not _same_json(role.get("q256"), want):
                     raise ValueError(f"explicit plan {name}: manifest unit rung differs from plan")
                 if declared_rungs[role["expert"], role["role"]] != want:
                     raise ValueError(f"explicit plan {name}: declared unit rung differs from plan")
@@ -750,7 +750,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
             overrides = spec.get("unit_q256", {})
             want = (overrides.get(role["tensor"].removesuffix(".weight"), wanted_rung)
                     if overrides else wanted_rung)
-            if role.get("grid") != wanted_grid or role.get("q256") != want:
+            if role.get("grid") != wanted_grid or not _same_json(role.get("q256"), want):
                 raise ValueError(f"explicit plan {name}: emitted role grid/rung differs from plan")
 
 def canonical_required_lanes(lanes):
