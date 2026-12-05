@@ -6958,10 +6958,34 @@ inside one CTA per column group while reading and bounds-checking
 `(goff, loff, m)` from `plan.ctl` (trapping fail-closed on out-of-range
 descriptors) so persistent CUDA graph capture and replay stay identical.
 `R in {3, 4}` nibble-pack 4-bit backpointers (halving traceback VRAM and DRAM
-writes); `R in {3, 5}` stage exact-BF16 tables (32 KiB in dynamic shared memory
-via per-specialization `cudaFuncSetAttribute`, keeping static shared memory
-<= 17 KiB and verified per-CTA via `__syncthreads_and` with zero host sync) and
-fall back to vectorized FP32 loads on non-BF16 tables; `R = 7` stages the
+writes). Arity 1 selects one launch specialization per `(R, BC)` (`A1Spec` in
+`window_viterbi.cu`), overlays the final-step reduction scratch on the class
+minima so static shared memory is exactly `BUFS * BC * LOW * 4` bytes, and
+hoists the uniform per-CTA exact-BF16 check outside the unrolled fan loop
+(`std::true_type`/`std::false_type`): `R in {3, 5}` stage exact-BF16 tables
+(32 KiB dynamic shared memory via per-specialization `cudaFuncSetAttribute`,
+verified per-CTA via `__syncthreads_and` with zero host sync, falling back to
+vectorized FP32 loads on non-BF16 tables), giving `R = 3, BC = 2` (512 threads,
+full fan unroll, 16 + 32 = 48 KiB, `__launch_bounds__(512, 2)`) and
+`R = 5, BC = 4` (256 threads, double-buffered 16 + 32 = 48 KiB,
+`__launch_bounds__(256, 2)`) two resident CTAs per GB10 SM (100 KiB SMEM);
+`R = 4` reads the FP32 table directly via `__ldg` and double-buffers class
+minima for one barrier per step at `BC = 4` (256 threads, 32 KiB,
+`__launch_bounds__(256, 3)`) and `BC = 2` (256 threads, 16 KiB,
+`__launch_bounds__(256, 4)`). `_cuda_bc` widens `R = 4` to `BC = 4` using a
+plan-width grid-sizing rule (`width >= 4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`,
+i.e. at least `2 * sm_count` full four-column groups — 384 columns on GB10's
+48 SMs — with surplus CTAs exiting early on partial tail batches),
+keeping `BC = 2` at narrower plan widths (e.g. 256 columns on `E4M3_896` B=16)
+to double CTA count and co-reside cleanly alongside `R = 3`. On GB10 interleaved
+ABBA against `8dee80127` (Flux `ƒ6TK86xheKh`, `sparky`, bit-exact SHA-256 across
+all 6 shapes, `0` FFMA / `0` spills across all 22 compiled symbols,
+tessera#2472), `E4M3_896` B=16 drops `1416 → 1312 ms` (`1.079×`),
+`E4M3_1280` B=16 drops `1297 → 1218 ms` (`1.065×`), `E4M3_1024` B=16 drops
+`1216 → 1155 ms` (`1.053×`), and `BF16_1024` B=16 drops `1558 → 1499 ms`
+(`1.039×`), with a `+1.9%` (`2427 → 2474 ms`) side-stream SMEM co-residency
+trade only on `E4M3_896` B=32 (`width = 512` mixed `R = 3 + R = 4`).
+`R = 7` stages the
 16 KiB `uint8` code table and 2 KiB `float2` 256-entry grid vectors in shared
 memory. Joined calls in `encode._TrellisCall.same_call_as` require identical
 `window_table_key` provenance before sharing a batch. Because `tessera.serving`

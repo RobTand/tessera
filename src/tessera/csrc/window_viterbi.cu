@@ -2,11 +2,13 @@
  *
  * Implements the exact bitshift-trellis Viterbi recurrence defined in
  * ``tessera.encode.viterbi_window`` for L=14 shipping window rungs:
- *   - Arity 1, R in {3, 4, 5}: single-buffered shared-memory class minima,
- *     4-bit nibble-packed backpointers for R in {3, 4}, exact BF16 dynamic
- *     shared-memory table staging (verified per-CTA with zero host sync via
- *     __syncthreads_and) for R in {3, 5}, and vectorized FP32 loads for R=4
- *     and non-BF16 tables.
+ *   - Arity 1, R in {3, 4, 5}: shared-memory class minima (double-buffered
+ *     at R=4 BC in {2, 4} and R=5 BC=4 so one barrier per step suffices),
+ *     4-bit nibble-packed backpointers for R in {3, 4}, final-step reduction
+ *     scratch overlaid on the class minima, and exact BF16 dynamic shared-memory
+ *     table staging (verified per-CTA with zero host sync via __syncthreads_and)
+ *     with vectorized FP32 read-only loads for non-BF16 tables on R in {3, 5}.
+ *     R=4 reads the FP32 table directly via __ldg.
  *   - Arity 2, R = 7: shared-memory 16 KiB uint8 code table + 2 KiB float2
  *     256-entry grid vectors + double-buffered 512 B class minima, parallelized
  *     over (BF, LOW).
@@ -23,10 +25,12 @@
  */
 
 #include <atomic>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <limits>
 #include <math.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -89,10 +93,56 @@ void ensure_dyn_smem(std::atomic<uint64_t>& configured, KernelFn kernel, int dev
 
 // ============================================================================
 // Arity 1, L=14: R=3 (LOW=2048, FAN=8), R=4 (LOW=1024, FAN=16), R=5 (LOW=512, FAN=32)
-// Static shared memory stays <= 17 KiB; bf16_s (32 KiB) lives in dynamic smem.
 // ============================================================================
-template <int RATE, int BC, int THREADS, bool USE_BF16_SMEM, bool HAS_W>
-__global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
+// One launch shape per (RATE, BC). The final-step reduction scratch overlays the
+// class minima, so static shared memory is exactly BUFS * BC * LOW * 4 bytes.
+template <int RATE_, int BC_, int THREADS_, bool BF16_, bool DBL_BUF_, bool FULL_UNROLL_, int MIN_BLOCKS_>
+struct A1Spec {
+    static constexpr int RATE = RATE_;
+    static constexpr int BC = BC_;
+    static constexpr int THREADS = THREADS_;
+    static constexpr bool USE_BF16_SMEM = BF16_;
+    static constexpr bool DBL_BUF = DBL_BUF_;
+    static constexpr bool FULL_UNROLL = FULL_UNROLL_;
+    static constexpr int MIN_BLOCKS = MIN_BLOCKS_;
+};
+
+// Loads the K table entries of one fan row at ``off``: from exact-BF16 shared
+// memory when USE_BF16 is true (forming no pointer into dyn_smem otherwise),
+// else as one vectorized FP32 read-only load.
+template <int K, bool USE_BF16>
+__device__ __forceinline__ void load_row(
+    float (&tv)[K], const float* tbl_f32, const uint16_t* bf16_s, int off
+) {
+    if constexpr (USE_BF16) {
+        const uint16_t* bf16 = bf16_s + off;
+        uint32_t w[K / 2];
+        if constexpr (K == 4) {
+            uint2 v;
+            std::memcpy(&v, bf16, sizeof(v));
+            w[0] = v.x; w[1] = v.y;
+        } else {
+            std::memcpy(&w[0], bf16, sizeof(w[0]));
+        }
+        #pragma unroll
+        for (int i = 0; i < K / 2; ++i) {
+            tv[2 * i] = __uint_as_float(w[i] << 16);
+            tv[2 * i + 1] = __uint_as_float(w[i] & 0xFFFF0000u);
+        }
+    } else {
+        const float* f32 = tbl_f32 + off;
+        if constexpr (K == 4) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(f32));
+            tv[0] = v.x; tv[1] = v.y; tv[2] = v.z; tv[3] = v.w;
+        } else {
+            const float2 v = __ldg(reinterpret_cast<const float2*>(f32));
+            tv[0] = v.x; tv[1] = v.y;
+        }
+    }
+}
+
+template <typename S, bool HAS_W>
+__global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
     const float* __restrict__ xptr,          // [steps, cols]
     const float* __restrict__ wptr,          // [steps, cols] or nullptr when !HAS_W
     const float* __restrict__ tbl_f32,       // [16384], 16-byte aligned
@@ -111,6 +161,10 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
     if (goff < 0 || loff < 0 || m <= 0 || m > width || m > cols - goff || m > nmax - loff) {
         __trap();
     }
+    constexpr int RATE = S::RATE;
+    constexpr int BC = S::BC;
+    constexpr int THREADS = S::THREADS;
+    constexpr bool USE_BF16_SMEM = S::USE_BF16_SMEM;
     const int c_local0 = static_cast<int>(blockIdx.x) * BC;
     if (c_local0 >= m || steps <= 0) {
         return;
@@ -120,14 +174,20 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
     constexpr int LOW = kStates >> RATE;
     constexpr int K = LOW / THREADS;
     static_assert(K * THREADS == LOW, "THREADS must divide LOW");
+    static_assert(K == 2 || K == 4, "vectorized loads, stores and nibble packing cover K in {2, 4}");
     static_assert(K <= FAN, "K <= FAN guarantees all K states share one pidx");
     constexpr bool NIBBLE = (FAN <= 16);
     constexpr int BACK_ROW_BYTES = NIBBLE ? (LOW / 2) : LOW;
     constexpr int SHR_SHIFT = kWindowBits - 2 * RATE;
+    constexpr int BUFS = S::DBL_BUF ? 2 : 1;
+    using Vec = std::conditional_t<K == 4, float4, float2>;
 
-    __shared__ __align__(16) float best_s[BC][LOW];
-    __shared__ __align__(16) float red_val[BC][32];
-    __shared__ __align__(16) int red_idx[BC][32];
+    // One live shared array holds class minima during the step loop and
+    // per-warp reduction scratch (val at [0..31], packed state idx at [32..63])
+    // after the final step reads the last minima.
+    static_assert(LOW >= 64, "final-step reduction scratch needs 64 floats per column");
+    static_assert(kStates <= (1 << 23), "state index must fit in normal-float mantissa bits");
+    __shared__ __align__(16) float best_s[BUFS][BC][LOW];
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     uint16_t* const bf16_s = USE_BF16_SMEM ? reinterpret_cast<uint16_t*>(dyn_smem) : nullptr;
 
@@ -159,21 +219,17 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
     #pragma unroll
     for (int c = 0; c < BC; ++c) {
         const int cl = c_local0 + c;
-        const bool mc = (cl < m);
         #pragma unroll
         for (int k = 0; k < K; ++k) {
             const int li = li0 + k;
-            best_s[c][li] = (li == 0) ? 0.0f : INFINITY;
+            best_s[0][c][li] = (li == 0) ? 0.0f : INFINITY;
         }
-        if (mc) {
-            const int lcol = loff + cl;
-            uint8_t* b0 = back + static_cast<int64_t>(lcol) * stride_col_back;
-            if constexpr (NIBBLE) {
-                if constexpr (K == 2) {
-                    b0[tid] = 0;
-                } else if constexpr (K == 4) {
-                    reinterpret_cast<uint16_t*>(b0)[tid] = 0;
-                }
+        if (cl < m) {
+            uint8_t* b0 = back + static_cast<int64_t>(loff + cl) * stride_col_back;
+            if constexpr (NIBBLE && K == 2) {
+                b0[tid] = 0;
+            } else if constexpr (NIBBLE) {
+                reinterpret_cast<uint16_t*>(b0)[tid] = 0;
             } else {
                 #pragma unroll
                 for (int k = 0; k < K; ++k) {
@@ -184,11 +240,13 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
     }
 
     const int all_fin = __syncthreads_and(local_ok_fin);
-    const int all_bf16 = USE_BF16_SMEM ? __syncthreads_and(local_ok_bf16) : 0;
+    const bool use_bf16 = USE_BF16_SMEM && __syncthreads_and(local_ok_bf16);
 
     const int pidx_lo = li0 >> RATE;
+    int cur = 0;
 
     for (int step = 0; step < steps - 1; ++step) {
+        const int nxt = S::DBL_BUF ? (cur ^ 1) : 0;
         const int64_t xrow = static_cast<int64_t>(step) * cols + goff;
         float xv[BC];
         float wv[BC];
@@ -220,75 +278,57 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
         }
 
         if (safe) {
-            #pragma unroll 4
-            for (int f = 0; f < FAN; ++f) {
-                const int f_low = f * LOW;
-                const int pidx = (f << SHR_SHIFT) | pidx_lo;
-
-                float prev_c[BC];
-                #pragma unroll
-                for (int c = 0; c < BC; ++c) {
-                    prev_c[c] = best_s[c][pidx];
-                }
-
-                float tv[K];
-                if constexpr (USE_BF16_SMEM) {
-                    if (all_bf16) {
-                        if constexpr (K == 4) {
-                            const uint2 v = *reinterpret_cast<const uint2*>(bf16_s + f_low + li0);
-                            tv[0] = bf16_u16_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu));
-                            tv[1] = bf16_u16_to_f32(static_cast<uint16_t>(v.x >> 16));
-                            tv[2] = bf16_u16_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu));
-                            tv[3] = bf16_u16_to_f32(static_cast<uint16_t>(v.y >> 16));
-                        } else if constexpr (K == 2) {
-                            const uint32_t v = *reinterpret_cast<const uint32_t*>(bf16_s + f_low + li0);
-                            tv[0] = bf16_u16_to_f32(static_cast<uint16_t>(v & 0xFFFFu));
-                            tv[1] = bf16_u16_to_f32(static_cast<uint16_t>(v >> 16));
-                        } else {
-                            tv[0] = bf16_u16_to_f32(bf16_s[f_low + li0]);
-                        }
-                    } else {
-                        const float* tp = tbl_f32 + f_low + li0;
-                        if constexpr (K == 4) {
-                            const float4 v = __ldg(reinterpret_cast<const float4*>(tp));
-                            tv[0] = v.x; tv[1] = v.y; tv[2] = v.z; tv[3] = v.w;
-                        } else if constexpr (K == 2) {
-                            const float2 v = __ldg(reinterpret_cast<const float2*>(tp));
-                            tv[0] = v.x; tv[1] = v.y;
-                        } else {
-                            tv[0] = __ldg(tp);
-                        }
-                    }
-                } else {
-                    const float* tp = tbl_f32 + f_low + li0;
-                    if constexpr (K == 4) {
-                        const float4 v = __ldg(reinterpret_cast<const float4*>(tp));
-                        tv[0] = v.x; tv[1] = v.y; tv[2] = v.z; tv[3] = v.w;
-                    } else if constexpr (K == 2) {
-                        const float2 v = __ldg(reinterpret_cast<const float2*>(tp));
-                        tv[0] = v.x; tv[1] = v.y;
-                    } else {
-                        tv[0] = __ldg(tp);
-                    }
-                }
-
-                #pragma unroll
-                for (int k = 0; k < K; ++k) {
-                    const float tval = tv[k];
+            // Hoist the uniform per-CTA use_bf16 branch outside the unrolled fan
+            // loop so the inner loop emits zero branches and no dead __ldg path.
+            auto run_fan = [&](auto bf16_tag) __attribute__((always_inline)) {
+                constexpr bool USE_BF16 = decltype(bf16_tag)::value;
+                auto fan_row = [&](int f) __attribute__((always_inline)) {
+                    const int f_low = f * LOW;
+                    const int pidx = (f << SHR_SHIFT) | pidx_lo;
+                    float prev_c[BC];
                     #pragma unroll
                     for (int c = 0; c < BC; ++c) {
-                        const float d = __fsub_rn(xv[c], tval);
-                        float br = __fmul_rn(d, d);
-                        if constexpr (HAS_W) {
-                            br = __fmul_rn(br, wv[c]);
-                        }
-                        const float cand = __fadd_rn(prev_c[c], br);
-                        if (cand < b_acc[c][k]) {
-                            b_acc[c][k] = cand;
-                            p_acc[c][k] = static_cast<uint8_t>(f);
+                        prev_c[c] = best_s[cur][c][pidx];
+                    }
+                    float tv[K];
+                    load_row<K, USE_BF16>(tv, tbl_f32, bf16_s, f_low + li0);
+                    #pragma unroll
+                    for (int k = 0; k < K; ++k) {
+                        #pragma unroll
+                        for (int c = 0; c < BC; ++c) {
+                            const float d = __fsub_rn(xv[c], tv[k]);
+                            float br = __fmul_rn(d, d);
+                            if constexpr (HAS_W) {
+                                br = __fmul_rn(br, wv[c]);
+                            }
+                            const float cand = __fadd_rn(prev_c[c], br);
+                            if (cand < b_acc[c][k]) {
+                                b_acc[c][k] = cand;
+                                p_acc[c][k] = static_cast<uint8_t>(f);
+                            }
                         }
                     }
+                };
+                if constexpr (S::FULL_UNROLL) {
+                    #pragma unroll
+                    for (int f = 0; f < FAN; ++f) {
+                        fan_row(f);
+                    }
+                } else {
+                    #pragma unroll 4
+                    for (int f = 0; f < FAN; ++f) {
+                        fan_row(f);
+                    }
                 }
+            };
+            if constexpr (USE_BF16_SMEM) {
+                if (use_bf16) {
+                    run_fan(std::true_type{});
+                } else {
+                    run_fan(std::false_type{});
+                }
+            } else {
+                run_fan(std::false_type{});
             }
         } else {
             for (int f = 0; f < FAN; ++f) {
@@ -299,7 +339,7 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
                     const float tval = __ldg(tbl_f32 + f_low + li0 + k);
                     #pragma unroll
                     for (int c = 0; c < BC; ++c) {
-                        const float prev = best_s[c][pidx];
+                        const float prev = best_s[cur][c][pidx];
                         const float d = __fsub_rn(xv[c], tval);
                         float br = __fmul_rn(d, d);
                         if constexpr (HAS_W) {
@@ -315,31 +355,32 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
             }
         }
 
-        // Single-buffered best_s: synchronize reads before writing next step.
-        __syncthreads();
+        // A single buffer is read and rewritten in place, so every read must land
+        // before the first write; a double buffer writes the other half.
+        if constexpr (!S::DBL_BUF) {
+            __syncthreads();
+        }
         const int64_t row_off = static_cast<int64_t>(step + 1) * BACK_ROW_BYTES;
         #pragma unroll
         for (int c = 0; c < BC; ++c) {
             const int cl = c_local0 + c;
-            const bool mc = (cl < m);
-            #pragma unroll
-            for (int k = 0; k < K; ++k) {
-                best_s[c][li0 + k] = b_acc[c][k];
+            Vec v;
+            if constexpr (K == 4) {
+                v = make_float4(b_acc[c][0], b_acc[c][1], b_acc[c][2], b_acc[c][3]);
+            } else {
+                v = make_float2(b_acc[c][0], b_acc[c][1]);
             }
-            if (mc) {
-                const int lcol = loff + cl;
-                uint8_t* brow = back + static_cast<int64_t>(lcol) * stride_col_back + row_off;
-                if constexpr (NIBBLE) {
-                    if constexpr (K == 2) {
-                        brow[tid] = static_cast<uint8_t>((p_acc[c][1] << 4) | p_acc[c][0]);
-                    } else if constexpr (K == 4) {
-                        const uint16_t packed = static_cast<uint16_t>(
-                            static_cast<uint16_t>(p_acc[c][0])
-                            | (static_cast<uint16_t>(p_acc[c][1]) << 4)
-                            | (static_cast<uint16_t>(p_acc[c][2]) << 8)
-                            | (static_cast<uint16_t>(p_acc[c][3]) << 12));
-                        reinterpret_cast<uint16_t*>(brow)[tid] = packed;
-                    }
+            std::memcpy(&best_s[nxt][c][li0], &v, sizeof(Vec));
+            if (cl < m) {
+                uint8_t* brow = back + static_cast<int64_t>(loff + cl) * stride_col_back + row_off;
+                if constexpr (NIBBLE && K == 2) {
+                    brow[tid] = static_cast<uint8_t>((p_acc[c][1] << 4) | p_acc[c][0]);
+                } else if constexpr (NIBBLE) {
+                    reinterpret_cast<uint16_t*>(brow)[tid] = static_cast<uint16_t>(
+                        static_cast<uint16_t>(p_acc[c][0])
+                        | (static_cast<uint16_t>(p_acc[c][1]) << 4)
+                        | (static_cast<uint16_t>(p_acc[c][2]) << 8)
+                        | (static_cast<uint16_t>(p_acc[c][3]) << 12));
                 } else {
                     #pragma unroll
                     for (int k = 0; k < K; ++k) {
@@ -349,6 +390,7 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
             }
         }
         __syncthreads();
+        cur = nxt;
     }
 
     // Fused final step (step = steps - 1) + exact first-minimal argmin over 2^L states.
@@ -376,12 +418,15 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
         #pragma unroll
         for (int f = 0; f < FAN; ++f) {
             const int st = (li << RATE) | f;
-            const float tval = (USE_BF16_SMEM && all_bf16)
-                                   ? bf16_u16_to_f32(bf16_s[st])
-                                   : __ldg(tbl_f32 + st);
+            float tval;
+            if constexpr (USE_BF16_SMEM) {
+                tval = use_bf16 ? bf16_u16_to_f32(bf16_s[st]) : __ldg(tbl_f32 + st);
+            } else {
+                tval = __ldg(tbl_f32 + st);
+            }
             #pragma unroll
             for (int c = 0; c < BC; ++c) {
-                const float prev = best_s[c][li];
+                const float prev = best_s[cur][c][li];
                 const float d = __fsub_rn(xv[c], tval);
                 float br = __fmul_rn(d, d);
                 if constexpr (HAS_W) {
@@ -395,6 +440,8 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
             }
         }
     }
+    // Reduction scratch reuses best_s[0]: every class minimum must be read first.
+    __syncthreads();
 
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -413,8 +460,10 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
             }
         }
         if (lane == 0) {
-            red_val[c][warp] = bv;
-            red_idx[c][warp] = bs;
+            best_s[0][c][warp] = bv;
+            // Pack state index in normal-float mantissa bits (exponent 127) so
+            // no subnormal FTZ or NaN canonicalization can alter it.
+            best_s[0][c][32 + warp] = __uint_as_float(0x3F800000u | static_cast<uint32_t>(bs));
         }
     }
     __syncthreads();
@@ -424,11 +473,11 @@ __global__ void __launch_bounds__(THREADS) viterbi_a1_kernel(
         const int cl = c_local0 + c;
         if (cl < m) {
             const int lcol = loff + cl;
-            float bv = red_val[c][0];
-            int bs = red_idx[c][0];
+            float bv = best_s[0][c][0];
+            int bs = static_cast<int>(__float_as_uint(best_s[0][c][32]) & 0x007FFFFFu);
             for (int w = 1; w < NWARPS; ++w) {
-                const float ov = red_val[c][w];
-                const int os = red_idx[c][w];
+                const float ov = best_s[0][c][w];
+                const int os = static_cast<int>(__float_as_uint(best_s[0][c][32 + w]) & 0x007FFFFFu);
                 if ((ov < bv) || (ov == bv && os < bs)) {
                     bv = ov;
                     bs = os;
@@ -753,25 +802,25 @@ __global__ void __launch_bounds__(BF * 128) viterbi_r7_a2_u8_kernel(
     }
 }
 
-template <int RATE, int BC, int THREADS, bool USE_BF16_SMEM>
+template <typename S>
 void dispatch_a1_weighted(
     const float* xptr, const float* wptr, const float* tbl, const int32_t* ctl,
     uint8_t* back, int64_t* out, float* fcost,
     int cols, int steps, int nmax, int width, bool has_w, int dev_idx, cudaStream_t stream
 ) {
-    const int blocks = (width + BC - 1) / BC;
-    const int dyn_bytes = USE_BF16_SMEM ? kBf16SmemBytes : 0;
+    const int blocks = (width + S::BC - 1) / S::BC;
+    const int dyn_bytes = S::USE_BF16_SMEM ? kBf16SmemBytes : 0;
     if (has_w) {
         static std::atomic<uint64_t> configured_w{0};
-        auto fn = viterbi_a1_kernel<RATE, BC, THREADS, USE_BF16_SMEM, true>;
+        auto fn = viterbi_a1_kernel<S, true>;
         ensure_dyn_smem(configured_w, fn, dev_idx, dyn_bytes);
-        fn<<<blocks, THREADS, dyn_bytes, stream>>>(
+        fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
             xptr, wptr, tbl, ctl, back, out, fcost, cols, steps, nmax, width);
     } else {
         static std::atomic<uint64_t> configured_nw{0};
-        auto fn = viterbi_a1_kernel<RATE, BC, THREADS, USE_BF16_SMEM, false>;
+        auto fn = viterbi_a1_kernel<S, false>;
         ensure_dyn_smem(configured_nw, fn, dev_idx, dyn_bytes);
-        fn<<<blocks, THREADS, dyn_bytes, stream>>>(
+        fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
             xptr, nullptr, tbl, ctl, back, out, fcost, cols, steps, nmax, width);
     }
 }
@@ -910,42 +959,31 @@ void viterbi_a1_fused(
     int64_t* outp = states_out.data_ptr<int64_t>();
     float* fcostp = final_cost.data_ptr<float>();
 
-    if (rate == 4) {
-        if (bc == 4) {
-            dispatch_a1_weighted<4, 4, 256, false>(
-                xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
-        } else if (bc == 2) {
-            dispatch_a1_weighted<4, 2, 256, false>(
-                xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
-        } else if (bc == 1) {
-            dispatch_a1_weighted<4, 1, 256, false>(
-                xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
-        } else {
-            TORCH_CHECK(false, "viterbi_a1_fused rate=4 supports bc in {1, 2, 4}, got ", bc);
-        }
-    } else if (rate == 3) {
-        if (bc == 2) {
-            dispatch_a1_weighted<3, 2, 512, true>(
-                xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
-        } else if (bc == 1) {
-            dispatch_a1_weighted<3, 1, 512, true>(
-                xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
-        } else {
-            TORCH_CHECK(false, "viterbi_a1_fused rate=3 supports bc in {1, 2}, got ", bc);
-        }
-    } else if (rate == 5) {
-        if (bc == 4) {
-            dispatch_a1_weighted<5, 4, 256, true>(
-                xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
-        } else if (bc == 2) {
-            dispatch_a1_weighted<5, 2, 256, true>(
-                xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
-        } else if (bc == 1) {
-            dispatch_a1_weighted<5, 1, 256, true>(
-                xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
-        } else {
-            TORCH_CHECK(false, "viterbi_a1_fused rate=5 supports bc in {1, 2, 4}, got ", bc);
-        }
+    auto run = [&](auto spec) {
+        dispatch_a1_weighted<decltype(spec)>(
+            xptr, wptr, tbl, ctlp, backp, outp, fcostp, cols, steps, nmax, w, has_w, dev_idx, stream);
+    };
+    // A1Spec<RATE, BC, THREADS, BF16 smem, double buffer, full fan unroll, min CTAs/SM>.
+    // Shared memory per CTA = class minima (BUFS * BC * LOW * 4) + 32 KiB when BF16.
+    if (rate == 3 && bc == 2) {
+        run(A1Spec<3, 2, 512, true, false, true, 2>{});    // 16 + 32 KiB
+    } else if (rate == 3 && bc == 1) {
+        run(A1Spec<3, 1, 512, true, false, false, 1>{});   //  8 + 32 KiB
+    } else if (rate == 4 && bc == 4) {
+        run(A1Spec<4, 4, 256, false, true, false, 3>{});   // 32 KiB (3 CTA/SM, 1 barrier/step, co-resides with R=3)
+    } else if (rate == 4 && bc == 2) {
+        run(A1Spec<4, 2, 256, false, true, false, 4>{});   // 16 KiB
+    } else if (rate == 4 && bc == 1) {
+        run(A1Spec<4, 1, 256, false, false, false, 1>{});  //  4 KiB
+    } else if (rate == 5 && bc == 4) {
+        run(A1Spec<5, 4, 256, true, true, false, 2>{});    // 16 + 32 KiB
+    } else if (rate == 5 && bc == 2) {
+        run(A1Spec<5, 2, 256, true, false, false, 1>{});   //  4 + 32 KiB
+    } else if (rate == 5 && bc == 1) {
+        run(A1Spec<5, 1, 256, true, false, false, 1>{});   //  2 + 32 KiB
+    } else {
+        TORCH_CHECK(false, "viterbi_a1_fused rate=", rate, " does not support bc=", bc,
+                    " (rate 3: bc in {1, 2}; rates 4, 5: bc in {1, 2, 4})");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

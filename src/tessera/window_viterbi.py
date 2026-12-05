@@ -218,16 +218,34 @@ def _cuda_ext(device):
     return payload if status == "loaded" else None
 
 
+#: Full four-column-group multiplier for ``R=4, BC=4`` in ``_cuda_bc``: widen
+#: from ``BC=2`` (16 KiB double-buffered, ``MIN_BLOCKS=4``) to ``BC=4`` (32 KiB
+#: double-buffered, ``MIN_BLOCKS=3``) once the plan width holds at least this
+#: many full four-column groups per SM (``width // 4 >= 2 * sm_count``).
+_A1_R4_BC4_MIN_CTAS_PER_SM = 2
+
+
 def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int) -> int:
     """Columns per CTA for the CUDA C++ kernel, derived from ``sm_count``.
 
     Keeps at least one CTA per SM on narrow widths and scales up to four
     columns per CTA on wide batches (two columns at ``R=3``, whose per-column
-    class buffer is 2048 floats).
+    class buffer is 2048 floats; at ``R=4``, ``BC=4`` begins at
+    ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns, i.e. at least
+    ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column groups).
     """
     sm = max(1, int(sm_count))
     if cuda_kind == "a1" and rate == 3:
         return 2 if width >= 2 * sm else 1
+    if cuda_kind == "a1" and rate == 4:
+        # BC=4 uses 256-thread double-buffered CTAs (32 KiB static SMEM,
+        # MIN_BLOCKS=3).  Below 2 * sm full four-column groups, BC=2 (16 KiB,
+        # MIN_BLOCKS=4) doubles CTA count and co-resides better alongside R=3;
+        # at width >= 4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm (at least 2 * sm full
+        # four-column groups), BC=4 halves FP32 table loads per column.
+        if width >= 4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm:
+            return 4
+        return 2 if width >= sm else 1
     if width >= 4 * sm:
         return 4
     if width >= sm:
