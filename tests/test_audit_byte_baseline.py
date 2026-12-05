@@ -13,6 +13,8 @@ from functools import cache
 from pathlib import Path
 
 import pytest
+import torch
+from _tied_vocab import CHOICES
 
 import tessera.export as export_module
 import tessera.scale_channel
@@ -633,3 +635,26 @@ def test_mixed_dense_partitions_preserve_source_wire_bytes(tmp_path, monkeypatch
             expected.append((role, 32, unit.blob))
     assert [role for role, _ in parsed] == [role for role, _, _ in expected]
     assert blob == pack_fused(expected)
+
+
+@pytest.mark.parametrize("choice", CHOICES)
+def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice):
+    from _tied_vocab import CONFIG, KEY, OWNER, cpu_repack, source
+    from tessera.embedding_export import plan_embedding, encode_embedding
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+    from tessera.serving.residency import resident_storage_bytes
+
+    weight = source(tmp_path)
+    plan = plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CONFIG, choice, 2, backend="gfx1201")
+    data, scheme, record, ref = encode_embedding(weight, plan, verify=True, fit_tp=2, stock_twin=True)
+    blob = data.numpy().tobytes()
+    assert len(blob) == scheme["wire_bytes"] == record["container_bytes"]
+    assert scheme["structure"] == record["structure"] == "tied_vocab"
+    cpu_repack(monkeypatch)
+    for tp, rank in ((1, 0), (2, 0), (2, 1)):
+        width = 128 // tp
+        cut = (rank * width, (rank + 1) * width)
+        prepared = prepare_tied_vocab(blob, scheme, cut, weight.device, 1.0 if choice["grid"] == "E2M1x2" else None)
+        price = record["resident_bytes_resident_mode"] if tp == 1 else record["resident_bytes_by_rank"][rank]
+        assert resident_storage_bytes(prepared.named_tensors()) == price
+        assert torch.equal(prepared.gather(torch.arange(width)), ref[slice(*cut)])

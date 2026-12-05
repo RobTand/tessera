@@ -83,7 +83,7 @@ from ..regdirect_launch import REGDIRECT_T2_PAIR
 from .flags import latched_path
 from ..e4m3_operands import COMPACT_F16_DECODER as DECODER_NATIVE_WINDOW_MOE_COMPACT_F16
 from .dispatch_spec import DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2
-from ..metadata import ACTIVATION_OPERATORS
+from ..metadata import ACTIVATION_OPERATORS, FP8_T1_UNFLOORED
 from .scheme import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, NVFP4_ACTIVATION_CONTRACT)
 
@@ -454,6 +454,8 @@ def _process_rank():
 
 
 def _selected_terms(contract):
+    if contract == FP8_T1_UNFLOORED:
+        return 1
     return ACTIVATION_OPERATORS.get(contract, {}).get("num_terms")
 
 
@@ -478,7 +480,7 @@ def observe_routes():
 def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
                shape: str = "", contract: str = "", state: str = "served",
                reason=None, decoder: str = "", platform: "str | None" = None,
-               kernel_schedule=None) -> None:
+               kernel_schedule=None, prepared=None) -> None:
     """Record the latest dispatch route on ``layer``.  Never raises.
 
     TWO-PHASE USE.  Write ``state="error"`` with a reason before a launch and
@@ -520,6 +522,9 @@ def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
             # unobserved rather than as a claim.
             "kernel_schedule": kernel_schedule,
         }
+        if prepared is not None and _ROUTE_EVENTS is not None:
+            from .storage import storage_identity
+            values.update(owner_id=id(layer), storage_id=storage_identity(prepared.named_tensors()))
         for field in ROUTE_FIELDS:
             setattr(layer, f"{ATTR_PREFIX}{field}", values[field])
         trace = _TRACE

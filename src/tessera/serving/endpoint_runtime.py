@@ -83,6 +83,45 @@ def resident_bytes(model):
     return result
 
 
+def storage_observation(model, worker_allocations=None):
+    from itertools import chain
+    from .storage import resident_storage_bytes, storage_allocations, storage_identity
+
+    def planes(module):
+        resident = getattr(getattr(module, "quant_method", None), "resident_tensors", None)
+        return chain(module.named_parameters(recurse=False), module.named_buffers(recurse=False),
+                     resident(module) if callable(resident) else ())
+
+    aliases = dict(model.named_modules(remove_duplicate=False))
+    allocations = storage_allocations(tensor for module in model.modules() for tensor in planes(module))
+    if worker_allocations is not None:
+        worker_allocations.update(allocations)
+    result = {"unique_resident_bytes": sum(size for _, _, size in allocations)}
+    embed = aliases.get("model.embed_tokens")
+    if hasattr(embed, "tied_storage_id"):
+        head = aliases.get("lm_head")
+        ew.require(head is embed, "tied_vocab lm_head has a different owner")
+        storage = storage_identity(embed.prepared.named_tensors())
+        ew.require(storage == head.tied_storage_id, "tied_vocab prepared storage changed")
+        retained = resident_storage_bytes((name, tensor) for module in (embed, head)
+            for name, tensor in planes(module) if tensor.dtype.is_floating_point
+            and tuple(tensor.shape) == (embed.num_embeddings_per_partition, embed.embedding_dim)
+            and str(tensor.dtype) == "torch.bfloat16")
+        ew.require(retained == 0, "tied_vocab retained BF16 table")
+        result["tied_vocab"] = {"owner_ids": [id(embed), id(head)], "storage_id": storage,
+                                "unique_resident_bytes": resident_storage_bytes(chain(planes(embed), planes(head))),
+                                "retained_bf16_table_bytes": retained}
+    elif embed is not None and (head := aliases.get("lm_head")) is not None:
+        tables = [(name, layer.weight) for name, layer in (("embedding", embed), ("head", head))
+                  if getattr(layer, "weight", None) is not None]
+        if len(tables) == 2:
+            result["vocab_tables"] = {"owner_ids": [id(embed), id(head)],
+                                      "storage_ids": [storage_identity([table]) for table in tables],
+                                      "dtypes": [str(t.dtype) for _, t in tables],
+                                      "unique_resident_bytes": resident_storage_bytes(tables)}
+    return result
+
+
 class LoadCapture:
     """Join source-file ranges to inputs that successful weight callbacks consume."""
 
@@ -160,7 +199,7 @@ class LoadCapture:
     def record(self, model):
         return {"model_path": str(self.root), "load_started_unix": self.started,
                 "load_finished_unix": time.time(), "files": self.files, "inputs": self.inputs,
-                "resident": resident_bytes(model)}
+                "resident": resident_bytes(model), "storage": storage_observation(model)}
 
 
 def capture_load_weights(loader, model, model_config, operation):
@@ -279,14 +318,17 @@ def observe_worker(worker, request_id):
     if draft is not None and draft is not models[0]:
         models.append(draft)
     records = []
+    allocations = set()
     for model in models:
         record = getattr(model, "_tessera_endpoint_load", None)
         ew.require(record is not None, "loaded model has no runtime loader byte observations: "
                    + getattr(model, "_tessera_endpoint_error", "unsupported loader"))
         ew.require(resident_bytes(model) == record["resident"], "resident model bytes changed after the observed load")
+        ew.require(storage_observation(model, allocations) == record["storage"], "resident storage changed after load")
         records.append(record)
     return {"rank": rank, "world_size": world, "owner": process_owner(), "request_id": request_id,
-            "observed_unix": time.time(), "models": records}
+            "observed_unix": time.time(), "models": records,
+            "unique_resident_bytes": sum(size for _, _, size in allocations)}
 
 
 def install():

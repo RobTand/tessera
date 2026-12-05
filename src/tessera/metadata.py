@@ -9,7 +9,7 @@ import re
 from typing import Any, Mapping
 
 from . import SUPPORTED_QUANT_METHODS
-from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE
+from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE, STRUCTURE_TIED_VOCAB, VOCAB_OWNER
 
 METADATA_API_VERSION = "tessera.producer-metadata.v1"
 
@@ -563,6 +563,7 @@ FP8_ACTIVATION_CONTRACT = "fp8_per_token_dynamic"
 BF16_ACTIVATION_CONTRACT = "bf16_unquantized"
 
 NVFP4_T2 = "e2m1_group16_ue4m3_dynamic_t2"
+FP8_T1_UNFLOORED = "e4m3_per_row_unfloored"
 FP8_T2 = "e4m3_per_row_unfloored_t2"
 
 
@@ -665,10 +666,18 @@ def module_activation_contract(family: str, fields: Mapping, target: str) -> str
     if family not in ROUTES:
         raise ValueError(f"{target}: unknown activation_contract family {family!r}")
     route = ROUTES[family]
-    operator = fields.get("activation_contract", route["activation_contract"])
-    if operator not in route["activation_contracts"]:
+    tied = fields.get("structure") == STRUCTURE_TIED_VOCAB
+    vocab_plan = target == VOCAB_OWNER + ".weight" and "structure" not in fields
+    choices = route["activation_contracts"]
+    default = route["activation_contract"]
+    if family == TESSERA_FP8 and (tied or vocab_plan):
+        choices = (FP8_T1_UNFLOORED, FP8_T2) if tied else (*choices, FP8_T1_UNFLOORED)
+        if tied:
+            default = FP8_T1_UNFLOORED
+    operator = fields.get("activation_contract", default)
+    if operator not in choices:
         raise ValueError(f"{target}: activation_contract {operator!r} is invalid for {family}; "
-                         f"expected one of {route['activation_contracts']}")
+                         f"expected one of {choices}")
     groups = fields.get("groups", {})
     if isinstance(groups, Mapping):
         for name, group in groups.items():
@@ -679,12 +688,14 @@ def module_activation_contract(family: str, fields: Mapping, target: str) -> str
 
 
 def requires_input_global_scale(operator: str) -> bool:
-    return operator != BF16_ACTIVATION_CONTRACT and ACTIVATION_OPERATORS[operator]["requires_input_global_scale"]
+    return operator not in (BF16_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED) and ACTIVATION_OPERATORS[operator]["requires_input_global_scale"]
 
 
 def activation_quant_method(operator: str) -> str:
     if operator == BF16_ACTIVATION_CONTRACT:
         return SUPPORTED_QUANT_METHODS[0]
+    if operator == FP8_T1_UNFLOORED:
+        return "tessera_activation_v1"
     return ACTIVATION_OPERATORS[operator]["required_quant_method"]
 
 

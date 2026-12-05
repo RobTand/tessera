@@ -182,6 +182,7 @@ def rdna_dense_resident_bytes(
     *,
     backend: str,
     activation_contract: str | None = None,
+    tied_vocab: bool = False,
 ) -> int:
     """Price a dense RDNA register-direct module as served by bf16/fp8/nvfp4 routes.
 
@@ -201,7 +202,7 @@ def rdna_dense_resident_bytes(
     cols = _exact_int(cols, "cols")
     if rows <= 0 or cols <= 0:
         raise ValueError("invalid RDNA dense module geometry")
-    total = 0 if family == "TESSERA_NVFP4" else rows * 4
+    total = 0 if tied_vocab or family == "TESSERA_NVFP4" else rows * 4
     role_rows = 0
     for role in native_roles:
         count = _exact_int(role["rows"], "rows")

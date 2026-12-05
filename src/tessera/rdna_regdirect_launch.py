@@ -36,3 +36,8 @@ RDNA_REGDIRECT_DECODERS: frozenset[str] = frozenset(decoder for _, decoder in RD
 def is_rdna_regdirect_decoder(decoder: str) -> bool:
     """Return True iff ``decoder`` names an RDNA register-direct serving launch."""
     return decoder in RDNA_REGDIRECT_DECODERS
+
+
+def gather_pair(grid):
+    suffix = {"E4M3": "e4m3", "BF16": "bf16", "E2M1x2": "e2m1"}[grid]
+    return "tessera::rdna_regdirect_gather_" + suffix, "native_rdna_regdirect_gather_" + suffix

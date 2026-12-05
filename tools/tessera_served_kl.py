@@ -15,9 +15,11 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import served_kl as kl
 from tessera.image_metadata import CENSUS_IMAGE_ENV, declared_reference
-from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_PLATFORMS
+from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_PLATFORMS, gather_pair
+from tessera.metadata import FP8_T2
+from tessera.serving.rdna_target import rdna_launch_pair
 from tessera.serving.census import STRUCTURE_BY_RECORD_KIND
-from tessera.serving.residency import resident_storage_bytes
+from tessera.serving.storage import resident_storage_bytes, storage_identity
 from tessera.serving.telemetry import observe_routes
 
 CHUNK_ROWS = 16
@@ -53,17 +55,31 @@ def audit_pricing(modules, manifest_total):
 
 def audit_routes(events, modules, platform_name, routes):
     seen = set()
+    tied_ops = {}
     for layer, route in events:
         kl.require(layer in modules, "observed route outside priced modules")
         name, spec = modules[layer]
         kl.require(route is not None, f"incomplete route for {name}")
         structure = spec.get("structure", "dense")
-        kl.require(structure in routes and STRUCTURE_BY_RECORD_KIND.get(route["kind"]) == structure,
-                   f"unexpected route for {name}: {route}")
         kl.require(route["platform"] == platform_name, f"route platform for {name}: {route['platform']}, expected {platform_name}")
         kl.require(route["state"] == "served", f"route state for {name}: {route['state']}")
         pair = route["symbol"], route["decoder"]
-        kl.require(pair in RDNA_REGDIRECT_PAIRS, f"non-RDNA route for {name}: {pair}")
+        if structure == "tied_vocab":
+            kind = route["kind"]
+            family = {"BF16": "value", "E4M3": "e4m3", "E2M1x2": "e2m1"}[spec["grid"]]
+            expected = {"tied_vocab_gather": gather_pair(spec["grid"]),
+                        "tied_vocab_projection": rdna_launch_pair(family, structure="dense",
+                                                            two_term=spec["activation_contract"] == FP8_T2)}
+            kl.require(kind in expected and pair == expected[kind] and route["contract"] == spec["activation_contract"],
+                       f"unexpected tied_vocab route for {name}: {route}")
+            kl.require(route.get("owner_id") == id(layer)
+                       and route.get("storage_id") == storage_identity(layer.quant_method.resident_tensors(layer)),
+                       f"tied_vocab owner or storage mismatch for {name}")
+            tied_ops.setdefault(layer, set()).add(kind)
+        else:
+            kl.require(structure in routes and STRUCTURE_BY_RECORD_KIND.get(route["kind"]) == structure,
+                       f"unexpected route for {name}: {route}")
+            kl.require(pair in RDNA_REGDIRECT_PAIRS, f"non-RDNA route for {name}: {pair}")
         group = routes[structure]
         for key in ("symbol", "decoder", "platform", "state"):
             group[key + "s"].add(route[key])
@@ -71,6 +87,8 @@ def audit_routes(events, modules, platform_name, routes):
         counts[name] = counts.get(name, 0) + 1
         seen.add(layer)
     for layer, (name, spec) in modules.items():
+        if spec.get("structure") == "tied_vocab":
+            kl.require(len(tied_ops.get(layer, ())) == 2, f"missing tied_vocab gather or projection for {name}")
         kl.require(layer in seen, f"missing route for {name} ({spec.get('structure', 'dense')})")
     kl.require(all(group["module_dispatches"] for group in routes.values()), "missing dense or routed_moe route")
 
@@ -123,7 +141,7 @@ def score(args, llm, model, sampling, runtime, snapshot):
         checkpoint["weight_index_sha256"] = files["model.safetensors.index.json"]
     modules = live_modules(model, manifest)
     routes = {structure: dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
-              for structure in ("dense", "routed_moe")}
+              for structure in {"dense", "routed_moe"} | {spec.get("structure", "dense") for _, spec in modules.values()}}
     windows, anchors, chunks = [], [], []
     shape = (gate["rows"] - 1, teacher["vocab_size"])
     for i, record in enumerate(records):
