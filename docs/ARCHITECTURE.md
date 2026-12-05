@@ -44,7 +44,8 @@ BF16 table bytes. The served-KL audit requires both operations on the same
 allocations. These observations do not qualify a runtime contract cell.
 
 Run `python -m tessera.vocab_swap SOURCE BF16_SAFETENSORS NEW_DIRECTORY --entry JSON`
-to change the vocabulary of a monolithic serving checkpoint. Supply
+to change the vocabulary of a monolithic serving checkpoint. A source-precision
+body derives its ignore list from the same tensor ownership rules as a full export. Supply
 `--input-global-scale VALUE` for W4A4. The exporter reopens the result and
 checks each body tensor's name, dtype, shape and SHA-256 payload digest before
 publishing the directory. The serving manifest records these digests.

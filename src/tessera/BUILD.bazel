@@ -3013,6 +3013,7 @@ ts_py_library(
         ":checkpoint_files",
         ":checkpoint_identity",
         ":embedding_export",
+        ":export_serving",
         ":fused",
         ":metadata",
         ":serving_parts",

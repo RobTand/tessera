@@ -167,14 +167,20 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
 
 
 @pytest.mark.parametrize("exported", [0], indirect=True)
-def test_swap_preserves_body_and_index(exported, tmp_path):
+@pytest.mark.parametrize("stock_body", [False, True])
+def test_swap_preserves_body_and_index(exported, tmp_path, stock_body):
     from tessera.vocab_swap import swap_vocab
     src = tmp_path / "source"
     # The experiment starts with a BF16 passthrough table in a serving checkpoint.
     p = load_file(src / "model.safetensors")
+    linear = "model.layers.0.self_attn.q_proj.weight"
+    p[linear] = torch.eye(64, dtype=torch.bfloat16)
     save_file(p, exported / "model.safetensors")
     cfg = json.loads((exported / "config.json").read_text())
-    cfg["quantization_config"].update(config_groups={}, ignore=[OWNER])
+    if stock_body:
+        del cfg["quantization_config"]
+    else:
+        cfg["quantization_config"].update(config_groups={}, ignore=[OWNER, "model.layers.0.self_attn.qkv_proj"])
     (exported / "config.json").write_text(json.dumps(cfg))
     manifest = json.loads((exported / "tessera_serving_manifest.json").read_text())
     manifest.update(modules={}, plan={KEY: "PASSTHROUGH"})
@@ -185,11 +191,14 @@ def test_swap_preserves_body_and_index(exported, tmp_path):
     out = tmp_path / "swap"
     swap_vocab(exported, src / "model.safetensors", out, CHOICES[1], device="cpu")
     actual = load_file(out / "model.safetensors")
-    assert set(actual) == {WIRE, "model.norm.weight"}
+    assert set(actual) == {WIRE, "model.norm.weight", linear}
+    assert torch.equal(actual[linear], p[linear])
     assert torch.equal(p["model.norm.weight"].view(torch.uint8), actual["model.norm.weight"].view(torch.uint8))
     assert set(json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]) == set(actual)
     quant = json.loads((out / "config.json").read_text())["quantization_config"]
-    assert OWNER not in quant["ignore"] and quant["quant_method"] != "tessera"
+    assert quant["ignore"] == ["model.layers.0.self_attn.qkv_proj"]
+    assert quant["schema_minor"] > 0 and quant["tp_agnostic"]
+    assert quant["quant_method"] != "tessera"
 
 
 def test_tied_scheme_refuses_conflicting_bindings(runtime_modules, monkeypatch):

@@ -16,7 +16,7 @@ from .checkpoint_identity import SourceSnapshot, read_serving_manifest, sha256_f
 from .source_digest_cache import SourceDigestCache
 from .checkpoint_files import auxiliary_files
 from .embedding_export import EMBEDDING_WEIGHT, OWNER, encode_embedding, plan_embedding
-from .metadata import requires_input_global_scale
+from .metadata import SUPPORTED_QUANT_METHODS, requires_input_global_scale
 from .serving_parts import checkpoint_quant_method, git_hash, summarize_modules
 from .serving_plan import validate_serving_plan
 from .stock import vllm_fp4_predicate
@@ -46,12 +46,21 @@ def swap_vocab(src, bf16, out, spec, *, device, input_global_scale=None):
         snapshot.watch(path)
     cfg = json.loads((src / "config.json").read_text())
     manifest = read_serving_manifest(src / MANIFEST)
-    quant = cfg["quantization_config"]
-    groups = quant["config_groups"]
     modules = manifest["modules"]
     inventory = source_inventory(src, snapshot=snapshot)
     if set(inventory.values()) != {WEIGHTS}:
         raise ValueError("vocabulary swap requires one monolithic model.safetensors")
+    quant = cfg.get("quantization_config")
+    if quant is None and not modules:
+        from .export_serving import ignored_modules, serving_quantization_config
+
+        with safe_open(str(src / WEIGHTS), framework="pt") as body:
+            ignore = {name for key in inventory for name in ignored_modules(
+                key, body.get_slice(key).get_shape(), cfg["architectures"][0], config=cfg, tensor_names=inventory)}
+        quant = cfg["quantization_config"] = serving_quantization_config({}, sorted(ignore))
+    if not isinstance(quant, dict) or quant.get("quant_method") not in SUPPORTED_QUANT_METHODS:
+        raise ValueError("vocabulary swap requires a Tessera or source-precision body")
+    groups = quant["config_groups"]
     previous = modules.get(OWNER)
     if "lm_head" in modules or any("lm_head" in group["targets"] for group in groups.values()):
         raise ValueError("independent lm_head declaration in fixed body")
