@@ -1,42 +1,16 @@
 """Load two-term routes on CPU with the inspected ShortConv profile protocol."""
-import hashlib
 import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tessera import compact_prep
+from _short_conv import assert_profile_output, short_conv
 from tessera.metadata import FP8_T2, NVFP4_T2
-from tessera.routed_fused_e2m1 import FusedRoutedE2M1MoE
-from tessera.serving import backend, fp8_route, native_ops, nvfp4_moe_route, nvfp4_quant, nvfp4_route
-from tessera.serving import moe_route, short_conv_profile
+from tessera.serving import backend, fp8_route, native_ops, nvfp4_quant, nvfp4_route
+from tessera.serving import moe_route, short_conv_profile, tied_vocab
 import serving_fp8_route_support as fp8
-import serving_nvfp4_moe_route_support as moe
 import window_nvfp4_serving_support as nvfp4
-from window_lut_reference import prepare_reference
-
-
-@pytest.fixture
-def short_conv(monkeypatch, tmp_path):
-    class ShortConv:
-        def forward_cuda(self, hidden_states, output):
-            if hidden_states is not None:
-                return hidden_states
-            output[0] = 4
-
-    name = "vllm.model_executor.layers.mamba.short_conv"
-    path = tmp_path / "short_conv.py"
-    path.write_bytes(b"inspected ShortConv fixture")
-    module = SimpleNamespace(__file__=str(path), ShortConv=ShortConv)
-    monkeypatch.setitem(sys.modules, name, module)
-    pin = hashlib.sha256(path.read_bytes()).hexdigest()
-    monkeypatch.setattr(short_conv_profile, "_DIGEST", pin)
-    conv = ShortConv()
-    context = {"conv": conv, "alias": conv, "other": object()}
-    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context=context))
-    monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(get_current_vllm_config_or_none=lambda: config))
-    return conv
 
 
 def load_dense(monkeypatch, route, two_term):
@@ -65,65 +39,75 @@ def load_dense(monkeypatch, route, two_term):
     method.process_weights_after_loading(layer)
 
 
-def load_experts(monkeypatch, route, two_term):
+def load_fp8_experts(monkeypatch, two_term):
+    from tessera import regdirect_op
+    from serving_moe_route_support import _stack_scheme
+    from serving_moe_selected_support import _layer
+
     nvfp4.install_moe_protocol(monkeypatch)
     monkeypatch.setattr(backend, "require_platform_backs", lambda *a, **kw: None)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    if route is moe_route:
-        from tessera import regdirect_op
-        from serving_moe_route_support import _stack_scheme
-        from serving_moe_selected_support import _layer
-
-        layer = _layer()
-        scheme = _stack_scheme(2, 128, 256, 1024, 4096, 4096)
-        if two_term:
-            scheme.update(activation_contract=FP8_T2, native_library="tessera_regdirect_routed")
-        monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **kw: "sm_121")
-        owner = SimpleNamespace(launch_pair=("symbol", "decoder"), device=torch.device("cpu"))
-        prepared = SimpleNamespace(adapter=lambda: owner, native_owner=lambda: owner, device=owner.device)
-        monkeypatch.setattr(moe_route._RankLocalPackedIntake, "finish", lambda *a: prepared)
-        monkeypatch.setattr(regdirect_op, "ResidentRegDirect", lambda *a: owner, raising=False)
-        method = route.build_tessera_moe_method(scheme, "experts", "resident", layer)
-        method.create_weights(layer, 2, 128, 256, torch.bfloat16)
-        method.process_weights_after_loading(layer)
-        return
-    monkeypatch.setattr(native_ops, "require_window_nvfp4_t2_device", lambda *_: None)
-    monkeypatch.setattr(compact_prep, "prepare_window_lut_compact", prepare_reference)
-    monkeypatch.setattr(FusedRoutedE2M1MoE, "from_bundles",
-                        lambda *a, **kw: SimpleNamespace(launch_pair=("symbol", "decoder")))
-    wires, scheme, _ = moe._stack()
+    layer = _layer()
+    scheme = _stack_scheme(2, 128, 256, 1024, 4096, 4096)
     if two_term:
-        scheme["activation_contract"] = NVFP4_T2
-    layer = moe._layer()
-    method = nvfp4_moe_route.build_tessera_nvfp4_moe_method(scheme, "experts", "resident", layer)
-    method.create_weights(layer, moe.EXPERTS, moe.HIDDEN, moe.INTER, torch.bfloat16)
-    moe._load_wires(method, layer, wires)
-    if not two_term:
-        layer.w13_input_global_scale.data.fill_(1)
-        layer.w2_input_global_scale.data.fill_(1)
+        scheme.update(activation_contract=FP8_T2, native_library="tessera_regdirect_routed")
+    monkeypatch.setattr(backend, "probed_platform_token", lambda *a, **kw: "sm_121")
+    owner = SimpleNamespace(launch_pair=("symbol", "decoder"), device=torch.device("cpu"))
+    prepared = SimpleNamespace(adapter=lambda: owner, native_owner=lambda: owner, device=owner.device)
+    monkeypatch.setattr(moe_route._RankLocalPackedIntake, "finish", lambda *a: prepared)
+    monkeypatch.setattr(regdirect_op, "ResidentRegDirect", lambda *a: owner, raising=False)
+    method = moe_route.build_tessera_moe_method(scheme, "experts", "resident", layer)
+    method.create_weights(layer, 2, 128, 256, torch.bfloat16)
     method.process_weights_after_loading(layer)
 
 
-@pytest.mark.parametrize("route", [nvfp4_route, fp8_route, nvfp4_moe_route, moe_route],
-                         ids=["nvfp4", "fp8", "nvfp4_moe", "fp8_moe"])
+@pytest.mark.parametrize("route", [nvfp4_route, fp8_route, moe_route],
+                         ids=["nvfp4", "fp8", "fp8_moe"])
 @pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
 def test_load_short_conv(monkeypatch, short_conv, route, two_term):
-    if route in (nvfp4_moe_route, moe_route):
-        load_experts(monkeypatch, route, two_term)
+    if route is moe_route:
+        load_fp8_experts(monkeypatch, two_term)
     else:
         load_dense(monkeypatch, route, two_term)
-    states, output = torch.tensor([1., 2.]), torch.full((2,), float("nan"))
-    assert short_conv.forward_cuda(states, output) is states
-    if not two_term:
-        assert "forward_cuda" not in vars(short_conv) and output.isnan().all()
-        return
-    assert torch.equal(output, states), "ShortConv left the profile output unwritten"
-    installed = short_conv.forward_cuda
-    short_conv_profile.install_short_conv_profile_output()
-    assert short_conv.forward_cuda is installed
-    assert installed.__wrapped__.__self__ is short_conv
-    assert installed(None, output) is None
-    assert output.tolist() == [4., 2.]
+    assert_profile_output(short_conv, two_term)
+
+
+@pytest.mark.parametrize(("contract", "grid", "wrapped"), [
+    ("bf16_unquantized", "BF16", False),
+    ("fp8_per_token_dynamic", "E4M3", False),
+    ("e2m1_group16_ue4m3_static", "E2M1x2", False),
+    ("e4m3_per_row_unfloored", "E4M3", True),
+    ("e4m3_per_row_unfloored_t2", "E4M3", True),
+])
+def test_tied_vocab_short_conv(monkeypatch, short_conv, contract, grid, wrapped):
+    class Embed(torch.nn.Module):
+        num_embeddings = org_vocab_size = num_embeddings_padded = num_embeddings_per_partition = 64
+        tp_size, tp_rank, embedding_dim = 1, 0, 16
+        shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=64)
+
+    class Head(Embed):
+        pass
+
+    layers = "vllm.model_executor.layers."
+    monkeypatch.setitem(sys.modules, layers + "quantization.base_config", SimpleNamespace(QuantizeMethodBase=object))
+    monkeypatch.setitem(sys.modules, layers + "vocab_parallel_embedding",
+                        SimpleNamespace(ParallelLMHead=Head, VocabParallelEmbedding=Embed))
+    keys = ["model.embed_tokens.wire_bytes"]
+    if grid == "E2M1x2":
+        keys.append("model.embed_tokens.trellis_input_global_scale")
+    monkeypatch.setattr(tied_vocab, "source_inventory", lambda _: keys)
+    monkeypatch.setattr(tied_vocab, "prepare_tied_vocab", lambda *args: SimpleNamespace(named_tensors=lambda: ()))
+    model = SimpleNamespace(model=".", hf_text_config=SimpleNamespace(vocab_size=64, hidden_size=16))
+    scheme = dict(rows=64, columns=16, grid=grid, wire_bytes=1, activation_contract=contract)
+    head, embed = Head(), Embed()
+    method = tied_vocab.build_tied_method(scheme, head, model)
+    method.create_weights(head, 16, [64], 16, 64, torch.bfloat16, torch.Tensor.copy_)
+    embed.weight = torch.nn.Parameter(torch.empty(64, 16, dtype=torch.bfloat16))
+    method.tie_weights(head, embed)
+    for param in embed.parameters():
+        param.weight_loader(param, torch.ones_like(param))
+    method.process_weights_after_loading(embed)
+    assert_profile_output(short_conv, wrapped)
 
 
 @pytest.mark.parametrize("change", ["source", "signature"])

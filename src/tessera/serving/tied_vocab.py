@@ -14,6 +14,7 @@ from ..metadata import FP8_T1_UNFLOORED, FP8_T2, requires_input_global_scale
 from ..vocab_geometry import VOCAB_OWNER, require_tied_vocab, require_vocab_keys, tied_partition
 from .embedding import check_global_ids
 from . import rdna_target
+from .short_conv_profile import install_short_conv_profile_output
 from .storage import storage_identity
 from .scheme import parse_compact_blob_for_scheme
 from .telemetry import emit_route
@@ -148,6 +149,8 @@ def build_tied_method(scheme, head, model):
             layer.tied_storage_id = storage_identity(layer.prepared.named_tensors())
             for field in fields:
                 delattr(layer, field)
+            if scheme["activation_contract"] in (FP8_T1_UNFLOORED, FP8_T2):
+                install_short_conv_profile_output()
 
         def resident_tensors(self, layer):
             return layer.prepared.named_tensors()
