@@ -184,3 +184,31 @@ def test_unknown_impl_is_refused():
     targets = torch.randn(64, 32, device="cuda")
     with pytest.raises(GrammarError):
         viterbi_columns(targets, forest, ConvCode(), 0, span=2, impl="fast")
+
+
+def test_persistent_tcq_plan_survives_inference_mode_transition():
+    """A cached ``_TCQPlan`` allocated inside ``torch.inference_mode()`` must
+    remain reusable outside it, and vice versa (#2509)."""
+    forest = build_forest(7, grid=grid("E2M1x2"))
+    torch.manual_seed(93)
+    first = torch.randn(64, 32, device="cuda")
+    second = torch.randn(64, 32, device="cuda")
+    want_first = viterbi_columns(first, forest, ConvCode(), 0, span=2, impl="reference")
+    want_second = viterbi_columns(second, forest, ConvCode(), 0, span=2, impl="reference")
+
+    # Direction 1: populate persistent cache inside inference_mode, then hit outside it.
+    tcq_plan_cache_clear()
+    with torch.inference_mode():
+        got = viterbi_columns(first.clone(), forest, ConvCode(), 0, span=2, impl="graph")
+        assert torch.equal(got[0], want_first[0]) and torch.equal(got[1], want_first[1]) and got[2] == want_first[2]
+    got = viterbi_columns(second, forest, ConvCode(), 0, span=2, impl="graph")
+    assert torch.equal(got[0], want_second[0]) and torch.equal(got[1], want_second[1]) and got[2] == want_second[2]
+
+    # Direction 2: populate persistent cache outside inference_mode, then hit inside it.
+    tcq_plan_cache_clear()
+    got = viterbi_columns(first, forest, ConvCode(), 0, span=2, impl="graph")
+    assert torch.equal(got[0], want_first[0]) and torch.equal(got[1], want_first[1]) and got[2] == want_first[2]
+    with torch.inference_mode():
+        got = viterbi_columns(second.clone(), forest, ConvCode(), 0, span=2, impl="graph")
+        assert torch.equal(got[0], want_second[0]) and torch.equal(got[1], want_second[1]) and got[2] == want_second[2]
+    tcq_plan_cache_clear()

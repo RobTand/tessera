@@ -404,9 +404,13 @@ def _tcq_plan(key, *, device, rows, cols, dtype, weight_dtype, forest, code,
     if plan is not None:
         plans.move_to_end(key)
         return plan
-    plan = _TCQPlan(device=device, rows=rows, cols=cols, dtype=dtype,
-                    weight_dtype=weight_dtype, forest=forest, code=code,
-                    completion=completion, span=span, owns_input=True)
+    # Persistent buffers outlive the call that allocates them and are updated
+    # in place on cache hits; keep them normal tensors even when first
+    # allocated inside ``torch.inference_mode()`` (#2509).
+    with torch.inference_mode(False), torch.no_grad():
+        plan = _TCQPlan(device=device, rows=rows, cols=cols, dtype=dtype,
+                        weight_dtype=weight_dtype, forest=forest, code=code,
+                        completion=completion, span=span, owns_input=True)
     plans[key] = plan
     while len(plans) > _TCQ_PLAN_CACHE:
         plans.popitem(last=False)
