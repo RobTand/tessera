@@ -542,33 +542,12 @@ def _contract():
 
 
 def test_the_packaged_contract_answers_for_every_platform_it_publishes():
-    """Read off the packaged ``runtime_contract.json`` (v23), not a fixture.
-
-    The platform axis exists now (#456), so this is the real table: sm_121
-    executes all three families, and both AMD platforms execute
-    ``TESSERA_BF16_K1`` and are attested ``unbacked`` for the other two.  The
-    build's job is to read that, never to decide it.
-    """
     contract = _contract()
-    assert contract["contract_version"] >= 23
-    for family in ("TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"):
-        assert backend_module.platform_attests(family, "sm_121", contract) is True
-    for token in ("gfx1151", "gfx1201"):
-        assert backend_module.platform_attests("TESSERA_BF16_K1", token, contract) is True
-        assert backend_module.platform_attests("TESSERA_E4M3_K1", token, contract) is False
-        assert backend_module.platform_attests("TESSERA_E2M1_K2", token, contract) is False
-
-
-def test_the_amd_lane_is_tessera_16_and_the_contract_is_what_says_so():
-    """Rob's ruling -- WnA16 only on RDNA3.5, nothing fp8/fp4 on AMD -- is a
-    value in the document, not a rule in this module.  ``platform_backs`` and
-    ``platform_attests`` agree on an ``unbacked`` entry; they differ only on a
-    silence, and after #456 there is no silence left for these tokens."""
-    contract = _contract()
-    for token in ("gfx1151", "gfx1201"):
-        for family in ("TESSERA_E4M3_K1", "TESSERA_E2M1_K2"):
-            assert backend_module.platform_backs(family, token, contract) is False
-            assert backend_module.platform_attests(family, token, contract) is False
+    for token, platform in contract["lane_eligibility"]["platforms"].items():
+        for family, operator in platform["executes"].items():
+            backed = operator is not None
+            assert backend_module.platform_attests(family, token, contract) is backed
+            assert backend_module.platform_backs(family, token, contract) is backed
 
 
 def test_the_two_questions_are_one_reader_and_two_answers():

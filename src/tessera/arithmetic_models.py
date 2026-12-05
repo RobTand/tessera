@@ -100,6 +100,19 @@ _RDNA_FP8_EXTRA_PROBE_KEYS = frozenset({
 })
 
 
+class PlatformTokenError(ValueError):
+    """A platform token that no build may be keyed on."""
+
+
+def validate_platform_token(token: object, where: str = "target_platform") -> str:
+    if not isinstance(token, str) or not (re.fullmatch(r"sm_[0-9]+", token) or GFX_ARCH_RE.fullmatch(token)):
+        raise PlatformTokenError(
+            f"{where} must be a platform token -- 'sm_121' or 'gfx1201' -- got {token!r}. "
+            "A compute-capability tuple is not a token: gfx1201 and sm_120 both report "
+            "(12, 0), so a build keyed on one would be shared by two platforms.")
+    return token
+
+
 def cuda_capability_token(major: int, minor: int) -> str:
     """Return ``sm_<major><minor>`` for a valid single-digit-minor CUDA compute capability."""
     if type(major) is not int or type(minor) is not int or major <= 0 or not 0 <= minor <= 9:

@@ -178,7 +178,7 @@ def test_rdna_launch_spec_and_platform_filter():
     assert SUPPORTED_RDNA_ARCHS == RDNA_REGDIRECT_PLATFORMS == frozenset({"gfx1151", "gfx1201"})
     assert len(RDNA_REGDIRECT_PAIRS) == 8
     assert RDNA_REGDIRECT_DECODERS <= telemetry.DECODERS
-    assert set(RDNA_REGDIRECT_PAIRS) <= spec.EXPERIMENTAL_LAUNCHES
+    assert not set(RDNA_REGDIRECT_PAIRS) & spec.EXPERIMENTAL_LAUNCHES  # left at contract v82
     assert bf16_route.DENSE_RDNA_LAUNCH == RDNA_DENSE_BF16_PAIR
     assert bf16_route.DENSE_RDNA_LAUNCH in bf16_route.DENSE_LAUNCHES
     assert fp8_route.DENSE_RDNA_LAUNCH == RDNA_DENSE_FP8_PAIR
@@ -200,7 +200,10 @@ def test_rdna_launch_spec_and_platform_filter():
         assert len(rows) == len(expected_pairs)
         assert all(row["lane"] == expected_lane and row["activation_contract"] == contract for row in rows)
         for structure in (spec.STRUCTURE_DENSE, spec.STRUCTURE_ROUTED_MOE):
-            assert not (spec.qualification_launch_pairs(family, structure=structure) & expected_pairs)
+            # Out of EXPERIMENTAL_LAUNCHES since contract v82: the gfx1201 cells name them.
+            # Which platforms a cell may name them on is the receipts' question
+            # (tests/test_gfx1201_v82_census.py), not this table's.
+            assert spec.qualification_launch_pairs(family, structure=structure, platform="gfx1201") & expected_pairs
 
     for _sym, decoder in RDNA_REGDIRECT_PAIRS:
         for ok in ("gfx1151", "gfx1201", None, ""):
@@ -694,8 +697,9 @@ def test_route_level_rdna_dense_branches_and_platform_backs_guards(monkeypatch):
     _install_fake_vllm(monkeypatch)
 
     # 1. fp8_route: RDNA dense still enforces _require_platform_backs before skipping vLLM ABI probe.
-    _stub_rdna_device(monkeypatch, "gfx1201")
-    monkeypatch.setattr(native_ops, "_platform_token", lambda: "gfx1201")
+    # gfx1151 is the RDNA platform whose contract entry leaves E4M3 unbacked (gfx1201 backs it since v82).
+    _stub_rdna_device(monkeypatch, "gfx1151")
+    monkeypatch.setattr(native_ops, "_platform_token", lambda: "gfx1151")
     monkeypatch.setattr(native_ops, "_backend", lambda: "hip")
     monkeypatch.setattr(native_ops, "require_native_fp8_quant",
                         lambda ctx: pytest.fail("must not probe vLLM CUDA FP8 ABI on RDNA"))
@@ -796,11 +800,12 @@ def test_route_level_rdna_dense_branches_and_platform_backs_guards(monkeypatch):
         {"family": TESSERA_NVFP4, "structure": "dense", "activation_contract": nvfp4_act,
          "rows": 8, "columns": 16, "wire_bytes": 16}, "layer.nvfp4", "resident"
     )
-    # Restore real _require_platform_backs to prove unbacked gfx1201 refuses inside nvfp4_route.
+    # Restore real _require_platform_backs to prove an unbacked RDNA platform (gfx1151) refuses
+    # inside nvfp4_route.
     monkeypatch.undo()
     _install_fake_vllm(monkeypatch)
-    _stub_rdna_device(monkeypatch, "gfx1201")
-    monkeypatch.setattr(native_ops, "_platform_token", lambda: "gfx1201")
+    _stub_rdna_device(monkeypatch, "gfx1151")
+    monkeypatch.setattr(native_ops, "_platform_token", lambda: "gfx1151")
     monkeypatch.setattr(native_ops, "_backend", lambda: "hip")
     monkeypatch.setattr(native_ops, "require_native_fp4_quant",
                         lambda ctx: pytest.fail("must not probe vLLM CUDA FP4 ABI on RDNA"))

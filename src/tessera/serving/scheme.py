@@ -348,8 +348,14 @@ def refuse_a_family_with_no_expert_route(route: str, target: str) -> None:
 
 def attested_cells(family: str, structure: str,
                    contract: "Mapping | None" = None, *,
-                   device_backed: bool = True) -> "list[dict]":
+                   device_backed: bool = True,
+                   platforms: "frozenset[str] | None" = None) -> "list[dict]":
     """The ``lane_eligibility`` cells that attest ``(family, structure)``.
+
+    ``platforms`` names the platforms the caller serves on (an export's priced
+    platforms); a cell on another platform attests nothing there. ``None`` means
+    the CUDA platforms -- what every caller meant before a non-CUDA platform
+    carried cells -- so a caller that does not say never reads an RDNA cell.
 
     Returns complete cells in contract order, including ``qualification``
     and ``evidence.grade``. Read them together: ``device_qualified`` with
@@ -375,8 +381,12 @@ def attested_cells(family: str, structure: str,
                            refuse_unevaluated_predicates)
 
     payload = load_serving_contract() if contract is None else contract
+    if platforms is None:
+        platforms = frozenset(key for key, entry in payload["lane_eligibility"]["platforms"].items()
+                              if entry["backend"] == "cuda")
     cells = [cell for cell in payload["lane_eligibility"]["cells"]
-             if cell["family"] == family and cell["structure"] == structure]
+             if cell["family"] == family and cell["structure"] == structure
+             and cell["platform"] in platforms]
     for cell in cells:
         refuse_unevaluated_predicates(cell, f"lane_eligibility cell {cell.get('id')}")
     wanted = bool(device_backed)
@@ -388,7 +398,8 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                             *, family: "str | None" = None,
                             span: "int | None" = None, target: str,
                             structure: str = STRUCTURE_DENSE,
-                            contract: "Mapping | None" = None) -> str:
+                            contract: "Mapping | None" = None,
+                            platforms: "frozenset[str] | None" = None) -> str:
     """Refuse bytes outside the published serving reader contract.
 
     ``family`` identifies the consuming route. ``structure`` selects dense
@@ -451,9 +462,10 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
         # A cell that attests a toolchain is not one of these: see
         # ``attested_cells`` on the qualification, and the branch below, which
         # names those cells rather than reporting the pair as unattested.
-        cells = attested_cells(family, structure, contract)
+        cells = attested_cells(family, structure, contract, platforms=platforms)
         if not cells:
-            compiled_only = attested_cells(family, structure, contract, device_backed=False)
+            compiled_only = attested_cells(family, structure, contract, device_backed=False,
+                                           platforms=platforms)
             if compiled_only:
                 raise ValueError(
                     f"tessera export {target!r}: the {structure} cells of runtime_contract.json "

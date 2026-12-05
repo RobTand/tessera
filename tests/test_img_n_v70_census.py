@@ -49,18 +49,19 @@ def test_receipt_identity_and_both_rank_replay():
     assert scope["status"] == "served", "The approved TP2 census is not committed."
     assert scope["sha256"] == RECEIPT_SHA256
     assert scope["image"] == IMAGE and scope["rungs_q256"] == RUNGS
-    rows = [row for row in _SCOPED_EXECUTION_RECEIPTS if row["receipt"] == scope["receipt"]]
-    assert rows == [{
-        "platform": "sm_121", "family": "TESSERA_E4M3_K1", "structure": "routed_moe",
-        "regimes": ("decode", "batch"), "residencies": ("resident",),
-        "image": scope["image"], "execution_modes": ("eager",),
-        "rungs_q256": tuple(scope["rungs_q256"]), "pair": PAIR, "receipt": scope["receipt"],
-    }]
     raw = (ROOT / scope["receipt"]).read_bytes()
     config_raw = (ROOT / scope["config"]).read_bytes()
     assert hashlib.sha256(raw).hexdigest() == scope["sha256"]
     assert hashlib.sha256(config_raw).hexdigest() == scope["config_sha256"]
     receipt, config = json.loads(raw), json.loads(config_raw)
+    rows = [row for row in _SCOPED_EXECUTION_RECEIPTS if row["receipt"] == scope["receipt"]]
+    assert rows == [{
+        "platform": "sm_121", "family": "TESSERA_E4M3_K1", "structure": "routed_moe",
+        "regimes": ("decode", "batch"), "residencies": ("resident",),
+        "kernel_build": "legacy-toolchain/{vllm}/{torch}".format(**receipt["versions"]),
+        "image": scope["image"], "execution_modes": ("eager",),
+        "rungs_q256": tuple(scope["rungs_q256"]), "pair": PAIR, "receipt": scope["receipt"],
+    }]
     assert receipt["checkpoint_sidecars"]["config.json"] == scope["config_sha256"]
     assert receipt["versions"]["tessera_commit"] == scope["commit"]
     assert receipt["verdict"] == "served" and receipt["problems"] == []

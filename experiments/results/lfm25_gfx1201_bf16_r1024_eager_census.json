@@ -1,0 +1,2300 @@
+{
+ "cell_launch_agreement": {
+  "agrees": null,
+  "platform": "gfx1201",
+  "runtime": {
+   "execution_mode": "eager",
+   "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+  },
+  "schema": "tessera.cell-launch-agreement.by-structure/1",
+  "structures": {
+   "dense": {
+    "agrees": null,
+    "phases": {
+     "decode": {
+      "cells": {},
+      "covered_by_cell": 0,
+      "modules": 16,
+      "regime": "decode",
+      "unattested": 16,
+      "unsupported_records": 0
+     },
+     "prefill": {
+      "cells": {},
+      "covered_by_cell": 0,
+      "modules": 16,
+      "regime": "batch",
+      "unattested": 16,
+      "unsupported_records": 0
+     }
+    },
+    "platform": "gfx1201",
+    "runtime": {
+     "execution_mode": "eager",
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+    },
+    "schema": "tessera.cell-launch-agreement/3",
+    "structure": "dense"
+   },
+   "routed_moe": {
+    "agrees": null,
+    "phases": {
+     "decode": {
+      "cells": {},
+      "covered_by_cell": 0,
+      "modules": 22,
+      "regime": "decode",
+      "unattested": 22,
+      "unsupported_records": 0
+     },
+     "prefill": {
+      "cells": {},
+      "covered_by_cell": 0,
+      "modules": 22,
+      "regime": "batch",
+      "unattested": 22,
+      "unsupported_records": 0
+     }
+    },
+    "platform": "gfx1201",
+    "runtime": {
+     "execution_mode": "eager",
+     "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+    },
+    "schema": "tessera.cell-launch-agreement/3",
+    "structure": "routed_moe"
+   }
+  }
+ },
+ "checkpoint": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/checkpoints/bf16_r1024",
+ "checkpoint_sidecars": {
+  "config.json": "2aa83910815c18d651ddb571c3cdc8a7d0fda7b40e5d4018ebff7122cd673ba1",
+  "tessera_serving_manifest.json": "45d5902b8bbc61ecf3c005c7aa635381577bc7242cc675358e07abe80b9ca704"
+ },
+ "compilation_config": null,
+ "compiled": false,
+ "compiled_attestation": null,
+ "declared_families": {
+  "TESSERA_BF16": 38
+ },
+ "declared_name_mapping": {
+  "model.layers.0.feed_forward.w13": "model.layers.0.feed_forward.w13",
+  "model.layers.0.feed_forward.w2": "model.layers.0.feed_forward.w2",
+  "model.layers.1.feed_forward.w13": "model.layers.1.feed_forward.w13",
+  "model.layers.1.feed_forward.w2": "model.layers.1.feed_forward.w2",
+  "model.layers.10.feed_forward.experts": "model.layers.10.feed_forward.experts",
+  "model.layers.10.self_attn.out_proj": "model.layers.10.self_attn.out_proj",
+  "model.layers.10.self_attn.qkv_proj": "model.layers.10.self_attn.qkv_proj",
+  "model.layers.11.feed_forward.experts": "model.layers.11.feed_forward.experts",
+  "model.layers.12.feed_forward.experts": "model.layers.12.feed_forward.experts",
+  "model.layers.13.feed_forward.experts": "model.layers.13.feed_forward.experts",
+  "model.layers.14.feed_forward.experts": "model.layers.14.feed_forward.experts",
+  "model.layers.14.self_attn.out_proj": "model.layers.14.self_attn.out_proj",
+  "model.layers.14.self_attn.qkv_proj": "model.layers.14.self_attn.qkv_proj",
+  "model.layers.15.feed_forward.experts": "model.layers.15.feed_forward.experts",
+  "model.layers.16.feed_forward.experts": "model.layers.16.feed_forward.experts",
+  "model.layers.17.feed_forward.experts": "model.layers.17.feed_forward.experts",
+  "model.layers.18.feed_forward.experts": "model.layers.18.feed_forward.experts",
+  "model.layers.18.self_attn.out_proj": "model.layers.18.self_attn.out_proj",
+  "model.layers.18.self_attn.qkv_proj": "model.layers.18.self_attn.qkv_proj",
+  "model.layers.19.feed_forward.experts": "model.layers.19.feed_forward.experts",
+  "model.layers.2.feed_forward.experts": "model.layers.2.feed_forward.experts",
+  "model.layers.2.self_attn.out_proj": "model.layers.2.self_attn.out_proj",
+  "model.layers.2.self_attn.qkv_proj": "model.layers.2.self_attn.qkv_proj",
+  "model.layers.20.feed_forward.experts": "model.layers.20.feed_forward.experts",
+  "model.layers.21.feed_forward.experts": "model.layers.21.feed_forward.experts",
+  "model.layers.21.self_attn.out_proj": "model.layers.21.self_attn.out_proj",
+  "model.layers.21.self_attn.qkv_proj": "model.layers.21.self_attn.qkv_proj",
+  "model.layers.22.feed_forward.experts": "model.layers.22.feed_forward.experts",
+  "model.layers.23.feed_forward.experts": "model.layers.23.feed_forward.experts",
+  "model.layers.3.feed_forward.experts": "model.layers.3.feed_forward.experts",
+  "model.layers.4.feed_forward.experts": "model.layers.4.feed_forward.experts",
+  "model.layers.5.feed_forward.experts": "model.layers.5.feed_forward.experts",
+  "model.layers.6.feed_forward.experts": "model.layers.6.feed_forward.experts",
+  "model.layers.6.self_attn.out_proj": "model.layers.6.self_attn.out_proj",
+  "model.layers.6.self_attn.qkv_proj": "model.layers.6.self_attn.qkv_proj",
+  "model.layers.7.feed_forward.experts": "model.layers.7.feed_forward.experts",
+  "model.layers.8.feed_forward.experts": "model.layers.8.feed_forward.experts",
+  "model.layers.9.feed_forward.experts": "model.layers.9.feed_forward.experts"
+ },
+ "declared_names_mapped_to_module_space": true,
+ "decoder_coverage": {
+  "phases": {
+   "decode": {
+    "decoders": {
+     "native_rdna_regdirect_dense_bf16": 16,
+     "native_rdna_regdirect_routed_bf16": 22
+    },
+    "modules": 38
+   },
+   "prefill": {
+    "decoders": {
+     "native_rdna_regdirect_dense_bf16": 16,
+     "native_rdna_regdirect_routed_bf16": 22
+    },
+    "modules": 38
+   }
+  },
+  "required": []
+ },
+ "device": {
+  "capability": [
+   12,
+   0
+  ],
+  "name": "AMD Radeon RX 9070 XT",
+  "platform_token": "gfx1201"
+ },
+ "elapsed_s": 118.8,
+ "engine_backends": {},
+ "env": {
+  "TESSERA_RESEARCH_GLM53_NOPE": null,
+  "TESSERA_SERVE_MODE": "resident",
+  "VLLM_DISABLED_KERNELS": null
+ },
+ "generated_text": " and the decode shape. The receipt names",
+ "histogram": {
+  "decode": {
+   "other_route_modules": 0,
+   "regime": "decode",
+   "routes": [
+    {
+     "contract": "bf16_unquantized",
+     "decoder": "native_rdna_regdirect_dense_bf16",
+     "kind": "dense",
+     "modules": 16,
+     "policy": "TESSERA_BF16:resident",
+     "state": "served",
+     "symbol": "tessera::rdna_regdirect_dense_bf16"
+    },
+    {
+     "contract": "bf16_unquantized",
+     "decoder": "native_rdna_regdirect_routed_bf16",
+     "kind": "moe",
+     "modules": 22,
+     "policy": "TESSERA_BF16:resident",
+     "state": "served",
+     "symbol": "tessera::rdna_regdirect_routed_bf16"
+    }
+   ],
+   "shapes": [
+    "M1:N14336:K2048",
+    "M1:N2048:K2048",
+    "M1:N2048:K7168",
+    "M1:N3072:K2048",
+    "M1:N3584:K2048"
+   ],
+   "tessera_modules": 38,
+   "tessera_modules_by_family": {
+    "TESSERA_BF16": 38
+   }
+  },
+  "prefill": {
+   "other_route_modules": 0,
+   "regime": "batch",
+   "routes": [
+    {
+     "contract": "bf16_unquantized",
+     "decoder": "native_rdna_regdirect_dense_bf16",
+     "kind": "dense",
+     "modules": 16,
+     "policy": "TESSERA_BF16:resident",
+     "state": "served",
+     "symbol": "tessera::rdna_regdirect_dense_bf16"
+    },
+    {
+     "contract": "bf16_unquantized",
+     "decoder": "native_rdna_regdirect_routed_bf16",
+     "kind": "moe",
+     "modules": 22,
+     "policy": "TESSERA_BF16:resident",
+     "state": "served",
+     "symbol": "tessera::rdna_regdirect_routed_bf16"
+    }
+   ],
+   "shapes": [
+    "M64:N14336:K2048",
+    "M64:N2048:K2048",
+    "M64:N2048:K7168",
+    "M64:N3072:K2048",
+    "M64:N3584:K2048"
+   ],
+   "tessera_modules": 38,
+   "tessera_modules_by_family": {
+    "TESSERA_BF16": 38
+   }
+  }
+ },
+ "lane_engagement": {
+  "all_required_engaged": null,
+  "declared_by_artifact": [],
+  "engaged_modules_max": {},
+  "phases": {
+   "decode": {
+    "decoders": {
+     "native_rdna_regdirect_dense_bf16": 16,
+     "native_rdna_regdirect_routed_bf16": 22
+    },
+    "engaged_modules": {},
+    "lane_refusals": {},
+    "tessera_modules": 38,
+    "unengaged_required_lanes": []
+   },
+   "prefill": {
+    "decoders": {
+     "native_rdna_regdirect_dense_bf16": 16,
+     "native_rdna_regdirect_routed_bf16": 22
+    },
+    "engaged_modules": {},
+    "lane_refusals": {},
+    "tessera_modules": 38,
+    "unengaged_required_lanes": []
+   }
+  },
+  "required_decoders": {},
+  "required_lanes": [],
+  "schema": "tessera.lane-engagement/1"
+ },
+ "lane_refusals": {},
+ "memory_budget": {
+  "gpu_memory_utilization": 0.7
+ },
+ "problems": [],
+ "prompt_tokens": 64,
+ "quant_method": "tessera",
+ "record_owner": {
+  "decode": {
+   "model.layers.0.feed_forward.w13": "model.layers.0.feed_forward.w13",
+   "model.layers.0.feed_forward.w2": "model.layers.0.feed_forward.w2",
+   "model.layers.1.feed_forward.w13": "model.layers.1.feed_forward.w13",
+   "model.layers.1.feed_forward.w2": "model.layers.1.feed_forward.w2",
+   "model.layers.10.feed_forward.experts.routed_experts": "model.layers.10.feed_forward.experts",
+   "model.layers.10.self_attn.out_proj": "model.layers.10.self_attn.out_proj",
+   "model.layers.10.self_attn.qkv_proj": "model.layers.10.self_attn.qkv_proj",
+   "model.layers.11.feed_forward.experts.routed_experts": "model.layers.11.feed_forward.experts",
+   "model.layers.12.feed_forward.experts.routed_experts": "model.layers.12.feed_forward.experts",
+   "model.layers.13.feed_forward.experts.routed_experts": "model.layers.13.feed_forward.experts",
+   "model.layers.14.feed_forward.experts.routed_experts": "model.layers.14.feed_forward.experts",
+   "model.layers.14.self_attn.out_proj": "model.layers.14.self_attn.out_proj",
+   "model.layers.14.self_attn.qkv_proj": "model.layers.14.self_attn.qkv_proj",
+   "model.layers.15.feed_forward.experts.routed_experts": "model.layers.15.feed_forward.experts",
+   "model.layers.16.feed_forward.experts.routed_experts": "model.layers.16.feed_forward.experts",
+   "model.layers.17.feed_forward.experts.routed_experts": "model.layers.17.feed_forward.experts",
+   "model.layers.18.feed_forward.experts.routed_experts": "model.layers.18.feed_forward.experts",
+   "model.layers.18.self_attn.out_proj": "model.layers.18.self_attn.out_proj",
+   "model.layers.18.self_attn.qkv_proj": "model.layers.18.self_attn.qkv_proj",
+   "model.layers.19.feed_forward.experts.routed_experts": "model.layers.19.feed_forward.experts",
+   "model.layers.2.feed_forward.experts.routed_experts": "model.layers.2.feed_forward.experts",
+   "model.layers.2.self_attn.out_proj": "model.layers.2.self_attn.out_proj",
+   "model.layers.2.self_attn.qkv_proj": "model.layers.2.self_attn.qkv_proj",
+   "model.layers.20.feed_forward.experts.routed_experts": "model.layers.20.feed_forward.experts",
+   "model.layers.21.feed_forward.experts.routed_experts": "model.layers.21.feed_forward.experts",
+   "model.layers.21.self_attn.out_proj": "model.layers.21.self_attn.out_proj",
+   "model.layers.21.self_attn.qkv_proj": "model.layers.21.self_attn.qkv_proj",
+   "model.layers.22.feed_forward.experts.routed_experts": "model.layers.22.feed_forward.experts",
+   "model.layers.23.feed_forward.experts.routed_experts": "model.layers.23.feed_forward.experts",
+   "model.layers.3.feed_forward.experts.routed_experts": "model.layers.3.feed_forward.experts",
+   "model.layers.4.feed_forward.experts.routed_experts": "model.layers.4.feed_forward.experts",
+   "model.layers.5.feed_forward.experts.routed_experts": "model.layers.5.feed_forward.experts",
+   "model.layers.6.feed_forward.experts.routed_experts": "model.layers.6.feed_forward.experts",
+   "model.layers.6.self_attn.out_proj": "model.layers.6.self_attn.out_proj",
+   "model.layers.6.self_attn.qkv_proj": "model.layers.6.self_attn.qkv_proj",
+   "model.layers.7.feed_forward.experts.routed_experts": "model.layers.7.feed_forward.experts",
+   "model.layers.8.feed_forward.experts.routed_experts": "model.layers.8.feed_forward.experts",
+   "model.layers.9.feed_forward.experts.routed_experts": "model.layers.9.feed_forward.experts"
+  },
+  "prefill": {
+   "model.layers.0.feed_forward.w13": "model.layers.0.feed_forward.w13",
+   "model.layers.0.feed_forward.w2": "model.layers.0.feed_forward.w2",
+   "model.layers.1.feed_forward.w13": "model.layers.1.feed_forward.w13",
+   "model.layers.1.feed_forward.w2": "model.layers.1.feed_forward.w2",
+   "model.layers.10.feed_forward.experts.routed_experts": "model.layers.10.feed_forward.experts",
+   "model.layers.10.self_attn.out_proj": "model.layers.10.self_attn.out_proj",
+   "model.layers.10.self_attn.qkv_proj": "model.layers.10.self_attn.qkv_proj",
+   "model.layers.11.feed_forward.experts.routed_experts": "model.layers.11.feed_forward.experts",
+   "model.layers.12.feed_forward.experts.routed_experts": "model.layers.12.feed_forward.experts",
+   "model.layers.13.feed_forward.experts.routed_experts": "model.layers.13.feed_forward.experts",
+   "model.layers.14.feed_forward.experts.routed_experts": "model.layers.14.feed_forward.experts",
+   "model.layers.14.self_attn.out_proj": "model.layers.14.self_attn.out_proj",
+   "model.layers.14.self_attn.qkv_proj": "model.layers.14.self_attn.qkv_proj",
+   "model.layers.15.feed_forward.experts.routed_experts": "model.layers.15.feed_forward.experts",
+   "model.layers.16.feed_forward.experts.routed_experts": "model.layers.16.feed_forward.experts",
+   "model.layers.17.feed_forward.experts.routed_experts": "model.layers.17.feed_forward.experts",
+   "model.layers.18.feed_forward.experts.routed_experts": "model.layers.18.feed_forward.experts",
+   "model.layers.18.self_attn.out_proj": "model.layers.18.self_attn.out_proj",
+   "model.layers.18.self_attn.qkv_proj": "model.layers.18.self_attn.qkv_proj",
+   "model.layers.19.feed_forward.experts.routed_experts": "model.layers.19.feed_forward.experts",
+   "model.layers.2.feed_forward.experts.routed_experts": "model.layers.2.feed_forward.experts",
+   "model.layers.2.self_attn.out_proj": "model.layers.2.self_attn.out_proj",
+   "model.layers.2.self_attn.qkv_proj": "model.layers.2.self_attn.qkv_proj",
+   "model.layers.20.feed_forward.experts.routed_experts": "model.layers.20.feed_forward.experts",
+   "model.layers.21.feed_forward.experts.routed_experts": "model.layers.21.feed_forward.experts",
+   "model.layers.21.self_attn.out_proj": "model.layers.21.self_attn.out_proj",
+   "model.layers.21.self_attn.qkv_proj": "model.layers.21.self_attn.qkv_proj",
+   "model.layers.22.feed_forward.experts.routed_experts": "model.layers.22.feed_forward.experts",
+   "model.layers.23.feed_forward.experts.routed_experts": "model.layers.23.feed_forward.experts",
+   "model.layers.3.feed_forward.experts.routed_experts": "model.layers.3.feed_forward.experts",
+   "model.layers.4.feed_forward.experts.routed_experts": "model.layers.4.feed_forward.experts",
+   "model.layers.5.feed_forward.experts.routed_experts": "model.layers.5.feed_forward.experts",
+   "model.layers.6.feed_forward.experts.routed_experts": "model.layers.6.feed_forward.experts",
+   "model.layers.6.self_attn.out_proj": "model.layers.6.self_attn.out_proj",
+   "model.layers.6.self_attn.qkv_proj": "model.layers.6.self_attn.qkv_proj",
+   "model.layers.7.feed_forward.experts.routed_experts": "model.layers.7.feed_forward.experts",
+   "model.layers.8.feed_forward.experts.routed_experts": "model.layers.8.feed_forward.experts",
+   "model.layers.9.feed_forward.experts.routed_experts": "model.layers.9.feed_forward.experts"
+  }
+ },
+ "records": {
+  "decode": {
+   "model.layers.0.feed_forward.w13": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N14336:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.0.feed_forward.w2": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N2048:K7168",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.1.feed_forward.w13": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N14336:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.1.feed_forward.w2": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N2048:K7168",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.10.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.10.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.10.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.11.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.12.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.13.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.14.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.14.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.14.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.15.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.16.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.17.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.18.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.18.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.18.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.19.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.2.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.2.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.2.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.20.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.21.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.21.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.21.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.22.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.23.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.3.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.4.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.5.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.6.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.6.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.6.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M1:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.7.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.8.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.9.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M1:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   }
+  },
+  "prefill": {
+   "model.layers.0.feed_forward.w13": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N14336:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.0.feed_forward.w2": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N2048:K7168",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.1.feed_forward.w13": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N14336:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.1.feed_forward.w2": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N2048:K7168",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.10.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.10.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.10.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.11.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.12.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.13.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.14.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.14.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.14.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.15.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.16.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.17.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.18.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.18.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.18.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.19.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.2.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.2.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.2.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.20.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.21.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.21.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.21.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.22.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.23.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.3.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.4.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.5.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.6.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.6.self_attn.out_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N2048:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.6.self_attn.qkv_proj": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_dense_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_dense_bf16",
+    "kind": "dense",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "shape": "M64:N3072:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_dense_bf16",
+    "tile_m": 0
+   },
+   "model.layers.7.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.8.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   },
+   "model.layers.9.feed_forward.experts.routed_experts": {
+    "contract": "bf16_unquantized",
+    "decoder": "native_rdna_regdirect_routed_bf16",
+    "kernel_schedule": "tessera::rdna_regdirect_routed_bf16",
+    "kind": "moe",
+    "num_terms": null,
+    "platform": "gfx1201",
+    "policy": "TESSERA_BF16:resident",
+    "reason": null,
+    "routed_groups": {
+     "w13": {
+      "columns": 2048,
+      "experts": 32,
+      "members": [
+       "gate_proj",
+       "up_proj"
+      ],
+      "rows": 3584
+     },
+     "w2": {
+      "columns": 1792,
+      "experts": 32,
+      "members": [
+       "down_proj"
+      ],
+      "rows": 2048
+     }
+    },
+    "shape": "M64:N3584:K2048",
+    "state": "served",
+    "symbol": "tessera::rdna_regdirect_routed_bf16",
+    "tile_m": 0
+   }
+  }
+ },
+ "runtime": {
+  "execution_mode": "eager",
+  "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"
+ },
+ "runtime_image_declaration": {
+  "env": [
+   "TESSERA_CENSUS_RUNTIME_IMAGE",
+   "TESSERA_CENSUS_RUNTIME_IMAGE_DECLARATION"
+  ],
+  "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+  "record": {
+   "fix": null,
+   "gated": true,
+   "local_id": "72394e46f61665be694b8f670f1778269251121d1f5233d39be92e7db7f63090",
+   "pinned": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+   "present": true,
+   "reason": "explicit_digest",
+   "refused": false,
+   "repo_digests": [
+    "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+    "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:6694348b5bb07fb831821347c49b75077564fc28c21e90a5b429540831ba4830"
+   ],
+   "requested": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+   "requested_tag": null,
+   "required": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+   "resolved_digest": "sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+   "resolved_reference": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+   "schema": "tessera.runtime_image/1"
+  },
+  "schema": "tessera.runtime-image-declaration/1",
+  "source": "launcher_repo_digests"
+ },
+ "scheduler": {
+  "max_num_batched_tokens": 2048,
+  "max_num_seqs": 8
+ },
+ "schema": "tessera.serving.route_census/2",
+ "tessera_config_groups": 38,
+ "verdict": "served",
+ "versions": {
+  "python": "3.12.14",
+  "tessera": "0.1.0",
+  "tessera_commit": "c26e6db3642b4a735a0276e793805f19db428ee5",
+  "tessera_serving": "0.1.0",
+  "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+  "vllm": "0.30.0.dev0"
+ }
+}

@@ -15,6 +15,11 @@ def platform_uses_fp16_e4m3_operands(token: str | None) -> bool:
 
 DENSE_F16_DECODER = "native_window_gemm_f16"
 COMPACT_F16_DECODER = "native_window_moe_compact_f16"
+#: Triton dense fallback decoders selectable on RDNA when a one-term wire fails RDNA admission.
+TRITON_DENSE_FALLBACK_DECODERS: frozenset[str] = frozenset({
+    "native_window_gemm",
+    "native_window_gemm_bf16",
+})
 _FP16_OPERANDS = {
     "native_window_gemm": False, DENSE_F16_DECODER: True,
     "native_window_moe_compact": False, COMPACT_F16_DECODER: True,
@@ -25,6 +30,8 @@ def decoder_matches_platform(decoder: str, platform: str | None) -> bool:
     """Accept either stamp when a trace omits the platform."""
     if is_rdna_regdirect_decoder(decoder):
         return not platform or platform in RDNA_REGDIRECT_PLATFORMS
+    if platform and platform.startswith("gfx"):
+        return platform in RDNA_REGDIRECT_PLATFORMS and decoder in TRITON_DENSE_FALLBACK_DECODERS
     if decoder == REGDIRECT_T2_PAIR[1]:
         return not platform or platform == REGDIRECT_T2_PLATFORM
     tokens = decoder.split("_")

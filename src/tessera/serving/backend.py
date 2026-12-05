@@ -60,7 +60,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from ..arithmetic_models import GFX_ARCH_RE as _GFX_TOKEN, cuda_capability_token
+from ..arithmetic_models import GFX_ARCH_RE as _GFX_TOKEN, PlatformTokenError, cuda_capability_token, validate_platform_token
 from ..e4m3_operands import E4M3_MMA_MIN_CAPABILITY, E4M3_MMA_MIN_SM, platform_uses_fp16_e4m3_operands
 
 __all__ = [
@@ -90,17 +90,8 @@ __all__ = [
 #: never what telemetry reports.
 PLATFORM_TOKEN_ENV = "TESSERA_PLATFORM_TOKEN"
 
-#: ``sm_<digits>`` for CUDA, ``gfx<hex digits>`` for HIP.  The suffixed HIP
-#: spelling (``gfx1201:xnack-``) is a DEVICE NAME, not a token; it is stripped
-#: by :func:`gcn_arch_token` before it is ever used as a key.
-_TOKEN = re.compile(r"\A(?:sm_[0-9]+|gfx[0-9a-f]+)\Z")
-
 _ROCM_HOME_ENV = ("ROCM_HOME", "ROCM_PATH")
 _ROCM_DEFAULT = "/opt/rocm"
-
-
-class PlatformTokenError(ValueError):
-    """A platform token that no build may be keyed on."""
 
 
 class PlatformMismatchError(RuntimeError):
@@ -174,15 +165,6 @@ def gcn_arch_token(gcn_arch_name: str) -> str:
             f"{gcn_arch_name!r} is not an AMD arch name (parsed {token!r}); a platform "
             "token is read from torch's gcnArchName and never guessed from anything "
             "else -- expected a gfx architecture such as 'gfx1201'")
-    return token
-
-
-def validate_platform_token(token: Any, where: str = "target_platform") -> str:
-    if not isinstance(token, str) or not _TOKEN.match(token):
-        raise PlatformTokenError(
-            f"{where} must be a platform token -- 'sm_121' or 'gfx1201' -- got {token!r}. "
-            "A compute-capability tuple is not a token: gfx1201 and sm_120 both report "
-            "(12, 0), so a build keyed on one would be shared by two platforms.")
     return token
 
 
@@ -498,20 +480,7 @@ def ensure_toolchain_on_path(torch=None) -> None:
 
 def platform_backs(family: str, token: str,
                    contract: "Mapping[str, Any] | None" = None) -> bool:
-    """Whether the packaged contract REFUSES ``family`` on ``token``.
-
-    This is ``contract.platform_backs`` and nothing else -- one document, one
-    reader (``contract.platform_execution_contract``), so the build and the
-    serve cannot answer the platform axis differently.  Note what the name
-    means there: ``False`` only for the attested ``unbacked``; a platform the
-    document has not reached is ``unstated``, and a silence is not a refusal,
-    so it answers ``True``.
-
-    For the affirmative question -- *has this platform been attested to
-    execute this family?* -- ask :func:`platform_attests`.  #452's acceptance
-    criterion names ``platform_backs``; the AMD lane needs the other one,
-    because on an ``unstated`` platform the two differ.
-    """
+    """Return False when the contract explicitly excludes this family on the platform."""
     from .contract import platform_backs as _platform_backs
 
     return _platform_backs(family, token, contract)
@@ -519,23 +488,7 @@ def platform_backs(family: str, token: str,
 
 def platform_attests(family: str, token: str,
                      contract: "Mapping[str, Any] | None" = None) -> bool:
-    """Whether the contract ATTESTS that ``token`` executes ``family``.
-
-    ``True`` only for the contract's own ``backed`` state: the platform is
-    declared and its ``executes`` entry names an activation contract.  An
-    ``unbacked`` entry and an ``unstated`` platform are both ``False`` -- the
-    first because the document refuses it, the second because the document
-    says nothing, and a producer never asserts a serving fact it did not read
-    (principle 14).
-
-    On the packaged ``contract_version`` 24 (#456 for the axis, #460 for the
-    first AMD cells) this answers ``True`` for ``TESSERA_BF16_K1`` on
-    ``gfx1151`` and ``gfx1201`` and ``False`` for the other two families there
-    -- the AMD lane is Tessera-16 WnA16 only.  The answer is unchanged by v24:
-    what v24 adds is CELLS on ``gfx1201``, and this predicate reads
-    ``platforms[*].executes``, which did not move.  That is the document's
-    claim, read; this module mints no eligibility of its own.
-    """
+    """Return True when the platform declares an activation operator for this family."""
     from .contract import PLATFORM_BACKED, platform_execution_contract
 
     state, _ = platform_execution_contract(family, token, contract)
@@ -566,7 +519,7 @@ def platform_attests(family: str, token: str,
 # and "this platform does not execute this family" is such a fact.
 
 
-def platform_of_this_process(torch=None) -> "str | None":
+def platform_of_this_process(torch=None, device=None) -> "str | None":
     """The probed token, or ``None`` where no device can answer for one.
 
     The PROBED token, never :func:`platform_token`: ``TESSERA_PLATFORM_TOKEN``
@@ -580,7 +533,14 @@ def platform_of_this_process(torch=None) -> "str | None":
     to break: it reads through as ``unstated`` and changes nothing.
     """
     try:
-        return probed_platform_token(torch=torch)
+        mod = _torch(torch)
+        if device is None:
+            cuda = getattr(mod, "cuda", None)
+            current = getattr(cuda, "current_device", None)
+            is_avail = getattr(cuda, "is_available", None)
+            if callable(current) and (not callable(is_avail) or is_avail()):
+                device = current()
+        return probed_platform_token(0 if device is None else device, torch=mod)
     except Exception:  # noqa: BLE001 -- a box that cannot name a platform has none
         return None
 

@@ -195,7 +195,8 @@ CELL_AGREEMENT_SCHEMA = "tessera.cell-launch-agreement/3"
 def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
                           rungs_by_module, families_by_route, structure="dense",
                           symbol_alias=None, runtime_image=None, execution_mode=None,
-                          formats=None, kernel_build=None, activation_contract=None, graph_mode="none"):
+                          formats=None, kernel_build=None, activation_contract=None, graph_mode="none",
+                          world_size: int = 1, tensor_parallel=None):
     """Every served record's launch against the CELL that covers it (#111).
 
     The lane-engagement block above asks whether a lane took any modules.  This
@@ -228,11 +229,16 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
     reason ``all_required_engaged`` is: ``None`` when no record was covered by
     any cell, so a gate can tell "nothing to check" from "everything checked".
     """
-    from .contract import (cached_serving_contract, cell_activation_contract, cell_covers_rung, cell_executes,
-                           cell_matches_runtime, refuse_unevaluated_predicates)
+    from .contract import (cached_serving_contract, cell_activation_contract, cell_covers_rung,
+                           cell_covers_world_size, cell_executes, cell_matches_runtime,
+                           refuse_unevaluated_predicates)
 
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError(f"world_size must be a positive integer, got {world_size!r}")
     if formats is None:
         formats = cached_serving_contract()["formats"]
+    tp_block = (cached_serving_contract().get("tensor_parallel", {})
+                if world_size > 1 and tensor_parallel is None else tensor_parallel)
     entries = {entry.get("family"): entry for entry in formats}
     from .scheme import eager_regime_problem
 
@@ -243,6 +249,8 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
         runtime["activation_contract"] = activation_contract
     if graph_mode != "none":
         runtime["graph_mode"] = graph_mode
+    if world_size != 1:
+        runtime["world_size"] = world_size
     unsupported_reason = (
         "compiled dense route records combine shape-polymorphic launches; "
         "per-cell agreement is unsupported for this observation"
@@ -257,6 +265,8 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
         if not cell_matches_runtime(cell, image=runtime_image, execution_mode=execution_mode,
                                     kernel_build=kernel_build, graph_mode=graph_mode,
                                     activation_contract=operator if activation_contract is None else activation_contract):
+            continue
+        if not cell_covers_world_size(cell, world_size, tp_block):
             continue
         refuse_unevaluated_predicates(cell, f"lane_eligibility cell {cell.get('id')}")
         modes = _cell_modes(cell)

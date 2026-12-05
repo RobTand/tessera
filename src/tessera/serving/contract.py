@@ -142,6 +142,16 @@ from ..arithmetic_models import (
     cuda_capability_token,
     require_silicon_arithmetic_receipt,
 )
+from ..rdna_regdirect_launch import (
+    RDNA_DENSE_A4_PAIR,
+    RDNA_DENSE_BF16_PAIR,
+    RDNA_DENSE_FP8_PAIR,
+    RDNA_DENSE_FP8_T2_PAIR,
+    RDNA_ROUTED_A4_PAIR,
+    RDNA_ROUTED_BF16_PAIR,
+    RDNA_ROUTED_FP8_PAIR,
+    RDNA_ROUTED_FP8_T2_PAIR,
+)
 from .activation_attestation import validate_activation_quantizers
 
 _LEGACY_ARITHMETIC_EXEMPT_PLATFORM = ARITHMETIC_MODELS[NVIDIA_SM121_MXF4NVF4].platform
@@ -201,7 +211,10 @@ __all__ = [
     "cell_kernel_key", "cell_activation_contract", "cell_arithmetic_identity",
     "cell_key_compatibility",
     "platform_arithmetic_identities",
-    "cell_matches_runtime", "cell_matches_runtime_image",
+    "cell_matches_runtime",
+    "cell_matches_runtime_image",
+    "cell_max_world_size",
+    "cell_covers_world_size",
     "cell_residency_modes",
     "cell_runtime_scope",
     "cell_runtime_id_suffix",
@@ -596,7 +609,45 @@ def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None,
             or graph_mode != cell["runtime"].get("graph_mode", "none")):
         return False
     return (cell_matches_runtime_image(cell, image, allow_portable=kernel_build is not None)
-            and (kernel_build is None or cell_kernel_build(cell) == kernel_build))
+            and (kernel_build is None or cell["runtime"].get("kernel_build") == kernel_build))
+
+
+def cell_max_world_size(cell: Mapping[str, Any],
+                        tensor_parallel: Mapping[str, Any] | None = None) -> int:
+    """Largest serving tensor-parallel world size attested for this cell.
+
+    TP2+ credit requires a ``tensor_parallel.world_size_receipts`` entry on the
+    cell's own platform that executed the cell's family, under the legacy eager
+    scope (and matching image when ``exact_image_only`` is set). Separate
+    arithmetic cut receipts never widen serving topology.
+    """
+    tp = cached_serving_contract().get("tensor_parallel", {}) if tensor_parallel is None else tensor_parallel
+    family = cell.get("family")
+    unit = next((row for row in tp.get("units", ()) if row.get("unit") == family), None)
+    if unit is None or int(unit.get("max_world_size", 1)) <= 1:
+        return 1
+    receipt_id = unit.get("world_size_receipt")
+    receipt = next((row for row in tp.get("world_size_receipts", ()) if row.get("id") == receipt_id), None)
+    runtime = cell.get("runtime") or {}
+    if (receipt is None
+            or receipt.get("platform") != cell.get("platform")
+            or family not in receipt.get("executed_units", ())
+            or cell_activation_contract(cell) != _legacy_activation(family)
+            or runtime.get("graph_mode", "none") != "none"):
+        return 1
+    if runtime.get("exact_image_only"):
+        served_images = {serve.get("image") for serve in receipt.get("serves", ())}
+        if runtime.get("image") not in served_images:
+            return 1
+    return min(int(unit["max_world_size"]), int(receipt["world_size"]))
+
+
+def cell_covers_world_size(cell: Mapping[str, Any], world_size: int,
+                           tensor_parallel: Mapping[str, Any] | None = None) -> bool:
+    """Return True iff ``cell`` attests serving at ``world_size`` ranks."""
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError(f"world_size must be a positive integer, got {world_size!r}")
+    return world_size == 1 or world_size <= cell_max_world_size(cell, tensor_parallel)
 
 
 def _cell_runtime(cell, at, required):
@@ -2938,14 +2989,21 @@ def _lanes_a_rung_reaches(route: str, contract: Mapping[str, Any], wire: Mapping
 
 # These receipts qualify scoped decoders, not the global execution registry.
 # Historical identities remain valid only on their original run tables.
+_STUB_BASE_RUNTIME = {
+    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
+    "kernel_build": "legacy-toolchain/0.28.1rc1.dev397+gfd4a15126.d20260904/2.13.0+cu130",
+}
+_IMG_N_RUNTIME = {
+    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    "kernel_build": "legacy-toolchain/0.30.1rc1.dev336+gaf5b4857e.d20260929/2.13.0+cu130",
+}
 _HISTORICAL_EXECUTION_RECEIPTS = ({
     "platform": "sm_121",
     "family": "TESSERA_E4M3_K1",
     "structure": "routed_moe",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": ("localhost/prismaquant/spark-vllm-nccl230@sha256:"
-              "f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5"),
+    **_STUB_BASE_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (768,),
     "pair": ("tessera.routed_fused.FusedRoutedWindowMoE.__call__",
@@ -2957,7 +3015,7 @@ _HISTORICAL_EXECUTION_RECEIPTS = ({
     "structure": "dense",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
+    **_STUB_BASE_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (896,),
     "pair": ("tessera.routed_fused_e2m1.dense_forward_quantized", "native_fused_window_dense_e2m1"),
@@ -2968,7 +3026,7 @@ _HISTORICAL_EXECUTION_RECEIPTS = ({
     "structure": "routed_moe",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:f8dbe1a02e33ccb7416ab40b72a83e8c725dcb6fed3e90bae4a658cce5e1b7f5",
+    **_STUB_BASE_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (896,),
     "pair": ("tessera.routed_fused_e2m1.FusedRoutedE2M1MoE.__call__", "native_routed_fused_window_e2m1"),
@@ -2979,7 +3037,7 @@ _HISTORICAL_EXECUTION_RECEIPTS = ({
     "structure": "dense",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    **_IMG_N_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (832, 880, 960, 1024, 1088),
     "pair": ("tessera::fused_window_dense", "native_fused_window_dense_bf16"),
@@ -2990,7 +3048,7 @@ _HISTORICAL_EXECUTION_RECEIPTS = ({
     "structure": "routed_moe",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    **_IMG_N_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (1024,),
     "pair": ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_bf16"),
@@ -3001,12 +3059,40 @@ _HISTORICAL_EXECUTION_RECEIPTS = ({
     "structure": "routed_moe",
     "regimes": ("decode", "batch"),
     "residencies": ("resident",),
-    "image": "localhost/prismaquant/spark-vllm-nccl230@sha256:5be13705acaecc7b4aaf342a84f80d67844c9970ff8375bf9fbeecc9c98ce84a",
+    **_IMG_N_RUNTIME,
     "execution_modes": ("eager",),
     "rungs_q256": (896, 928, 1024, 1088),
     "pair": ("tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma"),
     "receipt": "experiments/results/glm53_img_n_v70_tp2_census.json",
-},)
+},) + tuple({
+    # Contract v82 (#2422): one eager LFM2.5-8B-A1B route census per gfx1201 activation arm.
+    "platform": "gfx1201",
+    "family": family,
+    "structure": structure,
+    "regimes": ("decode", "batch"),
+    "residencies": ("resident",),
+    "image": ("192.168.1.107:5000/prismaquant/vllm-rocm@sha256:"
+              "0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"),
+    "execution_modes": ("eager",),
+    "rungs_q256": (rung,),
+    "pair": pair,
+    "activation_contract": activation,
+    "receipt": receipt,
+# Literal receipt paths: the BUILD generator reads them as the test data they are.
+} for family, activation, rung, receipt, pairs in (
+    ("TESSERA_BF16_K1", "bf16_unquantized", 1024,
+     "experiments/results/lfm25_gfx1201_bf16_r1024_eager_census.json",
+     (RDNA_DENSE_BF16_PAIR, RDNA_ROUTED_BF16_PAIR)),
+    ("TESSERA_E4M3_K1", "fp8_per_token_dynamic", 1024,
+     "experiments/results/lfm25_gfx1201_fp8_t1_r1024_eager_census.json",
+     (RDNA_DENSE_FP8_PAIR, RDNA_ROUTED_FP8_PAIR)),
+    ("TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", 1024,
+     "experiments/results/lfm25_gfx1201_fp8_t2_r1024_eager_census.json",
+     (RDNA_DENSE_FP8_T2_PAIR, RDNA_ROUTED_FP8_T2_PAIR)),
+    ("TESSERA_E2M1_K2", "e2m1_group16_ue4m3_static", 896,
+     "experiments/results/lfm25_gfx1201_nvfp4_t1_r896_eager_census.json",
+     (RDNA_DENSE_A4_PAIR, RDNA_ROUTED_A4_PAIR)),
+) for structure, pair in zip(("dense", "routed_moe"), pairs))
 
 
 # Each row names the first Qwen4 TP1 census that observed this launch at its rung.
@@ -3065,7 +3151,7 @@ def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:
             and runtime.get("graph_mode", "none") == receipt.get("graph_mode", "none")
             and cell["regime"] in receipt["regimes"]
             and cell_residency_modes(cell) == receipt["residencies"]
-            and ("kernel_build" not in receipt or cell_kernel_build(cell) == receipt["kernel_build"])
+            and runtime.get("kernel_build") == receipt.get("kernel_build")
             and runtime.get("image") == receipt["image"]
             and tuple(runtime.get("execution_modes", ())) == receipt["execution_modes"]
             and rung in receipt["rungs_q256"]}
@@ -4001,17 +4087,26 @@ def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
         if hashlib.sha256(raw).hexdigest() != evidence["sha256"]:
             raise ValueError(f"{at}: sha256 differs")
         summary = json.loads(raw)
-        _require_keys(summary, at, required={"schema", "rule_sha256", "receipt_sha256",
-                                          "tool", "image_digest", "records"})
-        if summary["schema"] != "tessera.numerics_summary.v1" or summary["rule_sha256"] != rule_sha256:
+        projected = summary.get("schema") == "tessera.numerics_summary.v2"
+        fields = {"schema", "rule_sha256", "receipt_sha256", "tool", "image_digest", "records"}
+        if projected:
+            fields.update(("producer_script_path", "producer_script_sha256"))
+        _require_keys(summary, at, required=fields)
+        if (not projected and summary["schema"] != "tessera.numerics_summary.v1") or summary["rule_sha256"] != rule_sha256:
             raise ValueError(f"{at}: schema or rule_sha256 differs")
+        if projected:
+            if not isinstance(summary["producer_script_path"], str) or not summary["producer_script_path"].strip():
+                raise ValueError(f"{at}: producer_script_path must name the producer")
+            if not isinstance(summary["producer_script_sha256"], str) or not _SHA256.fullmatch(summary["producer_script_sha256"]):
+                raise ValueError(f"{at}: producer_script_sha256 must be a SHA-256 digest")
         _require_keys(summary["tool"], f"{at}.tool", required={"commit", "tree_sha256"})
         if not isinstance(summary["tool"]["commit"], str) or not _COMMIT.fullmatch(summary["tool"]["commit"]):
             raise ValueError(f"{at}: tool commit must be a full Git SHA-1")
         for digest in (summary["receipt_sha256"], summary["tool"]["tree_sha256"]):
             if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
                 raise ValueError(f"{at}: receipt and tool need SHA-256 digests")
-        if summary["image_digest"] != cell_runtime_scope(cell)[0]:
+        image, _ = cell_runtime_scope(cell)
+        if summary["image_digest"] != image and not (projected and summary["image_digest"] == image.partition("@")[2]):
             raise ValueError(f"{at}: image_digest differs")
         if not isinstance(summary["records"], list):
             raise ValueError(f"{at}: records must be an array")
@@ -4029,17 +4124,31 @@ def check_arithmetic_receipts(contract: Mapping[str, Any], root, rule_path, *,
                 raise ValueError(f"{at}: measured must be an array")
             configurations = set()
             structure = next((c["structure"] for c in contract["lane_eligibility"]["cells"] if c["id"] == record["cell"]), None)
+            fields = {"rung", "rows", "cols", "k_split", "last_tile_partial", "superblock_width"}
+            projections = {}
+            if projected:
+                fields.add("projection")
             for configuration in measured:
-                _require_keys(configuration, f"{at}.measured", required={"rung", "rows", "cols", "k_split", "last_tile_partial", "superblock_width"})
+                _require_keys(configuration, f"{at}.measured", required=fields)
                 values = tuple(configuration[k] for k in ("rung", "rows", "cols", "k_split"))
                 if any(not _is_int(v) or v <= 0 for v in values):
                     raise ValueError(f"{at}: measured must list distinct positive integer configurations")
                 partial, width = configuration["last_tile_partial"], configuration["superblock_width"]
                 if not isinstance(partial, bool) or (structure == "dense" and width is not None) or (structure == "routed_moe" and (not _is_int(width) or width <= 0)):
                     raise ValueError(f"{at}: measured launch configuration is invalid")
-                if values + (partial, width) in configurations:
+                projection = configuration.get("projection")
+                if projected:
+                    if not isinstance(projection, str):
+                        raise ValueError(f"{at}: projection must name the measured operation")
+                    projections.setdefault(values[:2], []).append(projection)
+                key = values + (partial, width, projection)
+                if key in configurations:
                     raise ValueError(f"{at}: measured repeats a launch configuration")
-                configurations.add(values + (partial, width))
+                configurations.add(key)
+            for group in projections.values():
+                complete = sorted(group) == ["down", "gate_up"] if structure == "routed_moe" else set(group) == {"dense"}
+                if not complete:
+                    raise ValueError(f"{at}: measured projection coverage differs for {structure}")
             if {c[0] for c in configurations} != set(record["rungs_pass"]):
                 raise ValueError(f"{at}: measured rungs must equal rungs_pass")
             if set(record["rungs_pass"]) & set(record["rungs_withdrawn"]):
