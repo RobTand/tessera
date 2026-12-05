@@ -940,7 +940,7 @@ def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk, wa
 
 def viterbi_window(
     targets: torch.Tensor,
-    vectors: torch.Tensor,
+    vectors: object,
     window_bits: int,
     rate: int,
     weights: "torch.Tensor | None" = None,
@@ -1041,7 +1041,14 @@ def viterbi_window(
             )
     tuples = targets.float().reshape(steps, arity, cols)
     wrows = None if weights is None else weights.float().reshape(steps, arity, cols)
-    table = vectors.float().to(device)
+    if isinstance(vectors, torch.Tensor):
+        table = vectors.float().to(device)
+    else:
+        from .window_viterbi import IndexedWindowTable
+
+        if not isinstance(vectors, IndexedWindowTable):
+            raise TypeError(f"viterbi_window expects Tensor or IndexedWindowTable, got {type(vectors).__name__}")
+        table = vectors.materialize(device)
     if device.type == "cpu" and torch.get_default_dtype() == torch.float32:
         needs_autograd = torch.is_grad_enabled() and (
             tuples.requires_grad or table.requires_grad
@@ -3139,7 +3146,7 @@ def _encode_unit_steps(
     codes = torch.zeros(steps, cols, dtype=torch.long, device=device)
     vectors = grid_vector_table(grid, device)
     vectors_1d = vectors.squeeze(1) if arity == 1 else None
-    window_codes = window_vectors = window_index = None
+    window_codes = window_vectors = window_index = window_table_key = None
     if body is BodyKind.WINDOW:
         # Under a CHANNEL plane the table models the Gaussian the rows were
         # scaled to; under a block plane ``None`` models the amax-bounded
@@ -3150,6 +3157,7 @@ def _encode_unit_steps(
         # The MX plane's block is the group, and its branch above already
         # built (and cached) this exact table.
         table_half = group if scale_plane is ScalePlaneKind.MX else half
+        window_table_key = (grid, window_bits, table_sigma, window_seed, table_half)
         window_codes = window_table(
             grid, window_bits, sigma=table_sigma, seed=window_seed, half=table_half, device=device,
         )
@@ -3157,7 +3165,13 @@ def _encode_unit_steps(
         # through it at every span of every pass, and converting the stored
         # uint8/int32 table there made a fresh copy per span, rate and unit.
         window_index = window_codes.long()
-        window_vectors = vectors[window_index]                  # [2^L, arity]
+        if (device.type == "cuda" and arity == 2
+                and window_codes.dtype == torch.uint8 and vectors.shape[0] == 256):
+            from .window_viterbi import IndexedWindowTable
+
+            window_vectors = IndexedWindowTable.from_codes(window_codes, vectors)
+        else:
+            window_vectors = vectors[window_index]              # [2^L, arity]
         # Under a block plane the CHANNEL branch above never ran, so this is
         # where the table's delivered spread is first known.  Recorded on
         # every window body and not only the one that needs the reach for a
@@ -3291,6 +3305,7 @@ def _encode_unit_steps(
                     targets=slice_targets(which, local_which),
                     weights=slice_weights(which, width),
                     window_vectors=window_vectors, window_bits=window_bits,
+                    window_table_key=window_table_key,
                 )
                 for present, which, local_which, width in present_cols
             )
@@ -3839,8 +3854,9 @@ class _TrellisCall:
     rate: int
     targets: torch.Tensor
     weights: "torch.Tensor | None"
-    window_vectors: "torch.Tensor | None" = None
+    window_vectors: "object | None" = None
     window_bits: int = 0
+    window_table_key: "tuple | None" = None
     forest: "AnchorForest | None" = None
     code: "ConvCode | None" = None
     level: int = 0
@@ -3853,6 +3869,8 @@ class _TrellisCall:
             and tuple(self.targets.shape) == tuple(other.targets.shape)
             and (self.weights is None) == (other.weights is None)
             and self.window_bits == other.window_bits
+            and self.window_table_key == other.window_table_key
+            and type(self.window_vectors) is type(other.window_vectors)
             and self.forest is other.forest
             and self.code == other.code
             and self.level == other.level
