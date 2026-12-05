@@ -1288,6 +1288,11 @@ def test_published_rdna_op_accepts_one_routing_input(family, two_term, fake):
         ):
             with pytest.raises(ValueError, match="require router_logits"):
                 op(x, ids, weights, *args, **bad_kw)
+        allowed = (torch.bfloat16,) if family == "value" else (
+            (torch.bfloat16, torch.float16, torch.float32) if two_term else (torch.bfloat16, torch.float16))
+        rejected = [dt for dt in (torch.float16, torch.float32, torch.float64) if dt not in allowed]
+        for dt in allowed:
+            assert op(torch.empty(0, 64, dtype=dt), ids, weights, *args).shape == x.shape
         for bad_x, bad_ids, bad_w, match in (
             (x, torch.empty(1, 1, dtype=torch.int32), torch.empty(1, 1), "expert_ids.*routing_weights"),
             (x, ids, torch.empty(0, 2), "expert_ids.*routing_weights"),
@@ -1295,7 +1300,7 @@ def test_published_rdna_op_accepts_one_routing_input(family, two_term, fake):
             (x, torch.empty(0, 1, dtype=torch.float32), weights, "dtype|int32"),
             (x, ids, torch.empty(0, 1, dtype=torch.int32), "floating"),
             (x, torch.empty(0, 1, dtype=torch.int32, device="meta"), weights, "device"),
-            (torch.empty(0, 64, dtype=torch.float32), ids, weights, "BF16"),
+            *((torch.empty(0, 64, dtype=dt), ids, weights, "RDNA MoE input") for dt in rejected),
             (torch.empty(0, 63, dtype=torch.bfloat16), ids, weights, "64"),
         ):
             with pytest.raises(ValueError, match=match):
@@ -1512,6 +1517,19 @@ def test_monolithic_method_routes_live_logits(monkeypatch, routing_method):
     empty_mod = method.apply(layer, x[:0], weights[:0], ids[:0], None, None)
     assert empty_mod.shape == (0, 64) and empty_mod.dtype == torch.bfloat16
     assert events == []
+    allowed = (torch.bfloat16,) if family == "value" else (
+        (torch.bfloat16, torch.float16, torch.float32) if owner.two_term else (torch.bfloat16, torch.float16))
+    for dt in allowed:
+        assert owner(torch.empty(0, 64, dtype=dt), ids[:0], weights[:0]).shape == (0, 64)
+    for bad_x, bad_ids, bad_w in (
+        (x[:0], torch.empty(0, 1, dtype=torch.float32), torch.empty(0, 1)),
+        (x[:0], ids[:0], torch.empty(0, 2, dtype=torch.int32)),
+        (x[:0], torch.empty(0, 0, dtype=torch.int32), torch.empty(0, 0)),
+        (x[:0], torch.empty(0, 1, dtype=torch.int32, device="meta"), torch.empty(0, 1)),
+        (torch.empty(0, 64, dtype=torch.float64), ids[:0], weights[:0]),
+    ):
+        with pytest.raises(ValueError):
+            owner(bad_x, bad_ids, bad_w)
     for bad in (logits[:0, :2], logits[:0].double(), logits[:0].flatten(), logits[:0].to("meta")):
         with pytest.raises(ValueError, match="router_logits"):
             method.apply_monolithic(layer, x[:0], bad)

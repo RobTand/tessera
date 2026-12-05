@@ -14,7 +14,7 @@ from ..rdna_regdirect_launch import (
 )
 from . import rdna_target as _target
 from .residency import resident_storage_bytes
-from .rdna_routing import ResidentRdnaMoE, routed_fake, run_routed
+from .rdna_routing import ResidentRdnaMoE, modular_dtypes, routed_fake, run_routed
 
 __all__ = [
     "PreparedRdnaA4DenseModule",
@@ -94,7 +94,8 @@ def _rdna_routed_e2m1(
 ) -> torch.Tensor:
     return run_routed(rdna_regdirect_a4, _project_e2m1, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                       inter, hidden, w13_window_bits, w2_window_bits, (gs13, gs2), input_weight, swiglu_limit,
-                      router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
+                      router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
+                      modular_dtypes("e2m1"))
 
 
 @_rdna_routed_e2m1.register_fake
@@ -104,7 +105,8 @@ def _rdna_routed_e2m1_fake(x, expert_ids, routing_weights, shared, w13_planes, w
                            routed_scaling_factor=1.0, bias=None, expert_inverse=None):
     return routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
                        w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits,
-                       top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
+                       top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
+                       dtypes=modular_dtypes("e2m1"))
 
 
 def _project_e2m1(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,

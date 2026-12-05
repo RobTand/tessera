@@ -18,7 +18,7 @@ from ..rdna_regdirect_launch import (
 )
 from . import rdna_target as _target
 from .residency import resident_storage_bytes
-from .rdna_routing import ResidentRdnaMoE, routed_fake, run_routed
+from .rdna_routing import ResidentRdnaMoE, modular_dtypes, routed_fake, run_routed
 
 __all__ = [
     "PreparedRdnaWindowDenseModule",
@@ -214,7 +214,7 @@ def _project_e4m3(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
     return rdna_regdirect.token_sum(r, rt.top_k, shared=shared)
 
 
-def _window_routed_op(symbol, backend, project):
+def _window_routed_op(symbol, backend, project, dtypes):
     @torch.library.custom_op(symbol, mutates_args=())
     def op(
         x: torch.Tensor, expert_ids: Optional[torch.Tensor], routing_weights: Optional[torch.Tensor],
@@ -227,15 +227,25 @@ def _window_routed_op(symbol, backend, project):
     ) -> torch.Tensor:
         return run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                           inter, hidden, w13_window_bits, w2_window_bits, (), input_weight, swiglu_limit,
-                          router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
+                          router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias,
+                          expert_inverse, dtypes)
 
-    op.register_fake(routed_fake)
+    @op.register_fake
+    def fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
+             w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits=None,
+             top_k=0, scoring_func="sigmoid", renormalize=True, routed_scaling_factor=1.0, bias=None,
+             expert_inverse=None):
+        return routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
+                           w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits,
+                           top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
+                           dtypes=dtypes)
+
     return op
 
 
-_rdna_routed_bf16 = _window_routed_op(RDNA_ROUTED_BF16_PAIR[0], rdna_regdirect_bf16, _project_bf16)
-_rdna_routed_e4m3 = _window_routed_op(RDNA_ROUTED_FP8_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=False))
-_rdna_routed_e4m3_t2 = _window_routed_op(RDNA_ROUTED_FP8_T2_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=True))
+_rdna_routed_bf16 = _window_routed_op(RDNA_ROUTED_BF16_PAIR[0], rdna_regdirect_bf16, _project_bf16, modular_dtypes("value"))
+_rdna_routed_e4m3 = _window_routed_op(RDNA_ROUTED_FP8_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=False), modular_dtypes("e4m3", False))
+_rdna_routed_e4m3_t2 = _window_routed_op(RDNA_ROUTED_FP8_T2_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=True), modular_dtypes("e4m3", True))
 
 
 class PreparedRdnaWindowDenseModule:

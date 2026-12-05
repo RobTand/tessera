@@ -129,9 +129,17 @@ class RdnaRoutingMethod:
         return options
 
 
-def _check_modular_inputs(x, expert_ids, routing_weights, hidden, device, input_weight):
-    if x.ndim != 2 or x.shape[1] != hidden or x.device != device or x.dtype != torch.bfloat16:
-        raise ValueError(f"RDNA MoE input must be BF16 [tokens, {hidden}] on the weight device")
+def modular_dtypes(family: str, two_term: bool = False):
+    if family == "value":
+        return (torch.bfloat16,)
+    return (torch.bfloat16, torch.float16, torch.float32) if two_term else (torch.bfloat16, torch.float16)
+
+
+def _check_modular_inputs(x, expert_ids, routing_weights, hidden, device, input_weight, dtypes,
+                          *, input_weight_error=GrammarError):
+    if x.ndim != 2 or x.shape[1] != hidden or x.device != device or x.dtype not in dtypes:
+        names = ", ".join(str(dt).split(".")[-1] for dt in dtypes)
+        raise ValueError(f"RDNA MoE input must be [{names}] [tokens, {hidden}] on the weight device")
     if (expert_ids.ndim != 2 or routing_weights.shape != expert_ids.shape or expert_ids.shape[0] != x.shape[0]
             or expert_ids.shape[1] < 1 or expert_ids.shape[0] * expert_ids.shape[1] > 2**31 - 1):
         raise ValueError("expert_ids and routing_weights must share [tokens, top_k]")
@@ -140,18 +148,18 @@ def _check_modular_inputs(x, expert_ids, routing_weights, hidden, device, input_
     if expert_ids.device != device or routing_weights.device != device:
         raise ValueError("expert_ids and routing_weights must share the weight device")
     if input_weight and expert_ids.shape[1] != 1:
-        raise GrammarError("apply_router_weight_on_input requires top_k == 1")
+        raise input_weight_error("apply_router_weight_on_input requires top_k == 1")
 
 
 def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
-                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse):
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes):
     if router_logits is None:
         if expert_ids is None or routing_weights is None:
             raise ValueError("expert_ids and routing_weights are required without router_logits")
         if (top_k != 0 or scoring_func != "sigmoid" or renormalize is not True
                 or routed_scaling_factor != 1.0 or bias is not None or expert_inverse is not None):
             raise ValueError("monolithic routing options require router_logits")
-        _check_modular_inputs(x, expert_ids, routing_weights, hidden, w13_planes[1].device, input_weight)
+        _check_modular_inputs(x, expert_ids, routing_weights, hidden, w13_planes[1].device, input_weight, dtypes)
     else:
         if expert_ids is not None or routing_weights is not None:
             raise ValueError("expert_ids and routing_weights must be absent with router_logits")
@@ -164,9 +172,10 @@ def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_pla
 
 def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                inter, hidden, w13_window_bits, w2_window_bits, input_globals, input_weight, swiglu_limit,
-               router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse):
+               router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
+               dtypes=(torch.bfloat16,)):
     _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
-                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes)
     if x.shape[0] == 0:
         return x.new_empty((0, hidden), dtype=torch.bfloat16)
     if router_logits is None:
@@ -185,9 +194,10 @@ def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_pla
 
 def routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
                 w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits=None,
-                top_k=0, scoring_func="sigmoid", renormalize=True, routed_scaling_factor=1.0, bias=None, expert_inverse=None):
+                top_k=0, scoring_func="sigmoid", renormalize=True, routed_scaling_factor=1.0, bias=None,
+                expert_inverse=None, *, dtypes=(torch.bfloat16,)):
     _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
-                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes)
     return x.new_empty((x.shape[0], hidden), dtype=torch.bfloat16)
 
 
@@ -225,12 +235,9 @@ class ResidentRdnaMoE:
 
     def __call__(self, x, expert_ids, routing_weights, *, shared=None, apply_router_weight_on_input=False,
                  swiglu_limit=None):
-        if x.ndim != 2 or x.shape[1] != self.hidden:
-            raise ValueError(f"RDNA MoE input must be [tokens, {self.hidden}], got {tuple(x.shape)}")
-        if (expert_ids.ndim != 2 or routing_weights.shape != expert_ids.shape or expert_ids.shape[0] != x.shape[0]):
-            raise ValueError("expert_ids and routing_weights must share [tokens, top_k]")
-        if apply_router_weight_on_input and expert_ids.shape[1] != 1:
-            raise ValueError("apply_router_weight_on_input requires top_k == 1")
+        _check_modular_inputs(x, expert_ids, routing_weights, self.hidden, self.device,
+                              bool(apply_router_weight_on_input), modular_dtypes(self.family, self.two_term),
+                              input_weight_error=ValueError)
         limit = checked_swiglu_limit(None if swiglu_limit == inf else swiglu_limit)
         if x.shape[0] == 0:
             return x.new_empty((0, self.hidden), dtype=torch.bfloat16)
