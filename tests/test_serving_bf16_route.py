@@ -309,7 +309,7 @@ def test_the_route_applies_row_scale_after_the_dot(monkeypatch, mode):
     role = layer.tessera_native.role_bundles[0]
     split = rf.dense_k_split(x.shape[0], role.rows, role.cols,
                             rf._sm_count(torch.cuda.current_device()),
-                            tile_words=role.tile_words)
+                            fixup=False, tile_words=role.tile_words)
     effective = values.double() * scale.double()[:, None]
     reference, bound = fb.dense_bound("value", x.double(), effective, role.cols, split)
     fb.check_within(got, reference, bound, f"BF16 {mode} dense epilogue")

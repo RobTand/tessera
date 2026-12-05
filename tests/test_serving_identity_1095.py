@@ -44,7 +44,6 @@ def _blob(commit, path):
     return subprocess.check_output(
         ["git", "show", f"{commit}:{path}"],
         cwd=Path(__file__).resolve().parents[1],
-        stderr=subprocess.STDOUT,
     )
 
 

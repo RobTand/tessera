@@ -437,3 +437,57 @@ def test_qualification_harness_launch_calls_match_native_owner_signatures():
             assert all(not isinstance(a, ast.Starred) for a in call.args)
             assert all(kw.arg is not None for kw in call.keywords)
             sig.bind(object(), *([object()] * len(call.args)), **{kw.arg: object() for kw in call.keywords})
+
+
+def test_t8_baseline_mode0_builds_fresh_routing_per_launch(monkeypatch):
+    """T8 baseline mode0 must build a fresh routing per launch so repeated graph/timing invocations do not reuse a spent claim slot."""
+    from experiments.t4_code import t4_t8_baseline as baseline
+    from tessera.routed_fused import _routing_tables
+
+    launched = []
+
+    class FakeOwner:
+        library = "value"
+        launch_pair = ("tessera::routed_window_classes", "routed_fused_window")
+        down = SimpleNamespace(cols=4)
+
+        def _routing(self, ids, rw):
+            return _routing_tables(ids, rw, 2, ids.device, (64,))
+
+        def _quantized(self, x, _unused, tokens):
+            return x, torch.ones(tokens)
+
+        def _launch(self, mode, codes, scales, routing, *, a_row_mode, mul_weight, limit, out):
+            slot = routing.claim(0 if mode == 0 else 1)
+            launched.append(int(slot.data_ptr()))
+
+        def gate_up(self, x, ids, rw):
+            self._routing(ids, rw).claim(0)
+            return torch.zeros(ids.numel(), self.down.cols, dtype=torch.bfloat16)
+
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        torch, "empty",
+        lambda *a, **kw: orig_empty(*a, **{**kw, "device": "cpu"}) if kw.get("device") == "cuda" else orig_empty(*a, **kw),
+    )
+    monkeypatch.setattr(
+        baseline, "load_t8_routed",
+        lambda *a, **kw: (SimpleNamespace(apply_router_weight_on_input=False),
+                          SimpleNamespace(resident_tensors=lambda _layer: []),
+                          FakeOwner()),
+    )
+    monkeypatch.setattr(baseline.q, "routing",
+                        lambda m, e, k, seed, dev: (torch.zeros(m, k, dtype=torch.int32), torch.ones(m, k)))
+    monkeypatch.setattr(baseline.q, "synthetic", lambda r, c, seed, dev: torch.zeros(r, c))
+    monkeypatch.setattr(baseline, "timing_row", lambda fn, metadata, args: (fn(), fn(), metadata)[2])
+
+    args = SimpleNamespace(ms=[2], hidden=4, inter=4, experts=2, top_k=1, seed=0)
+    record = dict(
+        selected_q256=512, t4_q256=512, case_id="c", group="gate_up",
+        actual_t4_serialized_bytes=1, source_weight_seeds={}, source_weight_sha256={},
+        parts=("gate", "up"),
+    )
+    rows = list(baseline.routed_rows(args, record, {}, {"gate": b"a", "up": b"b"}, 1, 0))
+    assert [r["kind"] for r in rows] == ["mode0", "mode1"]
+    assert len(launched) == 2
+
