@@ -37,6 +37,8 @@ its `tie_weights` method. That method removes the input embedding's initial
 BF16 parameter and returns the embedding module. Both names now refer to
 the same module. Each rank loads the container once, cuts its rows, preserves
 the WINDOW history, prepares its RDNA planes and releases the staging tensors.
+For BF16 and E4M3, the loader copies the packed tile words to CPU.
+It unpacks codes in chunks and copies the completed fragment planes to the GPU.
 This path requires PP1, resident mode, an unextended vocabulary and no padding.
 The input hook validates global IDs before vLLM masks them. vLLM reduces the
 rank-local gathers and joins the vocabulary logits.

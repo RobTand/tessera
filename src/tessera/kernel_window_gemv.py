@@ -646,32 +646,40 @@ def repack_window_body(body_bits: torch.Tensor, rates: "tuple[int, ...]") -> Rep
     )
 
 
-def unpack_tile_words(rep: Repacked) -> torch.Tensor:
-    """The inverse of the tile-order repack: int32 codes ``[rows, cols]`` in original column order.
-
-    Reads the layout itself, for every rate a 14-bit window holds: in each 512-row tile, the
-    columns of one rate run are contiguous, and a column's chunk is ``16 * R`` words of its
-    MSB-first stream (first bit = bit 31 of the first word).  A piece-major body is first
-    regrouped back to column-major.  It runs on the words' device.
-    """
-    words = rep.words
-    cols, n_tiles = int(rep.cols), int(rep.n_tiles)
-    if rep.word_layout == WORD_LAYOUT_PIECE_MAJOR:
-        words = words.reshape(n_tiles, PIECES_PER_TILE, cols, -1).permute(0, 2, 1, 3).reshape(-1)
-    elif rep.word_layout != WORD_LAYOUT_LEGACY:
+def unpack_tile_words(rep: Repacked, *, device=None, dtype=torch.int32) -> torch.Tensor:
+    """Read MSB-first codes in original column order. By default, return int32 on the BODY device."""
+    if rep.word_layout not in WORD_LAYOUTS:
         raise GrammarError(f"unknown word layout {rep.word_layout!r}")
-    tiles = words.reshape(n_tiles, int(rep.tile_words)).to(torch.int64) & 0xFFFFFFFF
-    shifts = torch.arange(31, -1, -1, device=words.device)
-    permuted = torch.empty(n_tiles * window_geometry.TILE_ROWS, cols, dtype=torch.int32, device=words.device)
+    if dtype != torch.int32 and not (dtype == torch.uint8 and max(rep.rates, default=0) <= 8):
+        raise GrammarError("tile codes need int32, or uint8 for rates up to 8")
+
+    tiles = rep.words.to(device=device).reshape(rep.n_tiles, rep.tile_words)
+    perm = rep.perm.to(device=tiles.device, dtype=torch.long)
+    out = torch.empty((rep.rows, rep.cols), dtype=dtype, device=tiles.device)
+    tile_rows = window_geometry.TILE_ROWS
+    row = torch.arange(tile_rows, device=tiles.device)
+    # Allow 32 MiB for word pairs, extracted int64 fields and the transposed codes.
+    tile_columns = (32 << 20) // (tile_rows * 3 * 8)
     for rate, col0, n, word0 in rep.runs.reshape(-1, 4).tolist():
-        seg = tiles[:, word0:word0 + n * 16 * rate].reshape(n_tiles, n, 16 * rate)
-        bits = ((seg.unsqueeze(-1) >> shifts) & 1).reshape(n_tiles, n, window_geometry.TILE_ROWS, rate)
-        weight = 1 << torch.arange(rate - 1, -1, -1, device=words.device)
-        codes = (bits * weight).sum(-1).to(torch.int32)                       # [tiles, n, 512]
-        permuted[:, col0:col0 + n] = codes.permute(0, 2, 1).reshape(n_tiles * window_geometry.TILE_ROWS, n)
-    out = torch.empty_like(permuted)
-    out[:, rep.perm.long()] = permuted                                         # perm: permuted -> original
-    return out[: int(rep.rows)].contiguous()
+        if rep.word_layout == WORD_LAYOUT_PIECE_MAJOR:
+            run = tiles.view(rep.n_tiles, PIECES_PER_TILE, n, 2 * rate).transpose(1, 2)
+        else:
+            run = tiles[:, word0:word0 + n * 16 * rate].reshape(rep.n_tiles, n, 16 * rate)
+        bit = row * rate
+        word, shift = bit // 32, 64 - rate - bit % 32
+        for c in range(0, n, tile_columns):
+            width = min(n - c, tile_columns)
+            orig_cols = perm[col0 + c:col0 + c + width]
+            step = tile_columns // width
+            for t in range(0, rep.n_tiles, step):
+                chunk = run[t:t + step, c:c + width].flatten(2).to(torch.int64)
+                # A field can cross a word boundary. Align two MSB-first words above bit zero.
+                spans = chunk << 32
+                spans[..., :-1].bitwise_or_(chunk[..., 1:].bitwise_and(0xffffffff))
+                codes = spans.index_select(-1, word).bitwise_right_shift_(shift).bitwise_and_((1 << rate) - 1)
+                dest = out[t * tile_rows:(t + step) * tile_rows]
+                dest[:, orig_cols] = codes.to(dtype).transpose(1, 2).reshape(-1, width)[:len(dest)]
+    return out
 
 
 @dataclasses.dataclass(frozen=True)
