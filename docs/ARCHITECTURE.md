@@ -4624,6 +4624,75 @@ binary the encoder does 3.93x the work per second and 4.49x the work per
 joule at `B=32`, and the GLM census wires re-encode byte for byte
 (`docs/measurements/tessera486-fused-lut-2026-09-15.md`).
 
+Re-stamped 2026-12-05 for batched CUDA C++ LUT swap passes, batched
+elimination, and batched `_LutFit` coordination (tessera#2472, Wave-4 PR 4).
+`encode_units` enables `_batch_lut=(count > 1 and _LUT_LANDING == "table")`:
+`_pack_scales_lut_steps`, `_refit_scales_lut_steps`, and
+`_refit_scales_lut_metric_steps` yield `_LutFit` descriptors to
+`_drive_in_step`, which dispatches them together through `_run_lut_fits` (also
+the single implementation behind single-unit `_fit_lut`). When `count > 1`
+units share one CUDA device and `entries` (non-exact, non-empty; heterogeneous
+or mixed-device batches split to per-unit calls before stacking any device
+scalars), `_run_lut_fits` folds bracket and finiteness metadata into 1 stacked
+host read on refits (2 on initial fits with deferred `global_scale=None`,
+reading the stacked exponents first). Admitted same-device, same-`n` CUDA
+eliminations (each checked by `lut_eliminate_refusal`) run through
+`lut_fused.eliminate_fused_batched`: one `dim=1` stable `torch.sort` and one
+`(B,)` Triton `_eliminate_batched` launch across SMs sharing `_eliminate_body`
+with `_eliminate` (mixed-`n` or stream-capturing calls fall back to serial
+`eliminate_fused`; refused or unordered units run `_lut_eliminate_reference`).
+Admitted CUDA swap passes run through `lut_fused.swap_passes_fused_batched`
+(and single-unit `swap_passes_fused` / `position_costs`) backed by the
+producer-only CUDA C++ extension `src/tessera/csrc/lut_fused.cu` compiled on
+demand via shared `window_viterbi._load_cuda_extension` with
+`-O3 -fmad=false -std=c++20` (no production feature flag). `_can_use_cuda`
+selects CUDA C++ when `TESSERA_LUT_FUSED_TILE` is unset, `1 <= entries <= 128`,
+`trials <= 65535 * 8`, the current stream is not capturing, and the extension
+loads (CUDA available, non-HIP, build succeeds); otherwise -- including
+`TESSERA_LUT_FUSED_TILE` set, HIP/ROCm, `build_failed` (emitting a
+`RuntimeWarning`, including an unusable `TORCH_EXTENSIONS_DIR`), out-of-range
+`entries`/`trials`, or active stream capture -- `_can_use_cuda` returns `None`
+and callers fall back to the Triton path (`position_costs` completes under CUDA
+graph capture through its Triton kernels; `_swap_passes_triton` and
+`swap_passes_fused_batched` remain eager because each pass reads its
+convergence flags on the host). Inside `lut_fused.cu`, `position_costs_cuda`,
+`init_unused_batched_cuda`, and `swap_pass_batched_cuda` also fail closed on
+active stream capture before any allocation or kernel launch, check tensor
+ranks/dtypes/devices, and validate device-side `inuse`/`cand`/`unused` tables
+before running pass kernels (writing quiet `NaN` to `first_cost[0]` when
+validation flags a unit so first-pass checks never read unwritten memory).
+`swap_passes_fused_batched` groups admitted CUDA units by
+`(device, plan.lanes, ext)`, executes each pass's suffix, prefix, block/stage
+reductions, and float64 accept across active units in `swap_pass_batched_cuda`
+with 1 stacked host flag read per pass (plus 1 final-check read for units
+reaching `swaps`), and preserves the per-unit first-trial and running-cost
+tripwire so only tripping or non-finite units fall back to
+`_lut_swap_passes_reference` while remaining units keep their fused results.
+On GB10 (`sm_121a`, exact code commit `e74be6e092a9e421a31390be37f99a6d3c1794bb`,
+Flux `ƒ6XQoh3y34j` on `sparky`, `waitstatus=0`, `payload-exit=0`,
+`cleanup=absent`): pre-fix REDs confirmed (`12/12` failed on `339c6576f`; `2/2`
+R1 validation/mixed-device tests failed on `1a30186c2`; `2/2` R2 duplicate-cand
+and unusable-cache-dir tests failed on `4cce2edfd`), `nvcc -Xptxas=-v -Wall
+-Wextra` reports `0` compiler warnings, and `cuobjdump --dump-sass` confirms all
+16 CUDA C++ entry functions plus Triton `_eliminate_batched` (`48` regs,
+`1024` B smem) have `0` stack, `0` spills, and `0` `FFMA`/`LDL`/`STL`
+instructions; the `--strict-cuda -n 4 --dist worksteal` suite passes `231/231`
+(`torch 2.11.0+cu130`, `cuda_surface.executed=142`, `0` skipped, `0`
+uncollected, `source_identity.verification="verified"`, `gw0..gw3` agree); and
+interleaved A1/B1/B2/A2 ABBA (`339c6576f` vs `e74be6e09`) holds
+`encoder_fixture_id` unchanged (`03bbc5b1c56d...`) and 7/7 SHA-256 bit-exact
+wire parity with end-to-end timing ratios of `1.130x` (`E2M1x2_896_moe_down_B16`,
+`_fit_lut` `1.95x`, `1.09x` work/J), `1.138x` (`moe_down_B32`, `_fit_lut`
+`1.85x`, `1.08x` work/J), `1.174x` (`moe_up_B16`, `_fit_lut` `2.01x`, `1.11x`
+work/J), `1.067x` (`E2M1x2_512_moe_down_B16`, `_fit_lut` `1.58x`, `1.00x`
+work/J), `1.000x` (`dense_B1`, `_fit_lut` `1.05x`, `1.00x` work/J), `1.100x`
+(`E2M1_768_moe_down_B16`, `_fit_lut` `1.97x`, `1.04x` work/J), and `1.127x`
+(`moe_down_B16_blk8`, `_fit_lut` `2.07x`, `1.07x` work/J). Uncached CPU
+BuildBuddy (`--config=remote --full-history` at `e74be6e09`, parent
+`76ee05fa-ea4d-404c-ae36-35b33da23ffb` / child
+`03d76860-6624-4519-a10d-2207463d04a6`) passed `8/8` targets with
+`artifact scan: PASS`.
+
 Re-stamped 2026-09-15 for contract v29's tensor-parallel attestation
 (tessera#506, tessera#514). `tensor_parallel.units[].max_world_size` is 2 for
 `TESSERA_E2M1_K2`, `TESSERA_E4M3_K1` and `TESSERA_BF16_K1`, and each unit names
