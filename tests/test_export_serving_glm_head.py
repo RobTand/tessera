@@ -110,6 +110,32 @@ def bf16_head_control(tmp_path_factory):
     return src, part, len(blob)
 
 
+@pytest.mark.parametrize(("field", "value", "reason"), [
+    pytest.param("ignore", ["language_model.lm_head"],
+                 r"quantization_config.ignore.*language_model\.lm_head", id="ignored-target"),
+    pytest.param("ignore", "language_model.lm_head", r"ignore.*list of strings", id="string-ignore"),
+    pytest.param("ignore", [1], r"ignore.*list of strings", id="non-string-entry"),
+    pytest.param("ignore", None, r"ignore.*list of strings", id="missing-ignore"),
+    pytest.param("format", None, r"quantization_config.format", id="missing-format"),
+    pytest.param("research_selected_moe", {"schema": "tessera.research_selected_moe.v1",
+                 "max_experts_per_chunk": 3, "decode_backend": "torch", "expected_tensor_parallel_size": 1},
+                 "research_selected_moe disagrees with sealed export identity", id="unsealed-research-config"),
+])
+def test_qwen4_head_rejects_invalid_part_config(tmp_path, bf16_head_control, field, value, reason):
+    src, control, _ = bf16_head_control
+    part = copytree(control, tmp_path / "part")
+    validate_serving_part(part, src, partition=(0, 1))
+    path = part / "tessera_part_config.json"
+    config = json.loads(path.read_text())
+    qconfig = config["quantization_config"]
+    if value is None:
+        del qconfig[field]
+    else:
+        qconfig[field] = value
+    path.write_text(json.dumps(config))
+    assert_part_refused([part], src, tmp_path / "merged", reason)
+
+
 @pytest.fixture(scope="module")
 def t4_head_control(tmp_path_factory):
     src = qwen4_source(tmp_path_factory.mktemp("t4-head"), 128, 256)
@@ -382,6 +408,15 @@ def test_partition_zero_owns_the_head_wire(tmp_path, monkeypatch, architecture):
     assert "language_model.lm_head.wire_bytes" in merged_index
     group, = merged_config["config_groups"].values()
     assert group["targets"] == ["language_model.lm_head"]
+
+    foreign_config_path = part1 / "tessera_part_config.json"
+    foreign_config = json.loads(foreign_config_path.read_text())
+    foreign_config["quantization_config"]["ignore"].extend(group["targets"])
+    foreign_config_path.write_text(json.dumps(foreign_config))
+    validate_serving_part(part1, src, partition=(1, 2))
+    with pytest.raises(ValueError, match="a merged target is also declared ignored"):
+        merge_serving_parts([part0, part1], tmp_path / "conflicting", src)
+    assert not (tmp_path / "conflicting").exists()
 
 
 @pytest.fixture(scope="module")
