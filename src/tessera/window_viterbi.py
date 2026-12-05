@@ -1256,7 +1256,11 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
 
     if forced is None and count < _WINDOW_GRAPH_MIN_CALLS:
         return fresh(False), False
-    plan = fresh(True)
+    # Persistent buffers outlive the call that allocates them and are updated
+    # in place via ``copy_`` on cache hits; keep them normal tensors even when
+    # first allocated inside ``torch.inference_mode()`` (#2509).
+    with torch.inference_mode(False), torch.no_grad():
+        plan = fresh(True)
     plans[key] = plan
     while len(plans) > _WINDOW_PLAN_CACHE:
         plans.popitem(last=False)[1].drain()

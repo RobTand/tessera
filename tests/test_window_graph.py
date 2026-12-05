@@ -364,3 +364,36 @@ def test_a_call_that_discards_the_cost_returns_the_same_states_and_no_float():
     _, none = viterbi_window(targets, vectors, 14, 4, weights=weights,
                              impl="reference", want_sse=False)
     assert none is None
+
+
+def test_persistent_plan_survives_inference_mode_transition():
+    """A cached plan allocated inside ``torch.inference_mode()`` must remain
+    reusable outside it, and vice versa (#2509)."""
+    first, vectors, weights = _case(12, 4, 1, 64, 32, True, seed=91)
+    second, _, weights2 = _case(12, 4, 1, 64, 32, True, seed=92)
+    want_first = viterbi_window(first, vectors, 12, 4, weights=weights, impl="reference")
+    want_second = viterbi_window(second, vectors, 12, 4, weights=weights2, impl="reference")
+
+    # Direction 1: populate persistent cache inside inference_mode, then hit outside it.
+    window_plan_cache_clear()
+    with torch.inference_mode():
+        inf_first = first.clone()
+        inf_weights = weights.clone()
+        inf_vectors = vectors.clone()
+        for _ in range(2):
+            got = viterbi_window(inf_first, inf_vectors, 12, 4, weights=inf_weights, impl="fused")
+            assert torch.equal(got[0], want_first[0]) and got[1] == want_first[1]
+    assert len(_window_maps()[0]) == 1
+    got = viterbi_window(second, vectors, 12, 4, weights=weights2, impl="fused")
+    assert torch.equal(got[0], want_second[0]) and got[1] == want_second[1]
+
+    # Direction 2: populate persistent cache outside inference_mode, then hit inside it.
+    window_plan_cache_clear()
+    for _ in range(2):
+        got = viterbi_window(first, vectors, 12, 4, weights=weights, impl="fused")
+        assert torch.equal(got[0], want_first[0]) and got[1] == want_first[1]
+    assert len(_window_maps()[0]) == 1
+    with torch.inference_mode():
+        got = viterbi_window(second.clone(), vectors.clone(), 12, 4, weights=weights2.clone(), impl="fused")
+        assert torch.equal(got[0], want_second[0]) and got[1] == want_second[1]
+    window_plan_cache_clear()
