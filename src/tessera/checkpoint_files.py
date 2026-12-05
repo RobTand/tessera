@@ -42,6 +42,12 @@ def _leaf(name: str) -> str:
     return name
 
 
+def wire_input_scale_key(wire: str) -> str:
+    """The activation-scale tensor that sits beside a ``.wire`` / ``.wire_bytes`` tensor."""
+    stem, suffix = wire.rsplit(".", 1)
+    return stem + {"wire": ".input_global_scale", "wire_bytes": ".trellis_input_global_scale"}[suffix]
+
+
 def tensor_names(path: Path) -> set[str]:
     """Read the safetensors header without materializing its tensor payload."""
     with path.open("rb") as handle:

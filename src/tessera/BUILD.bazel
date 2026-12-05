@@ -2823,6 +2823,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":checkpoint_files",
         ":checkpoint_identity",
         ":e2m1_scales",
         ":errors",
