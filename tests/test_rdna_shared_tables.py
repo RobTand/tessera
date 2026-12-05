@@ -87,10 +87,11 @@ def _units(family, pattern, *, hidden=64, inter=64, device=torch.device("cpu")):
 
 def _owner(config, units, device):
     family, two_term = CONFIGS[config][:2]
+    warm = (lambda *_: None) if device.type == "cpu" else None   # a live device loads its extensions
     if family == "e2m1":
-        return rd_a4.prepare_rdna_a4_moe_from_units(*units, device=device, gs13=1.25, gs2=0.75, warm=lambda *_: None)
+        return rd_a4.prepare_rdna_a4_moe_from_units(*units, device=device, gs13=1.25, gs2=0.75, warm=warm)
     return rd_win.prepare_rdna_window_moe_from_units(*units, family=family, device=device, two_term=two_term,
-                                                     warm=lambda *_: None)
+                                                     warm=warm)
 
 
 def _per_expert_stacks(family, units, device):
@@ -265,8 +266,8 @@ def test_rdna_routed_price_refuses_a_stack_it_cannot_key():
 @pytest.mark.parametrize("config", CONFIGS)
 def test_live_shared_tables_serve_the_per_expert_tables_bit_for_bit(config, pattern):
     """The shared stack's launch (one LDS table, one table row for every expert) returns the
-    per-expert stack's output bit for bit, from 2 to 512 routes.  Bit-exact on both
-    architectures: the two launches read the same table bytes."""
+    per-expert stack's output bit for bit, for 1, 16 and 256 tokens at top-2.  No RDNA device
+    has run this test yet, on gfx1201 or gfx1151."""
     live_rdna()
     from tessera import rdna_regdirect_a4
 
