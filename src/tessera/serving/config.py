@@ -96,6 +96,8 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizeMethodBase,
 )
 
+from ..structure import STRUCTURE_TIED_VOCAB
+from ..vocab_geometry import VOCAB_OWNER
 from ..metadata import SUPPORTED_QUANT_METHODS, activation_quant_method
 from .compile_identity import declare_compile_identity
 from .lane import build_tessera_method, serve_mode
@@ -225,6 +227,11 @@ class TesseraConfig(QuantizationConfig):
                     raise ValueError(f"target {target!r} is declared by two config groups")
                 self.target_scheme[target] = dict(scheme, activation_contract=operator)
         self._check_overlap()
+        self._tied_scheme = self.target_scheme.get(VOCAB_OWNER, {})
+        if self._tied_scheme.get("structure") != STRUCTURE_TIED_VOCAB:
+            self._tied_scheme = None
+        if self._tied_scheme and ("lm_head" in self.target_scheme or "lm_head" in self.ignore):
+            raise ValueError("tied_vocab cannot have an independent or ignored lm_head")
         # vLLM's stock MTP proposer reuses the target quant_config object and
         # asks its draft model class to apply a second name mapper. Keep the
         # checkpoint namespace immutable across those calls: feeding body-
@@ -537,6 +544,16 @@ class TesseraConfig(QuantizationConfig):
         install_glm53_graphs()
         lookup_prefix, target_scheme, ignored = self._module_lookup(prefix)
 
+        if self._tied_scheme:
+            from .tied_vocab import build_tied_method, require_tied_runtime
+
+            model = require_tied_runtime(self._mode)
+            if target_scheme.get(VOCAB_OWNER) != self._tied_scheme or prefix == VOCAB_OWNER:
+                raise ValueError("unbound tied_vocab: expected a canonical lm_head tie")
+            if prefix == "lm_head":
+                self._require_a_cutter(prefix)
+                self._declare_once()
+                return build_tied_method(self._tied_scheme, layer, model)
         scheme = target_scheme.get(lookup_prefix)
         if scheme is not None and scheme.get("structure") == STRUCTURE_EMBEDDING:
             from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding

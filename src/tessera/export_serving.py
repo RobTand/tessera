@@ -182,7 +182,7 @@ from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung, classify_construction, construction_entry,
     format_entry, load_serving_contract, output_partitions, require_stock_target_names, vllm_module_name)
 from tessera.errors import GrammarError
-from tessera.embedding_export import EMBEDDING_WEIGHT, encode_embedding, plan_embedding
+from tessera.embedding_export import EMBEDDING_WEIGHT, OWNER as EMBEDDING_OWNER, encode_embedding, plan_embedding
 from tessera.serving.head_geometry import require_head_geometry
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
                               module_activation_contract, requires_input_global_scale)
@@ -1065,6 +1065,36 @@ def check_lanes(lanes, grid, q256: int, where: "str | None" = None,
 
 def module_of(tensor_name: str) -> str:
     return tensor_name[: -len(".weight")]
+
+
+def serving_quantization_config(config_groups, ignore):
+    """Declare the plugin, wire slicing and owners of one exported checkpoint."""
+    return {
+        # The field that selects Tessera's own vLLM plugin (entry point
+        # ``tessera = tessera.serving:register``).  No serve flag enables it.
+        # ``format`` is NOT derived here, unlike the stock twin below.  vLLM's
+        # FP4-model predicate (``ModelConfig.is_nvfp4_quantized``) requires
+        # ``quantization == "compressed-tensors"``, which this is not, and
+        # ``tessera.serving.config`` reads ``config_groups`` and never this
+        # field.  Naming a format here would change nothing and assert
+        # something; the label stays generic and the record below says what the
+        # predicate resolves to and why (#92).
+        "quant_method": checkpoint_quant_method(config_groups), "format": MIXED_PRECISION,
+        # What these bytes admit at load, not what degree they were built for
+        # -- this exporter never learns one.  ``schema_minor`` is the wire
+        # these units are written at and ``tp_agnostic`` is derived from it by
+        # ``tessera.slicing.tp_agnostic_at_minor``, the one home of the rule;
+        # ``tessera.serving.config.TesseraConfig._require_a_cutter`` reads them
+        # back and refuses a world size above one against an artifact that
+        # declares neither (tessera#328).  What the packaged
+        # ``runtime_contract.json`` publishes about tensor parallelism is a
+        # separate question with a separate answer (tessera#330: nothing about
+        # the replication rule, deliberately); this is the artifact's own
+        # statement about its own bytes.
+        "schema_minor": SCHEMA_MINOR,
+        "tp_agnostic": tp_agnostic_at_minor(SCHEMA_MINOR),
+        "config_groups": config_groups, "ignore": ignore,
+    }
 
 
 def ignored_modules(tensor_name: str, shape, architecture: str | None = None, *,
@@ -2898,7 +2928,8 @@ def _main(resources):
                 raise SystemExit(f"{EMBEDDING_WEIGHT}: embedding_gather does not support --partition, "
                                  "--cached-units or --require-lane")
             try:
-                embedding = plan_embedding(args.src, shards, src_config, choice, args.fit_tp_size)
+                embedding = plan_embedding(args.src, shards, src_config, choice, args.fit_tp_size,
+                                           backend=_pricing_backend(args.target_platform))
             except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{EMBEDDING_WEIGHT}: {exc}") from exc
     if not (shapes or expert_shapes or routed_shapes or selected_names):
@@ -3447,6 +3478,12 @@ def _main(resources):
                       if not requires_input_global_scale(spec["activation_contract"]) for unit in spec["units"])
     omitted_scales = {name + ".input_global_scale" for name in scale_free}
     input_scales, input_scales_sha256 = read_input_scales(args.input_scales, omitted=omitted_scales)
+    embedding_scale = None
+    if embedding and embedding.structure == "tied_vocab" and requires_input_global_scale(embedding.operator):
+        key = EMBEDDING_OWNER + ".input_global_scale"
+        if key not in input_scales:
+            raise SystemExit(f"--input-scales lacks {key}")
+        embedding_scale = shared_input_global_scale([input_scales[key]], [key])
     scale_modules = modules
     if args.partition:
         index, count = args.partition
@@ -3852,6 +3889,9 @@ def _main(resources):
                         tensor.to(args.device), embedding, verify=not args.no_verify,
                         fit_tp=args.fit_tp_size, stock_twin=twin is not None)
                     shard_payload[module + ".wire_bytes"] = blob
+                    if embedding_scale is not None:
+                        shard_payload[module + ".trellis_input_global_scale"] = torch.tensor(embedding_scale, dtype=torch.float32)
+                        record["input_global_scale"] = embedding_scale
                     module_records[module] = record
                     units[name], = record["roles"]
                     config_groups[f"tessera_{module.replace('.', '_')}"] = {
@@ -4276,34 +4316,9 @@ def _main(resources):
                                if m not in stack_plan}
     config = src_config.copy()
     source_quantization_config = config.get("quantization_config")
-    config["quantization_config"] = {
-        # The field that selects Tessera's own vLLM plugin (entry point
-        # ``tessera = tessera.serving:register``).  No serve flag enables it.
-        # ``format`` is NOT derived here, unlike the stock twin below.  vLLM's
-        # FP4-model predicate (``ModelConfig.is_nvfp4_quantized``) requires
-        # ``quantization == "compressed-tensors"``, which this is not, and
-        # ``tessera.serving.config`` reads ``config_groups`` and never this
-        # field.  Naming a format here would change nothing and assert
-        # something; the label stays generic and the record below says what the
-        # predicate resolves to and why (#92).
-        "quant_method": checkpoint_quant_method(config_groups), "format": MIXED_PRECISION,
-        # What these bytes admit at load, not what degree they were built for
-        # -- this exporter never learns one.  ``schema_minor`` is the wire
-        # these units are written at and ``tp_agnostic`` is derived from it by
-        # ``tessera.slicing.tp_agnostic_at_minor``, the one home of the rule;
-        # ``tessera.serving.config.TesseraConfig._require_a_cutter`` reads them
-        # back and refuses a world size above one against an artifact that
-        # declares neither (tessera#328).  What the packaged
-        # ``runtime_contract.json`` publishes about tensor parallelism is a
-        # separate question with a separate answer (tessera#330: nothing about
-        # the replication rule, deliberately); this is the artifact's own
-        # statement about its own bytes.
-        "schema_minor": SCHEMA_MINOR,
-        "tp_agnostic": tp_agnostic_at_minor(SCHEMA_MINOR),
-        "config_groups": config_groups, "ignore": ignore,
-        **({"research_selected_moe": research_execution.config.as_checkpoint()}
-           if research_execution is not None else {}),
-    }
+    config["quantization_config"] = serving_quantization_config(config_groups, ignore)
+    if research_execution is not None:
+        config["quantization_config"]["research_selected_moe"] = research_execution.config.as_checkpoint()
     if not args.partition and not config_groups:
         if source_quantization_config is None:
             config.pop("quantization_config", None)
@@ -4360,6 +4375,7 @@ def _main(resources):
                              if mtp_layers > 0 else 0),
         mtp_layers=mtp_layers,
         dense_static_scale_bytes=dense_static_scale_bytes(module_records, backend=pricing_backend),
+        embedding_structure=embedding.structure if embedding else "embedding_gather",
         embedding_bytes_by_rank=(module_records[module_of(EMBEDDING_WEIGHT)]["resident_bytes_by_rank"]
                                  if embedding is not None else ()))
     params = totals["quantized_params"]

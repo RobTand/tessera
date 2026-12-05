@@ -88,7 +88,7 @@ from .dispatch_spec import (
     launch_pairs, moe_census_symbol_base, parse_eager_shape, qualification_launch_pairs,
     regime_of_m, route_launches, routed_class_launch_pair,
 )
-from ..structure import STRUCTURE_EMBEDDING
+from ..structure import STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB, VOCAB_OWNER
 
 __all__ = [
     "STRUCTURE_EMBEDDING",
@@ -771,9 +771,9 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
         raise ValueError(
             f"tessera target {target!r}: roles stack to {sum(r[1] for r in roles)} rows, the "
             f"scheme declares {rows}")
-    if embedding:
+    if embedding or group.get("structure") == STRUCTURE_TIED_VOCAB:
         if len(roles) != 1 or roles[0][0] != "embed_tokens":
-            raise ValueError(f"{target}: embedding_gather requires one embed_tokens role")
+            raise ValueError(f"{target}: {group['structure']} requires one embed_tokens role")
         require_embedding_shape(grid, rows, columns, target)
     elif family == TESSERA_NVFP4:
         structure = STRUCTURE_ROUTED_MOE if experts is not None else STRUCTURE_DENSE
@@ -871,10 +871,10 @@ def validate_tessera_scheme(scheme: Mapping, target: str) -> dict:
     # A checkpoint written before the field existed is dense by construction:
     # every wire the plugin has ever served is one blob per vLLM Linear.
     structure = scheme.get("structure", STRUCTURE_DENSE)
-    if structure not in (*STRUCTURES, STRUCTURE_EMBEDDING):
+    if structure not in (*STRUCTURES, STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB):
         raise ValueError(
             f"tessera target {target!r}: structure {structure!r} is not served; this plugin "
-            f"serves {(*STRUCTURES, STRUCTURE_EMBEDDING)} today. No method is registered for this structure.")
+            f"serves {(*STRUCTURES, STRUCTURE_EMBEDDING, STRUCTURE_TIED_VOCAB)} today. No method is registered for this structure.")
     if structure == STRUCTURE_ROUTED_MOE:
         return validate_tessera_moe_scheme(scheme, target)
     missing = [f for f in _REQUIRED if f not in scheme]
@@ -884,6 +884,13 @@ def validate_tessera_scheme(scheme: Mapping, target: str) -> dict:
             "declares its route, grid, body, plane, rate, geometry, byte count and roles")
     declared = _validate_group(scheme, family, target, byte_field="wire_bytes")
     declared["activation_contract"] = module_activation_contract(family, scheme, target)
+    if structure == STRUCTURE_TIED_VOCAB:
+        if target != VOCAB_OWNER or declared["roles"] != [("embed_tokens", declared["rows"])]:
+            raise ValueError(f"{target}: tied_vocab requires {VOCAB_OWNER} with one embed_tokens role")
+        if "activation_contract" not in scheme or declared["activation_contract"] == NVFP4_T2:
+            raise ValueError(f"{target}: tied_vocab requires a supported explicit activation_contract")
+        if declared["columns"] % 16:
+            raise ValueError(f"{target}: RDNA tied_vocab requires complete 16-column groups")
     declared["structure"] = structure
     return declared
 

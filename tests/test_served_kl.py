@@ -214,7 +214,7 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
             path = checkpoint / shards[0]
             original = path.read_bytes()
             before_stat = path.stat()
-            save_file({"0": torch.tensor([2])}, path)
+            path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
             path.write_bytes(original)
             os.utime(path, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns + 1))
         if fault == "replace shard":

@@ -19,6 +19,17 @@ def require_token_ids(ids, rows):
     torch._assert_async(((ids >= 0) & (ids < rows)).all(), "embedding token ID outside vocabulary")
 
 
+def check_global_ids(module, args, kwargs):
+    ids = args[0] if args else kwargs["input_"]
+    require_token_ids(ids, module.org_vocab_size)
+    if ids.is_neg():
+        # vLLM's compiled TP mask reads physical storage.
+        resolved = ids.resolve_neg()
+        if args:
+            return (resolved, *args[1:]), kwargs
+        return args, dict(kwargs, input_=resolved)
+
+
 class EmbeddingShard(torch.nn.Module):
     def __init__(self, meta, start, stop, device, dtype):
         super().__init__()
@@ -124,16 +135,6 @@ def build_embedding_method(scheme, prefix, layer, mode):
             wire.weight_loader = weight_loader
             layer.register_parameter("wire_bytes", wire)
             # TP masking maps every nonlocal ID to zero. Validate the global ID first.
-            def check_global_ids(module, args, kwargs):
-                ids = args[0] if args else kwargs["input_"]
-                require_token_ids(ids, module.org_vocab_size)
-                if ids.is_neg():
-                    # vLLM's compiled TP mask reads physical storage.
-                    resolved = ids.resolve_neg()
-                    if args:
-                        return (resolved, *args[1:]), kwargs
-                    return args, dict(kwargs, input_=resolved)
-
             layer.register_forward_pre_hook(check_global_ids, with_kwargs=True)
 
         def process_weights_after_loading(self, layer):
