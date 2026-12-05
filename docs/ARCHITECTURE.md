@@ -5240,6 +5240,46 @@ two claims. `close()` drops the owner's references to the population as well as
 its descriptors, so its hold ends with its lifetime; `resident_bound` survives
 as the historical claim, and the caller's own mapping is not touched.
 
+Re-stamped 2026-12-05 for one read of a unit across all planes and rates.
+When a caller invokes `ActivationSource.for_unit` repeatedly for the same unit
+across multiple planes or rates, `(H, ldl, ldl_block)` depend only on the unit,
+its width, the device and the rotation -- never on the plane, the grid or the
+rate. Thus `ActivationSource._unit_metric` holds one unit in a single slot. It
+holds a unit only when the owner is an unbound `REFERENCE_OWNER_TYPES` instance
+and `_read_and_verify` returned a private clone verified against the
+commitment; this is decoupled from `TESSERA_SEAL_PREFETCH` (when prefetch is
+disabled via `TESSERA_SEAL_PREFETCH=0`, the miss still runs the inline seal
+digest before holding the verified metric). It never holds a plain mapping's
+tensor, a resident binding's tensor (including a binding made after a disk
+read) or a `with_diagonals` metric: the caller owns those tensors, or the
+weight changes the metric. A call for a different unit, width, device or
+rotation clears the slot before reading, so the slot holds at most one `H` and
+one LDL factor (retaining `2 * 4 * n^2` bytes for an `n x n` float32 Hessian
+with LDLQ on, or `4 * n^2` bytes with LDLQ off, until the next unit/miss or the
+source's lifetime ends). On a miss, `H_reg` is freed immediately after
+`block_ldl`; `for_unit` clones `ldl` when held and clones `H` only when an
+objective exposes `"hessian"` (`h^alpha` and `"plain"` read `H.diagonal()`
+without cloning `H`), so transient miss peak is `3 * 4 * n^2` without a
+`"hessian"` objective or `4 * 4 * n^2` with one (versus `3 * 4 * n^2` on base),
+and an encode that writes into returned kwargs cannot mutate the held slot. On
+CUDA hits, the current stream waits on the producer event and records itself on
+the held tensors before reading or cloning. All refusals of `for_unit` run on a
+hit, and the key check still refuses a closed owner or a replaced metadata
+file. One contract changes: a hit does not re-read the unit file on disk. The
+held bytes are the committed bytes verified at read time, so they are the bytes
+that shape the wire; a unit file edited on disk under a held unit is refused at
+the next real read of that unit. `loaded_entries` counts physical reads, so a
+held unit adds one read rather than one per call; `verified_units` names the
+unit as before. The wire bytes do not change.
+`tests/test_activation_source_multirate_cache.py` checks this contract on CPU
+against a plain-mapping oracle with `torch.equal`. BuildBuddy receipts (amd64
+CPU, `torch 2.11.0+cpu`, no CUDA device, `--nocache_test_results
+--noremote_accept_cached`): pending final run stamp. The claim here is a count
+of reads and factorizations; wall time, peak memory and GPU execution are not
+measured here. The cached-input identity path
+(`cached_unit.encoding_input_identity`) still reads `activation.hessians[name]`
+once per format (tessera#2576).
+
 A reference-backed source records `hessian_role` and `path` in the
 `activation_aware.hessian` block a plain-mapping source does not, and its
 `reference_binding()` is not null. The merge guard compares every field of that
@@ -6068,7 +6108,11 @@ read by either path -- `capture_sha256` or `for_unit`, whichever comes first
 unit. Every H `for_unit` hands the encoder is then digested (that unit only,
 the same `tensor_identity` construction the cache intake pays for it) and
 refused by name when it is not the H the seal covered -- an in-place edit, or
-an entry swapped in the mapping. The digest may be one the seal already took:
+an entry swapped in the mapping. A disk-backed reference unit asked for again
+at another plane is served from the one read that `for_unit` holds, which was
+verified when it was read (the 2026-12-05 re-stamp under "Routed
+expert-class storage and execution").
+The digest may be one the seal already took:
 a plain mapping keeps, per unit, the digest it computed while sealing beside
 the tensor's signature and an exact fingerprint of its bytes, and a unit whose
 bytes fingerprint the same at consumption is served without a second stage

@@ -1548,6 +1548,45 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_activation_source_multirate_cache",
+    path = "tests/test_activation_source_multirate_cache.py",
+    library = ":test_activation_source_multirate_cache_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_activation_source_multirate_cache.bytes",
+    path = "tests/test_activation_source_multirate_cache.py",
+    library = ":test_activation_source_multirate_cache_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_activation_source_multirate_cache_lib",
+    srcs = [
+        "test_activation_source_multirate_cache.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:activation_source",
+        "//src/tessera:compensate",
+        "//src/tessera:errors",
+        "//src/tessera:hessian_capture",
+        "//src/tessera:manifest",
+        ":hessian_reference_support",
+        ":reuse_authority_fixture",
+    ],
+)
+
+ts_py_test(
     name = "test_allowable_rungs",
     path = "tests/test_allowable_rungs.py",
     library = ":test_allowable_rungs_lib",
@@ -2964,6 +3003,7 @@ ts_py_library(
         "test_activation_attestation_row_terms_cuda.py",
         "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
+        "test_activation_source_multirate_cache.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
         "test_alphabet_engine_slot.py",
@@ -12016,6 +12056,7 @@ ts_py_library(
         "test_activation_attestation_row_terms_cuda.py",
         "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
+        "test_activation_source_multirate_cache.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
         "test_alphabet_engine_slot.py",
