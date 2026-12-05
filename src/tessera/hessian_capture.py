@@ -439,6 +439,7 @@ class ReferenceHessians(Mapping):
                                              'offered for binding')
             self._resident = resident
             self._resident_was_bound = True
+            self._identity_unit = None
 
     def _require_resident_shape(self, name, H, expected, when):
         """Everything about a resident H that costs no element read.
