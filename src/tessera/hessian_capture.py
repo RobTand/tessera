@@ -270,6 +270,7 @@ class ReferenceHessians(Mapping):
         self._canonical_capture = normalize_canonical_capture(canonical_capture)
         self._lock = threading.RLock()
         self._verified = set()
+        self._identity_unit = None
         self._resident = None
         self._resident_was_bound = False
         self._resident_observed = set()
@@ -572,6 +573,34 @@ class ReferenceHessians(Mapping):
             self._committed_served.add(name)
             return dict(item, shape=list(item['shape']))
 
+    def verified_identity(self, name):
+        """One unit's tensor identity, established by reading its bytes.
+
+        Off disk, the first call for a unit reads and verifies it through
+        ``__getitem__``, which refuses any payload whose ``tensor_identity`` is
+        not the commitment, so the identity is the commitment and is not
+        digested a second time.  The owner then holds the unit's name, and
+        later calls for the same unit run ``require_current`` and serve the
+        commitment with no read.  A call for another unit drops the hold before
+        it reads, so a refused read leaves nothing held.  A held unit's file is
+        not read again: an edit to it is refused at the next real read.  The
+        receipt counts the unit under ``verified_units``, never
+        ``committed_units_served``.  A resident binding holds nothing: the
+        caller's tensor is digested on each call, as the consumer always did.
+        """
+        from .tensor_digest import tensor_identity
+        with self._lock:
+            self.require_current()
+            if self._resident is None:
+                if self._identity_unit != name:
+                    self._identity_unit = None
+                    self[name]
+                    self._identity_unit = name
+                item = self._document['hessians'][name]
+                return dict(item, shape=list(item['shape']))
+            H = self[name]
+        return tensor_identity(H)
+
     def resident_mapping(self):
         """The bound resident tensors as bound, or ``None`` when nothing is.
 
@@ -827,6 +856,10 @@ class ReferenceHessianCollection(Mapping):
     def commitment(self, name):
         self.require_current()
         return self._owners[name].commitment(name)
+
+    def verified_identity(self, name):
+        self.require_current()
+        return self._owners[name].verified_identity(name)
 
     def __getitem__(self, name):
         self.require_current()

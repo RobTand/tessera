@@ -5309,8 +5309,38 @@ The claim here is a count of reads and factorizations; wall time, peak memory
 and GPU execution are not measured here (while a disk-backed encode runs, the
 held slot plus returned clones retain up to `4 * 4 * n^2` bytes with a
 `"hessian"` objective versus `2 * 4 * n^2` on base). The cached-input identity
-path (`cached_unit.encoding_input_identity`) still reads
-`activation.hessians[name]` once per format (tessera#2576).
+path holds its own verified unit; see the next paragraph.
+
+The cached-input identity holds one verified unit (2026-12-05, tessera#2576).
+PrismaQuant's `wire-shard` loop asks `export_serving.cached_input_identity` for
+one unit at each of its 12 to 16 formats. Before this change, each call read the
+unit's canonical `.pt` (file SHA-256, `torch.load`, clone, `tensor_identity`)
+and then digested the returned H again in `encoding_input_identity`. Now
+`encoding_input_identity` gets a reference owner's H identity from
+`ReferenceHessians.verified_identity(name)`; a `ReferenceHessianCollection`
+sends the call to the child that owns the unit. On an unbound owner, the first
+call for a unit reads and verifies it through `__getitem__` and returns the
+document's commitment, which that read proved equal to the `tensor_identity`
+of the bytes. The owner then holds the unit's name, not a tensor. A later call
+for the same unit runs `require_current()`, so a closed owner or a replaced
+metadata file is refused, and returns the commitment with no read and no
+digest. The shape refusal in `encoding_input_identity` runs on every call. A
+call for another unit drops the hold before its read, so a refused read leaves
+nothing held. The check and the read run under the owner lock, so concurrent
+callers of one unit share one read. A resident binding holds nothing and a
+plain mapping has no owner: each call digests the caller's tensor, as before.
+The receipt names the unit under `verified_units`, `committed_units_served`
+does not move, and `loaded_entries` counts physical reads, so N formats of one
+unit add one read, not N. One contract changes, the same one as the `for_unit`
+hold: a held unit's file is not read again, and an edit to it is refused at the
+next real read of that unit. The identity bytes do not change:
+`tests/test_cached_unit_identity_reuse.py` compares each dense and routed
+identity with a plain-mapping oracle by its JSON bytes, and checks the
+refusals on a hit, the collection, the resident and plain cases and concurrent
+callers. The identity hold and the `for_unit` hold are separate, so a unit that
+a campaign both encodes and identifies costs two physical reads, one in each.
+The claim is a count of reads and digests; wall time is not measured.
+BuildBuddy receipts: pending.
 
 A reference-backed source records `hessian_role` and `path` in the
 `activation_aware.hessian` block a plain-mapping source does not, and its

@@ -80,7 +80,7 @@ def test_consuming_a_bound_unit_reads_no_canonical_payload(resident, monkeypatch
 
 
 def test_the_checkpoint_identity_path_sees_the_same_object(resident, monkeypatch):
-    """``cached_unit`` reads ``activation.hessians[name]`` directly, not ``for_unit``.
+    """``cached_unit`` asks the owner for the unit's identity, not ``for_unit``.
 
     A resident mapping consulted only inside ``for_unit`` would leave this
     path reading canonical payloads and minting a new CPU tensor per unit.
