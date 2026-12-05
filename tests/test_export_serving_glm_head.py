@@ -620,9 +620,9 @@ def test_selected_qwen4_head_requires_qualified_dense_cell(tmp_path, monkeypatch
 
 HEAD_LANES = [
     pytest.param(BF16_CHOICE, "tessera_regdirect_routed", False, id="t16-regdirect"),
-    pytest.param(BF16_CHOICE, "tessera_routed_fused_value", True, id="t16-fused-value"),
-    pytest.param({"grid": "E2M1x2", "q256": 896},
-                 "tessera_routed_fused_e2m1", True, id="t4-fused-e2m1"),
+    pytest.param(BF16_CHOICE, FUSED_VALUE_LANE, True, id="t16-fused-value"),
+    pytest.param(BF16_CHOICE, "tessera_rdna_regdirect_bf16_", False, id="t16-rdna"),
+    pytest.param(T4_CHOICE, "tessera_routed_fused_e2m1", True, id="t4-fused-e2m1"),
 ]
 
 
@@ -656,25 +656,23 @@ def test_qwen4_head_export_requires_compatible_lane(tmp_path, monkeypatch, choic
 
 
 @pytest.fixture(scope="module")
-def lane_controls(tmp_path_factory):
-    controls = {}
-    for choice in (BF16_CHOICE, T4_CHOICE):
-        src = qwen4_source(tmp_path_factory.mktemp("head-lane"), 64, 256)
-        part = head_part(src, choice, "--target-platform", "sm_121")
-        merge_control(part, src)
-        controls[choice["grid"]] = src, part
-    return controls
+def lane_controls(tmp_path_factory, fused_value_head_part):
+    src = qwen4_source(tmp_path_factory.mktemp("head-lane"), 64, 256)
+    part = head_part(src, T4_CHOICE, "--target-platform", "sm_121")
+    merge_control(part, src)
+    return {BF16_CHOICE["grid"]: fused_value_head_part, T4_CHOICE["grid"]: (src, part)}
 
 
 @pytest.mark.parametrize(("choice", "lane", "compatible"), HEAD_LANES)
-def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, lane_controls, choice, lane, compatible):
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, lane_controls, choice, lane, compatible, merge):
     src, control = lane_controls[choice["grid"]]
     part = copytree(control, tmp_path / "part")
     manifest_path = part / "tessera_serving_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["requires_lanes"] = manifest["export_partition"]["identity"]["options"]["require_lane"] = [lane]
     manifest_path.write_text(json.dumps(manifest))
-    spec = spec_from_file_location("standalone_lane_parts", export.__file__.replace(
+    spec = spec_from_file_location(f"standalone_lane_parts_{tmp_path.name}", export.__file__.replace(
         "export_serving.py", "serving_parts.py"))
     standalone = module_from_spec(spec)
     merged = tmp_path / "merged"
@@ -683,15 +681,16 @@ def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, lane_co
             if name == "tessera" or name.startswith("tessera."):
                 patch.setitem(sys.modules, name, None)
         spec.loader.exec_module(standalone)
-        actions = (partial(standalone.validate_serving_part, part, src, partition=(0, 1)),
-                   partial(standalone.merge_serving_parts, [part], merged, src))
-        for action in actions:
-            if compatible:
+        if merge:
+            standalone.validate_serving_part(control, src, partition=(0, 1))
+        action = (partial(standalone.merge_serving_parts, [part], merged, src) if merge else
+                  partial(standalone.validate_serving_part, part, src, partition=(0, 1)))
+        if compatible:
+            action()
+        else:
+            with pytest.raises(ValueError, match=rf"language_model\.lm_head: .*{lane}.*TESSERA_BF16.*dense"):
                 action()
-            else:
-                with pytest.raises(ValueError, match=rf"language_model\.lm_head: .*{lane}.*TESSERA_BF16.*dense"):
-                    action()
-    assert merged.exists() == compatible
+    assert merged.exists() == (merge and compatible)
 
 
 @pytest.mark.parametrize("image_scope", ["matching", "mismatched", "omitted"])
