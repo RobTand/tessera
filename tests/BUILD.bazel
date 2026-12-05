@@ -28606,6 +28606,7 @@ ts_py_test(
         "//experiments:merge_tessera_parts",
         "//experiments:t8_census/profile_unit_encode",
         "//src/tessera:export_serving",
+        "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:source_digest_cache",
     ],
@@ -28632,6 +28633,7 @@ ts_py_test(
         "//experiments:merge_tessera_parts",
         "//experiments:t8_census/profile_unit_encode",
         "//src/tessera:export_serving",
+        "//src/tessera:identity",
         "//src/tessera:serving/runtime_image",
         "//src/tessera:source_digest_cache",
     ],
@@ -28651,8 +28653,6 @@ ts_py_library(
         "//experiments:t8_census/profile_unit_encode.sh",
     ],
     deps = [
-        "//src/tessera:identity",
-        "//src/tessera:producer_authority",
         ":t8_partition_launcher_support",
     ],
 )
