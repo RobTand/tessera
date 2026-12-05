@@ -4,6 +4,26 @@ import struct
 from pathlib import Path
 
 
+def unique_json_pairs(pairs):
+    """Object-pairs hook refusing duplicate keys (tessera#703).
+
+    Single home for the strict-load discipline: ``cached_unit.read_manifest``
+    uses this rather than keeping its own copy, so the byte layer stays
+    torch-free and every strict reader refuses the same way.
+    """
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object key: {key}")
+        result[key] = value
+    return result
+
+
+def read_serving_manifest(path: "str | Path") -> dict:
+    """Read a checkpoint JSON file and reject duplicate keys."""
+    return json.loads(Path(path).read_text(), object_pairs_hook=unique_json_pairs)
+
+
 def auxiliary_files(source):
     return sorted({p for pattern in ("*.json", "*.txt", "*.jinja", "*.model") for p in source.glob(pattern)})
 
@@ -41,7 +61,7 @@ def source_inventory(source: Path, *, snapshot=None, read_names=tensor_names) ->
     if index_path.exists():
         if snapshot is not None:
             snapshot.watch(index_path)
-        declared = json.loads(index_path.read_text())["weight_map"]
+        declared = read_serving_manifest(index_path)["weight_map"]
         files = sorted({_leaf(name) for name in declared.values()})
     else:
         declared = None

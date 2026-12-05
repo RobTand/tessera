@@ -13,7 +13,10 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .checkpoint_files import _leaf, auxiliary_files, source_inventory as inventory_files, tensor_names
+from .checkpoint_files import (
+    _leaf, auxiliary_files, read_serving_manifest as read_serving_manifest,
+    source_inventory as inventory_files, tensor_names, unique_json_pairs as unique_json_pairs,
+)
 
 
 def write_serving_manifest(path: Path, manifest: dict) -> None:
@@ -59,30 +62,6 @@ def _first_non_json(value, where):
         return None
     return f"{where} is {type(value).__name__}"
 
-
-def unique_json_pairs(pairs):
-    """Object-pairs hook refusing duplicate keys (tessera#703).
-
-    Single home for the strict-load discipline: ``cached_unit.read_manifest``
-    uses this rather than keeping its own copy, so the byte layer stays
-    torch-free and every strict reader refuses the same way.
-    """
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON object key: {key}")
-        result[key] = value
-    return result
-
-
-def read_serving_manifest(path: "str | Path") -> dict:
-    """Load ``tessera_serving_manifest.json``, refusing duplicate keys.
-
-    The strict counterpart to :func:`write_serving_manifest`: every reader
-    of a serving manifest goes through here so a duplicate-keyed sidecar is
-    refused at read instead of being admitted silently.
-    """
-    return json.loads(Path(path).read_text(), object_pairs_hook=unique_json_pairs)
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
