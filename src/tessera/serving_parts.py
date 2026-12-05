@@ -1006,8 +1006,6 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     modules = manifest["modules"]
     options = part["identity"]["options"]
     plan = options.get("plan")
-    if "plan" in manifest and ("plan" not in options or not _same_json(manifest["plan"], plan)):
-        raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
     qconfig = config["quantization_config"]
     if not _same_json({k: v for k, v in config.items() if k != "quantization_config"}, source_config):
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
@@ -1029,6 +1027,8 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     heads = require_part_runtime_names(source_config, local_map, source_keys=whole["tensors"],
                                        modules=modules, plan=plan, schemes=schemes,
                                        owned_source_keys=owned)
+    if "plan" in manifest and ("plan" not in options or not _same_json(manifest["plan"], plan)):
+        raise ValueError(f"partition {rank}: plan disagrees with sealed export identity")
     if set(local_map) != _expected_outputs(owned, modules):
         raise ValueError(f"partition {rank}: written tensor coverage disagrees with source and encoded modules")
     files = set(local_map.values())
