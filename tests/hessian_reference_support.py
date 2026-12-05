@@ -25,10 +25,12 @@ def write_json(path, value):
 
 
 
-def build_reference(tmp_path, canonical_capture=CANONICAL_CAPTURE):
-    """A reference document over a canonical capture named ``canonical_capture``."""
+def build_reference(tmp_path, canonical_capture=CANONICAL_CAPTURE, H=None):
+    """A reference document over a canonical capture named ``canonical_capture``.
+
+    ``H`` replaces the two diagonal 4x4 units with the caller's own ``a``/``b``."""
     schema, source = canonical_capture
-    H = {'a': torch.eye(4)*3, 'b': torch.eye(4)*7}
+    H = H or {'a': torch.eye(4)*3, 'b': torch.eye(4)*7}
     provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64,
                       fit_tokens=8, model='fixture', seqlen=8, source='fixture',
                       hessian_role='fit')
