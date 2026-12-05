@@ -3472,6 +3472,7 @@ ts_py_library(
         "test_t8r_output_screen_options.py",
         "test_t8r_timing_statistics.py",
         "test_t8r_wrapper_extensions.py",
+        "test_table_plan.py",
         "test_tcq_fused.py",
         "test_tcq_graph.py",
         "test_tcq_viterbi_cuda.py",
@@ -11816,6 +11817,7 @@ ts_py_library(
         "//src/tessera:stock.py",
         "//src/tessera:structure.py",
         "//src/tessera:t4_route_admission.py",
+        "//src/tessera:table_plan.py",
         "//src/tessera:tcq_fused.py",
         "//src/tessera:tensor_digest.py",
         "//src/tessera:tensor_storage.py",
@@ -12513,6 +12515,7 @@ ts_py_library(
         "test_t8r_output_screen_options.py",
         "test_t8r_timing_statistics.py",
         "test_t8r_wrapper_extensions.py",
+        "test_table_plan.py",
         "test_tcq_fused.py",
         "test_tcq_graph.py",
         "test_tcq_viterbi_cuda.py",
@@ -29778,6 +29781,40 @@ ts_py_library(
     deps = [
         "//tools:_flux_gpu_jobspec",
         "//tools:_flux_shape",
+    ],
+)
+
+ts_py_test(
+    name = "test_table_plan",
+    path = "tests/test_table_plan.py",
+    library = ":test_table_plan_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_table_plan.bytes",
+    path = "tests/test_table_plan.py",
+    library = ":test_table_plan_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_table_plan_lib",
+    srcs = [
+        "test_table_plan.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:table_plan",
     ],
 )
 

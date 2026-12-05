@@ -4,6 +4,7 @@ from math import inf
 from operator import index
 
 from .errors import GrammarError
+from .table_plan import physical_table_counts as _physical_table_counts
 from . import rdna_quant
 from .lazy_neg import resolve_neg_float as _resolve_neg
 from .rdna_quant import _window
@@ -47,12 +48,7 @@ def _same_bytes(a, b):
 
 def physical_table_counts(tables):
     """Smallest (Et, Pt) for a rectangle of E4M3 byte tables."""
-    if not tables or len(tables[0]) not in (1, 2) or any(len(row) != len(tables[0]) for row in tables):
-        raise GrammarError("provide one table or a gate/up table pair per expert")
-    first = tables[0]
-    et = 1 if all(_same_bytes(t, ref) for row in tables[1:] for t, ref in zip(row, first)) else len(tables)
-    pt = 1 if all(_same_bytes(t, row[0]) for row in tables[:et] for t in row[1:]) else len(first)
-    return et, pt
+    return _physical_table_counts(tables, equal=_same_bytes)
 
 
 def _table_axes(e, p, table_experts, tables_per_expert):

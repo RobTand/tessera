@@ -6544,7 +6544,7 @@ capture re-derived over those figures closes; per-module pricing of the
 shared tables is exact for one NVFP4 unit per trellis). A routed FP8/BF16
 stack uses the required native class route. The exporter prices each unit from its verified manifest geometry and rates.
 Retained storage consists of words, weight scales, init, selected composed tables, run pairs and block descriptors.
-The stack holds each composed table once (tessera#2560). `routed_fused.routed_table_plan` is the rule:
+The stack holds each composed table once (tessera#2560). `table_plan.routed_table_plan` is the rule:
 a projection whose experts serve one table holds a `[1, 16384]` row, any other holds `[E, 16384]`,
 and a projection whose held table equals an earlier one's reads that tensor.
 `routed_fused.shared_tables` applies it at load to the bitwise integer views of the composed tables.

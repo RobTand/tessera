@@ -58,6 +58,7 @@ import os
 import torch
 
 from .errors import GrammarError
+from .table_plan import routed_table_plan
 from .serving.dispatch_spec import (
     FUSED_DENSE_ROW_QUANTUM as DENSE_ROW_QUANTUM,
     FUSED_WINDOW_K_BLOCK as BK,
@@ -749,24 +750,6 @@ def compose_table(bundle, library: str) -> torch.Tensor:
     """The table ``library`` reads: :func:`compose_table8` on the E4M3
     instruction, :func:`compose_table16` otherwise."""
     return compose_table8(bundle) if library_mma8(library) else compose_table16(bundle)
-
-
-def routed_table_plan(keys) -> "tuple[tuple[int, int], ...]":
-    """The physical tables of one routed stack (tessera#2560).
-
-    ``keys[p][e]`` is an equality key of the table that projection ``p`` of
-    expert ``e`` reads: equal keys are equal bytes.  A projection whose experts
-    all carry one key holds one row; any other holds one row per expert.  A
-    projection whose held rows equal an earlier projection's reads that
-    projection's table.  Return ``(rows, owner)`` per projection, ``owner``
-    being the index of the projection whose table it reads.  The runtime holds
-    its tables by this plan (:func:`shared_tables`) and the exporter prices
-    them by it (``resident_pricing.lut_stack_resident_bytes``).
-    """
-    held = [row[:1] if len(set(row)) == 1 else row for row in map(tuple, keys)]
-    if not held or not all(held):
-        raise GrammarError("a routed table plan needs one key per expert of every projection")
-    return tuple((len(rows), held.index(rows)) for rows in held)
 
 
 def shared_tables(tables, experts: int) -> "tuple[torch.Tensor, ...]":

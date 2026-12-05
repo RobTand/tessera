@@ -580,6 +580,7 @@ ts_py_library(
         ":source_digest_cache",
         ":source_profiles",
         ":stock",
+        ":table_plan",
         ":unit_artifact",
         ":unit_codec",
         ":window_geometry",
@@ -1213,6 +1214,7 @@ ts_py_library(
         ":errors",
         ":kernel_window_gemv",
         ":rdna_fragment_wire",
+        ":table_plan",
     ],
 )
 
@@ -1265,6 +1267,7 @@ ts_py_library(
         ":routed_class_dispatch",
         ":serving/__init__",
         ":serving/residency",
+        ":table_plan",
         ":vocab_gather",
     ],
 )
@@ -1315,6 +1318,7 @@ ts_py_library(
         ":routed_class_dispatch",
         ":serving/__init__",
         ":serving/residency",
+        ":table_plan",
         ":vocab_gather",
     ],
 )
@@ -1468,6 +1472,7 @@ ts_py_library(
         ":serving/ext",
         ":serving/native_ops",
         ":serving/residency",
+        ":table_plan",
         ":window_layout",
     ],
 )
@@ -2925,6 +2930,17 @@ ts_py_library(
         ":serving/__init__",
         ":serving/scheme",
         ":structure",
+    ],
+)
+
+ts_py_library(
+    name = "table_plan",
+    srcs = [
+        "table_plan.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
     ],
 )
 
