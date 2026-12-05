@@ -241,20 +241,31 @@ def test_the_stored_grade_is_the_derived_one(contract):
         assert cell["evidence"]["grade"] == derive_evidence_grade(cell), cell["id"]
 
 
-def test_no_cell_claims_full_vocabulary_kl(contract):
-    """The premise correction, read off the table: every KL this repository
-    serves is a top-1024 intersection lower bound, so no cell may grade above
-    ``kl_lower_bound`` until a full-vocabulary measurement exists. A
-    ``graph_equality`` record is not a KL bound: it cites the open graph gap
-    (tessera#1152) and carries no top-K number."""
+def test_only_gfx1201_batch_cells_claim_full_vocabulary_kl(contract):
+    """Only the eight gfx1201 batch cells backed by #2426 Part 2 FP64 full-vocab
+    served-KL receipts may grade ``kl_full_vocab``; every other cell remains at
+    most ``kl_lower_bound`` (or ``route_only`` with a ``graph_equality`` gap)."""
+    full_vocab_cells = []
     for cell in contract["lane_eligibility"]["cells"]:
-        assert cell["evidence"]["grade"] != "kl_full_vocab"
-        for entry in cell["evidence"]["kl"]:
-            if entry["kind"] == "graph_equality":
-                assert entry["top_k"] is None
-            else:
-                assert entry["kind"] == "topk_intersection_lower_bound"
-                assert entry["top_k"] == 1024
+        if cell["platform"] == "gfx1201" and cell["regime"] == "batch":
+            assert cell["evidence"]["grade"] == "kl_full_vocab", cell["id"]
+            assert len(cell["evidence"]["kl"]) == 1, cell["id"]
+            entry = cell["evidence"]["kl"][0]
+            assert entry["kind"] == "full_vocab", cell["id"]
+            assert entry["top_k"] is None, cell["id"]
+            assert entry["regime"] == "batch", cell["id"]
+            assert entry["execution_modes"] == ["eager"], cell["id"]
+            assert entry["receipt"].startswith("docs/measurements/served_kl/gfx1201-lfm25-2426-part2/"), cell["id"]
+            full_vocab_cells.append(cell["id"])
+        else:
+            assert cell["evidence"]["grade"] != "kl_full_vocab", cell["id"]
+            for entry in cell["evidence"]["kl"]:
+                if entry["kind"] == "graph_equality":
+                    assert entry["top_k"] is None
+                else:
+                    assert entry["kind"] == "topk_intersection_lower_bound"
+                    assert entry["top_k"] == 1024
+    assert len(full_vocab_cells) == 8
 
 
 def test_the_routed_moe_cells_are_now_distinguishable_from_the_dense_ones(contract):
@@ -673,6 +684,12 @@ def test_historical_decode_cells_cite_the_graph_gap(contract):
             entry = cell["evidence"]["kl"][0]
             assert entry["receipt"] == GRAPH_GAP, cell["id"]
             assert entry["top_k"] is None and entry["regime"] == "decode", cell["id"]
+            assert entry["execution_modes"] == ["eager"], cell["id"]
+        elif cell["platform"] == "gfx1201" and cell["regime"] == "batch":
+            assert cell["evidence"]["grade"] == "kl_full_vocab", cell["id"]
+            assert [entry["kind"] for entry in cell["evidence"]["kl"]] == ["full_vocab"], cell["id"]
+            entry = cell["evidence"]["kl"][0]
+            assert entry["top_k"] is None and entry["regime"] == "batch", cell["id"]
             assert entry["execution_modes"] == ["eager"], cell["id"]
         else:
             assert cell["evidence"]["kl"] == [], cell["id"]

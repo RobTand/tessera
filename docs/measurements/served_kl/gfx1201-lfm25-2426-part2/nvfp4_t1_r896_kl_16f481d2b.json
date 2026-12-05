@@ -1,0 +1,555 @@
+{
+  "schema": "tessera.served-kl/1",
+  "status": "pass",
+  "regime": "batch",
+  "execution_mode": "eager",
+  "scoring_dtype": "float64",
+  "capture_mechanism": "forward_hook_compute_logits_with_sampler_anchor",
+  "scored_row_prompt_logprobs_verified": true,
+  "teacher": {
+    "manifest_path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/teacher_logits.json",
+    "manifest_sha256": "93b66bdf2061ea3856d4ab5ff46f7410013a69ad23cd6ed1238807a38e49e8fd",
+    "vocab_size": 128000,
+    "windows": [
+      {
+        "path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/window_00.npy",
+        "sha256": "8345358a766c81375ae3d4b2e85fc61a1c805d907942edd013933e60fad640ea",
+        "dtype": "float64",
+        "shape": [
+          511,
+          128000
+        ]
+      },
+      {
+        "path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/window_01.npy",
+        "sha256": "60baf6ac9fb06b99c12f65cb43c7de9b8b00ce548a110580f3ca340a0e320e0f",
+        "dtype": "float64",
+        "shape": [
+          511,
+          128000
+        ]
+      },
+      {
+        "path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/window_02.npy",
+        "sha256": "5ead3b7d1c20d20d6cad202f99031d42d828ee77813cd73ec4fa2927ee8331d1",
+        "dtype": "float64",
+        "shape": [
+          511,
+          128000
+        ]
+      },
+      {
+        "path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/window_03.npy",
+        "sha256": "99e1f6dddc7b5b1c0b0b3db3a091cd1fe6735a892494fc32937a5490f3339ba8",
+        "dtype": "float64",
+        "shape": [
+          511,
+          128000
+        ]
+      },
+      {
+        "path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/window_04.npy",
+        "sha256": "5a0934369667b194609c6d03eca4dcdd03630e53be4604643c93d3107084ffaf",
+        "dtype": "float64",
+        "shape": [
+          511,
+          128000
+        ]
+      },
+      {
+        "path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/window_05.npy",
+        "sha256": "1da36edc3b47327300ec4ca891a70647c7c3bee055571382d917298f1fcd7a03",
+        "dtype": "float64",
+        "shape": [
+          511,
+          128000
+        ]
+      },
+      {
+        "path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/window_06.npy",
+        "sha256": "d847ef8574a623b051359ed186aa34aff7ded0ee894e517e0369f3b46cf699b3",
+        "dtype": "float64",
+        "shape": [
+          511,
+          128000
+        ]
+      },
+      {
+        "path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/window_07.npy",
+        "sha256": "81b1dfbe1d164ab3d9c1c6cce2428561bea6cf691595085e3720c6fd22ae072c",
+        "dtype": "float64",
+        "shape": [
+          511,
+          128000
+        ]
+      }
+    ],
+    "capture_receipt_path": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/teacher_bf16_gfx1201/teacher_receipt.json",
+    "capture_receipt_sha256": "5b673746f5f39fd47faafec7fef08e6c604ade997961075604137a2b75b52e56",
+    "model_sha256": "c9b9e3c4b3be50b576e6da8c02de1b4223614ffe131d812abf92bb84421f6217",
+    "model": "/mnt/shared/models/LFM2.5-8B-A1B-BF16",
+    "dtype": "bfloat16"
+  },
+  "gate_ids": {
+    "path": "/mnt/shared/flux-jobs/pact-lfm-moe-20261202/stage1a/gate_ids.safetensors",
+    "sha256": "f3f336dc13a3c67d2e00145edd23343469996e68131fa31fb100f19ef5e9111f",
+    "windows": 8,
+    "rows": 512,
+    "scored_windows": 8,
+    "scored_positions": 4088
+  },
+  "checkpoint": {
+    "dir": "/mnt/shared/tessera-runs/v82-gfx1201-lfm25/checkpoints/nvfp4_t1_r896",
+    "config_sha256": "c99aaad17d9d368233442cf9fa346dc5b48ce7eae965d72b74f5b9391d3758cc",
+    "manifest_sha256": "de40af10d2b577d03cd505c3b424dc13339613006c15e1ea400f63b84cd25117",
+    "weight_shards": {
+      "model.safetensors": "0f9ad4bb297c3fb8d5c5ec36a8a9c8a07133ea2f65f757089bb91456432010f0"
+    }
+  },
+  "runtime": {
+    "device": "AMD Radeon RX 9070 XT",
+    "platform": "gfx1201",
+    "tessera_commit": "16f481d2bdab7ba823f5fa72a4031af598597da7",
+    "image": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+    "image_declaration": {
+      "fix": null,
+      "gated": true,
+      "local_id": "72394e46f61665be694b8f670f1778269251121d1f5233d39be92e7db7f63090",
+      "pinned": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
+      "present": true,
+      "reason": "explicit_digest",
+      "refused": false,
+      "repo_digests": [
+        "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+        "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:6694348b5bb07fb831821347c49b75077564fc28c21e90a5b429540831ba4830"
+      ],
+      "requested": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "requested_tag": null,
+      "required": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "resolved_digest": "sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "resolved_reference": "192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000",
+      "schema": "tessera.runtime_image/1"
+    },
+    "versions": {
+      "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+      "vllm": "0.30.0.dev0",
+      "hip": "7.2.53211",
+      "python": "3.12.14"
+    }
+  },
+  "routes": {
+    "dense": {
+      "symbols": [
+        "tessera::rdna_regdirect_dense_e2m1"
+      ],
+      "decoders": [
+        "native_rdna_regdirect_dense_e2m1"
+      ],
+      "platforms": [
+        "gfx1201"
+      ],
+      "states": [
+        "served"
+      ],
+      "module_dispatches": {
+        "model.layers.0.feed_forward.w13": 8,
+        "model.layers.0.feed_forward.w2": 8,
+        "model.layers.1.feed_forward.w13": 8,
+        "model.layers.1.feed_forward.w2": 8,
+        "model.layers.2.self_attn.qkv_proj": 8,
+        "model.layers.2.self_attn.out_proj": 8,
+        "model.layers.6.self_attn.qkv_proj": 8,
+        "model.layers.6.self_attn.out_proj": 8,
+        "model.layers.10.self_attn.qkv_proj": 8,
+        "model.layers.10.self_attn.out_proj": 8,
+        "model.layers.14.self_attn.qkv_proj": 8,
+        "model.layers.14.self_attn.out_proj": 8,
+        "model.layers.18.self_attn.qkv_proj": 8,
+        "model.layers.18.self_attn.out_proj": 8,
+        "model.layers.21.self_attn.qkv_proj": 8,
+        "model.layers.21.self_attn.out_proj": 8
+      }
+    },
+    "routed_moe": {
+      "symbols": [
+        "tessera::rdna_regdirect_routed_e2m1"
+      ],
+      "decoders": [
+        "native_rdna_regdirect_routed_e2m1"
+      ],
+      "platforms": [
+        "gfx1201"
+      ],
+      "states": [
+        "served"
+      ],
+      "module_dispatches": {
+        "model.layers.2.feed_forward.experts": 8,
+        "model.layers.3.feed_forward.experts": 8,
+        "model.layers.4.feed_forward.experts": 8,
+        "model.layers.5.feed_forward.experts": 8,
+        "model.layers.6.feed_forward.experts": 8,
+        "model.layers.7.feed_forward.experts": 8,
+        "model.layers.8.feed_forward.experts": 8,
+        "model.layers.9.feed_forward.experts": 8,
+        "model.layers.10.feed_forward.experts": 8,
+        "model.layers.11.feed_forward.experts": 8,
+        "model.layers.12.feed_forward.experts": 8,
+        "model.layers.13.feed_forward.experts": 8,
+        "model.layers.14.feed_forward.experts": 8,
+        "model.layers.15.feed_forward.experts": 8,
+        "model.layers.16.feed_forward.experts": 8,
+        "model.layers.17.feed_forward.experts": 8,
+        "model.layers.18.feed_forward.experts": 8,
+        "model.layers.19.feed_forward.experts": 8,
+        "model.layers.20.feed_forward.experts": 8,
+        "model.layers.21.feed_forward.experts": 8,
+        "model.layers.22.feed_forward.experts": 8,
+        "model.layers.23.feed_forward.experts": 8
+      }
+    },
+    "dispatch_count": 304,
+    "fallback_count": 0
+  },
+  "pricing_audit": {
+    "exact_match_all_modules": true,
+    "modules": 38,
+    "total_priced_bytes": 3987577104,
+    "total_served_bytes": 3987577104,
+    "total_delta_bytes": 0
+  },
+  "anchors": [
+    {
+      "window": 0,
+      "token": 4104,
+      "position": 511,
+      "served_logp": -2.319021463394165,
+      "head_logp": -2.319021224975586,
+      "abs_delta": 2.384185791015625e-07,
+      "tolerance": 2.660634663698147e-06,
+      "argmax_agrees": true,
+      "ok": true
+    },
+    {
+      "window": 1,
+      "token": 29071,
+      "position": 511,
+      "served_logp": -1.2669684886932373,
+      "head_logp": -1.2669677734375,
+      "abs_delta": 7.152557373046875e-07,
+      "tolerance": 2.5352201191708446e-06,
+      "argmax_agrees": true,
+      "ok": true
+    },
+    {
+      "window": 2,
+      "token": 71,
+      "position": 511,
+      "served_logp": -0.3661704957485199,
+      "head_logp": -0.36617034673690796,
+      "abs_delta": 1.4901161193847656e-07,
+      "tolerance": 2.427836697904695e-06,
+      "argmax_agrees": true,
+      "ok": true
+    },
+    {
+      "window": 3,
+      "token": 1200,
+      "position": 511,
+      "served_logp": -1.3151702880859375,
+      "head_logp": -1.3151702880859375,
+      "abs_delta": 0.0,
+      "tolerance": 2.540966306696646e-06,
+      "argmax_agrees": true,
+      "ok": true
+    },
+    {
+      "window": 4,
+      "token": 302,
+      "position": 511,
+      "served_logp": -1.1848535537719727,
+      "head_logp": -1.1848535537719727,
+      "abs_delta": 0.0,
+      "tolerance": 2.5254313413825002e-06,
+      "argmax_agrees": true,
+      "ok": true
+    },
+    {
+      "window": 5,
+      "token": 1372,
+      "position": 511,
+      "served_logp": -0.047948941588401794,
+      "head_logp": -0.04794757440686226,
+      "abs_delta": 1.3671815395355225e-06,
+      "tolerance": 2.3899015872963503e-06,
+      "argmax_agrees": true,
+      "ok": true
+    },
+    {
+      "window": 6,
+      "token": 9429,
+      "position": 511,
+      "served_logp": -0.16546115279197693,
+      "head_logp": -0.1654607504606247,
+      "abs_delta": 4.023313522338867e-07,
+      "tolerance": 2.403910249526575e-06,
+      "argmax_agrees": true,
+      "ok": true
+    },
+    {
+      "window": 7,
+      "token": 2049,
+      "position": 511,
+      "served_logp": -2.6872811317443848,
+      "head_logp": -2.6872806549072266,
+      "abs_delta": 4.76837158203125e-07,
+      "tolerance": 2.7045346087106736e-06,
+      "argmax_agrees": true,
+      "ok": true
+    }
+  ],
+  "per_window": [
+    {
+      "window": 0,
+      "dispatch_count": 38,
+      "prompt_logprobs": {
+        "verified": true,
+        "verified_positions": 511,
+        "max_abs_delta": 1.0728836059570312e-06,
+        "tolerance": 4.404990704642842e-06
+      },
+      "positions": 511,
+      "top1_agreement": 0.6673189823874756,
+      "kl_teacher_to_student": {
+        "min": 0.0005494710074305357,
+        "max": 5.51490611649436,
+        "mean": 0.5334104091807597,
+        "p95": 1.5491672459252235,
+        "p99": 3.4527276660666653
+      },
+      "kl_student_to_teacher": {
+        "min": 0.0004713216745240241,
+        "max": 5.523833595506767,
+        "mean": 0.5313141453700259,
+        "p95": 1.5843901495156458,
+        "p99": 3.2020295842607744
+      },
+      "nll": 4.3574248116271015,
+      "ppl": 78.05586682264091
+    },
+    {
+      "window": 1,
+      "dispatch_count": 38,
+      "prompt_logprobs": {
+        "verified": true,
+        "verified_positions": 511,
+        "max_abs_delta": 1.9073486328125e-06,
+        "tolerance": 4.348615902927122e-06
+      },
+      "positions": 511,
+      "top1_agreement": 0.7201565557729941,
+      "kl_teacher_to_student": {
+        "min": 0.0004840387728036425,
+        "max": 3.666704127535291,
+        "mean": 0.3091703342248319,
+        "p95": 0.9305275935263593,
+        "p99": 2.1808280399704913
+      },
+      "kl_student_to_teacher": {
+        "min": 0.00046585081598674364,
+        "max": 3.0426670613308815,
+        "mean": 0.3166019252054744,
+        "p95": 1.060623176142119,
+        "p99": 1.6605544345221
+      },
+      "nll": 3.5391776151452192,
+      "ppl": 34.43858577060858
+    },
+    {
+      "window": 2,
+      "dispatch_count": 38,
+      "prompt_logprobs": {
+        "verified": true,
+        "verified_positions": 511,
+        "max_abs_delta": 1.5487894415855408e-06,
+        "tolerance": 4.47241200163262e-06
+      },
+      "positions": 511,
+      "top1_agreement": 0.735812133072407,
+      "kl_teacher_to_student": {
+        "min": 2.530832804959298e-05,
+        "max": 2.939413040922265,
+        "mean": 0.3252250047422145,
+        "p95": 1.119770582695815,
+        "p99": 1.9474504516301316
+      },
+      "kl_student_to_teacher": {
+        "min": 2.7289529034223522e-05,
+        "max": 3.503248727188878,
+        "mean": 0.34872453695782574,
+        "p95": 1.2291310557566812,
+        "p99": 2.1222514390958938
+      },
+      "nll": 3.3909961520959873,
+      "ppl": 29.695518794835145
+    },
+    {
+      "window": 3,
+      "dispatch_count": 38,
+      "prompt_logprobs": {
+        "verified": true,
+        "verified_positions": 511,
+        "max_abs_delta": 1.6689300537109375e-06,
+        "tolerance": 4.4207281462149695e-06
+      },
+      "positions": 511,
+      "top1_agreement": 0.6829745596868885,
+      "kl_teacher_to_student": {
+        "min": 0.000782450189994247,
+        "max": 5.95635419757927,
+        "mean": 0.39370508697195095,
+        "p95": 1.165471938764552,
+        "p99": 2.3344263695546497
+      },
+      "kl_student_to_teacher": {
+        "min": 0.001198749216103748,
+        "max": 5.730928019522755,
+        "mean": 0.39045720880663526,
+        "p95": 1.1527354390976379,
+        "p99": 2.1808284736363546
+      },
+      "nll": 3.843218725063442,
+      "ppl": 46.67546841564465
+    },
+    {
+      "window": 4,
+      "dispatch_count": 38,
+      "prompt_logprobs": {
+        "verified": true,
+        "verified_positions": 511,
+        "max_abs_delta": 1.9073486328125e-06,
+        "tolerance": 4.854797907682951e-06
+      },
+      "positions": 511,
+      "top1_agreement": 0.6947162426614482,
+      "kl_teacher_to_student": {
+        "min": 0.0009799015375842742,
+        "max": 3.834452666116022,
+        "mean": 0.39030853641088237,
+        "p95": 1.1411390586744747,
+        "p99": 2.2959868714640974
+      },
+      "kl_student_to_teacher": {
+        "min": 0.0008242803786689722,
+        "max": 3.9020301788895777,
+        "mean": 0.3925552560398413,
+        "p95": 1.1539902253323022,
+        "p99": 2.255219654917887
+      },
+      "nll": 4.558384427430851,
+      "ppl": 95.42918245485309
+    },
+    {
+      "window": 5,
+      "dispatch_count": 38,
+      "prompt_logprobs": {
+        "verified": true,
+        "verified_positions": 511,
+        "max_abs_delta": 1.9073486328125e-06,
+        "tolerance": 4.276561867300188e-06
+      },
+      "positions": 511,
+      "top1_agreement": 0.6888454011741683,
+      "kl_teacher_to_student": {
+        "min": 0.0005420825459810814,
+        "max": 6.2621182764605186,
+        "mean": 0.43803598404761956,
+        "p95": 1.4020411245595654,
+        "p99": 2.3489794862933673
+      },
+      "kl_student_to_teacher": {
+        "min": 0.0007122709548955216,
+        "max": 4.587343570106038,
+        "mean": 0.41376913886146177,
+        "p95": 1.2492064112154708,
+        "p99": 1.9944815041232111
+      },
+      "nll": 4.181073527322302,
+      "ppl": 65.43606292265817
+    },
+    {
+      "window": 6,
+      "dispatch_count": 38,
+      "prompt_logprobs": {
+        "verified": true,
+        "verified_positions": 511,
+        "max_abs_delta": 1.1920928955078125e-06,
+        "tolerance": 4.308554935050779e-06
+      },
+      "positions": 511,
+      "top1_agreement": 0.700587084148728,
+      "kl_teacher_to_student": {
+        "min": 0.00043582886986579856,
+        "max": 4.761488168582023,
+        "mean": 0.48757905494627496,
+        "p95": 1.8379185725241967,
+        "p99": 3.042134766711445
+      },
+      "kl_student_to_teacher": {
+        "min": 0.0005619423654843417,
+        "max": 4.944749842325164,
+        "mean": 0.48363019803157176,
+        "p95": 1.7625768478930444,
+        "p99": 3.1439418589724335
+      },
+      "nll": 3.800552174572394,
+      "ppl": 44.725874166611504
+    },
+    {
+      "window": 7,
+      "dispatch_count": 38,
+      "prompt_logprobs": {
+        "verified": true,
+        "verified_positions": 511,
+        "max_abs_delta": 1.9073486328125e-06,
+        "tolerance": 5.022211098548723e-06
+      },
+      "positions": 511,
+      "top1_agreement": 0.6888454011741683,
+      "kl_teacher_to_student": {
+        "min": 0.0009454045716610069,
+        "max": 4.017180209500985,
+        "mean": 0.4243079773369276,
+        "p95": 1.170148719321444,
+        "p99": 1.6384034196890773
+      },
+      "kl_student_to_teacher": {
+        "min": 0.0017193665567332645,
+        "max": 2.4417912453706423,
+        "mean": 0.4182631470833876,
+        "p95": 1.2255517369001652,
+        "p99": 1.756020341051188
+      },
+      "nll": 4.161995515881812,
+      "ppl": 64.1995059948352
+    }
+  ],
+  "positions": 4088,
+  "top1_agreement": 0.6974070450097848,
+  "kl_teacher_to_student": {
+    "min": 2.530832804959298e-05,
+    "max": 6.2621182764605186,
+    "mean": 0.4127177984826827,
+    "p95": 1.2955225329673017,
+    "p99": 2.475716920020283
+  },
+  "kl_student_to_teacher": {
+    "min": 2.7289529034223522e-05,
+    "max": 5.730928019522755,
+    "mean": 0.41191444454452797,
+    "p95": 1.2963755793022038,
+    "p99": 2.34286541538376
+  },
+  "nll": 3.979102868642389,
+  "ppl": 53.46904394793038
+}

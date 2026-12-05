@@ -3125,6 +3125,27 @@ _QWEN4_TP1_LAUNCHES = (
      ('decode', 'batch'), 1024, "tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma"),
 )
 
+_QWEN4_TP1_V83_LAUNCHES = (
+    ("bf16-ladder", "TESSERA_BF16_K1", "bf16_unquantized", "dense",
+     ("decode", "batch"), tuple(range(256, 3585, 128)),
+     "tessera::fused_window_dense", "native_fused_window_dense_bf16"),
+    ("bf16-ladder", "TESSERA_BF16_K1", "bf16_unquantized", "routed_moe",
+     ("decode", "batch"), tuple(range(256, 2049, 128)),
+     "tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_bf16"),
+    ("e4m3-t2-ladder", "TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", "dense",
+     ("decode", "batch"), tuple(sorted(set(range(256, 2049, 128)) | {1088})),
+     "tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2"),
+    ("e4m3-t2-ladder", "TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", "routed_moe",
+     ("decode", "batch"), (512, 768, 1024, 1280),
+     "tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2"),
+    ("e2m1-t2-ladder", "TESSERA_E2M1_K2", "e2m1_group16_ue4m3_dynamic_t2", "dense",
+     ("decode", "batch"), tuple(range(128, 1025, 64)),
+     "tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2"),
+    ("e2m1-t2-ladder", "TESSERA_E2M1_K2", "e2m1_group16_ue4m3_dynamic_t2", "routed_moe",
+     ("decode", "batch"), tuple(range(128, 1025, 64)),
+     "tessera::routed_fused_window_e2m1_t2", "native_routed_fused_window_e2m1_t2"),
+)
+
 _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
     "platform": "sm_121",
     "family": family,
@@ -3139,7 +3160,21 @@ _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
     "rungs_q256": (rung,),
     "pair": (symbol, decoder),
     "receipt": f"docs/measurements/census/qwen4-35b-a3b-v81/row-{row}/census.json",
-} for row, family, operator, structure, regimes, rung, symbol, decoder in _QWEN4_TP1_LAUNCHES)
+} for row, family, operator, structure, regimes, rung, symbol, decoder in _QWEN4_TP1_LAUNCHES) + tuple({
+    "platform": "sm_121",
+    "family": family,
+    "structure": structure,
+    "activation_contract": operator,
+    "regimes": regimes,
+    "residencies": ("resident",),
+    "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+    "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+    "execution_modes": ("eager",),
+    "graph_mode": "none",
+    "rungs_q256": rungs,
+    "pair": (symbol, decoder),
+    "receipt": f"docs/measurements/census/qwen4-35b-a3b-v83/{arm}/census.json",
+} for arm, family, operator, structure, regimes, rungs, symbol, decoder in _QWEN4_TP1_V83_LAUNCHES)
 
 
 def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:

@@ -23,9 +23,10 @@ decode as three one-member modules -- the shape the exporter writes for an
 unfused Linear, i.e. the path the unrelaxed code took.  Same assertion on a real
 Qwen3-0.6B q/k/v in ``experiments/fused_member_rung_identity.py``.
 
-WHAT IS NOT CLAIMED HERE.  Nothing is served.  No ``lane_eligibility`` cell and
-no ``attested_rungs_q256`` moved, and the contract says so in a value
-(``fused_module.mixed_rung_receipt`` is ``False``).
+WHAT THIS PINS.  Contract v83 flipped ``fused_module.mixed_rung_receipt`` to
+``True`` after live Qwen4-35B-A3B container censuses served mixed-rung fused
+dense modules (``gate_up_proj`` and ``qkv_proj``) across BF16, E4M3 T2, and
+E2M1 T2 in both prefill and decode (replayed by ``tests/test_qwen4_v83_replay.py``).
 """
 from __future__ import annotations
 
@@ -82,10 +83,10 @@ def test_the_contract_publishes_the_fused_rule_as_a_value_not_as_prose():
     assert block["fields"] == FUSED_MODULE_FIELDS
     assert block["sidecar_q256"] == FUSED_Q256_SPELLING
     assert block["fields"]["q256"] == "per_member" and block["fields"]["family"] == "shared"
-    # The other claim, and it is not this one: no receipt covers a SERVED
-    # mixed-rung module, exactly as ``max_world_size`` stays 1 while
-    # ``loader_axes`` says both axes cut.
-    assert block["mixed_rung_receipt"] is False
+    # Contract v83 backed mixed-rung fused dense modules with live container
+    # censuses on sm_121 across BF16, E4M3 T2, and E2M1 T2 (replayed in
+    # tests/test_qwen4_v83_replay.py).
+    assert block["mixed_rung_receipt"] is True
 
 
 def test_the_published_block_cannot_drift_from_the_dict_the_loader_gates_on():
