@@ -1577,68 +1577,10 @@ def _fit_lut(
     to :func:`_fit_lut_exact`, which solves it by dynamic program instead of
     greedily.  Everything above stays the description of the default path.
     """
-    if exact:
-        return _fit_lut_exact(targets, weights, global_scale, entries)
-    device = targets.device
-    grid_values = e4m3_positive_values(device) * global_scale          # [119]
-    if targets.numel() == 0:
-        first_byte = E4M3_NORMAL_BYTES[0]
-        return (
-            torch.arange(first_byte, first_byte + entries, dtype=torch.uint8, device=device),
-            grid_values[:entries],
-        )
-    live = weights > 0
-    # The live targets' range, the grid values below and up to it, and whether
-    # the fused elimination may take the fit, read from the device together.
-    # It may when every live target and weight is finite and no live target
-    # is farther from zero than the grid's top value: then a target's
-    # distance to an entry is under 2^16 times any entry, far inside the 2^19
-    # at which float32 could round its distances to two adjacent E4M3
-    # entries equal, so ``argmin |s - t|`` is monotone in ``s``.
-    lo = torch.where(live, targets, float("inf")).amin()
-    hi = torch.where(live, targets, float("-inf")).amax()
-    normal_min = torch.finfo(grid_values.dtype).tiny
-    count, below, upto, ordered = torch.stack([
-        live.sum(), (grid_values < lo).sum(), (grid_values <= hi).sum(),
-        ((~live | (targets.isfinite() & weights.isfinite())).all()
-         & grid_values.isfinite().all()
-         & (grid_values[0] >= normal_min)
-         & (grid_values[1:] > grid_values[:-1]).all()
-         & (hi <= grid_values[-1]) & (lo >= -grid_values[-1])).long(),
-    ]).tolist()
-    if not count:
-        # Nothing to fit: a unit of all-zero halves.  Any table decodes it.
-        first_byte = E4M3_NORMAL_BYTES[0]
-        return (
-            torch.arange(first_byte, first_byte + entries, dtype=torch.uint8, device=device),
-            grid_values[:entries],
-        )
-    # ``targets[live]``, in order, without the device read a boolean index makes.
-    slot = torch.where(live, live.cumsum(0) - 1, count)
-    s = targets.new_empty(count + 1).scatter_(0, slot, targets)[:count]
-    w = weights.new_empty(count + 1).scatter_(0, slot, weights)[:count]
-    # The grid values bracketing [lo, hi], one step wider each side, and never
-    # fewer than ``entries`` candidates: a unit whose targets span less than
-    # two octaves has fewer in-range E4M3 values than the table holds.
-    first = max(below - 1, 0)
-    last = min(upto + 1, grid_values.numel())
-    while last - first < entries:
-        if first > 0:
-            first -= 1
-        if last - first < entries and last < grid_values.numel():
-            last += 1
-    # Grid index -> byte: entry ``i`` of ``e4m3_positive_values`` is byte
-    # ``i + FIRST``; the swap loop below inverts it the same way.
-    FIRST = E4M3_NORMAL_BYTES[0]
-    candidate_bytes = torch.arange(first + FIRST, last + FIRST, dtype=torch.long, device=device)
-    table = grid_values[first:last]
-
-    kept = _lut_eliminate(s, w, table, entries, bool(ordered))
-    table, candidate_bytes = table[kept], candidate_bytes[kept]
-    table, candidate_bytes = _lut_swap_passes(s, w, table, candidate_bytes, grid_values,
-                                              first, last, swaps)
-    order = torch.argsort(candidate_bytes)
-    return candidate_bytes[order].to(torch.uint8), table[order]
+    tb, tv, _ = _run_lut_fits([
+        _LutFit(targets, weights, global_scale, entries, swaps=swaps, exact=exact)
+    ])[0]
+    return tb, tv
 
 
 def _lut_eliminate(s, w, table, entries, ordered):
@@ -1654,6 +1596,9 @@ def _lut_eliminate(s, w, table, entries, ordered):
         if lut_eliminate_refusal(s, w, table, entries) is None:
             return eliminate_fused(s, w, table, entries)
     return _lut_eliminate_reference(s, w, table, entries)
+
+
+_LUT_ELIMINATE_DEFAULT = _lut_eliminate
 
 
 def _lut_eliminate_reference(s, w, table, entries):
@@ -1727,6 +1672,9 @@ def _lut_swap_passes(s, w, table, candidate_bytes, grid_values, first, last, swa
                 return fused
     return _lut_swap_passes_reference(s, w, table, candidate_bytes, grid_values,
                                       first, last, swaps)
+
+
+_LUT_SWAP_PASSES_DEFAULT = _lut_swap_passes
 
 
 def _lut_swap_passes_reference(s, w, table, candidate_bytes, grid_values, first, last, swaps):
@@ -1928,6 +1876,230 @@ def _refit_scales_mx(
     return (best_e + 127.0).to(torch.uint8), _mx_po2_field(best_e)
 
 
+@dataclass(frozen=True, eq=False)
+class _LutFit:
+    """One unit's LUT table fit request, yielded to ``_drive_in_step`` when batched."""
+
+    targets: torch.Tensor
+    weights: torch.Tensor
+    global_scale: "float | None"
+    entries: int
+    swaps: int = 32
+    exact: bool = False
+
+
+def _run_lut_fits(reqs: "list[_LutFit]") -> "list[tuple[torch.Tensor, torch.Tensor, float]]":
+    """Solve one or more ``_LutFit`` requests through one shared implementation.
+
+    ``_fit_lut`` calls this with ``count == 1``.  When ``count > 1`` units
+    share one CUDA device and ``entries`` (non-exact, non-empty), any deferred
+    initial ``global_scale`` exponents are read in one batched sync, per-unit
+    bracket stats are read in one batched sync, admitted same-``n``
+    eliminations run in one batched Triton launch, and admitted swap passes
+    run across active units in one CUDA C++ wave per position.
+    """
+    count = len(reqs)
+    if count == 0:
+        return []
+    # Split heterogeneous batches before stacking any per-unit device scalars
+    # (including deferred global scales on mixed devices).
+    if count > 1 and (
+        any(r.exact or not r.targets.is_cuda or r.targets.numel() == 0 for r in reqs)
+        or len({r.entries for r in reqs}) != 1
+        or len({r.targets.device for r in reqs}) != 1
+    ):
+        return [_run_lut_fits([r])[0] for r in reqs]
+
+    device = reqs[0].targets.device
+    entries = reqs[0].entries
+    with torch.no_grad():
+        missing_gs = [i for i, r in enumerate(reqs) if r.global_scale is None]
+        gs_list: list[float] = [r.global_scale for r in reqs]  # type: ignore[misc]
+        if missing_gs:
+            if len(missing_gs) == 1:
+                idx = missing_gs[0]
+                t = reqs[idx].targets
+                gs_list[idx] = float(2.0 ** (torch.floor(torch.log2(t.max())).item() - 6.0))
+            else:
+                exps = torch.stack([
+                    torch.floor(torch.log2(reqs[i].targets.max())) for i in missing_gs
+                ]).tolist()
+                for idx, exp in zip(missing_gs, exps):
+                    gs_list[idx] = float(2.0 ** (exp - 6.0))
+
+    if count == 1 and reqs[0].exact:
+        r0, gs0 = reqs[0], gs_list[0]
+        tb, tv = _fit_lut_exact(r0.targets, r0.weights, gs0, r0.entries)
+        return [(tb, tv, gs0)]
+
+    FIRST = E4M3_NORMAL_BYTES[0]
+    base_grid = e4m3_positive_values(device)
+    if count == 1 and reqs[0].targets.numel() == 0:
+        gv0 = base_grid * gs_list[0]
+        return [(
+            torch.arange(FIRST, FIRST + entries, dtype=torch.uint8, device=device),
+            gv0[:entries],
+            gs_list[0],
+        )]
+
+    normal_min = torch.finfo(base_grid.dtype).tiny
+    grid_list = [base_grid * gs for gs in gs_list]
+
+    # The live targets' range, the grid values below and up to it, and whether
+    # the fused elimination may take the fit, read from the device together.
+    # It may when every live target and weight is finite and no live target
+    # is farther from zero than the grid's top value: then a target's
+    # distance to an entry is under 2^16 times any entry, far inside the 2^19
+    # at which float32 could round its distances to two adjacent E4M3
+    # entries equal, so ``argmin |s - t|`` is monotone in ``s``.
+    lives = [r.weights > 0 for r in reqs]
+    stats_rows = []
+    for r, live, gv in zip(reqs, lives, grid_list):
+        lo = torch.where(live, r.targets, float("inf")).amin()
+        hi = torch.where(live, r.targets, float("-inf")).amax()
+        stats_rows.append(torch.stack([
+            live.sum(), (gv < lo).sum(), (gv <= hi).sum(),
+            ((~live | (r.targets.isfinite() & r.weights.isfinite())).all()
+             & gv.isfinite().all()
+             & (gv[0] >= normal_min)
+             & (gv[1:] > gv[:-1]).all()
+             & (hi <= gv[-1]) & (lo >= -gv[-1])).long(),
+        ]))
+    all_stats = (
+        [stats_rows[0].tolist()] if count == 1 else torch.stack(stats_rows).tolist()
+    )
+
+    results: list = [None] * count
+    prepared: list[tuple] = []
+    for i, (r, live, gv, gs, (live_count, below, upto, ordered)) in enumerate(
+        zip(reqs, lives, grid_list, gs_list, all_stats)
+    ):
+        if not live_count:
+            # Nothing to fit: a unit of all-zero halves.  Any table decodes it.
+            results[i] = (
+                torch.arange(FIRST, FIRST + entries, dtype=torch.uint8, device=device),
+                gv[:entries],
+                gs,
+            )
+            continue
+        # ``targets[live]``, in order, without the device read a boolean index makes.
+        if live_count == r.targets.numel():
+            s, w = r.targets, r.weights
+        else:
+            slot = torch.where(live, live.cumsum(0) - 1, live_count)
+            s = r.targets.new_empty(live_count + 1).scatter_(0, slot, r.targets)[:live_count]
+            w = r.weights.new_empty(live_count + 1).scatter_(0, slot, r.weights)[:live_count]
+        # The grid values bracketing [lo, hi], one step wider each side, and never
+        # fewer than ``entries`` candidates: a unit whose targets span less than
+        # two octaves has fewer in-range E4M3 values than the table holds.
+        first = max(below - 1, 0)
+        last = min(upto + 1, gv.numel())
+        while last - first < entries:
+            if first > 0:
+                first -= 1
+            if last - first < entries and last < gv.numel():
+                last += 1
+        # Grid index -> byte: entry ``i`` of ``e4m3_positive_values`` is byte
+        # ``i + FIRST``; the swap loop below inverts it the same way.
+        candidate_bytes = torch.arange(first + FIRST, last + FIRST, dtype=torch.long, device=device)
+        table = gv[first:last]
+        prepared.append((i, s, w, table, candidate_bytes, gv, first, last, r.swaps, gs, bool(ordered)))
+
+    if not prepared:
+        return results
+
+    kept_list: list = [None] * len(prepared)
+    if len(prepared) == 1 or _lut_eliminate is not _LUT_ELIMINATE_DEFAULT or not device.type == "cuda":
+        for p, item in enumerate(prepared):
+            _, s, w, table, _, _, _, _, _, _, ordered = item
+            kept_list[p] = _lut_eliminate(s, w, table, entries, ordered)
+    else:
+        from .lut_fused import eliminate_fused_batched, lut_eliminate_refusal
+
+        elim_fused_pos: list[int] = []
+        elim_ref_pos: list[int] = []
+        for p, item in enumerate(prepared):
+            _, s, w, table, _, _, _, _, _, _, ordered = item
+            if ordered and lut_eliminate_refusal(s, w, table, entries) is None:
+                elim_fused_pos.append(p)
+            else:
+                elim_ref_pos.append(p)
+        if elim_fused_pos:
+            kept_batch = eliminate_fused_batched(
+                [prepared[p][1] for p in elim_fused_pos],
+                [prepared[p][2] for p in elim_fused_pos],
+                [prepared[p][3] for p in elim_fused_pos],
+                entries,
+            )
+            for p, kept in zip(elim_fused_pos, kept_batch):
+                kept_list[p] = kept
+        for p in elim_ref_pos:
+            _, s, w, table, *_ = prepared[p]
+            kept_list[p] = _lut_eliminate_reference(s, w, table, entries)
+
+    post_elim: list[tuple] = []
+    for p, item in enumerate(prepared):
+        i, s, w, table, cb, gv, first, last, swaps, gs, _ = item
+        kept = kept_list[p]
+        post_elim.append((i, s, w, table[kept], cb[kept], gv, first, last, swaps, gs))
+
+    swapped: list = [None] * len(post_elim)
+    if len(post_elim) == 1 or _lut_swap_passes is not _LUT_SWAP_PASSES_DEFAULT or not device.type == "cuda":
+        for p, item in enumerate(post_elim):
+            _, s, w, tab_k, cb_k, gv, first, last, swaps, _ = item
+            swapped[p] = _lut_swap_passes(s, w, tab_k, cb_k, gv, first, last, swaps)
+    else:
+        from .lut_fused import lut_swap_refusal, swap_passes_fused_batched
+
+        use_fused_swaps = _lut_cost is _LUT_COST_REFERENCE and _lut_fused_wanted()
+        swap_fused_pos: list[int] = []
+        swap_ref_pos: list[int] = []
+        for p, item in enumerate(post_elim):
+            _, s, w, tab_k, cb_k, gv, first, last, swaps, _ = item
+            if swaps > 0 and use_fused_swaps and lut_swap_refusal(s, w, tab_k, gv) is None:
+                swap_fused_pos.append(p)
+            else:
+                swap_ref_pos.append(p)
+        if swap_fused_pos:
+            fused_items = [
+                (
+                    post_elim[p][1], post_elim[p][2], post_elim[p][3], post_elim[p][4],
+                    post_elim[p][5], post_elim[p][6], post_elim[p][7], post_elim[p][8],
+                )
+                for p in swap_fused_pos
+            ]
+            fused_out = swap_passes_fused_batched(fused_items)
+            for p, ans in zip(swap_fused_pos, fused_out):
+                if ans is not None:
+                    swapped[p] = ans
+                else:
+                    swap_ref_pos.append(p)
+        for p in swap_ref_pos:
+            _, s, w, tab_k, cb_k, gv, first, last, swaps, _ = post_elim[p]
+            swapped[p] = _lut_swap_passes_reference(s, w, tab_k, cb_k, gv, first, last, swaps)
+
+    for p, (tab_f, cb_f) in enumerate(swapped):
+        i = post_elim[p][0]
+        gs = post_elim[p][9]
+        order = torch.argsort(cb_f)
+        results[i] = (cb_f[order].to(torch.uint8), tab_f[order], gs)
+    return results
+
+
+def _pack_scales_lut_steps(
+    weights: torch.Tensor, half: int, peak: float = 6.0, headroom: float = 1.0,
+    entries: int = LUT_ENTRIES,
+):
+    flat = weights.reshape(-1)
+    halves = flat.reshape(-1, half)
+    amax_half = halves.abs().amax(dim=1).clamp_min(1e-30)
+    target = amax_half / (peak * headroom)
+    energy = ((halves / target[:, None]) ** 2).sum(dim=1)
+    table_bytes, table, global_scale = yield _LutFit(target, energy, None, entries)
+    index = _nearest(target, table)
+    return table_bytes, index.to(torch.uint8), table[index], global_scale
+
+
 def _pack_scales_lut(
     weights: torch.Tensor, half: int, peak: float = 6.0, headroom: float = 1.0,
     entries: int = LUT_ENTRIES,
@@ -1953,15 +2125,13 @@ def _pack_scales_lut(
     writes and at 2**-55 is refused; BF16 with ``scale_plane=LUT`` is refused
     at 2**-132 on ``randn`` weights.
     """
-    flat = weights.reshape(-1)
-    halves = flat.reshape(-1, half)
-    amax_half = halves.abs().amax(dim=1).clamp_min(1e-30)
-    target = amax_half / (peak * headroom)
-    energy = ((halves / target[:, None]) ** 2).sum(dim=1)
-    global_scale = float(2.0 ** (torch.floor(torch.log2(target.max())).item() - 6.0))
-    table_bytes, table = _fit_lut(target, energy, global_scale, entries)
-    index = _nearest(target, table)
-    return table_bytes, index.to(torch.uint8), table[index], global_scale
+    gen = _pack_scales_lut_steps(weights, half, peak=peak, headroom=headroom, entries=entries)
+    req = next(gen)
+    try:
+        gen.send(_run_lut_fits([req])[0])
+    except StopIteration as stop:
+        return stop.value
+    raise AssertionError("_pack_scales_lut_steps yielded more than once")
 
 
 #: Opt-in sink for the metric refit's own arithmetic (``refit_diagnostics``).
@@ -2061,7 +2231,7 @@ def refit_diagnostics():
         _REFIT_DIAG = outer
 
 
-def _refit_scales_lut_metric(
+def _refit_scales_lut_metric_steps(
     work: torch.Tensor,
     units: torch.Tensor,
     half: int,
@@ -2294,8 +2464,9 @@ def _refit_scales_lut_metric(
 
     if _LUT_LANDING == "table":
         old_table = _lut_values(table_bytes, global_scale)
-        new_bytes, new_table = _fit_lut(flat_t, flat_w, global_scale, table_bytes.numel(),
-                                        exact=exact_fit)
+        new_bytes, new_table, _ = yield _LutFit(
+            flat_t, flat_w, global_scale, table_bytes.numel(), exact=exact_fit,
+        )
 
         # Three candidates, scored on the full quadratic: the plane the unit
         # already has, the same table re-assigned to the new targets, and the
@@ -2510,7 +2681,37 @@ def _coupled_landing(W, U, Ub, H, A, C, I, table, half, start_cost,
     return C, I, final, {"cost": final, "sweeps": sweeps, "moves": moves}
 
 
-def _refit_scales_lut(
+def _refit_scales_lut_metric(
+    work: torch.Tensor,
+    units: torch.Tensor,
+    half: int,
+    table_bytes: torch.Tensor,
+    index: torch.Tensor,
+    effective: torch.Tensor,
+    global_scale: float,
+    metric: torch.Tensor,
+    gauss_seidel: bool = False,
+    exact_fit: bool = False,
+    coupled_landing: bool = False,
+    row_weight: "torch.Tensor | None" = None,
+):
+    gen = _refit_scales_lut_metric_steps(
+        work, units, half, table_bytes, index, effective, global_scale, metric,
+        gauss_seidel=gauss_seidel, exact_fit=exact_fit,
+        coupled_landing=coupled_landing, row_weight=row_weight,
+    )
+    try:
+        req = next(gen)
+    except StopIteration as stop:
+        return stop.value
+    try:
+        gen.send(_run_lut_fits([req])[0])
+    except StopIteration as stop:
+        return stop.value
+    raise AssertionError("_refit_scales_lut_metric_steps yielded more than once")
+
+
+def _refit_scales_lut_steps(
     work: torch.Tensor,
     units: torch.Tensor,
     half: int,
@@ -2524,27 +2725,12 @@ def _refit_scales_lut(
     coupled_landing: bool = False,
     row_weight: "torch.Tensor | None" = None,
 ):
-    """One least-squares step on the LUT plane, monotone by construction.
-
-    The per-half optimum ``s* = <w, u> / <u, u>`` is the same as in
-    ``_refit_scales``; what differs is where it lands.  Two tables are tried:
-    the one the unit has, re-assigned nearest-in-linear (which cannot cost
-    more than the current assignment), and a fresh ``_fit_lut`` on the new
-    targets.  The lower weighted cost wins, so a greedy fit that happens to be
-    worse than the table it would replace is never taken -- without this the
-    alternation with the trellis could oscillate.
-
-    ``metric`` hands the step off to ``_refit_scales_lut_metric``, which is the
-    same least squares in the metric's geometry; the plain path below is left
-    exactly as it was so that a weights-only encode is byte for byte what it
-    always was.
-    """
     if metric is not None:
-        return _refit_scales_lut_metric(
+        return (yield from _refit_scales_lut_metric_steps(
             work, units, half, table_bytes, index, effective, global_scale, metric,
             gauss_seidel=gauss_seidel, exact_fit=exact_fit,
             coupled_landing=coupled_landing, row_weight=row_weight,
-        )
+        ))
     if row_weight is not None:
         # The plain refit deliberately minimises the balanced-coordinate
         # error -- the weights-only encode, byte for byte what it always was.
@@ -2580,13 +2766,14 @@ def _refit_scales_lut(
     # step is monotone with no hole: under the old table each valid half
     # lands on its exact minimiser and each held half on the entry it holds.
     def exact_cost(table: torch.Tensor) -> "tuple[torch.Tensor, torch.Tensor]":
-        index = _nearest(targets, table)
-        c = table[index]
-        return index, (A * c * c - 2.0 * B * c).sum()
+        idx = _nearest(targets, table)
+        c = table[idx]
+        return idx, (A * c * c - 2.0 * B * c).sum()
 
     old_table = _lut_values(table_bytes, global_scale)
-    new_bytes, new_table = _fit_lut(targets, weights, global_scale, table_bytes.numel(),
-                                    exact=exact_fit)
+    new_bytes, new_table, _ = yield _LutFit(
+        targets, weights, global_scale, table_bytes.numel(), exact=exact_fit,
+    )
     old_index, old_cost = exact_cost(old_table)
     new_index, new_cost = exact_cost(new_table)
     # The strict test a host comparison of the two floats made, NaN included.
@@ -2594,6 +2781,51 @@ def _refit_scales_lut(
     table_bytes = torch.where(take, new_bytes, table_bytes)
     table, index = torch.where(take, new_table, old_table), torch.where(take, new_index, old_index)
     return table_bytes, index.to(torch.uint8), table[index]
+
+
+def _refit_scales_lut(
+    work: torch.Tensor,
+    units: torch.Tensor,
+    half: int,
+    table_bytes: torch.Tensor,
+    index: torch.Tensor,
+    effective: torch.Tensor,
+    global_scale: float,
+    metric: "torch.Tensor | None" = None,
+    gauss_seidel: bool = False,
+    exact_fit: bool = False,
+    coupled_landing: bool = False,
+    row_weight: "torch.Tensor | None" = None,
+):
+    """One least-squares step on the LUT plane, monotone by construction.
+
+    The per-half optimum ``s* = <w, u> / <u, u>`` is the same as in
+    ``_refit_scales``; what differs is where it lands.  Two tables are tried:
+    the one the unit has, re-assigned nearest-in-linear (which cannot cost
+    more than the current assignment), and a fresh ``_fit_lut`` on the new
+    targets.  The lower weighted cost wins, so a greedy fit that happens to be
+    worse than the table it would replace is never taken -- without this the
+    alternation with the trellis could oscillate.
+
+    ``metric`` hands the step off to ``_refit_scales_lut_metric``, which is the
+    same least squares in the metric's geometry; the plain path below is left
+    exactly as it was so that a weights-only encode is byte for byte what it
+    always was.
+    """
+    gen = _refit_scales_lut_steps(
+        work, units, half, table_bytes, index, effective, global_scale,
+        metric=metric, gauss_seidel=gauss_seidel, exact_fit=exact_fit,
+        coupled_landing=coupled_landing, row_weight=row_weight,
+    )
+    try:
+        req = next(gen)
+    except StopIteration as stop:
+        return stop.value
+    try:
+        gen.send(_run_lut_fits([req])[0])
+    except StopIteration as stop:
+        return stop.value
+    raise AssertionError("_refit_scales_lut_steps yielded more than once")
 
 
 def encode_unit(
@@ -2858,8 +3090,9 @@ def encode_units(
     Memory is ``B`` times one unit's working set (``work``, its fp32 LDLQ
     copy, its scale and trellis weights) twice over during a pass, since the
     pass stacks a copy of each beside the unit's own, plus the stacked
-    ``residual`` / ``units`` / ``ldlq_target`` and the joined calls' own
-    buffers; the caller sizes ``B`` to the device.
+    ``residual`` / ``units`` / ``ldlq_target``, the joined calls' own
+    buffers, and during batched LUT fits ``B * entries * n * 4`` bytes for
+    the swap suffix scratch; the caller sizes ``B`` to the device.
 
     Returns the ``EncodedUnit`` per unit, in order.
     """
@@ -2976,6 +3209,7 @@ def encode_units(
             _ldl_checked=ldl_checked,
             _deferred_sse=deferred_sse,
             _shared_tables=shared_tables,
+            _batch_lut=(count > 1 and _LUT_LANDING == "table"),
         )
         for i in range(count)
     ]
@@ -3030,6 +3264,7 @@ def _encode_unit_steps(
     _ldl_checked: bool = False,
     _deferred_sse: "list[torch.Tensor] | None" = None,
     _shared_tables: "dict | None" = None,
+    _batch_lut: bool = False,
 ):
     """``encode_unit``'s body as a generator: every trellis pass is yielded.
 
@@ -3212,9 +3447,14 @@ def _encode_unit_steps(
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
         effective = None
     elif scale_plane is ScalePlaneKind.LUT:
-        table_bytes, refine, effective, global_scale = _pack_scales_lut(
-            work, half, peak=peak, headroom=scale_headroom,
-        )
+        if _batch_lut:
+            table_bytes, refine, effective, global_scale = yield from _pack_scales_lut_steps(
+                work, half, peak=peak, headroom=scale_headroom,
+            )
+        else:
+            table_bytes, refine, effective, global_scale = _pack_scales_lut(
+                work, half, peak=peak, headroom=scale_headroom,
+            )
         base_byte = torch.zeros(0, dtype=torch.uint8, device=device)
     elif scale_plane is ScalePlaneKind.MX:
         from .alphabet import require_mx_grid
@@ -3653,8 +3893,7 @@ def _encode_unit_steps(
                 metric=metric_now, floor=floor,
             )
         elif scale_plane is ScalePlaneKind.LUT:
-            table_bytes, refine, effective = _refit_scales_lut(
-                work, units, half, table_bytes, refine, effective, global_scale,
+            refit_kwargs = dict(
                 metric=metric_now, gauss_seidel=refit_gauss_seidel,
                 exact_fit=refit_lut_exact,
                 # The source-basis row factors (tessera#231): with segment-2a
@@ -3670,6 +3909,16 @@ def _encode_unit_steps(
                     or (refit_coupled_landing == "trailing" and last)
                 ),
             )
+            if _batch_lut:
+                table_bytes, refine, effective = yield from _refit_scales_lut_steps(
+                    work, units, half, table_bytes, refine, effective, global_scale,
+                    **refit_kwargs,
+                )
+            else:
+                table_bytes, refine, effective = _refit_scales_lut(
+                    work, units, half, table_bytes, refine, effective, global_scale,
+                    **refit_kwargs,
+                )
         elif scale_plane is ScalePlaneKind.MX:
             base_byte, effective = _refit_scales_mx(
                 work, units, group, base_byte, effective, metric=metric_now,
@@ -4301,6 +4550,15 @@ def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
             raise GrammarError(
                 f"batch fell out of step: {count - len(live)} of {count} units "
                 "finished while the rest still had trellis passes to make"
+            )
+        if all(isinstance(pending[i], _LutFit) for i in live):
+            for i, answer in zip(live, _run_lut_fits([pending[i] for i in live])):
+                advance(i, answer)
+            continue
+        if any(isinstance(pending[i], _LutFit) for i in live):
+            raise GrammarError(
+                "batch fell out of step: some units asked for a LUT table fit "
+                "while others asked for a trellis pass"
             )
         for i in live[1:]:
             if not pending[i].same_pass_as(pending[0]):
