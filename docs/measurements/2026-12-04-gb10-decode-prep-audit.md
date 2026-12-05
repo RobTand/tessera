@@ -145,12 +145,23 @@ Branch `tessera-2412-gb10-decode-kernels`. No GPU job ran. Nothing below is a GB
 | `ƒ6Nq2Ex49tB` | `ba37cb629` | 162 / 262 / 298 / 162 | 0 | 3 / 33 / 32 / 22 | 0 |
 | `ƒ6Nq2EyY9AX` | `fdd0807e8` (code tree of the branch tip) | 162 / 262 / 298 / 162 | 0 | 2 / 2 / 2 / 21 | 0 |
 
-The base warnings are #549-D (`cm_nxt`, every library), #128-D (30 lines, T2 dense fixup), #177-D (`mma16832_e4m3`) and, in E2M1 only, 20 more #177-D unused shared helpers. `fdd0807e8` clears #128-D and `mma16832_e4m3`. #2451 holds the rest. No function's register count changed at any commit. The per-function SASS opcode histograms move as follows:
-- `0ef112511` adds the 6 worklist instantiations (40 registers) and moves no existing function in value, E4M3 or E4M3-MMA. The E2M1 names do not match across this build pair, so that comparison is inconclusive.
+The base warnings are #549-D (`cm_nxt`, every library), #128-D (30 lines, T2 dense fixup), #177-D (`mma16832_e4m3`) and, in E2M1 only, 20 more #177-D unused shared helpers. `fdd0807e8` clears #128-D and `mma16832_e4m3`. #2451 holds the rest. The per-function SASS opcode histograms move as follows (register counts: see the correction below):
+- `0ef112511` adds the 6 worklist instantiations (40 registers) and moves no existing function in any library, E2M1 included (see the correction below).
 - `0e954f95f` and `ba37cb629` each move exactly the non-dense routed kernels (45 value, 60 E4M3, 96 E4M3-MMA) and no E2M1 function.
 - `fdd0807e8` moves nothing.
 
 At `ba37cb629` the value library has 720 `CCTL.E.PF2` sites. Before that commit it has none.
+
+**Correction (5 December): register counts did change.** The gate keyed each function by its raw mangled name. nvcc names the anonymous namespace `_GLOBAL__N__<hash>_<len>_routed_fused_window_cu_<hash>`, and both hashes change when the source text changes. So the functions of every edited build were unmatched, and each register delta read as zero. `sass_gate.py` and `sass_moved.py` now remove that namespace by its mangled length (`/mnt/shared/flux-jobs/tessera-2412-prep/gb10/overlay/sass_names.py`), and a base function with no match fails the gate. Recount of the same archived builds, each commit against its parent (`campaign/x86-r1-recount.txt` in the GB10 harness directory):
+
+| Commit vs parent | value | E4M3 | E4M3-MMA | E2M1 |
+|---|---|---|---|---|
+| `0ef112511` | +6 functions, 0 moved | +6, 0 moved | +6, 0 moved | +6, 0 moved |
+| `0e954f95f` | 10 moved, -2 to +1 registers | 2 moved, -1 | 12 moved, -4 to +1 | 0 |
+| `ba37cb629` | 14 moved, +1 to +14 | 14 moved, +1 to +12 | 16 moved, +2 to +16 | 0 |
+| `fdd0807e8` | 0 (no SASS change) | 0 | 0 | 0 |
+
+The GB10 `sass` phase (the binaries that the Spark built, `cuobjdump` from the serving image) gives the same counts at every commit. It also shows 0 stack, 0 local, 0 `LDL` and 0 `STL` at all five commits. With normalized names, the E2M1 opcode comparison of `0ef112511` is conclusive: no existing function moved.
 
 **CPU tests** (x86 `dl380g10`, torch 2.10.0+cpu, NO CUDA, 0 tests allocated on the device; the green run's 3536 skips are CUDA, ROCm, vLLM, PrismaQuant and box-artifact reasons, verbatim in its stdout):
 
