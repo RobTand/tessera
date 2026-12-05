@@ -1044,8 +1044,6 @@ def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, lane_co
             if name == "tessera" or name.startswith("tessera."):
                 patch.setitem(sys.modules, name, None)
         spec.loader.exec_module(standalone)
-        if merge:
-            standalone.validate_serving_part(control, src, partition=(0, 1))
         action = (partial(standalone.merge_serving_parts, [part], merged, src) if merge else
                   partial(standalone.validate_serving_part, part, src, partition=(0, 1)))
         if compatible:

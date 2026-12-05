@@ -1,5 +1,6 @@
 """A serving part is incomplete by construction; only its checked union loads."""
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import stat
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tessera import checkpoint_identity
+from tessera import __version__, checkpoint_identity
 from tessera import serving_parts as parts
 from tessera.metadata import FP8_T2, NVFP4_T2
 
@@ -132,6 +133,62 @@ def test_serving_parts_loads_by_file_path(tmp_path, monkeypatch):
         standalone.unique_json_pairs([("rank", 1), ("rank", 2)])
     with pytest.raises(ValueError, match="rank"):
         standalone.require_json({"rank": manifest}, "manifest")
+
+
+def _load_by_path(tmp_path, isolated):
+    spec = importlib.util.spec_from_file_location(f"fresh_parts_{tmp_path.name}", parts.__file__)
+    standalone = importlib.util.module_from_spec(spec)
+    for name in tuple(sys.modules):
+        if name == "tessera" or name.startswith("tessera."):
+            isolated.setitem(sys.modules, name, None)
+    spec.loader.exec_module(standalone)
+    return standalone
+
+
+@pytest.mark.parametrize("first_call", ["merge", "explicit_plan"])
+def test_by_path_module_imports_serving_in_its_first_call(tmp_path, monkeypatch, first_call):
+    source, paths = _fixture(tmp_path)
+    with monkeypatch.context() as isolated:
+        standalone = _load_by_path(tmp_path, isolated)
+        if first_call == "merge":
+            standalone.merge_serving_parts(paths, tmp_path / "merged", source)
+            assert (tmp_path / "merged" / "config.json").is_file()
+        else:
+            standalone.validate_explicit_plan({}, {}, {})
+    assert vars(sys.modules[standalone.__package__])["__version__"] == __version__
+
+
+def test_by_path_module_needs_a_version_only_to_import_serving(tmp_path, monkeypatch):
+    source, _ = _fixture(tmp_path)
+    identity = checkpoint_identity.source_identity(source)
+
+    def uninstalled(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    with monkeypatch.context() as isolated:
+        # Python 3.10 has no tomllib, and no distribution is installed: no version source.
+        isolated.setitem(sys.modules, "tomllib", None)
+        isolated.setattr(importlib.metadata, "version", uninstalled)
+        standalone = _load_by_path(tmp_path, isolated)
+        assert standalone.partition_owner("model.layers.1.norm.weight", 2) == 1
+        assert standalone.source_identity(source) == identity
+        with pytest.raises(RuntimeError, match="cannot read the version"):
+            standalone.validate_explicit_plan({}, {}, {})
+
+
+def test_by_path_version_read_leaves_process_state_alone(tmp_path, monkeypatch):
+    # The initializer reads the checkout's pyproject.toml first; record what the process sees then.
+    seen, read_text = [], Path.read_text
+
+    def recording(self, *args, **kwargs):
+        if self.name == "pyproject.toml":
+            seen.append((sys.argv[0], "<run_path>" in sys.modules))
+        return read_text(self, *args, **kwargs)
+
+    with monkeypatch.context() as isolated:
+        isolated.setattr(Path, "read_text", recording)
+        _load_by_path(tmp_path, isolated).validate_explicit_plan({}, {}, {})
+    assert seen and set(seen) == {(sys.argv[0], False)}
 
 
 def test_partitions_keep_whole_layers_and_balance_lfm_routed_stack_range():
