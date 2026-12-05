@@ -11,7 +11,7 @@ import pytest
 torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
-from export_serving_support import HIDDEN, STACK, _config, _declare_fixture_geometry, _write
+from export_serving_support import HIDDEN, PART_ARGV, STACK, _config, _declare_fixture_geometry, _write
 from tessera import cached_unit, export_serving as export
 from tessera.compact_prep import require_compact_cut
 from tessera.fused import pack_fused, parse_fused
@@ -34,6 +34,8 @@ EMBED = "model.language_model.embed_tokens.weight"
 BODY = "model.language_model.layers.0.mlp.down_proj.weight"
 CHOICE = {"grid": "E4M3", "q256": 768}
 BF16_CHOICE = {"grid": "BF16", "q256": 1024}
+T4_CHOICE = {"grid": "E2M1x2", "q256": 896}
+FUSED_VALUE_LANE = "tessera_routed_fused_value"
 
 
 def config(vocab=128, hidden=32):
@@ -59,11 +61,63 @@ def run_export(src, monkeypatch, plan, *args, grid="E4M3", out=None):
     return out
 
 
+def qwen4_source(root, rows, cols, **other):
+    source = config(rows, cols)
+    source["architectures"] = [QWEN4]
+    return _write(root, {HEAD: torch.ones(rows, cols, dtype=torch.bfloat16), **other}, source)
+
+
+def head_part(src, choice, *args, grid="E4M3"):
+    if choice == T4_CHOICE:
+        scales = src.parent / "scales.safetensors"
+        save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
+        args += ("--input-scales", str(scales))
+    with pytest.MonkeyPatch.context() as patch:
+        return run_export(src, patch, {HEAD: choice}, "--layers", "0", *PART_ARGV, *args, grid=grid)
+
+
+def merge_control(part, src):
+    validate_serving_part(part, src, partition=(0, 1))
+    return merge_serving_parts([part], part.parent / "control", src)
+
+
+def assert_part_refused(parts, src, merged, reason):
+    with pytest.raises(ValueError, match=reason):
+        validate_serving_part(parts[0], src, partition=(0, len(parts)))
+    with pytest.raises(ValueError, match=reason):
+        merge_serving_parts(parts, merged, src)
+    assert not merged.exists()
+
+
+@pytest.fixture(scope="module")
+def bf16_head_control(tmp_path_factory):
+    src = qwen4_source(tmp_path_factory.mktemp("bf16-head"), 64, 32)
+    part = head_part(src, BF16_CHOICE)
+    merge_control(part, src)
+    target = RUNTIME_HEAD.removesuffix(".weight")
+    key = f"{target}.wire_bytes"
+    control = part.parent / "control"
+    index = json.loads((control / "model.safetensors.index.json").read_text())
+    blob = load_file(control / index["weight_map"][key])[key].numpy().tobytes()
+    control_config = json.loads((control / "config.json").read_text())
+    control_group, = control_config["quantization_config"]["config_groups"].values()
+    (name, unit), = parse_tessera_blob_for_scheme(blob, control_group["scheme"], target)
+    assert (name, unit.manifest.geometry.rows, unit.manifest.geometry.columns) == ("lm_head", 64, 32)
+    return src, part, len(blob)
+
+
+@pytest.fixture(scope="module")
+def t4_head_control(tmp_path_factory):
+    src = qwen4_source(tmp_path_factory.mktemp("t4-head"), 128, 256)
+    part = head_part(src, T4_CHOICE)
+    control = merge_control(part, src)
+    assert control["totals"]["per_rank"]["ranks"][0]["items"]["dense_static_input_scale_bytes"] == 4
+    return src, part
+
+
 @pytest.fixture
 def qwen4_bf16_head(tmp_path):
-    source = config(64, 32)
-    source["architectures"] = [QWEN4]
-    return _write(tmp_path, {HEAD: torch.ones(64, 32, dtype=torch.bfloat16)}, source)
+    return qwen4_source(tmp_path, 64, 32)
 
 
 def test_projection_requires_the_exact_selected_source_name(tmp_path):
@@ -254,53 +308,59 @@ def test_partition_zero_owns_the_head_wire(tmp_path, monkeypatch, architecture):
     assert group["targets"] == ["language_model.lm_head"]
 
 
-@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
-def test_partition_refuses_head_omitted_from_sealed_plan(tmp_path, monkeypatch, merge):
+@pytest.fixture(scope="module")
+def sealed_plan_head_parts(tmp_path_factory):
+    tmp_path = tmp_path_factory.mktemp("unsealed-head-plan")
     source = config(64, 32)
     source["architectures"] = [QWEN4]
     other = BODY.replace("layers.0", "layers.1")
     head = torch.ones(64, 32, dtype=torch.bfloat16)
     src = _write(tmp_path, {HEAD: head, other: -head}, source)
     args = ("--layers", "0", "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
-    selected = run_export(src, monkeypatch, {HEAD: CHOICE}, *args, "--partition", "0/2",
-                          out=tmp_path / "selected")
-    empty = run_export(src, monkeypatch, {}, *args, "--partition", "1/2", out=tmp_path / "empty")
+    with pytest.MonkeyPatch.context() as patch:
+        selected = run_export(src, patch, {HEAD: CHOICE}, *args, "--partition", "0/2",
+                              out=tmp_path / "selected")
+        empty = run_export(src, patch, {}, *args, "--partition", "1/2", out=tmp_path / "empty")
     validate_serving_part(selected, src, partition=(0, 2))
     validate_serving_part(empty, src, partition=(1, 2))
+    return src, selected, empty
 
+
+def test_partition_refuses_head_omitted_from_sealed_plan(tmp_path, sealed_plan_head_parts):
+    src, control, empty = sealed_plan_head_parts
+    selected = copytree(control, tmp_path / "selected")
     path = selected / "tessera_serving_manifest.json"
     manifest = json.loads(path.read_text())
     receipt = json.loads((empty / path.name).read_text())
     manifest["export_partition"]["identity"]["options"] = receipt["export_partition"]["identity"]["options"]
     manifest["plan_sha256"] = receipt["plan_sha256"]
     path.write_text(json.dumps(manifest))
-    merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match=r"lm_head\.weight: .*sealed plan"):
-        if merge:
-            merge_serving_parts([selected, empty], merged, src)
-        else:
-            validate_serving_part(selected, src, partition=(0, 2))
-    assert not merged.exists()
+    assert_part_refused([selected, empty], src, tmp_path / "merged", r"lm_head\.weight: .*sealed plan")
 
 
-@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.fixture(scope="module")
+def head_admission_parts(tmp_path_factory):
+    controls = []
+    for rows, choice, platform in ((64, BF16_CHOICE, ()), (128, BF16_CHOICE, ()),
+                                   (64, CHOICE, ("--target-platform", "sm_121"))):
+        src = qwen4_source(tmp_path_factory.mktemp("head-admission"), rows, 32)
+        part = head_part(src, choice, "--allow-unserveable", *platform)
+        merge_control(part, src)
+        controls.append((src, part))
+    return controls
+
+
 @pytest.mark.parametrize(("defect", "reason"), [
     ("geometry", r"lm_head.*128.*64"),
     ("tie-top", r"lm_head.*tie_word_embeddings"),
     ("tie-text", r"lm_head.*tie_word_embeddings"),
     ("platform", r"lm_head.*no qualified dense cell on sm_86.*q256=768"),
 ])
-def test_partition_refuses_head_rejected_by_export(tmp_path, monkeypatch, qwen4_bf16_head,
-                                                    merge, defect, reason):
-    src = qwen4_bf16_head
-    image = "test/image@sha256:" + "a" * 64
-    args = ("--layers", "0", "--partition", "0/1", "--partition-runtime-image", image,
-            "--allow-unserveable")
-    choice = BF16_CHOICE if defect == "geometry" else CHOICE
-    platform = () if defect == "geometry" else ("--target-platform", "sm_121")
-    part = run_export(src, monkeypatch, {HEAD: choice}, *args, *platform)
-    validate_serving_part(part, src, partition=(0, 1))
-    merge_serving_parts([part], tmp_path / "control", src)
+def test_partition_refuses_head_rejected_by_export(tmp_path, head_admission_parts, defect, reason):
+    geometry, (_, donor), platform = head_admission_parts
+    source, control = geometry if defect == "geometry" else platform
+    src = copytree(source, tmp_path / "src")
+    part = copytree(control, tmp_path / "part")
 
     manifest_path = part / "tessera_serving_manifest.json"
     part_config_path = part / "tessera_part_config.json"
@@ -308,14 +368,6 @@ def test_partition_refuses_head_rejected_by_export(tmp_path, monkeypatch, qwen4_
     part_config = json.loads(part_config_path.read_text())
     stamp = manifest["export_partition"]
     if defect == "geometry":
-        donor_dir = tmp_path / "donor"
-        donor_dir.mkdir()
-        donor_config = config(128, 32)
-        donor_config["architectures"] = [QWEN4]
-        donor_src = _write(donor_dir, {HEAD: torch.ones(128, 32, dtype=torch.bfloat16)}, donor_config)
-        donor = run_export(donor_src, monkeypatch, {HEAD: choice}, *args)
-        validate_serving_part(donor, donor_src, partition=(0, 1))
-        merge_serving_parts([donor], donor_dir / "control", donor_src)
         donor_manifest = json.loads((donor / manifest_path.name).read_text())
         manifest["modules"] = donor_manifest["modules"]
         stamp["output_sha256"] = donor_manifest["export_partition"]["output_sha256"]
@@ -335,39 +387,29 @@ def test_partition_refuses_head_rejected_by_export(tmp_path, monkeypatch, qwen4_
     manifest_path.write_text(json.dumps(manifest))
     part_config_path.write_text(json.dumps(part_config))
 
-    destination = tmp_path / "rejected"
-    with pytest.raises(ValueError, match=reason):
-        if merge:
-            merge_serving_parts([part], destination, src)
-        else:
-            validate_serving_part(part, src, partition=(0, 1))
-    assert not destination.exists()
+    assert_part_refused([part], src, tmp_path / "rejected", reason)
 
 
-def test_standalone_validates_qwen4_t4_head(tmp_path, monkeypatch):
-    source = config(128, 256)
-    source["architectures"] = [QWEN4]
-    src = _write(tmp_path, {HEAD: torch.ones(128, 256, dtype=torch.bfloat16)}, source)
-    scales = tmp_path / "scales.safetensors"
-    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
-    part = run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
-                      "--layers", "0", "--partition", "0/1", "--input-scales", str(scales),
-                      "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+def test_standalone_validates_qwen4_t4_head(tmp_path, monkeypatch, t4_head_control):
+    src, control = t4_head_control
+    part = copytree(control, tmp_path / "part")
     spec = spec_from_file_location("standalone_serving_parts", export.__file__.replace(
         "export_serving.py", "serving_parts.py"))
     standalone = module_from_spec(spec)
+    for name in tuple(sys.modules):
+        if name == "tessera" or name.startswith("tessera."):
+            monkeypatch.setitem(sys.modules, name, None)
     spec.loader.exec_module(standalone)
     assert standalone.validate_serving_part(part, src, partition=(0, 1))["manifest_sha256"] == (
         sha256_file(part / "tessera_serving_manifest.json"))
+    standalone.merge_serving_parts([part], tmp_path / "merged", src)
+    assert (tmp_path / "merged" / "config.json").is_file()
 
 
-@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
-def test_partition_refuses_bias_as_head_weight(tmp_path, monkeypatch, qwen4_bf16_head, merge):
-    src = qwen4_bf16_head
-    out = run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, "--layers", "0", "--partition", "0/1",
-                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
-    validate_serving_part(out, src, partition=(0, 1))
-    merge_serving_parts([out], tmp_path / "control", src)
+def test_partition_refuses_bias_as_head_weight(tmp_path, bf16_head_control):
+    source, control, _ = bf16_head_control
+    src = copytree(source, tmp_path / "src")
+    out = copytree(control, tmp_path / "part")
 
     bias = "lm_head.bias"
     save_file({bias: torch.zeros(64, dtype=torch.bfloat16)}, str(src / "model.safetensors"))
@@ -386,16 +428,9 @@ def test_partition_refuses_bias_as_head_weight(tmp_path, monkeypatch, qwen4_bf16
     role["tensor"] = bias
     manifest_path.write_text(json.dumps(manifest))
 
-    merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match=r"lm_head\.bias: .*LM head.*\.weight"):
-        if merge:
-            merge_serving_parts([out], merged, src)
-        else:
-            validate_serving_part(out, src, partition=(0, 1))
-    assert not merged.exists()
+    assert_part_refused([out], src, tmp_path / "merged", r"lm_head\.bias: .*LM head.*\.weight")
 
 
-@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
 @pytest.mark.parametrize(("field", "original", "value", "reason"), [
     pytest.param("q256", BF16_CHOICE["q256"], 832, r"lm_head\.weight: .*scheme q256", id="q256"),
     pytest.param("grid", BF16_CHOICE["grid"], "E4M3", r"lm_head\.weight: .*scheme grid", id="grid"),
@@ -407,40 +442,20 @@ def test_partition_refuses_bias_as_head_weight(tmp_path, monkeypatch, qwen4_bf16
                  r"language_model\.lm_head.*container holds roles", id="role-name"),
     pytest.param("wire_bytes", None, 1, r"language_model\.lm_head.*wire_bytes", id="wire-bytes"),
 ])
-def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf16_head, merge,
-                                                field, original, value, reason):
-    src = qwen4_bf16_head
-    out = run_export(src, monkeypatch, {HEAD: BF16_CHOICE}, "--layers", "0", "--partition", "0/1",
-                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
-    validate_serving_part(out, src, partition=(0, 1))
-    control = tmp_path / "control"
-    merge_serving_parts([out], control, src)
-    target = RUNTIME_HEAD.removesuffix(".weight")
-    key = f"{target}.wire_bytes"
-    index = json.loads((control / "model.safetensors.index.json").read_text())
-    blob = load_file(control / index["weight_map"][key])[key].numpy().tobytes()
-    control_config = json.loads((control / "config.json").read_text())
-    control_group, = control_config["quantization_config"]["config_groups"].values()
-    (name, unit), = parse_tessera_blob_for_scheme(blob, control_group["scheme"], target)
-    assert (name, unit.manifest.geometry.rows, unit.manifest.geometry.columns) == ("lm_head", 64, 32)
+def test_partition_refuses_head_config_mismatch(tmp_path, bf16_head_control, field, original, value, reason):
+    src, control, blob_bytes = bf16_head_control
+    out = copytree(control, tmp_path / "part")
 
     cfg_path = out / "tessera_part_config.json"
     cfg = json.loads(cfg_path.read_text())
     group, = cfg["quantization_config"]["config_groups"].values()
-    assert group["scheme"][field] == (len(blob) if field == "wire_bytes" else original)
+    assert group["scheme"][field] == (blob_bytes if field == "wire_bytes" else original)
     group["scheme"][field] = value
     cfg_path.write_text(json.dumps(cfg))
 
-    merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match=reason):
-        if merge:
-            merge_serving_parts([out], merged, src)
-        else:
-            validate_serving_part(out, src, partition=(0, 1))
-    assert not merged.exists()
+    assert_part_refused([out], src, tmp_path / "merged", reason)
 
 
-@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
 @pytest.mark.parametrize(("field", "value", "reason"), [
     pytest.param("structure", "embedding_gather", r"structure.*embedding_gather.*dense", id="structure"),
     pytest.param("input_global_scale", 8.0, r"manifest input_global_scale.*stored", id="manifest-scale"),
@@ -451,18 +466,9 @@ def test_partition_refuses_head_config_mismatch(tmp_path, monkeypatch, qwen4_bf1
     pytest.param("stored", [1], r"trellis_input_global_scale.*F32", id="stored-dtype"),
     pytest.param("stored", [[0.25]], r"trellis_input_global_scale.*shape", id="stored-shape"),
 ])
-def test_partition_refuses_t4_head_mismatch(tmp_path, monkeypatch, merge, field, value, reason):
-    source = config(128, 256)
-    source["architectures"] = [QWEN4]
-    src = _write(tmp_path, {HEAD: torch.ones(128, 256, dtype=torch.bfloat16)}, source)
-    scales = tmp_path / "scales.safetensors"
-    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
-    out = run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
-                     "--layers", "0", "--partition", "0/1", "--input-scales", str(scales),
-                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
-    validate_serving_part(out, src, partition=(0, 1))
-    control = merge_serving_parts([out], tmp_path / "control", src)
-    assert control["totals"]["per_rank"]["ranks"][0]["items"]["dense_static_input_scale_bytes"] == 4
+def test_partition_refuses_t4_head_mismatch(tmp_path, t4_head_control, field, value, reason):
+    src, control = t4_head_control
+    out = copytree(control, tmp_path / "part")
 
     path = out / "tessera_serving_manifest.json"
     manifest = json.loads(path.read_text())
@@ -480,13 +486,7 @@ def test_partition_refuses_t4_head_mismatch(tmp_path, monkeypatch, merge, field,
         manifest["modules"][target][field] = value
     path.write_text(json.dumps(manifest))
 
-    merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match=rf"language_model\.lm_head.*{reason}"):
-        if merge:
-            merge_serving_parts([out], merged, src)
-        else:
-            validate_serving_part(out, src, partition=(0, 1))
-    assert not merged.exists()
+    assert_part_refused([out], src, tmp_path / "merged", rf"language_model\.lm_head.*{reason}")
 
 
 @pytest.mark.parametrize("choice", [None, "BF16", "PASSTHROUGH"])
@@ -605,9 +605,7 @@ def test_selected_t4_head_cannot_override_activation_admission(tmp_path, monkeyp
     pytest.param(None, (), id="no-target"),
 ])
 def test_selected_qwen4_head_requires_qualified_dense_cell(tmp_path, monkeypatch, platform, flags):
-    source = config(64, 32)
-    source["architectures"] = [QWEN4]
-    src = _write(tmp_path, {HEAD: torch.ones(64, 32, dtype=torch.bfloat16)}, source)
+    src = qwen4_source(tmp_path, 64, 32)
     args = ("--layers", "0", "--target-platform", platform) if platform else ("--layers", "0")
     if platform == "sm_86":
         with pytest.raises(SystemExit, match=r"language_model\.lm_head: .*sm_86.*q256=768"):
@@ -657,16 +655,21 @@ def test_qwen4_head_export_requires_compatible_lane(tmp_path, monkeypatch, choic
                    "--input-scales", str(scales), "--require-lane", lane)
 
 
+@pytest.fixture(scope="module")
+def lane_controls(tmp_path_factory):
+    controls = {}
+    for choice in (BF16_CHOICE, T4_CHOICE):
+        src = qwen4_source(tmp_path_factory.mktemp("head-lane"), 64, 256)
+        part = head_part(src, choice, "--target-platform", "sm_121")
+        merge_control(part, src)
+        controls[choice["grid"]] = src, part
+    return controls
+
+
 @pytest.mark.parametrize(("choice", "lane", "compatible"), HEAD_LANES)
-def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, choice, lane, compatible):
-    source = config(64, 256)
-    source["architectures"] = [QWEN4]
-    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, source)
-    scales = tmp_path / "scales.safetensors"
-    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(scales))
-    part = run_export(src, monkeypatch, {HEAD: choice}, "--layers", "0", "--target-platform", "sm_121",
-                      "--partition", "0/1", "--input-scales", str(scales),
-                      "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
+def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, lane_controls, choice, lane, compatible):
+    src, control = lane_controls[choice["grid"]]
+    part = copytree(control, tmp_path / "part")
     manifest_path = part / "tessera_serving_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     manifest["requires_lanes"] = manifest["export_partition"]["identity"]["options"]["require_lane"] = [lane]
@@ -750,19 +753,20 @@ def test_refuses_glm_draft_head_outside_selected_layers(tmp_path, monkeypatch):
     assert not (tmp_path / "out").exists()
 
 
-@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.fixture(scope="module")
+def t4_alias_control(tmp_path_factory):
+    src = qwen4_source(tmp_path_factory.mktemp("head-alias"), 64, 256)
+    part = head_part(src, T4_CHOICE, grid="BF16")
+    merge_control(part, src)
+    return src, part
+
+
 @pytest.mark.parametrize(("rename", "add_scale"), [(False, True), (True, False), (True, True)],
                          ids=["source-scale", "target-alias", "target-alias-and-scale"])
-def test_partition_refuses_aliases_of_selected_head(tmp_path, monkeypatch, merge, rename, add_scale):
-    source = config(64, 256)
-    source["architectures"] = [QWEN4]
-    src = _write(tmp_path, {HEAD: torch.ones(64, 256, dtype=torch.bfloat16)}, source)
-    donor = tmp_path / "scales.safetensors"
-    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, str(donor))
-    out = run_export(src, monkeypatch, {HEAD: {"grid": "E2M1x2", "q256": 896}},
-                     "--layers", "0", "--input-scales", str(donor), "--partition", "0/1",
-                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64, grid="BF16")
-    validate_serving_part(out, src, partition=(0, 1))
+def test_partition_refuses_aliases_of_selected_head(tmp_path, t4_alias_control, rename, add_scale):
+    source, control = t4_alias_control
+    src = copytree(source, tmp_path / "src")
+    out = copytree(control, tmp_path / "part")
 
     canonical = RUNTIME_HEAD.removesuffix(".weight")
     shard = out / "model.safetensors"
@@ -792,24 +796,21 @@ def test_partition_refuses_aliases_of_selected_head(tmp_path, monkeypatch, merge
     index_path.write_text(json.dumps(index))
     part["output_sha256"][shard.name] = sha256_file(shard)
     manifest_path.write_text(json.dumps(manifest))
-    merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match="canonical.*language_model.lm_head" if rename else stale):
-        if merge:
-            merge_serving_parts([out], merged, src)
-        else:
-            validate_serving_part(out, src, partition=(0, 1))
-    assert not merged.exists()
+    assert_part_refused([out], src, tmp_path / "merged", "canonical.*language_model.lm_head" if rename else stale)
 
 
-@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
-def test_partition_refuses_conflicting_dense_source_tensor(tmp_path, monkeypatch, merge):
-    source = config(64, 16)
-    source["architectures"] = [QWEN4]
+@pytest.fixture(scope="module")
+def dense_source_control(tmp_path_factory):
     head = torch.ones(64, 16, dtype=torch.bfloat16)
-    src = _write(tmp_path, {HEAD: head, EMBED: -head}, source)
-    out = run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", "--partition", "0/1",
-                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64, grid="BF16")
-    validate_serving_part(out, src, partition=(0, 1))
+    src = qwen4_source(tmp_path_factory.mktemp("head-dense-source"), 64, 16, **{EMBED: -head})
+    part = head_part(src, CHOICE, grid="BF16")
+    merge_control(part, src)
+    return src, part, head
+
+
+def test_partition_refuses_conflicting_dense_source_tensor(tmp_path, dense_source_control):
+    src, control, head = dense_source_control
+    out = copytree(control, tmp_path / "part")
 
     canonical = RUNTIME_HEAD.removesuffix(".weight")
     manifest_path = out / "tessera_serving_manifest.json"
@@ -835,16 +836,31 @@ def test_partition_refuses_conflicting_dense_source_tensor(tmp_path, monkeypatch
     index["weight_map"] = dict.fromkeys((HEAD, "lm_head.wire_bytes"), shard.name)
     index_path.write_text(json.dumps(index))
 
-    merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match=r"lm_head\.weight: dense role source_tensor.*embed_tokens\.weight"):
-        if merge:
-            merge_serving_parts([out], merged, src)
-        else:
-            validate_serving_part(out, src, partition=(0, 1))
-    assert not merged.exists()
+    assert_part_refused([out], src, tmp_path / "merged", r"lm_head\.weight: dense role source_tensor.*embed_tokens\.weight")
 
 
-@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+WIRE_OWNER = "model.language_model.layers.0.linear_attn.in_proj_ba"
+
+
+@pytest.fixture(scope="module")
+def wire_owner_controls(tmp_path_factory):
+    body = WIRE_OWNER + ".weight"
+    sibling = body.replace("layers.0", "layers.1")
+    weight = torch.ones(64, 256, dtype=torch.bfloat16)
+    controls = {}
+    for encode_body in (True, False):
+        root = tmp_path_factory.mktemp("head-wire-owner")
+        src = qwen4_source(root, 64, 256, **{body: weight, sibling: -weight})
+        plan = {sibling: CHOICE}
+        if encode_body:
+            plan[body] = CHOICE
+        with pytest.MonkeyPatch.context() as patch:
+            part = run_export(src, patch, plan, "--q256", "768", *PART_ARGV)
+        merge_control(part, src)
+        controls[encode_body] = src, part
+    return controls, weight
+
+
 @pytest.mark.parametrize(("target", "roles"), [
     pytest.param("lm_head", "original", id="head"),
     pytest.param(BODY.removesuffix(".weight"), "original", id="body"),
@@ -852,20 +868,11 @@ def test_partition_refuses_conflicting_dense_source_tensor(tmp_path, monkeypatch
     pytest.param("lm_head", {}, id="roles-object"),
     pytest.param("lm_head", None, id="roles-missing"),
 ])
-def test_partition_refuses_wire_under_another_runtime_owner(tmp_path, monkeypatch, merge, target, roles):
-    source = config(64, 256)
-    source["architectures"] = [QWEN4]
-    body = "model.language_model.layers.0.linear_attn.in_proj_ba"
-    weight = torch.ones(64, 256, dtype=torch.bfloat16)
-    sibling = body.replace("layers.0", "layers.1") + ".weight"
-    src = _write(tmp_path, {body + ".weight": weight, sibling: -weight, HEAD: weight.clone()}, source)
-    plan = {sibling: CHOICE}
-    if roles == "original":
-        plan[body + ".weight"] = CHOICE
-    out = run_export(src, monkeypatch, plan, "--q256", "768", "--partition", "0/1",
-                     "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
-    validate_serving_part(out, src, partition=(0, 1))
-    merge_serving_parts([out], tmp_path / "control", src)
+def test_partition_refuses_wire_under_another_runtime_owner(tmp_path, wire_owner_controls, target, roles):
+    controls, weight = wire_owner_controls
+    src, control = controls[roles == "original"]
+    out = copytree(control, tmp_path / "part")
+    body = WIRE_OWNER
 
     manifest_path = out / "tessera_serving_manifest.json"
     manifest = json.loads(manifest_path.read_text())
@@ -898,23 +905,14 @@ def test_partition_refuses_wire_under_another_runtime_owner(tmp_path, monkeypatc
     index["weight_map"] = dict.fromkeys(tensors, shard.name)
     index_path.write_text(json.dumps(index))
 
-    merged = tmp_path / "merged"
-    with pytest.raises(ValueError, match=error):
-        if merge:
-            merge_serving_parts([out], merged, src)
-        else:
-            validate_serving_part(out, src, partition=(0, 1))
-    assert not merged.exists()
+    assert_part_refused([out], src, tmp_path / "merged", error)
 
 
 @pytest.mark.parametrize("count", [1, 2], ids=["within-part", "across-parts"])
 def test_part_output_rejects_two_keys_for_one_runtime_parameter(tmp_path, monkeypatch, count):
-    source = config(64, 16)
-    source["architectures"] = [QWEN4]
     parameter = "layers.1.mlp.down_proj.bias"
-    src = _write(tmp_path, {HEAD: torch.ones(64, 16, dtype=torch.bfloat16),
-                            "model.language_model." + parameter: torch.zeros(64),
-                            "language_model.model." + parameter: torch.ones(64)}, source)
+    src = qwen4_source(tmp_path, 64, 16, **{"model.language_model." + parameter: torch.zeros(64),
+                                          "language_model.model." + parameter: torch.ones(64)})
     parts = [run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "0", "--partition", f"{rank}/{count}",
                         "--partition-runtime-image", "test/image@sha256:" + "a" * 64,
                         out=tmp_path / f"part{rank}") for rank in range(count)]
@@ -930,26 +928,35 @@ def test_part_output_rejects_two_keys_for_one_runtime_parameter(tmp_path, monkey
     assert not merged.exists()
 
 
+@pytest.fixture(scope="module")
+def omitted_head_controls(tmp_path_factory):
+    head = torch.ones(64, 32, dtype=torch.bfloat16)
+    root = tmp_path_factory.mktemp("selected-head-donor")
+    donor_src = qwen4_source(root, 64, 32, **{BODY: head[:32].clone()})
+    selected = head_part(donor_src, BF16_CHOICE)
+    merge_control(selected, donor_src)
+    controls = {}
+    for source_name in (HEAD, RUNTIME_HEAD):
+        root = tmp_path_factory.mktemp("omitted-head")
+        source = config(64, 32)
+        source["architectures"] = [QWEN4]
+        src = _write(root, {source_name: head, BODY: head[:32].clone()}, source)
+        with pytest.MonkeyPatch.context() as patch:
+            plain = run_export(src, patch, {}, "--layers", "0", *PART_ARGV)
+        merge_control(plain, src)
+        assert torch.equal(load_file(str(plain / "model.safetensors"))[source_name], head)
+        controls[source_name] = src, plain
+    return controls, selected
+
+
 @pytest.mark.parametrize(("source_name", "reason"), [
     (HEAD, "expected one emitted role, got 0"),
     (RUNTIME_HEAD, "the selected head is missing from the checkpoint"),
 ], ids=["omitted-wire", "plan-alias"])
-def test_validate_part_refuses_omitted_selected_head(tmp_path, monkeypatch, source_name, reason):
-    source = config(64, 32)
-    source["architectures"] = [QWEN4]
-    head = torch.ones(64, 32, dtype=torch.bfloat16)
-    src = _write(tmp_path, {source_name: head, BODY: head[:32].clone()}, source)
-    donor_dir = tmp_path / "donor"
-    donor_dir.mkdir()
-    donor_src = _write(donor_dir, {HEAD: head, BODY: head[:32].clone()}, source)
-    args = ("--layers", "0", "--partition", "0/1",
-            "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
-    plain = run_export(src, monkeypatch, {}, *args)
-    selected = run_export(donor_src, monkeypatch, {HEAD: BF16_CHOICE}, *args)
-    validate_serving_part(plain, src, partition=(0, 1))
-    validate_serving_part(selected, donor_src, partition=(0, 1))
-    assert torch.equal(load_file(str(plain / "model.safetensors"))[source_name], head)
-
+def test_validate_part_refuses_omitted_selected_head(tmp_path, omitted_head_controls, source_name, reason):
+    controls, selected = omitted_head_controls
+    src, control = controls[source_name]
+    plain = copytree(control, tmp_path / "part")
     path = plain / "tessera_serving_manifest.json"
     manifest = json.loads(path.read_text())
     donor = json.loads((selected / path.name).read_text())
@@ -958,8 +965,7 @@ def test_validate_part_refuses_omitted_selected_head(tmp_path, monkeypatch, sour
     manifest["export_partition"]["identity"]["options"] = donor["export_partition"]["identity"]["options"]
     path.write_text(json.dumps(manifest))
 
-    with pytest.raises(ValueError, match=rf"lm_head\.weight: {reason}$"):
-        validate_serving_part(plain, src, partition=(0, 1))
+    assert_part_refused([plain], src, tmp_path / "merged", rf"lm_head\.weight: {reason}$")
 
 
 def test_t16_head_exports_odd_width_and_reads_all_tp4_cuts(tmp_path, monkeypatch):
@@ -980,22 +986,12 @@ def test_t16_head_exports_odd_width_and_reads_all_tp4_cuts(tmp_path, monkeypatch
         assert require_compact_cut(wire, rows=(start, start + 16)) == ((start, start + 16), (0, 31))
 
 
-FUSED_VALUE_LANE = "tessera_routed_fused_value"
-LANE_PART_ARGS = ("--layers", "0", "--target-platform", "sm_121", "--partition", "0/1",
-                  "--partition-runtime-image", "test/image@sha256:" + "a" * 64)
-
-
 @pytest.fixture(scope="module")
 def fused_value_head_part(tmp_path_factory):
     root = tmp_path_factory.mktemp("fused-value-head")
-    source = config(64, 32)
-    source["architectures"] = [QWEN4]
-    src = _write(root, {HEAD: torch.ones(64, 32, dtype=torch.bfloat16)}, source)
-    with pytest.MonkeyPatch.context() as patch:
-        part = run_export(src, patch, {HEAD: BF16_CHOICE}, *LANE_PART_ARGS,
-                          "--require-lane", FUSED_VALUE_LANE)
-    validate_serving_part(part, src, partition=(0, 1))
-    merged = merge_serving_parts([part], root / "merged", src)
+    src = qwen4_source(root, 64, 32)
+    part = head_part(src, BF16_CHOICE, "--target-platform", "sm_121", "--require-lane", FUSED_VALUE_LANE)
+    merged = merge_control(part, src)
     assert merged["requires_lanes"] == [FUSED_VALUE_LANE]
     return src, part
 
