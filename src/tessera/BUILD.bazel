@@ -1047,6 +1047,40 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "metal_planes",
+    srcs = [
+        "metal_planes.py",
+    ],
+    deps = [
+        ":__init__",
+        ":compact_prep",
+        ":errors",
+        ":lane_planes",
+        ":manifest",
+        ":serving/__init__",
+        ":serving/contract",
+        ":serving/dispatch_spec",
+        ":table_plan",
+        ":unit_codec",
+        ":window_layout",
+        ":wire_recipes",
+    ],
+)
+
+ts_py_library(
+    name = "metal_reference",
+    srcs = [
+        "metal_reference.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":metal_planes",
+        ":window_layout",
+    ],
+)
+
+ts_py_library(
     name = "moe_activation",
     srcs = [
         "moe_activation.py",
