@@ -12,6 +12,8 @@ import json
 from functools import partial
 from types import SimpleNamespace
 
+import hashlib
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -127,21 +129,34 @@ def _native_runtime_bytes(family, units, experts, metadata, library):
         [tensor for _name, tensor in packed.native_owner().named_tensors()] + [inverse])
 
 
+def _served_row(unit):
+    """The bytes the routed lane serves for ``unit``: bf16 values or ``native[codes]``."""
+    row = unit.table if unit.family == "value" else unit.native[unit.codes_of_state.long()]
+    return row.contiguous().view(torch.uint8).numpy().tobytes()
+
+
 def _native_reference_bytes(units, experts, metadata, library):
+    """Per-unit planes and descriptors, and each held table once (tessera#2560)."""
     element_bytes = 1 if routed_fused.library_mma8(library) else 2
-    return (sum(_retained_unit_bytes(unit) + (1 << unit.window_bits) * element_bytes
-                + 4 * 8 + 4 * routed_fused.BDESC_INTS * (unit.cols // routed_fused.BK)
-                for unit in units.values()) + 4 * experts + 8 * len(metadata["expert_classes"]))
+    keys = {}
+    for (group, part, expert), unit in sorted(units.items()):
+        keys.setdefault((group, part), []).append(_served_row(unit))
+    held = sum(rows for p, (rows, owner) in enumerate(routed_fused.routed_table_plan(keys.values())) if owner == p)
+    return (sum(_retained_unit_bytes(unit) + 4 * 8 + 4 * routed_fused.BDESC_INTS * (unit.cols // routed_fused.BK)
+                for unit in units.values()) + held * (1 << WINDOW_BITS) * element_bytes
+            + 4 * experts + 8 * len(metadata["expert_classes"]))
 
 
-def _unit(family, rows, rates, bits=WINDOW_BITS):
+def _unit(family, rows, rates, bits=WINDOW_BITS, row=None):
+    """A zero-weight unit; ``row`` is its served table bytes (zeros by default)."""
     value = family == "value"
+    row = torch.zeros((1 << bits) * (2 if value else 1), dtype=torch.uint8) if row is None else row
     return kg.WindowGemvUnit(
         rep=pack_bitstream(torch.zeros((rows, len(rates)), dtype=torch.int64), rates),
-        table=torch.zeros(1 << bits, dtype=torch.bfloat16),
+        table=row.view(torch.bfloat16) if value else torch.zeros(1 << bits, dtype=torch.bfloat16),
         scale=torch.ones(rows, dtype=torch.float32), window_bits=bits, plan=kg.Plan(),
-        codes_of_state=None if value else torch.zeros(1 << bits, dtype=torch.uint8),
-        native=None if value else torch.zeros(256, dtype=torch.uint8),
+        codes_of_state=None if value else row.clone(),
+        native=None if value else torch.arange(256, dtype=torch.int32).to(torch.uint8),
         family=family, initial_state=torch.zeros(len(rates), dtype=torch.int32))
 
 
@@ -201,8 +216,9 @@ def _stack_layouts(rungs, *, tp_size=1, tp_rank=0):
         for projection in projections:
             for expert, rung in enumerate(rungs):
                 rates = bresenham_rate_schedule(root_from_q256(rung), columns, cap=8)
-                full = {"group": group, "projection": projection, "rows": rows, "cols": columns,
-                        "rates": rates, "window_bits": WINDOW_BITS}
+                full = {"group": group, "projection": projection, "expert": expert, "rows": rows,
+                        "cols": columns, "rates": rates, "window_bits": WINDOW_BITS,
+                        "table_sha256": hashlib.sha256(bytes(1 << WINDOW_BITS)).hexdigest()}
                 layouts.append(full)
                 units[group, projection, expert] = export.routed_unit_rank_cut(full, tp_size, tp_rank)
     matrices = {"w13": [[q, q] for q in rungs], "w2": [[q] for q in rungs]}
@@ -220,12 +236,12 @@ def test_different_expert_class_schedules_retain_all_native_storage(monkeypatch,
     priced = export.routed_stack_resident_bytes(
         family, 2, layouts, expert_classes=metadata["expert_classes"], native_library=library,
         tp_size=tp_size, tp_rank=0)
-    planes, tables = 0, 0
+    # Every unit serves one zero table: the stack holds it once.
+    planes, tables = 0, (1 << WINDOW_BITS) * element_bytes
     for cut in cuts.values():
         unit = _unit(FAMILY_OF[family], cut["rows"], cut["rates"])
         planes += _retained_unit_bytes(unit)
-        tables += ((1 << WINDOW_BITS) * element_bytes + 4 * 8
-                   + 4 * routed_fused.BDESC_INTS * (cut["cols"] // routed_fused.BK))
+        tables += 4 * 8 + 4 * routed_fused.BDESC_INTS * (cut["cols"] // routed_fused.BK)
     assert priced == (planes, tables + 4 * 2 + 8 * 2)
 
 
@@ -378,9 +394,10 @@ def _single_profile_stack_layouts(rates_w13, rates_w2) -> list:
     for group in MOE_GROUPS:
         for part in MOE_GROUP_PROJECTIONS[group]:
             rates = tuple(rates_w13 if group == "w13" else rates_w2)
-            for _expert in range(EXPERTS):
-                layouts.append({"group": group, "projection": part, "rows": INTER if group == "w13" else HIDDEN,
-                                "cols": len(rates), "rates": rates, "window_bits": WINDOW_BITS})
+            for expert in range(EXPERTS):
+                layouts.append({"group": group, "projection": part, "expert": expert,
+                                "rows": INTER if group == "w13" else HIDDEN, "cols": len(rates), "rates": rates,
+                                "window_bits": WINDOW_BITS, "table_sha256": "one table"})
     return layouts
 
 
@@ -394,7 +411,9 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         library = routed_fused.library_for(FAMILY_OF[family])
         priced = export.routed_stack_resident_bytes(
             family, EXPERTS, layouts, expert_classes=metadata["expert_classes"], native_library=library)
-        tables = sum(routed_fused_unit_bytes(WINDOW_BITS, layout["cols"], table_element_bytes=1 if routed_fused.library_mma8(library) else 2) for layout in layouts)
+        table = (1 << WINDOW_BITS) * (1 if routed_fused.library_mma8(library) else 2)
+        tables = sum(routed_fused_unit_bytes(WINDOW_BITS, layout["cols"], table_element_bytes=table >> WINDOW_BITS)
+                     for layout in layouts) - (len(layouts) - 1) * table
         assert priced[1] == tables + 4 * EXPERTS + 8 * len(metadata["expert_classes"])
     record = {"family": family, "stack": STACK, "expert_classes": metadata["expert_classes"],
               "groups": {"w13": {"rows_each": INTER, "columns": HIDDEN},
@@ -437,6 +456,15 @@ def exported(tmp_path_factory, request):
     return manifest, wires, tensors
 
 
+def _served_rows(wires: dict) -> dict:
+    """``(group, part, expert) -> `` the table bytes each wire serves, as the exporter keys them."""
+    from tessera.unit_codec import served_table_row
+
+    return {(group, part, expert): served_table_row(parse_compact_expert(
+                wires[f"{STACK}.{expert}.{part}.wire"], device="cpu")[0].metadata)
+            for group in MOE_GROUPS for part in MOE_GROUP_PROJECTIONS[group] for expert in range(EXPERTS)}
+
+
 def _layouts(wires: dict) -> dict:
     """``(group, part, expert) -> (rows, cols, rates, window_bits)`` off the wires themselves."""
     layouts = {}
@@ -456,8 +484,8 @@ def test_routed_stack_bytes_are_the_native_owner_allocation(exported, anchor, mo
     manifest, wires, _tensors = exported
     record = manifest["modules"][STACK]
     assert record["family"] == "TESSERA_FP8"
-    layouts = _layouts(wires)
-    units = {key: _unit("e4m3", rows, rates, bits) for key, (rows, _c, rates, bits) in layouts.items()}
+    layouts, served = _layouts(wires), _served_rows(wires)
+    units = {key: _unit("e4m3", rows, rates, bits, served[key]) for key, (rows, _c, rates, bits) in layouts.items()}
     metadata = {key: record[key] for key in ("expert_ids", "expert_classes")}
     library = record["native_library"]
     monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "f16" if library == "e4m3" else "e4m3")
@@ -490,15 +518,15 @@ def test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum(exported, a
     duplicate = sum(vocab_parallel_rows(tensor.shape[0], FIT_TP) * tensor.shape[1] * tensor.element_size()
                     for tensor in (embed, head))
     assert duplicate > 0
-    layouts = _layouts(wires)
+    layouts, served = _layouts(wires), _served_rows(wires)
     for rank, row in enumerate(block["ranks"]):
         units = {}
-        for (group, part, expert), (rows, cols, rates, bits) in layouts.items():
-            if group == "w13":
-                units[group, part, expert] = _unit("e4m3", rows // FIT_TP, rates, bits)
+        for key, (rows, cols, rates, bits) in layouts.items():
+            if key[0] == "w13":
+                units[key] = _unit("e4m3", rows // FIT_TP, rates, bits, served[key])
             else:
                 local = cols // FIT_TP
-                units[group, part, expert] = _unit("e4m3", rows, rates[rank * local:(rank + 1) * local], bits)
+                units[key] = _unit("e4m3", rows, rates[rank * local:(rank + 1) * local], bits, served[key])
         assert fused_routed_unit_shape_refusal(
             "e4m3", "down", rows=HIDDEN, cols=INTER // FIT_TP,
             rates=(RATE_4,) * (INTER // FIT_TP), window_bits=WINDOW_BITS) is None

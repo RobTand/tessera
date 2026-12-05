@@ -48,7 +48,7 @@ from .manifest import (
 )
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind
 from .shard_geometry import require_compact_cut
-from .unit_codec import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata
+from .unit_codec import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata, served_table_row
 from .window_geometry import require_window_geometry
 from .window_layout import (
     DENSE_WINDOW_RATE_MAX, TILE_ROWS, WINDOW_GEMM_RATE_MAX, require_window_rates, window_column_runs,
@@ -767,7 +767,7 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
     if (c1 - c0) % half:
         raise GrammarError(f"{c1 - c0} columns is not a whole number of {half}-wide scale groups")
     device = torch.device(device)
-    codes = _window_codes(metadata).to(device=device, dtype=torch.uint8).contiguous()
+    codes = served_table_row(metadata).to(device=device)
     rep = _repack_window_compact(metadata, (r0, r1), (c0, c1), device, scratch)
     state = _window_cut_state(metadata, r0, c0, c1, device, scratch).to(torch.int32)
     plane = _compact_scale_nibbles(metadata, r0=r0, r1=r1, c0=c0, c1=c1,

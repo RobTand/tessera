@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -87,3 +88,105 @@ def test_kernel_layout_holds_one_table_when_gate_and_up_share_it(tmp_path, libra
             assert by_key[mode, sw, bm, paired, 0] - need == (0 if mode == 2 else table)
     assert {by_key[0, 8, rf.BM, 0, 0] - by_key[0, 8, rf.BM, 0, 1]} == {
         {"value": 32768, "e4m3": 32768, "e4m3mma": 16384, "e2m1": 16384}[library]}
+
+
+# ----------------------------------------------------------------------------- one table, held once
+
+def test_table_plan_holds_equal_rows_once_and_keeps_every_difference():
+    from tessera.errors import GrammarError
+
+    routed_table_plan = rf.routed_table_plan
+    same = ("t",) * 4
+    assert routed_table_plan([same, same, same]) == ((1, 0), (1, 0), (1, 0))
+    assert routed_table_plan([same, ("u",) * 4, same]) == ((1, 0), (1, 1), (1, 0))
+    one_off = ("t", "t", "u", "t")
+    assert routed_table_plan([one_off, same, one_off]) == ((4, 0), (1, 1), (4, 0))
+    assert routed_table_plan([same, one_off, ("t", "u", "t", "t")]) == ((1, 0), (4, 1), (4, 2))
+    with pytest.raises(GrammarError, match="one key per expert"):
+        routed_table_plan([same, ()])
+
+
+def _flip(packed, role, expert, family):
+    """Change one table entry of ``expert`` in ``role``: the bf16 sign bit
+    (+0 becomes -0, which a float compare calls equal) or one code byte."""
+    bundle = getattr(packed, role)
+    if family == "value":
+        bundle.table_all.view(torch.int16)[expert, 7] ^= -32768
+    else:
+        bundle.codes_all[expert, 7] ^= 1
+
+
+@pytest.mark.parametrize("family,choice,element_bytes", [("value", None, 2), ("e4m3", "f16", 2),
+                                                          ("e4m3", "e4m3", 1)])
+@pytest.mark.parametrize("flip,shapes,owners", [
+    (None, (1, 1, 1), (0, 0, 0)),
+    (("down", 2), (1, 1, 4), (0, 0, 2)),
+    (("up", 0), (1, 4, 1), (0, 1, 0)),
+    (("gate", 3), (4, 1, 1), (0, 1, 1)),
+])
+def test_composed_tables_are_held_once_and_fall_back_per_expert(monkeypatch, family, choice, element_bytes,
+                                                                  flip, shapes, owners):
+    """Equal tables are one ``[1, 2^L]`` tensor that gate, up and down share;
+    one changed entry in one expert keeps that projection's ``[E, 2^L]``
+    table and its own storage.  The owner's resident bytes charge each held
+    table once."""
+    from routed_window_classes_support import allow_cpu, descriptors, projection
+    from tessera.native_window_moe import PackedWindowMoeBundles
+
+    allow_cpu(monkeypatch)
+    if choice is not None:
+        monkeypatch.setenv(rf.ENV_E4M3_MMA, choice)
+    packed = PackedWindowMoeBundles(*[projection(family=family) for _ in range(3)], family=family,
+                                    expert_classes=descriptors())
+    if flip is not None:
+        _flip(packed, *flip, family)
+    adapter = packed.adapter()
+    held = (adapter.table_gate, adapter.table_up, adapter.table_down)
+    assert tuple(int(t.shape[0]) for t in held) == shapes
+    assert all(t.element_size() == element_bytes and t.shape[1] == rf.TABLE_ENTRIES for t in held)
+    assert all(held[i] is held[owner] for i, owner in enumerate(owners))
+    for i, table in enumerate(held):
+        if owners[i] == i:
+            assert table.untyped_storage().nbytes() == table.numel() * element_bytes
+        want = rf.compose_table(getattr(packed, ("gate", "up", "down")[i]), adapter.library)
+        assert torch.equal(table.view(torch.uint8), want[: table.shape[0]].view(torch.uint8))
+    for cls in adapter.classes:
+        for role, table in zip(("gate", "up", "down"), held):
+            view = getattr(cls, f"table_{role}")
+            assert view.untyped_storage().data_ptr() == table.untyped_storage().data_ptr()
+            assert int(view.shape[0]) == (1 if table.shape[0] == 1 else cls.end - cls.start)
+    tables = sum(t.numel() * element_bytes for i, t in enumerate(held) if owners[i] == i)
+    owner = packed.native_owner()
+    from tessera.serving.residency import resident_storage_bytes
+    assert resident_storage_bytes(owner.named_tensors()) == resident_storage_bytes(
+        (n, t) for n, t in owner.named_tensors() if "table" not in n.split(".")[-1]) + tables
+
+
+def _layouts(keys):
+    return [{"group": "w2" if p == "down_proj" else "w13", "projection": p, "expert": e, "rows": 128,
+             "cols": 128, "rates": (4,) * 128, "window_bits": 14, "table_sha256": key}
+            for p, row in zip(("gate_proj", "up_proj", "down_proj"), keys) for e, key in enumerate(row)]
+
+
+@pytest.mark.parametrize("element_bytes", [1, 2])
+def test_lut_stack_price_charges_each_held_table_once(element_bytes):
+    from tessera.resident_pricing import lut_stack_resident_bytes
+
+    def price(keys):
+        return sum(lut_stack_resident_bytes("TESSERA_FP8", 4, _layouts(keys), class_count=1, tile_rows=512,
+                                            table_element_bytes=element_bytes, table_plan=rf.routed_table_plan))
+
+    table = element_bytes << 14
+    same = ("t",) * 4
+    shared = price([same] * 3)
+    assert price([same, same, ("t", "t", "u", "t")]) - shared == 4 * table
+    assert price([same, ("u",) * 4, same]) - shared == table
+    assert price([tuple("abcd"), tuple("efgh"), tuple("ijkl")]) - shared == 11 * table
+    with pytest.raises(ValueError, match="table_sha256"):
+        lut_stack_resident_bytes("TESSERA_FP8", 4, [{k: v for k, v in part.items() if k != "table_sha256"}
+                                                    for part in _layouts([same] * 3)],
+                                 class_count=1, tile_rows=512, table_element_bytes=element_bytes,
+                                 table_plan=rf.routed_table_plan)
+    with pytest.raises(ValueError, match="every expert"):
+        lut_stack_resident_bytes("TESSERA_FP8", 4, _layouts([same] * 3)[1:], class_count=1, tile_rows=512,
+                                 table_element_bytes=element_bytes, table_plan=rf.routed_table_plan)

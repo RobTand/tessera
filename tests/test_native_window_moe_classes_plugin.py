@@ -388,6 +388,8 @@ def test_routed_fp8_t2_serving(monkeypatch):
     import resource
     from collections import Counter
     from tessera import regdirect_binding, regdirect_op, two_term_fp8_cuda
+    from tessera.compact_prep import parse_compact_expert
+    from tessera.unit_codec import served_table_sha256
     from tessera.resident_pricing import lut_stack_resident_bytes
     from tessera.window_geometry import TILE_ROWS
     from tessera.metadata import FP8_T2
@@ -414,8 +416,10 @@ def test_routed_fp8_t2_serving(monkeypatch):
     for storage in range(EXPERTS):
         for group, index, shard, name, rows, cols in ROLES:
             rate = scheme["groups"][group]["q256"][storage][index] // 256
+            (wire,) = parse_compact_expert(wires[storage, shard], device="cpu")
             layouts.append(dict(expert=storage, group=group, projection=name, rates=(rate,) * cols,
-                                rows=rows, cols=cols, window_bits=14))
+                                rows=rows, cols=cols, window_bits=14,
+                                table_sha256=served_table_sha256(wire.metadata)))
     def bind(two_terms):
         params, kernel = regdirect_binding.build_layer(
             definition.gate, definition.up, definition.down, definition.expert_classes,
@@ -443,7 +447,8 @@ def test_routed_fp8_t2_serving(monkeypatch):
     assert sum(regdirect_stack_resident_bytes(EXPERTS, layouts)) == live
     legacy_bytes = resident_storage_bytes(legacy.resident_tensors(legacy_layer))
     assert sum(lut_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts, class_count=len(scheme["expert_classes"]),
-                                        tile_rows=TILE_ROWS, table_element_bytes=1)) == legacy_bytes
+                                        tile_rows=TILE_ROWS, table_element_bytes=1,
+                                        table_plan=rf.routed_table_plan)) == legacy_bytes
     print(f"resident bytes: fragment T1={fragment_t1_bytes}, fragment T2={live}, LUT T1={legacy_bytes}")
     gu, down, gs, ds, resources, key = bind(True)
     starts = [c["start"] for c in definition.expert_classes]

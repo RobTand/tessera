@@ -755,6 +755,41 @@ def compose_table(bundle, library: str) -> torch.Tensor:
     return compose_table8(bundle) if library_mma8(library) else compose_table16(bundle)
 
 
+def routed_table_plan(keys) -> "tuple[tuple[int, int], ...]":
+    """The physical tables of one routed stack (tessera#2560).
+
+    ``keys[p][e]`` is an equality key of the table that projection ``p`` of
+    expert ``e`` reads: equal keys are equal bytes.  A projection whose experts
+    all carry one key holds one row; any other holds one row per expert.  A
+    projection whose held rows equal an earlier projection's reads that
+    projection's table.  Return ``(rows, owner)`` per projection, ``owner``
+    being the index of the projection whose table it reads.  The runtime holds
+    its tables by this plan (:func:`shared_tables`) and the exporter prices
+    them by it (``resident_pricing.lut_stack_resident_bytes``).
+    """
+    held = [row[:1] if len(set(row)) == 1 else row for row in map(tuple, keys)]
+    if not held or not all(held):
+        raise GrammarError("a routed table plan needs one key per expert of every projection")
+    return tuple((len(rows), held.index(rows)) for rows in held)
+
+
+def shared_tables(tables) -> "tuple[torch.Tensor, ...]":
+    """Hold each composed ``[E, 2^L]`` table once (tessera#2560).
+
+    The rows are compared bit for bit on the device (integer views, so +0 and
+    -0 differ) and held by :func:`routed_table_plan`, the rule the
+    exporter prices: a projection whose experts read one row keeps a ``[1,
+    2^L]`` copy, and a projection whose table equals an earlier one's returns
+    that same tensor, which the kernel reads as one shared-memory table.
+    """
+    experts = int(tables[0].shape[0])
+    _, inverse = torch.unique(torch.cat(tables), dim=0, return_inverse=True)
+    held = []
+    for table, (rows, owner) in zip(tables, routed_table_plan(inverse.view(len(tables), experts).tolist())):
+        held.append(held[owner] if owner < len(held) else table if rows == experts else table[:1].clone())
+    return tuple(held)
+
+
 def words_by_expert(bundle) -> torch.Tensor:
     """``words_all`` as the kernel reads it: int32 ``[E, W]``, one row per expert.
 
@@ -1291,7 +1326,7 @@ class FusedRoutedWindowMoE:
             views.append((desc, g, u, d))
         # Build at load. There is no compact substitute or late-forward build.
         module = _ext(library)
-        tables = tuple(compose_table(b, library) for b in (gate, up, down))
+        tables = shared_tables([compose_table(b, library) for b in (gate, up, down)])
         classes = []
         for desc, g, u, d in views:
             start, end = desc["start"], desc["end"]
@@ -1300,7 +1335,7 @@ class FusedRoutedWindowMoE:
             rd, bd, twd, swd = projection_tables(d)
             if twg != twu or not torch.equal(rg, ru):
                 raise GrammarError(f"class [{start}, {end}) gate/up schedules or tile strides disagree")
-            tg, tu, td = (table[start:end] for table in tables)
+            tg, tu, td = (table if table.shape[0] == 1 else table[start:end] for table in tables)
             classes.append(_WindowClass(start, end, _native_view(g, tg), _native_view(u, tu),
                 _native_view(d, td), tg, tu, td, words_by_expert(g), words_by_expert(u),
                 words_by_expert(d), rg, ru, rd, bg, bu, bd, twg, twd, max(swg, swu), swd))

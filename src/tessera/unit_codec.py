@@ -15,6 +15,7 @@ from .alphabet import (
     alphabet_size,
     build_forest,
     grid_digest,
+    require_hardware_byte_grid,
 )
 from .grammar import (
     RELEASE_BITS,
@@ -31,7 +32,7 @@ from .grammar import (
 from .container import ParsedArtifact, parse, serialize
 from .decode import reconstruct_unit
 from .diagonals import Diagonals, require_invertible_diagonals, rotation_block_for
-from ._encode_tables import EncodedUnit
+from ._encode_tables import EncodedUnit, grid_vector_table
 from .errors import GrammarError
 from .layout import TerminalSpec, build_plane_region, build_planes, build_terminal
 from .manifest import (
@@ -1080,6 +1081,28 @@ def _shard_state_checked(manifest, chunks, device, code):
     """The INITIAL_STATE plane unpacked, its width checked against the body."""
     _require_state_width(manifest, code)
     return _shard_state(manifest, chunks, device)
+
+
+def served_table_row(metadata: "ParsedMetadata") -> torch.Tensor:
+    """The ``2^L`` table row a native routed lane serves for this window unit,
+    on CPU, as integers: the code bytes on the E2M1 pair grid, the E4M3 bytes
+    ``native[codes]`` on a hardware byte grid, the bf16 values (as int16) on
+    the BF16 grid (``bf16_route.window_table_values``' gather).  The runtime
+    holds equal rows once (``routed_fused.shared_tables``);
+    :func:`served_table_sha256` is the key the exporter prices that sharing by
+    (tessera#2560)."""
+    grid = metadata.grid
+    codes = _window_table(metadata.chunks, grid, int(metadata.manifest.window_bits)).long()
+    if grid.name.startswith("E2M1"):
+        return codes.to(torch.uint8).contiguous()
+    if grid.name == "BF16":
+        return grid_vector_table(grid)[codes].reshape(-1).to(torch.bfloat16).view(torch.int16).contiguous()
+    require_hardware_byte_grid(grid, purpose="the routed table")
+    return torch.tensor(grid.native, dtype=torch.uint8)[codes].contiguous()
+
+
+def served_table_sha256(metadata: "ParsedMetadata") -> str:
+    return hashlib.sha256(served_table_row(metadata).view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
 def _window_table(chunks, grid: PayloadGrid, window_bits: int) -> torch.Tensor:

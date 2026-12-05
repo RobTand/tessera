@@ -530,6 +530,7 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
     assert record["expert_ids"] == declared["expert_ids"]
     assert record["expert_classes"] == declared["expert_classes"]
     validate_explicit_plan(plan, manifest["modules"], qconfig["config_groups"], source_tensors=set(tensors))
+    served = set()
     with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
         for role in record["roles"]:
             original, storage, projection = role["expert"], role["storage_expert"], role["role"]
@@ -546,6 +547,8 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
 
             (wire,) = parse_compact_expert(blob, device="cpu")
             meta = wire.metadata
+            from tessera.unit_codec import served_table_sha256
+            served.add(served_table_sha256(meta))
             layout = {"group": role["group"], "projection": projection, "rows": meta.rows,
                       "cols": meta.columns, "rates": tuple(meta.rates)}
             for rank in range(2):
@@ -560,6 +563,10 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
             wrong = dict(declaration, q256=896, role_q256=[896])
             with pytest.raises(ValueError):
                 parse_tessera_expert_blob(blob, wrong, "wrong storage rung")
+    # Every expert and projection serves one WINDOW table, at both rungs of the
+    # mixed stack: the runtime holds it once and the manifest prices it once
+    # (tessera#2560; test_export_routed_resident_pricing ties the price to the owner).
+    assert len(served) == 1
 
 
 def test_served_window_matrix_covers_both_structures_and_all_pure_classes():

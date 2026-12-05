@@ -1798,6 +1798,7 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:structure",
         "//src/tessera:unit_artifact",
+        "//src/tessera:unit_codec",
         "//src/tessera:wire_recipes",
         ":_tied_vocab",
         ":export_moe_write_support",
@@ -7762,6 +7763,7 @@ ts_py_library(
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
+        "//src/tessera:unit_codec",
         "//src/tessera:window_gemm_grouped",
         "//src/tessera:window_geometry",
         ":export_moe_write_support",
@@ -16507,6 +16509,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
         "//src/tessera:two_term_fp8_cuda",
+        "//src/tessera:unit_codec",
         "//src/tessera:window_gemm_grouped",
         "//src/tessera:window_geometry",
         ":_routed_classes_plugin_fixture",
@@ -22197,8 +22200,14 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:native_window_moe",
+        "//src/tessera:resident_pricing",
         "//src/tessera:routed_fused",
         "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/residency",
+        ":routed_window_classes_support",
     ],
 )
 

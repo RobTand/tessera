@@ -370,22 +370,55 @@ ROUTED_FUSED_BLOCK_COLS = 32
 ROUTED_FUSED_BDESC_INTS = 12
 
 
-def lut_launch_bytes(window_bits, cols, table_element_bytes, backend):
+def _lut_descriptor_bytes(cols) -> int:
+    """The run pair and block descriptors of one projection."""
     cols = int(cols)
     if cols <= 0 or cols % ROUTED_FUSED_BLOCK_COLS:
         raise ValueError(f"the fused routed lane reads whole {ROUTED_FUSED_BLOCK_COLS}-column "
                          f"blocks; {cols} columns are not")
-    return (routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes, backend=backend)
-            + 4 * ROUTED_FUSED_RUN_PAIR_INTS
-            + 4 * ROUTED_FUSED_BDESC_INTS * (cols // ROUTED_FUSED_BLOCK_COLS))
+    return 4 * ROUTED_FUSED_RUN_PAIR_INTS + 4 * ROUTED_FUSED_BDESC_INTS * (cols // ROUTED_FUSED_BLOCK_COLS)
 
 
-def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows, table_element_bytes, backend="cuda"):
-    """Price the rank-local projections, inverse expert map and class counters."""
+def lut_launch_bytes(window_bits, cols, table_element_bytes, backend):
+    return (_lut_descriptor_bytes(cols)
+            + routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes, backend=backend))
+
+
+def _stack_table_keys(layouts, experts: int) -> list[tuple]:
+    """``keys[p][e]`` from rank-local layouts: ``table_sha256`` per (projection, expert)."""
+    keys: dict = {}
+    for part in layouts:
+        try:
+            projection, expert, key = part["projection"], _exact_int(part["expert"], "expert"), part["table_sha256"]
+        except KeyError as exc:
+            raise ValueError(f"a routed LUT layout needs its projection, expert and table_sha256 ({exc})") from None
+        if not 0 <= expert < experts or keys.setdefault(projection, {}).setdefault(expert, key) != key:
+            raise ValueError(f"{projection} expert {expert}: outside 0..{experts - 1} or priced twice")
+    if any(len(row) != experts for row in keys.values()):
+        raise ValueError("a routed LUT stack needs a table key for every expert of every projection")
+    return [tuple(row[e] for e in range(experts)) for row in keys.values()]
+
+
+def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows, table_element_bytes, table_plan,
+                             backend="cuda"):
+    """Price the rank-local projections, their held tables, inverse expert map and class counters.
+
+    ``table_plan`` is the runtime's rule (``routed_fused.routed_table_plan``,
+    passed down so this module stays a leaf) applied to each layout's
+    ``table_sha256``: a table every expert of a projection shares is one row,
+    and projections with equal tables share one allocation (tessera#2560).
+    """
     require_resident_pricing_backend(backend)
-    units = tables = 0
+    layouts = list(layouts)
+    experts = _exact_int(experts, "experts")
+    units = launch = 0
     for part in layouts:
         units += routed_window_unit_resident_bytes(family, part["rows"], part["cols"], part["rates"],
                                                    window_bits=part["window_bits"], tile_rows=tile_rows, backend=backend)
-        tables += lut_launch_bytes(part["window_bits"], part["cols"], table_element_bytes, backend)
-    return units, (tables + 4 * experts + 8 * class_count if units else 0)
+        launch += _lut_descriptor_bytes(part["cols"])
+    if not units:
+        return 0, 0
+    table = routed_fused_table_bytes(NATIVE_WINDOW_BITS, element_bytes=table_element_bytes, backend=backend)
+    held = sum(rows for p, (rows, owner) in enumerate(table_plan(_stack_table_keys(layouts, experts)))
+               if owner == p)
+    return units, held * table + launch + 4 * experts + 8 * class_count

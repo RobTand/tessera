@@ -199,6 +199,7 @@ from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
     share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
+from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, unique_json_pairs  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
@@ -1726,12 +1727,13 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     if native_library is None:
         raise ValueError("native WINDOW residency requires its selected library")
     from tessera.resident_pricing import lut_stack_resident_bytes
-    from tessera.routed_fused import library_mma8
+    from tessera.routed_fused import library_mma8, routed_table_plan
     from tessera.window_geometry import TILE_ROWS
 
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
     return lut_stack_resident_bytes(family, experts, cuts, class_count=len(classes), tile_rows=TILE_ROWS,
-                                    table_element_bytes=1 if library_mma8(native_library) else 2, backend=backend)
+                                    table_element_bytes=1 if library_mma8(native_library) else 2,
+                                    table_plan=routed_table_plan, backend=backend)
 
 
 def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
@@ -4000,7 +4002,8 @@ def _main(resources):
                             "rows": int(unit_manifest.geometry.rows),
                             "cols": int(unit_manifest.geometry.columns),
                             "rates": tuple(int(r) for r in unit_manifest.rates),
-                            "window_bits": int(unit_manifest.window_bits)}
+                            "window_bits": int(unit_manifest.window_bits),
+                            "table_sha256": served_table_sha256(parse_unit_metadata(exported.blob))}
                         if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
                                 raise SystemExit(

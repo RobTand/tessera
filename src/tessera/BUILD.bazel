@@ -574,6 +574,7 @@ ts_py_library(
         ":source_profiles",
         ":stock",
         ":unit_artifact",
+        ":unit_codec",
         ":window_geometry",
     ],
 )
