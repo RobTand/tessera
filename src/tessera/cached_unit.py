@@ -27,7 +27,9 @@ from .alphabet import grid_for_name
 from .container import ParsedArtifact, parse
 from .encoder_identity import encoder_fixture_id, resumable
 from .activation_source import ActivationSource
-from .hessian_capture import HESSIAN_IDENTITY, REFERENCE_OWNER_TYPES
+from .hessian_capture import (
+    HESSIAN_IDENTITY, REFERENCE_OWNER_TYPES, ReferenceHessianCollection,
+)
 from .linear_encoding import DEFAULT_CODE, DEFAULT_GROUP, DEFAULT_HALF
 from .wire_recipes import WireRecipe, served_recipe
 from .grammar import bresenham_rate_schedule
@@ -274,9 +276,10 @@ class CachedUnitIdentity:
     ``digested``
         the producer reads H from ``activation.hessians`` and takes its
         identity, the path every cached export took before this class.
-        On a reference document that is one whole canonical ``.pt`` read
-        per unit (``ReferenceHessians.verified_identity``), for bytes the
-        cached path never otherwise touches.
+        On a reference document with no historical producer, that is one
+        whole canonical ``.pt`` read per unit
+        (``ReferenceHessians.verified_identity``), for bytes the cached
+        path never otherwise touches.
     ``committed``
         the sealed commitment the reference document holds for the unit,
         served by ``ReferenceHessians.commitment``.  Exact by construction:
@@ -309,7 +312,6 @@ class CachedUnitIdentity:
         if activation is None:
             self.established = None
         else:
-            from .hessian_capture import REFERENCE_OWNER_TYPES, ReferenceHessianCollection
             reference = isinstance(activation.hessians, REFERENCE_OWNER_TYPES)
             self.established = mode if reference else "digested"
             if reference:
@@ -362,7 +364,6 @@ class CachedUnitIdentity:
         served = reference = None
         if self._reference is not None:
             reference = dict(self._reference, capture_sha256=self.activation.capture_sha256())
-            from .hessian_capture import ReferenceHessianCollection
             if isinstance(self.activation.hessians, ReferenceHessianCollection):
                 reference["consumption"] = self.activation.hessians.receipt()
         if self.established == "committed":

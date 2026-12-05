@@ -5315,13 +5315,14 @@ The cached-input identity holds one verified unit (2026-12-05, tessera#2576).
 PrismaQuant's `wire-shard` loop asks `export_serving.cached_input_identity` for
 one unit at each of its 12 to 16 formats. Before this change, each call read the
 unit's canonical `.pt` (file SHA-256, `torch.load`, clone, `tensor_identity`)
-and then digested the returned H again in `encoding_input_identity`. Now
-`encoding_input_identity` gets a reference owner's H identity from
-`ReferenceHessians.verified_identity(name)`; a `ReferenceHessianCollection`
-sends the call to the child that owns the unit. On an unbound owner, the first
-call for a unit reads and verifies it through `__getitem__` and returns the
-document's commitment, which that read proved equal to the `tensor_identity`
-of the bytes. The owner then holds the unit's name, not a tensor. A later call
+and then digested the returned H again in `encoding_input_identity`. Now, with
+no historical producer (`producer=None`), `encoding_input_identity` gets a
+reference owner's H identity from `ReferenceHessians.verified_identity(name)`;
+a `ReferenceHessianCollection` sends the call to the child that owns the unit.
+On an unbound owner, the first call for a unit reads and verifies it through
+`__getitem__` and returns the document's commitment, which that read proved
+equal to the `tensor_identity` of the bytes. The owner then holds the unit's
+name, not a tensor (and clears it under lock on `bind_resident()` or any miss). A later call
 for the same unit runs `require_current()`, so a closed owner or a replaced
 metadata file is refused, and returns the commitment with no read and no
 digest. The shape refusal in `encoding_input_identity` runs on every call. A
