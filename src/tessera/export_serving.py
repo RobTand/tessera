@@ -211,6 +211,9 @@ from tessera.serving_parts import (  # noqa: E402
 from tessera.serving_plan import (  # noqa: E402
     SERVING_PLAN_SCHEMA, family_for, module_scheme_key, validate_serving_plan)
 
+WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
+STOCK_TWIN_MANIFEST_NAME = "tessera_stock_twin_manifest.json"
+
 
 def save_serving_shard(payload: dict, destination: Path) -> None:
     """Publish complete, host-readable main/twin bytes in one rename (#366)."""
@@ -3697,6 +3700,9 @@ def _main(resources):
         verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
     else:
         for folder in (args.out,) if twin is None else (args.out, twin):
+            opposite = folder / (STOCK_TWIN_MANIFEST_NAME if folder == args.out else WIRE_MANIFEST_NAME)
+            if opposite.exists() or opposite.is_symlink():
+                raise SystemExit(f"{opposite} belongs to the opposite export role; use a fresh output directory")
             # A single shard can replace its own file by atomic rename.
             replaceable = set(shards) if not sharded_source and not args.partition else set()
             index = folder / "model.safetensors.index.json"
@@ -4551,7 +4557,7 @@ def _main(resources):
         for width in encode_batch_observed:
             widths[width] = widths.get(width, 0) + 1
         manifest["encode_batch_observed"] = dict(sorted(widths.items()))
-    write_serving_manifest(args.out / "tessera_serving_manifest.json", manifest)
+    write_serving_manifest(args.out / WIRE_MANIFEST_NAME, manifest)
 
     if twin is not None:
         twin_groups = {}
@@ -4588,7 +4594,7 @@ def _main(resources):
             (twin / "model.safetensors.index.json").write_text(
                 json.dumps({"metadata": {"total_size": twin_size}, "weight_map": twin_weight_map}, indent=2))
         twin_resident = sum(r["resident_bytes"] for r in twin_records.values())
-        write_serving_manifest(twin / "tessera_stock_twin_manifest.json", {
+        write_serving_manifest(twin / STOCK_TWIN_MANIFEST_NAME, {
             "source": str(source_argument), "git": tessera_commit, "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "wire_checkpoint": str(args.out), "arm": manifest["arm"] + " (stock twin of the same wires)",
             "vllm_fp4_predicate": twin_fp4_predicate,

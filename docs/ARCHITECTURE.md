@@ -570,8 +570,8 @@ An already fused QKVZ or BA parameter keeps its checkpoint name and carries no c
 The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
-It refuses an existing index or a shard outside the single-file replacement case.
-An unindexed single-shard export can replace its one matching shard by atomic rename.
+It refuses a manifest for the opposite export role, an existing index, or a shard outside the single-file replacement case.
+An unindexed single-shard export can replace its matching shard by atomic rename.
 Local routed methods require one expert-ID row per token, including empty batches.
 Each row has `experts_per_token` IDs and one weight per ID.
 They zero padded inputs, IDs, and weights before the native expert lookup.

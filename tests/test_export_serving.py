@@ -901,8 +901,18 @@ def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender)
         assert not (dest / ".tessera-export.lock").exists()
     for dest in (wire, twin):
         assert (dest / "model.safetensors").is_file()
-    # Both writers released their claims. The next export can replace the single shard.
+    # The next export can replace a single shard in a directory of the same role.
     monkeypatch.setattr(export, "save_serving_shard", save_shard)
-    monkeypatch.setattr(sys, "argv", ["export", str(src), str(other), "--stock-twin", str(wire), *options])
     export.main()
-    assert (other / "model.safetensors").is_file()
+    prior = {folder / name: (folder / name).read_bytes() for folder, manifest in (
+        (wire, "tessera_serving_manifest.json"), (twin, "tessera_stock_twin_manifest.json"))
+        for name in ("model.safetensors", "config.json", manifest)}
+    reuse = ([str(twin), "--stock-twin", str(other)] if contender == "wire"
+             else [str(other), "--stock-twin", str(wire)])
+    monkeypatch.setattr(sys, "argv", ["export", str(src), *reuse, *options])
+    with pytest.raises(SystemExit, match="opposite export role"):
+        export.main()
+    assert all(path.read_bytes() == content for path, content in prior.items())
+    assert not (other / "model.safetensors").exists()
+    assert not (other / "config.json").exists()
+    assert all(not (dest / ".tessera-export.lock").exists() for dest in (wire, twin, other))
