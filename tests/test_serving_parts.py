@@ -548,7 +548,7 @@ def _moe_plan_parts(tmp_path, encoded=None, count=2, input_scales=False):
         (path / "tessera_part_config.json").write_text(json.dumps({"architectures": ["Example"],
             "quantization_config": {"quant_method": "tessera", "format": "mixed-precision",
                                     "config_groups": groups, "ignore": ignore}}))
-        manifest = {"modules": modules, "totals": {"passthrough_bytes": 0 if modules else 6},
+        manifest = {"modules": modules, "requires_lanes": [], "totals": {"passthrough_bytes": 0 if modules else 6},
                     "routed_moe": {"quantized_stacks": list(modules), "modules": ignore,
                         "packed_source_tensors": 0, "unpacked_source_tensors": 3,
                         "quantized_source_tensors": 3 if modules else 0,

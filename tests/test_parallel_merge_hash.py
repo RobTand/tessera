@@ -47,7 +47,7 @@ def _fixture(tmp_path):
         (path / "tessera_part_config.json").write_text(json.dumps(config))
         identity = {"source": parts.source_part_identity(source, {inventory[n] for n in owned}),
                     **shared}
-        manifest = {"source": str(source), "git": "abc", "modules": {},
+        manifest = {"source": str(source), "git": "abc", "modules": {}, "requires_lanes": [],
                     "totals": {"passthrough_bytes": 2 * len(owned)},
                     "routed_moe": {"quantized_stacks": [], "modules": [],
                                    "packed_source_tensors": 0, "unpacked_source_tensors": 0,
