@@ -87,14 +87,21 @@ def _wire(w):
     return e, p, g
 
 
-def route(expert_ids, routing_weights, experts):
+def route(expert_ids, routing_weights, experts, expert_inverse=None):
     """Sort routes and choose tile widths from the eager peak or the capture shape."""
     from .routed_class_dispatch import rdna_route
 
     experts = _integer(experts, "experts")
     if experts < 1:
         raise GrammarError("route requires positive experts")
-    return rdna_route(expert_ids, routing_weights, experts, (16, 32, 64), _extension)
+    return rdna_route(expert_ids, routing_weights, experts, (16, 32, 64), _extension, expert_inverse=expert_inverse)
+
+
+def topk_route(router_logits, **options):
+    """Pick each token's top_k experts and sort the routes; see rdna_topk_route for options."""
+    from .routed_class_dispatch import rdna_topk_route
+
+    return rdna_topk_route(router_logits, (16, 32, 64), load=_extension, **options)
 
 
 def dump(wire):

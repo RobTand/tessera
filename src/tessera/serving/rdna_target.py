@@ -22,6 +22,7 @@ from . import backend as _backend
 
 __all__ = [
     "LANE_RDNA_REGDIRECT",
+    "canonical_device",
     "is_rdna_device",
     "rdna_launch_pair",
     "rdna_unit_refusal",
@@ -33,10 +34,17 @@ __all__ = [
 _RDNA_FAMILIES = ("value", "e4m3", "e2m1")
 
 
+def canonical_device(device) -> torch.device:
+    dev = torch.device("cuda" if device is None else device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
 def _probe_rdna_arch(device) -> str | None:
     if device is None:
         return None
-    dev = torch.device(device)
+    dev = canonical_device(device)
     if dev.type != "cuda" or not getattr(torch.version, "hip", None):
         return None
     try:
@@ -54,7 +62,7 @@ def require_rdna_device(device, context: str = "RDNA dispatch") -> str:
     """Require a ROCm device on a supported RDNA architecture, ignoring overrides."""
     if device is None:
         raise ValueError(f"{context}: RDNA register-direct requires a ROCm device, got None")
-    dev = torch.device(device)
+    dev = canonical_device(device)
     if dev.type != "cuda" or not getattr(torch.version, "hip", None):
         raise ValueError(
             f"{context}: RDNA register-direct requires a ROCm device, got {dev} (HIP={torch.version.hip!r})"

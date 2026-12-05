@@ -206,14 +206,21 @@ def _extension(x):
         x, ("rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_regdirect_common.cuh"), ("-ffp-contract=off",))
 
 
-def route(expert_ids, routing_weights, experts):
+def route(expert_ids, routing_weights, experts, expert_inverse=None):
     """Sort routes once and choose tile widths from the largest live expert."""
     from .routed_class_dispatch import rdna_route
 
     experts = _count(experts, "experts")
     if experts < 1:
         raise GrammarError("RDNA experts must be positive")
-    return rdna_route(expert_ids, routing_weights, experts, (8, 16, 32, 64), _extension)
+    return rdna_route(expert_ids, routing_weights, experts, (8, 16, 32, 64), _extension, expert_inverse=expert_inverse)
+
+
+def topk_route(router_logits, **options):
+    """Pick each token's top_k experts and sort the routes; see rdna_topk_route for options."""
+    from .routed_class_dispatch import rdna_topk_route
+
+    return rdna_topk_route(router_logits, (8, 16, 32, 64), load=_extension, **options)
 
 
 def _weights(wire, tables):
