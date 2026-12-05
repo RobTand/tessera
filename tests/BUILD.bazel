@@ -29896,6 +29896,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:e4m3_operands",
         "//src/tessera:embedding_export",
         "//src/tessera:export_serving",
         "//src/tessera:fused",
@@ -29917,6 +29918,7 @@ ts_py_library(
         "//tools:tessera_served_kl",
         ":_tied_vocab",
         ":serving_dispatch_support",
+        ":window_nvfp4_serving_support",
     ],
 )
 

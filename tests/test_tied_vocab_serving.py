@@ -15,6 +15,21 @@ from tessera.serving import lane
 from tessera.unit_artifact import read_unit_artifact
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _register_cuda_fp4_op():
+    """Register vLLM's scaled_fp4_quant before module-scoped runtime_modules stubs vllm."""
+    from tessera.e4m3_operands import E2M1_MMA_PLATFORMS
+    from tessera.serving.backend import probed_platform_token
+    from tessera.serving.rdna_target import is_rdna_device
+    from window_nvfp4_serving_support import _register_runtime_fp4_op
+
+    vllm_stubbed = "vllm" in sys.modules and getattr(sys.modules["vllm"], "__file__", None) is None
+    if (torch.cuda.is_available() and not is_rdna_device("cuda:0")
+            and probed_platform_token(0, torch) in E2M1_MMA_PLATFORMS):
+        _register_runtime_fp4_op()
+    return vllm_stubbed
+
+
 def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_scale=1.0):
     """Export a source tied vocabulary for TP2 at ``platform``; return the source and output directories."""
     src, out = tmp_path / "source", tmp_path / "out"
@@ -567,3 +582,8 @@ def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path
     (out / "tessera_serving_manifest.json").write_text(json.dumps(bad_manifest))
     with pytest.raises(ValueError, match="platform token"):
         swap_vocab(out, src / "model.safetensors", tmp_path / "swapped_bad", CHOICES[1], device="cpu")
+
+
+def test_cuda_fp4_registration_runs_before_vllm_stubs(_register_cuda_fp4_op, runtime_modules):
+    assert _register_cuda_fp4_op is False
+    assert "vllm" in sys.modules and getattr(sys.modules["vllm"], "__file__", None) is None
