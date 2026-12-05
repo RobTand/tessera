@@ -571,6 +571,7 @@ The routed fused, routed register-direct, and window GEMV extensions use the C++
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
 It refuses a manifest for the opposite export role, an existing index, or a shard outside the single-file replacement case.
+The exporter writes each destination's role manifest and skips both role manifests when it copies auxiliary files.
 An unindexed single-shard export can replace its matching shard by atomic rename.
 Local routed methods require one expert-ID row per token, including empty batches.
 Each row has `experts_per_token` IDs and one weight per ID.

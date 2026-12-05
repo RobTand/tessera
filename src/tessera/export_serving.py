@@ -4347,7 +4347,7 @@ def _main(resources):
                  if source_snapshot is not None else
                  checkpoint_files(args.src, *aux_patterns))
     for aux in auxiliary:
-        if aux.name in ("config.json", "model.safetensors.index.json"):
+        if aux.name in ("config.json", "model.safetensors.index.json", WIRE_MANIFEST_NAME, STOCK_TWIN_MANIFEST_NAME):
             continue
         copied = args.out / aux.name
         shutil.copy2(aux, copied)

@@ -916,3 +916,28 @@ def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender)
     assert not (other / "model.safetensors").exists()
     assert not (other / "config.json").exists()
     assert all(not (dest / ".tessera-export.lock").exists() for dest in (wire, twin, other))
+
+
+@pytest.mark.parametrize("role", ["wire", "stock-twin"])
+def test_export_does_not_inherit_source_role_manifest(tmp_path, monkeypatch, role):
+    tensor = "model.language_model.layers.0.mlp.down_proj.weight"
+    src = _write(tmp_path, {tensor: _checkpoint(experts=0)[tensor]})
+    _declare_fixture_geometry(monkeypatch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+    wire, twin = tmp_path / "wire", tmp_path / "twin"
+    destination, own, opposite = (
+        (wire, export.WIRE_MANIFEST_NAME, export.STOCK_TWIN_MANIFEST_NAME) if role == "wire" else
+        (twin, export.STOCK_TWIN_MANIFEST_NAME, export.WIRE_MANIFEST_NAME))
+    (src / opposite).write_text('{"prior_export": true}')
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(wire), "--stock-twin", str(twin),
+                                      "--grid", "E4M3", "--q256", "1024", "--device", "cpu",
+                                      "--passthrough-unrouted"])
+    export.main()
+    assert (destination / own).is_file()
+    copied = (destination / opposite).exists()
+    retry_error = None
+    try:
+        export.main()
+    except SystemExit as error:
+        retry_error = str(error)
+    assert (copied, retry_error) == (False, None)
