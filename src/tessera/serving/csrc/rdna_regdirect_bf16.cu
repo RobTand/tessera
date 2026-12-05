@@ -281,7 +281,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                         }
                     }
                 };
-                if constexpr (R == 4 && !Dump) {
+                if constexpr (!Dump) {
                     auto current = load(s);
                     for (int step = s + 1; step < stop; ++step) {
                         auto next = load(step);
