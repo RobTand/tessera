@@ -38,6 +38,23 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_metal_fixtures",
+    srcs = [
+        "_metal_fixtures.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:decode",
+        "//src/tessera:export",
+        "//src/tessera:fused_frame",
+        "//src/tessera:manifest",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/contract",
+    ],
+)
+
+ts_py_library(
     name = "_nvfp4_nan_probes",
     srcs = [
         "_nvfp4_nan_probes.py",
@@ -2860,6 +2877,7 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_jit_output_check.py",
+        "_metal_fixtures.py",
         "_nvfp4_nan_probes.py",
         "_nvfp4_stock.py",
         "_rdna_gate_up_sweep.py",
@@ -3204,6 +3222,8 @@ ts_py_library(
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
+        "test_metal_planes.py",
+        "test_metal_reference.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
         "test_mla_build_reuse.py",
@@ -11775,6 +11795,8 @@ ts_py_library(
         "//src/tessera:lut_fused.py",
         "//src/tessera:manifest.py",
         "//src/tessera:metadata.py",
+        "//src/tessera:metal_planes.py",
+        "//src/tessera:metal_reference.py",
         "//src/tessera:moe_activation.py",
         "//src/tessera:moe_execution.py",
         "//src/tessera:moe_layout.py",
@@ -11908,6 +11930,7 @@ ts_py_library(
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
         "_jit_output_check.py",
+        "_metal_fixtures.py",
         "_nvfp4_nan_probes.py",
         "_nvfp4_stock.py",
         "_rdna_gate_up_sweep.py",
@@ -12251,6 +12274,8 @@ ts_py_library(
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
+        "test_metal_planes.py",
+        "test_metal_reference.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
         "test_mla_build_reuse.py",
@@ -14861,6 +14886,91 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_planes",
+    path = "tests/test_metal_planes.py",
+    library = ":test_metal_planes_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_planes.bytes",
+    path = "tests/test_metal_planes.py",
+    library = ":test_metal_planes_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_planes_lib",
+    srcs = [
+        "test_metal_planes.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:diagonals",
+        "//src/tessera:errors",
+        "//src/tessera:fused_frame",
+        "//src/tessera:kernel_wire",
+        "//src/tessera:metal_planes",
+        "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/contract",
+        "//src/tessera:unit_codec",
+        ":_metal_fixtures",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_reference",
+    path = "tests/test_metal_reference.py",
+    library = ":test_metal_reference_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_reference.bytes",
+    path = "tests/test_metal_reference.py",
+    library = ":test_metal_reference_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_reference_lib",
+    srcs = [
+        "test_metal_reference.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:metal_planes",
+        "//src/tessera:metal_reference",
+        ":_metal_fixtures",
     ],
 )
 
