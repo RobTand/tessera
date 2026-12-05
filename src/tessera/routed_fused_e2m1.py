@@ -477,7 +477,7 @@ class FusedRoutedE2M1MoE:
                 raise GrammarError("expert_ids must be contiguous")
             expert_ids, routing_weights = expert_ids.resolve_neg(), routing_weights.resolve_neg()
         return _routing_tables(expert_ids, routing_weights, self.experts, self.device,
-                               (BM_T2 if self.two_term_act else BM,))
+                               (BM_T2 if self.two_term_act else BM,), _ext)
 
     def _quantized(self, x: torch.Tensor, gs: torch.Tensor):
         from .kernel_a4 import a4_quantize_activation

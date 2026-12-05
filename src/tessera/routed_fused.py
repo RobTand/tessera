@@ -4,7 +4,9 @@ The routed adapter uses one class dispatcher. Every class aliases its exact
 word storage and uses the CUDA body for its declared schedule. Two fixed side
 streams run the class projections. Events fork and join both streams inside
 one opaque native operation. Each replay computes routing prefixes on the
-device and copies each class start into its own projection counter.
+device and copies each class start into its own projection counter. The
+routing tables come from one native launch, ``route_worklist``, which also
+zeroes the uniform launch's two claim counters (``_Routing.claim``).
 
 The adapter retains the existing activation quantizer, SwiGLU arithmetic,
 sorted-route activation boundary, flat down writes and fixed-order token sum.
@@ -130,17 +132,16 @@ PAIRED_K32_BUILD = _paired_k32_choice == "1"
 del _paired_k32_choice
 
 #: ``TESSERA_DENSE_MODULE_LAUNCH=1`` launches an E4M3 module's roles together
-#: (:func:`dense_forward_roles`: one launch, a K split reduced in the kernel)
-#: and prices every dense K split with :func:`dense_k_split_makespan`.  Unset
-#: or ``0`` -- the default -- keeps one launch per role and
-#: :func:`dense_k_split_bandwidth` on both families, the dense identity as it
-#: ran before tessera#778, until that PR's decode measurement clears the
-#: other.  The two models pick different splits at decode (M <= 192 on the
-#: GLM-5.3 MLP shapes) and a different split is a different K order, so the two
-#: settings give different bits there; at a split they share, the module
-#: launch is bitwise the per-role one.  Read per call by
-#: :func:`dense_k_split` and the module op, so a captured forward records it
-#: with its shapes.
+#: (:func:`dense_forward_roles`: one launch, a K split reduced in the kernel).
+#: Unset or ``0`` -- the default -- keeps one launch per role, the dense
+#: identity as it ran before tessera#778, until that PR's decode measurement
+#: clears the other.  The setting picks the launch shape only; the shape picks
+#: the split model (:func:`dense_k_split`), so the value family's launches do
+#: not move with it.  At decode the two shapes' models pick different splits
+#: (M <= 192 on the GLM-5.3 MLP shapes) and a different split is a different K
+#: order, so the two settings give different bits there; at a split they
+#: share, the module launch is bitwise the per-role one.  Read per call by the
+#: module op, so a captured forward records it with its shapes.
 ENV_DENSE_MODULE = "TESSERA_DENSE_MODULE_LAUNCH"
 #: The three JIT module names.  Literals: the contract's native-extension
 #: scanner reads the ``load(name=...)`` sites statically.
@@ -1179,7 +1180,6 @@ class _UniformWindowKernel:
     gate: _UniformProjection
     up: _UniformProjection
     down: _UniformProjection
-    counters: tuple
     empty: torch.Tensor
     tile_words_gate_up: int
     tile_words_down: int
@@ -1190,7 +1190,7 @@ class _UniformWindowKernel:
     def routing(self, expert_ids, routing_weights, modes=(0, 2)):
         widths = tuple(dict.fromkeys(superblock_rows(self.library, mode, expert_ids.shape[0]) for mode in modes))
         return _routing_tables(expert_ids, routing_weights, self.down.bundle.experts,
-                               self.down.bundle.device, widths)
+                               self.down.bundle.device, widths, lambda: self.module)
 
     def prepare_input(self, x, a_scale, rows, family, device):
         return quantized_routed_input(x, a_scale, rows, family, device)
@@ -1199,12 +1199,10 @@ class _UniformWindowKernel:
         if mode == 2:
             p0 = p1 = self.down
             tile_words, slot_words = self.tile_words_down, self.slot_words_down
-            seed = self.counters[1]
         else:
             p0, p1 = self.gate, self.up
             tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
-            seed = self.counters[0]
-        counter = seed.clone()
+        counter = routing.claim(1 if mode == 2 else 0)
         bm = superblock_rows(self.library, mode, routing.tokens)
         device = x.device.index if x.device.index is not None else torch.cuda.current_device()
         b0, b1 = p0.bundle, p1.bundle
@@ -1324,7 +1322,7 @@ class FusedRoutedWindowMoE:
                 getattr(c, "table_" + role), getattr(c, "runs_" + role), getattr(c, "bdesc_" + role))
                 for role in ("gate", "up", "down"))
             uniform = _UniformWindowKernel(library, module, *projections,
-                (counters[0, :1], counters[0, 1:2]), torch.empty(0, dtype=torch.float32, device=down.device),
+                torch.empty(0, dtype=torch.float32, device=down.device),
                 c.tile_words_gate_up, c.tile_words_down, c.slot_words_gate_up, c.slot_words_down,
                 down.word_layout != "legacy")
         else:
@@ -1379,7 +1377,8 @@ class FusedRoutedWindowMoE:
         tokens = expert_ids.shape[0] if expert_ids.ndim else 0
         widths = declared_route_widths(self.dispatch_resources.kernel, tokens,
                                        self.class_issue_order, self.operands, modes)
-        return _routing_tables(expert_ids, routing_weights, self.experts, self.device, widths)
+        return _routing_tables(expert_ids, routing_weights, self.experts, self.device, widths,
+                               functools.partial(_ext, self.library))
 
     def _launch(self, mode, x, a_scale, routing, *, a_row_mode, mul_weight, limit, out):
         if self.uniform is not None:
@@ -1684,20 +1683,23 @@ def dense_fixup_split_max(cols: int) -> int:
     return max(1, (int(cols) // BK) // (STAGES + 1))
 
 
-def dense_k_split(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
+def dense_k_split(m: int, rows: int, cols: int, sms: int, *, fixup: bool, tile_words: "int | None" = None,
                   blocks: "int | None" = None, two_term: bool = False) -> int:
-    """The K split a dense launch runs at ``m`` rows: :func:`dense_k_split_makespan`
-    under ``TESSERA_DENSE_MODULE_LAUNCH=1``, :func:`dense_k_split_bandwidth`
-    otherwise (:data:`ENV_DENSE_MODULE`).  Every launch asks this name, so a
-    test or bench that forces a split replaces it here."""
-    model = dense_k_split_makespan if dense_module_launch_enabled() else dense_k_split_bandwidth
+    """The K split a dense launch runs at ``m`` rows.  The launch shape owns
+    the model, because each model's range is its own launch's legality bound:
+    a launch that reduces the split in the kernel (``fixup``) takes
+    :func:`dense_k_split_makespan`, inside :func:`dense_fixup_split_max`; a
+    launch reduced by the reduce kernel takes :func:`dense_k_split_bandwidth`,
+    inside :func:`dense_split_max`.  Every launch asks this name, so a test or
+    bench that forces a split replaces it here."""
+    model = dense_k_split_makespan if fixup else dense_k_split_bandwidth
     return model(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term)
 
 
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
                             blocks: "int | None" = None, two_term: bool = False) -> int:
     """How many ways to split K for one launch at ``m`` rows: the bandwidth
-    model, the default (:data:`ENV_DENSE_MODULE`).
+    model, the model of a launch whose split the reduce kernel sums.
 
     An item is 64 rows of ``x`` by 128 rows of a role, so ``items0 =
     ceil(m / 64) * blocks`` with ``blocks = ceil(rows / 128)`` for one role
@@ -1718,10 +1720,8 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
     The upper end is the launch's legality bound (:func:`dense_split_max`,
     tessera#805), not a tuning choice: the library refuses a larger split.
 
-    This is the model and the range the default launch takes with
-    ``TESSERA_DENSE_MODULE_LAUNCH`` unset, unchanged by tessera#778.  The
-    in-kernel fixup keeps the tighter :func:`dense_fixup_split_max` range, so
-    a launch that reduces in the kernel is capped there by its caller.
+    This is the model and the range of the per-role launch, unchanged by
+    tessera#778.
     """
     if m <= 0:
         return 1
@@ -1742,7 +1742,7 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
 def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
                            blocks: "int | None" = None, two_term: bool = False) -> int:
     """How many ways to split K for one launch at ``m`` rows: the makespan
-    model, under ``TESSERA_DENSE_MODULE_LAUNCH=1`` (:data:`ENV_DENSE_MODULE`).
+    model, the model of a launch that reduces its split in the kernel.
 
     An item is 64 rows of ``x`` by 128 rows of a role, so ``items0 =
     ceil(m / 64) * blocks``, with ``blocks = ceil(rows / 128)`` for one role
@@ -1806,7 +1806,7 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
         return
     index = x.device.index if x.device.index is not None else torch.cuda.current_device()
     sms = _sm_count(index)
-    s = dense_k_split(m, role.rows, role.cols, sms, tile_words=role.tile_words)
+    s = dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words)
     if s > 1 and out.stride(0) % 4 != 0:
         # The split path's reduce stores four bf16 (uint2) per thread at
         # 4-aligned columns; a row stride that is only even would misalign
@@ -1892,12 +1892,8 @@ def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, 
         group = roles[g0:g0 + group_size]
         rows = sum(r.rows for r in group)
         blocks = sum(-(-r.rows // BN) for r in group)
-        s = dense_k_split(m, rows, first.cols, sms, tile_words=first.tile_words, blocks=blocks, two_term=two_term)
-        if fixup:
-            # The in-kernel fixup's range (the library refuses past it).  The
-            # makespan model never leaves it; the bandwidth model can, for a
-            # caller that takes this launch under the default setting.
-            s = min(s, dense_fixup_split_max(first.cols))
+        s = dense_k_split(m, rows, first.cols, sms, fixup=fixup, tile_words=first.tile_words,
+                          blocks=blocks, two_term=two_term)
         if not fixup and len(group) > 1:
             raise ValueError("a split reduced after the launch takes one role per call")
         if s > 1 and not fixup and out.stride(0) % 4 != 0:

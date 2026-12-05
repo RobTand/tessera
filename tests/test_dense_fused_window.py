@@ -30,6 +30,7 @@ as a Flux GPU job inside the pinned serving image (Flux GPU path rendered, not q
 """
 
 import dataclasses
+import types
 import sys
 from pathlib import Path
 
@@ -106,10 +107,10 @@ def _inputs(family, m, cols, seed):
 
 
 def _split(role, m):
-    """The K split the kernel runs at ``m`` rows (``dense_k_split``: the model
-    ``TESSERA_DENSE_MODULE_LAUNCH`` selects, the bandwidth model by default)."""
+    """The K split the one-role launch runs at ``m`` rows (``dense_k_split``:
+    the reduce launch's bandwidth model)."""
     sms = rf._sm_count(torch.cuda.current_device())
-    return rf.dense_k_split(m, role.rows, role.cols, sms, tile_words=role.tile_words)
+    return rf.dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words)
 
 
 def _fused(role, xq, a, out=None, counter=None):
@@ -147,23 +148,22 @@ def test_dense_forward_matches_the_definition_and_the_triton_lane(family, m):
 
 @cuda
 @pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
-@pytest.mark.parametrize("module_launch", ["0", "1"])
-def test_the_k_split_model_picks_both_regimes_and_both_are_exact(family, module_launch, monkeypatch):
+def test_the_k_split_model_picks_both_regimes_and_both_are_exact(family):
     """``dense_k_split`` splits K when the items leave SMs idle (decode) and
-    runs one pass once they fill whole waves (prefill); parity holds in both,
-    at the first one-pass M this device reaches rather than a fixed M, under
-    either model (``TESSERA_DENSE_MODULE_LAUNCH``): the bandwidth model's range
-    runs to ``dense_split_max`` (tessera#805), the makespan model's to ``dense_fixup_split_max``."""
-    monkeypatch.setenv(rf.ENV_DENSE_MODULE, module_launch)
+    runs one pass once they fill whole waves (prefill), at the first one-pass
+    M this device reaches rather than a fixed M, under either launch shape's
+    model: the reduce launch's bandwidth model runs to ``dense_split_max``
+    (tessera#805), the fixup launch's makespan model to
+    ``dense_fixup_split_max``.  The one-role launch is exact in both regimes."""
     sms = rf._sm_count(torch.cuda.current_device())
     n_blocks = ROWS // rf.BN
-    split = rf.dense_k_split(1, ROWS, COLS, sms)
-    most = rf.dense_fixup_split_max(COLS) if module_launch == "1" else rf.dense_split_max(COLS)
-    assert 1 < split <= most, (split, sms, module_launch)
     one_pass_m = rf.BM * -(-sms // n_blocks)
     assert -(-one_pass_m // rf.BM) * n_blocks >= sms
-    assert rf.dense_k_split(one_pass_m, ROWS, COLS, sms) == 1
-    assert rf.dense_k_split(0, ROWS, COLS, sms) == 1
+    for fixup, most in ((False, rf.dense_split_max(COLS)), (True, rf.dense_fixup_split_max(COLS))):
+        split = rf.dense_k_split(1, ROWS, COLS, sms, fixup=fixup)
+        assert 1 < split <= most, (split, sms, fixup)
+        assert rf.dense_k_split(one_pass_m, ROWS, COLS, sms, fixup=fixup) == 1
+        assert rf.dense_k_split(0, ROWS, COLS, sms, fixup=fixup) == 1
     expert, bundle = _role(family)
     role = rf.prepare_dense_role(bundle)
     for m in (1, one_pass_m):
@@ -305,7 +305,7 @@ def test_dense_forward_on_the_glm_role_shapes(role_name, rows, cols, row_cut, fa
     THE BOUND (derived from the dtypes; nothing fitted).  The kernel sums K
     exact fp32 products (bf16 x bf16 and e4m3 x e4m3 both are) -- as S fp32
     partials summed in a fixed order when it splits K, S =
-    ``routed_fused.dense_k_split(m, rows, cols, sms)`` -- charging one fp32
+    ``routed_fused.dense_k_split(m, rows, cols, sms, fixup=False)`` -- charging one fp32
     ulp per accumulation step so a truncating tensor-core adder is covered;
     Each family then applies its row scale in FP32.
     E4M3 also applies the activation scale before the row scale.
@@ -339,7 +339,7 @@ def test_dense_forward_on_the_glm_role_shapes(role_name, rows, cols, row_cut, fa
     w64 = _fp64_weight(expert, family)
     failures = []
     for m in GLM_M_CASES:
-        s = rf.dense_k_split(m, rows, cols, sms)
+        s = rf.dense_k_split(m, rows, cols, sms, fixup=False)
         _x, xq, a = _inputs(family, m, cols, 1300 + m)
         a64 = xq.double() * a.double()[:, None] if family == "e4m3" else xq.double()
         r, bound = _glm_bound(family, a64, w64, cols, s)
@@ -595,25 +595,27 @@ def test_the_opt_out_is_read_before_any_role_fact(monkeypatch):
     assert rf.fused_dense_window_enabled() is True
 
 
-def test_the_default_k_split_is_the_bandwidth_model(monkeypatch):
-    """Pure arithmetic: by default (``TESSERA_DENSE_MODULE_LAUNCH`` unset or
-    ``0``) ``dense_k_split`` is the bandwidth model the dense identity ran
-    before tessera#778 -- one pass once every SM has an item; otherwise the
-    integer minimiser of ``wire * sms / min(S * items0, sms) + 2 S M N 4``
-    over ``1 .. min(K / 64, ceil(sms / items0))``, restated here (the
+def test_the_reduce_launch_k_split_is_the_bandwidth_model():
+    """Pure arithmetic: for a launch whose split the reduce kernel sums,
+    ``dense_k_split`` is the bandwidth model the dense identity ran before
+    tessera#778 -- one pass once every SM has an item; otherwise the integer
+    minimiser of ``wire * sms / min(S * items0, sms) + 2 S M N 4`` over ``1
+    .. min(K / 64, ceil(sms / items0))``, restated here (the
     ``dense_split_max`` cut of tessera#805)."""
-    monkeypatch.delenv(rf.ENV_DENSE_MODULE, raising=False)
     sms = 48
 
-    def restated(m, rows, cols, words=None, blocks=None):
-        items0 = -(-m // rf.BM) * (-(-rows // rf.BN) if blocks is None else blocks)
+    def split(*args, **kw):
+        return rf.dense_k_split(*args, fixup=False, **kw)
+
+    def restated(m, rows, cols, words=None):
+        items0 = -(-m // rf.BM) * -(-rows // rf.BN)
         if m <= 0 or items0 >= sms:
             return 1
         wire = rows * cols // 2 if words is None else rows * words * 4 // 512
         return min(range(1, min(cols // rf.BK // 2, -(-sms // items0)) + 1),
                    key=lambda s: (wire * sms / min(s * items0, sms) + 2.0 * s * m * rows * 4, s))
 
-    for model in (rf.dense_k_split, rf.dense_k_split_bandwidth):
+    for model in (split, rf.dense_k_split_bandwidth):
         assert model(0, 256, 4096, sms) == 1
         assert model(8192, 256, 4096, sms) == 1
         assert model(1, 6144, 4096, sms) == 1          # 48 blocks: every SM busy
@@ -623,50 +625,71 @@ def test_the_default_k_split_is_the_bandwidth_model(monkeypatch):
               (128, 128), (6144, 4096), (1024, 4096), (4096, 1024), (32, 4096), (64, 4096), (4096, 128))
     for rows, cols in shapes:
         for m in (*range(1, 257), 512, 2048, 2049, 8192):
-            got = rf.dense_k_split(m, rows, cols, sms)
+            got = split(m, rows, cols, sms)
             assert got == rf.dense_k_split_bandwidth(m, rows, cols, sms) == restated(m, rows, cols), (m, rows, cols)
             assert 1 <= got <= rf.dense_split_max(cols)
             # the wire is the role's own words per tile: rate 4 restates the default
-            assert rf.dense_k_split(m, rows, cols, sms, tile_words=64 * cols) == got
-    # The default model is cut at dense_split_max (tessera#805), not at the
-    # in-kernel fixup's tighter dense_fixup_split_max.
-    assert rf.dense_k_split(1, 32, 4096, sms) == restated(1, 32, 4096) <= rf.dense_split_max(4096)
-    assert rf.dense_k_split(1, 4096, 128, sms) == restated(1, 4096, 128) <= rf.dense_split_max(128)
-    assert rf.dense_k_split(1, 256, 4096, sms) > 1
-    light = rf.dense_k_split(32, 256, 4096, sms, tile_words=16 * 4096)
-    heavy = rf.dense_k_split(32, 256, 4096, sms, tile_words=128 * 4096)
-    assert light < rf.dense_k_split(32, 256, 4096, sms) < heavy, (light, heavy)
-    assert rf.dense_k_split(1, 2048, 4096, sms) <= rf.dense_k_split(1, 256, 4096, sms)
-    # Several roles priced as one item list (``blocks=``), for a caller of
-    # ``dense_forward_roles`` under the default setting.
-    kda_rows, kda_blocks = 3 * 4096 + 32 + 64 + 64, 3 * 32 + 3
-    for m in (1, 4, 16, 64, 512):
-        got = rf.dense_k_split(m, kda_rows, 4096, sms, blocks=kda_blocks)
-        assert got == restated(m, kda_rows, 4096, blocks=kda_blocks), (m, got)
+            assert split(m, rows, cols, sms, tile_words=64 * cols) == got
+    # The reduce launch's model is cut at dense_split_max (tessera#805), not
+    # at the in-kernel fixup's tighter dense_fixup_split_max.
+    assert split(1, 32, 4096, sms) == restated(1, 32, 4096) <= rf.dense_split_max(4096)
+    assert split(1, 4096, 128, sms) == restated(1, 4096, 128) <= rf.dense_split_max(128)
+    assert split(1, 256, 4096, sms) > 1
+    light = split(32, 256, 4096, sms, tile_words=16 * 4096)
+    heavy = split(32, 256, 4096, sms, tile_words=128 * 4096)
+    assert light < split(32, 256, 4096, sms) < heavy, (light, heavy)
+    assert split(1, 2048, 4096, sms) <= split(1, 256, 4096, sms)
 
 
-def test_the_module_launch_setting_selects_the_model_and_is_read_per_call(monkeypatch):
-    """``TESSERA_DENSE_MODULE_LAUNCH``: unset and ``0`` are the bandwidth
-    model, ``1`` the makespan model, read on every call; any other value is
-    refused by name."""
-    sms = 48
-    cases = [(m, rows, cols) for m in (1, 2, 6, 31, 64, 128, 192, 512)
-             for rows, cols in ((4096, 6144), (1024, 4096), (4096, 1024), (4096, 4096))]
-    assert any(rf.dense_k_split_bandwidth(*c, sms) != rf.dense_k_split_makespan(*c, sms) for c in cases)
-    for value, model in ((None, rf.dense_k_split_bandwidth), ("0", rf.dense_k_split_bandwidth),
-                         ("1", rf.dense_k_split_makespan)):
-        if value is None:
-            monkeypatch.delenv(rf.ENV_DENSE_MODULE, raising=False)
-        else:
-            monkeypatch.setenv(rf.ENV_DENSE_MODULE, value)
-        assert rf.dense_module_launch_enabled() is (value == "1")
-        for m, rows, cols in cases:
-            assert rf.dense_k_split(m, rows, cols, sms) == model(m, rows, cols, sms), (value, m, rows, cols)
-    for bad in ("2", "yes", "true", ""):
+@pytest.mark.parametrize("module_launch", ["0", "1"])
+def test_the_launch_shape_selects_the_split_model_and_the_setting_only_the_e4m3_shape(module_launch,
+                                                                                       monkeypatch):
+    """A one-role launch of either family (the reduce kernel sums its split)
+    takes the bandwidth model and a module launch (the fixup sums it) the
+    makespan model, whatever ``TESSERA_DENSE_MODULE_LAUNCH`` says, so the
+    setting moves the E4M3 launch shape and nothing on the value family.  The
+    real entries launch into a recording library at a 4096-row decode shape,
+    where the two models pick 2 and 3.  The setting is refused unless 0 or 1."""
+    monkeypatch.setenv(rf.ENV_DENSE_MODULE, module_launch)
+    n, launched = 4096, []
+    monkeypatch.setattr(rf, "_ext", lambda library: types.SimpleNamespace(
+        dense_forward=lambda *a: launched.append(a[13]), dense_forward_roles_t2=lambda *a: launched.append(a[12])))
+    monkeypatch.setattr(rf, "_sm_count", lambda index: 48)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    value, e4m3 = (rf.FusedDenseWindowRole(
+        family=f, rows=n, cols=n, words=None, table16=torch.zeros(1, dtype=t), init=None, has_init=None,
+        wscale=None, runs=None, bdesc=None, tile_words=64 * n, slot_words=8)
+        for f, t in (("value", torch.int16), ("e4m3", torch.uint8)))
+    out, counter, codes, scales = torch.empty(1, n), torch.zeros(1), torch.zeros(2, 1, n), torch.ones(2, 1)
+    rf.dense_forward(value, torch.zeros(1, n), None, out, counter)
+    rf.dense_forward_t2(e4m3, codes, scales, out, counter)
+    rf.dense_forward_roles_t2([e4m3], codes, scales, out)
+    assert launched == [2, 2, 3] == [rf.dense_k_split_bandwidth(1, n, n, 48),
+                                     rf.dense_k_split_bandwidth(1, n, n, 48, two_term=True),
+                                     rf.dense_k_split_makespan(1, n, n, 48, two_term=True)]
+    assert rf.dense_module_launch_enabled() is (module_launch == "1")
+    for bad in ("2", "yes", ""):
         monkeypatch.setenv(rf.ENV_DENSE_MODULE, bad)
         with pytest.raises(GrammarError, match="TESSERA_DENSE_MODULE_LAUNCH"):
-            rf.dense_k_split(1, 4096, 4096, sms)
+            rf.dense_module_launch_enabled()
 
+
+@pytest.mark.parametrize("bad", ["2", "yes", ""])
+def test_dense_op_refuses_bad_module_launch_on_value_family(bad, monkeypatch):
+    """Value-family dense launches must still fail closed on a malformed TESSERA_DENSE_MODULE_LAUNCH."""
+    from tessera.serving import native_window
+
+    monkeypatch.setenv(rf.ENV_DENSE_MODULE, bad)
+    called = []
+    monkeypatch.setattr(rf, "dense_forward", lambda *a, **kw: called.append(a))
+    empty = torch.empty(0)
+    with pytest.raises(GrammarError, match="TESSERA_DENSE_MODULE_LAUNCH"):
+        native_window._run_dense(
+            torch.zeros(1, 128, dtype=torch.bfloat16), None,
+            [empty], [torch.zeros(1, dtype=torch.int16)], [empty], [False],
+            [empty], [empty], [empty], [128], [1], [1], 128, False, two_term=False,
+        )
+    assert called == []
 
 
 def test_the_k_split_model_is_the_makespan_model():
@@ -760,12 +783,12 @@ def test_every_split_the_model_picks_keeps_two_chunks_per_item():
                 assert cap == cols // rf.BK // 2 >= 2
                 for m in (1, 2, 3, 6, 16, 64, 65, 200):
                     for tile_words in (None, 16 * cols, 128 * cols):
-                        s = rf.dense_k_split(m, rows, cols, sms, tile_words=tile_words)
+                        s = rf.dense_k_split(m, rows, cols, sms, fixup=False, tile_words=tile_words)
                         assert 1 <= s <= cap, (sms, rows, cols, m, tile_words, s)
                         assert (cols // rf.BK) // s >= 2
     # where the bound binds: a 128 x 256 role at M = 1 asked for S = 8 (= nk,
     # one chunk per item) before the bound, and takes 4 now
-    assert rf.dense_k_split(1, 128, 256, 48) == 4
+    assert rf.dense_k_split(1, 128, 256, 48, fixup=False) == 4
 
 
 def test_the_split_bound_moves_no_glm_role_on_gb10():
@@ -797,7 +820,7 @@ def test_the_split_bound_moves_no_glm_role_on_gb10():
             tile_words = 16 * cols * rate
             for m in range(1, 8193 if rate in (4, 16) else 129):
                 want = unbounded(m, rows, cols, tile_words)
-                assert rf.dense_k_split(m, rows, cols, sms, tile_words=tile_words) == want, \
+                assert rf.dense_k_split(m, rows, cols, sms, fixup=False, tile_words=tile_words) == want, \
                     (name, rate, m, want)
 
 
@@ -911,7 +934,7 @@ def _within_bound(family, q256, cols, cap=8):
     sms = rf._sm_count(torch.cuda.current_device())
     w64 = fb.fp64_weight(expert, family)
     for m in (1, 64, 200):
-        s = rf.dense_k_split(m, ROWS, cols, sms, tile_words=role.tile_words)
+        s = rf.dense_k_split(m, ROWS, cols, sms, fixup=False, tile_words=role.tile_words)
         _x, xq, a = _inputs(family, m, cols, 7400 + m + q256)
         a64 = xq.double() * a.double()[:, None] if family == "e4m3" else xq.double()
         r, bound = fb.dense_bound(family, a64, w64, cols, s)
@@ -935,7 +958,7 @@ def test_a_row_stride_that_is_only_even_takes_the_unsplit_path(family):
     role = rf.prepare_dense_role(bundle)
     m = 1
     sms = rf._sm_count(torch.cuda.current_device())
-    assert rf.dense_k_split(m, ROWS, COLS, sms, tile_words=role.tile_words) > 1
+    assert rf.dense_k_split(m, ROWS, COLS, sms, fixup=False, tile_words=role.tile_words) > 1
     _x, xq, a = _inputs(family, m, COLS, 7500)
     wide = torch.zeros(m, ROWS + 2, dtype=torch.bfloat16, device="cuda")
     view = wide[:, :ROWS]
@@ -1023,8 +1046,8 @@ def test_an_n_tail_role_is_within_the_bound_deterministic_and_replays(family, ro
     role = rf.prepare_dense_role(bundle)
     sms = rf._sm_count(torch.cuda.current_device())
     one_pass_m = rf.BM * -(-sms // -(-rows // rf.BN))
-    assert rf.dense_k_split(one_pass_m, rows, COLS, sms, tile_words=role.tile_words) == 1
-    assert rf.dense_k_split(1, rows, COLS, sms, tile_words=role.tile_words) > 1
+    assert rf.dense_k_split(one_pass_m, rows, COLS, sms, fixup=False, tile_words=role.tile_words) == 1
+    assert rf.dense_k_split(1, rows, COLS, sms, fixup=False, tile_words=role.tile_words) > 1
     for m in (1, 64, 200, one_pass_m):
         _x, xq, a = _inputs(family, m, COLS, 7900 + m + rows)
         fused = _fused(role, xq, a)
@@ -1245,7 +1268,7 @@ def test_dense_random_mixes_inside_every_pair_decode_exactly(family, r):
         w64 = fb.fp64_weight(expert, family)
         one_pass_m = rf.BM * -(-sms // (ROWS // rf.BN))
         for m in (1, one_pass_m):
-            s = rf.dense_k_split(m, ROWS, COLS, sms, tile_words=role.tile_words)
+            s = rf.dense_k_split(m, ROWS, COLS, sms, fixup=False, tile_words=role.tile_words)
             _x, xq, a = _inputs(family, m, COLS, 8200 + m + q256)
             r64, bound = fb.dense_bound(family, _a64(family, xq, a), w64, COLS, s)
             fb.check_within(_fused(role, xq, a), r64, bound,
@@ -1452,9 +1475,8 @@ def test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_f
     so an item of fewer than ``STAGES + 1`` chunks could let them rewrite the
     descriptor and row-scale slot of the item two back while it is still
     read.  The in-kernel fixup (``dense_forward_roles``, the E4M3 libraries)
-    refuses such a split by name, and ``dense_forward_roles`` keeps a forced
-    one inside its range: past it, the launch is the one at the range's end,
-    bitwise.  The one-role entry keeps the tessera#805 bound,
+    refuses such a split by name, from the library and through the Python
+    entry alike.  The one-role entry keeps the tessera#805 bound,
     ``dense_split_max`` (two chunks per item), on every library."""
     expert, bundle = _role(family)
     role = rf.prepare_dense_role(bundle)
@@ -1484,9 +1506,8 @@ def test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_f
                                 torch.zeros(1 + blocks * nsb, dtype=torch.int32, device="cuda"), s, partial,
                                 out, sms, rf.BM, True)
     _force_split(monkeypatch, s)
-    past = _roles_out([role], xq, a)
-    _force_split(monkeypatch, s - 1)
-    assert torch.equal(past, _roles_out([role], xq, a)), family
+    with pytest.raises(RuntimeError, match="fewer than 3"):
+        _roles_out([role], xq, a)
 
 
 @cuda

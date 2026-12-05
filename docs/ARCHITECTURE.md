@@ -1889,7 +1889,7 @@ Each expert supplies its own permutation.
 
 Class projection views alias retained words, scales and initial-state planes.
 Composed tables, run pairs and descriptors are prepared once.
-The adapter retains two int32 zero seeds per class. Each invocation takes private counter storage.
+The adapter retains two int32 zero seeds per class. Each mixed-class invocation takes private counter storage.
 For mixed layers, each replay sets its class counters from the live route prefix.
 No host route-count read occurs. Fixed full-SM grids use two load-time streams, with fork/join events, an empty scale tensor and a per-adapter host lock (`_DispatchResources.lock`).
 `dispatch_class_projection` holds that lock across host submission from the `ready` record through the `finished` caller waits ([issue 1812](https://github.com/RobTand/tessera/issues/1812)).
@@ -1899,7 +1899,16 @@ Gate/up joins precede activation quantization. Down joins precede the fixed-orde
 and routing tables live in `routed_class_dispatch`. The registry retains no weights.
 
 For one class, the loader binds the complete stack to the direct old native launch.
-Each direct launch copies its zero seed on the caller stream. Graph capture records this copy before the kernel.
+Each direct launch takes its claim counter from the routing (`_Routing.claim`), which the native worklist zeroed in the same stream.
+A routing serves one launch per mode. A second claim of a slot is refused by name, because a spent counter claims no items.
+
+**Native route worklist (tessera#2412).** On CUDA, the LUT window, E4M3, value and E2M1 bindings build the routing tables with one launch, `route_worklist` in `routed_fused_window.cu`.
+The launch writes the offsets, the stable expert sort of the routes, their fp32 weights, every declared width's item prefix and two zeroed claim counters.
+It replaces the per-layer chain of fills, `scatter_add_`, CUB scans, the stable sort, gathers and copies, and the two seed copies of the uniform launch.
+One CTA counts each expert, scans the offsets and each width's prefix with one warp each, then places the routes chunk by chunk with `__match_any_sync` ranks.
+The torch body of `_routing_tables` is the bitwise reference: `tests/test_route_worklist.py` compares every plane, `rw_sorted` through its int32 view, in eager and in graph replay.
+CPU routes, HIP and bindings without the entry (register-direct, RDNA) take the torch body. `tessera::routed_window_classes` (the mixed-class custom op) also keeps it.
+The worklist serves up to `WORKLIST_EXPERTS_MAX` = 1228 experts: the shared memory a block takes without an opt-in, at 40 bytes per expert. A layer with more experts takes the torch body.
 The uniform forward does not read class tables or class-prefix starts, and it does not fork dispatch streams.
 The mandatory artifact metadata and inverse remap remain. The decoder and resident byte price do not change.
 
@@ -1919,7 +1928,7 @@ one or several classes, including per-expert rates and absolute word offsets.
 Packing permutations, K-part scratch, sentinel activation rows,
 grid and shared memory belong to kernel code.
 The route builder reads every requested mode and span width from the bound kernel.
-It builds each device prefix from one count vector before the stream fork.
+It builds each device prefix from one count vector before the stream fork (on CUDA, in the native worklist launch).
 The prefix owner has no 64/128 restriction; a BM8 binding needs no routing override.
 
 The common execution registry names the mixed class operation and the uniform Python entry for both WINDOW families.
@@ -3073,16 +3082,18 @@ and defaults are unchanged; no latency or energy improvement is claimed.
 
 Re-stamped 2026-10-01 for the dense module launch as an opt-in setting
 (tessera#778, Refs #750). `TESSERA_DENSE_MODULE_LAUNCH` (`routed_fused.
-ENV_DENSE_MODULE`) selects the dense identity's launch shape and K split
-model, read per call:
+ENV_DENSE_MODULE`) selects the E4M3 dense launch shape, read per call. Since
+2026-12-04 (#2412) the launch shape, not the setting, selects the K split
+model, so the value family does not move with the setting:
 - **Unset or `0` (the default).** One launch per role, with
   `dense_k_split_bandwidth`. This is the model and range from before
   tessera#778, with the split reduced by `dense_reduce_kernel` and bounded by
   `dense_split_max` (`K / 64`, tessera#805).
   It is the per-role path that ran before, on both families.
 - **`1`.** On the E4M3 libraries, one `dense_forward_roles` launch per
-  module, with the split reduced in the kernel. Every dense launch is priced
-  with `dense_k_split_makespan`, whose range ends at `dense_fixup_split_max`.
+  module, with the split reduced in the kernel and priced with
+  `dense_k_split_makespan`, whose range ends at `dense_fixup_split_max`. The
+  value library keeps its per-role launch and the bandwidth model.
 
 Any other value is refused by name.
 
@@ -4612,6 +4623,75 @@ fit and hands a fit it disagrees on back to the reference. On the same
 binary the encoder does 3.93x the work per second and 4.49x the work per
 joule at `B=32`, and the GLM census wires re-encode byte for byte
 (`docs/measurements/tessera486-fused-lut-2026-09-15.md`).
+
+Re-stamped 2026-12-05 for batched CUDA C++ LUT swap passes, batched
+elimination, and batched `_LutFit` coordination (tessera#2472, Wave-4 PR 4).
+`encode_units` enables `_batch_lut=(count > 1 and _LUT_LANDING == "table")`:
+`_pack_scales_lut_steps`, `_refit_scales_lut_steps`, and
+`_refit_scales_lut_metric_steps` yield `_LutFit` descriptors to
+`_drive_in_step`, which dispatches them together through `_run_lut_fits` (also
+the single implementation behind single-unit `_fit_lut`). When `count > 1`
+units share one CUDA device and `entries` (non-exact, non-empty; heterogeneous
+or mixed-device batches split to per-unit calls before stacking any device
+scalars), `_run_lut_fits` folds bracket and finiteness metadata into 1 stacked
+host read on refits (2 on initial fits with deferred `global_scale=None`,
+reading the stacked exponents first). Admitted same-device, same-`n` CUDA
+eliminations (each checked by `lut_eliminate_refusal`) run through
+`lut_fused.eliminate_fused_batched`: one `dim=1` stable `torch.sort` and one
+`(B,)` Triton `_eliminate_batched` launch across SMs sharing `_eliminate_body`
+with `_eliminate` (mixed-`n` or stream-capturing calls fall back to serial
+`eliminate_fused`; refused or unordered units run `_lut_eliminate_reference`).
+Admitted CUDA swap passes run through `lut_fused.swap_passes_fused_batched`
+(and single-unit `swap_passes_fused` / `position_costs`) backed by the
+producer-only CUDA C++ extension `src/tessera/csrc/lut_fused.cu` compiled on
+demand via shared `window_viterbi._load_cuda_extension` with
+`-O3 -fmad=false -std=c++20` (no production feature flag). `_can_use_cuda`
+selects CUDA C++ when `TESSERA_LUT_FUSED_TILE` is unset, `1 <= entries <= 128`,
+`trials <= 65535 * 8`, the current stream is not capturing, and the extension
+loads (CUDA available, non-HIP, build succeeds); otherwise -- including
+`TESSERA_LUT_FUSED_TILE` set, HIP/ROCm, `build_failed` (emitting a
+`RuntimeWarning`, including an unusable `TORCH_EXTENSIONS_DIR`), out-of-range
+`entries`/`trials`, or active stream capture -- `_can_use_cuda` returns `None`
+and callers fall back to the Triton path (`position_costs` completes under CUDA
+graph capture through its Triton kernels; `_swap_passes_triton` and
+`swap_passes_fused_batched` remain eager because each pass reads its
+convergence flags on the host). Inside `lut_fused.cu`, `position_costs_cuda`,
+`init_unused_batched_cuda`, and `swap_pass_batched_cuda` also fail closed on
+active stream capture before any allocation or kernel launch, check tensor
+ranks/dtypes/devices, and validate device-side `inuse`/`cand`/`unused` tables
+before running pass kernels (writing quiet `NaN` to `first_cost[0]` when
+validation flags a unit so first-pass checks never read unwritten memory).
+`swap_passes_fused_batched` groups admitted CUDA units by
+`(device, plan.lanes, ext)`, executes each pass's suffix, prefix, block/stage
+reductions, and float64 accept across active units in `swap_pass_batched_cuda`
+with 1 stacked host flag read per pass (plus 1 final-check read for units
+reaching `swaps`), and preserves the per-unit first-trial and running-cost
+tripwire so only tripping or non-finite units fall back to
+`_lut_swap_passes_reference` while remaining units keep their fused results.
+On GB10 (`sm_121a`, exact code commit `e74be6e092a9e421a31390be37f99a6d3c1794bb`,
+Flux `ƒ6XQoh3y34j` on `sparky`, `waitstatus=0`, `payload-exit=0`,
+`cleanup=absent`): pre-fix REDs confirmed (`12/12` failed on `339c6576f`; `2/2`
+R1 validation/mixed-device tests failed on `1a30186c2`; `2/2` R2 duplicate-cand
+and unusable-cache-dir tests failed on `4cce2edfd`), `nvcc -Xptxas=-v -Wall
+-Wextra` reports `0` compiler warnings, and `cuobjdump --dump-sass` confirms all
+16 CUDA C++ entry functions plus Triton `_eliminate_batched` (`48` regs,
+`1024` B smem) have `0` stack, `0` spills, and `0` `FFMA`/`LDL`/`STL`
+instructions; the `--strict-cuda -n 4 --dist worksteal` suite passes `231/231`
+(`torch 2.11.0+cu130`, `cuda_surface.executed=142`, `0` skipped, `0`
+uncollected, `source_identity.verification="verified"`, `gw0..gw3` agree); and
+interleaved A1/B1/B2/A2 ABBA (`339c6576f` vs `e74be6e09`) holds
+`encoder_fixture_id` unchanged (`03bbc5b1c56d...`) and 7/7 SHA-256 bit-exact
+wire parity with end-to-end timing ratios of `1.130x` (`E2M1x2_896_moe_down_B16`,
+`_fit_lut` `1.95x`, `1.09x` work/J), `1.138x` (`moe_down_B32`, `_fit_lut`
+`1.85x`, `1.08x` work/J), `1.174x` (`moe_up_B16`, `_fit_lut` `2.01x`, `1.11x`
+work/J), `1.067x` (`E2M1x2_512_moe_down_B16`, `_fit_lut` `1.58x`, `1.00x`
+work/J), `1.000x` (`dense_B1`, `_fit_lut` `1.05x`, `1.00x` work/J), `1.100x`
+(`E2M1_768_moe_down_B16`, `_fit_lut` `1.97x`, `1.04x` work/J), and `1.127x`
+(`moe_down_B16_blk8`, `_fit_lut` `2.07x`, `1.07x` work/J). Uncached CPU
+BuildBuddy (`--config=remote --full-history` at `e74be6e09`, parent
+`76ee05fa-ea4d-404c-ae36-35b33da23ffb` / child
+`03d76860-6624-4519-a10d-2207463d04a6`) passed `8/8` targets with
+`artifact scan: PASS`.
 
 Re-stamped 2026-09-15 for contract v29's tensor-parallel attestation
 (tessera#506, tessera#514). `tensor_parallel.units[].max_world_size` is 2 for
@@ -7859,14 +7939,17 @@ is the E2M1 launch's bound on the same protocol (tessera#805). It binds on
 few-row, small-K roles only, and on no GLM-5.3 role on GB10. Two runs are
 bitwise equal in both regimes and a captured
 
-one bf16 rounding. `dense_k_split(m, rows, cols, sms)` is the split every
-launch asks for. It dispatches on `TESSERA_DENSE_MODULE_LAUNCH`, read per call:
-- **Unset or `0` (the default).** `dense_k_split_bandwidth`: the integer
+one bf16 rounding. `dense_k_split(m, rows, cols, sms, fixup=)` is the split
+every launch asks for. The launch shape selects the model, because each
+model's range is its own launch's legality bound (#2412):
+- **A split the reduce kernel sums (`fixup=False`: every one-role launch, both
+  families).** `dense_k_split_bandwidth`: the integer
   minimiser of `wire * sms / min(S * items, sms) + 2 S M N 4` over `1 ..
   min(dense_split_max(K), ceil(sms/items))`, with `dense_split_max = K/64`
   (tessera#805), which returns 1 as soon as every SM has an item. This is the
   model from before tessera#778.
-- **`1`.** `dense_k_split_makespan`: the integer minimiser of the launch's
+- **A split the kernel sums itself (`fixup=True`: the E4M3 module launch).**
+  `dense_k_split_makespan`: the integer minimiser of the launch's
   makespan, `ceil(S * items / sms) * sms * (item * ceil(nk / S) / nk + c) +
   2 S M N 4` over `1 .. min(dense_fixup_split_max(K), sms)`.
   - `item` is the wire bytes of one 128-row block over K, and `c =
@@ -7880,7 +7963,7 @@ such item keeps at least three K chunks, because
 the producers run at most `STAGES` = 2 chunks ahead and write an item's
 descriptor and row-scale slot (two slots, alternating) when they claim it, so a
 shorter item two back could still be in its fixup. The library refuses a larger
-split there.
+split there, a forced one included.
 
 The one-role launch, reduced by `dense_reduce_kernel`, takes only the
 `dense_split_max` bound (`K / 64`, tessera#805): two K chunks per item, which

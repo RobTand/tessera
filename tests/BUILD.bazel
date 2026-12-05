@@ -3159,6 +3159,7 @@ ts_py_library(
         "test_lut_eliminate.py",
         "test_lut_exact_fit.py",
         "test_lut_fused.py",
+        "test_lut_fused_cuda.py",
         "test_lut_stop_dtype.py",
         "test_lut_stop_ulp_band.py",
         "test_m3_full_engine_v3.py",
@@ -3307,6 +3308,7 @@ ts_py_library(
         "test_route_census_regimes.py",
         "test_route_grid_and_census_guard.py",
         "test_route_trace.py",
+        "test_route_worklist.py",
         "test_routed_fused_e2m1.py",
         "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
@@ -9102,6 +9104,9 @@ ts_py_test(
     name = "test_fused_available_hip",
     path = "tests/test_fused_available_hip.py",
     library = ":test_fused_available_hip_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9113,6 +9118,9 @@ ts_py_test(
     name = "test_fused_available_hip.bytes",
     path = "tests/test_fused_available_hip.py",
     library = ":test_fused_available_hip_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -12132,6 +12140,7 @@ ts_py_library(
         "test_lut_eliminate.py",
         "test_lut_exact_fit.py",
         "test_lut_fused.py",
+        "test_lut_fused_cuda.py",
         "test_lut_stop_dtype.py",
         "test_lut_stop_ulp_band.py",
         "test_m3_full_engine_v3.py",
@@ -12280,6 +12289,7 @@ ts_py_library(
         "test_route_census_regimes.py",
         "test_route_grid_and_census_guard.py",
         "test_route_trace.py",
+        "test_route_worklist.py",
         "test_routed_fused_e2m1.py",
         "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
@@ -13954,6 +13964,9 @@ ts_py_test(
     name = "test_lut_eliminate",
     path = "tests/test_lut_eliminate.py",
     library = ":test_lut_eliminate_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -13965,6 +13978,9 @@ ts_py_test(
     name = "test_lut_eliminate.bytes",
     path = "tests/test_lut_eliminate.py",
     library = ":test_lut_eliminate_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14022,6 +14038,9 @@ ts_py_test(
     name = "test_lut_fused",
     path = "tests/test_lut_fused.py",
     library = ":test_lut_fused_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -14033,11 +14052,57 @@ ts_py_test(
     name = "test_lut_fused.bytes",
     path = "tests/test_lut_fused.py",
     library = ":test_lut_fused_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
     timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_lut_fused_cuda",
+    path = "tests/test_lut_fused_cuda.py",
+    library = ":test_lut_fused_cuda_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_lut_fused_cuda.bytes",
+    path = "tests/test_lut_fused_cuda.py",
+    library = ":test_lut_fused_cuda_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_lut_fused_cuda_lib",
+    srcs = [
+        "test_lut_fused_cuda.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:compensate",
+        "//src/tessera:encode",
+        "//src/tessera:export",
+        "//src/tessera:lut_fused",
+    ],
 )
 
 ts_py_library(
@@ -21495,6 +21560,41 @@ ts_py_library(
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/source_identity",
         "//src/tessera:serving/telemetry",
+    ],
+)
+
+ts_py_test(
+    name = "test_route_worklist",
+    path = "tests/test_route_worklist.py",
+    library = ":test_route_worklist_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_route_worklist.bytes",
+    path = "tests/test_route_worklist.py",
+    library = ":test_route_worklist_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_route_worklist_lib",
+    srcs = [
+        "test_route_worklist.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:routed_class_dispatch",
+        "//src/tessera:routed_fused",
     ],
 )
 
@@ -29938,6 +30038,9 @@ ts_py_test(
     name = "test_triton_negative_views",
     path = "tests/test_triton_negative_views.py",
     library = ":test_triton_negative_views_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -29949,6 +30052,9 @@ ts_py_test(
     name = "test_triton_negative_views.bytes",
     path = "tests/test_triton_negative_views.py",
     library = ":test_triton_negative_views_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
