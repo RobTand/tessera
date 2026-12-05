@@ -1,9 +1,38 @@
-"""Window Viterbi cost checks shared by the three trellises."""
+"""Window Viterbi column chunks and cost checks shared by the three trellises."""
 import math
 
 import torch
 
 from .errors import GrammarError, NonFiniteWindowCost
+
+#: The column batch of a window Viterbi call that names no ``chunk``.
+WINDOW_CHUNK = 512
+#: The most scratch bytes one default chunk holds (tessera#2566). Three limits set it.
+#: A weights-only ``lm_head [248320, 2048]`` runs two rate calls at once
+#: (``encode._run_group``) beside its fp32 targets (2.03 GB), its int64 states
+#: (4.07 GB) and the persistent plans' fp32 input copy (2.03 GB): at most
+#: 16.7 GB at this budget, which fits a 24 GB board.
+#: The GB10 Hessian smoke of the issue encoded that shape at q256 1088 (R = 4
+#: and 5) in 32-column LDLQ blocks; the CUDA kernel holds 33 columns of it at
+#: either rate. At R >= 4, 512 columns fit up to 8064 steps on every path, which
+#: holds the expert shapes ``[2048, 4096]`` and ``[4096, 2048]`` of tessera#668.
+WINDOW_CHUNK_BYTES = 1 << 32
+
+
+def window_chunk(steps: int, size: int, back_row_bytes: int) -> int:
+    """The default chunk: ``WINDOW_CHUNK`` columns, or fewer when their scratch exceeds the budget.
+
+    A column's scratch is its traceback (``steps * back_row_bytes``, as the
+    path that runs stores it), its int64 state column and one fp32 cost front
+    of ``size`` states. The chunk is at least one column.
+
+    The reference and the fused path cut a call into the same chunks, except
+    when the budget caps a call at arity 1 and R <= 4 on the CUDA kernel, which
+    stores a nibble where the reference stores a byte. The states are equal at
+    every chunk; the ``sse`` floats can then differ in the chunk sums' rounding.
+    """
+    column = steps * (back_row_bytes + 8) + 4 * size
+    return max(1, min(WINDOW_CHUNK, WINDOW_CHUNK_BYTES // column))
 
 
 class WindowCost:

@@ -70,7 +70,7 @@ from .diagonals import (
 )
 from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
-from .window_cost import WindowCost
+from .window_cost import WindowCost, window_chunk
 from .grammar import require_release_defined, require_scale_groups
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
@@ -1065,7 +1065,7 @@ def viterbi_window(
     window_bits: int,
     rate: int,
     weights: "torch.Tensor | None" = None,
-    chunk: int = 512,
+    chunk: "int | None" = None,
     impl: str = "auto",
     want_sse: bool = True,
     nonfinite: torch.Tensor | None = None,
@@ -1092,7 +1092,10 @@ def viterbi_window(
     ``weights`` is the same per-POSITION branch-metric weight as
     ``viterbi_columns`` takes; ``chunk`` bounds the column batch, since the
     cost front is ``2^L`` floats per column and the traceback ``2^(L-R)``
-    bytes per position per column.
+    bytes per position per column.  ``chunk=None`` is
+    ``window_cost.window_chunk``: 512 columns, or fewer when their scratch on
+    the path that runs exceeds ``WINDOW_CHUNK_BYTES`` (tessera#2566).  The code
+    uses an explicit ``chunk`` as given.
 
     ``chunk`` is exact in the states and approximate in the float.  Columns
     are independent, so the returned states are bit-identical at every chunk
@@ -1108,7 +1111,7 @@ def viterbi_window(
     ``impl`` picks the machine, never the answer.  ``"reference"`` is the
     torch chain below -- the definition, and the only path on CPU;
     ``"fused"`` is the Triton step kernel in ``window_viterbi``, which
-    matches the reference states and SSE for valid costs. ``"auto"`` takes the fused path
+    matches the reference states, and the SSE at one chunk, for valid costs. ``"auto"`` takes the fused path
     on CUDA inputs when Triton is present **and the rate is at or below
     ``WINDOW_FUSED_MAX_RATE``**, and the reference otherwise.  ``"fused"``
     asked for explicitly is still honoured above the crossover: the crossover
@@ -1160,6 +1163,9 @@ def viterbi_window(
                 f"targets are on {device} and triton is "
                 f"{'present' if fused_available() else 'absent'}"
             )
+    if chunk is None:
+        # The traceback below holds a uint8 per class, an int32 above R = 8.
+        chunk = window_chunk(steps, size, low if fan <= 256 else 4 * low)
     tuples = targets.float().reshape(steps, arity, cols)
     wrows = None if weights is None else weights.float().reshape(steps, arity, cols)
     if isinstance(vectors, torch.Tensor):
