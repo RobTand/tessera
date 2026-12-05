@@ -812,3 +812,96 @@ def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
     next(r for r in wrong_group["modules"][STACK]["roles"] if r["role"] == "gate_proj")["group"] = "w2"
     with pytest.raises(ValueError, match="belongs to group 'w13', not 'w2'"):
         export.reprice_routed_tables(wrong_group, wires.__getitem__)
+
+
+@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
+    ("BF16", 1024, "sm_121", "value", 2, 128, 128),
+    ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
+    ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
+    ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
+])
+@pytest.mark.parametrize("tables", ["shared", "distinct"])
+def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
+        tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
+    """Priced == written == served for all four CUDA routed libraries on real
+    exported wires, with both one shared table and heterogeneous per-expert
+    tables (gate/down shared [1, 2^14], up distinct [2, 2^14])."""
+    from tessera import kernel_wire, routed_fused_e2m1 as fp4
+    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.serving import nvfp4_moe_route
+    from tessera.unit_codec import served_table_sha256
+
+    experts = 2
+    monkeypatch.setattr(moe_write, "HIDDEN", hidden)
+    tensors = moe_write._checkpoint(experts=experts, inter=inter)
+    config = moe_write._config()
+    config["text_config"].update(hidden_size=hidden, moe_intermediate_size=inter, n_routed_experts=experts)
+    orig_encode = export.encode_linear_planes
+
+    def encode_with_tables(*args, **kwargs):
+        kw = dict(kwargs, scale_refit=0)
+        name = kw.get("name", "")
+        if tables == "distinct" and name.startswith(STACK + ".") and name.endswith(".up_proj.weight"):
+            expert_idx = int(name.split(".")[-3])
+            kw["window_seed"] = 101 + expert_idx
+        return orig_encode(*args, **kw)
+
+    monkeypatch.setattr(export, "encode_linear_planes", encode_with_tables)
+    monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
+    plan = {k: "PASSTHROUGH" for k in tensors
+            if k.endswith(".weight") and not k.startswith(STACK + ".")
+            and k not in ("lm_head.weight", "model.embed_tokens.weight", f"{moe_write.LAYER}.mlp.gate.weight")}
+    plan[STACK] = {"grid": grid, "q256": q256}
+    extra = ["--device", "cpu", "--fit-tp-size", "1", "--allow-unserveable", "--target-platform", target]
+    if grid == "E2M1x2":
+        scales_path = tmp_path / "scales.safetensors"
+        scales = {f"{STACK}.{e}.{p}.input_global_scale": torch.tensor(2.0, dtype=torch.float32)
+                  for e in range(experts) for p in ("gate_proj", "up_proj", "down_proj")}
+        safetensors_torch.save_file(scales, str(scales_path))
+        extra.extend(["--input-scales", str(scales_path)])
+    out = moe_write._export(tmp_path, monkeypatch, tensors, plan, *extra, config=config)
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    record = manifest["modules"][STACK]
+    with safetensors_torch.safe_open(str(out / "model.safetensors"), framework="pt") as handle:
+        wires = {key: handle.get_tensor(key).numpy().tobytes()
+                 for key in handle.keys() if key.startswith(STACK) and key.endswith(".wire")}
+    parsed = {(role["group"], role["role"], role["storage_expert"]): parse_compact_expert(
+                  wires[role["wire"]], device="cpu")[0]
+              for role in record["roles"]}
+    digests = {served_table_sha256(wire.metadata) for wire in parsed.values()}
+    assert len(digests) == (1 if tables == "shared" else 3)
+
+    monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+    if library == "e2m1":
+        axes = {group: WindowUnitAxis(experts, roles, family="e2m1")
+                for group, roles in MOE_GROUP_PROJECTIONS.items()}
+        for (group, part, expert), wire in parsed.items():
+            axes[group].put(part, expert, prepare_window_lut_compact(wire, device="cpu"))
+        bundles = nvfp4_moe_route._window_bundles(axes, experts, record["expert_classes"])
+        monkeypatch.setattr(fp4, "fused_routed_e2m1_supported", lambda *_args: None)
+        monkeypatch.setattr(fp4, "_ext", lambda: None)
+        owner = fp4.FusedRoutedE2M1MoE.from_bundles(bundles.gate, bundles.up, bundles.down, gs13=2.0, gs2=2.0)
+        held = (owner.gate.codes_all, owner.up.codes_all, owner.down.codes_all)
+        actual = _distinct_storage_bytes([tensor for _name, tensor in owner.named_tensors()])
+        assert actual == owner.resident_bytes()
+    else:
+        lane = FAMILY_OF[record["family"]]
+        assert record["native_library"] == library
+        monkeypatch.setenv(routed_fused.ENV_E4M3_MMA, "f16" if library == "e4m3" else "e4m3")
+        units = {key: prepare_window_compact(wire, device="cpu", plan=kg.Plan()) for key, wire in parsed.items()}
+        packed = _prepared_stack(lane, units, experts, record["expert_classes"])
+        adapter = packed.adapter()
+        assert adapter.library == library
+        held = (adapter.table_gate, adapter.table_up, adapter.table_down)
+        inverse = torch.tensor(inverse_expert_ids(record["expert_ids"]), dtype=torch.int32)
+        actual = _distinct_storage_bytes([tensor for _name, tensor in packed.native_owner().named_tensors()] + [inverse])
+    assert all(t.element_size() == element_bytes for t in held)
+    if tables == "shared":
+        assert tuple(int(t.shape[0]) for t in held) == (1, 1, 1)
+        assert held[0] is held[1] is held[2]
+    else:
+        assert tuple(int(t.shape[0]) for t in held) == (1, 2, 1)
+        assert held[0] is held[2] and held[1] is not held[0] and held[1].data_ptr() != held[0].data_ptr()
+    assert record["resident_bytes_resident_mode"] == actual
+    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
