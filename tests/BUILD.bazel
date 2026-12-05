@@ -3180,6 +3180,7 @@ ts_py_library(
         "test_parallel_source_hash.py",
         "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
+        "test_pass_memory_perf.py",
         "test_payload_grid.py",
         "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
@@ -11955,6 +11956,7 @@ ts_py_library(
         "test_parallel_source_hash.py",
         "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
+        "test_pass_memory_perf.py",
         "test_payload_grid.py",
         "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
@@ -17106,6 +17108,45 @@ ts_py_library(
         "//src/tessera:container",
         "//src/tessera:errors",
         ":artifact_fixtures",
+    ],
+)
+
+ts_py_test(
+    name = "test_pass_memory_perf",
+    path = "tests/test_pass_memory_perf.py",
+    library = ":test_pass_memory_perf_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_pass_memory_perf.bytes",
+    path = "tests/test_pass_memory_perf.py",
+    library = ":test_pass_memory_perf_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_pass_memory_perf_lib",
+    srcs = [
+        "test_pass_memory_perf.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:compensate",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:linear_encoding",
+        "//src/tessera:manifest",
     ],
 )
 

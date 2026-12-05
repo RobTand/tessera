@@ -157,6 +157,7 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:bf16_route",
         "//src/tessera:compact_prep",
+        "//src/tessera:compensate",
         "//src/tessera:container",
         "//src/tessera:decode",
         "//src/tessera:encode",

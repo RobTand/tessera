@@ -21,7 +21,7 @@ import tessera.scale_channel
 from tessera import encoder_identity
 from tessera.alphabet import SERIALISABLE_GRIDS
 from tessera.export import DEFAULT_LDLQ_SIGMA, encode_linear, wire_recipe
-from tessera.manifest import ScalePlaneKind
+from tessera.manifest import BodyKind, ScalePlaneKind
 
 HARNESS = Path(__file__).resolve().parents[1] / "experiments" / "audit_byte_baseline.py"
 
@@ -448,7 +448,9 @@ def test_the_batch_matrix_joins_the_exporter_shape():
         per_unit = kwargs.get("per_unit")
         mapped = (isinstance(per_unit, Sequence) and len(per_unit) == size
                   and all(isinstance(item, Mapping) for item in per_unit))
-        calls.append((kwargs.get("grid"), kwargs.get("q256"), size, mapped))
+        has_ldl = mapped and any(item.get("ldl") is not None for item in per_unit)
+        refits = kwargs.get("scale_refit", export_module.DEFAULT_SCALE_REFIT)
+        calls.append((kwargs.get("grid"), kwargs.get("q256"), size, mapped, has_ldl, refits))
         encoded = real(weights, **kwargs)
         returned.append(sha256(b"".join(unit.blob for unit, _, _ in encoded)).hexdigest())
         return encoded
@@ -461,10 +463,24 @@ def test_the_batch_matrix_joins_the_exporter_shape():
     cases = module._batch_cases()
     assert digests and list(digests) == [label for label, _, _ in cases]
     assert len(calls) == len(digests), f"{len(digests)} batch rows but {len(calls)} joined calls"
-    for (label, grid, q256), (actual_grid, actual_q256, size, mapped) in zip(cases, calls, strict=True):
+    for (label, grid, q256), (actual_grid, actual_q256, size, mapped, _has_ldl, _refits) in zip(
+        cases, calls, strict=True
+    ):
         assert not digests[label].startswith("REFUSED"), f"{label}: {digests[label]}"
         assert (actual_grid, actual_q256) == (grid, q256), label
         assert size > 1 and mapped, f"{label} needs a mapping per weight in a joined batch"
+    bodies = {wire_recipe(grid, q256).body for _, grid, q256 in cases}
+    assert {BodyKind.WINDOW, BodyKind.TCQ} <= bodies, (
+        f"batch matrix covers bodies {sorted(b.name for b in bodies)}; "
+        "joined batches must cover both WINDOW and TCQ bodies"
+    )
+    assert any(
+        wire_recipe(grid, q256).body is BodyKind.TCQ
+        and wire_recipe(grid, q256).scale_plane is ScalePlaneKind.LUT
+        and has_ldl
+        and refits >= 2
+        for (_, grid, q256), (_, _, _, _, has_ldl, refits) in zip(cases, calls, strict=True)
+    ), "batch matrix must include a joined LUT+TCQ case with LDLQ and multiple refits"
     assert list(digests.values()) == returned, "batch rows must hash the returned blobs in order"
 
 
