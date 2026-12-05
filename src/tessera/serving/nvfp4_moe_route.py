@@ -218,7 +218,7 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
 
         def __init__(self, moe) -> None:
             super().__init__(moe)
-            self._routing_model = routing_model_config()
+            self._routing_config = routing_model_config()
             self._local_rows = local_t2_rows(moe)
             parallel = moe.moe_parallel_config
             if not moe.is_act_and_mul:

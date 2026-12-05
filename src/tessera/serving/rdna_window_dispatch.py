@@ -7,7 +7,6 @@ from typing import List, Optional, Sequence
 import torch
 
 from .. import rdna_regdirect, rdna_regdirect_bf16
-from ..errors import GrammarError
 from ..rdna_regdirect_launch import (
     LANE_RDNA_REGDIRECT,
     RDNA_DENSE_BF16_PAIR,
@@ -19,7 +18,7 @@ from ..rdna_regdirect_launch import (
 )
 from . import rdna_target as _target
 from .residency import resident_storage_bytes
-from .rdna_routing import ResidentRdnaMoE, monolithic_op
+from .rdna_routing import ResidentRdnaMoE, routed_fake, run_routed
 
 __all__ = [
     "PreparedRdnaWindowDenseModule",
@@ -166,32 +165,6 @@ def _rdna_dense_e4m3_t2_fake(
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 
-@torch.library.custom_op(RDNA_ROUTED_BF16_PAIR[0], mutates_args=())
-def _rdna_routed_bf16(
-    x: torch.Tensor,
-    expert_ids: torch.Tensor,
-    routing_weights: torch.Tensor,
-    shared: Optional[torch.Tensor],
-    w13_planes: List[torch.Tensor],
-    w2_planes: List[torch.Tensor],
-    inter: int,
-    hidden: int,
-    w13_window_bits: int,
-    w2_window_bits: int,
-    input_weight: bool,
-    swiglu_limit: float,
-) -> torch.Tensor:
-    if int(x.shape[0]) == 0:
-        return torch.empty((0, int(hidden)), dtype=torch.bfloat16, device=x.device)
-    if input_weight and int(expert_ids.shape[1]) != 1:
-        raise GrammarError("apply_router_weight_on_input requires top_k == 1")
-    experts = int(w13_planes[1].shape[0])
-    x_in = (x * routing_weights.float().reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
-    rt = rdna_regdirect_bf16.route(expert_ids, routing_weights, experts)
-    return _project_bf16(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
-                         w13_window_bits, w2_window_bits, input_weight, swiglu_limit)
-
-
 def _project_bf16(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
                   w13_window_bits, w2_window_bits, input_weight, swiglu_limit):
     from ..rdna_fragment_wire import RDNAFragmentWire
@@ -205,29 +178,6 @@ def _project_bf16(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
     h = rdna_regdirect_bf16.routed_gate_up(x_in, w13, rt, limit=float(swiglu_limit))
     r = rdna_regdirect_bf16.routed_down(h, w2, rt, sorted_input=True, mul_weight=not input_weight)
     return rdna_regdirect_bf16.token_sum(r, rt.top_k, shared=shared)
-
-
-@_rdna_routed_bf16.register_fake
-def _rdna_routed_bf16_fake(
-    x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
-    inter, hidden, w13_window_bits, w2_window_bits, input_weight, swiglu_limit,
-):
-    return torch.empty((x.shape[0], int(hidden)), dtype=torch.bfloat16, device=x.device)
-
-
-def _run_routed_e4m3(
-    x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
-    inter, hidden, w13_window_bits, w2_window_bits, input_weight, swiglu_limit, *, two_term: bool,
-):
-    if int(x.shape[0]) == 0:
-        return torch.empty((0, int(hidden)), dtype=torch.bfloat16, device=x.device)
-    if input_weight and int(expert_ids.shape[1]) != 1:
-        raise GrammarError("apply_router_weight_on_input requires top_k == 1")
-    experts = int(w13_planes[1].shape[0])
-    x_in = (x * routing_weights.float().reshape(-1, 1).to(x.dtype)).contiguous() if input_weight else x.contiguous()
-    rt = rdna_regdirect.route(expert_ids, routing_weights, experts)
-    return _project_e4m3(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
-                         w13_window_bits, w2_window_bits, input_weight, swiglu_limit, two_term=two_term)
 
 
 def _project_e4m3(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
@@ -264,62 +214,28 @@ def _project_e4m3(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
     return rdna_regdirect.token_sum(r, rt.top_k, shared=shared)
 
 
-@torch.library.custom_op(RDNA_ROUTED_FP8_PAIR[0], mutates_args=())
-def _rdna_routed_e4m3(
-    x: torch.Tensor,
-    expert_ids: torch.Tensor,
-    routing_weights: torch.Tensor,
-    shared: Optional[torch.Tensor],
-    w13_planes: List[torch.Tensor],
-    w2_planes: List[torch.Tensor],
-    inter: int,
-    hidden: int,
-    w13_window_bits: int,
-    w2_window_bits: int,
-    input_weight: bool,
-    swiglu_limit: float,
-) -> torch.Tensor:
-    return _run_routed_e4m3(
-        x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
-        inter, hidden, w13_window_bits, w2_window_bits, input_weight, swiglu_limit, two_term=False,
-    )
+def _window_routed_op(symbol, backend, project):
+    @torch.library.custom_op(symbol, mutates_args=())
+    def op(
+        x: torch.Tensor, expert_ids: Optional[torch.Tensor], routing_weights: Optional[torch.Tensor],
+        shared: Optional[torch.Tensor], w13_planes: List[torch.Tensor], w2_planes: List[torch.Tensor],
+        inter: int, hidden: int, w13_window_bits: int, w2_window_bits: int,
+        input_weight: bool, swiglu_limit: float,
+        router_logits: Optional[torch.Tensor] = None, top_k: int = 0, scoring_func: str = "sigmoid",
+        renormalize: bool = True, routed_scaling_factor: float = 1.0, bias: Optional[torch.Tensor] = None,
+        expert_inverse: Optional[torch.Tensor] = None, trusted_inverse: bool = False,
+    ) -> torch.Tensor:
+        return run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
+                          inter, hidden, w13_window_bits, w2_window_bits, (), input_weight, swiglu_limit,
+                          router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, trusted_inverse)
+
+    op.register_fake(routed_fake)
+    return op
 
 
-@_rdna_routed_e4m3.register_fake
-def _rdna_routed_e4m3_fake(
-    x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
-    inter, hidden, w13_window_bits, w2_window_bits, input_weight, swiglu_limit,
-):
-    return torch.empty((x.shape[0], int(hidden)), dtype=torch.bfloat16, device=x.device)
-
-
-@torch.library.custom_op(RDNA_ROUTED_FP8_T2_PAIR[0], mutates_args=())
-def _rdna_routed_e4m3_t2(
-    x: torch.Tensor,
-    expert_ids: torch.Tensor,
-    routing_weights: torch.Tensor,
-    shared: Optional[torch.Tensor],
-    w13_planes: List[torch.Tensor],
-    w2_planes: List[torch.Tensor],
-    inter: int,
-    hidden: int,
-    w13_window_bits: int,
-    w2_window_bits: int,
-    input_weight: bool,
-    swiglu_limit: float,
-) -> torch.Tensor:
-    return _run_routed_e4m3(
-        x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
-        inter, hidden, w13_window_bits, w2_window_bits, input_weight, swiglu_limit, two_term=True,
-    )
-
-
-@_rdna_routed_e4m3_t2.register_fake
-def _rdna_routed_e4m3_t2_fake(
-    x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
-    inter, hidden, w13_window_bits, w2_window_bits, input_weight, swiglu_limit,
-):
-    return torch.empty((x.shape[0], int(hidden)), dtype=torch.bfloat16, device=x.device)
+_rdna_routed_bf16 = _window_routed_op(RDNA_ROUTED_BF16_PAIR[0], rdna_regdirect_bf16, _project_bf16)
+_rdna_routed_e4m3 = _window_routed_op(RDNA_ROUTED_FP8_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=False))
+_rdna_routed_e4m3_t2 = _window_routed_op(RDNA_ROUTED_FP8_T2_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=True))
 
 
 class PreparedRdnaWindowDenseModule:
@@ -450,7 +366,7 @@ def prepare_rdna_window_dense(
 ) -> PreparedRdnaWindowDenseModule:
     """Pack compact per-role BF16/FP8 units into a resident RDNA dense module."""
 
-    dev = torch.device("cuda" if device is None else device)
+    dev = _target.canonical_device(device)
     _target.require_rdna_device(dev, context)
     if family not in ("value", "e4m3"):
         raise ValueError(f"{context}: unsupported RDNA window family {family!r}")
@@ -480,14 +396,6 @@ def prepare_rdna_window_dense(
         names, stacks, role_rows=role_rows, window_bits=wbits,
         columns=columns, device=dev, family=family, two_term=two_term,
     )
-
-
-_rdna_routed_bf16_monolithic = monolithic_op(
-    RDNA_ROUTED_BF16_PAIR[0], rdna_regdirect_bf16, _project_bf16)
-_rdna_routed_e4m3_monolithic = monolithic_op(
-    RDNA_ROUTED_FP8_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=False))
-_rdna_routed_e4m3_t2_monolithic = monolithic_op(
-    RDNA_ROUTED_FP8_T2_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=True))
 
 
 class ResidentRdnaWindowMoE(ResidentRdnaMoE):
@@ -531,13 +439,6 @@ class ResidentRdnaWindowMoE(ResidentRdnaMoE):
     def _planes(self):
         return ([*stack.wire.planes(), stack.tables, stack.scales] for stack in (self.w13, self.w2))
 
-    def _ops(self):
-        if self.family == "value":
-            return _rdna_routed_bf16, _rdna_routed_bf16_monolithic
-        if self.two_term:
-            return _rdna_routed_e4m3_t2, _rdna_routed_e4m3_t2_monolithic
-        return _rdna_routed_e4m3, _rdna_routed_e4m3_monolithic
-
 
 def prepare_rdna_window_moe_from_units(
     gate_units: Sequence,
@@ -552,7 +453,7 @@ def prepare_rdna_window_moe_from_units(
 ) -> ResidentRdnaWindowMoE:
     """Pack per-expert gate/up/down BF16/FP8 units into a resident RDNA MoE owner."""
 
-    dev = torch.device("cuda" if device is None else device)
+    dev = _target.canonical_device(device)
     _target.require_rdna_device(dev, context)
     if family not in ("value", "e4m3"):
         raise ValueError(f"{context}: unsupported RDNA window family {family!r}")

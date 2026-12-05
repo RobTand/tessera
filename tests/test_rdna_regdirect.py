@@ -510,6 +510,17 @@ def test_topk_route_planes_match_a_per_token_oracle(scoring_func):
     assert checked == 108
 
 
+def test_grouped_sigmoid_bias_keeps_fp32_before_selection():
+    from tessera.routed_class_dispatch import _rdna_topk_route_planes
+
+    logits = torch.tensor([[0., 2. ** -8]], dtype=torch.bfloat16)
+    bias = torch.tensor([2. ** -11, 0.])
+    assert (logits.sigmoid() + bias).argmax().item() == 0
+    assert (logits.float().sigmoid() + bias).argmax().item() == 1
+    ids, _ = _route_ids(_rdna_topk_route_planes(logits, top_k=1, bias=bias))
+    assert ids.tolist() == [1]
+
+
 def test_topk_route_planes_select_numbers_then_score_then_lower_expert():
     from tessera.routed_class_dispatch import _rdna_topk_route_planes
 

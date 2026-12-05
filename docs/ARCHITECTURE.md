@@ -1335,12 +1335,17 @@ Eager routing above 16 routes validates all IDs and reads the largest expert cou
 Stream capture and eager routes of at most 16 use the average count and check the IDs on the device.
 `routed_class_dispatch.rdna_topk_route` (`topk_route` on each binding) starts from router logits [T, E] (FP32, BF16 or FP16): sigmoid or softmax FP32 scores, an optional FP32 selection-only bias, `top_k <= 16` successive maxima (a number beats NaN, a larger score wins, then the lower expert; +0 equals -0), the chosen scores summed in rank order for renormalization, then `routed_scaling_factor`.
 On ROCm, `topk_route_pack_kernel` does the selection and the same `route_pack_waves` sort in one launch while the tables fit the 64 KiB workgroup LDS (`topk_route_waves`: `4 * W * (E + 1) + 6 * routes` bytes, one wave per token up to 32; E=32 top_k=4 fits up to 2,725 tokens). Larger tables run `topk_select_kernel` and `route_pack_kernel` with the same picks, so both paths write the same bytes, and `_rdna_topk_route_planes` is the torch reference in the same FP32 order.
-Its IDs lie in `[0, E)` by construction, so it issues no `_assert_async` unless an `expert_inverse` that the caller did not validate at load (`trusted_inverse=False`) could map one out of range. Parity with vLLM's Inductor `grouped_topk` (softmax sum order, the renormalization sum order, tie and NaN order) is a design choice that no served measurement has attested yet.
-After weight loading, the vLLM BF16, FP8 T1/T2 and W4A4 RDNA owners accept router logits directly for local sigmoid or softmax top-k.
-This includes a single expert group, live FP32 selection bias and optional renormalization. Only grouped and biased routers apply the layer's scale in pinned vLLM.
-The method requires a supported routing method, at most 16 picks and at most 16,383 experts.
-EP, EPLB, LoRA, custom routing, input weighting and enabled or unknown routed-expert capture keep vLLM's modular route.
-The monolithic op uses the same projections and route telemetry. It passes a validated storage permutation to the route pack only when the permutation changes IDs.
+Its IDs lie in `[0, E)` by construction. Only an unvalidated storage permutation needs a device bounds check.
+Pinned vLLM Inductor kernel `triton_poi_fused_add_sigmoid_unsqueeze_0` widens BF16 logits to FP32 before sigmoid and bias addition.
+The RDNA kernel uses the same score precision. Eager PyTorch `grouped_topk` rounds sigmoid to BF16 before adding the bias, which can change the selected expert.
+Served parity for ties, NaNs and reduction order still needs a measurement.
+After weight loading, the vLLM method looks up the layer name in `compilation_config.static_forward_context`.
+The runner must own this exact expert layer. Its router must be `GroupedTopKRouter`, `FusedTopKRouter` or `FusedTopKBiasRouter`.
+The method checks the router's score, bias, scale, renormalization and pick count against the layer. The plain router applies unit scale.
+Grouped routing requires one group and at least two experts. The RDNA kernels support at most 16 picks and 16,383 experts.
+Hash tables, vision sentinels, replay, capture, fused shared experts, EPLB, EP, LoRA and input weighting keep routing in vLLM.
+For each family, modular and monolithic calls use the same published operator and projections. Route telemetry names that operator.
+The monolithic call passes a validated storage permutation only when it changes IDs.
 The runner owns shared experts and TP reduction. W4A4 clears padded input, logits and output rows.
 These policies can select different tile widths and slice counts while preserving bitwise-identical FP32 summation order.
 Gate/up and down reuse these prefixes.

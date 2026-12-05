@@ -824,7 +824,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
     class TesseraMoEMethod(RdnaRoutingMethod, FusedMoEMethodBase):
         def __init__(self, moe):
             super().__init__(moe)
-            self._routing_model = routing_model_config()
+            self._routing_config = routing_model_config()
             self._mode = mode if research_selected is None else 'research_selected'
             self._research_phase = 'new'
             self._packed = self._native = self._rank_local_intake = self._expert_inverse = None

@@ -2377,7 +2377,6 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":errors",
         ":rdna_fragment_wire_a4",
         ":rdna_quant",
         ":rdna_regdirect_a4",
@@ -2410,6 +2409,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":errors",
         ":moe_activation",
         ":routed_class_dispatch",
     ],
@@ -2439,7 +2439,6 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":errors",
         ":rdna_fragment_wire",
         ":rdna_quant",
         ":rdna_regdirect",
