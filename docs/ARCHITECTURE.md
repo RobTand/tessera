@@ -19,7 +19,8 @@ Before allocation, the loader checks the live model's tie setting, padded vocabu
 Resident tensors hold the packed columns, bit offsets, rates, lookup values and scales.
 The endpoint receipt lists each buffer on a populated rank. A padding-only rank holds zero gather bytes.
 The stock twin stores the dequantized embedding under its original weight name.
-Gather has its own route record. The projection census requires the declared structure and record kind to identify the same supported projection before it checks the launch.
+Gather has its own route record. The census checks declared structure against observed kind before launch lookup or fallback for body and MTP draft records.
+A mismatch or unsupported structure gives the record zero cell coverage and makes launch agreement false.
 
 ## Standalone RDNA window projections
 

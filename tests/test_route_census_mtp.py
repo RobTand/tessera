@@ -193,7 +193,7 @@ def _evaluate(observations):
     module = "model.layers.45.mtp_block.mlp.experts"
     return census.validate_draft_route_records(
         {"decode": observations}, source_to_module={source: module},
-        draft_declared={source: "TESSERA_E4M3"},
+        draft_declared={source: "TESSERA_E4M3"}, draft_structures={source: "routed_moe"},
         target_identities=[_draft_observation(rank, world=len(observations))["identity"]
                            for rank in range(len(observations))],
         phase_regimes={"decode": "decode"}, mode="resident",
@@ -229,11 +229,11 @@ def test_draft_validation_refuses_absent_fresh_route():
 
 
 def test_draft_validation_preserves_original_owner_and_actual_module():
-    records, owners, by_rank, identities, problems, refusals = _evaluate(
+    records, owners, by_rank, identities, problems, refusals, invalid_structure = _evaluate(
         [_draft_observation()])
     source = "model.language_model.layers.45.mlp.experts"
     module = "model.layers.45.mtp_block.mlp.experts.routed_experts"
-    assert problems == []
+    assert problems == [] and invalid_structure is False
     assert owners["decode"][module] == "model.layers.45.mtp_block.mlp.experts"
     assert module in records["decode"] and module in by_rank[0]["decode"]
     assert identities[0]["rank"] == 0 and refusals[0]["decode"] == {}

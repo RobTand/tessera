@@ -32,7 +32,8 @@ from pathlib import Path
 
 import pytest
 
-from tessera.serving.contract import CENSUS_PHASE_REGIMES
+from tessera.serving.contract import (
+    CENSUS_PHASE_REGIMES, PAYLOAD_FAMILY_BY_ROUTE, load_serving_contract)
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "tools" / "tessera_route_census.py"
@@ -62,7 +63,6 @@ def _replay(fixture, *, plan, with_draft=True):
     pytest.importorskip("torch")  # the routes that own the launch sets import torch
     tool = _tool()
     from tessera.serving import bf16_route, fp8_route, moe_route, nvfp4_route
-    from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE, load_serving_contract
     from tessera.serving.scheme import (
         ROUTES, TESSERA_BF16, TESSERA_FAMILIES, TESSERA_FP8, TESSERA_NVFP4)
 
@@ -70,6 +70,7 @@ def _replay(fixture, *, plan, with_draft=True):
     groups = config["quantization_config"]["config_groups"]
     declared = {t: g["scheme"]["family"] for g in groups.values() for t in g["targets"]}
     rungs = {t: tool.declared_rung(g["scheme"]) for g in groups.values() for t in g["targets"]}
+    structures = {t: g["scheme"]["structure"] for g in groups.values() for t in g["targets"]}
     body, draft_declared = tool.partition_glm_mtp_targets(config, declared)
     mapping = fixture["declared_name_mapping"]
     ranks = fixture["ranks"]
@@ -105,6 +106,7 @@ def _replay(fixture, *, plan, with_draft=True):
         policy_prefixes=tuple(f"{family}:" for family in TESSERA_FAMILIES),
         draft=({"arms": draft["arms"], "declared": draft_declared,
                 "rungs": {t: rungs[t] for t in draft_declared},
+                "structures": {t: structures[t] for t in draft_declared},
                 "source_to_module": draft["source_to_module"],
                 "speculative_config": draft["speculative_config"],
                 "batch_prompts": draft["requested_batch_prompts"],
@@ -154,6 +156,66 @@ def test_a_collapsed_table_names_its_phases_through_the_contract():
 
 # --- the served records -----------------------------------------------------
 
+
+@pytest.mark.parametrize(("structure", "kind"), [
+    pytest.param("routed_moe", "moe", id="matching"),
+    pytest.param("dense", "moe", id="dense-declaration"),
+    pytest.param("embedding_gather", "moe", id="embedding-declaration"),
+    pytest.param("routed_moe", "embedding_gather", id="embedding-record"),
+    pytest.param("routed_moe", "dense", id="dense-record"),
+])
+def test_draft_census_checks_declared_structure(structure, kind):
+    tool = _tool()
+    fixture = _fixture()
+    plan = _k1_plan(tool, fixture)
+    family, operator = "TESSERA_BF16", "bf16_unquantized"
+    source, module = next(iter(fixture["draft"]["source_to_module"].items()))
+    name = module + ".routed_experts"
+    cell = next(c for c in load_serving_contract()["lane_eligibility"]["cells"]
+                if c["family"] == PAYLOAD_FAMILY_BY_ROUTE[family] and c["regime"] == "batch"
+                and c["structure"] == "routed_moe" and c["platform"] == "sm_121"
+                and "eager" in c["runtime"]["execution_modes"]
+                and c["activation_contract"] == operator and "5be13705" in c["runtime"]["image"])
+    symbol, decoder = (cell["executes"][0][k] for k in ("symbol", "decoder"))
+    identity = {"rank": 0, "world_size": 1}
+
+    def records(target, m, observed):
+        return {target: {"kind": observed, "state": "served", "policy": f"{family}:resident",
+                         "contract": operator, "shape": f"M{m}:N64:K64",
+                         "symbol": symbol, "decoder": decoder}}
+
+    prefill_m, generation_m = (plan["expected_m"][p] for p in (PREFILL, GENERATION))
+    mapping = {source: module}
+    row = {"identity": identity, "name_mapping": mapping, "lane_refusals": {},
+           "calls": 2, "unclassified_calls": 0, "mixed_shape_calls": 0,
+           "by_regime": {"batch": {"calls": 2, "first_m": prefill_m, "latest_m": generation_m,
+                                    "first": records(name, prefill_m, kind),
+                                    "latest": records(name, generation_m, kind)}}}
+    result = tool.validate_census_observations(
+        phases_by_rank={p: [records("body", m, "moe")] for p, m in plan["expected_m"].items()},
+        identities=[identity], refusals_by_rank=[{}], declared={"body": family},
+        declared_rungs={"body": 1024}, phase_plan=plan, mode="resident", platform=cell["platform"],
+        runtime_image=cell["runtime"]["image"], execution_mode="eager", compiled=False, cells=[cell],
+        contract_for={family: operator}, expected=lambda *_: {(symbol, decoder)},
+        symbol_for={}, symbol_base=lambda value: value, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+        policy_prefixes=(f"{family}:",),
+        draft={"arms": {"decode_arm": [row]}, "declared": {source: family}, "rungs": {source: 1024},
+               "structures": {source: structure}, "source_to_module": mapping,
+               "batch_prompts": 0, "speculative_config": fixture["draft"]["speculative_config"],
+               "native_decoder": lambda _: decoder, "supported_families": {family}})
+    agreement = result["draft"]["cell_launch_agreement"]
+    if (structure, kind) == ("routed_moe", "moe"):
+        assert result["problems"] == [] and agreement["agrees"] is True
+        expected_coverage = 1
+    else:
+        for phase in CENSUS_PHASE_REGIMES:
+            assert any(p.startswith(f"draft rank 0 {phase}: {name} structure={structure!r} kind={kind!r}")
+                       for p in result["problems"]), result["problems"]
+        assert agreement["agrees"] is False
+        expected_coverage = 0
+    (block,) = agreement["structures"].values()
+    assert {p: entry["covered_by_cell"] for p, entry in block["phases"].items()} == {
+        p: expected_coverage for p in CENSUS_PHASE_REGIMES}
 
 
 def test_the_r5_records_replay_clean_under_the_k1_plan():
