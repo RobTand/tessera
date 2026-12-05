@@ -6,10 +6,10 @@ chains of a span's two rates ran one after the other on the device.  The span
 now yields every rate's call at once, and the batch driver runs them on
 separate CUDA streams (``encode._run_group``).  Two properties are pinned:
 
-* the unit's generator yields a span's calls together: one ``_TrellisCall``
-  per rate present in the span, rates ascending, and together they cover the
-  span's columns.  Before the change the first yield was a single call, so
-  that test fails there;
+* a span's rate calls reach ``_run_group`` together: one ``(rate, targets,
+  weights)`` per rate present in the span, rates ascending, and together they
+  cover the span's columns.  Before the change the first yield was a single
+  call, so that test fails there;
 * the group run on streams writes the same bytes, codes, anchors, body bits
   and planes as the same group run one rate at a time on the caller's stream
   (``TESSERA_WINDOW_RATE_STREAMS=0``), at the mixed-rate BF16 rung the PACT
@@ -22,7 +22,7 @@ import torch
 
 from tessera.alphabet import BF16_GRID
 from tessera.compensate import block_ldl, regularize_hessian
-from tessera.encode import _TrellisCall, _encode_unit_steps
+from tessera.encode import _Pass, _Schedule, _encode_unit_steps
 from tessera.errors import GrammarError
 from tessera.export import (
     DEFAULT_CODE, ActivationSource, _plan_for, _resolve_recipe, encode_linear, encode_linears, encode_linears_planes,
@@ -51,7 +51,7 @@ def _hessian(seed, device):
     return (x.T @ x).to(device=device, dtype=torch.float32)
 
 
-def test_a_window_span_yields_every_rate_at_once():
+def test_a_window_span_runs_every_rate_at_once(monkeypatch):
     # The exporter's resolution (``encode_linears_planes``), not the bare
     # recipe: it fills the CHANNEL plane's source spread.
     recipe = _resolve_recipe(BF16_GRID, None, None, None, None, None, None, None)(Q256)
@@ -70,11 +70,23 @@ def test_a_window_span_yields_every_rate_at_once():
     )
     first = steps.send(None)
     steps.close()
-    assert isinstance(first, tuple), f"one call per yield, got {type(first).__name__}"
-    assert all(isinstance(call, _TrellisCall) for call in first)
-    assert [call.rate for call in first] == [4, 5]
-    assert [call.targets.shape[1] for call in first] == [
-        sum(1 for r in first_block if r == 4), sum(1 for r in first_block if r == 5)]
+    assert isinstance(first, _Pass)
+    import tessera.encode as encode_mod
+
+    class Seen(Exception):
+        pass
+
+    seen = []
+
+    def spy(calls, schedule, nonfinite):
+        seen.append([(rate, targets.shape[1]) for rate, targets, _ in calls])
+        raise Seen
+
+    monkeypatch.setattr(encode_mod, "_run_group", spy)
+    with pytest.raises(Seen):
+        encode_mod._run_pass([first], torch.zeros((), dtype=torch.bool))
+    assert seen == [[(4, sum(1 for r in first_block if r == 4)),
+                     (5, sum(1 for r in first_block if r == 5))]]
 
 
 def _encode(weights, per_unit):
@@ -147,10 +159,15 @@ def test_overflowing_window_encode_refuses_bytes(count, refits, device):
     assert type(error.value).__name__ == "NonFiniteWindowCost"
 
 
-def test_trellis_call_same_call_as_checks_table_provenance():
+def test_a_pass_checks_its_window_table_provenance():
     t = torch.zeros(4, 4)
-    a = _TrellisCall(body=BodyKind.WINDOW, rate=7, targets=t, weights=None,
-                     window_bits=14, window_table_key=("E2M1x2", 14, None, 0, 16))
-    b = _TrellisCall(body=BodyKind.WINDOW, rate=7, targets=t, weights=None,
-                     window_bits=14, window_table_key=("E2M1x2", 14, None, 1, 16))
-    assert not a.same_call_as(b)
+    schedule = _Schedule(
+        rates=(7,) * 4, rows=4, arity=1, body=BodyKind.WINDOW, body_dtype=torch.uint8,
+        vectors=t, forests={}, code=DEFAULT_CODE, completion=0, span=1, window_codes=None,
+        window_bits=14, window_table_key=("E2M1x2", 14, None, 0, 16), ldl_block=32,
+        reach_floor=False,
+    )
+    other = dataclasses.replace(schedule, window_table_key=("E2M1x2", 14, None, 1, 16))
+    a = _Pass(schedule, t, t, None, None, ())
+    assert a.same_pass_as(_Pass(dataclasses.replace(schedule), t, t, None, None, ()))
+    assert not a.same_pass_as(_Pass(other, t, t, None, None, ()))

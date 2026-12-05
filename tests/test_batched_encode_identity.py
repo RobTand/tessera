@@ -326,3 +326,308 @@ def test_a_rung_at_its_cap_reads_its_codes_without_a_completion_choice(monkeypat
         assert not bool(one.completion_bits.any())
         for plane in ("codes", "anchors", "body_bits", "completion_bits", "scale_refine"):
             assert torch.equal(getattr(batched, plane), getattr(one, plane)), plane
+
+
+def _same_unit(one, batched):
+    import dataclasses
+
+    for field in dataclasses.fields(one):
+        a, b = getattr(one, field.name), getattr(batched, field.name)
+        if isinstance(a, torch.Tensor):
+            assert torch.equal(a, b), field.name
+        else:
+            assert a == b, field.name
+
+
+def _mixed(cols, rate_of):
+    return tuple(rate_of(i) for i in range(cols))
+
+
+# id, grid, rates(cols), body kwargs, cols, LDLQ, weight dtype.  ``rows=10``
+# leaves each unit's ``[rows, 48]`` fp32 slab off the 512-byte granule, so a
+# stacked buffer that is not pitched starts unit 1 somewhere else.
+_BATCH_CASES = [
+    ("tcq-e2m1-irregular-mix-lut", E2M1_GRID, lambda c: _mixed(c, lambda i: 2 if i % 7 < 2 else 3),
+     dict(body=BodyKind.TCQ, completion=None, scale_plane="LUT", trellis_weighting="scale"),
+     48, True, torch.float32),
+    ("tcq-k2-cap-channel-floor", K2, lambda c: (7,) * c,
+     dict(body=BodyKind.TCQ, completion=0, scale_plane="CHANNEL", trellis_weighting="scale",
+          refit_reach_floor=True),
+     48, True, torch.float32),
+    ("tcq-k2-headroom-lut", K2, lambda c: (6,) * c,
+     dict(body=BodyKind.TCQ, completion=None, scale_plane="LUT"),
+     48, True, torch.float32),
+    ("tcq-e2m1-span2-lut", E2M1_GRID, lambda c: (2,) * c,
+     dict(body=BodyKind.TCQ, completion=None, span=2, scale_plane="LUT",
+          trellis_weighting="scale"),
+     48, True, torch.float32),
+    ("tcq-e2m1-s6b-plain", E2M1_GRID, lambda c: _mixed(c, lambda i: 2 + i % 2),
+     dict(body=BodyKind.TCQ, completion=None, scale_plane="S6B", trellis_weighting="scale"),
+     64, False, torch.bfloat16),
+    ("window-e4m3-bresenham-channel-floor", E4M3_GRID, lambda c: _mixed(c, lambda i: 3 + i % 2),
+     dict(body=BodyKind.WINDOW, window_bits=10, scale_plane="CHANNEL", trellis_weighting="scale",
+          refit_reach_floor=True),
+     48, True, torch.float32),
+    ("window-e4m3-mx", E4M3_GRID, lambda c: (4,) * c,
+     dict(body=BodyKind.WINDOW, window_bits=10, scale_plane="MX", trellis_weighting="scale"),
+     64, True, torch.float32),
+    ("window-k2-lut", K2, lambda c: (6,) * c,
+     dict(body=BodyKind.WINDOW, window_bits=12, scale_plane="LUT", trellis_weighting="scale"),
+     48, True, torch.float32),
+    ("window-e4m3-two-runs-channel-plain", E4M3_GRID, lambda c: _mixed(c, lambda i: 4 if i < 24 else 5),
+     dict(body=BodyKind.WINDOW, window_bits=10, scale_plane="CHANNEL", trellis_weighting="scale"),
+     48, False, torch.bfloat16),
+]
+
+
+@pytest.mark.parametrize("label,grid,rates_of,kw,cols,with_ldl,dtype", _BATCH_CASES,
+                         ids=[c[0] for c in _BATCH_CASES])
+def test_three_units_through_the_batched_pass_are_each_unit_alone(
+        label, grid, rates_of, kw, cols, with_ldl, dtype):
+    """``encode_units`` at B=3 against ``encode_unit`` per unit, every
+    ``EncodedUnit`` field, across both bodies, all four scale planes, arity 1
+    and 2, completion level 0 and above it, span 1 and 2, slice and tensor
+    column indices, the reach floor, and the plain pass beside LDLQ
+    (tessera#2472).
+
+    The invariant the batched pass must keep, so it passes on the base too.
+    """
+    from tessera.alphabet import build_forest
+    from tessera.manifest import ScalePlaneKind
+
+    rows = 10
+    rates = rates_of(cols)
+    kw = dict(kw, scale_plane=ScalePlaneKind[kw["scale_plane"]], scale_refit=2)
+    forest = (grid if kw["body"] is BodyKind.WINDOW
+              else {r: build_forest(r, grid=grid) for r in sorted(set(rates))})
+    weights = [_cpu_weights(s, rows=rows, cols=cols).to(dtype) for s in (21, 22, 23)]
+    ldl = [_cpu_ldl(s, cols=cols) for s in (31, 32, 33)] if with_ldl else [None] * 3
+    if with_ldl:
+        kw["ldl_block"] = CPU_BLOCK
+    alone = [encode_unit(w, forest, rates, DEFAULT_CODE, ldl=l, **kw)
+             for w, l in zip(weights, ldl)]
+    together = encode_units(weights, forest, rates, DEFAULT_CODE,
+                            ldl=ldl if with_ldl else None, **kw)
+    assert len(together) == 3
+    for one, batched in zip(alone, together):
+        _same_unit(one, batched)
+    assert not torch.equal(together[0].codes, together[1].codes)
+
+
+def test_a_unit_added_to_the_batch_adds_no_per_block_work():
+    """Each LDLQ block's arithmetic, gathers and scatters run once for the
+    batch; a unit adds only its own ``residual @ ldl_factor`` per block.
+
+    Counts every non-view aten op except ``mm`` that one more unit adds, at
+    4 and at 8 LDLQ blocks.  ``scale_refit=0`` keeps the data-dependent refit
+    loops out of the count.  Pre-fix (tessera#2472), each unit paid its own
+    block loop, at ``0c2812385`` (Flux ``f6TCMGuCydZ``, CPU):
+    ``AssertionError: {8: 4144, 16: 4092}``.
+    """
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    from tessera.alphabet import build_forest
+    from tessera.manifest import ScalePlaneKind
+
+    class Ops(TorchDispatchMode):
+        count = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if not func.is_view and func.overloadpacket is not torch.ops.aten.mm:
+                self.count += 1
+            return func(*args, **(kwargs or {}))
+
+    forest = build_forest(3, grid=E2M1_GRID)
+    rates = (3,) * CPU_COLS
+
+    def ops(count, block):
+        weights = [_cpu_weights(s) for s in range(count)]
+        ldl = [_cpu_ldl(40 + s, block=block) for s in range(count)]
+
+        def run():
+            return encode_units(weights, forest, rates, DEFAULT_CODE, ldl=ldl, ldl_block=block,
+                                completion=0, scale_plane=ScalePlaneKind.LUT,
+                                trellis_weighting="scale", scale_refit=0)
+
+        run()                             # warm the table caches
+        with Ops() as mode:
+            run()
+        return mode.count
+
+    per_unit = {block: ops(3, block) - ops(2, block) for block in (8, 16)}
+    assert per_unit[8] == per_unit[16], per_unit
+
+
+def test_batched_pass_handles_float64_default_dtype_and_mixed_input_dtypes():
+    """``_pitched`` stays fp32 under a non-default ``torch.get_default_dtype`` and
+    mixed-dtype ``ldl=None`` batches compute each unit's division in its own dtype."""
+    from tessera.alphabet import build_forest
+    from tessera.manifest import ScalePlaneKind
+
+    forest = build_forest(3, grid=E2M1_GRID)
+    rates = (3,) * CPU_COLS
+    w0 = _cpu_weights(61).to(torch.bfloat16)
+    w1 = _cpu_weights(62).to(torch.float64)
+    kw = dict(completion=0, scale_plane=ScalePlaneKind.LUT,
+              trellis_weighting="scale", scale_refit=1)
+    alone = [encode_unit(w, forest, rates, DEFAULT_CODE, **kw) for w in (w0, w1)]
+    together = encode_units([w0, w1], forest, rates, DEFAULT_CODE, **kw)
+    for one, batched in zip(alone, together):
+        _same_unit(one, batched)
+
+    weights = [_cpu_weights(s) for s in (71, 72)]
+    ldl = [_cpu_ldl(s) for s in (81, 82)]
+    ref = encode_units(weights, forest, rates, DEFAULT_CODE, ldl=ldl, ldl_block=CPU_BLOCK, **kw)
+    prev = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        got = encode_units(weights, forest, rates, DEFAULT_CODE, ldl=ldl, ldl_block=CPU_BLOCK, **kw)
+    finally:
+        torch.set_default_dtype(prev)
+    for want, actual in zip(ref, got):
+        _same_unit(want, actual)
+
+
+def test_batched_pass_edge_cases_grad_zero_rows_transposed_and_mixed_s6b_ldlq():
+    """Cover grad-bearing LDLQ inputs, autocast LDLQ feedback, zero-row WINDOW
+    and weighted completion encodes, isolated window_codes, transposed
+    non-contiguous LDLQ layout preservation, and mixed-dtype S6B completion."""
+    from tessera.alphabet import build_forest
+    from tessera.encode import _Pass, _Schedule, _completion_choice, _encode_unit_steps, _run_pass
+    from tessera.manifest import RotationState, ScalePlaneKind
+
+    forest = build_forest(3, grid=E2M1_GRID)
+    rates = (3,) * CPU_COLS
+    kw = dict(completion=0, scale_plane=ScalePlaneKind.LUT,
+              trellis_weighting="scale", scale_refit=1)
+
+    # 1. Grad-bearing weights and LDL factors (both B=1 and B=2).
+    w1, w2 = _cpu_weights(91), _cpu_weights(92)
+    l1, l2 = _cpu_ldl(101), _cpu_ldl(102)
+    ref1 = encode_unit(w1, forest, rates, DEFAULT_CODE, ldl=l1, ldl_block=CPU_BLOCK, **kw)
+    ref2 = encode_unit(w2, forest, rates, DEFAULT_CODE, ldl=l2, ldl_block=CPU_BLOCK, **kw)
+    got1 = encode_unit(w1.clone().requires_grad_(True), forest, rates, DEFAULT_CODE,
+                       ldl=l1.clone().requires_grad_(True), ldl_block=CPU_BLOCK, **kw)
+    _same_unit(ref1, got1)
+    got_pair = encode_units(
+        [w1.clone().requires_grad_(True), w2.clone().requires_grad_(True)],
+        forest, rates, DEFAULT_CODE,
+        ldl=[l1.clone().requires_grad_(True), l2.clone().requires_grad_(True)],
+        ldl_block=CPU_BLOCK, **kw,
+    )
+    _same_unit(ref1, got_pair[0])
+    _same_unit(ref2, got_pair[1])
+
+    # 1b. Autocast-enabled LDLQ feedback uses `@` (preserving autocast dtype) at B=1 and B=2;
+    # check against an independently computed BF16 feedback target (not just B=1 vs B=2).
+    ac_step = _encode_unit_steps(
+        w1, forest, rates, DEFAULT_CODE, rotation=RotationState.NONE,
+        scale_plane=ScalePlaneKind.CHANNEL, refit_reach_floor=True,
+        ldl=l1, ldl_block=CPU_BLOCK, scale_refit=1, completion=0,
+    )
+    ac_pass = ac_step.send(None)
+    ac_step.close()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        ac_units, ac_target = _run_pass([ac_pass], None)[0]
+    res_hi = ac_pass.base[:, CPU_BLOCK:] - ac_units[:, CPU_BLOCK:] * ac_pass.scale
+    want_bf16 = ac_pass.base[:, :CPU_BLOCK] + (
+        res_hi.to(torch.bfloat16) @ ac_pass.ldl[CPU_BLOCK:, :CPU_BLOCK].to(torch.bfloat16)
+    )
+    want_fp32 = ac_pass.base[:, :CPU_BLOCK] + (res_hi @ ac_pass.ldl[CPU_BLOCK:, :CPU_BLOCK])
+    assert torch.equal(ac_target[:, :CPU_BLOCK], want_bf16)
+    assert not torch.equal(ac_target[:, :CPU_BLOCK], want_fp32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        ac_alone = [encode_unit(w, forest, rates, DEFAULT_CODE, ldl=l, ldl_block=CPU_BLOCK, **kw)
+                    for w, l in ((w1, l1), (w2, l2))]
+        ac_batch = encode_units([w1, w2], forest, rates, DEFAULT_CODE,
+                                ldl=[l1, l2], ldl_block=CPU_BLOCK, **kw)
+    for one, batched in zip(ac_alone, ac_batch):
+        _same_unit(one, batched)
+
+    # 2. Zero-row WINDOW / CHANNEL encode + isolated window_codes + weighted zero-row completion.
+    empty = torch.zeros(0, CPU_COLS, dtype=torch.float32)
+    z1 = encode_unit(empty, E4M3_GRID, (4,) * CPU_COLS, DEFAULT_CODE,
+                     body=BodyKind.WINDOW, window_bits=6,
+                     scale_plane=ScalePlaneKind.CHANNEL,
+                     trellis_weighting="none", scale_refit=0)
+    z2 = encode_units([empty, empty.clone()], E4M3_GRID, (4,) * CPU_COLS, DEFAULT_CODE,
+                      body=BodyKind.WINDOW, window_bits=6,
+                      scale_plane=ScalePlaneKind.CHANNEL,
+                      trellis_weighting="none", scale_refit=0)
+    assert z1.codes.shape == (0, CPU_COLS)
+    assert z2[0].window_codes is not z2[1].window_codes
+    saved_wc = z2[1].window_codes.clone()
+    z2[0].window_codes[0] ^= 1
+    assert torch.equal(z2[1].window_codes, saved_wc)
+    z2[0].window_codes[0] ^= 1
+    for zb in z2:
+        _same_unit(z1, zb)
+    c_zero = _completion_choice(
+        torch.zeros(0, 4, 1, 1), torch.zeros(0, 4, 2, 1), torch.zeros(0, 4), 0, 1,
+    )
+    assert c_zero.shape == (0, 4)
+
+    # 3. Transposed (column-major) non-contiguous weights under LDLQ preserve strides on units.
+    g = torch.Generator().manual_seed(111)
+    t1 = (torch.randn(CPU_COLS, 10, generator=g) * 0.1).T
+    t2 = (torch.randn(CPU_COLS, 10, generator=g) * 0.1).T
+    assert not t1.is_contiguous() and not t2.is_contiguous()
+    step_t = _encode_unit_steps(
+        t1, forest, rates, DEFAULT_CODE, rotation=RotationState.NONE,
+        ldl=l1, ldl_block=CPU_BLOCK, **kw,
+    )
+    first_pass = step_t.send(None)
+    step_t.close()
+    assert first_pass.base.stride() == t1.stride()
+    out_units, _ = _run_pass([first_pass], None)[0]
+    assert out_units.stride() == t1.stride()
+    t_alone = [encode_unit(w, forest, rates, DEFAULT_CODE, rotation=RotationState.NONE,
+                           ldl=l, ldl_block=CPU_BLOCK, **kw)
+               for w, l in ((t1, l1), (t2, l2))]
+    t_batch = encode_units([t1, t2], forest, rates, DEFAULT_CODE, rotation=RotationState.NONE,
+                           ldl=[l1, l2], ldl_block=CPU_BLOCK, **kw)
+    for one, batched in zip(t_alone, t_batch):
+        _same_unit(one, batched)
+
+    # 4. Mixed-dtype [fp32, fp64] S6B scale plane with LDLQ and completion > 0 (no rotation).
+    forest2 = build_forest(2, grid=E2M1_GRID)
+    rates2 = (2,) * CPU_COLS
+    m32 = _cpu_weights(121).to(torch.float32)
+    m64 = _cpu_weights(122).to(torch.float64)
+    s6b_kw = dict(rotation=RotationState.NONE, completion=1, scale_plane=ScalePlaneKind.S6B,
+                  trellis_weighting="scale", scale_refit=1)
+    m_alone = [encode_unit(w, forest2, rates2, DEFAULT_CODE, ldl=l, ldl_block=CPU_BLOCK, **s6b_kw)
+               for w, l in ((m32, l1), (m64, l2))]
+    m_batch = encode_units([m32, m64], forest2, rates2, DEFAULT_CODE,
+                           ldl=[l1, l2], ldl_block=CPU_BLOCK, **s6b_kw)
+    for one, batched in zip(m_alone, m_batch):
+        _same_unit(one, batched)
+
+    # 5. _Pass.same_pass_as refuses differing vectors or window_codes even with matching keys.
+    v_a = torch.zeros(4, 1)
+    v_b = torch.ones(4, 1)
+    wc_a = torch.zeros(4, dtype=torch.uint8)
+    wc_b = torch.ones(4, dtype=torch.uint8)
+    s_a = _Schedule(
+        rates=(2, 2), rows=2, arity=1, body=BodyKind.WINDOW, body_dtype=torch.uint8,
+        vectors=v_a, forests={}, code=DEFAULT_CODE, completion=0, span=1,
+        window_codes=wc_a, window_bits=2, window_table_key=("k",), ldl_block=2,
+        reach_floor=False,
+    )
+    s_diff_vec = _Schedule(
+        rates=(2, 2), rows=2, arity=1, body=BodyKind.WINDOW, body_dtype=torch.uint8,
+        vectors=v_b, forests={}, code=DEFAULT_CODE, completion=0, span=1,
+        window_codes=wc_a, window_bits=2, window_table_key=("k",), ldl_block=2,
+        reach_floor=False,
+    )
+    s_diff_wc = _Schedule(
+        rates=(2, 2), rows=2, arity=1, body=BodyKind.WINDOW, body_dtype=torch.uint8,
+        vectors=v_a, forests={}, code=DEFAULT_CODE, completion=0, span=1,
+        window_codes=wc_b, window_bits=2, window_table_key=("k",), ldl_block=2,
+        reach_floor=False,
+    )
+    base = torch.zeros(2, 2)
+    assert not _Pass(s_a, base, base, None, None, ()).same_pass_as(
+        _Pass(s_diff_vec, base, base, None, None, ()))
+    assert not _Pass(s_a, base, base, None, None, ()).same_pass_as(
+        _Pass(s_diff_wc, base, base, None, None, ()))
