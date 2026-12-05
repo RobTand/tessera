@@ -8,6 +8,7 @@ import sys
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from tessera.export import ActivationSource
@@ -68,6 +69,33 @@ def test_zero_count_expert_loads_and_regularizes(zero_count, resident):
         assert torch.equal(kwargs['ldl'], torch.eye(4))
         assert torch.equal(kwargs['refit_metric'], torch.ones(4))
         assert torch.equal(kwargs['refit_metric_trailing'], torch.ones(4))
+
+
+@pytest.mark.parametrize('H, expected_shapes, expected_weights', [
+    pytest.param(torch.diag(torch.tensor([0.0, 1.0, 0.0, 3.0])),
+                 [(4,)], [0.0, 1.0, 0.0, 3.0], id='nonzero-diagonal'),
+    pytest.param(torch.zeros(4, 4), [(4,), (4, 4)], [1.0]*4, id='all-zero'),
+    pytest.param(torch.eye(4).flip(0), [(4,), (4, 4)], [float('nan')]*4, id='off-diagonal'),
+])
+def test_diagonal_refit_checks_hessian_magnitude_once(H, expected_shapes, expected_weights):
+    shapes = []
+
+    class ObserveMagnitudeMask(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.bitwise_and.Scalar:
+                shapes.append(tuple(args[0].shape))
+            return func(*args, **(kwargs or {}))
+
+    provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64, fit_tokens=8)
+    source = ActivationSource({'a': H}, provenance, ldlq_sigma=None,
+                              refit_objective_trailing='h^0.5')
+    with ObserveMagnitudeMask():
+        kwargs = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)
+    assert shapes == expected_shapes
+    expected = torch.tensor(expected_weights)
+    torch.testing.assert_close(kwargs['refit_metric'], expected, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(kwargs['refit_metric_trailing'], expected.sqrt(),
+                               rtol=0, atol=0, equal_nan=True)
 
 
 def _run_denormal_probe(program, flush_denormal, *args):

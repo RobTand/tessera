@@ -233,7 +233,12 @@ def _check_refit_objective(obj: str) -> None:
             raise GrammarError(f"{obj!r} is not a diagonal power h^ALPHA") from None
 
 
-def _diagonal_refit_metric(H, objective, captured):
+def _is_zero_ieee(value, word_dtype):
+    words = value.contiguous().view(word_dtype)
+    return not bool((words & torch.iinfo(word_dtype).max).any())
+
+
+def _normalized_refit_diagonal(H, captured):
     # Inspect the captured magnitude bits so casts and denormal modes cannot hide them.
     word_dtype = {
         torch.float32: torch.int32,
@@ -243,12 +248,10 @@ def _diagonal_refit_metric(H, objective, captured):
     }.get(captured.dtype)
     if word_dtype is None:
         captured, word_dtype = H, torch.int32
-    words = captured.contiguous().view(word_dtype)
-    nonzero = (words & torch.iinfo(word_dtype).max).any().to(H.device)
     h = H.diagonal()
-    mean = h.mean()
-    normalized = torch.where(nonzero, h, 1.0) / torch.where(nonzero, mean, 1.0)
-    return normalized.pow(float(objective.removeprefix("h^")))
+    if _is_zero_ieee(captured.diagonal(), word_dtype) and _is_zero_ieee(captured, word_dtype):
+        return torch.ones_like(h)
+    return h / h.mean()
 
 
 def _coerce_refit_objective(obj, field: str):
@@ -702,10 +705,6 @@ class ActivationSource:
             kwargs["ldl"] = block_ldl(H_reg, block)
             kwargs["ldl_block"] = block
         objective = self.objective_for(scale_plane)
-        if objective == "hessian":
-            kwargs["refit_metric"] = H
-        elif objective != "plain":
-            kwargs["refit_metric"] = _diagonal_refit_metric(H, objective, captured)
         trailing = self.trailing_objective_for(scale_plane)
         # ``encode_unit`` has no sentinel for "the trailing leg is plain":
         # ``refit_metric_trailing=None`` there means *inherit the base leg*,
@@ -727,10 +726,14 @@ class ActivationSource:
                 f"{objective!r} on every pass while the config recorded "
                 "'plain'. Set the base leg to 'plain' too, or name the "
                 "trailing weight you want.")
-        if trailing == "hessian":
-            kwargs["refit_metric_trailing"] = H
-        elif trailing is not None and trailing != "plain":
-            kwargs["refit_metric_trailing"] = _diagonal_refit_metric(H, trailing, captured)
+        diagonal = None
+        for field, choice in (("refit_metric", objective), ("refit_metric_trailing", trailing)):
+            if choice == "hessian":
+                kwargs[field] = H
+            elif choice not in (None, "plain"):
+                if diagonal is None:
+                    diagonal = _normalized_refit_diagonal(H, captured)
+                kwargs[field] = diagonal.pow(float(choice.removeprefix("h^")))
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
         return kwargs
 
