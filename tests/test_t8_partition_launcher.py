@@ -285,12 +285,16 @@ def test_t8_honors_exact_done_marker(tmp_path, producer_python, qualified_source
     makes this test fail on the old wrapper, which skipped ANY marker with
     no producer, source or content validation at all.
     """
-    source, _out, stamp, manifest = bundle(tmp_path, producer_python, qualified_source)
+    plan_path = tmp_path / PLAN.relative_to(CHECKOUT)
+    plan_path.parent.mkdir(parents=True)
+    plan_path.write_text('{"model.layers.0.norm.weight":"PASSTHROUGH"}\n')
+    source, _out, stamp, manifest = bundle(
+        tmp_path, producer_python, qualified_source, plan_path=plan_path)
     _write_marker(tmp_path, stamp, json.dumps(manifest).encode())
     proc = _run_t8(tmp_path, _launch_env(
         tmp_path, TESSERA_PRODUCER_PYTHON=producer_python,
         TESSERA_PRODUCER_SOURCE=qualified_source, SOURCE_CHECKPOINT=source,
-        PYTHONPATH=CHECKOUT / "src"))
+        PYTHONPATH=CHECKOUT / "src"), cwd=tmp_path)
     text = proc.stdout + proc.stderr
     assert proc.returncode == 0, f"exact marker must skip cleanly, got rc={proc.returncode}\n{text}"
     assert "already done and verified" in text

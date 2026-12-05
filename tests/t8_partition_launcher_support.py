@@ -74,7 +74,7 @@ def tensor_file(path, names):
     path.write_bytes(struct.pack('<Q', len(raw)) + raw + b'\0\0' * len(names))
 
 
-def bundle(tmp_path, producer, source_ref):
+def bundle(tmp_path, producer, source_ref, *, plan_path=PLAN):
     source = tmp_path / 'checkpoint'
     source.mkdir()
     names = ['model.layers.0.norm.weight', 'model.layers.1.norm.weight', 'lm_head.weight']
@@ -84,7 +84,7 @@ def bundle(tmp_path, producer, source_ref):
     authority.write_text('authority-placeholder\n')
     capture = tmp_path / 'capture.json'
     capture.write_text('{}\n')
-    stamp = _full_stamp(tmp_path, producer, source_ref)
+    stamp = _full_stamp(tmp_path, producer, source_ref, plan_path=plan_path)
     out = tmp_path / 'census' / 'stubs' / f'parts-{STUB}' / 'part-0'
     out.mkdir(parents=True)
     owned = [n for n in names if parts.partition_owner(n, 8) == 0]
@@ -93,12 +93,12 @@ def bundle(tmp_path, producer, source_ref):
     (out / 'tessera_part_config.json').write_text(json.dumps({'architectures': ['Example'], 'quantization_config': {
         'quant_method': 'tessera', 'format': 'mixed-precision', 'config_groups': {}, 'ignore': []}}))
     receipt = stamp['producer_receipt']
-    opts = {'plan': json.loads(PLAN.read_text()), 'hessian_sha256': parts.sha256_file(capture),
+    opts = {'plan': json.loads(plan_path.read_text()), 'hessian_sha256': parts.sha256_file(capture),
             'producer_authority_sha256': parts.sha256_file(authority), 'input_scales_sha256': None, 'encode_batch': 1}
-    opts["plan_sha256"] = parts.sha256_file(PLAN)
+    opts['plan_sha256'] = stamp['content']['plan_sha256']
     manifest = {'schema': parts.SCHEMA, 'producer': receipt, 'encode_batch': 1, 'modules': {},
                 'requires_lanes': [],
-                'plan_sha256': parts.sha256_file(PLAN),
+                'plan_sha256': opts['plan_sha256'],
                 'totals': {'passthrough_bytes': 2 * len(owned)},
                 'export_partition': {'schema': parts.SCHEMA, 'index': 0, 'count': 8, 'source_tensors': owned,
                     'identity': {'source': parts.source_part_identity(source), 'producer': receipt, 'options': opts},
@@ -130,7 +130,7 @@ def _launch_env(tmp_path, **over):
 
 
 def _full_stamp(tmp_path, producer, source, input_scales=None,
-                input_scales_bytes=None, hessian=None):
+                input_scales_bytes=None, hessian=None, *, plan_path=PLAN):
     """Read the stamp inputs from this test directory."""
     authority = tmp_path / "producer_authority.py"
     # The authority file the launcher will be handed; same bytes _launch_env
@@ -147,7 +147,7 @@ def _full_stamp(tmp_path, producer, source, input_scales=None,
         "image": IMG, "encode_batch": 1, "window_best_form": None,
         "input_scales": scales,
         "content": {
-            "plan_sha256": sha_file(PLAN),
+            "plan_sha256": sha_file(plan_path),
             "hessian_sha256": sha_file(hessian if hessian is not None else tmp_path / "capture.json"),
             "authority_sha256": sha_file(authority),
             "input_scales_sha256": sha_file(input_scales) if scales else None,
@@ -171,7 +171,7 @@ def _write_marker(tmp_path, stamp, manifest_bytes=None):
     return mark, manifest
 
 
-def _run_t8(tmp_path, env):
+def _run_t8(tmp_path, env, *, cwd=CHECKOUT):
     return subprocess.run(
         ["bash", str(T8_LAUNCHER), STUB, "0", "8"],
-        env=env, cwd=CHECKOUT, capture_output=True, text=True, timeout=900)
+        env=env, cwd=cwd, capture_output=True, text=True, timeout=900)
