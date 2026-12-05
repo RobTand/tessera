@@ -1,0 +1,122 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "model_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "runtime_image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+  "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+  "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+  "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+  "wheel_contract_sha256": "bb0bda34b56342ac37375d13ed75c542358d44eafbf0ee75e1598cb27ed5407a",
+  "image_build_job": "\u01926TwN9YQMZh",
+  "fingerprint_jobs": {
+    "sparky": "\u01926TwVpLAtJ3",
+    "sparklina": "\u01926TwYqKg7Yj"
+  },
+  "tp_size": 1,
+  "ep": false,
+  "residency": "resident",
+  "execution_mode": "eager",
+  "graph_mode": "none",
+  "rows": [
+    {
+      "smoke_classification": "recorded",
+      "row": 1,
+      "host": "sparky",
+      "census_job": "\u01926Twoid9uJw",
+      "merge_job": "\u01926LQgrFbC79",
+      "pre_v81_replay_job": "\u01926U1M5SdvDd",
+      "sha256": {
+        "config.json": "1621fa2560b20be3a2166b4f9cfea4e631619da25e37d8b8eecd7c073daa3ae5",
+        "census.json": "914bd96486ad828f1ab0700b56479710009e3dae1b64c61c67911ec0ca005872",
+        "census-trace.json": "461de6b29f0e3277b6348cf07e995b9c02b82071726f9b3e87e3910ffdfc21b5",
+        "smoke.json": "afc8be5263fed87e1c3bdba2d94adc224bdebece25f92775bc1617ccb3251e74",
+        "prefix-logits.json": "a9700cba69da7c2255e634ff806201ec9b1566d81d76cef84056363bf16dc544"
+      }
+    },
+    {
+      "smoke_classification": "repetitive",
+      "row": 2,
+      "host": "sparklina",
+      "census_job": "\u01926U1NH28DJF",
+      "merge_job": "\u01926Lx2q5ZHk3",
+      "pre_v81_replay_job": "\u01926U45iaUbHq",
+      "sha256": {
+        "config.json": "b84ac4471b685cdf008354eab6a21ebe1d1b8ac0484f495159c39e84e4a7d264",
+        "census.json": "6c92e64baa34aaa94c5329e7f19000ccb7642d4db6b6ea42e42966b4032832b0",
+        "census-trace.json": "b4354e80c3aedd738478a0fdc3cc63aaf6fce826e3a64f6a3fd99582321b07fe",
+        "smoke.json": "bd3495376664ff0e0fe4a24c8de5e762e1ab9572dcc3d5bcd4ac8df0cfc6742f",
+        "prefix-logits.json": "0ad3687e86bed54b8f7de419e7dbfe6ee9a8b3cc0c8cc70c2d7b2e775fa6e6ea"
+      }
+    },
+    {
+      "smoke_classification": "recorded",
+      "row": 3,
+      "host": "sparklina",
+      "census_job": "\u01926U5GGUxY23",
+      "merge_job": "\u01926Q1JE1aDWw",
+      "pre_v81_replay_job": "\u01926U7P9sPoLj",
+      "sha256": {
+        "config.json": "1c72c7f35498630130488711957cce49726cc644388d5f9bdce59eaca70d529f",
+        "census.json": "a37b6ab7fb4819be36694c70d207895263b0a62159380bc70ede1bf4cd1346ea",
+        "census-trace.json": "ed42e01dbfeef0ca2ab9cca164299e4882832724f270e53064ecc17da85cab7d",
+        "smoke.json": "87135c4620902e2723b47aa976174b745959a08e6a932a046615d8f126a6dfd4"
+      }
+    },
+    {
+      "smoke_classification": "recorded",
+      "row": 4,
+      "host": "sparklina",
+      "census_job": "\u01926U7Pz8SRPm",
+      "merge_job": "\u01926M4NC3DWdd",
+      "pre_v81_replay_job": "\u01926UB7pdx3zP",
+      "sha256": {
+        "config.json": "5219c0d63a6685b486b14daa6cb27dac0c1d096ddeb62ac16acf92e1b1a2cabe",
+        "census.json": "f79535516079798e913a7c58f4ee49d2f64032bc4f227fae62c80ada1c6d3f6c",
+        "census-trace.json": "8a94c20626e1003c97ea2eacfbc229b2039af2db7708392ffde2c6210307c6c5",
+        "smoke.json": "3ebe1b6b7d983083600c954b4a47c0fd748eac256889d6c92eff6edb50002901",
+        "prefix-logits.json": "f6ed2e72167be9269c08a175fb23ef3b626c753b3a1f22acf9bb1f24b0987b60"
+      }
+    },
+    {
+      "smoke_classification": "recorded",
+      "row": 5,
+      "host": "sparky",
+      "census_job": "\u01926UB8p5EEDD",
+      "merge_job": "\u01926PvNSG83Us",
+      "pre_v81_replay_job": "\u01926UDMPzTNas",
+      "sha256": {
+        "config.json": "0ec599536c57e00a638627517b73eabd81694e2a7b178ba41d5e7b402a4f5ec2",
+        "census.json": "200baa4768f375e0ef0aa5d18356bbfe1d2430b761e5a00c4ef2580d1097bbc9",
+        "census-trace.json": "a5e4c24d2c7fae4288dcddf55106e8dcda1d8098a15cd979af17a5b766d0bf14",
+        "smoke.json": "93b273887d9af3e78f0fc4105417d2d935c048384dbbd6b85a066ed06c6a0589"
+      }
+    },
+    {
+      "smoke_classification": "recorded",
+      "row": 6,
+      "host": "sparklina",
+      "census_job": "\u01926UDNFXdNj9",
+      "merge_job": "\u01926QuphSRFuq",
+      "pre_v81_replay_job": "\u01926UFxdbc8Ab",
+      "sha256": {
+        "config.json": "db2285b902adad3b5a0c69f6602fb09346cc8b64f047db8d71df98f338ca3a60",
+        "census.json": "6696b91c5bcc02bc92e8d6cb81abbbb15dff5595917ae05161e8da28acef9e77",
+        "census-trace.json": "33dd79671d71bbad9b3e0af70a96485abf66f5fec06fc81853d76d24960ec860",
+        "smoke.json": "3ebe1b6b7d983083600c954b4a47c0fd748eac256889d6c92eff6edb50002901"
+      }
+    },
+    {
+      "smoke_classification": "recorded",
+      "row": 7,
+      "host": "sparky",
+      "census_job": "\u01926UFygFgjts",
+      "merge_job": "\u01926R2RYo6GV5",
+      "pre_v81_replay_job": "\u01926UKiEjY3Dh",
+      "sha256": {
+        "config.json": "f1ee9dccff91f78240598c04850a1c156cdb04d3fa7262cb702879caf781638a",
+        "census.json": "41767cc90ceb1dd0cc2b1471fa316801c415156e3690db4fef291e1b74ac9a03",
+        "census-trace.json": "fa89e6e1c5e6717a4c2d096558878122bfc23e71f3592d5a530bca10fd7b3b86",
+        "smoke.json": "3ebe1b6b7d983083600c954b4a47c0fd748eac256889d6c92eff6edb50002901"
+      }
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+{
+  "prefix": "The capital of France is Paris. The capital of",
+  "prompt_token_ids": [
+    760,
+    6511,
+    314,
+    9338,
+    369,
+    11751,
+    13,
+    561,
+    6511,
+    314
+  ],
+  "row": 4,
+  "mode": "raw_logits",
+  "top_tokens": [
+    {
+      "id": 9338,
+      "text": " France",
+      "logit": 16.875
+    },
+    {
+      "id": 9564,
+      "text": " Germany",
+      "logit": 16.75
+    },
+    {
+      "id": 14898,
+      "text": " Italy",
+      "logit": 16.625
+    },
+    {
+      "id": 17163,
+      "text": " Spain",
+      "logit": 16.625
+    },
+    {
+      "id": 279,
+      "text": " the",
+      "logit": 16.25
+    },
+    {
+      "id": 33200,
+      "text": " Denmark",
+      "logit": 15.6875
+    },
+    {
+      "id": 9169,
+      "text": " England",
+      "logit": 15.4375
+    },
+    {
+      "id": 8071,
+      "text": " Australia",
+      "logit": 15.0625
+    },
+    {
+      "id": 31868,
+      "text": " Belgium",
+      "logit": 14.8125
+    },
+    {
+      "id": 26707,
+      "text": " Poland",
+      "logit": 14.8125
+    },
+    {
+      "id": 14437,
+      "text": " Egypt",
+      "logit": 14.4375
+    },
+    {
+      "id": 32208,
+      "text": " Portugal",
+      "logit": 14.4375
+    },
+    {
+      "id": 30466,
+      "text": " Norway",
+      "logit": 14.375
+    },
+    {
+      "id": 22466,
+      "text": " Sweden",
+      "logit": 14.375
+    },
+    {
+      "id": 6124,
+      "text": " Japan",
+      "logit": 14.25
+    },
+    {
+      "id": 56733,
+      "text": " Bulgaria",
+      "logit": 14.0625
+    },
+    {
+      "id": 33741,
+      "text": " Austria",
+      "logit": 14.0625
+    },
+    {
+      "id": 23655,
+      "text": " Greece",
+      "logit": 14.0
+    },
+    {
+      "id": 28169,
+      "text": " Switzerland",
+      "logit": 14.0
+    },
+    {
+      "id": 41361,
+      "text": " Hungary",
+      "logit": 13.8125
+    }
+  ],
+  "top_two_margin": 0.125,
+  "greedy_token": 9338
+}

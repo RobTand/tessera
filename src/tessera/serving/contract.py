@@ -562,8 +562,9 @@ def cell_arithmetic_identity(cell: Mapping[str, Any]) -> str | None:
 
 def cell_kernel_key(cell: Mapping[str, Any]) -> tuple:
     """Key a cell by build, module kind, and the complete execution scope."""
-    _, execution_modes = cell_runtime_scope(cell)
-    return (cell_kernel_build(cell), cell["structure"], cell["platform"],
+    image, execution_modes = cell_runtime_scope(cell)
+    build = cell_kernel_build(cell)
+    return ((build, image) if cell["runtime"].get("exact_image_only") else build, cell["structure"], cell["platform"],
             cell["family"], cell["regime"], cell_residency_modes(cell), execution_modes,
             cell_activation_contract(cell), cell["runtime"].get("graph_mode", "none"))
 
@@ -575,27 +576,43 @@ def cell_key_compatibility(cells) -> dict[str, tuple]:
 
 def cell_matches_runtime(cell, *, image, execution_mode, kernel_build=None,
                          activation_contract=None, graph_mode="none") -> bool:
-    """Use a build key, or the historical image map when no build is supplied."""
+    """Match the cell image policy and any supplied build key."""
     recorded_image, modes = cell_runtime_scope(cell)
     if graph_mode == "cuda_graph":
         graph_mode = "full_replay"
     if activation_contract is None:
         activation_contract = _legacy_activation(cell.get("family"))
     if (execution_mode not in modes or activation_contract != cell_activation_contract(cell)
-            or graph_mode != cell["runtime"].get("graph_mode", "none")):
+            or graph_mode != cell["runtime"].get("graph_mode", "none")
+            or (cell["runtime"].get("exact_image_only") and image != recorded_image)):
         return False
     if kernel_build is not None:
         return cell_kernel_build(cell) == kernel_build
     return recorded_image == image
 
 
+def _cell_runtime(cell, at, required):
+    runtime = cell.get("runtime")
+    fields = RUNTIME_SCOPE_KEYS | RUNTIME_VERSION_KEYS | RUNTIME_CODE_KEYS | {
+        "kernel_build", "graph_mode", "exact_image_only"}
+    _require_keys(runtime, at, required=required, optional=fields | {"must_understand"})
+    exact = runtime.get("exact_image_only", False)
+    if not isinstance(exact, bool):
+        raise ValueError(f"{at}.exact_image_only must be a boolean")
+    marked = runtime.get("must_understand", [])
+    if (not isinstance(marked, list) or any(not isinstance(k, str) or k not in fields for k in marked)
+            or len(set(marked)) != len(marked)):
+        raise ValueError(f"{at}.must_understand must list unique known runtime fields")
+    if exact and "exact_image_only" not in marked:
+        raise ValueError(f"{at}.must_understand must include exact_image_only when true")
+    return runtime
+
+
 def cell_runtime_scope(cell: Mapping[str, Any],
                        where: str = "lane_eligibility cell") -> tuple[str, tuple[str, ...]]:
     """The explicit runtime scope a cell attests; no global image fallback."""
-    runtime = cell.get("runtime")
     at = f"{where}.runtime"
-    _require_keys(runtime, at, required=set(RUNTIME_SCOPE_KEYS),
-                  optional=RUNTIME_VERSION_KEYS | RUNTIME_CODE_KEYS | {"kernel_build", "graph_mode"})
+    runtime = _cell_runtime(cell, at, RUNTIME_SCOPE_KEYS)
     if runtime.get("graph_mode", "none") not in ("none", "full_replay"):
         raise ValueError(f"{at}.graph_mode must be none or full_replay")
     image = require_runtime_image(runtime["image"], f"{at}.image")
@@ -618,10 +635,8 @@ def cell_runtime_versions(cell: Mapping[str, Any],
     global version block; :func:`cell_runtime_scope` is the lenient reader
     for the census join.
     """
-    runtime = cell.get("runtime")
     at = f"{where}.runtime"
-    _require_keys(runtime, at, required=set(RUNTIME_SCOPE_KEYS | RUNTIME_VERSION_KEYS),
-                  optional=RUNTIME_CODE_KEYS | {"kernel_build", "graph_mode"})
+    runtime = _cell_runtime(cell, at, RUNTIME_SCOPE_KEYS | RUNTIME_VERSION_KEYS)
     out = []
     for field in ("vllm", "torch"):
         value = runtime[field]
@@ -1725,6 +1740,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     # attestation.  An entry says it now, per family, in ``executes``.
     _validate_platform_entries(block, contracts_by_family, v72=v72)
     _cell_scope: dict = {}
+    collisions = {"image": ("image",), "build": ("build", "exact_build"), "exact_build": ("build",)}
     cell_ids: set[str] = set()
     cell_structures: list[str] = []
     toolchains_by_image: dict[str, tuple[tuple[str, str], str]] = {}
@@ -1900,16 +1916,21 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                 "covers only some). An id that names a launch is a second, "
                 "unparsed spelling of `executes` -- exactly the one that went stale.")
         scope = (cell["platform"], cell["family"], cell["structure"], cell["regime"], activation, graph_mode)
+        build = cell_kernel_build(cell)
+        exact = cell["runtime"].get("exact_image_only", False)
+        build_kind = "exact_build" if exact else "build"
         for mode in modes:
             for execution_mode in execution_modes:
-                keys = (("image", runtime_image, scope, mode, execution_mode),
-                        ("build", cell_kernel_build(cell), scope, mode, execution_mode))
-                for key in keys:
-                    clash = _cell_scope.get(key)
-                    if clash is not None:
-                        raise ValueError(
-                            f"{where} ({cell['id']!r}) and {clash!r} both cover "
-                            f"{key}. Overlapping lookup scopes would make the answer depend on table order.")
+                base = (*scope, mode, execution_mode)
+                keys = (("image", runtime_image), (build_kind, build))
+                for kind, value in keys:
+                    key = (kind, value, base)
+                    for prior_kind in collisions[kind]:
+                        clash = _cell_scope.get((prior_kind, value, base))
+                        if clash is not None:
+                            raise ValueError(
+                                f"{where} ({cell['id']!r}) and {clash!r} both cover "
+                                f"{key}. Overlapping lookup scopes would make the answer depend on table order.")
                     _cell_scope[key] = cell["id"]
 
     # A PLATFORM'S SERVE IMAGE IS ONE OF ITS OWN (v10, #456).
@@ -2871,7 +2892,7 @@ def _lanes_a_rung_reaches(route: str, contract: Mapping[str, Any], wire: Mapping
 
 # These receipts qualify scoped decoders, not the global execution registry.
 # Historical identities remain valid only on their original run tables.
-_SCOPED_EXECUTION_RECEIPTS = ({
+_HISTORICAL_EXECUTION_RECEIPTS = ({
     "platform": "sm_121",
     "family": "TESSERA_E4M3_K1",
     "structure": "routed_moe",
@@ -2942,6 +2963,53 @@ _SCOPED_EXECUTION_RECEIPTS = ({
 },)
 
 
+# Each row names the first Qwen4 TP1 census that observed this launch at its rung.
+_QWEN4_TP1_LAUNCHES = (
+    (1, "TESSERA_BF16_K1", "bf16_unquantized", "dense",
+     ('decode', 'batch'), 1024, "tessera::fused_window_dense", "native_fused_window_dense_bf16"),
+    (1, "TESSERA_BF16_K1", "bf16_unquantized", "routed_moe",
+     ('decode', 'batch'), 1024, "tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_bf16"),
+    (5, "TESSERA_E2M1_K2", "e2m1_group16_ue4m3_dynamic_t2", "dense",
+     ('decode', 'batch'), 896, "tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2"),
+    (5, "TESSERA_E2M1_K2", "e2m1_group16_ue4m3_dynamic_t2", "routed_moe",
+     ('decode', 'batch'), 896, "tessera::routed_fused_window_e2m1_t2", "native_routed_fused_window_e2m1_t2"),
+    (3, "TESSERA_E2M1_K2", "e2m1_group16_ue4m3_static", "dense",
+     ('decode', 'batch'), 896, "tessera.routed_fused_e2m1.dense_forward_quantized", "native_fused_window_dense_e2m1"),
+    (3, "TESSERA_E2M1_K2", "e2m1_group16_ue4m3_static", "routed_moe",
+     ('decode', 'batch'), 896, "tessera.routed_fused_e2m1.FusedRoutedE2M1MoE.__call__", "native_routed_fused_window_e2m1"),
+    (4, "TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", "dense",
+     ('decode', 'batch'), 1024, "tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2"),
+    (7, "TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", "dense",
+     ('decode', 'batch'), 1088, "tessera::fused_window_dense_t2", "native_fused_window_dense_e4m3mma_t2"),
+    (4, "TESSERA_E4M3_K1", "e4m3_per_row_unfloored_t2", "routed_moe",
+     ('decode', 'batch'), 1024, "tessera::routed_regdirect_classes", "native_routed_regdirect_e4m3_t2"),
+    (2, "TESSERA_E4M3_K1", "fp8_per_token_dynamic", "dense",
+     ('decode', 'batch'), 1024, "tessera::fused_window_dense", "native_fused_window_dense_e4m3mma"),
+    (6, "TESSERA_E4M3_K1", "fp8_per_token_dynamic", "dense",
+     ('decode', 'batch'), 1088, "tessera::fused_window_dense", "native_fused_window_dense_e4m3mma"),
+    (6, "TESSERA_E4M3_K1", "fp8_per_token_dynamic", "routed_moe",
+     ('decode', 'batch'), 896, "tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma"),
+    (2, "TESSERA_E4M3_K1", "fp8_per_token_dynamic", "routed_moe",
+     ('decode', 'batch'), 1024, "tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma"),
+)
+
+_SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
+    "platform": "sm_121",
+    "family": family,
+    "structure": structure,
+    "activation_contract": operator,
+    "regimes": regimes,
+    "residencies": ("resident",),
+    "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+    "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+    "execution_modes": ("eager",),
+    "graph_mode": "none",
+    "rungs_q256": (rung,),
+    "pair": (symbol, decoder),
+    "receipt": f"docs/measurements/census/qwen4-35b-a3b-v81/row-{row}/census.json",
+} for row, family, operator, structure, regimes, rung, symbol, decoder in _QWEN4_TP1_LAUNCHES)
+
+
 def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:
     """Read receipt-qualified pairs for the exact runtime and census rung."""
     runtime = cell.get("runtime", {})
@@ -2988,7 +3056,7 @@ def _cell_executes_at_rung(cell: Mapping[str, Any], route: str, entry: Mapping[s
                                   str(entry["grid"]), str(cell["structure"]))
     return set().union(*(qualification_launch_pairs(
         route, structure=cell["structure"], regime=cell["regime"], mode=mode, lanes=lanes, platform=cell.get("platform"))
-        for mode in modes)) - {receipt["pair"] for receipt in _SCOPED_EXECUTION_RECEIPTS}
+        for mode in modes)) - {receipt["pair"] for receipt in _HISTORICAL_EXECUTION_RECEIPTS}
 
 
 def derive_cell_executes(cell: Mapping[str, Any], route: str, entry: Mapping[str, Any],
@@ -3108,6 +3176,19 @@ def platform_execution_contract(family: str, platform: str, contract: Mapping[st
     if value is None:
         return PLATFORM_UNBACKED, None
     return PLATFORM_BACKED, value
+
+
+def platform_expectation(family: str, platform, pairs: Mapping[str, Any]) -> dict:
+    """Remove launches with incompatible operands. An unbacked family has no launches."""
+    if platform is None:
+        return dict(pairs)
+    from ..e4m3_operands import decoder_matches_platform
+
+    state, _ = platform_execution_contract(family, platform)
+    if state == PLATFORM_UNBACKED:
+        return {regime: set() for regime in pairs}
+    return {regime: {pair for pair in options if decoder_matches_platform(pair[1], platform)}
+            for regime, options in pairs.items()}
 
 
 def platform_backs(family: str, platform: str,

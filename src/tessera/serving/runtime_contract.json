@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 80,
+ "contract_version": 81,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -1363,10 +1363,12 @@
     "serve_image": "vllm/vllm-openai@sha256:61fc8a896b0a4fbbbdc063bc4b0dbc25ce98e02b5050c24aeb7830ac02039b14",
     "activation_contracts": {
      "TESSERA_E2M1_K2": [
-      "e2m1_group16_ue4m3_static"
+      "e2m1_group16_ue4m3_static",
+      "e2m1_group16_ue4m3_dynamic_t2"
      ],
      "TESSERA_E4M3_K1": [
-      "fp8_per_token_dynamic"
+      "fp8_per_token_dynamic",
+      "e4m3_per_row_unfloored_t2"
      ],
      "TESSERA_BF16_K1": [
       "bf16_unquantized"
@@ -2744,6 +2746,1502 @@
       "record": null
      }
     }
+   },
+   {
+    "id": "tessera_bf16_k1_dense_sm121_batch_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_BF16_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "activation_contract": "bf16_unquantized",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense",
+      "decoder": "native_fused_window_dense_bf16",
+      "rungs_q256": [
+       1024
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-1/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "id": "tessera_bf16_k1_dense_sm121_decode_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_BF16_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "activation_contract": "bf16_unquantized",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense",
+      "decoder": "native_fused_window_dense_bf16",
+      "rungs_q256": [
+       1024
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-1/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "id": "tessera_bf16_k1_routed_moe_sm121_batch_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_BF16_K1",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "activation_contract": "bf16_unquantized",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+      "decoder": "native_routed_window_classes_bf16",
+      "rungs_q256": [
+       1024
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-1/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "id": "tessera_bf16_k1_routed_moe_sm121_decode_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_BF16_K1",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "activation_contract": "bf16_unquantized",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+      "decoder": "native_routed_window_classes_bf16",
+      "rungs_q256": [
+       1024
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-1/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e2m1_k2_dense_sm121_batch_resident_e2m1_group16_ue4m3_dynamic_t2_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     896
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_dynamic_t2",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense_e2m1_t2",
+      "decoder": "native_fused_window_dense_e2m1_t2",
+      "rungs_q256": [
+       896
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-5/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      7
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e2m1_k2_dense_sm121_decode_resident_e2m1_group16_ue4m3_dynamic_t2_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     896
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_dynamic_t2",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense_e2m1_t2",
+      "decoder": "native_fused_window_dense_e2m1_t2",
+      "rungs_q256": [
+       896
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-5/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      7
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e2m1_k2_routed_moe_sm121_batch_resident_e2m1_group16_ue4m3_dynamic_t2_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     896
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_dynamic_t2",
+    "executes": [
+     {
+      "symbol": "tessera::routed_fused_window_e2m1_t2",
+      "decoder": "native_routed_fused_window_e2m1_t2",
+      "rungs_q256": [
+       896
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-5/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      7
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e2m1_k2_routed_moe_sm121_decode_resident_e2m1_group16_ue4m3_dynamic_t2_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     896
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_dynamic_t2",
+    "executes": [
+     {
+      "symbol": "tessera::routed_fused_window_e2m1_t2",
+      "decoder": "native_routed_fused_window_e2m1_t2",
+      "rungs_q256": [
+       896
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-5/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      7
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e2m1_k2_dense_sm121_batch_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     896
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_static",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused_e2m1.dense_forward_quantized",
+      "decoder": "native_fused_window_dense_e2m1",
+      "rungs_q256": [
+       896
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-3/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      7
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e2m1_k2_dense_sm121_decode_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     896
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_static",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused_e2m1.dense_forward_quantized",
+      "decoder": "native_fused_window_dense_e2m1",
+      "rungs_q256": [
+       896
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-3/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      7
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e2m1_k2_routed_moe_sm121_batch_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     896
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_static",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused_e2m1.FusedRoutedE2M1MoE.__call__",
+      "decoder": "native_routed_fused_window_e2m1",
+      "rungs_q256": [
+       896
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-3/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      7
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e2m1_k2_routed_moe_sm121_decode_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E2M1_K2",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     896
+    ],
+    "activation_contract": "e2m1_group16_ue4m3_static",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused_e2m1.FusedRoutedE2M1MoE.__call__",
+      "decoder": "native_routed_fused_window_e2m1",
+      "rungs_q256": [
+       896
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-3/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      7
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_sm121_batch_resident_e4m3_per_row_unfloored_t2_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     1024,
+     1088
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense_t2",
+      "decoder": "native_fused_window_dense_e4m3mma_t2",
+      "rungs_q256": [
+       1024,
+       1088
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-4/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_sm121_decode_resident_e4m3_per_row_unfloored_t2_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     1024,
+     1088
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense_t2",
+      "decoder": "native_fused_window_dense_e4m3mma_t2",
+      "rungs_q256": [
+       1024,
+       1088
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-4/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_routed_moe_sm121_batch_resident_e4m3_per_row_unfloored_t2_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     1024
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "executes": [
+     {
+      "symbol": "tessera::routed_regdirect_classes",
+      "decoder": "native_routed_regdirect_e4m3_t2",
+      "rungs_q256": [
+       1024
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-4/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_routed_moe_sm121_decode_resident_e4m3_per_row_unfloored_t2_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     1024
+    ],
+    "activation_contract": "e4m3_per_row_unfloored_t2",
+    "executes": [
+     {
+      "symbol": "tessera::routed_regdirect_classes",
+      "decoder": "native_routed_regdirect_e4m3_t2",
+      "rungs_q256": [
+       1024
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-4/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "recorded",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "recorded",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_sm121_batch_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "batch",
+    "rungs_q256": [
+     1024,
+     1088
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense",
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "rungs_q256": [
+       1024,
+       1088
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-2/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "repetitive",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "repetitive",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_dense_sm121_decode_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "dense",
+    "regime": "decode",
+    "rungs_q256": [
+     1024,
+     1088
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "executes": [
+     {
+      "symbol": "tessera::fused_window_dense",
+      "decoder": "native_fused_window_dense_e4m3mma",
+      "rungs_q256": [
+       1024,
+       1088
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-2/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "repetitive",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "repetitive",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      4
+     ],
+     [
+      4,
+      5
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_routed_moe_sm121_batch_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "routed_moe",
+    "regime": "batch",
+    "rungs_q256": [
+     896,
+     1024
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+      "decoder": "native_routed_window_classes_e4m3mma",
+      "rungs_q256": [
+       896,
+       1024
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-2/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "repetitive",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "repetitive",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ]
+    ]
+   },
+   {
+    "id": "tessera_e4m3_k1_routed_moe_sm121_decode_resident_runtime_52d95e8af374a4508eead1856a1b32def4ccd390bd48ba81d1fa1e3573edfe50",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "execution_modes": [
+      "eager"
+     ],
+     "vllm": "0.1.dev1+gdae9b505a",
+     "torch": "2.14.0+cu130",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+     "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+     "graph_mode": "none",
+     "exact_image_only": true,
+     "must_understand": [
+      "exact_image_only"
+     ]
+    },
+    "platform": "sm_121",
+    "family": "TESSERA_E4M3_K1",
+    "structure": "routed_moe",
+    "regime": "decode",
+    "rungs_q256": [
+     896,
+     1024
+    ],
+    "activation_contract": "fp8_per_token_dynamic",
+    "executes": [
+     {
+      "symbol": "tessera.routed_fused.FusedRoutedWindowMoE.__call__",
+      "decoder": "native_routed_window_classes_e4m3mma",
+      "rungs_q256": [
+       896,
+       1024
+      ]
+     }
+    ],
+    "route_status": "backed_with_serve_flag",
+    "qualification": "device_qualified",
+    "requires_plugin": "tessera",
+    "requires_serve_flags": [
+     "TESSERA_SERVE_MODE=resident"
+    ],
+    "predicates": [],
+    "evidence": {
+     "artifact": null,
+     "grade": "route_only",
+     "kl": [],
+     "smoke": {
+      "receipt": "docs/measurements/census/qwen4-35b-a3b-v81/row-2/smoke.json",
+      "record": {
+       "instrument": "experiments/moe_greedy_smoke.py",
+       "rule": "repetitive iff the completion ends in a cycle: some period p with 2p <= L has a p-periodic suffix holding >= 2 full periods (s >= 2p), whatever its share of the completion; not_recorded iff the completion is empty (L = 0), which is no completion for a verdict to be true of; recorded otherwise; tokens are the artifact tokenizer's canonical encoding of the returned text",
+       "reference": null,
+       "rows": [
+        {
+         "prompt": "capital_of_france",
+         "form": "pure_greedy",
+         "interface": "raw_completion",
+         "status": "repetitive",
+         "reference_status": null
+        }
+       ]
+      },
+      "control": null,
+      "status": "repetitive",
+      "attribution": "unattributed"
+     }
+    },
+    "run_tables": [
+     [
+      3,
+      4
+     ],
+     [
+      4
+     ]
+    ]
    }
   ]
  },
@@ -6756,6 +8254,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 81,
+   "date": "2026-12-05",
+   "change": "Qualify Qwen4-35B-A3B on GB10 at TP1 with eager execution, resident weights, EP off, and graph mode none. Seven route censuses cover BF16 K1, E4M3 K1, and E2M1 K2 across the measured activation contracts and run tables. Each census observed 191 dense owners and 40 routed stacks in decode and batch. Quality, performance, graphs, and TP2 remain unmeasured."
+  },
   {
    "contract_version": 80,
    "date": "2026-12-04",

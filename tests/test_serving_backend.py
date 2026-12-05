@@ -253,22 +253,17 @@ def test_no_nvcc_only_flag_reaches_hipcc():
     assert "--offload-arch=gfx1151" in hip
 
 
-def test_the_cuda_window_gemv_flags_are_byte_for_byte_what_they_were():
-    """The regression pin: the CUDA build must not move because HIP arrived.
-
-    These two lists are the literal ``extra_cuda_cflags`` of
-    ``kernel_window_gemv._ext`` before the backend layer existed.
-    """
+def test_cuda_window_gemv_preserves_arch_and_tuning_flags_and_uses_the_torch_standard():
     pytest.importorskip("torch")   # kernel_window_gemv imports it (tessera#309)
     from tessera.kernel_window_gemv import _window_gemv_cflags
 
     assert _window_gemv_cflags("cuda", "sm_121", pf=1, verbose=False) == [
-        "-O3", "-lineinfo", "-std=c++17",
+        "-O3", "-lineinfo",
         "-DWINDOW_GEMV_PF=1",
         "-gencode", "arch=compute_121,code=sm_121",
     ]
     assert _window_gemv_cflags("cuda", "sm_121", pf=2, verbose=True) == [
-        "-O3", "-lineinfo", "-std=c++17", "-Xptxas", "-v",
+        "-O3", "-lineinfo", "-Xptxas", "-v",
         "-DWINDOW_GEMV_PF=2",
         "-gencode", "arch=compute_121,code=sm_121",
     ]
@@ -736,3 +731,22 @@ def test_backend_and_contract_share_platform_token_rules():
     for bad in ((1, 21), (0, 0), (12, -1)):
         with pytest.raises(ValueError, match="compute_capability"):
             backend_module.capability_token(bad)
+
+
+def test_routed_jit_uses_the_torch_compiler_standard(monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    from torch.utils import cpp_extension
+    from tessera import regdirect_routed as rr
+    from tessera.serving import backend
+
+    monkeypatch.delenv("TESSERA_LOAD_BUILT", raising=False)
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path))
+    monkeypatch.setattr(backend, "backend", lambda _torch: "cuda")
+    monkeypatch.setattr(backend, "platform_token", lambda **_: "sm_121")
+    monkeypatch.setattr(backend, "ensure_toolchain_on_path", lambda _torch: None)
+    monkeypatch.setattr(backend, "pin_build_arch", lambda *_: None)
+    monkeypatch.setattr(cpp_extension, "load", lambda **kwargs: kwargs["extra_cuda_cflags"])
+
+    flags = rr._ext.__wrapped__()
+    assert [flag for flag in flags if flag.startswith("-std=")] == []
+    assert "arch=compute_121,code=sm_121" in flags

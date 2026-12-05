@@ -17,6 +17,9 @@ _PRISMAQUANT = "it reads PrismaQuant, pinned in tools/ci/gate_prismaquant_requir
 _EVIDENCE_INPUT = "//src/tessera:_dev/source_dependencies"
 _EVIDENCE_REASON = "The test runs tools/bazel/evidence.py, which imports tessera._dev.source_dependencies."
 
+_QWEN4_V81_ROOT = "//:docs/measurements/census/qwen4-35b-a3b-v81"
+_QWEN4_V81_FILES = ["census.json", "census-trace.json", "config.json", "smoke.json", "prefix-logits.json"]
+
 TEST_INPUTS = {
     "//tests:test_no_tautological_tests": struct(
         data = ["//tests:files", "//tests:BUILD.bazel"],
@@ -43,6 +46,23 @@ TEST_INPUTS = {
             "//experiments:results/glm53_requal_v68_bf16_config.json",
         ],
         reason = "The scope manifest names the exact v68 receipts and configs at run time.",
+    ),
+    "//tests:test_qwen4_v81_replay": struct(
+        data = [
+            "%s/row-%d/%s" % (_QWEN4_V81_ROOT, row, file)
+            for row in range(1, 8)
+            for file in _QWEN4_V81_FILES
+            if file != "prefix-logits.json" or row in (1, 2, 4)
+        ],
+        reason = "The test reads the files named by the seven measured rows in the scope manifest.",
+    ),
+    "//tests:test_route_census_nvfp4_fused": struct(
+        data = [
+            "%s/row-%d/%s" % (_QWEN4_V81_ROOT, row, file)
+            for row in range(1, 8)
+            for file in ("census.json", "config.json")
+        ],
+        reason = "The test reads census and config paths from the Qwen4 v81 scope rows.",
     ),
     "//tests:test_projection": struct(
         data = ["//tests:data/legacy/bf16-1024-window-channel-256c.tessera"],
@@ -94,6 +114,10 @@ TEST_INPUTS = {
     "//tests:test_contract_is_portable": struct(
         data = ["//src/tessera:runtime_contract_paths"],
         reason = "it checks that every repository path runtime_contract.json names, in prose too, exists.",
+    ),
+    "//tests:test_cell_evidence": struct(
+        data = ["//src/tessera:runtime_contract_paths"],
+        reason = "The test checks the evidence receipt paths in the runtime contract.",
     ),
     "//tests:test_serving_contract": struct(
         data = ["//src/tessera:runtime_contract_paths"],

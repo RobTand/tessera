@@ -622,3 +622,11 @@ def test_window_nvfp4_platform(platform, monkeypatch):
     else:
         with pytest.raises(ValueError, match=f"^layer: {NVFP4_T2} requires CUDA sm_121, got {platform}$"):
             require_window_nvfp4_t2_device(device, "layer")
+
+
+def test_routed_fused_uses_the_torch_extension_compiler_standard():
+    pytest.importorskip("torch")
+    from tessera.routed_fused import _cflags
+
+    flags = _cflags("sm_121", fp8=False)
+    assert [flag for flag in flags if flag.startswith("-std=")] == []

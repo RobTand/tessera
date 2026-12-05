@@ -102,11 +102,7 @@ def test_the_contract_accepts_a_cell_that_names_its_code():
     validate_serving_contract(contract)
     cell = contract["lane_eligibility"]["cells"][0]
     assert cell_runtime_code(cell) == ("a" * 40, "b" * 64)
-
-
-def test_no_published_cell_names_its_code_yet():
-    cells = load_serving_contract()["lane_eligibility"]["cells"]
-    assert all(cell_runtime_code(cell) is None for cell in cells)
+    assert cell_runtime_code({"runtime": {}}) is None
 
 
 @pytest.mark.parametrize("runtime, match", [

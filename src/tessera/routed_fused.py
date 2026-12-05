@@ -567,7 +567,7 @@ def _cflags(token: str, fp8: bool, mma8: bool = False, fp4: bool = False) -> lis
         raise ValueError(f"E2M1 block-scaled mma.sync requires sm_120a or sm_121a, got {token}")
     if mma8 and platform_uses_fp16_e4m3_operands(token):
         raise ValueError(f"E4M3 MMA requires sm_{E4M3_MMA_MIN_SM} or later, got {token}")
-    return ["-O3", "-lineinfo", "-std=c++17",
+    return ["-O3", "-lineinfo",
             f"-DTESSERA_ROUTED_FUSED_FP8={1 if fp8 else 0}",
             f"-DTESSERA_ROUTED_FUSED_MMA8={1 if mma8 else 0}",
             *([f"-D{ENV_MMA8_GATE_UP_B_PREFETCH}={MMA8_GATE_UP_B_PREFETCH}"] if mma8 else []),

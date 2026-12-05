@@ -48,6 +48,52 @@ def test_census_matches_build_across_images_but_checks_launch():
     assert block["agrees"] is None and not problems
 
 
+def test_qwen4_mapper_requires_the_measured_image():
+    repo = "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:"
+    failed = repo + "5aa81fd858074bd8d978e7244e92b49fc17929090cc37d50f82306b8f5ea84ef"
+    measured = repo + "c48f946bb99da723373ac0248051b8377a9d2930674d98f68ca6009c650e687f"
+    build = "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130"
+    cell = _cell()
+    cell["runtime"].update(image=measured, kernel_build=build)
+    record = dict(kind="dense", policy="TESSERA_FP8:resident", shape="M1:N128:K128", **cell["executes"][0])
+    for exact in (False, True):
+        if exact:
+            cell["runtime"].update(exact_image_only=True, must_understand=["exact_image_only"])
+        for image, key, expected in ((measured, build, True), (measured, None, True),
+                                     (measured, build + "/unknown", False), (failed, None, False),
+                                     (failed, build, not exact), (None, build, not exact)):
+            assert contract.cell_matches_runtime(cell, image=image, kernel_build=key,
+                                                 execution_mode="eager") is expected
+            block, problems = cell_launch_agreement(
+                {"decode": {"proj": record}}, cells=[cell], phase_regimes={"decode": "decode"},
+                platform="sm_121", rungs_by_module={"proj": 1024}, execution_mode="eager",
+                families_by_route={"TESSERA_FP8": cell["family"]}, runtime_image=image, kernel_build=key)
+            assert not problems
+            assert block["agrees"] is (True if expected else None)
+
+
+def test_runtime_validates_exact_image_policy():
+    payload = contract.load_serving_contract()
+    runtime = payload["lane_eligibility"]["cells"][0]["runtime"]
+    runtime["must_understand"] = ["exact_image_only"]
+    for valid in (True, False):
+        runtime["exact_image_only"] = valid
+        contract.validate_serving_contract(payload)
+    for invalid in (None, 0, 1, "true"):
+        runtime["exact_image_only"] = invalid
+        with pytest.raises(ValueError, match="exact_image_only.*bool"):
+            contract.validate_serving_contract(payload)
+    runtime["exact_image_only"] = True
+    for marker in (None, "exact_image_only", ["", "exact_image_only"], ["unknown"],
+                   ["exact_image_only"] * 2, [], ["image"]):
+        runtime["must_understand"] = marker
+        with pytest.raises(ValueError, match="must_understand"):
+            contract.validate_serving_contract(payload)
+    del runtime["must_understand"]
+    with pytest.raises(ValueError, match="must_understand"):
+        contract.validate_serving_contract(payload)
+
+
 @pytest.mark.parametrize("value", ["", None, 1, " build-a", "build-a\n"])
 def test_kernel_build_has_a_complete_name(value):
     cell = _cell()
@@ -58,24 +104,27 @@ def test_kernel_build_has_a_complete_name(value):
 
 
 
-def test_same_kernel_scope_cannot_hide_behind_another_image():
+@pytest.mark.parametrize("exact,other_exact", [(True, True), (False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("same_image,same_build", [(True, True), (False, True), (True, False), (False, False)])
+def test_cell_overlap_matches_lookup_scope(exact, other_exact, same_image, same_build):
     payload = contract.load_serving_contract()
-    cell = copy.deepcopy(payload["lane_eligibility"]["cells"][0])
-    cell["runtime"]["image"] = "example/other@sha256:" + "c" * 64
-    cell["id"] += contract.cell_runtime_id_suffix(cell)
-    payload["lane_eligibility"]["cells"].append(cell)
-    with pytest.raises(ValueError, match="both cover"):
+    cells = payload["lane_eligibility"]["cells"]
+    cell = cells[0]
+    other = copy.deepcopy(cell)
+    for entry, flag in ((cell, exact), (other, other_exact)):
+        entry["runtime"].update(exact_image_only=flag, must_understand=["exact_image_only"])
+    if not same_image:
+        other["runtime"]["image"] = "example/other@sha256:" + "c" * 64
+    if not same_build:
+        other["runtime"]["kernel_build"] = "build-b"
+    other["id"] += contract.cell_runtime_id_suffix(other)
+    cells.append(other)
+    if same_image or (same_build and not (exact and other_exact)):
+        with pytest.raises(ValueError, match="both cover"):
+            contract.validate_serving_contract(payload)
+    else:
         contract.validate_serving_contract(payload)
-
-
-def test_image_only_scope_cannot_overlap_across_build_names():
-    payload = contract.load_serving_contract()
-    cell = copy.deepcopy(payload["lane_eligibility"]["cells"][0])
-    cell["runtime"]["kernel_build"] = "build-b"
-    cell["id"] += contract.cell_runtime_id_suffix(cell)
-    payload["lane_eligibility"]["cells"].append(cell)
-    with pytest.raises(ValueError, match="both cover"):
-        contract.validate_serving_contract(payload)
+        assert contract.cell_kernel_key(cell) != contract.cell_kernel_key(other)
 
 
 def test_activation_and_graph_select_distinct_cells():
@@ -102,9 +151,13 @@ def test_v72_operator_scope_and_overlap(monkeypatch):
     lane = payload["lane_eligibility"]
     cell = copy.deepcopy(next(c for c in lane["cells"] if c["family"] == "TESSERA_E4M3_K1"
                               and "_runtime_" not in c["id"]))
+    operator = "e4m3_per_row_unfloored_t2"
+    lane["cells"] = [c for c in lane["cells"] if
+                     (c["platform"], c["activation_contract"]) != (cell["platform"], operator)]
     ops = lane["platforms"][cell["platform"]]["activation_contracts"][cell["family"]]
-    assert ops == ["fp8_per_token_dynamic"]
-    cell["activation_contract"] = "e4m3_per_row_unfloored_t2"
+    ops[:] = [op for op in ops if op != operator]
+    contract.validate_serving_contract(payload)
+    cell["activation_contract"] = operator
     cell["id"] += "_" + cell["activation_contract"]
     lane["cells"].append(cell)
     with pytest.raises(ValueError, match="activation_contract"):
@@ -197,6 +250,10 @@ def test_activation_fields_name_bad_values_when_present(version, block):
     from tessera.serving.ext import native_extensions_for_version
     payload["native_extensions"] = native_extensions_for_version(payload["contract_version"])
     if version == 71:
+        defaults = {row["family"]: row["activation_contract"] for row in payload["formats"]}
+        lane = payload["lane_eligibility"]
+        lane["cells"] = [cell for cell in lane["cells"]
+                         if cell["activation_contract"] == defaults[cell["family"]]]
         for key in ("supported_quant_methods", "activation_operators", "stock_activation_overrides"):
             if key != block:
                 del payload[key]

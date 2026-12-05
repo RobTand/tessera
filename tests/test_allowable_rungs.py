@@ -20,6 +20,8 @@ import copy
 
 import pytest
 
+from glm_nightly_cells import NIGHTLY_IMAGE, NIGHTLY_RUNGS
+
 from tessera.serving.contract import (ALLOWABLE_RULES, cell_covers_rung, derived_cell_run_tables,
                                       format_entry, load_serving_contract, rung_allowable,
                                       rung_rates, validate_serving_contract)
@@ -150,8 +152,11 @@ def test_bf16_cells_cover_only_their_receipt_run_tables(contract):
     assert dense_rates == set(range(1, 15)) and routed_rates == set(range(1, 9))
     assert {r for t in row["allowable_rungs"]["run_tables"] for r in t} == dense_rates
     assert [q for q in range(256, 4097) if rung_allowable(row, q)] == list(range(256, 3585))
-    cells = [c for c in contract["lane_eligibility"]["cells"] if c["family"] == BF16]
-    assert len(cells) == 4
+    cells = [c for c in contract["lane_eligibility"]["cells"]
+             if c["family"] == BF16 and c["runtime"]["image"] == NIGHTLY_IMAGE]
+    assert {(c["structure"], c["regime"]) for c in cells} == {
+        (structure, regime) for family, structure in NIGHTLY_RUNGS if family == BF16
+        for regime in contract["lane_eligibility"]["regimes"]}
     for cell in cells:
         covered = [q for q in range(256, 4097) if cell_covers_rung(cell, q, row)]
         assert covered == (list(range(769, 1280)) if cell["structure"] == "dense" else [1024])
@@ -194,7 +199,8 @@ def test_the_e4m3_dense_cells_cover_every_rung_of_the_rule(contract):
         assert [q for q in range(128, 2561)
                 if cell_covers_rung(dense, q, row)] == list(range(256, 2049))
         (twin,) = [c for c in contract["lane_eligibility"]["cells"]
-                   if c["id"].startswith(f"tessera_e4m3_k1_dense_sm121_{regime}_resident_runtime_")]
+                   if c["runtime"]["image"] == NIGHTLY_IMAGE
+                   and c["id"].startswith(f"tessera_e4m3_k1_dense_sm121_{regime}_resident_runtime_")]
         assert twin["run_tables"] == [[3, 4], [4], [4, 5]]
         routed = by_id[f"tessera_e4m3_k1_routed_moe_sm121_{regime}_resident"]
         assert routed["run_tables"] == [[3], [3, 4], [4], [4, 5]]

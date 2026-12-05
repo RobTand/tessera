@@ -528,13 +528,11 @@ def test_only_the_device_backed_cells_rungs_admit_a_routed_stack():
             row["attested_wire"] = [dict(stamp) for stamp in row["attested_wire"]] + (
                 [] if compiled_rung in stamped
                 else [{**row["attested_wire"][0], "q256": compiled_rung}])
-    # The premise is ONE image's decode/batch pair.  Contract v48 publishes the
-    # same scope on a second image (the vLLM nightly, tessera#702); that pair is
-    # left out of the copy so the refusal below is about the moved rung alone.
+    # Keep one historical image's decode and batch pair in this fixture.
     doc["lane_eligibility"]["cells"] = [
         cell for cell in doc["lane_eligibility"]["cells"]
         if not ((cell["family"], cell["structure"]) == ("TESSERA_E4M3_K1", STRUCTURE_ROUTED_MOE)
-                and cell["runtime"]["image"] == NIGHTLY_IMAGE)]
+                and (cell["runtime"]["image"] == NIGHTLY_IMAGE or cell["runtime"].get("exact_image_only")))]
     moved = False
     for cell in doc["lane_eligibility"]["cells"]:
         if (cell["family"], cell["structure"]) != ("TESSERA_E4M3_K1", STRUCTURE_ROUTED_MOE):

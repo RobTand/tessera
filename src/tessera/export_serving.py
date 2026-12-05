@@ -211,6 +211,9 @@ from tessera.serving_parts import (  # noqa: E402
 from tessera.serving_plan import (  # noqa: E402
     SERVING_PLAN_SCHEMA, family_for, module_scheme_key, validate_serving_plan)
 
+WIRE_MANIFEST_NAME = "tessera_serving_manifest.json"
+STOCK_TWIN_MANIFEST_NAME = "tessera_stock_twin_manifest.json"
+
 
 def save_serving_shard(payload: dict, destination: Path) -> None:
     """Publish complete, host-readable main/twin bytes in one rename (#366)."""
@@ -1204,6 +1207,10 @@ def _glm_head_shape(src, shards, config):
     return shape
 
 
+def checkpoint_files(directory: Path, *patterns):
+    return (path for pattern in patterns for path in directory.glob(pattern))
+
+
 def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected_shapes=None):
     """Project the decoder body and explicitly selected GLM head or vision weights.
 
@@ -1237,7 +1244,7 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
                 snapshot.watch(src / shard)
     else:
         shards = {}
-        for path in sorted(src.glob("*.safetensors")):
+        for path in sorted(checkpoint_files(src, "*.safetensors")):
             if snapshot is not None:
                 snapshot.watch(path)
             with safe_open(str(path), framework="pt") as handle:
@@ -2523,17 +2530,27 @@ def sync_directory(path):
         os.close(fd)
 
 
-def claim_cached_outputs(output, twin=None):
-    # Claim an ancestor before a nested destination can create it as a parent.
+def claim_export_outputs(resources, output, twin=None, *, fresh):
     paths = (output,) if twin is None else sorted((output, twin))
-    with ExitStack() as claims:
+    with ExitStack() as directories, ExitStack() as locks:
         for path in paths:
             try:
-                path.mkdir(parents=True)
+                path.mkdir(parents=True, exist_ok=not fresh)
             except FileExistsError as exc:
                 raise SystemExit(f"cached export requires a fresh output directory: {path}") from exc
-            claims.callback(path.rmdir)
-        claims.pop_all()
+            marker = path / ".tessera-export.lock"
+            try:
+                marker.touch(exist_ok=False)
+            except FileExistsError as exc:
+                raise SystemExit(f"existing export claim in {path}") from exc
+            locks.callback(marker.unlink)
+            if fresh:
+                # An uncached writer could finish between mkdir and the exclusive claim.
+                if os.listdir(path) != [marker.name]:
+                    raise SystemExit(f"cached export requires a fresh output directory: {path}")
+                directories.callback(path.rmdir)
+        resources.callback(locks.pop_all().close)
+        directories.pop_all()
 
 
 class VerifiedShards:
@@ -2569,7 +2586,7 @@ class VerifiedShards:
         self._verified.remove(shard)
 
 
-def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, inspected_shapes,
+def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, snapshot, inspected_shapes,
                       identity_for, activation):
     from tessera.cached_unit import CACHE_SCHEMA, make_unit_record
 
@@ -2578,7 +2595,7 @@ def write_dense_cache(args, shards, roles_by_tensor, plan, source, snapshot, ins
         parents.append(parent)
         if parent.is_dir():
             break
-    claim_cached_outputs(args.out)
+    claim_export_outputs(resources, args.out, fresh=True)
     for parent in reversed(parents):
         sync_directory(parent)
     records = {}
@@ -3708,17 +3725,27 @@ def _main(resources):
         stack_plan, input_scales, args.input_scales)
 
     if args.encode_dense_only:
-        write_dense_cache(args, shards, roles_by_tensor, plan, source, source_snapshot,
+        write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, source_snapshot,
                           inspected_shapes, identity_for, activation)
         return
 
+    twin = args.stock_twin
+    claim_export_outputs(resources, args.out, twin, fresh=cached_export)
     if cached_export:
-        claim_cached_outputs(args.out, args.stock_twin)
         staging = resources.enter_context(
             tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out))
         verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
     else:
-        args.out.mkdir(parents=True, exist_ok=True)
+        for folder in (args.out,) if twin is None else (args.out, twin):
+            opposite = folder / (STOCK_TWIN_MANIFEST_NAME if folder == args.out else WIRE_MANIFEST_NAME)
+            if opposite.exists() or opposite.is_symlink():
+                raise SystemExit(f"{opposite} belongs to the opposite export role; use a fresh output directory")
+            # A single shard can replace its own file by atomic rename.
+            replaceable = set(shards) if not sharded_source and not args.partition else set()
+            index = folder / "model.safetensors.index.json"
+            if (folder.samefile(args.src) or index.exists() or index.is_symlink()
+                    or any(path.name not in replaceable for path in checkpoint_files(folder, "*.safetensors"))):
+                raise SystemExit(f"existing checkpoint in {folder}; use a fresh output directory")
         verified = None
 
     def open_shard(shard):
@@ -3726,9 +3753,6 @@ def _main(resources):
             return verified.open(shard)
         return safe_open(str(args.src / shard), framework="pt")
 
-    twin = args.stock_twin
-    if twin is not None and not cached_export:
-        twin.mkdir(parents=True, exist_ok=True)
     started = time.time()
     new_weight_map: dict[str, str] = {}
     twin_weight_map: dict[str, str] = {}
@@ -4194,15 +4218,15 @@ def _main(resources):
                 key = r["tensor"] if whole else f"{r['tensor']}[{r['row_offset']}:{r['row_offset'] + source_count}]"
                 units[key] = r
             del pending_modules[module]
-        save_serving_shard(shard_payload, args.out / shard)
-        for key in shard_payload:
-            new_weight_map[key] = shard
-        print(f"wrote {shard}: {len(shard_payload)} tensors", flush=True)
-        if twin is not None:
-            save_serving_shard(twin_payload, twin / shard)
-            for key in twin_payload:
-                twin_weight_map[key] = shard
-            print(f"wrote twin {shard}: {len(twin_payload)} tensors", flush=True)
+        for folder, payload, weight_map in ((args.out, shard_payload, new_weight_map),
+                                            (twin, twin_payload, twin_weight_map)):
+            if folder is not None and not payload and (folder / shard).exists():
+                raise SystemExit(f"existing checkpoint shard {folder / shard} has no output tensors")
+            if folder is not None and payload:
+                save_serving_shard(payload, folder / shard)
+                weight_map.update(dict.fromkeys(payload, shard))
+                prefix = "twin " if folder == twin else ""
+                print(f"wrote {prefix}{shard}: {len(payload)} tensors", flush=True)
         if verified is not None:
             verified.discard(shard)
     if intake is not None:
@@ -4328,16 +4352,17 @@ def _main(resources):
     tessera_fp4_predicate = vllm_fp4_predicate(
         written_quantization.get("quant_method"), written_quantization.get("format", ""))
     config_name = "tessera_part_config.json" if args.partition else "config.json"
+    output_shards = sorted(set(new_weight_map.values()))
+    size = sum((args.out / s).stat().st_size for s in output_shards)
     if sharded_source or args.partition:
-        size = sum((args.out / s).stat().st_size for s in shards)
         (args.out / "model.safetensors.index.json").write_text(
             json.dumps({"metadata": {"total_size": size}, "weight_map": new_weight_map}, indent=2))
     aux_patterns = () if args.partition else ("*.json", "*.txt", "*.jinja", "*.model")
     auxiliary = ((args.src / name for name in source["auxiliary_sha256"])
                  if source_snapshot is not None else
-                 (aux for pattern in aux_patterns for aux in args.src.glob(pattern)))
+                 checkpoint_files(args.src, *aux_patterns))
     for aux in auxiliary:
-        if aux.name in ("config.json", "model.safetensors.index.json"):
+        if aux.name in ("config.json", "model.safetensors.index.json", WIRE_MANIFEST_NAME, STOCK_TWIN_MANIFEST_NAME):
             continue
         copied = args.out / aux.name
         shutil.copy2(aux, copied)
@@ -4349,8 +4374,7 @@ def _main(resources):
         source_snapshot.require_unchanged()
     (args.out / config_name).write_text(json.dumps(config, indent=2))
 
-    totals = summarize_modules(module_records, passthrough_bytes,
-                               sum((args.out / s).stat().st_size for s in shards))
+    totals = summarize_modules(module_records, passthrough_bytes, size)
     # THE PER-RANK FIT BLOCK (tessera#624, #645): what one rank retains of
     # the routed stacks at ``--fit-tp-size`` -- each unit's rank-local cut,
     # so the per-expert tables and bookkeeping a cut does not shrink are
@@ -4522,7 +4546,7 @@ def _main(resources):
             module_records, module_replay_groups)
     if partition_record is not None:
         partition_record["output_sha256"] = {
-            shard: sha256_file(args.out / shard) for shard in sorted(shards)}
+            shard: sha256_file(args.out / shard) for shard in output_shards}
         if cached_units is not None:
             # Beside ``identity``, not inside it: the merge compares identity,
             # and parts whose H identity was established two ways carry the
@@ -4549,7 +4573,7 @@ def _main(resources):
         for width in encode_batch_observed:
             widths[width] = widths.get(width, 0) + 1
         manifest["encode_batch_observed"] = dict(sorted(widths.items()))
-    write_serving_manifest(args.out / "tessera_serving_manifest.json", manifest)
+    write_serving_manifest(args.out / WIRE_MANIFEST_NAME, manifest)
 
     if twin is not None:
         twin_groups = {}
@@ -4581,12 +4605,12 @@ def _main(resources):
         else:
             twin_config.pop("quantization_config", None)
         (twin / "config.json").write_text(json.dumps(twin_config, indent=2))
+        twin_size = sum((twin / s).stat().st_size for s in set(twin_weight_map.values()))
         if sharded_source:
-            size = sum((twin / s).stat().st_size for s in shards)
             (twin / "model.safetensors.index.json").write_text(
-                json.dumps({"metadata": {"total_size": size}, "weight_map": twin_weight_map}, indent=2))
+                json.dumps({"metadata": {"total_size": twin_size}, "weight_map": twin_weight_map}, indent=2))
         twin_resident = sum(r["resident_bytes"] for r in twin_records.values())
-        write_serving_manifest(twin / "tessera_stock_twin_manifest.json", {
+        write_serving_manifest(twin / STOCK_TWIN_MANIFEST_NAME, {
             "source": str(source_argument), "git": tessera_commit, "written": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "wire_checkpoint": str(args.out), "arm": manifest["arm"] + " (stock twin of the same wires)",
             "vllm_fp4_predicate": twin_fp4_predicate,
@@ -4607,7 +4631,7 @@ def _main(resources):
             "totals": {"quantized_params": params, "modules": len(twin_records),
                        "resident_bytes": twin_resident,
                        "resident_bpp": float(Fraction(twin_resident * 8, params)) if params else None,
-                       "checkpoint_bytes": sum((twin / s).stat().st_size for s in shards)},
+                       "checkpoint_bytes": twin_size},
             "modules": twin_records,
         })
     print(json.dumps(totals, indent=2))

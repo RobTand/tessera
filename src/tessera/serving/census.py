@@ -34,6 +34,7 @@ from __future__ import annotations
 import collections
 from typing import Any, Mapping
 
+from .contract import platform_expectation
 from ..structure import STRUCTURE_EMBEDDING
 
 __all__ = [
@@ -396,20 +397,6 @@ def _cell_modes(cell):
         if str(flag).startswith(head):
             return tuple(str(flag)[len(head):].split("|"))
     return ()
-
-
-def platform_expectation(family: str, platform, pairs: Mapping[str, Any]) -> dict:
-    """Remove launches with incompatible operands. An unbacked family has no launches."""
-    if platform is None:
-        return dict(pairs)
-    from .contract import PLATFORM_UNBACKED, platform_execution_contract
-    from ..e4m3_operands import decoder_matches_platform
-
-    state, _ = platform_execution_contract(family, platform)
-    if state == PLATFORM_UNBACKED:
-        return {regime: set() for regime in pairs}
-    return {regime: {pair for pair in options if decoder_matches_platform(pair[1], platform)}
-            for regime, options in pairs.items()}
 
 
 #: Bumped when a per-rank record's shape changes.  A consumer keys on it.

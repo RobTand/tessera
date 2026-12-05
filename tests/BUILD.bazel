@@ -1507,6 +1507,7 @@ ts_py_library(
         "//src/tessera:serving/contract",
         "//src/tessera:serving/ext",
         "//src/tessera:serving/scheme",
+        ":glm_nightly_cells",
     ],
 )
 
@@ -3204,6 +3205,7 @@ ts_py_library(
         "test_projection_import.py",
         "test_projection_smoke.py",
         "test_provenance.py",
+        "test_qwen4_v81_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
@@ -3309,6 +3311,7 @@ ts_py_library(
         "test_serving_moe_bf16_tp1_intake.py",
         "test_serving_moe_dispatch.py",
         "test_serving_moe_intake_guard.py",
+        "test_serving_moe_padding.py",
         "test_serving_moe_route.py",
         "test_serving_moe_scheme.py",
         "test_serving_moe_selected.py",
@@ -7705,6 +7708,7 @@ ts_py_library(
         "//src/tessera:resident_pricing",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/contract",
         "//src/tessera:serving/dispatch_spec",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving_parts",
@@ -11963,6 +11967,7 @@ ts_py_library(
         "test_projection_import.py",
         "test_projection_smoke.py",
         "test_provenance.py",
+        "test_qwen4_v81_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
@@ -12066,6 +12071,7 @@ ts_py_library(
         "test_serving_moe_bf16_tp1_intake.py",
         "test_serving_moe_dispatch.py",
         "test_serving_moe_intake_guard.py",
+        "test_serving_moe_padding.py",
         "test_serving_moe_route.py",
         "test_serving_moe_scheme.py",
         "test_serving_moe_selected.py",
@@ -18535,6 +18541,48 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_qwen4_v81_replay",
+    path = "tests/test_qwen4_v81_replay.py",
+    library = ":test_qwen4_v81_replay_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_qwen4_v81_replay.bytes",
+    path = "tests/test_qwen4_v81_replay.py",
+    library = ":test_qwen4_v81_replay_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_qwen4_v81_replay_lib",
+    srcs = [
+        "test_qwen4_v81_replay.py",
+    ],
+    data = [
+        "//:docs/measurements/census/qwen4-35b-a3b-v81/scope.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
+    ],
+    deps = [
+        "//experiments:moe_greedy_smoke",
+        "//experiments:step4_route_qualification",
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/census",
+        "//src/tessera:serving/contract",
+        "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
     name = "test_r768_tp2_census",
     path = "tests/test_r768_tp2_census.py",
     library = ":test_r768_tp2_census_lib",
@@ -20826,6 +20874,7 @@ ts_py_library(
         "test_route_census_nvfp4_fused.py",
     ],
     data = [
+        "//:docs/measurements/census/qwen4-35b-a3b-v81/scope.json",
         "//experiments:results/glm53_img_n_v70_config.json",
         "//experiments:results/glm53_img_n_v70_tp2_census.json",
         "//experiments:results/glm53_r768_stub_base_config.json",
@@ -20881,10 +20930,13 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:regdirect_launch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/census",
         "//src/tessera:serving/contract",
+        "//src/tessera:serving/dispatch_spec",
         "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/runtime_image",
         "//src/tessera:serving/scheme",
         "//tools:tessera_route_census",
         ":withdrawn_cells",
@@ -24475,6 +24527,7 @@ ts_py_library(
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:load_built",
         "//src/tessera:native_identity",
+        "//src/tessera:regdirect_routed",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/contract",
@@ -24738,6 +24791,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:metadata",
         "//src/tessera:rdna_regdirect_launch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/bf16_route",
@@ -25107,10 +25161,13 @@ ts_py_library(
         "test_serving_image_definition.py",
     ],
     data = [
+        "//:images/serving/Containerfile.qwen4",
         "//:images/serving/Dockerfile",
         "//:images/serving/patches/LICENSE",
         "//:images/serving/patches/LICENSE.MIT",
+        "//:images/serving/patches/check_qwen4_gdn.py",
         "//:images/serving/patches/glm53_sm121.py",
+        "//:images/serving/patches/qwen4_gdn.py",
     ],
 )
 
@@ -25414,6 +25471,41 @@ ts_py_library(
         ":serving_dispatch_support",
         ":serving_moe_dispatch_support",
         ":test_serving_moe_bf16_tp1_intake_lib",
+    ],
+)
+
+ts_py_test(
+    name = "test_serving_moe_padding",
+    path = "tests/test_serving_moe_padding.py",
+    library = ":test_serving_moe_padding_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_serving_moe_padding.bytes",
+    path = "tests/test_serving_moe_padding.py",
+    library = ":test_serving_moe_padding_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_serving_moe_padding_lib",
+    srcs = [
+        "test_serving_moe_padding.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:expert_classes",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/padding_mask",
     ],
 )
 
