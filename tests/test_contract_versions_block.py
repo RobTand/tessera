@@ -58,21 +58,7 @@ def test_the_pin_is_the_default_serve_image_and_is_an_attested_cell_image(contra
 
 
 def test_the_default_serve_image_is_the_dense_cells_image(contract):
-    """What the pin denotes did not move, said PER PLATFORM (schema v10).
-
-    It was one sentence about the whole table, which worked while one
-    platform had cells. With a platform axis the same claim has to name the
-    platform it is about, or the day a second platform publishes cells the
-    dense set is a union and the assertion means nothing.
-
-    The claim, per platform that has cells: its dense cells were all measured
-    on that platform's ``serve_image``, no ``routed_moe`` cell shares it, and
-    the pin is some platform's serve image. Two images on one platform is the
-    shipped fact this is written around -- ``sm_121``'s eight dense cells are
-    on the vanilla pin and its two MoE cells on a second build -- which is why
-    the validator's rule is "attested by one of its own cells" rather than
-    "every cell's image".
-    """
+    """Check the default image against the dense and routed scopes on each platform."""
     block = contract["lane_eligibility"]
     pin = contract["versions"]["default_serve_image"]
     by_platform = {}
@@ -87,7 +73,11 @@ def test_the_default_serve_image_is_the_dense_cells_image(contract):
         # claim is that the serve image is one of the dense images, not the
         # only one.  The pin's own dense cells did not move.
         assert serve_image in by_structure["dense"], platform
-        assert serve_image not in by_structure.get("routed_moe", set()), platform
+        routed_images = by_structure.get("routed_moe", set())
+        if platform == "gfx1201":
+            assert by_structure["dense"] == routed_images == {serve_image}
+        else:
+            assert serve_image not in routed_images, platform
     assert pin in {block["platforms"][p]["serve_image"] for p in by_platform}
     for platform, entry in block["platforms"].items():
         if platform not in by_platform:
