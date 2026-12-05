@@ -555,6 +555,7 @@ ts_py_library(
         ":grammar",
         ":hessian_capture",
         ":historical_producer",
+        ":manifest",
         ":metadata",
         ":moe_execution",
         ":producer_authority",

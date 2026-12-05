@@ -1778,6 +1778,7 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     """
     if is_rdna_pricing_backend(target_platform):
         from tessera.grammar import bresenham_rate_schedule, root_from_q256
+        from tessera.manifest import body_rate_cap
 
         if type(fit_tp_size) is not int or fit_tp_size < 1:
             raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
