@@ -1068,11 +1068,11 @@ inline at::Tensor gather_window(Params& p, GatherArgs& g, const std::vector<at::
                 "RDNA gather needs a one-expert, one-projection stack with one ", table,
                 " table and [1, 1, rows] scales");
     g = gather_args(ids, out, rows, groups, {wire[0], seeds, wire[2], wire[3], wire[4], wire[5], scales});
-    p.words = wire[0].const_data_ptr<int32_t>(); p.seeds = seeds.const_data_ptr<int16_t>();
-    p.kperm = wire[2].const_data_ptr<int32_t>(); p.rate_offsets = wire[3].const_data_ptr<int32_t>();
-    p.expert_offsets = wire[4].const_data_ptr<int64_t>();
+    p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
+    p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
+    p.expert_offsets = wire[4].mutable_data_ptr<int64_t>();
     p.tables = static_cast<decltype(p.tables)>(wire[5].const_data_ptr());
-    p.w_scale = scales.const_data_ptr<float>();
+    p.w_scale = scales.mutable_data_ptr<float>();
     p.experts = p.table_experts = 1; p.rows = rows; p.groups = int(groups); p.window = window;
     return seeds;
 }

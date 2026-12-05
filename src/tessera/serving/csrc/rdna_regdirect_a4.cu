@@ -975,11 +975,11 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
     auto g = tessera::rdna::gather_args(ids, out, rows, groups, {wire[0], wire[1], wire[2], wire[3], wire[4],
                                                                  wire[5], wire[6], wire[7], wire[8]});
     Params p{};
-    p.words = wire[0].const_data_ptr<int32_t>(); p.seeds = wire[1].const_data_ptr<int16_t>();
-    p.kperm = wire[2].const_data_ptr<int32_t>(); p.rate_offsets = wire[3].const_data_ptr<int32_t>();
-    p.expert_offsets = wire[4].const_data_ptr<int64_t>(); p.tables = wire[5].const_data_ptr<uint8_t>();
-    p.scale_plane = wire[6].const_data_ptr<uint8_t>(); p.scale_lut = wire[7].const_data_ptr<uint8_t>();
-    p.weight_global = wire[8].const_data_ptr<float>();
+    p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = wire[1].mutable_data_ptr<int16_t>();
+    p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
+    p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = wire[5].mutable_data_ptr<uint8_t>();
+    p.scale_plane = wire[6].mutable_data_ptr<uint8_t>(); p.scale_lut = wire[7].mutable_data_ptr<uint8_t>();
+    p.weight_global = wire[8].mutable_data_ptr<float>();
     p.experts = p.table_experts = 1; p.rows = rows; p.groups = int(groups); p.window = window;
     C10_HIP_CHECK(gather_launch(gather_kernel_for(window), p, g, c10::hip::getCurrentHIPStream()));
 }
