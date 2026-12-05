@@ -85,9 +85,9 @@ Every output is an integer or a gathered float, so parity is `torch.equal` on ev
 ### Candidate 3: E4M3 module launch, then delete the switch
 
 Read the switch's effect from the code:
-- **(a) E4M3 T1/T2 multi-role modules.** `_run_dense` (`native_window.py:254`) calls `dense_forward_roles_t2` once per module: one launch, with the split reduced in the kernel. The default calls `dense_forward_t2` once per role (`:267`), which is one launch per role (`routed_fused.py:1942`) plus a `dense_reduce_t2_kernel` per split role. Per step this is 15 quantize + 27 launches + 23 reduces = 65 nodes against 15 + 15 = 30.
+- **(a) E4M3 T1/T2 multi-role modules.** `_run_dense` (`native_window.py:255`) calls `dense_forward_roles_t2` once per module: one launch, with the split reduced in the kernel. The default calls `dense_forward_t2` once per role (`:268`), which is one launch per role (`routed_fused.py:1859`) plus a `dense_reduce_t2_kernel` per split role. Per step this is 15 quantize + 27 launches + 23 reduces = 65 nodes against 15 + 15 = 30.
 - **(b) Single-role E4M3 modules.** One launch either way. The switch replaces the reduce launch with the in-kernel fixup and the bandwidth split with the makespan split. A 4096-row role at decode takes 3 instead of 2.
-- **(c) Single-role value/BF16 modules.** Before `c92263e79`, `dense_k_split` read the switch, so the value family moved from the bandwidth model to the makespan model without a change of launch. Since `c92263e79` (this branch), the launch shape owns the model (`fixup=`, `routed_fused.py:1738`), and the value family is the same under either setting. This makes it a bitwise control for the A/B. Pre-fix failure lines (Flux `ƒ6MoGcYQ8kX`): `assert [3, 3, 3] == [2, 2, 3]` at setting 1 and `assert [2, 2, 2] == [2, 2, 3]` at setting 0.
+- **(c) Single-role value/BF16 modules.** Before `03d22982e`, `dense_k_split` read the switch, so the value family moved from the bandwidth model to the makespan model without a change of launch. Since `03d22982e` (this branch), the launch shape owns the model (`fixup=`, `routed_fused.py:1686`), and the value family is the same under either setting. This makes it a bitwise control for the A/B. Pre-fix failure lines (Flux `ƒ6MoGcYQ8kX`): `assert [3, 3, 3] == [2, 2, 3]` at setting 1 and `assert [2, 2, 2] == [2, 2, 3]` at setting 0.
 
 Promotion patch (after GB10 `parity` passes and the `dml` periods show a strict improvement at B1/B4/B8 and no M512/M2048 regression):
 - `_run_dense` always takes `dense_forward_roles[_t2]` for E4M3;
@@ -104,7 +104,7 @@ Path: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` ([README](/mnt/shared/flux
 | Phase | What it measures |
 |---|---|
 | `warm` | builds the extension cache once per source commit |
-| `gputest` | the four test files that `c92263e79` touches, `--strict-cuda`, surface JSON under `/out`: device coverage of the edited CUDA tests and of the removed clamp |
+| `gputest` | the four test files that `03d22982e` touches, `--strict-cuda`, surface JSON under `/out`: device coverage of the edited CUDA tests and of the removed clamp |
 | `parity` | the four LFM2 dense module shapes at R1088 (q/k/v, o, w1/w3, w2). E4M3 T2, E4M3 T1 and value family. M 1/4/8/64/512. Forced-split bitwise equality of setting 0 and setting 1. Value-family bitwise control at the natural split. Eager against two replays and a replay on new inputs, per setting. Natural splits and their ulp difference, informational |
 | `fixed` | paired, interleaved ABBA/BAAB periods (frozen Phase 1 plan) for `dml` (wm0 against wm1) and `stock` (wm0 against t2, the same source and compile mode): B1/B4/B8 decode tok/s, ITL p50/p95, rail W, tok/J |
 | `attest` | (`t2` also in `compile` mode, the published reference) ordered per-kernel timelines of 16 decode steps per width. `classify.py` charges each kernel its duration plus its preceding idle gap and gives ms per family: routed-proj, routing-prep, token-sum, dense-quant/proj/reduce, attention, short-conv, bf16-gemm, norm-act. It also checks that the setting reached the worker (dense reduce launches > 0 at 0 and = 0 at 1) |
@@ -116,9 +116,9 @@ Path: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` ([README](/mnt/shared/flux
 | Job | Commit | Result |
 |---|---|---|
 | `ƒ6MoGcYQ8kX` (red) | `053fe4896` + the new test | 2 failed as required (lines in §3); Flux exit 0, payload exit 0, scratch removed |
-| `ƒ6MoGcTxAuV` (green) | `c92263e79` | 18 passed, 336 skipped; `build_files --check` passed; `graph_impact check --base 053fe4896`: U 13.3% → 13.3%, SCC max 1 → 1, new edges 0; Flux exit 0, payload exit 0, scratch removed |
+| `ƒ6MoGcTxAuV` (green) | `03d22982e` (pre-rebase `c92263e79`) | 18 passed, 336 skipped; `build_files --check` passed; `graph_impact check --base 053fe4896`: U 13.3% → 13.3%, SCC max 1 → 1, new edges 0; Flux exit 0, payload exit 0, scratch removed |
 
-Population of the green run: NO CUDA (torch 2.10.0+cpu), x86 `dl380g10`, `-n 4`. Skips verbatim: 298 "the lane is a CUDA kernel", 21 "dense WINDOW FP8 requires NVIDIA CUDA", 17 "needs a CUDA device". The CUDA-gated tests that `c92263e79` touches (`test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_fixup_only`, the GLM-shape and regime tests) did not run. The harness's `gputest` phase covers them on GB10, before `c92263e79` merges. No other forced-split site relied on the removed clamp: `test_dense_fused_window_t2.py:73` forces 1 or 2 at K = 256 (fixup max 2), and `test_dense_fused_window.py:1147` forces 1. Receipts: `/mnt/shared/flux-jobs/tessera-2412-prep/cpu/`.
+Population of the green run: NO CUDA (torch 2.10.0+cpu), x86 `dl380g10`, `-n 4`. Skips verbatim: 298 "the lane is a CUDA kernel", 21 "dense WINDOW FP8 requires NVIDIA CUDA", 17 "needs a CUDA device". The CUDA-gated tests that `03d22982e` touches (`test_a_split_that_leaves_an_item_fewer_than_three_chunks_is_refused_by_the_fixup_only`, the GLM-shape and regime tests) did not run. The harness's `gputest` phase covers them on GB10, before `03d22982e` merges. No other forced-split site relied on the removed clamp: `test_dense_fused_window_t2.py:73` forces 1 or 2 at K = 256 (fixup max 2), and `test_dense_fused_window.py:1147` forces 1. Receipts: `/mnt/shared/flux-jobs/tessera-2412-prep/cpu/`.
 
 ## 6. Addendum: the kernel commits (4 December, CPU and compile gate only)
 
@@ -190,7 +190,19 @@ Harness: `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/` (`campaign/LEDGER.tsv` 
 | RED `ƒ6RzqkCM8po` | `b69f2b270` + `test_route_worklist.py` | 173 failed, API only: `TypeError: _routing_tables() takes 5 positional arguments but 6 were given` (131), missing `WORKLIST_EXPERTS_MAX` (33), `route_worklist` (8), `claim` (1) |
 | RED `ƒ6S2kGuBaqD` | `fdd0807e8` + the capacity test | 1 failed, behavioral: `RuntimeError: the route worklist serves 1 .. 1228 experts in 49152 bytes of shared memory, not 1229` |
 
-**Measured source and shipped source.** The GB10 jobs above ran `4dc606c5b` (the kept commits on master `ef6a5b644`). The branch is rebased on a later master, whose only change to the routed build is that `routed_fused._cflags` no longer passes `-std=c++17`. The x86 sm_121 compile gate (nvcc 13.0.88, the loaders' own flags) built both trees: `ƒ6WrhttQ3aP` (`4dc606c5b`) and `ƒ6WvRbgBR4s` (the rebased tree). All 884 functions match under normalized names, with 0 register deltas, 0 opcode-histogram moves, 0 stack, spill, `LDL` and `STL`, and no new warning. That is an x86 screen of the routed kernel binary only. The later master also changed host code (`routed_fused.py`, `routed_fused_e2m1.py` and files under `src/tessera/serving/`), and the CPU runs skip the CUDA surface, so the GB10 strict-CUDA, kparity and sass receipts at the rebased tree are still owed.
+**Measured source and shipped source.** The GB10 jobs above ran `4dc606c5b` (the kept commits on master `ef6a5b644`). The branch is rebased on `47c9d81b1`, whose only change to the routed build is that `routed_fused._cflags` no longer passes `-std=c++17`. The x86 sm_121 compile gate (nvcc 13.0.88, the loaders' own flags) built both trees: `ƒ6WrhttQ3aP` (`4dc606c5b`) and `ƒ6WvRbgBR4s` (the rebased tree). All 884 functions match under normalized names, with 0 register deltas, 0 opcode-histogram moves, 0 stack, spill, `LDL` and `STL`, and no new warning.
+
+**Exact-HEAD GB10 verification (`3bce1d658`, 5 December).** All five `campaign/q4.txt` checks ran one at a time on portable `--requires=gb10` (`torch 2.13.0+cu130`, NVIDIA GB10; all Flux exit 0, payload exit 0, scratch removed; receipts under `/mnt/shared/flux-jobs/tessera-2412-prep/gb10/jobs/*-3bce1d658-*`, log `campaign/q4.log`):
+
+| Phase | Flux job | Host | Result |
+|---|---|---|---|
+| `warm` | `ƒ6XF2Qa24Mu` | `sparklina` | extension build clean, Flux exit 0, payload exit 0 |
+| `sass` | `ƒ6XHuxbtL9D` | `sparky` | 884 functions, 0 stack/local/`LDL`/`STL`; 0 register, 0 opcode, 0 function moves vs measured `4dc606c5b` |
+| `kparity` | `ƒ6XJBNhqCUw` | `sparky` | 144/144 worklist cases equal torch reference; 36/36 grid checks equal; 36/36 output hashes match BASE `b69f2b270` |
+| `gputest` `kernels1` (`--strict-cuda`) | `ƒ6XJqjpsH6X` | `sparky` | 998 passed, 0 failed, 0 skipped, 0 uncollected; 912 tests allocated on device |
+| `gputest` `dense` (`--strict-cuda`) | `ƒ6XLVpP3ke3` | `sparky` | 354 passed, 0 failed, 0 skipped, 0 uncollected; 335 tests allocated on device |
+
+**Post-review Rule-11 fixes (`412951bb9`, `aefe3ccdc`, CPU-only Python/test delta).** Independent CUDA review returned `APPROVE` and surfaced two Python-only fixes (zero `.cu` or kernel-launch changes) plus three follow-ups filed as #2549 (`[P3]` unread 8 B uniform `counters`), #2550 (`[P2]` `measurement-needed` GLM-sized 65k–131k route prefill), and #2551 (`[P3]` zero-route CUDA test coverage). Pre-fix RED verification (`bbrun.py` `6fa22568-3129-44c6-8073-d90ebf6e44ad` / child `f6783660-027b-4962-8354-4dd380e96844`) failed as required on both new tests; post-fix green verification (`bbrun.py` `035ba260-8490-46a4-9285-f99aff3fac3a` / child `7eeabfa9-8089-495a-9d45-6ae365d22427`, uncached `selfhosted-amd64`) passed 14/14 targets (`test_dense_fused_window{,.bytes}`, `test_t4_fused_qualify{,.bytes}`, `test_route_worklist{,.bytes}`, `test_routed_fused_window{,.bytes}`, `test_serving_native_window{,.bytes}`, `test_bazel_build`, `test_graph_impact`, `test_directory_read_census`, `test_issue_refs`).
 
 **Kept: `0ef112511` (route worklist).** Paired ABBA against `b69f2b270`:
 

@@ -31920,6 +31920,18 @@
    "2431": {
     "state": "OPEN",
     "title": "[P2] Measure GB10 B1 worker and client decode time for Tessera and EXL3 on matched tokens"
+   },
+   "2549": {
+    "state": "OPEN",
+    "title": "[P3] FusedRoutedWindowMoE retains unread 8 B `counters` buffer on one-class uniform adapters after #2412 C1"
+   },
+   "2550": {
+    "state": "OPEN",
+    "title": "[P2] Measure route_worklist single-CTA scaling on GLM-sized high-route chunked prefill (65k-131k routes)"
+   },
+   "2551": {
+    "state": "OPEN",
+    "title": "[P3] Add zero-route (tokens=0 / top_k=0) CUDA test coverage for route_worklist in tests/test_route_worklist.py"
    }
   }
  }
