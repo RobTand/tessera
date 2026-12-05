@@ -1130,7 +1130,8 @@ def test_rdna_triton_fallback_refuses_non_512_tile_rows():
     a wrong 64-row CUDA tile."""
     for platform in sorted(parts.RDNA_PRICING_PLATFORMS):
         for family in ("TESSERA_BF16", "TESSERA_FP8"):
-            for rates in ([4] * 24, [3, 4] * 16):
+            # 24 columns fill no K=16 group; eight columns at rate 3 fill no 16-column slot.
+            for rates in ([4] * 24, [3] * 8 + [4] * 24):
                 bad_role = {"rows": 64, "cols": len(rates), "rates": rates,
                             "window_bits": 14, "tile_rows": 64}
                 with pytest.raises(ValueError, match="tile_rows=512"):

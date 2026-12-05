@@ -174,9 +174,10 @@ def lds_bytes(window_bits, tables_per_expert, *, arch, dump=False):
 def resident_bytes(rows, rates, *, projection_group, window_bits, experts=None, table_experts=None, tables_per_expert=None):
     """Price the packed projection stack, including tables and FP32 row scales.
 
-    For E experts, P projections, G groups, and T=ceil(N/64), dwords take
-    128*T*P*sum(R[e,g]) bytes. Seeds take 128*T*P*E*G bytes. Permutations and
-    rate prefixes take 4*E*(2*G+1) bytes. Expert offsets take 8*(E+1) bytes.
+    For E experts, P projections, G slots, and T=ceil(N/64), dwords take
+    128*T*P*sum(R[e,g]) bytes. Seeds take 128*T*P*E*G bytes. Permutations take
+    4*E*G bytes, or 4*E*16*G when slots sort single columns, and rate prefixes
+    4*E*(G+1) bytes. Expert offsets take 8*(E+1) bytes.
     Add Et*Pt*2**L table bytes and 4*E*P*N scale bytes. Et=1 or Pt=1 shares
     the corresponding table axis. Et=0 charges a table already counted in another layer.
     """

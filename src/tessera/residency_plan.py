@@ -14,6 +14,7 @@ from math import lcm, prod
 from pathlib import Path
 
 from .errors import GrammarError
+from .rdna_layout import RDNA_RATE_MAX, rdna_dense_rate_max
 from .serving_parts import (
     NATIVE_WINDOW_BITS,
     RDNA_TILE_ROWS,
@@ -164,8 +165,10 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
         _refuse("invalid_storage", field + ".window_bits",
                 f"{field}.window_bits must match the native window width {NATIVE_WINDOW_BITS}")
     if on_rdna:
+        family = "TESSERA_NVFP4" if kind == "dense_a4" else storage.get("family")
         try:
-            rdna_slot_rates(rates)
+            rdna_slot_rates(rates, rate_max=rdna_dense_rate_max(family) if kind == "dense_window" else RDNA_RATE_MAX,
+                            column_sort=family != "TESSERA_NVFP4")
         except ValueError as exc:
             _refuse("invalid_storage", field + ".rates", f"{field}.rates: {exc}")
     else:

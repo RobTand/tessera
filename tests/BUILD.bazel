@@ -3319,6 +3319,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
+        "test_rdna_qwen4_multirung.py",
         "test_rdna_regdirect.py",
         "test_rdna_regdirect_a4.py",
         "test_rdna_regdirect_bf16.py",
@@ -12372,6 +12373,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
+        "test_rdna_qwen4_multirung.py",
         "test_rdna_regdirect.py",
         "test_rdna_regdirect_a4.py",
         "test_rdna_regdirect_bf16.py",
@@ -19507,6 +19509,74 @@ ts_py_library(
         "//src/tessera:serving/activation_attestation",
         "//src/tessera:two_term_fp8",
         ":_rdna_quant_build",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_qwen4_multirung",
+    path = "tests/test_rdna_qwen4_multirung.py",
+    library = ":test_rdna_qwen4_multirung_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_qwen4_multirung.bytes",
+    path = "tests/test_rdna_qwen4_multirung.py",
+    library = ":test_rdna_qwen4_multirung_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_qwen4_multirung_lib",
+    srcs = [
+        "test_rdna_qwen4_multirung.py",
+    ],
+    data = [
+        "csrc/rdna_topk_route_qwen4.cpp",
+        "csrc/rdna_wide_rate_bits.cpp",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:errors",
+        "//src/tessera:grammar",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:metadata",
+        "//src/tessera:native_window_moe",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:rdna_regdirect_bf16",
+        "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:routed_class_dispatch",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/native_window",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/rdna_window_dispatch",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:serving/sharding",
+        "//src/tessera:serving_parts",
+        "//src/tessera:window_gemm_grouped",
+        ":_rdna_wmma_bounds",
+        ":window_pack_reference",
     ],
 )
 

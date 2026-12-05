@@ -853,6 +853,57 @@ def fragment_hashes() -> dict:
             for key, payload in payloads.items():
                 result[label + "/" + key] = hashlib.sha256(payload).hexdigest()
     result.update(fragment_a4_hashes())
+    result.update(rdna_column_slot_hashes())
+    return result
+
+
+def rdna_column_slot_hashes() -> dict:
+    """A fractional rung mixes rates inside K=16 groups, so RDNA sorts single columns into slots.
+
+    A real E4M3 unit at q256 896 (rates 3 and 4, 32 columns each) must decode its serialized BODY,
+    restore it, and hold the bytes ``resident_bytes`` prices with a per-column ``kperm``. The unit is
+    64 x 64 so the row adds little to this test's time.
+    """
+    from tessera.decode import replay_window
+    from tessera.encode import encode_unit
+    from tessera.export import _plan_for
+    from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_fragment as repack_rdna
+    from tessera.rdna_regdirect import resident_bytes
+    from tessera.trellis import ConvCode
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
+    from tessera.wire import pack_body
+
+    q256, n, result = 896, 64, {}
+    recipe = wire_recipe(E4M3_GRID, q256)
+    rates, forests = _plan_for(E4M3_GRID, q256, n, recipe.body, recipe.channel_sigma)
+    unit = encode_unit(torch.randn(n, n, generator=torch.Generator().manual_seed(896)) * 0.02, forests,
+                       rates, completion=0, span=recipe.span, scale_plane=recipe.scale_plane, body=recipe.body,
+                       window_bits=recipe.window_bits, window_seed=recipe.window_seed,
+                       window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma, scale_refit=2)
+    _m, _r, blob = build_unit_artifact(unit, "fragment-audit", forests, q256, ConvCode())
+    parsed = parse_unit_artifact(blob)
+    table = torch.tensor(E4M3_GRID.native, dtype=torch.uint8)[parsed.unit.window_codes.long()]
+    body = pack_body(parsed.unit.body_bits, rates)
+    # Columns are independent shift registers, so each rate's columns replay on their own.
+    column_rates = torch.tensor(rates)
+    state = torch.empty(parsed.unit.body_bits.shape, dtype=torch.long)
+    for rate in sorted(set(rates)):
+        columns = (column_rates == rate).nonzero().flatten()
+        state[:, columns] = replay_window(parsed.unit.body_bits[:, columns], 14, rate)
+    identity = (torch.arange(1 << 14) & 255).to(torch.uint8)[None]
+    for group, count in (("gate_up", 2), ("down", 1)):
+        label = f"fragment-{group}-q{q256}"
+        rdna = repack_rdna((body,) * count, rates, rows=n, cols=n, projection_group=group, window_bits=14)
+        result[label + "/rdna_kperm_entries"] = rdna.kperm.numel()
+        result[label + "/rdna_resident_bytes"] = rdna.residency_bytes() + table.nbytes + 4 * count * n
+        result[label + "/rdna_priced_bytes"] = resident_bytes(n, rates, projection_group=group, window_bits=14,
+                                                              table_experts=1, tables_per_expert=1)
+        codes = decode_rdna_fragment(rdna, identity)[0] & ((1 << column_rates) - 1).to(torch.uint8)
+        payloads = {"rdna_decode": decode_rdna_fragment(rdna, table).numpy().tobytes(),
+                    "reference": table[state].repeat(count, 1).numpy().tobytes(),
+                    "rdna_restored_body": b"".join(pack_body(plane, rates) for plane in codes),
+                    "body": body * count}
+        result.update((label + "/" + key, hashlib.sha256(data).hexdigest()) for key, data in payloads.items())
     return result
 
 

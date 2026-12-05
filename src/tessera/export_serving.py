@@ -1941,7 +1941,7 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
                                 if record["family"] == NVFP4 and cut["rows"] % 2:
                                     why = f"RDNA W4A4 requires even rows, got {cut['rows']}"
                                 else:
-                                    rdna_slot_rates(cut["rates"])
+                                    rdna_slot_rates(cut["rates"], column_sort=record["family"] != NVFP4)
                             except (SystemExit, ValueError, GrammarError) as exc:
                                 why = str(exc)
                             if why is None:
@@ -4292,7 +4292,7 @@ def _main(resources):
                               "window_bits": unit.window_bits}
                              for _name, role_rows, _blob, unit, _forests in roles]
                 use_rdna_tile = (is_rdna_pricing_backend(pricing_backend)
-                                 and (operator == FP8_T2 or rdna_roles_eligible(raw_roles)))
+                                 and (operator == FP8_T2 or rdna_roles_eligible(family, raw_roles)))
                 role_tile = RDNA_TILE_ROWS if use_rdna_tile else TILE_ROWS
                 native_roles = [{**role, "tile_rows": role_tile} for role in raw_roles]
             try:

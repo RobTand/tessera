@@ -266,7 +266,8 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
 }
 #endif
 
-template<int L, int P, int NT, int MT, bool Dump, bool Paired>
+// ColPerm: kperm names each slot column's original column ([E, 16 * groups]), a fractional rung.
+template<int L, int P, int NT, int MT, bool Dump, bool Paired, bool ColPerm>
 __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     static_assert(!Paired || !Dump);
@@ -335,7 +336,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
             int offset = row_tile * m + local;
             // WMMA rows are independent. Discarded lanes can read the last valid row.
             int pos = begin + min(offset, available - 1), flat = p.sorted ? p.sorted[pos] : pos;
-            x[m] = plane + arow(p, pos, flat) * k + (sizeof(Activation) == 8 ? wmma_k_fp8(lane, 0) : 0);
+            x[m] = plane + arow(p, pos, flat) * k + (ColPerm ? 0 : sizeof(Activation) == 8 ? wmma_k_fp8(lane, 0) : 0);
         }
     }
     // Each prefetched 16-byte activation costs four VGPRs per lane on gfx1151.
@@ -344,6 +345,16 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
         Activation a;
         __builtin_memcpy(&a, __builtin_assume_aligned(x[m] + col, sizeof(a)), sizeof(a));
         return a;
+    };
+    // A column-sorted slot reads each original column of its activation operand. The weight
+    // operand of a dump lane is eight columns; an activation operand is sizeof(Activation).
+    // Generic, so a DUMP instantiation, which reads no activation, never instantiates it.
+    constexpr int slot_columns = Dump ? 8 : int(sizeof(Activation));
+    auto gather_activation = [&](int m, const auto& cols) {
+        Vec<uint8_t, int(sizeof(Activation))> bytes;
+        #pragma unroll
+        for (int i = 0; i < int(sizeof(Activation)); ++i) bytes[i] = x[m][cols[i]];
+        return __builtin_bit_cast(Activation, bytes);
     };
     const int* prefix = p.rate_offsets + int64_t(e) * (p.groups + 1);
     const int64_t stride = int64_t(prefix[p.groups]) * 32;
@@ -368,15 +379,25 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
             auto run = [&](auto tag) {
                 constexpr int R = decltype(tag)::value;
                 const uint32_t* first = plane + (int64_t(prefix[s]) + wave * (8 * R) / 32) * 32 + lane;
+                using Col = std::conditional_t<ColPerm, Vec<int32_t, slot_columns>, int64_t>;
                 struct Group {
                     uint64_t bits[P];
                     Activation a[prefetched];
                     History history[P];
-                    int64_t col;
+                    Col col;
+                };
+                auto act = [&](int m, const auto& col) {
+                    if constexpr (ColPerm) return gather_activation(m, col);
+                    else return load_activation(m, col);
                 };
                 auto load = [&](int step) {
                     Group g{};
-                    g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
+                    if constexpr (ColPerm)
+                        __builtin_memcpy(&g.col, __builtin_assume_aligned(
+                            p.kperm + (int64_t(e) * p.groups + step) * 16 + (slot_columns == 8 ? wmma_k_fp8(lane, 0) : 0),
+                            16), sizeof(g.col));
+                    else
+                        g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
                     #pragma unroll
                     for (int proj = 0; proj < P; ++proj) {
                         g.bits[proj] = wire_bits<R, MT == 1 && !Dump>(
@@ -388,7 +409,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                         #pragma unroll
                         for (int m = 0; m < prefetched; ++m) {
                             if (m && row_tile * m >= available) continue;
-                            g.a[m] = load_activation(m, g.col);
+                            g.a[m] = act(m, g.col);
                         }
                     }
                     return g;
@@ -402,7 +423,12 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                         if constexpr (Dump) {
                             if (dump_n < p.rows) {
                                 auto dest = p.dump + ((int64_t(e) * P + proj) * p.rows + dump_n) * k;
-                                __builtin_memcpy(dest + g.col + wmma_k_fp8(lane, 0), &bytes, 8);
+                                if constexpr (ColPerm) {
+                                    #pragma unroll
+                                    for (int i = 0; i < 8; ++i) dest[g.col[i]] = uint8_t(bytes >> (8 * i));
+                                } else {
+                                    __builtin_memcpy(dest + g.col + wmma_k_fp8(lane, 0), &bytes, 8);
+                                }
                             }
                         } else b[proj] = weight_operand(bytes, lane);
                     }
@@ -410,7 +436,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                         #pragma unroll
                         for (int m = 0; m < MT; ++m) {
                             if (m && row_tile * m >= available) continue;
-                            auto bytes = m < prefetched ? g.a[m] : load_activation(m, g.col);
+                            auto bytes = m < prefetched ? g.a[m] : act(m, g.col);
                             auto a = activation_operand<act_lut>(bytes, table + NT * size);
                             #pragma unroll
                             for (int proj = 0; proj < P; ++proj)
@@ -540,14 +566,14 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
 #endif
 }
 
-template<int L, int P, int NT, int MT, bool Dump>
+template<int L, int P, int NT, int MT, bool Dump, bool ColPerm = false>
 __global__ __launch_bounds__(launch_threads) void kernel(Params p, unsigned items) {
-    kernel_impl<L, P, NT, MT, Dump, false>(p, items);
+    kernel_impl<L, P, NT, MT, Dump, false, ColPerm>(p, items);
 }
 
-template<int L, int P, int NT, int MT>
+template<int L, int P, int NT, int MT, bool ColPerm = false>
 __global__ __launch_bounds__(launch_threads) void kernel_paired(Params p, unsigned items) {
-    kernel_impl<L, P, NT, MT, false, true>(p, items);
+    kernel_impl<L, P, NT, MT, false, true, ColPerm>(p, items);
 }
 
 // One wave decodes the 16 rows of the requested row's wave block for one original K group. The two
@@ -671,34 +697,45 @@ __global__ void reduce_splits_paired(Params p, int splits, unsigned chunks) {
 
 using Kernel = void (*)(Params, unsigned);
 
-template<int P, int NT, int MT, bool Dump, bool Paired = false>
+template<int P, int NT, int MT, bool Dump, bool Paired, bool ColPerm>
 inline Kernel window_kernel(int window) {
     static constexpr Kernel variants[] = {
-        Paired ? kernel_paired<10,P,NT,MT> : kernel<10,P,NT,MT,Dump>,
-        Paired ? kernel_paired<11,P,NT,MT> : kernel<11,P,NT,MT,Dump>,
-        Paired ? kernel_paired<12,P,NT,MT> : kernel<12,P,NT,MT,Dump>,
-        Paired ? kernel_paired<13,P,NT,MT> : kernel<13,P,NT,MT,Dump>,
-        Paired ? kernel_paired<14,P,NT,MT> : kernel<14,P,NT,MT,Dump>,
+        Paired ? kernel_paired<10,P,NT,MT,ColPerm> : kernel<10,P,NT,MT,Dump,ColPerm>,
+        Paired ? kernel_paired<11,P,NT,MT,ColPerm> : kernel<11,P,NT,MT,Dump,ColPerm>,
+        Paired ? kernel_paired<12,P,NT,MT,ColPerm> : kernel<12,P,NT,MT,Dump,ColPerm>,
+        Paired ? kernel_paired<13,P,NT,MT,ColPerm> : kernel<13,P,NT,MT,Dump,ColPerm>,
+        Paired ? kernel_paired<14,P,NT,MT,ColPerm> : kernel<14,P,NT,MT,Dump,ColPerm>,
     };
     return variants[window - 10];
 }
 
-template<int P, int NT>
+template<int P, int NT, bool ColPerm>
 inline Kernel tile_kernel(int window, int mt, bool dump, bool paired) {
-    if (dump) return paired ? nullptr : window_kernel<P, NT, 1, true>(window);
-    if (mt == 1) return paired ? window_kernel<P, NT, 1, false, true>(window) : window_kernel<P, NT, 1, false>(window);
-    if (mt == 2) return paired ? window_kernel<P, NT, 2, false, true>(window) : window_kernel<P, NT, 2, false>(window);
+    if (dump) return paired ? nullptr : window_kernel<P, NT, 1, true, false, ColPerm>(window);
+    if (mt == 1) return paired ? window_kernel<P, NT, 1, false, true, ColPerm>(window)
+                               : window_kernel<P, NT, 1, false, false, ColPerm>(window);
+    if (mt == 2) return paired ? window_kernel<P, NT, 2, false, true, ColPerm>(window)
+                               : window_kernel<P, NT, 2, false, false, ColPerm>(window);
     if constexpr (P == 1) if (mt == 4)
-        return paired ? window_kernel<P, NT, 4, false, true>(window) : window_kernel<P, NT, 4, false>(window);
+        return paired ? window_kernel<P, NT, 4, false, true, ColPerm>(window)
+                      : window_kernel<P, NT, 4, false, false, ColPerm>(window);
     return nullptr;
 }
 
-inline Kernel kernel_for(int window, int projections, int tables, int mt, bool dump, bool paired = false) {
-    if (window < 10 || window > 14) return nullptr;
-    if (projections == 1 && tables == 1) return tile_kernel<1, 1>(window, mt, dump, paired);
-    if (projections == 2 && tables == 1) return tile_kernel<2, 1>(window, mt, dump, paired);
-    if (projections == 2 && tables == 2) return tile_kernel<2, 2>(window, mt, dump, paired);
+template<bool ColPerm>
+inline Kernel projection_kernel(int window, int projections, int tables, int mt, bool dump, bool paired) {
+    if (projections == 1 && tables == 1) return tile_kernel<1, 1, ColPerm>(window, mt, dump, paired);
+    if (projections == 2 && tables == 1) return tile_kernel<2, 1, ColPerm>(window, mt, dump, paired);
+    if (projections == 2 && tables == 2) return tile_kernel<2, 2, ColPerm>(window, mt, dump, paired);
     return nullptr;
+}
+
+// colperm: kperm holds 16 * groups original columns per expert (a fractional rung).
+inline Kernel kernel_for(int window, int projections, int tables, int mt, bool dump, bool paired = false,
+                         bool colperm = false) {
+    if (window < 10 || window > 14) return nullptr;
+    return colperm ? projection_kernel<true>(window, projections, tables, mt, dump, paired)
+                   : projection_kernel<false>(window, projections, tables, mt, dump, paired);
 }
 
 inline hipError_t resident_workgroups(Kernel entry, int processors, int cu_lds, int bytes, int& count) {
@@ -743,7 +780,7 @@ inline hipError_t launch_reducer_paired(Params p, LaunchShape shape, hipStream_t
 }
 
 inline hipError_t launch(Params p, int projections, int tables, bool dump, hipStream_t stream,
-                         LaunchShape shape, int bytes) {
+                         LaunchShape shape, int bytes, bool colperm = false) {
     if (shape.tiles < 0) return hipErrorInvalidConfiguration;
     if (!shape.tiles) return hipSuccess;
     const int expected_parts = dump ? 1 : canonical_parts(p.rows, p.groups);
@@ -761,7 +798,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     int carry_planes = dump ? 0 : carry_planes_for(shape.parts, shape.splits, p.prefix != nullptr);
     if (carry_planes > 0 && (!p.carry || reinterpret_cast<uintptr_t>(p.carry) % alignof(float4) != 0))
         return hipErrorInvalidValue;
-    auto entry = kernel_for(p.window, projections, tables, shape.mt, dump, paired);
+    auto entry = kernel_for(p.window, projections, tables, shape.mt, dump, paired, colperm);
     if (!entry) return hipErrorInvalidValue;
     void* args[] = {&p, &shape.items};
     auto status = hipLaunchKernel(reinterpret_cast<const void*>(entry), dim3(shape.blocks, shape.splits),
@@ -833,16 +870,19 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6 && wire[5].dim() == 3, "invalid RDNA wire or tables");
     const auto seeds = aligned(wire[1], 16);
     const auto tables = aligned(wire[5], 16);
+    const auto kperm = aligned(wire[2], 16);
     int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3);
     TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 && groups > 0 && e > 0, "invalid RDNA dimensions");
+    // One original group per slot, or (a fractional rung) one original column per slot column.
+    const bool colperm = kperm.numel() == int64_t(e) * groups * 16;
     TORCH_CHECK(seeds.size(1) == (rows - 1) / 64 + 1 && seeds.size(4) == 4 && seeds.size(5) == 16 &&
-                wire[2].numel() == int64_t(e) * groups && wire[3].numel() == int64_t(e) * (groups + 1) &&
+                (colperm || kperm.numel() == int64_t(e) * groups) && wire[3].numel() == int64_t(e) * (groups + 1) &&
                 wire[4].numel() == int64_t(e) + 1, "invalid RDNA fragment metadata shape");
     TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
                 "invalid RDNA table shape");
     Params p{};
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
-    p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
+    p.kperm = kperm.mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
     p.expert_offsets = wire[4].mutable_data_ptr<int64_t>(); p.tables = tables.mutable_data_ptr<uint8_t>();
     p.experts = e; p.table_experts = tables.size(0); p.groups = groups; p.rows = rows; p.window = window;
     p.top_k = top_k; p.a_row_mode = a_mode; p.limit = limit;
@@ -893,7 +933,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     }
     int bm = routing.empty() ? 0 : routed_bm;
     int mt = m_tiles_for(p.routes, proj, bm, dump, paired);
-    auto entry = kernel_for(window, proj, tables.size(1), mt, dump, paired);
+    auto entry = kernel_for(window, proj, tables.size(1), mt, dump, paired, colperm);
     TORCH_CHECK(entry, "invalid RDNA kernel variant");
     int bytes = lds_bytes(window, tables.size(1), limits.gfx11, dump);
     auto& workgroups = limits.cache[{reinterpret_cast<uintptr_t>(entry), bytes}];
@@ -924,7 +964,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         carry = at::empty({carry_elems}, out.options().dtype(at::kFloat));
         p.carry = carry.mutable_data_ptr<float>();
     }
-    C10_HIP_CHECK(launch(p, proj, tables.size(1), dump, c10::hip::getCurrentHIPStream(), shape, bytes));
+    C10_HIP_CHECK(launch(p, proj, tables.size(1), dump, c10::hip::getCurrentHIPStream(), shape, bytes, colperm));
 }
 
 // Read rows of a dense E = P = 1 stack with its own planes: no decoded copy and no extra bytes.

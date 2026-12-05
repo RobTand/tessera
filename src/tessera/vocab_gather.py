@@ -26,14 +26,23 @@ def _check_plane(tensor, shape, dtype, device, name, *, allow_neg=False, platfor
 
 def validate_window_gather_metadata(
     ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits, *, table_dtype,
+    rate_max=8,
 ):
-    """Validate BF16 or E4M3 gather metadata identically across eager, empty, and FakeTensor paths."""
+    """Validate BF16 or E4M3 gather metadata identically across eager, empty, and FakeTensor paths.
+
+    ``rate_max`` is the stack's highest slot rate: 8, or up to 14 for BF16.
+    """
     tiles, table_size = _check_ids_and_geometry(ids, rows, window_bits)
     if not isinstance(seeds, torch.Tensor) or seeds.ndim != 6:
         raise ValueError("RDNA gather seeds must be a 6-D [1, tiles, 1, groups, 4, 16] tensor")
     groups = seeds.shape[3]
     if not 0 < groups <= _INT32_MAX // 16:
         raise ValueError(f"RDNA gather groups must lie in 1..{_INT32_MAX // 16}, got {groups}")
+    if isinstance(kperm, torch.Tensor) and tuple(kperm.shape) == (1, 16 * groups):
+        raise ValueError("RDNA gather writes whole original K=16 groups; a stack that permutes single "
+                         "columns (a fractional rung) has no gather")
+    if isinstance(rate_max, bool) or rate_max not in range(1, (14 if table_dtype == torch.bfloat16 else 8) + 1):
+        raise ValueError(f"RDNA gather rate_max {rate_max!r} is outside this table's launch rates")
     device = ids.device
     for name, tensor, shape, dtype, allow_neg in (
         ("words", words, (words.numel(),) if isinstance(words, torch.Tensor) else (), torch.int32, False),
@@ -81,7 +90,8 @@ def validate_a4_gather_metadata(
     return tiles, groups
 
 
-def validate_gather_indices(words, kperm, rate_offsets, expert_offsets, tiles, groups, *, words_per_slot_rate):
+def validate_gather_indices(words, kperm, rate_offsets, expert_offsets, tiles, groups, *, words_per_slot_rate,
+                            rate_max=8):
     """Validate CPU expert_offsets, rate_offsets, and kperm directly (inference_mode & pickle safe)."""
     eo = expert_offsets.tolist()
     if len(eo) != 2 or eo[0] < 0 or eo[0] > eo[1] or eo[1] > words.numel():
@@ -90,8 +100,8 @@ def validate_gather_indices(words, kperm, rate_offsets, expert_offsets, tiles, g
     if ro[0] != 0:
         raise ValueError("RDNA gather rate_offsets must start at zero")
     rates = [hi - lo for lo, hi in zip(ro, ro[1:])]
-    if not rates or rates != sorted(rates) or not 1 <= rates[0] <= rates[-1] <= 8:
-        raise ValueError("RDNA gather rate_offsets must contain sorted rates in 1..8")
+    if not rates or rates != sorted(rates) or not 1 <= rates[0] <= rates[-1] <= rate_max:
+        raise ValueError(f"RDNA gather rate_offsets must contain sorted rates in 1..{rate_max}")
     if eo[1] - eo[0] != tiles * ro[-1] * words_per_slot_rate:
         raise ValueError("RDNA gather expert_offsets and rate_offsets disagree on word span")
     kp = kperm[0].tolist()

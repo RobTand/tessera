@@ -29,7 +29,7 @@ if __package__:
     from .resident_pricing import (
         NATIVE_WINDOW_BITS, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS,
         ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits,
-        is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_resident_bytes, rdna_slot_rates,
+        is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_rate_max, rdna_dense_resident_bytes, rdna_slot_rates,
         rdna_regdirect_stack_bytes, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
         FUSED_RATE_MAX, require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
@@ -298,11 +298,12 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         if trellis_table_bytes:
             raise ValueError("RDNA register-direct roles retain no TCQ trellis tables")
         # Matches serving.native_window.prepare_dense_native_module: one-term
-        # BF16/FP8 dense modules whose wire fails RDNA K=16 group-rate eligibility
-        # fall back to LANE_TRITON (PreparedDenseNativeModule, TILE_ROWS=512),
-        # whereas two-term FP8 and W4A4 fail closed on RDNA.
+        # BF16/FP8 dense modules whose wire fails RDNA slot eligibility
+        # (rdna_layout.rdna_slot_rates) fall back to LANE_TRITON
+        # (PreparedDenseNativeModule, TILE_ROWS=512), whereas two-term FP8 and
+        # W4A4 fail closed on RDNA.
         if not (family in ("TESSERA_BF16", "TESSERA_FP8") and activation_contract != FP8_T2
-                and native_roles and not rdna_roles_eligible(native_roles)):
+                and native_roles and not rdna_roles_eligible(family, native_roles)):
             return rdna_dense_resident_bytes(
                 family, rows, cols, native_roles, backend=backend, activation_contract=activation_contract,
                 tied_vocab=tied_vocab,
@@ -921,7 +922,8 @@ def _require_dense_head_layout(meta, local_rows, family, operator, options):
     native_only = fp4 or operator == FP8_T2
     if (native_only and platform in RDNA_REGDIRECT_PLATFORMS
             or any(is_rdna_regdirect_decoder(launch["decoder"]) for launch in required)):
-        reason = rdna_window_layout_reason(local_rows, meta.columns, window_bits, meta.rates, paired=fp4)
+        reason = rdna_window_layout_reason(local_rows, meta.columns, window_bits, meta.rates, paired=fp4,
+                                           rate_max=rdna_dense_rate_max(family))
     elif native_only or any(launch["symbol"] == FUSED_WINDOW_DENSE_SYMBOL for launch in required):
         # The scheme and head admission already check E2M1 geometry.
         reason = None if fp4 else fused_dense_shape_reason(local_rows, meta.columns)

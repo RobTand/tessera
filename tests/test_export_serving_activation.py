@@ -262,11 +262,19 @@ def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():
                 target_platform=platform,
             )
 
-        # E4M3 (arity=1) q256=896 (3.5 bpw) -> alternating [3,4,...]: still refused on RDNA.
-        with pytest.raises(SystemExit, match="RDNA rate changes inside an original K=16 group"):
+        # E4M3 (arity=1) q256=896 (3.5 bpw) -> alternating [3,4,...]: RDNA sorts single columns into
+        # slots, 128 + 128 columns over hidden 256 and 64 + 64 over intermediate 128.
+        plan = export.project_expert_plan(
+            shapes, config,
+            {stack: {"grid": "E4M3", "q256": 896, "activation_contract": "fp8_per_token_dynamic"}},
+            target_platform=platform,
+        )
+        assert plan["stacks"][stack]["q256"] == 896
+        # q256=776 puts 8 of 256 columns at rate 4: no whole 16-column slot holds them.
+        with pytest.raises(SystemExit, match="not a multiple of 16"):
             export.project_expert_plan(
                 shapes, config,
-                {stack: {"grid": "E4M3", "q256": 896, "activation_contract": "fp8_per_token_dynamic"}},
+                {stack: {"grid": "E4M3", "q256": 776, "activation_contract": "fp8_per_token_dynamic"}},
                 target_platform=platform,
             )
 

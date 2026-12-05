@@ -6,6 +6,7 @@ Pure-stdlib module (no torch or numpy imports) shared by ``serving_parts``,
 from __future__ import annotations
 
 from .rdna_layout import (
+    RDNA_DENSE_BF16_RATE_MAX,
     RDNA_GROUP_COLS,
     RDNA_PRICING_PLATFORMS,
     RDNA_RATE_MAX,
@@ -16,6 +17,7 @@ from .rdna_layout import (
     _WINDOW_FAMILIES,
     _exact_int,
     is_rdna_pricing_backend,
+    rdna_dense_rate_max,
     rdna_regdirect_stack_bytes,
     rdna_slot_rates,
     require_rdna_pricing_backend,
@@ -62,8 +64,8 @@ def _require_native_window_bits(window_bits: int, context: str) -> int:
     return bits
 
 
-def rdna_roles_eligible(native_roles) -> bool:
-    """Return True iff every dense role satisfies RDNA Wave32 register-direct layout."""
+def rdna_roles_eligible(family: str, native_roles) -> bool:
+    """Return True iff every dense BF16 or FP8 role satisfies RDNA Wave32 register-direct layout."""
     if not native_roles:
         return False
     for role in native_roles:
@@ -74,7 +76,7 @@ def rdna_roles_eligible(native_roles) -> bool:
             rates = role["rates"]
             if count <= 0 or width <= 0 or len(rates) != width or bits != NATIVE_WINDOW_BITS:
                 return False
-            rdna_slot_rates(rates)
+            rdna_slot_rates(rates, rate_max=rdna_dense_rate_max(family), column_sort=True)
         except (KeyError, TypeError, ValueError):
             return False
     return True
@@ -128,7 +130,7 @@ def rdna_dense_resident_bytes(
                 raise ValueError("invalid RDNA W4A4 dense role layout")
         total += rdna_regdirect_stack_bytes(
             family, count, rates, projection_group="down", window_bits=bits,
-            experts=1, table_experts=1, tables_per_expert=1, backend=backend,
+            experts=1, table_experts=1, tables_per_expert=1, backend=backend, rate_max=rdna_dense_rate_max(family),
         )
         role_rows += count
     if role_rows != rows:

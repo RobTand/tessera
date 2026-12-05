@@ -19,6 +19,7 @@ from ..rdna_regdirect_launch import (
     RDNA_ROUTED_FP8_T2_PAIR,
     rdna_window_layout_reason,
 )
+from ..rdna_layout import RDNA_RATE_MAX, rdna_dense_rate_max
 from . import backend as _backend
 
 __all__ = [
@@ -33,6 +34,7 @@ __all__ = [
 ]
 
 _RDNA_FAMILIES = ("value", "e4m3", "e2m1")
+_PRICING_FAMILY = {"value": "TESSERA_BF16", "e4m3": "TESSERA_FP8", "e2m1": "TESSERA_NVFP4"}
 
 
 def canonical_device(device) -> torch.device:
@@ -101,8 +103,11 @@ def rdna_launch_pair(family: str, *, structure: str, two_term: bool = False) -> 
     return pair
 
 
-def rdna_unit_refusal(unit, *, family: str) -> str | None:
-    """Return why a compact unit cannot run on RDNA register-direct, or ``None``."""
+def rdna_unit_refusal(unit, *, family: str, routed: bool = False) -> str | None:
+    """Return why a compact unit cannot run on RDNA register-direct, or ``None``.
+
+    The BF16 dense launch reads rates 1..14; a routed stack and every other family read 1..8.
+    """
     if family not in _RDNA_FAMILIES:
         return f"unsupported RDNA family {family!r}"
     rep = getattr(unit, "rep", None)
@@ -112,7 +117,8 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
         return f"RDNA repacking requires legacy word layout, got {rep.word_layout!r}"
     reason = rdna_window_layout_reason(
         int(getattr(unit, "rows", 0)), int(getattr(unit, "cols", 0)),
-        getattr(unit, "window_bits", None), tuple(rep.rates), paired=family == "e2m1")
+        getattr(unit, "window_bits", None), tuple(rep.rates), paired=family == "e2m1",
+        rate_max=RDNA_RATE_MAX if routed else rdna_dense_rate_max(_PRICING_FAMILY[family]))
     if reason is not None:
         return reason
     if getattr(unit, "row_offset", 0) and getattr(unit, "initial_state", None) is None:

@@ -1470,6 +1470,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+        ":rdna_layout",
         ":serving_parts",
         ":window_geometry",
     ],
@@ -2548,6 +2549,7 @@ ts_py_library(
         ":compact_prep",
         ":errors",
         ":kernel_window_gemv",
+        ":rdna_layout",
         ":rdna_regdirect_launch",
         ":serving/__init__",
         ":serving/backend",

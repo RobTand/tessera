@@ -467,7 +467,8 @@ def test_rdna_native_storage_pricing_and_refusals(planner):
         planner.plan_residency(spec(w=([64, 32], "bfloat16")), plan(allocation("w", storage=bad_tile)))
     assert caught.value.report["reasons"][0]["field"].endswith(".tile_rows")
 
-    bad_rates = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [3, 4] * 16,
+    # Eight columns at rate 3 fill no 16-column slot.
+    bad_rates = {"kind": "dense_window", "family": "TESSERA_FP8", "rates": [3] * 8 + [4] * 24,
                  "window_bits": 14, "tile_rows": RDNA_TILE_ROWS, "backend": "gfx1201"}
     with pytest.raises(planner.ResidencyRefusal) as caught:
         planner.plan_residency(spec(w=([64, 32], "bfloat16")), plan(allocation("w", storage=bad_rates)))

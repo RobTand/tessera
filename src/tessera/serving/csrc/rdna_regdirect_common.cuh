@@ -528,6 +528,7 @@ struct GatherArgs {
     int64_t words_numel;
     int slots, rows;
     bool ids64;
+    int rate_max = 8;  // the stack's highest slot rate: 8, or up to 14 for BF16
 };
 
 TESSERA_RDNA_HD constexpr unsigned gather_blocks(int64_t tokens, int slots) {
@@ -746,13 +747,13 @@ __device__ __forceinline__ void gather_rows(const GatherArgs& g, Decode decode) 
 struct GatherSlot { int slot, rate; int64_t eo0, p0, total_rate; };
 
 // Validate that kperm[0..groups-1] is a full permutation of 0..groups-1, find the unique slot for
-// `orig`, verify nondecreasing rate_offsets in 1..8 across all groups, exact expert_offsets word
-// span inside words_numel, and optional 16-byte effective words alignment on all 32 lanes before
-// any weight-plane load.
+// `orig`, verify nondecreasing rate_offsets in 1..rate_max across all groups, exact expert_offsets
+// word span inside words_numel, and optional 16-byte effective words alignment on all 32 lanes
+// before any weight-plane load.
 __device__ __forceinline__ bool gather_validate_slot(
     const int32_t* kperm, const int32_t* prefix, const int64_t* expert_offsets, const void* words,
     int64_t words_numel, int rows, int groups, int orig, int words_per_slot_rate, bool align16,
-    int lane, GatherSlot& s) {
+    int lane, GatherSlot& s, int rate_max = 8) {
     int slot = -1, hits = 0;
     for (int win = 0; win < groups; win += 1024) {
         uint32_t seen = 0;
@@ -766,7 +767,7 @@ __device__ __forceinline__ bool gather_validate_slot(
                 err = kp < 0 || kp >= groups;
                 if (win == 0) {
                     const int64_t cur = int64_t(prefix[idx + 1]) - int64_t(prefix[idx]);
-                    err = err || cur < 1 || cur > 8;
+                    err = err || cur < 1 || cur > rate_max;
                     if (idx > 0) {
                         const int64_t prev = int64_t(prefix[idx]) - int64_t(prefix[idx - 1]);
                         err = err || cur < prev;
@@ -799,7 +800,7 @@ __device__ __forceinline__ bool gather_validate_slot(
     const int64_t p0 = prefix[slot], p1 = prefix[slot + 1];
     const int64_t r = p1 - p0;
     if (eo0 < 0 || eo0 > eo1 || eo1 > words_numel || prefix[0] != 0 ||
-        total_rate <= 0 || total_rate > int64_t(groups) * 8 ||
+        total_rate <= 0 || total_rate > int64_t(groups) * rate_max ||
         tiles * total_rate * words_per_slot_rate != eo1 - eo0) return false;
     if (align16 && ((reinterpret_cast<uintptr_t>(words) + size_t(eo0) * sizeof(int32_t)) & 15) != 0)
         return false;
@@ -1123,7 +1124,8 @@ inline GatherArgs gather_args(const at::Tensor& ids, const at::Tensor& out, int6
 // unique-column bijection invariant on device and zeroes any invalid column slice.
 inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kperm, const at::Tensor& rate_offsets,
                                  const at::Tensor& expert_offsets, int64_t tiles, int64_t groups,
-                                 int64_t words_per_slot_rate, bool require_16b_words, hipStream_t stream) {
+                                 int64_t words_per_slot_rate, bool require_16b_words, hipStream_t stream,
+                                 int rate_max = 8) {
     hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
     C10_HIP_CHECK(hipStreamIsCapturing(stream, &cap));
     if (cap != hipStreamCaptureStatusNone) return;
@@ -1147,8 +1149,8 @@ inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kper
     int64_t prev_rate = 0;
     for (int64_t s = 0; s < groups; ++s) {
         const int64_t rate = int64_t(ro[s + 1]) - int64_t(ro[s]);
-        TORCH_CHECK(rate >= 1 && rate <= 8 && rate >= prev_rate,
-                    "RDNA gather rate_offsets must contain sorted rates in 1..8");
+        TORCH_CHECK(rate >= 1 && rate <= rate_max && rate >= prev_rate,
+                    "RDNA gather rate_offsets must contain sorted rates in 1..", rate_max);
         prev_rate = rate;
     }
     const int64_t span = eo[1] - eo[0];
@@ -1171,8 +1173,10 @@ inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kper
 template<class Params>
 inline void gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor>& wire,
                           const at::Tensor& scales, const at::Tensor& ids, const at::Tensor& out,
-                          int rows, int window, at::ScalarType table, hipStream_t stream) {
+                          int rows, int window, at::ScalarType table, hipStream_t stream, int rate_max = 8) {
     TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6, "invalid RDNA wire or tables");
+    TORCH_CHECK(rate_max >= 1 && rate_max <= (table == at::kBFloat16 ? 14 : 8),
+                "RDNA gather rate_max ", rate_max, " is outside this table's launch rates");
     const auto& seeds = wire[1];
     const int64_t groups = seeds.size(3);
     const int64_t tiles = rows > 0 ? (int64_t(rows) + 63) / 64 : 0;
@@ -1189,7 +1193,8 @@ inline void gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor
                 "RDNA gather needs a one-expert, one-projection stack with 16-byte aligned seeds, one ", table,
                 " table and FP32 [1, 1, rows] scales");
     g = gather_args(ids, out, rows, groups, wire[0].numel(), {wire[0], seeds, wire[2], wire[3], wire[4], wire[5], scales});
-    gather_check_indices(wire[0], wire[2], wire[3], wire[4], tiles, groups, 32, false, stream);
+    g.rate_max = rate_max;
+    gather_check_indices(wire[0], wire[2], wire[3], wire[4], tiles, groups, 32, false, stream, rate_max);
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
     p.expert_offsets = wire[4].mutable_data_ptr<int64_t>();

@@ -757,7 +757,7 @@ def _require_rdna_routed_t2_stack(hidden, intermediate, classes, tp_size):
         for group, cols in (("w13", hidden), ("w2", intermediate)):
             rung = int(span["q256"][group][0])
             try:
-                rdna_slot_rates(bresenham_rate_schedule(Fraction(rung, 256), cols, cap=None))
+                rdna_slot_rates(bresenham_rate_schedule(Fraction(rung, 256), cols, cap=None), column_sort=True)
             except ValueError as exc:
                 raise GrammarError(f"RDNA register-direct {group} q256={rung}: {exc}") from None
 

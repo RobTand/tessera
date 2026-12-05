@@ -1,6 +1,7 @@
 """RDNA register-direct serving dispatch for W4A16 (BF16) and W4A8 (FP8 T1/T2)."""
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from typing import List, Optional, Sequence
 
@@ -62,6 +63,7 @@ def _rdna_dense_bf16(
     scales: List[torch.Tensor],
     role_rows: List[int],
     window_bits: List[int],
+    rate_max: List[int],
 ) -> torch.Tensor:
     from ..rdna_fragment_wire import RDNAFragmentWire
     from ..rdna_regdirect_bf16 import BF16Stack, dense
@@ -82,13 +84,13 @@ def _rdna_dense_bf16(
             words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
             int(rows), int(window_bits[i]),
         )
-        parts.append(dense(xc, BF16Stack(wire, tables[i], scales[i])))
+        parts.append(dense(xc, BF16Stack(wire, tables[i], scales[i], int(rate_max[i]))))
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
 @_rdna_dense_bf16.register_fake
 def _rdna_dense_bf16_fake(
-    x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits,
+    x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits, rate_max,
 ):
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
@@ -205,21 +207,23 @@ def _rdna_gather_bf16(
     scales: torch.Tensor,
     rows: int,
     window_bits: int,
+    rate_max: int = 8,
 ) -> torch.Tensor:
     from ..rdna_fragment_wire import RDNAFragmentWire
     from ..rdna_regdirect_bf16 import BF16Stack, gather
 
     wire = RDNAFragmentWire(words, seeds, kperm, rate_offsets, expert_offsets, int(rows), int(window_bits))
-    return gather(ids, BF16Stack(wire, tables, scales))
+    return gather(ids, BF16Stack(wire, tables, scales, int(rate_max)))
 
 
 @_rdna_gather_bf16.register_fake
-def _rdna_gather_bf16_fake(ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits):
+def _rdna_gather_bf16_fake(ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits,
+                           rate_max=8):
     from ..vocab_gather import validate_window_gather_metadata
 
     _, groups = validate_window_gather_metadata(
         ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits,
-        table_dtype=torch.bfloat16,
+        table_dtype=torch.bfloat16, rate_max=rate_max,
     )
     return ids.new_empty((*ids.shape, 16 * groups), dtype=torch.bfloat16)
 
@@ -370,7 +374,7 @@ class PreparedRdnaWindowDenseModule:
                         w.words, w.seeds, w.kperm.clone(), w.rate_offsets.clone(),
                         w.expert_offsets.clone(), w.rows, w.window_bits,
                     )
-                self.__stacks = (type(s)(wire, s.tables, s.scales),)
+                self.__stacks = (replace(s, wire=wire),)
             else:
                 self.__stacks = tuple(stacks)
         else:
@@ -451,7 +455,7 @@ class PreparedRdnaWindowDenseModule:
         if self.__family == "value":
             if a_scale is not None:
                 raise ValueError("RDNA BF16 dense dispatch does not accept a_scale")
-            return _rdna_dense_bf16(x, *planes, role_rows, window_bits)
+            return _rdna_dense_bf16(x, *planes, role_rows, window_bits, [s.rate_max for s in self.__stacks])
         if self.__two_term:
             if a_scale is not None:
                 raise ValueError("two-term dense FP8 takes BF16 x without a_scale")
@@ -463,8 +467,10 @@ class PreparedRdnaWindowDenseModule:
         if len(self.__stacks) != 1:
             raise ValueError(f"RDNA gather needs a one-role module, got roles {self.__role_names}")
         s = self.__stacks[0]
-        op = _rdna_gather_bf16 if self.__family == "value" else _rdna_gather_e4m3
-        return op(ids, *s.wire.planes(), s.tables, s.scales, self.__rows, self.__window_bits[0])
+        if self.__family == "value":
+            return _rdna_gather_bf16(ids, *s.wire.planes(), s.tables, s.scales, self.__rows, self.__window_bits[0],
+                                     s.rate_max)
+        return _rdna_gather_e4m3(ids, *s.wire.planes(), s.tables, s.scales, self.__rows, self.__window_bits[0])
 
     def named_tensors(self):
         for index, stack in enumerate(self.__stacks):
@@ -596,7 +602,7 @@ def prepare_rdna_window_moe_from_units(
             ("up_proj", u, inter, hidden, w13_wb),
             ("down_proj", d, hidden, inter, w2_wb),
         ):
-            reason = _target.rdna_unit_refusal(unit, family=family)
+            reason = _target.rdna_unit_refusal(unit, family=family, routed=True)
             if reason is not None:
                 raise ValueError(f"{context} expert {e} {role_name}: {reason}")
             if (int(unit.rows), int(unit.cols), int(unit.window_bits)) != (exp_r, exp_c, exp_wb):

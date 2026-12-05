@@ -94,11 +94,11 @@ def main():
             raise ValueError(f"missing paired split reduction widths: found {sorted(paired_reducers)}")
         variants = set()
         prices = set()
-        print("arch,paired,L,projections,tables,M_tiles,dump,static_LDS_bytes,dynamic_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
+        print("arch,paired,L,projections,tables,M_tiles,dump,colperm,static_LDS_bytes,dynamic_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w*regdirect(6kernel|13kernel_paired)"
-                                 r"ILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E(?:Lb([01])E)?\w*)\n"
+                                 r"ILi(\d+)ELi(\d+)ELi(\d+)ELi(\d+)E(?:Lb([01])E)?Lb([01])E\w*)\n"
                                  r"(.*?)\.end_amdhsa_kernel", text, re.S):
-            name, variant_name, window, projections, tables, mt, dump, metadata = match.groups()
+            name, variant_name, window, projections, tables, mt, dump, colperm, metadata = match.groups()
             paired = int(variant_name == "13kernel_paired")
             dump = dump or "0"
             lds, next_free, private = [int(re.search(rf"\.amdhsa_{field} (\d+)", metadata)[1])
@@ -118,12 +118,12 @@ def main():
                 raise ValueError(f"{name} lacks a halfword LDS lookup")
             if not re.search(r"ds_(?:store|write)_b128\b|global_load_lds_b128\b", body):
                 raise ValueError(f"{name} lacks a 16-byte LDS table copy")
-            variant = (paired, *map(int, (window, projections, tables, mt, dump)))
+            variant = (paired, *map(int, (window, projections, tables, mt, dump, colperm)))
             variants.add(variant)
             print(args.arch, *variant, lds, nbytes, vgprs, next_free, private, *spills[name], sep=",", flush=True)
-        expected = {(pair, l, p, nt, mt, d) for l in range(10, 15) for p in (1, 2)
+        expected = {(pair, l, p, nt, mt, d, c) for l in range(10, 15) for p in (1, 2)
                     for nt in range(1, p + 1) for pair, d in ((0, 0), (0, 1), (1, 0))
-                    for mt in ((1,) if d else (1, 2, 4) if p == 1 else (1, 2))}
+                    for mt in ((1,) if d else (1, 2, 4) if p == 1 else (1, 2)) for c in (0, 1)}
         if variants != expected:
             raise ValueError(f"missing or unexpected RDNA kernel variants: {expected ^ variants}")
         source = ['#include "rdna_regdirect.cuh"', "using tessera::rdna::regdirect::lds_bytes;", *sorted(prices)]

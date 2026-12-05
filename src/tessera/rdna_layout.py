@@ -13,7 +13,11 @@ RDNA_GROUP_COLS = 16
 RDNA_WINDOW_BITS_MIN = 10
 RDNA_WINDOW_BITS_MAX = 14
 RDNA_RATE_MIN = 1
+#: The rates every RDNA launch reads: routed stacks, gate/up pairs, E4M3 and E2M1x2.
 RDNA_RATE_MAX = 8
+#: The BF16 dense and gather launches also read rates 9..14. Their LDS holds only the
+#: 2**L table, so a wider code costs registers and no LDS.
+RDNA_DENSE_BF16_RATE_MAX = 14
 
 #: Supported RDNA platform tokens, restated from ``rdna_regdirect_launch.RDNA_REGDIRECT_PLATFORMS``
 #: so this module stays a zero-dependency leaf (pinned equal by ``tests/test_rdna_resident_pricing.py``).
@@ -111,9 +115,10 @@ def rdna_regdirect_stack_bytes(
 ) -> int:
     """Exact resident GPU bytes of one RDNA Wave32 register-direct stack.
 
-    Matches ``rdna_regdirect_bf16.resident_bytes`` (``TESSERA_BF16``),
-    ``rdna_regdirect.resident_bytes`` (``TESSERA_FP8``), and
-    ``rdna_fragment_wire_a4.resident_bytes`` (``TESSERA_NVFP4``) byte-for-byte.
+    ``rdna_regdirect_bf16.resident_bytes`` (``TESSERA_BF16``),
+    ``rdna_regdirect.resident_bytes`` (``TESSERA_FP8``) and
+    ``rdna_fragment_wire_a4.resident_bytes`` (``TESSERA_NVFP4``) return this price.
+    ``rate_max`` is the launch's bound (``RDNA_DENSE_BF16_RATE_MAX`` for a BF16 dense role).
     """
     require_rdna_pricing_backend(backend)
     if family not in _WINDOW_FAMILIES:
@@ -127,7 +132,9 @@ def rdna_regdirect_stack_bytes(
     wb = _exact_int(window_bits, "window_bits")
     if not RDNA_WINDOW_BITS_MIN <= wb <= RDNA_WINDOW_BITS_MAX:
         raise ValueError(f"RDNA window_bits must be in {RDNA_WINDOW_BITS_MIN}..{RDNA_WINDOW_BITS_MAX}, got {wb}")
-    groups, by_column = rdna_slot_rates(rates, rate_max=rate_max)
+    # BF16 and E4M3 dot products are invariant under a column permutation; E2M1 scales
+    # belong to the original K=16 groups.
+    groups, by_column = rdna_slot_rates(rates, rate_max=rate_max, column_sort=family != "TESSERA_NVFP4")
     e = len(groups) if experts is None else _exact_int(experts, "experts")
     if e <= 0 or len(groups) not in (1, e):
         raise ValueError("RDNA rates need one schedule or one per expert")
@@ -146,3 +153,8 @@ def rdna_regdirect_stack_bytes(
         return 64 * tiles * p * (rate_sum + e * g) + index + te * pt * (1 << wb) + 20 * e * p
     table_elem = 2 if family == "TESSERA_BF16" else 1
     return 128 * tiles * p * (rate_sum + e * g) + index + table_elem * te * pt * (1 << wb) + 4 * e * p * n
+
+
+def rdna_dense_rate_max(family: str) -> int:
+    """The highest rate a dense role of ``family`` reads on RDNA."""
+    return RDNA_DENSE_BF16_RATE_MAX if family == "TESSERA_BF16" else RDNA_RATE_MAX

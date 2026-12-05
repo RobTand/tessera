@@ -315,10 +315,15 @@ def test_rdna_dispatch_fail_closed_platform_and_unit_refusals(monkeypatch):
     assert rd.is_rdna_device(torch.device("cuda:0")) is True
     assert rd.require_rdna_device(torch.device("cuda:0"), "layer") == "gfx1201"
 
-    bad_rate_unit = _make_channel_unit(64, 64, family="value", rates=(9,) * 64)
-    assert rd.rdna_unit_refusal(bad_rate_unit, family="value") is not None
+    # The BF16 dense launch reads rates 9..14; a routed stack reads 1..8.
+    wide_unit = _make_channel_unit(64, 64, family="value", rates=(9,) * 64)
+    assert rd.rdna_unit_refusal(wide_unit, family="value") is None
+    assert rd.rdna_unit_refusal(wide_unit, family="value", routed=True) is not None
 
-    bad_group_unit = _make_channel_unit(64, 64, family="value", rates=(3, 4) * 32)
+    # Mixed rates inside a group sort into whole slots; eight columns at rate 3 fill none.
+    sorted_unit = _make_channel_unit(64, 64, family="value", rates=(3, 4) * 32)
+    assert rd.rdna_unit_refusal(sorted_unit, family="value") is None
+    bad_group_unit = _make_channel_unit(64, 64, family="value", rates=(3,) * 8 + (4,) * 56)
     assert rd.rdna_unit_refusal(bad_group_unit, family="value") is not None
 
     bad_cols_unit = _make_channel_unit(64, 24, family="value", rates=(4,) * 24)
@@ -434,7 +439,7 @@ def test_rdna_custom_ops_fake_kernels_preserve_output_shapes_and_dtypes():
 
         y = rd._rdna_dense_bf16(
             x, *([t] for t in f_planes(s_bf16.wire.planes())),
-            f_planes([s_bf16.tables]), f_planes([s_bf16.scales]), [64], [12],
+            f_planes([s_bf16.tables]), f_planes([s_bf16.scales]), [64], [12], [s_bf16.rate_max],
         )
         assert y.shape == (5, 64) and y.dtype == torch.bfloat16
 
@@ -635,9 +640,11 @@ def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_tp2_and_fra
         moe_route._require_rdna_routed_t2_stack(64, 64, classes, 2)
     with pytest.raises(GrammarError, match="multiples? of 16"):
         moe_route._require_rdna_routed_t2_stack(72, 64, classes, 1)
-    bad_frac = [{"start": 0, "end": 2, "q256": {"w13": [896, 896], "w2": [1024]}}]
-    with pytest.raises(GrammarError, match="K=16 group"):
-        moe_route._require_rdna_routed_t2_stack(64, 64, bad_frac, 1)
+    # A fractional rung sorts single columns into slots when each rate fills whole slots.
+    frac = [{"start": 0, "end": 2, "q256": {"w13": [896, 896], "w2": [1024]}}]
+    moe_route._require_rdna_routed_t2_stack(64, 64, frac, 1)
+    with pytest.raises(GrammarError, match="multiple of 16"):
+        moe_route._require_rdna_routed_t2_stack(48, 64, frac, 1)
     bad_hi = [{"start": 0, "end": 2, "q256": {"w13": [2304, 2304], "w2": [1024]}}]
     with pytest.raises(GrammarError, match="1\\.\\.8"):
         moe_route._require_rdna_routed_t2_stack(64, 64, bad_hi, 1)

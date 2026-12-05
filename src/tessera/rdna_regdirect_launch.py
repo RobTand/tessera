@@ -46,7 +46,11 @@ def rdna_shape_reason(rows: int, columns: int, *, paired: bool = False) -> str |
 
 
 def rdna_window_layout_reason(rows, cols, window_bits, rates, *, paired, rate_max=RDNA_RATE_MAX):
-    """Check the shape and rate schedule for RDNA register-direct."""
+    """Check the shape and rate schedule for RDNA register-direct.
+
+    An E2M1 pair (``paired``) keeps its scales' original K=16 groups; BF16 and E4M3
+    may sort single columns into slots (``rdna_layout.rdna_slot_rates``).
+    """
     reason = rdna_shape_reason(rows, cols, paired=paired)
     if reason is not None:
         return reason
@@ -55,7 +59,7 @@ def rdna_window_layout_reason(rows, cols, window_bits, rates, *, paired, rate_ma
     if len(rates) != cols:
         return f"rate schedule length {len(rates)} disagrees with cols {cols}"
     try:
-        rdna_slot_rates(rates, rate_max=rate_max)
+        rdna_slot_rates(rates, rate_max=rate_max, column_sort=not paired)
     except ValueError as exc:
         return str(exc)
     return None

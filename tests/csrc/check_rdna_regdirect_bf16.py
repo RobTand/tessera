@@ -28,7 +28,7 @@ def audit(text, target):
                                               "sgpr_spill_count", "vgpr_spill_count")]
         if resources != [0]*4 or fields["wavefront_size"] != "32":
             errors.append(f"{name}: LDS,private,SGPR spills,VGPR spills={resources}, wave={fields['wavefront_size']}")
-        match = re.search(r"regdirect_bf166kernelILi(\d+)ELi(\d+)ELi(\d+)ELb([01])ELb([01])", name)
+        match = re.search(r"regdirect_bf166kernelILi(\d+)ELi(\d+)ELi(\d+)ELb([01])ELb([01])ELb([01])ELb([01])", name)
         reducer = re.search(r"reduce_splitsILi(\d+)ELi(\d+)", name)
         if reducer:
             reducers.add(tuple(map(int, reducer.groups())))
@@ -47,9 +47,11 @@ def audit(text, target):
             errors.append(f"{name}: unexpected WMMA instructions {instructions}")
         print(target, name, *resources, fields["vgpr_count"], fields["wavefront_size"],
               opcode if compute else "-", sep=",")
-    expected = {(p, nt, mt, dump, routed) for p in (1, 2) for nt in range(1, p+1) for dump in (0, 1)
+    # (P, NT, MT, dump, routed, column-permuted slots, rates 9..14): the wide reader is dense P=1 only.
+    expected = {(p, nt, mt, dump, routed, colperm, wide) for p in (1, 2) for nt in range(1, p+1) for dump in (0, 1)
                 for mt in ((1,) if dump else (1, 2, 4) if p == 1 else (1, 2))
-                for routed in ((0,) if dump else (0, 1))}
+                for routed in ((0,) if dump else (0, 1)) for colperm in (0, 1)
+                for wide in ((0, 1) if p == 1 and not routed else (0,))}
     if reducers != {(p, v) for p in (1, 2) for v in (1, 4)}:
         errors.append(f"unexpected Split-K reducers: {reducers}")
     if variants != expected:

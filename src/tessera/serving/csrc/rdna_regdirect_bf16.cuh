@@ -28,6 +28,37 @@ using tessera::rdna::tile_range;
 using tessera::rdna::valid_canonical_parts;
 using tessera::rdna::valid_producer_grid;
 
+// Rates 9..14 (the dense launch only). A lane's 8 * R bits of one wave start at bit
+// (8 * R * wave) & 31 of its first dword and end within 128 bits, so four dwords hold them;
+// they are re-aligned so that code j starts at bit j * R. Rates 1..8 keep wire_bits.
+struct WideBits { uint32_t w[4]; };
+
+TESSERA_RDNA_HD constexpr bool wide_span_fits(int r) {
+    for (int wave = 0; wave < 4; ++wave)
+        if (((wave * 8 * r) & 31) + 8 * r > 128) return false;
+    return true;
+}
+static_assert(wide_span_fits(9) && wide_span_fits(10) && wide_span_fits(11) && wide_span_fits(12) &&
+              wide_span_fits(13) && wide_span_fits(14));
+
+template<int R>
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE WideBits wide_wire_bits(const uint32_t* words, int wave) {
+    static_assert(R > 8 && R <= 14, "the wide reader serves rates 9..14");
+    // Constant indices keep every dword in registers; a lane reads only the dwords its span touches.
+    const unsigned offset = unsigned(wave * (8 * R)) & 31u, end = offset + 8 * R;
+    const uint32_t w0 = words[0], w1 = end > 32u ? words[32] : 0u, w2 = end > 64u ? words[64] : 0u,
+                   w3 = end > 96u ? words[96] : 0u;
+    auto shifted = [offset](uint32_t hi, uint32_t lo) { return uint32_t(((uint64_t(hi) << 32) | lo) >> offset); };
+    return WideBits{{shifted(w1, w0), shifted(w2, w1), shifted(w3, w2), shifted(0u, w3)}};
+}
+
+template<int R>
+TESSERA_RDNA_HD constexpr unsigned wide_field(const WideBits& bits, int j) {
+    const int bit = j * R, d = bit >> 5;
+    const uint64_t pair = (uint64_t(d < 3 ? bits.w[d + 1] : 0u) << 32) | bits.w[d];
+    return unsigned(pair >> (bit & 31)) & ((1u << R) - 1u);
+}
+
 TESSERA_RDNA_HD constexpr int table_bytes(int window, int tables) {
     return 2 * tables * (1 << window);
 }
