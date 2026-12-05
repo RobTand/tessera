@@ -185,7 +185,8 @@ def test_draft_census_checks_declared_structure(fields, kind, child, agrees):
                 and "eager" in c["runtime"]["execution_modes"]
                 and c["activation_contract"] == operator and "5be13705" in c["runtime"]["image"])
     symbol, decoder = (cell["executes"][0][k] for k in ("symbol", "decoder"))
-    identity = {"rank": 0, "world_size": 1}
+    identity = {"rank": 0, "local_rank": 0, "world_size": 1,
+                "platform_token": cell["platform"], "runtime_image": cell["runtime"]["image"]}
 
     def records(target, m, observed):
         return {target: {"kind": observed, "state": "served", "policy": f"{family}:resident",
@@ -239,8 +240,14 @@ def test_draft_census_checks_declared_structure(fields, kind, child, agrees):
                            for p in result["problems"])
 
 
-def test_draft_world_size_mismatch_refuses_draft_cell_credit():
-    """A draft worker declaring a mismatched world_size must fail and earn zero draft cell credit."""
+@pytest.mark.parametrize(("mutation", "expected_fragment"), [
+    ({"world_size": 2}, "world size differs from target TP1"),
+    ({"local_rank": 1}, "local_rank differs from the target worker"),
+    ({"local_rank": False}, "local_rank differs from the target worker"),
+    ({"local_rank": None}, "local_rank differs from the target worker"),
+], ids=["world_size", "local_rank_int", "local_rank_bool", "local_rank_none"])
+def test_draft_world_size_mismatch_refuses_draft_cell_credit(mutation, expected_fragment):
+    """A draft worker declaring a mismatched topology or local_rank must fail and earn zero draft credit."""
     tool, fixture = _tool(), _fixture()
     plan = _k1_plan(tool, fixture)
     cell = next(c for c in load_serving_contract()["lane_eligibility"]["cells"]
@@ -249,9 +256,9 @@ def test_draft_world_size_mismatch_refuses_draft_cell_credit():
                 and not c["runtime"].get("exact_image_only"))
     family, operator = "TESSERA_FP8", cell["activation_contract"]
     symbol, decoder = cell["executes"][0]["symbol"], cell["executes"][0]["decoder"]
-    target_identity = {"rank": 0, "world_size": 1, "node": "sparky", "device": "cuda:0",
+    target_identity = {"rank": 0, "local_rank": 0, "world_size": 1, "node": "sparky", "device": "cuda:0",
                        "platform_token": cell["platform"], "runtime_image": cell["runtime"]["image"]}
-    draft_identity = dict(target_identity, world_size=2)
+    draft_identity = dict(target_identity, **mutation)
     source = "model.language_model.layers.45.mlp.w"
     module = "model.layers.45.mtp_block.mlp.w"
     fields = {"structure": "dense", "q256": 1024, "activation_contract": operator}
@@ -282,7 +289,7 @@ def test_draft_world_size_mismatch_refuses_draft_cell_credit():
                "source_to_module": mapping,
                "batch_prompts": 0, "speculative_config": fixture["draft"]["speculative_config"],
                "native_decoder": lambda _: decoder, "supported_families": {family}})
-    assert any("world size differs from target TP1" in p for p in result["problems"]), result["problems"]
+    assert any(expected_fragment in p for p in result["problems"]), result["problems"]
     agreement = result["draft"]["cell_launch_agreement"]
     assert agreement["agrees"] is False
     for phase in CENSUS_PHASE_REGIMES:

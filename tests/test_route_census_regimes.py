@@ -377,7 +377,9 @@ def test_compiled_validator_checks_each_rank_and_phase_only_child(bad_rank, bad_
     def validate():
         return tool.validate_census_observations(
             phases_by_rank=phases_by_rank,
-            identities=[{"rank": 0, "world_size": 2}, {"rank": 1, "world_size": 2}], refusals_by_rank=[{}, {}],
+            identities=[{"rank": r, "world_size": 2, "platform_token": "sm_121",
+                         "runtime_image": cell["runtime"]["image"]} for r in range(2)],
+            refusals_by_rank=[{}, {}],
             declared={"owner": family}, declared_rungs={"owner": 768},
             phase_plan=tool.census_phase_plan(None), mode="resident", platform="sm_121",
             runtime_image=cell["runtime"]["image"],
@@ -590,7 +592,10 @@ def test_census_uses_each_owners_declared_activation_and_launch():
 
     def check():
         return tool.validate_census_observations(
-            phases_by_rank=phases, identities=[{"rank": 0, "world_size": 1}], refusals_by_rank=[{}],
+            phases_by_rank=phases,
+            identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121",
+                         "runtime_image": "example/qwen@sha256:" + "a" * 64}],
+            refusals_by_rank=[{}],
             declared=dict.fromkeys(schemes, "TESSERA_FP8"), declared_rungs=dict.fromkeys(schemes, 1024),
             module_schemes=schemes, phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
             runtime_image="example/qwen@sha256:" + "a" * 64, execution_mode="eager", compiled=False,
@@ -618,7 +623,8 @@ def test_eager_census_returns_problems_for_embedding_gather():
                      decoder="packed_window_gather", contract="", shape="")
     phases = {phase: [{module: record}] for phase in CENSUS_PHASE_REGIMES}
     result = tool.validate_census_observations(
-        phases_by_rank=phases, identities=[{"rank": 0, "world_size": 1}], refusals_by_rank=[{}],
+        phases_by_rank=phases, identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121"}],
+        refusals_by_rank=[{}],
         declared={module: TESSERA_FP8}, declared_rungs={module: 1024},
         module_schemes={module: {"family": TESSERA_FP8, "structure": "embedding_gather"}},
         phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
@@ -655,7 +661,9 @@ def test_eager_census_refuses_dense_launch_with_embedding_structure(structure, k
             1 if regime == "decode" else 8, kind=record_kind, policy=f"{family}:resident",
             symbol=symbol, decoder=decoder, contract=operator)}] for phase, regime in CENSUS_PHASE_REGIMES.items()}
         return tool.validate_census_observations(
-            phases_by_rank=phases, identities=[{"rank": 0, "world_size": 1}], refusals_by_rank=[{}],
+            phases_by_rank=phases,
+            identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121", "runtime_image": image}],
+            refusals_by_rank=[{}],
             declared={_MODULE: family}, declared_rungs={_MODULE: 1024},
             module_schemes={_MODULE: {"structure": declared_structure}},
             phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",

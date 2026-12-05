@@ -730,10 +730,16 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                 problems.append(f"{tag}: worker identity changed between draft phases")
                 invalid_credit = True
             rank_identity[rank] = identity
-            for field in ("node", "device", "platform_token", "runtime_image"):
-                if identity.get(field) != target_identities[rank].get(field):
-                    problems.append(f"{tag}: {field} differs from the target worker")
-                    invalid_credit = True
+            target_row = target_identities[rank] if isinstance(target_identities[rank], dict) else None
+            if target_row is None:
+                problems.append(f"{tag}: target worker identity is missing or invalid")
+                invalid_credit = True
+            else:
+                for field in ("local_rank", "node", "device", "platform_token", "runtime_image"):
+                    got, want = identity.get(field), target_row.get(field)
+                    if got != want or type(got) is not type(want):
+                        problems.append(f"{tag}: {field} differs from the target worker")
+                        invalid_credit = True
             if row.get("name_mapping") != source_to_module:
                 problems.append(f"{tag}: source-to-module mapping differs across ranks")
             refusals = row.get("lane_refusals")
@@ -1400,7 +1406,8 @@ def expected_pairs(family, regime, kind, activation_contract=None, *, compiled, 
         activation_contract=activation_contract, platform=platform, include_experimental=True)
 
 
-def identity_topology_problems(identities, *, require_world_size=False, ordered=False):
+def identity_topology_problems(identities, *, require_world_size=False, ordered=False,
+                               platform=None, runtime_image=None):
     """Require complete, consistent rank identities before trusting world_size or crediting cells."""
     if not isinstance(identities, (list, tuple)) or not identities or any(
             not isinstance(row, dict) for row in identities):
@@ -1417,22 +1424,39 @@ def identity_topology_problems(identities, *, require_world_size=False, ordered=
         return [
             f"{world_size} worker(s) answered and they call themselves {ranks if ordered else sorted(ranks)}; a joined "
             "census must cover each rank of the world exactly once"]
+    problems = []
     present = ["world_size" in row for row in identities]
     if require_world_size and not all(present):
-        return ["every worker identity must report integer world_size"]
-    if any(present):
+        problems.append("every worker identity must report integer world_size")
+    elif any(present):
         if not all(present):
-            return ["worker identities disagree on whether world_size is reported"]
-        for row in identities:
-            declared = row["world_size"]
-            if type(declared) is not int or declared < 1:
-                return [f"worker rank {row['rank']} reported invalid world_size {declared!r}"]
-        declared_world = {row["world_size"] for row in identities}
-        if declared_world != {world_size}:
-            return [
-                f"{world_size} worker(s) answered but they report world size(s) {sorted(declared_world)}; "
-                "a receipt must not name a world only part of it served"]
-    return []
+            problems.append("worker identities disagree on whether world_size is reported")
+        else:
+            invalid_world = False
+            for row in identities:
+                declared = row["world_size"]
+                if type(declared) is not int or declared < 1:
+                    problems.append(f"worker rank {row['rank']} reported invalid world_size {declared!r}")
+                    invalid_world = True
+            if not invalid_world:
+                declared_world = {row["world_size"] for row in identities}
+                if declared_world != {world_size}:
+                    problems.append(
+                        f"{world_size} worker(s) answered but they report world size(s) {sorted(declared_world)}; "
+                        "a receipt must not name a world only part of it served")
+    for row in identities:
+        rank = row["rank"]
+        if "local_rank" in row and (type(row["local_rank"]) is not int or row["local_rank"] < 0):
+            problems.append(f"worker rank {rank} reported invalid local_rank {row['local_rank']!r}")
+        if platform is not None:
+            got_platform = row.get("platform_token")
+            if not isinstance(got_platform, str) or got_platform != platform:
+                problems.append(f"worker rank {rank} reported platform_token {got_platform!r} != {platform!r}")
+        if runtime_image is not None:
+            got_image = row.get("runtime_image")
+            if not isinstance(got_image, str) or got_image != runtime_image:
+                problems.append(f"worker rank {rank} reported runtime_image {got_image!r} != {runtime_image!r}")
+    return problems
 
 
 def reply_count_problems(world_size, phases_by_rank, refusals_by_rank):
@@ -1482,7 +1506,9 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         draft_by_phase, draft_phase_sources, draft_expected_m, observer_problems = (
             draft_observations_by_phase(draft["arms"], plan=phase_plan))
         problems.extend(observer_problems)
-    topology_problems = identity_topology_problems(identities, require_world_size=True, ordered=True)
+    topology_problems = identity_topology_problems(
+        identities, require_world_size=True, ordered=True,
+        platform=platform, runtime_image=runtime_image)
     world_size = len(identities) if isinstance(identities, (list, tuple)) else 0
     if world_size > 0:
         topology_problems.extend(reply_count_problems(world_size, phases_by_rank, refusals_by_rank))
@@ -2204,7 +2230,8 @@ def main() -> int:
     # to prepare, and why.  Same for every phase by construction.
     refusals_by_rank = llm.collective_rpc(on_every_rank_model(lane_refusals))
     identities = llm.collective_rpc(on_every_rank_model(rank_identity))
-    topo_problems = identity_topology_problems(identities, require_world_size=True)
+    topo_problems = identity_topology_problems(
+        identities, require_world_size=True, platform=served_platform, runtime_image=args.runtime_image)
     if topo_problems:
         raise SystemExit(topo_problems[0])
     world_size = len(identities)

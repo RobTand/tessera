@@ -236,15 +236,24 @@ def test_tp2_serving_does_not_credit_tp1_only_gfx1201_cells(contract):
     assert cell_covers_world_size(gfx_fp8, 1, contract["tensor_parallel"]) is True
 
 
-@pytest.mark.parametrize("identities", [
-    [{"rank": 0}],
-    [{"rank": 0, "world_size": 2}],
-    [{"rank": 0, "world_size": 0}],
-    [{"rank": 0, "world_size": True}],
-    [{"rank": 0, "world_size": "2"}],
-    [{"rank": 1, "world_size": 1}],
-], ids=["missing_world_size", "partial_tp2", "world_zero", "world_bool", "world_str", "wrong_rank"])
-def test_partial_or_malformed_worker_identities_earn_no_cell_credit(contract, identities):
+@pytest.mark.parametrize(("overrides", "drop"), [
+    ({"rank": 0}, ("world_size",)),
+    ({"rank": 0, "world_size": 2}, ()),
+    ({"rank": 0, "world_size": 0}, ()),
+    ({"rank": 0, "world_size": True}, ()),
+    ({"rank": 0, "world_size": "2"}, ()),
+    ({"rank": 1, "world_size": 1}, ()),
+    ({"rank": 0, "world_size": 1, "platform_token": "gfx1151"}, ()),
+    ({"rank": 0, "world_size": 1}, ("platform_token",)),
+    ({"rank": 0, "world_size": 1, "runtime_image": "example/other@sha256:" + "0" * 64}, ()),
+    ({"rank": 0, "world_size": 1}, ("runtime_image",)),
+    ({"rank": 0, "world_size": 1, "local_rank": True}, ()),
+], ids=[
+    "missing_world_size", "partial_tp2", "world_zero", "world_bool", "world_str", "wrong_rank",
+    "wrong_platform_token", "missing_platform_token", "wrong_runtime_image", "missing_runtime_image",
+    "local_rank_bool",
+])
+def test_partial_or_malformed_worker_identities_earn_no_cell_credit(contract, overrides, drop):
     """Incomplete or invalid worker identities must fail the census and grant no cell credit."""
     from tessera.serving.dispatch_spec import launch_pairs
 
@@ -256,12 +265,14 @@ def test_partial_or_malformed_worker_identities_earn_no_cell_credit(contract, id
         phase: [{target: copy.deepcopy(receipt["records"][phase][target])}]
         for phase in CENSUS_PHASE_REGIMES
     }
-    full_identities = [
-        dict(node="celestia", device="cuda:0", local_rank=0, platform_token="gfx1201", runtime_image=image, **row)
-        for row in identities
-    ]
+    identity = {
+        "node": "celestia", "device": "cuda:0", "local_rank": 0,
+        "platform_token": "gfx1201", "runtime_image": image, **overrides,
+    }
+    for key in drop:
+        identity.pop(key, None)
     checked = TOOL.validate_census_observations(
-        phases_by_rank=phases_by_rank, identities=full_identities, refusals_by_rank=[{}],
+        phases_by_rank=phases_by_rank, identities=[identity], refusals_by_rank=[{}],
         declared={target: "TESSERA_FP8"}, declared_rungs={target: 1024},
         declared_contracts={target: "fp8_per_token_dynamic"},
         phase_plan={"phase_regimes": dict(CENSUS_PHASE_REGIMES), "expected_m": {}},
