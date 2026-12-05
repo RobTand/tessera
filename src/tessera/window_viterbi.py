@@ -148,38 +148,36 @@ def _cuda_tool_dirs() -> tuple[str | None, str | None, list[str]]:
     return nvcc, ninja, extra
 
 
-def _cuda_ext_status(device) -> tuple[str, object]:
-    """Return ``('loaded', module)``, ``('no_toolchain', reason)``, or ``('build_failed', exc)``."""
-    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
-        return "no_toolchain", "CUDA unavailable or HIP build"
-    cap = torch.cuda.get_device_capability(device)
-    cached = _CUDA_EXT_CACHE.get(cap)
-    if cached is not None:
-        return cached
-    with _CUDA_EXT_LOCK:
-        cached = _CUDA_EXT_CACHE.get(cap)
-        if cached is not None:
-            return cached
-        src_path = _cuda_source_path()
-        if not src_path.is_file():
-            res: tuple[str, object] = ("build_failed", FileNotFoundError(str(src_path)))
-            _CUDA_EXT_CACHE[cap] = res
-            return res
-        nvcc, ninja, extra = _cuda_tool_dirs()
-        if nvcc is None or ninja is None:
-            missing = [n for n, p in (("nvcc", nvcc), ("ninja", ninja)) if p is None]
-            res = ("no_toolchain", f"missing {', '.join(missing)}")
-            _CUDA_EXT_CACHE[cap] = res
-            return res
-        src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()[:12]
-        mod_name = f"tessera_window_viterbi_sm{cap[0]}{cap[1]}_{src_hash}"
-        root = Path(os.environ.get("TORCH_EXTENSIONS_DIR")
-                    or os.path.expanduser("~/tmp/torch-ext-viterbi"))
-        build_dir = root / mod_name
-        build_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = build_dir / ".build.lock"
+_CUDA_PATH_LOCK = threading.Lock()
+
+
+def _load_cuda_extension(
+    src_path: Path,
+    name_prefix: str,
+    cap: "tuple[int, int]",
+    *,
+    default_ext_dir: str,
+    extra_cflags: "list[str]",
+    extra_cuda_cflags: "list[str]",
+) -> "tuple[str, object]":
+    """Build or load one producer CUDA C++ extension with serialized PATH mutation."""
+    if not src_path.is_file():
+        return "build_failed", FileNotFoundError(str(src_path))
+    nvcc, ninja, extra = _cuda_tool_dirs()
+    if nvcc is None or ninja is None:
+        missing = [n for n, p in (("nvcc", nvcc), ("ninja", ninja)) if p is None]
+        return "no_toolchain", f"missing {', '.join(missing)}"
+    with _CUDA_PATH_LOCK:
         old_path = os.environ.get("PATH")
         try:
+            key = hashlib.sha256(src_path.read_bytes())
+            key.update(f"\0{torch.__version__}\0py{sys.version_info[0]}{sys.version_info[1]}".encode())
+            mod_name = f"{name_prefix}_sm{cap[0]}{cap[1]}_{key.hexdigest()[:12]}"
+            root = Path(os.environ.get("TORCH_EXTENSIONS_DIR")
+                        or os.path.expanduser(default_ext_dir))
+            build_dir = root / mod_name
+            build_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = build_dir / ".build.lock"
             if extra:
                 existing = old_path.split(os.pathsep) if old_path else []
                 add = [d for d in extra if d not in existing]
@@ -194,20 +192,42 @@ def _cuda_ext_status(device) -> tuple[str, object]:
                         name=mod_name,
                         sources=[str(src_path)],
                         build_directory=str(build_dir),
-                        extra_cflags=["-O3", "-std=c++20"],
-                        extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
+                        extra_cflags=extra_cflags,
+                        extra_cuda_cflags=extra_cuda_cflags,
                         verbose=False,
                     )
                 finally:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            res = ("loaded", mod)
+            return "loaded", mod
         except Exception as exc:
-            res = ("build_failed", exc)
+            return "build_failed", exc
         finally:
             if old_path is None:
                 os.environ.pop("PATH", None)
             else:
                 os.environ["PATH"] = old_path
+
+
+def _cuda_ext_status(device) -> tuple[str, object]:
+    """Return ``('loaded', module)``, ``('no_toolchain', reason)``, or ``('build_failed', exc)``."""
+    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
+        return "no_toolchain", "CUDA unavailable or HIP build"
+    cap = torch.cuda.get_device_capability(device)
+    cached = _CUDA_EXT_CACHE.get(cap)
+    if cached is not None:
+        return cached
+    with _CUDA_EXT_LOCK:
+        cached = _CUDA_EXT_CACHE.get(cap)
+        if cached is not None:
+            return cached
+        res = _load_cuda_extension(
+            _cuda_source_path(),
+            "tessera_window_viterbi",
+            cap,
+            default_ext_dir="~/tmp/torch-ext-viterbi",
+            extra_cflags=["-O3", "-std=c++20"],
+            extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
+        )
         _CUDA_EXT_CACHE[cap] = res
         return res
 
