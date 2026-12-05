@@ -2092,14 +2092,18 @@ __global__ void token_sum_shared_kernel(const uint16_t* __restrict__ routed,
 // route order: a route's place is its expert's offset, plus that expert's
 // routes in earlier chunks (the cursor), in earlier warps of this chunk and in
 // lower lanes of this warp (``__match_any_sync``).  That is the stable sort.
+// Each thread loads its route of the next chunk before it places this one, so
+// no global load waits between a chunk's two barriers (tessera#2550).
 constexpr int WORKLIST_THREADS = 1024;
 constexpr int WORKLIST_WARPS = WORKLIST_THREADS / 32;
 constexpr int WORKLIST_WIDTHS_MAX = WORKLIST_WARPS - 1;    // warp 0 scans the offsets
 constexpr unsigned WORKLIST_LANES = 0xffffffffu;
-// Shared memory: count [E] and cursor [E + 1] ints, and one byte per warp per
-// expert (a warp holds at most 32 routes of one chunk).
+static_assert(WORKLIST_WARPS == 32, "an expert's warp counts are two 16-byte words");
+// Shared memory: one byte per expert per warp (a warp holds at most 32 routes
+// of one chunk), expert-major from offset 0 so an expert's row is 16-byte
+// aligned, then count [E] and cursor [E + 1] ints.
 __host__ __device__ constexpr int worklist_smem_bytes(int experts) {
-    return 4 * experts + 4 * (experts + 1) + WORKLIST_WARPS * experts;
+    return WORKLIST_WARPS * experts + 4 * experts + 4 * (experts + 1);
 }
 // The dynamic shared memory a block takes on every target without an opt-in.
 constexpr int WORKLIST_SMEM_DEFAULT = 48 * 1024;
@@ -2136,26 +2140,44 @@ __device__ __forceinline__ uint32_t worklist_f32(__nv_bfloat16 w) {
 }
 __device__ __forceinline__ uint32_t worklist_f32(__half w) { return __float_as_uint(__half2float(w)); }
 
+// The routes of the warps below ``warp`` in one expert's row of warp counts.
+__device__ __forceinline__ int worklist_before(const uint8_t* row, int warp) {
+    const uint4 lo = reinterpret_cast<const uint4*>(row)[0], hi = reinterpret_cast<const uint4*>(row)[1];
+    const uint32_t word[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    unsigned sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int below = min(max(warp - 4 * i, 0), 4);    // the bytes of word i that are warps below ``warp``
+        sum = __dp4a(word[i] & (below == 4 ? 0xffffffffu : (1u << 8 * below) - 1u), 0x01010101u, sum);
+    }
+    return (int)sum;
+}
+
 template <class IdT, class WT>
 __global__ void __launch_bounds__(WORKLIST_THREADS, 1) route_worklist_kernel(
         const IdT* __restrict__ ids, const WT* __restrict__ weights, int64_t P, int E, WorklistWidths widths,
         int32_t* __restrict__ offsets, int32_t* __restrict__ flat_sorted, uint32_t* __restrict__ rw_sorted,
         int32_t* __restrict__ item_off, int32_t* __restrict__ claims) {
     extern __shared__ __align__(128) uint8_t smem[];   // every kernel here declares it at 128
-    int32_t* count = reinterpret_cast<int32_t*>(smem);
+    uint8_t* warp_count = smem;                         // [E][WORKLIST_WARPS]
+    int32_t* count = reinterpret_cast<int32_t*>(smem + WORKLIST_WARPS * E);
     int32_t* cursor = count + E;
-    uint8_t* warp_count = reinterpret_cast<uint8_t*>(cursor + E + 1);   // [WORKLIST_WARPS][E]
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    // This thread's route of the first chunk: pass 1 counts it, pass 2 places it.
+    IdT id = tid < P ? ids[tid] : IdT(-1);              // -1: a lane past the routes, no expert's peer
+    WT wt = tid < P ? weights[tid] : WT{};
     for (int e = tid; e < E; e += WORKLIST_THREADS) count[e] = 0;
-    for (int i = tid; i < WORKLIST_WARPS * E; i += WORKLIST_THREADS) warp_count[i] = 0;
+    for (int i = tid; i < WORKLIST_WARPS / 16 * E; i += WORKLIST_THREADS)
+        reinterpret_cast<uint4*>(warp_count)[i] = make_uint4(0u, 0u, 0u, 0u);
     if (tid < 2) claims[tid] = 0;
     __syncthreads();
-    for (int64_t r = tid; r < P; r += WORKLIST_THREADS) {
-        const int64_t e = (int64_t)ids[r];
+    auto tally = [&](int64_t e) {
         if (e < 0 || e >= E) __trap();   // an expert ID outside [0, E): fail closed before any table write
                                          // (a trap ends the context, so the claims zeroed above are never read)
         atomicAdd(&count[e], 1);
-    }
+    };
+    if (tid < P) tally((int64_t)id);
+    for (int64_t r = tid + WORKLIST_THREADS; r < P; r += WORKLIST_THREADS) tally((int64_t)ids[r]);
     __syncthreads();
     if (warp == 0) {
         worklist_scan(E, [&](int e) { return count[e]; }, cursor);
@@ -2166,30 +2188,36 @@ __global__ void __launch_bounds__(WORKLIST_THREADS, 1) route_worklist_kernel(
     }
     __syncthreads();
     for (int e = tid; e <= E; e += WORKLIST_THREADS) offsets[e] = cursor[e];
+    int held = -1;    // the expert whose count this lane wrote for its warp in the last chunk
     for (int64_t base = 0; base < P; base += WORKLIST_THREADS) {
-        const int64_t r = base + tid;
-        const int e = r < P ? (int)ids[r] : -1;      // -1: a lane past the routes, no expert's peer
+        const int64_t r = base + tid, next = r + WORKLIST_THREADS;
+        const IdT id_next = next < P ? ids[next] : IdT(-1);
+        const WT wt_next = next < P ? weights[next] : WT{};
+        const int e = (int)id;
         const unsigned peers = __match_any_sync(WORKLIST_LANES, e);
         const int leader = __ffs(peers) - 1;
         const int peers_n = __popc(peers);
-        if (e >= 0 && lane == leader) warp_count[warp * E + e] = (uint8_t)peers_n;
+        const bool leads = e >= 0 && lane == leader;
+        // Every reader of the last chunk's count passed the barrier after it.
+        // A lane of this warp may write the same byte now, so the clear goes first.
+        if (held >= 0) warp_count[held * WORKLIST_WARPS + warp] = 0;
+        __syncwarp();
+        if (leads) warp_count[e * WORKLIST_WARPS + warp] = (uint8_t)peers_n;
         __syncthreads();
         int place = 0;
-        if (e >= 0 && lane == leader) {
-            place = cursor[e];
-            for (int w = 0; w < warp; ++w) place += warp_count[w * E + e];
-        }
+        if (leads) place = cursor[e] + worklist_before(warp_count + e * WORKLIST_WARPS, warp);
         place = __shfl_sync(WORKLIST_LANES, place, leader) + __popc(peers & ((1u << lane) - 1u));
         if (e >= 0) {
             flat_sorted[place] = (int32_t)r;
-            rw_sorted[place] = worklist_f32(weights[r]);
+            rw_sorted[place] = worklist_f32(wt);
         }
         __syncthreads();
-        if (e >= 0 && lane == leader) {
-            atomicAdd(&cursor[e], peers_n);           // one leader per warp holding e; the sum is order-free
-            warp_count[warp * E + e] = 0;
-        }
-        __syncthreads();
+        // One leader per warp holding e; the sum is order-free.  The next chunk
+        // reads the cursor after its first barrier.
+        if (leads) atomicAdd(&cursor[e], peers_n);
+        held = leads ? e : -1;
+        id = id_next;
+        wt = wt_next;
     }
 }
 
