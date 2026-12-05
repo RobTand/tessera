@@ -58,6 +58,7 @@ struct UnitDesc {
     double* base;
     int32_t* flags;
     float* first_cost;
+    const float* running;
     int64_t n;
     int64_t q;
     int64_t step;
@@ -194,12 +195,22 @@ __global__ void init_unused_batched_kernel(const UnitDesc* __restrict__ meta, in
     }
 }
 
-__global__ void validate_pass_batched_kernel(const UnitDesc* __restrict__ meta, int B) {
+// A pass starts from torch's own ``_lut_cost`` of the table (``running``).  After an
+// improving pass the replica's last accepted cost is a sum of exactly that table, so
+// ``check_base`` holds the two equal (the tripwire); either way ``running`` is the new base.
+__global__ void validate_pass_batched_kernel(const UnitDesc* __restrict__ meta, int B,
+                                             int check_base) {
     const int b = static_cast<int>(blockIdx.x);
     if (b >= B) {
         return;
     }
     const UnitDesc u = meta[b];
+    const double running = static_cast<double>(*u.running);
+    if (check_base && *u.base != running) {
+        u.flags[1] += 1;
+    }
+    *u.base = running;
+    u.flags[0] = 0;
     if (u.flags[1] != 0) {
         return;
     }
@@ -656,6 +667,7 @@ void swap_pass_batched_cuda(
     std::vector<torch::Tensor> grid_l, std::vector<torch::Tensor> cost_l,
     std::vector<torch::Tensor> blk_l, std::vector<torch::Tensor> base_l,
     std::vector<torch::Tensor> flags_l, std::vector<c10::optional<torch::Tensor>> first_cost_l,
+    std::vector<torch::Tensor> running_l, bool check_base,
     int64_t lanes, std::vector<int64_t> blocks_l, std::vector<int64_t> step_l,
     std::vector<int64_t> vectors_l
 ) {
@@ -666,7 +678,8 @@ void swap_pass_batched_cuda(
                     && tab_l.size() == B && cand_l.size() == B && inuse_l.size() == B
                     && unused_l.size() == B && vals_l.size() == B && grid_l.size() == B
                     && cost_l.size() == B && blk_l.size() == B && base_l.size() == B
-                    && flags_l.size() == B && first_cost_l.size() == B && blocks_l.size() == B
+                    && flags_l.size() == B && first_cost_l.size() == B && running_l.size() == B
+                    && blocks_l.size() == B
                     && step_l.size() == B && vectors_l.size() == B,
                 "swap_pass_batched_cuda input list lengths must match");
     const c10::Device dev = s_l[0].device();
@@ -676,7 +689,7 @@ void swap_pass_batched_cuda(
     std::vector<Named> outs;
     std::vector<Named> ins;
     outs.reserve(B * 11);
-    ins.reserve(B * 3);
+    ins.reserve(B * 4);
 
     int64_t max_n = 0;
     int max_blocks = 1;
@@ -708,10 +721,12 @@ void swap_pass_batched_cuda(
         check_tensor("cost", cost_l[b], dev, torch::kFloat32, 1, ntrial);
         check_tensor("base", base_l[b], dev, torch::kFloat64, 0, 1);
         check_tensor("flags", flags_l[b], dev, torch::kInt32, 1, 3);
+        check_tensor("running", running_l[b], dev, torch::kFloat32, 0, 1);
 
         ins.push_back({"s", &s_l[b]});
         ins.push_back({"w", &w_l[b]});
         ins.push_back({"grid", &grid_l[b]});
+        ins.push_back({"running", &running_l[b]});
         outs.push_back({"dist", &dist_l[b]});
         outs.push_back({"tab", &tab_l[b]});
         outs.push_back({"cand", &cand_l[b]});
@@ -751,6 +766,7 @@ void swap_pass_batched_cuda(
         d.base = base_l[b].data_ptr<double>();
         d.flags = flags_l[b].data_ptr<int32_t>();
         d.first_cost = fcp;
+        d.running = running_l[b].data_ptr<float>();
         d.n = n;
         d.q = n / 4;
         d.step = step_l[b];
@@ -777,7 +793,7 @@ void swap_pass_batched_cuda(
     const dim3 egrid(static_cast<unsigned>((max_n + 255) / 256), static_cast<unsigned>(B));
 
     validate_pass_batched_kernel<<<static_cast<unsigned>(B), 1, 0, stream>>>(
-        meta, static_cast<int>(B));
+        meta, static_cast<int>(B), check_base ? 1 : 0);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     for (int i = 0; i < max_entries; ++i) {
         dist_batched_kernel<<<egrid, 256, 0, stream>>>(meta, static_cast<int>(B), i);

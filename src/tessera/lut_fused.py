@@ -905,13 +905,11 @@ def _swap_passes_cuda_group(ext, states: "list[_SwapState]", lanes: int,
     for p in range(max_swaps):
         if not active:
             break
+        # Torch's own cost of each table starts the pass; after an improving pass the
+        # kernel also holds it to the replica's last running cost (the tripwire).
+        running = [_lut_cost(st.s, st.w, st.tab) for st in active]
         first_refs: list[torch.Tensor] = []
         for st in active:
-            running = _lut_cost(st.s, st.w, st.tab).to(torch.float64)
-            if p:
-                st.flags[1:2].add_((st.base != running).to(torch.int32))
-            st.base.copy_(running)
-            st.flags[0].zero_()
             if p == 0:
                 trial = st.tab.clone()
                 trial[0] = st.vals[0]
@@ -931,6 +929,8 @@ def _swap_passes_cuda_group(ext, states: "list[_SwapState]", lanes: int,
             [st.base for st in active],
             [st.flags for st in active],
             [st.first_cost if p == 0 else None for st in active],
+            running,
+            p > 0,
             lanes,
             [st.plan.blocks for st in active],
             [st.plan.step for st in active],

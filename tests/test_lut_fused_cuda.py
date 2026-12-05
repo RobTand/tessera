@@ -215,17 +215,18 @@ def test_cuda_lut_nonfinite_and_capture_fallback_and_validation(monkeypatch):
     cost = torch.zeros(ntrial, dtype=torch.float32, device="cuda")
     blk = torch.zeros(ntrial * plan.blocks, dtype=torch.float32, device="cuda") if plan.blocks > 1 else cost
     base = torch.tensor(1.0, dtype=torch.float64, device="cuda")
+    running = enc._lut_cost(s, w, tab)
     with pytest.raises(RuntimeError, match="must be 0-D"):
         ext.swap_pass_batched_cuda(
             [s], [w], [dist], [tab.clone()], [cand], [inuse_bad],
             [unused], [vals_u], [grid], [cost], [blk], [base.view(1)], [flags], [None],
-            plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
+            [running], False, plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
         )
     # flags[1] already 1 from init_unused: pass must not touch dist.
     ext.swap_pass_batched_cuda(
         [s], [w], [dist], [tab.clone()], [cand], [inuse_bad],
         [unused], [vals_u], [grid], [cost], [blk], [base], [flags], [None],
-        plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
+        [running], False, plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
     )
     assert bool((dist == -123.0).all())
 
@@ -241,7 +242,7 @@ def test_cuda_lut_nonfinite_and_capture_fallback_and_validation(monkeypatch):
     ext.swap_pass_batched_cuda(
         [s], [w], [dist], [tab.clone()], [cand_bad], [inuse_ok],
         [unused], [vals_u], [grid], [cost], [blk], [base], [flags_c], [None],
-        plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
+        [running], False, plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
     )
     assert int(flags_c[1].item()) == 1
     assert bool((dist == -123.0).all())
@@ -275,6 +276,40 @@ def test_cuda_lut_nonfinite_and_capture_fallback_and_validation(monkeypatch):
     g.replay()
     torch.cuda.synchronize()
     assert torch.equal(cap_out.view(torch.int32), ref.view(torch.int32))
+
+
+@cuda
+@pytest.mark.parametrize("check,scale,tripped", [(True, 2.0, 1), (True, 1.0, 0), (False, 2.0, 0)])
+def test_a_pass_starts_from_torchs_running_cost_and_holds_the_base_to_it(check, scale, tripped):
+    """``running`` (torch's ``_lut_cost`` of the table) is a pass's starting base.  With
+    ``check`` a base other than it trips the unit before any scratch is written."""
+    ext = _ext()
+    s, w = _unit(256, seed=503)
+    grid = (enc.e4m3_positive_values("cuda") * _global_scale(s))[:40].contiguous()
+    tab = grid[:16].contiguous()
+    plan = lf._plan(s)
+    running = enc._lut_cost(s, w, tab)
+    inuse = torch.zeros(40, dtype=torch.int8, device="cuda")
+    inuse[:16] = 1
+    unused = torch.empty(24, dtype=torch.int32, device="cuda")
+    vals = torch.empty(24, device="cuda")
+    flags = torch.tensor([1, 0, 0], dtype=torch.int32, device="cuda")
+    ext.init_unused_batched_cuda([inuse], [unused], [vals], [grid], [flags])
+    dist = torch.full((s.numel(),), -123.0, device="cuda")
+    cost = torch.empty(24, device="cuda")
+    blk = torch.empty(24 * plan.blocks, device="cuda") if plan.blocks > 1 else cost
+    base = torch.tensor(float(running) * scale, dtype=torch.float64, device="cuda")
+    ext.swap_pass_batched_cuda(
+        [s], [w], [dist], [tab.clone()], [torch.arange(16, dtype=torch.int32, device="cuda")],
+        [inuse], [unused], [vals], [grid], [cost], [blk], [base], [flags], [None], [running],
+        check, plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
+    )
+    assert int(flags[1]) == tripped
+    assert bool((dist == -123.0).all()) == bool(tripped)
+    if tripped:
+        assert float(base) == float(running) and int(flags[0]) == 0
+    else:
+        assert float(base) <= float(running)
 
 
 @cuda
@@ -474,7 +509,7 @@ def test_duplicate_candidate_bytes_sets_deterministic_first_cost_and_falls_back(
     ext.swap_pass_batched_cuda(
         [s], [w], [dist], [tab.clone()], [cand_dup], [inuse],
         [unused], [vals_u], [grid], [cost], [blk], [base], [flags], [first_cost],
-        plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
+        [enc._lut_cost(s, w, tab)], False, plan.lanes, [plan.blocks], [plan.step], [plan.vectors],
     )
     assert int(flags[1].item()) == 1
     assert bool(torch.isnan(first_cost[0]))

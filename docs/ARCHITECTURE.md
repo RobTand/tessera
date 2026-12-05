@@ -4756,6 +4756,16 @@ order. Those two kernels and their `entries * n` and `n` scratch buffers per
 unit are gone. Per pass and unit that is one launch less, and the distance
 moves `2n` floats a position where it moved `5n` a position plus `entries * n`
 once: a third as much at 16 entries.
+The host still sums torch's own `_lut_cost` of every unit's table at the start
+of each pass, and hands those floats to `swap_pass_batched_cuda`.
+`validate_pass_batched_kernel` makes each one the pass's base and, after an
+improving pass, adds the tripwire bit when the replica's last running cost
+differs from it. That replaces six per-unit host launches a pass (`to`, `!=`,
+`to`, `add_`, `copy_`, `zero_`); the first-trial and final-pass checks are
+unchanged. GB10 timing and GPU parity of the three `lut_fused.cu` changes:
+Not measured yet. The tests that hold them bit-exact
+(`tests/test_lut_fused_cuda.py`, the `@cuda` tests in `tests/test_lut_fused.py`)
+skip on the CPU gate.
 
 Re-stamped 2026-09-15 for contract v29's tensor-parallel attestation
 (tessera#506, tessera#514). `tensor_parallel.units[].max_world_size` is 2 for
