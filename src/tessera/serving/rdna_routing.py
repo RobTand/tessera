@@ -129,6 +129,20 @@ class RdnaRoutingMethod:
         return options
 
 
+def _check_modular_inputs(x, expert_ids, routing_weights, hidden, device, input_weight):
+    if x.ndim != 2 or x.shape[1] != hidden or x.device != device or x.dtype != torch.bfloat16:
+        raise ValueError(f"RDNA MoE input must be BF16 [tokens, {hidden}] on the weight device")
+    if (expert_ids.ndim != 2 or routing_weights.shape != expert_ids.shape or expert_ids.shape[0] != x.shape[0]
+            or expert_ids.shape[1] < 1 or expert_ids.shape[0] * expert_ids.shape[1] > 2**31 - 1):
+        raise ValueError("expert_ids and routing_weights must share [tokens, top_k]")
+    if expert_ids.dtype not in (torch.int32, torch.int64) or not routing_weights.is_floating_point():
+        raise ValueError("expert_ids must be int32 or int64 and routing_weights must be floating point")
+    if expert_ids.device != device or routing_weights.device != device:
+        raise ValueError("expert_ids and routing_weights must share the weight device")
+    if input_weight and expert_ids.shape[1] != 1:
+        raise GrammarError("apply_router_weight_on_input requires top_k == 1")
+
+
 def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
                           top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse):
     if router_logits is None:
@@ -137,6 +151,7 @@ def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_pla
         if (top_k != 0 or scoring_func != "sigmoid" or renormalize is not True
                 or routed_scaling_factor != 1.0 or bias is not None or expert_inverse is not None):
             raise ValueError("monolithic routing options require router_logits")
+        _check_modular_inputs(x, expert_ids, routing_weights, hidden, w13_planes[1].device, input_weight)
     else:
         if expert_ids is not None or routing_weights is not None:
             raise ValueError("expert_ids and routing_weights must be absent with router_logits")
@@ -156,8 +171,6 @@ def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_pla
         return x.new_empty((0, hidden), dtype=torch.bfloat16)
     if router_logits is None:
         if input_weight:
-            if expert_ids.shape[1] != 1:
-                raise GrammarError("apply_router_weight_on_input requires top_k == 1")
             x = x * routing_weights.float().reshape(-1, 1).to(x.dtype)
             if input_globals:  # The A4 down projection always applies the route weights.
                 routing_weights = torch.ones_like(routing_weights)

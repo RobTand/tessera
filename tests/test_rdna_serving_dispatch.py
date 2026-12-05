@@ -1288,6 +1288,18 @@ def test_published_rdna_op_accepts_one_routing_input(family, two_term, fake):
         ):
             with pytest.raises(ValueError, match="require router_logits"):
                 op(x, ids, weights, *args, **bad_kw)
+        for bad_x, bad_ids, bad_w, match in (
+            (x, torch.empty(1, 1, dtype=torch.int32), torch.empty(1, 1), "expert_ids.*routing_weights"),
+            (x, ids, torch.empty(0, 2), "expert_ids.*routing_weights"),
+            (x, torch.empty(0, 0, dtype=torch.int32), torch.empty(0, 0), "expert_ids.*routing_weights"),
+            (x, torch.empty(0, 1, dtype=torch.float32), weights, "dtype|int32"),
+            (x, ids, torch.empty(0, 1, dtype=torch.int32), "floating"),
+            (x, torch.empty(0, 1, dtype=torch.int32, device="meta"), weights, "device"),
+            (torch.empty(0, 64, dtype=torch.float32), ids, weights, "BF16"),
+            (torch.empty(0, 63, dtype=torch.bfloat16), ids, weights, "64"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                op(bad_x, bad_ids, bad_w, *args)
 
 
 def _check_monolithic_policy(monkeypatch, layer, model, owner, method, router):
