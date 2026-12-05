@@ -112,8 +112,9 @@ def bf16_head_control(tmp_path_factory):
 @pytest.fixture(scope="module")
 def t4_head_control(tmp_path_factory):
     src = qwen4_source(tmp_path_factory.mktemp("t4-head"), 128, 256)
-    part = head_part(src, T4_CHOICE)
+    part = head_part(src, T4_CHOICE, "--target-platform", "sm_121")
     control = merge_control(part, src)
+    assert control["requires_lanes"] == []
     assert control["totals"]["per_rank"]["ranks"][0]["items"]["dense_static_input_scale_bytes"] == 4
     return src, part
 
@@ -1152,7 +1153,9 @@ def replace_head_wire(part, blob, plane_bytes, member_bytes):
     target = RUNTIME_HEAD.removesuffix(".weight")
     shard = part / "model.safetensors"
     key = f"{target}.wire_bytes"
-    save_file({key: torch.frombuffer(bytearray(blob), dtype=torch.uint8)}, shard)
+    tensors = load_file(shard)
+    tensors[key] = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
+    save_file(tensors, shard)
     config_path = part / "tessera_part_config.json"
     cfg = json.loads(config_path.read_text())
     group, = cfg["quantization_config"]["config_groups"].values()
@@ -1168,6 +1171,35 @@ def replace_head_wire(part, blob, plane_bytes, member_bytes):
     manifest["export_partition"]["output_sha256"][shard.name] = sha256_file(shard)
     manifest_path.write_text(json.dumps(manifest))
     return group["scheme"]
+
+
+@pytest.fixture(scope="module")
+def t4_nonadjacent_rates_part(t4_head_control):
+    src, control = t4_head_control
+    part = copytree(control, control.parent / "nonadjacent-rates")
+    key = RUNTIME_HEAD.removesuffix(".weight") + ".wire_bytes"
+    member, = parse_fused(load_file(part / "model.safetensors")[key].numpy().tobytes())
+    parsed = parse_unit_artifact(member.blob)
+    parsed.unit.rates = (6, 8) * 128
+    parsed.unit.body_bits.zero_()
+    _, region, blob = build_unit_artifact(
+        parsed.unit, parsed.manifest.branch.unit_id, parsed.forests,
+        parsed.manifest.branch.root_q256, fixture_id=parsed.manifest.encoder_fixture_id)
+    scheme = replace_head_wire(part, pack_fused([(member.name, member.rows, blob)]), len(region), len(blob))
+    assert scheme["q256"] == 896
+    return src, part
+
+
+@pytest.mark.parametrize("entry", ["validate", "merge"])
+def test_qwen4_t4_head_refuses_nonadjacent_rates(tmp_path, t4_nonadjacent_rates_part, entry):
+    src, part = t4_nonadjacent_rates_part
+    merged = tmp_path / "merged"
+    with pytest.raises(ValueError, match=r"lm_head.*second run rate 8 is not adjacent to the first's 6"):
+        if entry == "validate":
+            validate_serving_part(part, src, partition=(0, 1))
+        else:
+            merge_serving_parts([part], merged, src)
+    assert not merged.exists()
 
 
 def test_tp1_part_refuses_unsupported_head_window(tmp_path, bf16_head_control):

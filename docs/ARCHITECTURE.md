@@ -8609,7 +8609,10 @@ which used to skip unknown fields. The block is read on both sides:
   removal of duplicate names. Assembly writes that verified list.
   Both check the parsed head wire against its declared scheme and dense reader.
   They apply the reader's cut check to every rank at the recorded TP size.
-  These checks also apply when the required lane list is empty.
+  They check the stored rates even when the required lane list is empty.
+  The fused CUDA readers require one run or two adjacent rate runs.
+  The Triton T8 and T16 readers accept every run that their compact repack supports.
+  The mandatory RDNA readers require a constant rate in each 16-column group.
   The lane predicate uses the wire's actual rates, window width, body, scale
   plane, grid arity, release overrides, diagonals, start state, and rotation.
 - **Serve time.** `tools/tessera_route_census.py --require-lane` (or the
