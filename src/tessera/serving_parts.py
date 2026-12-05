@@ -591,6 +591,17 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     return (owned - consumed) | outputs
 
 
+def routed_role_wire(stack: str, role) -> str:
+    """The wire a routed role reads: its storage expert's slot of the projection its tensor
+    names.  The writer names each wire by it; the plan check and the repricer hold each role
+    to it, so no role reads another expert's wire."""
+    prefix = f"{stack}.{role['expert']}."
+    tensor = role.get("tensor", "")
+    if not tensor.startswith(prefix) or not tensor.endswith(".weight"):
+        raise ValueError(f"{stack}: tensor {tensor!r} must retain its original expert id {role['expert']}")
+    return f"{stack}.{role['storage_expert']}.{tensor.removeprefix(prefix).removesuffix('.weight')}.wire"
+
+
 def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None,
                            partition: tuple[int, int] | None = None) -> None:
     """An explicit rung is an obligation, including a whole expert population.
@@ -723,12 +734,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 storage = role.get("storage_expert")
                 if type(storage) is not int or storage != inverse[original]:
                     raise ValueError(f"explicit plan {name}: storage_expert disagrees with expert_ids")
-                prefix = f"{name}.{original}."
-                tensor = role.get("tensor", "")
-                if not tensor.startswith(prefix) or not tensor.endswith(".weight"):
-                    raise ValueError(f"explicit plan {name}: tensor must retain its original expert id")
-                wire = f"{name}.{storage}.{tensor.removeprefix(prefix).removesuffix('.weight')}.wire"
-                if role.get("wire") != wire:
+                if role.get("wire") != routed_role_wire(name, role):
                     raise ValueError(f"explicit plan {name}: wire must name its storage expert id")
                 if not _same_json(role.get("source_slice", {}).get("expert", original), original):
                     raise ValueError(f"explicit plan {name}: source_slice must retain its original expert id")

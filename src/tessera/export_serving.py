@@ -208,7 +208,7 @@ from tessera.serving_parts import (  # noqa: E402
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
     partition_owner, per_rank_fit_items, rdna_group_rates, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
-    require_json, require_resident_pricing_backend, routed_fused_unit_bytes,
+    require_json, require_resident_pricing_backend, routed_fused_unit_bytes, routed_role_wire,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     wire_input_scale_key, write_serving_manifest)
@@ -1754,7 +1754,7 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     each routed module's ``resident_bytes_resident_mode``, the totals and each
     rank's ``routed_moe_resident_mode_bytes``, and moves each repriced
     module's ``shared_candidate_resident_pricing`` private price by the same
-    amount.  The accountant is the one the manifest's declared
+    amount.  Each role must read its own wire (``routed_role_wire``).  The accountant is the one the manifest's declared
     ``target_platform`` selects, CUDA or RDNA.  It does not write the file: a
     bound manifest's identity is its bytes, so the caller decides.
     """
@@ -1810,6 +1810,10 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
             if type(storage_expert) is not int or not 0 <= storage_expert < record["experts"]:
                 raise ValueError(f"{name} {role['wire']}: storage_expert {storage_expert!r} is outside "
                                  f"0..{record['experts'] - 1}")
+            own = routed_role_wire(name, role)
+            if role["wire"] != own:
+                raise ValueError(f"{name} {role['wire']}: a {projection} role of storage expert {storage_expert} "
+                                 f"must read its own wire {own!r}")
             expected_q256 = int(class_of[storage_expert]["q256"][group][MOE_GROUP_PROJECTIONS[group].index(projection)])
             if int(role["q256"]) != expected_q256:
                 raise ValueError(f"{name} {role['wire']}: role q256={role['q256']} disagrees with "
@@ -2279,9 +2283,7 @@ def assign_expert_unit_rungs(record, assignments):
     inverse = inverse_expert_ids(record["expert_ids"])
     for unit in record["units"]:
         unit["storage_expert"] = inverse[unit["expert"]]
-        prefix = f"{record['stack']}.{unit['expert']}."
-        projection = unit["tensor"].removeprefix(prefix).removesuffix(".weight")
-        unit["wire"] = f"{record['stack']}.{unit['storage_expert']}.{projection}.wire"
+        unit["wire"] = routed_role_wire(record["stack"], unit)
     return record
 
 

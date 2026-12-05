@@ -789,6 +789,23 @@ def test_the_repricer_moves_shared_candidate_prices(exported):
         export.reprice_routed_tables(missing, wires.__getitem__)
 
 
+def test_the_repricer_refuses_a_wire_that_is_not_its_roles(exported_rdna):
+    """Each role reads the wire of its own storage expert and projection.  A role pointed at
+    another expert's wire of the same shape would price that expert's table twice and the
+    other's not at all, so it is refused by name."""
+    import copy
+
+    manifest, wires, _tensors = exported_rdna
+    roles = {(role["storage_expert"], role["role"]): role for role in manifest["modules"][STACK]["roles"]}
+    for source, target in (((1, "up_proj"), (0, "up_proj")), ((1, "down_proj"), (1, "gate_proj"))):
+        swapped = copy.deepcopy(manifest)
+        moved = next(role for role in swapped["modules"][STACK]["roles"]
+                     if (role["storage_expert"], role["role"]) == source)
+        moved["wire"] = roles[target]["wire"]
+        with pytest.raises(ValueError, match="must read its own wire"):
+            export.reprice_routed_tables(swapped, wires.__getitem__)
+
+
 def test_the_repricer_refuses_a_library_or_contract_it_cannot_price(exported_rdna):
     """An invalid ``native_library`` or ``activation_contract`` is refused rather than
     written back."""
