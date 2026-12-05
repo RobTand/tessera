@@ -4,12 +4,17 @@ ARG MAPPER_PATCH
 LABEL io.prismaquant.vllm.mapper-patch.sha256=$MAPPER_PATCH io.prismaquant.tessera.commit=$TESSERA_COMMIT org.opencontainers.image.base.digest=sha256:9034d06dee1e809df19df88bfaa1ade5442bde01dbeb87907aa10e7fc9aae52d
 RUN --mount=type=bind,source=.,target=/wheel-input \
     set -eu; work=$(mktemp -d); cp -r /wheel-input/. "$work"; cd "$work"; \
-    target=/usr/local/lib/python3.12/dist-packages/vllm/model_executor/models/qwen3_5.py; \
-    cp "$target" "$work/before.py"; \
+    site=/usr/local/lib/python3.12/dist-packages; \
+    mapper=vllm/model_executor/models/qwen3_5.py; \
+    attention=vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py; \
+    cp "$site/$mapper" "$work/mapper.py"; \
+    cp "$site/$attention" "$work/attention.py"; \
     python3 images/serving/apply_patches.py --patch-files qwen4_gdn.py; \
     mkdir -p /opt/tessera; \
-    diff -u --label a/vllm/model_executor/models/qwen3_5.py --label b/vllm/model_executor/models/qwen3_5.py "$work/before.py" "$target" > /opt/tessera/vllm-mapper.diff || test "$?" = 1; \
+    diff -u --label "a/$mapper" --label "b/$mapper" "$work/mapper.py" "$site/$mapper" > /opt/tessera/vllm-mapper.diff || test "$?" = 1; \
+    diff -u --label "a/$attention" --label "b/$attention" "$work/attention.py" "$site/$attention" > /opt/tessera/vllm-gdn-attn.diff || test "$?" = 1; \
     test -s /opt/tessera/vllm-mapper.diff; \
+    test -s /opt/tessera/vllm-gdn-attn.diff; \
     install -m 644 images/serving/patches/check_qwen4_gdn.py /opt/tessera/check_qwen4_gdn.py; \
     uv build --no-cache --no-build-isolation --wheel --out-dir ./wheel .; \
     uv pip install --no-cache --no-deps --no-build-isolation --force-reinstall wheel/*.whl; \

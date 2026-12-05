@@ -3,6 +3,9 @@ import ast
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -71,3 +74,49 @@ def test_qwen4_layer_applies_the_mapper_patch_and_installs_its_regression():
     assert patch.is_file() and regression.is_file()
     assert f"apply_patches.py --patch-files {patch.name}" in recipe
     assert f"install -m 644 {regression.relative_to(ROOT)} /opt/tessera/{regression.name}" in recipe
+    assert "> /opt/tessera/vllm-gdn-attn.diff" in recipe
+    assert "test -s /opt/tessera/vllm-gdn-attn.diff" in recipe
+
+
+@pytest.mark.parametrize(("snippet", "edits"), [(None, 1)] + [
+    (snippet, edits) for snippet in ("qkv", "z", "b", "a", "core_attn_out") for edits in (0, 2)
+])
+def test_qwen4_patch_checks_both_files_before_writing(tmp_path, monkeypatch, snippet, edits):
+    import importlib.metadata
+    import runpy
+
+    mapper = tmp_path / "vllm/model_executor/models/qwen3_5.py"
+    attention = tmp_path / "vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py"
+    mappings = {
+        member: f'".in_proj_{member}": (".in_proj_{owner}", {shard}),\n'
+        for member, owner, shard in (
+            ("qkv", "qkvz", (0, 1, 2)), ("z", "qkvz", 3), ("b", "ba", 0), ("a", "ba", 1)
+        )
+    }
+    standard = (
+        "        # Uninitialized like the other attention backends: _forward_core\n"
+        "        # writes every row up to num_actual_tokens. Padding rows behind it\n"
+        "        # are only read by row-wise ops and never reach sampled outputs.\n"
+        "        core_attn_out = torch.empty(\n"
+        "            (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),\n"
+        "            dtype=hidden_states.dtype,\n"
+        "            device=hidden_states.device,\n"
+        "        )\n"
+    )
+    fused = "            # Uninitialized like the non-fused path below.\n            core_attn_out = torch.empty(\n"
+    mapper_source = "".join(text * (edits if name == snippet else 1) for name, text in mappings.items())
+    attention_source = fused + standard * (edits if snippet == "core_attn_out" else 1)
+    for path, source in ((mapper, mapper_source), (attention, attention_source)):
+        path.parent.mkdir(parents=True)
+        path.write_text(source)
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda _: SimpleNamespace(locate_file=tmp_path.joinpath))
+    patch = ROOT / "images/serving/patches/qwen4_gdn.py"
+    if edits == 1:
+        runpy.run_path(str(patch))
+        assert attention.read_text() == fused + standard.replace("torch.empty", "torch.zeros")
+        assert mapper.read_text() == mapper_source.replace('":', '.":').replace('",', '.",')
+    else:
+        with pytest.raises(ValueError, match="Expected one"):
+            runpy.run_path(str(patch))
+        assert mapper.read_text() == mapper_source
+        assert attention.read_text() == attention_source
