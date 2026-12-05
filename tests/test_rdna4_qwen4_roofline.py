@@ -76,6 +76,8 @@ def test_routed_plan_needs_no_slice_fold(host, tokens, spread, paired):
             print(f"{name} tokens={tokens} {'spread' if spread else 'concentrated'} {'T2' if paired else 'T1'} "
                   f"bm={bm} launches={launches} split_launches={split} max_splits={most} max_idle_y_blocks={idle}")
             assert launches > 0
+            if tokens == DECODE[0]:
+                assert split > 0, "one decode token must plan Split-K, or the fold check above is vacuous"
             if tokens in PREFILL:
                 assert split == 0, "prefill must not pay for Split-K partials and a reducer"
 
@@ -202,8 +204,8 @@ def _same(got, want):
 @pytest.mark.parametrize("projections", [1, 2])
 @pytest.mark.parametrize("terms", [1, 2], ids=["T1", "T2"])
 def test_every_rate_exact_dense_and_routed_on_rdna(projections, terms):
-    """Rates 2 through 8 in one stack: dense one-, two- and four-subtile tiles (the one-subtile
-    gfx1201 kernel streams the wire) and E=256 top_k=8 routes, spread and concentrated."""
+    """Rates 2 through 8 in one stack: dense one-, two- and four-subtile tiles and E=256 top_k=8
+    routes, spread and concentrated."""
     from tessera import rdna_regdirect as rd
 
     _device_arch()
