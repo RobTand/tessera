@@ -70,7 +70,7 @@ from .diagonals import (
 )
 from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
-from .window_cost import WindowCost, traceback_dtype, traceback_row_bytes, window_chunk
+from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
@@ -1132,6 +1132,8 @@ def viterbi_window(
     """
     if impl not in ("auto", "reference", "fused"):
         raise GrammarError(f"unknown viterbi_window impl {impl!r}")
+    if chunk is not None:
+        chunk = require_window_chunk(chunk)
     device = targets.device
     rows, cols = targets.shape
     size, arity = vectors.shape

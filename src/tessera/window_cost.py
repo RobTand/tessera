@@ -30,6 +30,15 @@ def traceback_row_bytes(fan: int, low: int, *, nibble: bool = False) -> int:
     return low * traceback_dtype(fan).itemsize
 
 
+def require_window_chunk(chunk: int) -> int:
+    """Refuse non-positive or non-int explicit ``chunk`` values by name."""
+    if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1:
+        raise GrammarError(
+            f"window Viterbi chunk must be a positive int, got {chunk!r}"
+        )
+    return chunk
+
+
 def window_chunk(steps: int, size: int, back_row_bytes: int) -> int:
     """The default chunk: ``WINDOW_CHUNK`` columns, or fewer when their scratch exceeds the budget.
 

@@ -52,7 +52,7 @@ import threading
 
 import torch
 
-from .window_cost import WindowCost, traceback_dtype, traceback_row_bytes, window_chunk
+from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 
 __all__ = [
     "IndexedWindowTable",
@@ -1350,6 +1350,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     device through the pass. With ``want_sse=False``, the encoder skips the
     accumulator, the chunk sums and the host read. It returns ``None`` for the cost.
     """
+    if chunk is not None:
+        chunk = require_window_chunk(chunk)
     device = targets.device
     rows, cols = targets.shape
     size, arity = vectors.shape
