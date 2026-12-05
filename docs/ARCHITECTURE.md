@@ -7295,8 +7295,9 @@ and runs the whole trellis -- best point per subset, Z/4 fold, front, first
 minimal final state and traceback -- with no host synchronization. That
 loader, shared with `lut_fused`, names the module and its build directory from
 the `.cu` bytes, the compute capability, `torch.__version__` and the Python
-major.minor, so no process loads a library that another torch or Python built
-in a shared `TORCH_EXTENSIONS_DIR`, and it changes `PATH` only under one process
+major.minor, so no process loads a library built under another
+`torch.__version__` or Python major.minor from a shared `TORCH_EXTENSIONS_DIR`,
+and it changes `PATH` only under one process
 lock (`tests/test_cuda_ext_cache_key.py`, tessera#2527).
 
 - The shipping E2M1x2@896 shape (`S = 64`, `P = 64`, `J = 1`, span 2,
