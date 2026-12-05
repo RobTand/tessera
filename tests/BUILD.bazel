@@ -3318,6 +3318,7 @@ ts_py_library(
         "test_qwen4_v81_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna4_shortconv_lmhead.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
@@ -12372,6 +12373,7 @@ ts_py_library(
         "test_qwen4_v81_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna4_shortconv_lmhead.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
@@ -19464,6 +19466,52 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_rdna4_shortconv_lmhead",
+    path = "tests/test_rdna4_shortconv_lmhead.py",
+    library = ":test_rdna4_shortconv_lmhead_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna4_shortconv_lmhead.bytes",
+    path = "tests/test_rdna4_shortconv_lmhead.py",
+    library = ":test_rdna4_shortconv_lmhead_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna4_shortconv_lmhead_lib",
+    srcs = [
+        "test_rdna4_shortconv_lmhead.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna4_shortconv_lmhead_plan.hip",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:decode",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect_a4",
+        "//src/tessera:rdna_regdirect_bf16",
+    ],
+)
+
+ts_py_test(
     name = "test_rdna_quant_contract",
     path = "tests/test_rdna_quant_contract.py",
     library = ":test_rdna_quant_contract_lib",
@@ -20933,6 +20981,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_shortconv_lmhead.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -24253,6 +24302,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_shortconv_lmhead.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -24886,6 +24936,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_shortconv_lmhead.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -30767,6 +30818,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_shortconv_lmhead.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -31548,6 +31600,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_shortconv_lmhead.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
