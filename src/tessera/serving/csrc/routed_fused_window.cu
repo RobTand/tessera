@@ -4423,6 +4423,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("GATE_UP_RATE_MAX") = gate_up_rate_max();
     m.attr("SMEM_FIXED_GATE_UP") = smem_fixed(0);
     m.attr("SMEM_FIXED_DOWN") = smem_fixed(2);
+    m.attr("SHARED_TABLE_LAYOUT") = 1;   // routed_fused.SHARED_TABLE_LAYOUT (tessera#2560)
     m.attr("BM_WIDE") = BM_WIDE;
     m.attr("HAS_WIDE_GATE_UP") = has_width(FAMILY_FP8, FAMILY_MMA8, 0, BM_WIDE);
     m.attr("HAS_WIDE_DOWN") = has_width(FAMILY_FP8, FAMILY_MMA8, 2, BM_WIDE);
@@ -4469,6 +4470,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("WINDOW_BITS") = WINDOW_BITS;
     m.attr("SMEM_FIXED_GATE_UP") = fp4::smem_fixed(0);
     m.attr("SMEM_FIXED_DOWN") = fp4::smem_fixed(2);
+    m.attr("SHARED_TABLE_LAYOUT") = 1;   // routed_fused.SHARED_TABLE_LAYOUT (tessera#2560)
     m.def("smem_bytes", [](int64_t mode, int64_t slot_words, bool shared) {
               return (int64_t)fp4::smem_bytes((int)mode, (int)slot_words, shared); },
           pybind11::arg("mode"), pybind11::arg("slot_words"), pybind11::arg("shared") = false,

@@ -243,3 +243,22 @@ def test_lut_stack_price_charges_each_held_table_once(element_bytes):
     with pytest.raises(ValueError, match="every expert"):
         lut_stack_resident_bytes("TESSERA_FP8", 4, _layouts([same] * 3)[1:], class_count=1, tile_rows=512,
                                  table_element_bytes=element_bytes, table_plan=rf.routed_table_plan)
+
+
+def test_a_library_built_before_the_shared_table_layout_is_refused_at_load(monkeypatch):
+    """A retained library (``TESSERA_LOAD_BUILT``) built from the source before
+    tessera#2560 reads ``[E, 16384]`` tables only; both loaders refuse it by
+    name when they load it, not at the first forward."""
+    from types import SimpleNamespace
+
+    from tessera.errors import GrammarError
+
+    rf._ext.cache_clear()
+    monkeypatch.setattr(rf, "build_library", lambda *args: SimpleNamespace())
+    with pytest.raises(GrammarError, match="SHARED_TABLE_LAYOUT=None.*Rebuild"):
+        rf._ext("value")
+    rf._ext.cache_clear()
+    with pytest.raises(GrammarError, match="SHARED_TABLE_LAYOUT=0.*Rebuild"):
+        fe._check_library(SimpleNamespace(SHARED_TABLE_LAYOUT=0), 0)
+    with pytest.raises(GrammarError, match="was built with BM=None"):
+        fe._check_library(SimpleNamespace(SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT), 0)

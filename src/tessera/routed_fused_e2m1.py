@@ -58,6 +58,7 @@ from .routed_fused import (
     RATE_MIN,
     SLOT_WORDS_MAX,
     TABLE_ENTRIES,
+    require_shared_table_layout,
     WINDOW_BITS,
     BM,
     _cflags,
@@ -156,6 +157,7 @@ def activation_prefetch() -> int:
 
 def _check_library(lib, prefetch: int) -> None:
     """The producer owner's single ABI rule."""
+    require_shared_table_layout(lib, MODULE_NAME)
     for name, want in (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
                        ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
                        ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),

@@ -684,6 +684,7 @@ def _ext(library: str):
             extra_cuda_cflags=_cflags(token, False), verbose=verbose)
 
     lib = build_library(module, source_module, compile_fn)
+    require_shared_table_layout(lib, module)
     if library == "value" and lib.VALUE_A_PREFETCH != int(value_prefetch):
         raise GrammarError("the value library prefetch distance differs from its frozen selection")
     dense_max = DENSE_RATE_MAX["e4m3" if fp8 else "value"]
@@ -718,6 +719,22 @@ def _ext(library: str):
             raise GrammarError(
                 f"{module} was built with MMA8_A_RING={actual!r}; this process expects {MMA8_A_RING!r}")
     return lib
+
+
+#: The routed-table ABI the host relies on (tessera#2560): ``[1 or E, 16384]``
+#: tables, gate and up sharing one table by tensor identity, and the up table
+#: after the word stages.  Every library of ``SOURCE`` publishes it.
+SHARED_TABLE_LAYOUT = 1
+
+
+def require_shared_table_layout(lib, module: str) -> None:
+    """Refuse a library built before the shared-table layout, at load."""
+    got = getattr(lib, "SHARED_TABLE_LAYOUT", None)
+    if got != SHARED_TABLE_LAYOUT:
+        raise GrammarError(
+            f"{module} was built with SHARED_TABLE_LAYOUT={got!r}; this module passes shared "
+            f"[1, 16384] tables (layout {SHARED_TABLE_LAYOUT}, tessera#2560). Rebuild the library "
+            "from the current source; a retained TESSERA_LOAD_BUILT library is stale.")
 
 
 def compose_table16(bundle) -> torch.Tensor:

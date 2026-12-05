@@ -133,7 +133,7 @@ def extension_boundary(monkeypatch):
     fields = dict(BM=rf.BM, BM_T2=fe.BM_T2, BN=fe.BN, HALF_ROWS=fe.HALF_ROWS, BK=fe.BK,
                   RATE_MIN=rf.RATE_MIN, RATE_MAX=rf.RATE_MAX, SLOT_WORDS_MAX=rf.SLOT_WORDS_MAX,
                   WORD_STAGES=fe.WORD_STAGES, DESC_WORDS=fe.DESC_WORDS, WINDOW_BITS=rf.WINDOW_BITS,
-                  SMEM_FIXED_GATE_UP=fe.SMEM_FIXED[0], SMEM_FIXED_DOWN=fe.SMEM_FIXED[2],
+                  SMEM_FIXED_GATE_UP=fe.SMEM_FIXED[0], SMEM_FIXED_DOWN=fe.SMEM_FIXED[2], SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT,
                   FAMILY_FP8=False, FAMILY_MMA8=False, FAMILY_FP4=True, A_PREFETCH=0)
     compiled = SimpleNamespace(**fields)
     builds, loads = [], []
