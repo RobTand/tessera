@@ -171,6 +171,59 @@ def test_checked_union_writes_one_complete_checkpoint_without_reencoding(tmp_pat
         assert (out / f"part-{rank:05d}-model.safetensors").read_bytes() == (path / "model.safetensors").read_bytes()
 
 
+@pytest.mark.parametrize("merge", [False, True], ids=["validate", "merge"])
+@pytest.mark.parametrize("field, value, sealed", [
+    pytest.param("plan_schema", "tessera.serving_plan.v2", False, id="unknown-schema"),
+    pytest.param("plan_schema", 1, False, id="non-string-schema"),
+    pytest.param("plan_schema", None, True, id="sealed-schema-mismatch"),
+    pytest.param("plan_sha256", "0" * 64, True, id="digest-mismatch"),
+])
+def test_part_refuses_changed_plan_metadata(tmp_path, merge, field, value, sealed):
+    source, paths = _fixture(tmp_path)
+    schema = "tessera.serving_plan.v1"
+    digest = hashlib.sha256(json.dumps({"schema": schema}).encode()).hexdigest()
+
+    def stamp(manifest):
+        manifest.update(plan_schema=schema, plan_sha256=digest)
+        options = manifest["export_partition"]["identity"]["options"]
+        options["plan_sha256"] = digest
+        if sealed:
+            options["plan_schema"] = schema
+
+    for path in paths:
+        _change(path, stamp)
+        parts.validate_serving_part(path, source)
+    parts.merge_serving_parts(paths, tmp_path / "control", source)
+    _change(paths[0], lambda manifest: manifest.update({field: value}))
+    out = tmp_path / "rejected"
+    with pytest.raises(ValueError, match=field):
+        if merge:
+            parts.merge_serving_parts(paths, out, source)
+        else:
+            parts.validate_serving_part(paths[0], source)
+    assert not out.exists()
+
+
+def test_merge_refuses_legacy_parts_with_different_plan_schemas(tmp_path):
+    source, paths = _fixture(tmp_path)
+    schema = "tessera.serving_plan.v1"
+    digest = hashlib.sha256(json.dumps({"schema": schema}).encode()).hexdigest()
+
+    def stamp(manifest):
+        manifest.update(plan_schema=schema, plan_sha256=digest)
+        manifest["export_partition"]["identity"]["options"]["plan_sha256"] = digest
+
+    for path in paths:
+        _change(path, stamp)
+    parts.merge_serving_parts(paths, tmp_path / "control", source)
+    _change(paths[1], lambda manifest: manifest.pop("plan_schema"))
+    parts.validate_serving_part(paths[1], source)
+    out = tmp_path / "rejected"
+    with pytest.raises(ValueError, match="plan_schema"):
+        parts.merge_serving_parts(paths, out, source)
+    assert not out.exists()
+
+
 @pytest.mark.parametrize("mode", [0o600, 0o400, 0o640])
 def test_merged_shards_add_read_bits_without_changing_private_parts(tmp_path, mode):
     source, paths = _fixture(tmp_path)
@@ -324,7 +377,8 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     (source / "config.json").write_text(json.dumps({"architectures": ["Glm5NextForConditionalGeneration"],
         "text_config": {"hidden_size": 128, "moe_intermediate_size": 128, "n_routed_experts": 1}}))
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps({stack: {"grid": "E4M3", "q256": 896} for stack in stacks}))
+    schema = "tessera.serving_plan.v1"
+    plan.write_text(json.dumps({"schema": schema, **{stack: {"grid": "E4M3", "q256": 896} for stack in stacks}}))
     monkeypatch.delenv("TESSERA_FUSED_E4M3_MMA", raising=False)
     common = ["--target-platform", "sm_86", "--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--plan-json", str(plan)]
     encode = import_module("tessera.encode")
@@ -357,6 +411,7 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     merged = tmp_path / "merged"
     manifest = parts.merge_serving_parts(paths, merged, source)
     assert manifest["target_platform"] == "sm_86"
+    assert manifest["export_identity"]["options"]["plan_schema"] == manifest["plan_schema"] == schema
     assert manifest["export_identity"]["options"]["native_libraries"] == dict.fromkeys(stacks, "e4m3")
     whole = tmp_path / "whole"
     monkeypatch.setattr("sys.argv", ["export", str(source), str(whole), *common])
