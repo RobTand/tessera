@@ -9,7 +9,18 @@ is about forty generic kernels a super-step plus a traceback of the same
 length, so a call is tens of thousands of launches whatever its width
 (tessera#486: 82 % of a live GLM census row's host samples waited on them).
 
-This module is the same recurrence in three launches:
+On CUDA the default is ``csrc/tcq_viterbi.cu`` (tessera#2472), which runs
+all of it -- minima, fold, front, argmin and traceback -- with no host
+synchronization.  The shipping E2M1x2@896 shape takes two launches whose
+loads and stores are coalesced across adjacent columns: the minima and fold
+for every (super-step, column), then the front one warp a column and the
+traceback one lane a column.  Every other shape it takes runs in one launch
+of one CTA a column.  It is built on first use with the window kernel's
+toolchain rule and flags; without ``nvcc`` and ``ninja``, on a build failure,
+at a shape it does not take, or when a Triton knob or spy is set, the Triton
+path below answers instead, with the same bytes and the same ``sse`` float.
+
+The Triton path is the same recurrence in three launches:
 
   * ``_minima`` -- the best point per subset, for every (step, column,
     subset) at once.  It depends on the targets and the tables and on
@@ -44,9 +55,10 @@ documents:
     all-``inf`` states of the first super-steps, where both branches tie).
     The descendant minimum returns a value only, and a minimum's value does
     not depend on its order.
-  * the epilogue -- ``argmin`` over the final front, the gather and
-    ``float(sum)`` -- is left to torch on a front of the reference's shape
-    and layout, so the ``sse`` is summed in the reference's order.
+  * the epilogue's ``float(sum)`` is torch's, so the ``sse`` is summed in
+    the reference's order.  The Triton path leaves the ``argmin`` and the
+    gather to torch too; the CUDA kernel takes the first minimal state and
+    writes its cost, one float a column, for torch to sum.
 
 The fused path takes float32, float16 and bfloat16 targets and weights,
 whose front is float32 in the reference too (``promote_types(dtype,
@@ -59,15 +71,21 @@ kernels: the strict scans do not propagate NaN the way torch's reductions do.
 """
 from __future__ import annotations
 
+import fcntl
 import functools
+import hashlib
 import os
-from dataclasses import dataclass
+import sys
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 
 from .alphabet import SUBSET_COUNT
 from ._encode_tables import _descendant_values, _subset_table, _transition_tables
-from .window_viterbi import _FUSED_UNAVAILABLE_REASON, _build_mul, fused_available
+from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul, _cuda_tool_dirs,
+                             fused_available)
 
 __all__ = ["fused_available", "tcq_fused_refusal", "viterbi_columns_fused"]
 
@@ -126,31 +144,124 @@ class _Tables:
     subset: torch.Tensor      # [2S] int32: super-label per (side, state)
     points: int
     descendants: int
+    ready: "torch.cuda.Event | None" = field(default=None, compare=False, hash=False)
+    ready_external: bool = field(default=False, compare=False, hash=False)
+    ready_done: list = field(default_factory=lambda: [False], compare=False, hash=False)
+    origin_stream: int = field(default=0, compare=False, hash=False)
+    cuda_tables: dict = field(default_factory=dict, compare=False, hash=False)
+    lock: threading.Lock = field(default_factory=threading.Lock, compare=False, hash=False)
+
+
+# Captured Triton CUDA graphs bind raw device pointers to ``_Tables`` tensors
+# and (when cross-stream) the external readiness event. Retaining only those
+# immutable payload objects for the process lifetime — keyed by ``id(tabs.dsub)``,
+# which stays alive in the value so a later eviction + recapture cannot reuse
+# the key and drop an earlier graph's tables — keeps PyTorch's caching
+# allocator from reusing them while leaving ``cuda_tables`` free.
+_CAPTURED_TRITON_LOCK = threading.Lock()
+_CAPTURED_TRITON_REFS: "dict[int, tuple]" = {}
+
+
+def _make_ready_event() -> "tuple[torch.cuda.Event, bool]":
+    """Create a CUDA readiness event, using external mode when supported."""
+    try:
+        return torch.cuda.Event(external=True), True
+    except TypeError:
+        return torch.cuda.Event(), False
 
 
 @functools.lru_cache(maxsize=32)
 def _tables(forest, completion: int, code, device) -> _Tables:
     """The reference's own tables, laid out for the kernels.
 
-    Both encoders read the same cached tensors. The gather preserves the float
-    values. Every index fits in the int32 tables used by the kernels.
+    Both encoders read the same cached tensors. Tables are assembled and
+    bound-checked on CPU before uploading to ``device``, and a CUDA readiness
+    event (external-mode when ``torch.cuda.Event(external=True)`` is
+    supported, otherwise synchronized once at table creation outside capture)
+    orders cross-stream consumers after the upload before cloning or reading.
+    The tables are ordinary tensors even when first built under
+    ``torch.inference_mode()``.
     """
     from .trellis import TCQ
 
-    dvals = _descendant_values(forest, completion, device)          # [A, 2^c, k]
-    subsets = _subset_table(TCQ(forest, code), device)              # [4, P]
-    prev, subset_of = _transition_tables(code, device)              # [2, S] each
-    points = subsets.shape[1]
-    if subsets.shape[0] != SUBSET_COUNT or dvals.shape[0] != SUBSET_COUNT * points:
-        raise ValueError(
-            f"{dvals.shape[0]} anchors do not split into {SUBSET_COUNT} subsets of {points}")
-    return _Tables(
-        dsub=dvals[subsets.reshape(-1)].contiguous(),
-        anchor=subsets.reshape(-1).to(torch.int32).contiguous(),
-        prev=prev.reshape(-1).to(torch.int32).contiguous(),
-        subset=subset_of.reshape(-1).to(torch.int32).contiguous(),
-        points=points, descendants=dvals.shape[1],
-    )
+    with torch.inference_mode(False), torch.no_grad():
+        dvals = _descendant_values(forest, completion, "cpu")       # [A, 2^c, k]
+        subsets = _subset_table(TCQ(forest, code), "cpu")           # [4, P]
+        prev, subset_of = _transition_tables(code, "cpu")           # [2, S] each
+        points = subsets.shape[1]
+        if subsets.shape[0] != SUBSET_COUNT or dvals.shape[0] != SUBSET_COUNT * points:
+            raise ValueError(
+                f"{dvals.shape[0]} anchors do not split into {SUBSET_COUNT} subsets of {points}")
+        if not bool(((prev >= 0) & (prev < code.states)
+                     & (subset_of >= 0) & (subset_of < SUBSET_COUNT)).all()):
+            raise ValueError(f"the transition tables of {code} index outside "
+                             f"{code.states} states or {SUBSET_COUNT} subsets")
+        dsub = dvals[subsets.reshape(-1)].contiguous().to(device=device)
+        anchor = subsets.reshape(-1).to(device=device, dtype=torch.int32).contiguous()
+        prev_i32 = prev.reshape(-1).to(device=device, dtype=torch.int32).contiguous()
+        subset_i32 = subset_of.reshape(-1).to(device=device, dtype=torch.int32).contiguous()
+        ready = None
+        ready_external = False
+        ready_done = False
+        origin_stream = 0
+        if dsub.is_cuda:
+            with torch.cuda.device(dsub.device):
+                cur = torch.cuda.current_stream(dsub.device)
+                origin_stream = int(cur.cuda_stream)
+                ready, ready_external = _make_ready_event()
+                ready.record(cur)
+                if not ready_external and not torch.cuda.is_current_stream_capturing():
+                    # Without ``Event(external=True)``, cross-stream capture
+                    # cannot emit ``cudaEventWaitExternal``. Complete this
+                    # one-time ~16 KiB upload once at table creation so every
+                    # subsequent eager or captured stream can read safely.
+                    ready.synchronize()
+                    ready_done = True
+        return _Tables(
+            dsub=dsub, anchor=anchor, prev=prev_i32, subset=subset_i32,
+            points=points, descendants=dvals.shape[1], ready=ready,
+            ready_external=ready_external, ready_done=[ready_done],
+            origin_stream=origin_stream,
+        )
+
+
+def _order_tables_for_current_stream(
+    tabs: _Tables, *, retain_for_triton_capture: bool = False,
+) -> None:
+    """Order the current CUDA stream after ``tabs``'s upload and track lifetime."""
+    if tabs.ready is None:
+        return
+    dev = tabs.dsub.device
+    with torch.cuda.device(dev):
+        stream = torch.cuda.current_stream(dev)
+        if torch.cuda.is_current_stream_capturing():
+            if not tabs.ready_done[0] and int(stream.cuda_stream) != tabs.origin_stream:
+                if not tabs.ready_external:
+                    raise RuntimeError(
+                        "cross-stream CUDA graph capture with a pending _tables upload "
+                        "requires torch.cuda.Event(external=True); complete the upload "
+                        "with an eager call outside capture before capturing"
+                    )
+                # ``tabs.ready`` uses ``external=True``, so PyTorch issues
+                # ``cudaEventWaitExternal`` during stream capture rather than
+                # invalidating capture on an externally-recorded event.
+                stream.wait_event(tabs.ready)
+            if retain_for_triton_capture:
+                with _CAPTURED_TRITON_LOCK:
+                    _CAPTURED_TRITON_REFS[id(tabs.dsub)] = (
+                        tabs.dsub, tabs.anchor, tabs.prev, tabs.subset, tabs.ready,
+                    )
+            return
+        if not tabs.ready_done[0]:
+            if tabs.ready.query():
+                tabs.ready_done[0] = True
+            elif not tabs.ready_external:
+                tabs.ready.synchronize()
+                tabs.ready_done[0] = True
+            else:
+                stream.wait_event(tabs.ready)
+        for tensor in (tabs.dsub, tabs.anchor, tabs.prev, tabs.subset):
+            tensor.record_stream(stream)
 
 
 def _build():
@@ -347,12 +458,85 @@ def _build():
 
 
 _CACHE: dict = {}
+_BUILT_KERNELS = None
 
 
 def _kernels():
+    global _BUILT_KERNELS
     if "k" not in _CACHE:
-        _CACHE["k"] = _build()
+        _BUILT_KERNELS = _build()
+        _CACHE["k"] = _BUILT_KERNELS
     return _CACHE["k"]
+
+
+def _triton_override_active() -> bool:
+    """True when a screen sets a Triton knob or a test spies on ``_CACHE['k']``."""
+    if any(os.environ.get(name) for name in (_SUPERS_ENV, _TILE_ENV, _UNROLL_ENV)):
+        return True
+    return "k" in _CACHE and _CACHE["k"] is not _BUILT_KERNELS
+
+
+#: Producer-only CUDA C++ trellis (relative to ``tessera``).
+_CUDA_SOURCE_REL = "csrc/tcq_viterbi.cu"
+_CUDA_EXT_LOCK = threading.Lock()
+_CUDA_EXT_CACHE: dict = {}
+
+
+def _cuda_source_path() -> Path:
+    return Path(__file__).resolve().parent / _CUDA_SOURCE_REL
+
+
+def _cuda_build(cap) -> tuple:
+    """Build ``_CUDA_SOURCE_REL`` for compute capability ``cap``, as ``window_viterbi`` builds its own."""
+    nvcc, ninja, extra = _cuda_tool_dirs()
+    if nvcc is None or ninja is None:
+        missing = [n for n, p in (("nvcc", nvcc), ("ninja", ninja)) if p is None]
+        return "no_toolchain", f"missing {', '.join(missing)}"
+    old_path = os.environ.get("PATH")
+    try:
+        src = _cuda_source_path()
+        key = hashlib.sha256(src.read_bytes())
+        key.update(f"\0{torch.__version__}\0py{sys.version_info[0]}{sys.version_info[1]}".encode())
+        name = f"tessera_tcq_viterbi_sm{cap[0]}{cap[1]}_{key.hexdigest()[:12]}"
+        build = Path(os.environ.get("TORCH_EXTENSIONS_DIR")
+                     or os.path.expanduser("~/tmp/torch-ext-viterbi")) / name
+        build.mkdir(parents=True, exist_ok=True)
+        if extra:
+            os.environ["PATH"] = os.pathsep.join(
+                [*extra, *(old_path.split(os.pathsep) if old_path else [])])
+        from torch.utils.cpp_extension import load
+
+        with open(build / ".build.lock", "w", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            return "loaded", load(name=name, sources=[str(src)], build_directory=str(build),
+                                  extra_cflags=["-O3", "-std=c++20"],
+                                  extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
+                                  verbose=False)
+    except Exception as exc:
+        return "build_failed", exc
+    finally:
+        if old_path is None:
+            os.environ.pop("PATH", None)
+        else:
+            os.environ["PATH"] = old_path
+
+
+def _cuda_ext_status(device) -> tuple:
+    """``('loaded', module)``, ``('no_toolchain', reason)`` or ``('build_failed', exc)``."""
+    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
+        return "no_toolchain", "CUDA unavailable or HIP build"
+    cap = torch.cuda.get_device_capability(device)
+    if cap not in _CUDA_EXT_CACHE:
+        with _CUDA_EXT_LOCK:
+            if cap not in _CUDA_EXT_CACHE:
+                _CUDA_EXT_CACHE[cap] = _cuda_build(cap)
+    return _CUDA_EXT_CACHE[cap]
+
+
+def _cuda_ext(device):
+    """The loaded CUDA C++ extension module, or ``None`` when it is unavailable."""
+    status, payload = _cuda_ext_status(device)
+    return payload if status == "loaded" else None
 
 
 def _pow2(n: int, cap: int) -> int:
@@ -419,11 +603,9 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
     ``sse`` float.  The caller has validated the shape (``rows`` a multiple
     of the arity, ``steps`` of the span) and ``tcq_fused_refusal`` has
     admitted the call; callers go through ``viterbi_columns``, and this entry
-    point exists so the tests can pin the implementation.
+    point exists so the tests can pin the implementation.  The CUDA kernel
+    takes spans up to 3, 4 to 256 states and up to 256 points a subset.
     """
-    import triton
-
-    minima, forward, traceback = _kernels()
     device = targets.device
     rows, cols = targets.shape
     arity = forest.grid.arity
@@ -439,11 +621,32 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
     tabs = _tables(forest, completion, code, device)
     states = code.states
     points = tabs.points
-    point_u8 = points <= 256
     # ``.float()`` is exact from every admitted dtype and a no-op on float32;
     # it is the conversion the reference's ``target - dvals`` performs.
-    x = targets.float().contiguous().resolve_neg()
-    w = None if weights is None else weights.float().contiguous().resolve_neg()
+    x = targets.detach().float().contiguous().resolve_neg()
+    w = None if weights is None else weights.detach().float().contiguous().resolve_neg()
+    if (not _triton_override_active() and span <= 3 and 4 <= states <= 256
+            and 1 <= points <= 256 and (points & (points - 1)) == 0
+            and (ext := _cuda_ext(device)) is not None):
+        ctabs = tabs.cuda_tables.get(id(ext))
+        if ctabs is None:
+            with tabs.lock:
+                ctabs = tabs.cuda_tables.get(id(ext))
+                if ctabs is None:
+                    _order_tables_for_current_stream(tabs)
+                    ctabs = ext.prepare_tcq_tables(tabs.dsub, tabs.anchor, tabs.prev, tabs.subset)
+                    tabs.cuda_tables[id(ext)] = ctabs
+        anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
+        bits = torch.empty_like(anchors)
+        final_cost = torch.empty(cols, dtype=torch.float32, device=device)
+        ext.tcq_viterbi_fused(x, w, ctabs, anchors, bits, final_cost, span)
+        return anchors, bits, float(final_cost.sum()) if want_sse else None
+
+    import triton
+
+    _order_tables_for_current_stream(tabs, retain_for_triton_capture=True)
+    minima, forward, traceback = _kernels()
+    point_u8 = points <= 256
     (bs, bc, warps), (fbc, fwarps), (tbc, twarps) = _resolve_tiles(steps, cols, states)
     unroll = _resolve_int(_UNROLL_ENV, 32)
 

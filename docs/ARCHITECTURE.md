@@ -6858,7 +6858,9 @@ What the batch buys is measured, not assumed, and it differs by body. The
 coset trellis (`_TCQPlan`, the E2M1_K2 cap rung) was launch-bound at
 `ldl_block` columns a call, so joining `B` blocks divided its launch count by
 `B`. Since tessera#486 its `auto` path is `tcq_fused.viterbi_columns_fused`,
-three Triton launches a call at any width. On the LFM fixture at `B=8`, the
+then three Triton launches a call at any width and, since tessera#2472, a
+CUDA C++ trellis of two launches at the shipping shape and one elsewhere. On
+the LFM fixture at `B=8`, the
 encoder's device kernels fell from 608 to 103.9 per unit-column and its
 device time from 1.101 to 0.280 ms per unit-column. On the same binary,
 throughput rose 1.96x at `B=32` and 3.07x at `B=8`, for 1.82x and 2.47x the
@@ -7011,6 +7013,54 @@ states and SSE when `nvcc`/`ninja` is absent, if JIT compilation fails, or for
 any other `(L, R, arity)` shape or explicit Triton measurement knob
 (`TESSERA_WINDOW_BEST_TILE`, `TESSERA_WINDOW_SCAN_UNROLL`); the CUDA test suite
 inspects `_cuda_ext_status` directly and fails loudly on `build_failed`.
+
+**Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
+`tcq_fused.viterbi_columns_fused` now JIT-builds
+`src/tessera/csrc/tcq_viterbi.cu` with the window kernel's flags
+(`-O3 -fmad=false -std=c++20`, explicit `__fsub_rn`/`__fmul_rn`/`__fadd_rn`)
+and runs the whole trellis -- best point per subset, Z/4 fold, front, first
+minimal final state and traceback -- with no host synchronization.
+
+- The shipping E2M1x2@896 shape (`S = 64`, `P = 64`, `J = 1`, span 2,
+  arity 2) takes two launches. `tcq_viterbi_hot_minima_kernel` gives one
+  256-thread CTA to each (super-step, tile of 32 adjacent columns), one column
+  a lane, so its loads of the targets and weights and its stores are
+  warp-wide runs of adjacent columns. Each thread scans the 64 points of one
+  subset at one offset in ascending order with a strict `<`; warp 0 folds the
+  two offsets over Z/4 and writes, per (super-step, column), the four folded
+  costs (16 bytes) and the eight points with the four fold labels (8 bytes).
+  `tcq_viterbi_hot_kernel` then runs the front one warp a column (two states
+  a lane, `__syncwarp` only, branch bits by ballot) and, after one
+  `__syncthreads()`, the traceback one lane of warp 0 a column, so the CTA's
+  adjacent columns load and store together. Its branch bits (8 bytes per
+  super-step and column) stay in 32 KiB of dynamic shared memory: 16 columns
+  a CTA up to 512 steps, 8 columns up to 1024 steps, and caching-allocator
+  global scratch above. Both kernels stay under the 48 KiB a launch gets
+  without `cudaFuncSetAttribute`. The minima grid has one row per
+  super-step, so the hot path takes up to 65535 super-steps and the general
+  kernel takes more.
+- `tcq_viterbi_general_kernel` takes every other shape in one launch of one
+  256-thread CTA per column: arity 1 and 2, span 1 to 3, power-of-two `S` in
+  `[4, 256]`, `P` up to 256 and any `J`. It folds the four super-labels
+  across lanes `0..3` via warp shuffle into a 4-float shared buffer with a
+  second barrier, so all 12 specializations compile with zero register
+  spills. Its branch bits, points and fold labels use dynamic shared memory
+  up to 40 KiB per column and caching-allocator global scratch above that.
+
+Every index-returning minimum keeps the lowest index on an exact tie, `+inf`
+included, and the kernels write the winning cost per column, so `sse` is
+torch's sum as before. The contract is unchanged: the anchors, body field and
+`sse` float of `_TCQPlan.run`, against the reference and the Triton path
+(`tests/test_tcq_viterbi_cuda.py`, which counts the extension's calls so a
+failed build cannot pass through Triton, takes the hot shape across each
+branch-bit regime edge, and pins `0` FFMA, `LDL` and `STL` for all three
+kernels in `cuobjdump --dump-sass`). The Triton path answers when
+`nvcc`/`ninja` is absent, the build fails, the shape is outside the kernel's
+range, or a Triton knob (`TESSERA_TCQ_FUSED_SUPERS`, `_TILE`, `_UNROLL`) or a
+spy on `_CACHE["k"]` is set. `tcq_fused._tables` builds its tables outside
+inference mode and bound-checks the predecessor and subset tables the kernels
+use as shared-memory indices. `tcq_fused` stays outside `tessera.serving`'s
+import closure, so this extension has no `runtime_contract.json` entry.
 
 **The fused window body is an NVPTX path, and a ROCm build takes the
 reference (2026-09-13, #472).** `window_viterbi._build`'s `_mul` is

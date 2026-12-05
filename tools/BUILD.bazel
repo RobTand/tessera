@@ -103,7 +103,7 @@ ts_py_library(
     ],
     data = [
         "//:pyproject.toml",
-        "//src/tessera:csrc/window_viterbi.cu",
+        "//src/tessera:files/csrc",
         "//src/tessera:files/serving/csrc",
         "//src/tessera:serving/runtime_contract.json",
     ],

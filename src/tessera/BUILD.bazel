@@ -555,6 +555,11 @@ filegroup(
 )
 
 filegroup(
+    name = "files/csrc",
+    srcs = glob(["csrc/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+filegroup(
     name = "files/serving",
     srcs = glob(["serving/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
@@ -2796,6 +2801,9 @@ ts_py_library(
     name = "tcq_fused",
     srcs = [
         "tcq_fused.py",
+    ],
+    data = [
+        "csrc/tcq_viterbi.cu",
     ],
     deps = [
         ":__init__",
