@@ -1417,6 +1417,7 @@ The coordinator schedules live checks on both targets with `tests/csrc/check_rdn
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
 At rate four, three DPP shifts collect earlier row codes for eight columns.
+At the other rates, each column doubles its prefix with DPP row shifts of 1, 2, 4 and 8 lanes while the shift times the rate is below 14; no rate decodes history through `ds_bpermute`.
 Byte permutes select each column's codes. The decoder combines these with the incoming wave seed to form the table index.
 The compute loop loads the next rate-four group before it consumes the current group.
 The 64-row tile prefetches its first activation fragment and loads the other three at use.
