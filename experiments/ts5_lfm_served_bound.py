@@ -23,11 +23,11 @@ from experiments.ts5_stage_cleanup import cleanup_stage
 
 
 def campaign_stage_paths(stage, attempt):
-    """An explicit retry keeps all prior outputs and container identities."""
+    """An explicit retry keeps prior outputs and student container identities."""
     if attempt < 1:
         raise ValueError("campaign attempt must be positive")
     return (CAMPAIGN / f"{stage}-bound-r{attempt}",
-            f"ts5-lfm-r2-{stage}-bound-r{attempt}",
+            f"ts5-lfm-r2-{stage}-bound-r{attempt}" if stage == "student" else None,
             Path(f"/home/rob/tmp/ts5-lfm-r2-final-{stage}-output-r{attempt}"))
 
 
@@ -99,12 +99,15 @@ monitor = threading.Thread(target=telemetry, daemon=True)
 monitor.start()
 completed = False
 launched = False
+launcher_succeeded = False
 try:
-    assert not capture(["docker", "ps", "-aq", "--filter", f"name=^/{NAME}$"]), "unique container exists"
+    if NAME is not None:
+        assert not capture(["docker", "ps", "-aq", "--filter", f"name=^/{NAME}$"]), "unique container exists"
     assert not gpu_processes(), "previous GPU stage has not finished cleanup"
     seal_path = SEAL
     seal = read_artifact_seal(MODEL, seal_path)
-    pre = source_identity(MODEL)
+    model_real = MODEL.resolve(strict=True)
+    pre = source_identity(model_real)
     assert pre == seal["checkpoint_identity"], "merged checkpoint differs from checked assembly"
     assert sha256_file(CORPUS) == "2fdd48eeab69109c6222ef2f857815d2b35d5422747815c495e0467712751d44"
     commit = capture(["git", "rev-parse", "HEAD"])
@@ -121,11 +124,10 @@ try:
         local = LOCAL_OUTPUT
         local.mkdir()
         env["IMG"] = IMAGE
-        command = ["experiments/tessera_plugin_run.sh", "--name", NAME,
-                   "--memory=64g", "--memory-swap=64g", "--ipc=host",
-                   "-e", "TESSERA_SERVE_MODE=resident", "-v", "/mnt/shared:/mnt/shared:ro",
-                   "-v", f"{MODEL}:{MODEL}:ro", "-v", f"{local}:/census", "--",
-                   f"python3 tools/tessera_route_census.py {MODEL} /census/census.json "
+        command = ["experiments/tessera_plugin_run.sh",
+                   "-e", "TESSERA_SERVE_MODE=resident", "-v", f"{model_real}:/model:ro",
+                   "-v", f"{local}:/census", "--",
+                   "python3 tools/tessera_route_census.py /model /census/census.json "
                    # The container's own value, not this constant: the census
                    # checks its argument against what the launcher resolved
                    # from docker's RepoDigests (#132), and a driver that
@@ -150,12 +152,24 @@ try:
                     "TESSERA_KL_LOG": str(OUT / "serve_student.log"),
                     "TESSERA_GPU_MEM_UTIL": "0.35", "TESSERA_KL_TOPK": "1024",
                     "TESSERA_LANE_EAGER": "1",
-                    "TESSERA_LANE_DOCKER_EXTRA": f"--memory=64g --memory-swap=64g -v {MODEL}:{MODEL}:ro"})
-        command = ["experiments/tessera_plugin_served.sh", str(MODEL), "ts5lfm", "resident"]
+                    "TESSERA_LANE_DOCKER_EXTRA": "--memory=64g --memory-swap=64g"})
+        command = ["experiments/tessera_plugin_served.sh", str(model_real), "ts5lfm", "resident",
+                   f"{model_real}:{model_real}:ro"]
     with (OUT / "action.log").open("w") as log:
         launched = True  # Ownership starts only when the launch can begin.
-        subprocess.run(command, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
-    post = source_identity(MODEL)
+        if stage == "census":
+            with subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT) as action:
+                try:
+                    returncode = action.wait()
+                except TimeoutError:
+                    action.terminate()
+                    raise
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, command)
+            launcher_succeeded = True
+        else:
+            subprocess.run(command, env=env, check=True, stdout=log, stderr=subprocess.STDOUT)
+    post = source_identity(model_real)
     assert post == pre == seal["checkpoint_identity"], "assembled checkpoint changed across serve"
     assert sha256_file(CORPUS) == evidence["corpus_sha256"], "corpus changed across serve"
     outputs = []
@@ -163,7 +177,7 @@ try:
         shutil.copy2(local / "census.json", OUT / "census.json")
         with (OUT / "check.log").open("w") as log:
             subprocess.run([PY, "experiments/ts5_census_check.py", "--plan", str(CAMPAIGN / "plan.json"),
-                            "--checkpoint", str(MODEL), "--census", str(OUT / "census.json"),
+                            "--checkpoint", str(model_real), "--census", str(OUT / "census.json"),
                             "--runtime-image", IMAGE, "--out", str(OUT / "check-before-promotion.json")],
                            check=True, stdout=log, stderr=subprocess.STDOUT, timeout=120)
         outputs = ["census.json", "check-before-promotion.json"]
@@ -192,7 +206,7 @@ try:
     completed = True
 finally:
     cleanup = cleanup_stage(NAME, launched=launched, completed=completed,
-                            stop=stop, monitor=monitor)
+                            stop=stop, monitor=monitor, launcher_succeeded=launcher_succeeded)
     write("cleanup.json", cleanup)
     if launched:
         assert cleanup["safe_to_release"], "GPU/container cleanup not verified"

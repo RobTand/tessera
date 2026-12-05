@@ -28,13 +28,15 @@ export TMPDIR=/home/rob/tmp TRITON_CACHE_DIR=/home/rob/.triton-cache
 mkdir -p "$RUNS" "$EXT"
 
 run_one() {  # name checkpoint extra...
-  local name=$1 model=$2; shift 2
+  local name=$1 model
+  model=$(realpath -e -- "$2") || return 1
+  shift 2
   local out=$RUNS/census-$name.json log=$RUNS/census-$name.log
   echo "=== census $name  $model  $(date -Is)"
   "$WT/experiments/tessera_plugin_run.sh" \
     -e TESSERA_SERVE_MODE=streamed \
-    -v "$RUNS":"$RUNS" -v /mnt/shared:/mnt/shared:ro -- \
-    "python3 tools/tessera_route_census.py '$model' '$out' --expect-modules 112 \
+    -v "$RUNS":"$RUNS" -v "$model:/model:ro" -- \
+    "python3 tools/tessera_route_census.py /model '$out' --expect-modules 112 \
        --runtime-image \"\$TESSERA_CENSUS_RUNTIME_IMAGE\" \
        --require-lane $LANE --tessera-commit $COMMIT $*" 2>&1 | tee "$log"
   echo "census $name exit: ${PIPESTATUS[0]}  receipt: $([ -f "$out" ] && echo present || echo absent)"

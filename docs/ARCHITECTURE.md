@@ -9139,10 +9139,10 @@ the raw census or matched teacher/student comparison alongside their hashes.
 The default artifact and seal remain `full-model` and
 `merge-action-r1/artifact-seal.json` under the campaign directory. Explicit
 `--model` and `--seal` overrides must be supplied together; the seal's
-`checkpoint` must exactly name the selected model before its bytes are read
-or its container is launched. The receipt records both selected paths and the
-seal hash, and the existing pre/post checkpoint-identity equality still binds
-every shard and sidecar. Selecting a new pair never edits the original pair.
+`checkpoint` must exactly name the selected model before the driver resolves
+the path. The driver uses that resolved path for identity checks, the read-only
+mount and the student launch. The receipt records both selected paths and the
+seal hash. Selecting a new pair never edits the original pair.
 Each stage owns one exclusive GPU reservation through verified cleanup.
 The teacher and plugin-student wrappers pass `TESSERA_KL_TOPK` to both the
 server's logprob limit and the dump request's explicit `--top-k`; a nondefault
@@ -9329,6 +9329,7 @@ Neither this packet nor a new producer adopts a native reader or serving pin.
 `experiments/ts5_moe_served.sh` requires success from all three arms: the
 teacher dump, the student comparison, and the route census. Successful KL
 arms cannot turn a failed census into a successful campaign action.
+The census mounts the resolved checkpoint at `/model:ro` and writes to `/census`.
 Before serving, `experiments/ts5_sidecar_check.py` reads the indexed shards
 (or all safetensors files for an unindexed checkpoint), requires exactly one
 wire per declared expert and role under its canonical or runtime shard name,
@@ -9774,13 +9775,60 @@ It preserves actual backend suffixes. Host/container checkpoint paths may
 differ: the raw census records `checkpoint_sidecars`, SHA256s of the exact
 `config.json` and `tessera_serving_manifest.json` bytes read inside its process,
 and the campaign checker requires equality with both supplied file hashes.
-The census verifies those sidecar hashes again after both forwards and refuses
-to publish a served receipt if either changed.
-The generic census permits a missing manifest and records it as null; this
-merged-artifact campaign does not. The assembled artifact is held unchanged
-through serving; these sidecar hashes do not replace the checked assembly's
-tensor/wire validation. Exporter image provenance is not a serving-image
-eligibility rule.
+Before vLLM loads the model, the census captures the current PrismaQuant
+`model_sha` scope, the canonical `weight_content_sha256` over exact top-level
+safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The CLI supplies the
+weight manifest schema. Before it accesses the checkpoint, the API requires a
+non-blank schema string without surrounding whitespace. The census validates
+the manifest structure even with `--no-manifest-lanes`. Before copying files or
+parsing JSON, the census limits `tessera_serving_manifest.json`, `quant_config.json`,
+and `weight_content_manifest.json` to 128 MiB each. It limits `config.json` and
+other load configs to 16 MiB each. It resolves the source path once.
+vLLM loads the checkpoint in place only when that directory is a read-only mount point.
+On Linux, the kernel mount table must contain the exact checkpoint path.
+The census checks ownership and rename permissions on all ancestors, including
+read-only directories. The census launchers bind the resolved checkpoint at `/model`.
+The census checks file change times to detect writes through a writable alias.
+For other checkpoint directories, it copies each load file into a private 0700 directory.
+It uses FICLONE when available. Otherwise, it copies the recorded number of bytes
+and checks for end of file. It checks source file stats before and after the copy
+and hashes the private files.
+Set `TESSERA_CENSUS_LOAD_VIEW_DIR` to select the private directory's parent.
+The defaults are `PQ_LOAD_VIEW_DIR` if set, then the checkpoint's parent.
+The parent must be outside the checkpoint.
+The census includes every top-level `.safetensors` file and refuses nested
+weight containers and symlink entries. The private load view omits root
+`shipcard.json` and route-census evidence files unless they have a weight suffix.
+The model digest excludes root route-census evidence from its auxiliary files,
+including evidence names that end in `.gguf`.
+Before load, the census rejects config redirects in the checkpoint root and
+the selected tokenizer directory. It maps a local `--tokenizer` into the
+verified view. After load, it checks vLLM's resolved model and
+tokenizer paths and any resolved speculative model against that view.
+Each worker must report the same checkpoint directory, boot ID and mount
+namespace as the driver. The census refuses requested multi-node runs
+until remote workers can attest their loaded checkpoint.
+The census checks the load path for unsafe renames. After the driven phases,
+it checks the load files and resolved source again. It records the requested
+checkpoint path and removes any temporary view on exit. It writes
+`checkpoint_identity` in `tessera.serving.route_census/2` only if the checks pass.
+The identity binds bytes to the census and the campaign still checks the
+tensor and wire layout.
+
+Set `PRISMAQUANT_ROOT` to a checkout with `prismaquant.serve_checkpoint` when
+running `experiments/tessera_plugin_served.sh` for a PrismaQuant ship gate.
+The container mounts that checkout read-only and mounts the checkpoint at
+`/model:ro`. The launcher uses a private load view for a read-only bind mount
+on a writable filesystem. The wrapper forwards a non-empty host
+`PQ_LOAD_VIEW_DIR`. A value in `TESSERA_LANE_DOCKER_EXTRA` takes precedence.
+The container defaults `PQ_LOAD_VIEW_DIR` to `/var/tmp` and uses `TMPDIR=/ext`
+for general temporary files.
+The load-view filesystem needs space for the checkpoint when a reflink is
+unavailable. The launcher sets `PQ_CHECKPOINT_LOAD` for vLLM after it verifies
+the load view. Run ship-gate validation while the serving container is live.
+The wrapper retains the serve lock if container cleanup fails. It can reap
+its named container when it proves the atomic lock owner is dead and Docker
+reports that container as the only running container.
 The initial check permits genuinely unattested owners. `--require-attested`
 replays the same raw records against the **current** packaged contract and
 requires every planned owner of **each structure** covered in both phases,

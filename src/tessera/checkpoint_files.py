@@ -1,11 +1,17 @@
 """Read the tensor inventory and auxiliary file names of a checkpoint."""
 import json
+import os
 import struct
 from pathlib import Path
 
 
+def checkpoint_names(directory):
+    return sorted(os.listdir(directory))
+
+
 def auxiliary_files(source):
-    return sorted({p for pattern in ("*.json", "*.txt", "*.jinja", "*.model") for p in source.glob(pattern)})
+    return [source / name for name in checkpoint_names(source)
+            if name.endswith((".json", ".txt", ".jinja", ".model"))]
 
 
 def _leaf(name: str) -> str:
@@ -45,7 +51,7 @@ def source_inventory(source: Path, *, snapshot=None, read_names=tensor_names) ->
         files = sorted({_leaf(name) for name in declared.values()})
     else:
         declared = None
-        files = sorted(path.name for path in source.glob("*.safetensors"))
+        files = [name for name in checkpoint_names(source) if name.endswith(".safetensors")]
     for name in files:
         path = source / name
         if snapshot is not None:

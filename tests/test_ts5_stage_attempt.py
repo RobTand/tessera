@@ -21,9 +21,13 @@ def _paths():
 def test_each_attempt_has_fresh_output_container_and_local_paths(stage):
     paths = _paths()
     first, second = paths(stage, 1), paths(stage, 2)
-    assert all(a != b for a, b in zip(first, second))
+    assert first[0] != second[0] and first[2] != second[2]
     assert first[0] == Path(f"/campaign/{stage}-bound-r1")
-    assert first[1] == f"ts5-lfm-r2-{stage}-bound-r1"
+    if stage == "student":
+        assert first[1] == "ts5-lfm-r2-student-bound-r1"
+        assert second[1] == "ts5-lfm-r2-student-bound-r2"
+    else:
+        assert first[1] is second[1] is None
 
 
 @pytest.mark.parametrize("attempt", [0, -1])
