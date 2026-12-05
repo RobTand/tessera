@@ -12922,3 +12922,31 @@ its source/admission transport, receipt writer, runtime observer and job-ID
 normalizer explicitly. It imports neither the transport nor runtime observer;
 collection still validates the same source, allocation, container and cleanup
 bindings.
+
+## Apple Silicon Metal planes (unattested, tessera#2567)
+
+`metal_planes` and `metal_reference` prepare and check the window wire's planes for a Metal kernel.
+They run on any host with torch and NumPy. Nothing executes on a GPU, and `runtime_contract.json` makes no claim about Metal.
+No module under `src/tessera/` imports either one, and neither imports `mlx`, `triton`, `vllm` or `routed_fused`.
+Preparing planes loads none of `mlx`, `triton`, `vllm`, `tessera.kernel_wire` or `tessera.routed_fused`; `tests/test_metal_planes.py` blocks each and checks `sys.modules`.
+
+The planes are the bytes of the CPU preparers, not a new quantization.
+`prepare_metal_unit`, `prepare_metal_fused`, `prepare_metal_routed` and `prepare_metal_tied_vocab` read the wire with `parse_compact_wire` / `parse_compact_expert`.
+They prepare it with `prepare_window_compact` or `prepare_window_lut_compact` on `device="cpu"`.
+`MetalPlanes.words` is `Repacked.words` byte for byte. The scales, the permutation, the run table and the incoming window state are those preparers' fields.
+A wire is served only if its `(grid, body, span, plane, window_bits)` is in a `tessera_wire` format of the serving contract (`served_metal_formats`), and its post-decode transforms are refused by `lane_planes.require_no_post_decode_transforms`.
+The default rate bound is the contract's `max_rate` for the family; a routed stack uses `WINDOW_GEMM_RATE_MAX`.
+
+Each distinct decode table is held once, in `MetalTableBank`, under `unit_codec.served_table_sha256`.
+The row is `served_table_row` unchanged: `uint8` for E2M1x2 and E4M3, `int16` bf16 bits for BF16. It is read-only and 16-byte aligned.
+A routed stack holds its tables by `table_plan.routed_table_plan`, as the CUDA lane does (tessera#2560).
+Its experts' words are one allocation per projection, each expert on a 16-byte boundary (`word_offsets`).
+A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
+`validate_metal_planes` and `validate_metal_routed_stack` refuse, by field, a wrong dtype, rank, contiguity, alignment, extent, permutation, run table, incoming state, table key or table shape.
+`metal_resident_bytes` counts each distinct byte of storage once; it is a count of what the arrays hold, not the exporter's price.
+
+`metal_reference` is the oracle for a kernel. It shares no arithmetic with `decode`, `compact_prep` or the repack.
+`decode_metal_weights` replays each column's window from the stream, and `gather_metal_rows` computes only the requested rows from the last `ceil(L / R)` codes, as a `gather_rows` kernel will.
+Both equal `decode.reconstruct_unit` bit for bit (`tests/test_metal_reference.py`), `-0.0` included, over the three served families, mixed rates, row and column cuts with a non-zero incoming state, and more than one tile.
+`dense_a16_reference`, `routed_swiglu_a16_reference` and `higham_gemv_bound` give the `W_tessera A16` product in float64 and its error bound.
+Planes and oracle are screens of the weight values. They say nothing about served KL or about Metal execution.
