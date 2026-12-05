@@ -2426,7 +2426,8 @@ def _run_census(args, checkpoint):
         # The token is the KEY; the capability is kept beside it as a
         # diagnostic and is no longer the key, because on HIP it is not one
         # (gfx1201 and sm_120 both answer (12, 0)).
-        "device": {"name": identities[0].get("device") or torch.cuda.get_device_name(torch.cuda.current_device()),
+        "device": {"name": identities[0].get("device") or torch.cuda.get_device_name(
+                       torch.cuda.current_device() if torch.cuda.is_available() else 0),
                    "platform_token": served_platform,
                    "capability": list(_capability_or_none(torch))},
         "elapsed_s": round(time.time() - t0, 1),
