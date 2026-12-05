@@ -384,18 +384,30 @@ def lut_launch_bytes(window_bits, cols, table_element_bytes, backend):
             + routed_fused_table_bytes(window_bits, element_bytes=table_element_bytes, backend=backend))
 
 
+ROUTED_LUT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+
+
 def _stack_table_keys(layouts, experts: int) -> list[tuple]:
-    """``keys[p][e]`` from rank-local layouts: ``table_sha256`` per (projection, expert)."""
-    keys: dict = {}
+    """``keys[p][e]``: the ``table_sha256`` of projection ``p`` (gate, up,
+    down) of expert ``e``.  Every projection and every expert ``0 ..
+    experts - 1`` appears exactly once; anything else is refused by name."""
+    keys: dict = {projection: {} for projection in ROUTED_LUT_PROJECTIONS}
     for part in layouts:
         try:
             projection, expert, key = part["projection"], _exact_int(part["expert"], "expert"), part["table_sha256"]
         except KeyError as exc:
             raise ValueError(f"a routed LUT layout needs its projection, expert and table_sha256 ({exc})") from None
-        if not 0 <= expert < experts or keys.setdefault(projection, {}).setdefault(expert, key) != key:
-            raise ValueError(f"{projection} expert {expert}: outside 0..{experts - 1} or priced twice")
-    if any(len(row) != experts for row in keys.values()):
-        raise ValueError("a routed LUT stack needs a table key for every expert of every projection")
+        if projection not in keys:
+            raise ValueError(f"routed LUT projection {projection!r} is not one of {ROUTED_LUT_PROJECTIONS}")
+        if not 0 <= expert < experts:
+            raise ValueError(f"{projection} expert {expert} is outside 0..{experts - 1}")
+        if expert in keys[projection]:
+            raise ValueError(f"{projection} expert {expert} is priced twice")
+        keys[projection][expert] = key
+    for projection, row in keys.items():
+        missing = sorted(set(range(experts)) - row.keys())
+        if missing:
+            raise ValueError(f"{projection} has no table key for expert(s) {missing}")
     return [tuple(row[e] for e in range(experts)) for row in keys.values()]
 
 

@@ -240,9 +240,15 @@ def test_lut_stack_price_charges_each_held_table_once(element_bytes):
                                                     for part in _layouts([same] * 3)],
                                  class_count=1, tile_rows=512, table_element_bytes=element_bytes,
                                  table_plan=rf.routed_table_plan)
-    with pytest.raises(ValueError, match="every expert"):
-        lut_stack_resident_bytes("TESSERA_FP8", 4, _layouts([same] * 3)[1:], class_count=1, tile_rows=512,
-                                 table_element_bytes=element_bytes, table_plan=rf.routed_table_plan)
+    layouts = _layouts([same] * 3)
+    for broken, why in ((layouts[1:], r"gate_proj has no table key for expert\(s\) \[0\]"),
+                        (layouts[:8], r"down_proj has no table key for expert\(s\) \[0, 1, 2, 3\]"),
+                        (layouts + [layouts[5]], "up_proj expert 1 is priced twice"),
+                        (layouts + [dict(layouts[9], expert=4)], "down_proj expert 4 is outside 0..3"),
+                        (layouts + [dict(layouts[0], projection="gate_up_proj")], "'gate_up_proj' is not one of")):
+        with pytest.raises(ValueError, match=why):
+            lut_stack_resident_bytes("TESSERA_FP8", 4, broken, class_count=1, tile_rows=512,
+                                     table_element_bytes=element_bytes, table_plan=rf.routed_table_plan)
 
 
 def test_a_library_built_before_the_shared_table_layout_is_refused_at_load(monkeypatch):
