@@ -315,3 +315,30 @@ def test_mixed_table_shapes_are_one_contract(monkeypatch):
     assert torch.equal(owner.up.codes_all, up.codes_all)
     with pytest.raises(GrammarError, match=r"routed table 1 is \[3, 16384\]; the stack of 2 experts"):
         rf.shared_tables([gate.codes_all, torch.zeros(3, 1 << 14, dtype=torch.uint8), down.codes_all], 2)
+    with pytest.raises(GrammarError, match=r"routed table 1 is \[1, 8\]; the stack of 2 experts"):
+        rf.shared_tables([gate.codes_all, torch.zeros(1, 8, dtype=torch.uint8), down.codes_all], 2)
+
+
+def test_mixed_shape_aliased_table_is_cloned_off_parent_storage(monkeypatch):
+    """When gate is a ``[1, 2^L]`` view into a distinct ``[E, 2^L]`` up table
+    (``up[:1]``), the held gate table must not alias up's storage: the native
+    gate/up launch refuses equal pointers at different shapes and keeping the
+    view would pin up's backing allocation."""
+    import dataclasses
+
+    monkeypatch.setattr(fe, "fused_routed_e2m1_supported", lambda *_args: None)
+    monkeypatch.setattr(fe, "_ext", lambda: None)
+    bundles = _e2m1_bundles()
+    row = torch.arange(1 << 14, dtype=torch.int32).to(torch.uint8)
+    up_codes = torch.stack([row, row.flip(0)])
+    gate_codes = up_codes[:1]
+    assert gate_codes.data_ptr() == up_codes.data_ptr()
+    gate, up, down = (dataclasses.replace(b, codes_all=c) for b, c in zip(
+        (bundles.gate, bundles.up, bundles.down), (gate_codes, up_codes, row[None].clone())))
+    owner = fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=1.0, gs2=1.0)
+    assert [int(b.codes_all.shape[0]) for b in (owner.gate, owner.up, owner.down)] == [1, 2, 1]
+    assert owner.gate.codes_all.data_ptr() != owner.up.codes_all.data_ptr()
+    assert owner.gate.codes_all.untyped_storage().nbytes() == owner.gate.codes_all.nbytes
+    assert owner.down.codes_all is owner.gate.codes_all
+    assert torch.equal(owner.gate.codes_all, up_codes[:1])
+    assert torch.equal(owner.up.codes_all, up_codes)

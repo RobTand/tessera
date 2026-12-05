@@ -801,14 +801,24 @@ def shared_tables(tables, experts: int) -> "tuple[torch.Tensor, ...]":
     kernel reads as one shared-memory table.  Any other row count is refused.
     """
     for index, table in enumerate(tables):
-        if table.dim() != 2 or int(table.shape[0]) not in (1, experts):
+        if table.dim() != 2 or int(table.shape[0]) not in (1, experts) or int(table.shape[1]) != TABLE_ENTRIES:
             raise GrammarError(f"routed table {index} is {list(table.shape)}; the stack of {experts} "
                                f"experts takes [1 or {experts}, {TABLE_ENTRIES}]")
     _, inverse = torch.unique(torch.cat([t.expand(experts, -1) for t in tables]), dim=0, return_inverse=True)
-    held = []
+    held, owned_storages = [], set()
     for table, (rows, owner) in zip(tables, routed_table_plan(inverse.view(len(tables), experts).tolist())):
-        held.append(held[owner] if owner < len(held) else
-                    table if rows == int(table.shape[0]) else table[:1].clone())
+        if owner < len(held):
+            held.append(held[owner])
+            continue
+        keep = table if rows == int(table.shape[0]) else table[:1].clone()
+        storage = keep.untyped_storage()
+        key = (keep.device, storage.data_ptr())
+        if storage.nbytes() != keep.nbytes or key in owned_storages:
+            keep = keep.clone()
+            storage = keep.untyped_storage()
+            key = (keep.device, storage.data_ptr())
+        owned_storages.add(key)
+        held.append(keep)
     return tuple(held)
 
 
