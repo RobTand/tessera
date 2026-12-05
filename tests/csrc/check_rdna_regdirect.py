@@ -7,6 +7,11 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from _rdna_sum_routes_isa import sum_routes_failures
+
 
 def num_vgpr(text, name):
     """VGPR count of kernel `name`; ROCm 7.2.4 emits the directive as `.set .L<name>.num_vgpr`."""
@@ -75,6 +80,8 @@ def main():
                 body = text[text.rindex(name + ":", 0, match.start()):match.start()]
                 if width == 4 and not re.search(r"(?:global|flat)_store_(?:b64|dwordx2)\b", body):
                     raise ValueError(f"{name} lacks a four-column BF16 store")
+        if failures := sum_routes_failures(text, args.arch):
+            raise ValueError("\n".join(failures))
         if not probe:
             raise ValueError(f"missing rdna_wmma_atom hardware probe with {opcode}")
         if reducers != {(p, width) for p in (1, 2) for width in (1, 4)}:

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rdna_wmma.cuh"
+#include <type_traits>
 
 namespace tessera::rdna {
 
@@ -24,6 +25,21 @@ TESSERA_RDNA_HD constexpr unsigned reducer_grid_x(int rows, int64_t routes, int 
 TESSERA_RDNA_HD constexpr unsigned sum_routes_grid_x(int64_t count) {
     if (count <= 0) return 0u;
     return clamp_grid_x((count - 1) / launch_threads + 1, launch_threads);
+}
+
+// Widest aligned vector for the token sum: 8 BF16 lanes (16 B) or 4 (8 B), else scalar.
+TESSERA_RDNA_HD constexpr int sum_routes_vec_width(int width, uintptr_t routed, uintptr_t shared, uintptr_t out) {
+    uintptr_t any = routed | shared | out;
+    return (width % 8 == 0 && any % 16 == 0) ? 8 : (width % 4 == 0 && any % 8 == 0) ? 4 : 1;
+}
+
+// One block covers launch_threads * V columns of one token.
+TESSERA_RDNA_HD constexpr unsigned sum_routes_chunks(int width, int vec_width) {
+    return width > 0 ? (unsigned(width / vec_width) + launch_threads - 1) / launch_threads : 0u;
+}
+
+TESSERA_RDNA_HD constexpr unsigned sum_routes_blocks(int tokens, int width, int vec_width) {
+    return sum_routes_grid_x(int64_t(tokens) * sum_routes_chunks(width, vec_width) * launch_threads);
 }
 
 // Each RDNA WGP pairs two 64 KiB CU LDS slices (128 KiB total).
@@ -581,6 +597,58 @@ inline hipError_t route_pack(RoutePack p, hipStream_t stream) {
     hipLaunchKernelGGL(route_pack_kernel, dim3(1), dim3(32 * waves), size_t(waves) * p.bins * sizeof(int32_t),
                        stream, p);
     return hipGetLastError();
+}
+
+__device__ __forceinline__ uint16_t add_shared(float acc, uint16_t shared) {
+    return round_bf16(__fadd_rn(widen(shared), widen(round_bf16(acc))));
+}
+
+__device__ __forceinline__ uint16_t finish_sum(float acc, const uint16_t* shared, int64_t at) {
+    return shared ? add_shared(acc, shared[at]) : round_bf16(acc);
+}
+
+// out[t] = round(round(sum_j routed[t, j]) + shared[t]) with V adjacent columns per lane. A block
+// owns launch_threads * V columns of one token, so the token index is uniform and costs no division
+// per element. The caller picks V from sum_routes_vec_width, which guarantees alignment.
+template<int V>
+__global__ void sum_routes_kernel(const uint16_t* routed, const uint16_t* shared, uint16_t* out,
+                                  int tokens, int top_k, int width, unsigned chunks) {
+#if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
+    for (uint64_t block = blockIdx.x; block < uint64_t(tokens) * chunks; block += gridDim.x) {
+        int64_t t = block / chunks, col = ((block % chunks) * blockDim.x + threadIdx.x) * V;
+        if (col >= width) continue;
+        Vec<float, V> acc{};
+        for (int j = 0; j < top_k; ++j) {
+            Vec<uint16_t, V> route;
+            __builtin_memcpy(&route, __builtin_assume_aligned(routed + (t * top_k + j) * width + col, sizeof(route)),
+                             sizeof(route));
+            #pragma unroll
+            for (int k = 0; k < V; ++k) acc[k] = __fadd_rn(acc[k], widen(route[k]));
+        }
+        int64_t at = t * width + col;
+        Vec<uint16_t, V> result, add{};
+        if (shared) __builtin_memcpy(&add, __builtin_assume_aligned(shared + at, sizeof(add)), sizeof(add));
+        #pragma unroll
+        for (int k = 0; k < V; ++k) result[k] = shared ? add_shared(acc[k], add[k]) : round_bf16(acc[k]);
+        __builtin_memcpy(__builtin_assume_aligned(out + at, sizeof(result)), &result, sizeof(result));
+    }
+#endif
+}
+
+inline hipError_t sum_routes(const uint16_t* routed, const uint16_t* shared, uint16_t* out, int tokens,
+                             int top_k, int width, hipStream_t stream) {
+    if (tokens <= 0 || width <= 0) return hipSuccess;
+    auto launch = [&](auto tag) {
+        constexpr int V = decltype(tag)::value;
+        hipLaunchKernelGGL(sum_routes_kernel<V>, dim3(sum_routes_blocks(tokens, width, V)), dim3(launch_threads),
+                           0, stream, routed, shared, out, tokens, top_k, width, sum_routes_chunks(width, V));
+        return hipGetLastError();
+    };
+    switch (sum_routes_vec_width(width, uintptr_t(routed), uintptr_t(shared), uintptr_t(out))) {
+        case 8: return launch(std::integral_constant<int, 8>{});
+        case 4: return launch(std::integral_constant<int, 4>{});
+        default: return launch(std::integral_constant<int, 1>{});
+    }
 }
 #endif
 
