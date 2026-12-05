@@ -701,7 +701,7 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
     rank_refusals = {rank: {} for rank in range(world)}
     rank_identity = {}
     phase_records, phase_owners, problems = {}, {}, []
-    invalid_structure = False
+    invalid_credit = False
     for phase, observations in observations_by_phase.items():
         phase_records[phase], phase_owners[phase] = {}, {}
         if (not isinstance(observations, list) or len(observations) != world
@@ -711,10 +711,12 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                        or type(row["identity"].get("world_size")) is not int
                        for row in observations)):
             problems.append(f"draft {phase}: incomplete, duplicate or invalid rank identities")
+            invalid_credit = True
             continue
         ranks = [row["identity"]["rank"] for row in observations]
         if sorted(ranks) != list(range(world)):
             problems.append(f"draft {phase}: incomplete or duplicate rank identities {ranks!r}")
+            invalid_credit = True
             continue
         by_rank = {row["identity"]["rank"]: row for row in observations}
         for rank in range(world):
@@ -723,12 +725,15 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
             identity = row["identity"]
             if identity["world_size"] != world:
                 problems.append(f"{tag}: world size differs from target TP{world}")
+                invalid_credit = True
             if rank in rank_identity and identity != rank_identity[rank]:
                 problems.append(f"{tag}: worker identity changed between draft phases")
+                invalid_credit = True
             rank_identity[rank] = identity
             for field in ("node", "device", "platform_token", "runtime_image"):
                 if identity.get(field) != target_identities[rank].get(field):
                     problems.append(f"{tag}: {field} differs from the target worker")
+                    invalid_credit = True
             if row.get("name_mapping") != source_to_module:
                 problems.append(f"{tag}: source-to-module mapping differs across ranks")
             refusals = row.get("lane_refusals")
@@ -761,7 +766,7 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                 if problem := projection_structure_problem(
                         structures[source_module], kind, exact_name=name == source_module):
                     problems.append(f"{tag}: {name} {problem}")
-                    invalid_structure = True
+                    invalid_credit = True
                     del owner[name]
                     continue
                 phase_owners[phase][qualified] = source_module
@@ -787,7 +792,7 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
             if missing:
                 problems.append(f"{tag}: {len(missing)} MTP declarations report no fresh route")
     return (phase_records, phase_owners, rank_records, rank_identity, problems, rank_refusals,
-            invalid_structure)
+            invalid_credit)
 
 
 def required_draft_native_decoders(families_by_module, *, native_decoder,
@@ -1430,6 +1435,19 @@ def identity_topology_problems(identities, *, require_world_size=False, ordered=
     return []
 
 
+def reply_count_problems(world_size, phases_by_rank, refusals_by_rank):
+    """Require every phase and refusal reply list to match the observed world_size."""
+    problems = []
+    if len(refusals_by_rank) != world_size:
+        problems.append(
+            f"refusals_by_rank has {len(refusals_by_rank)} entries for {world_size} worker(s)")
+    for phase, per_rank in phases_by_rank.items():
+        if len(per_rank) != world_size:
+            problems.append(
+                f"{phase}: observed {len(per_rank)} rank record map(s) for {world_size} worker(s)")
+    return problems
+
+
 def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank, declared,
                                  declared_rungs, phase_plan, mode, platform, runtime_image,
                                  execution_mode, compiled, compilation_config=None,
@@ -1464,16 +1482,10 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         draft_by_phase, draft_phase_sources, draft_expected_m, observer_problems = (
             draft_observations_by_phase(draft["arms"], plan=phase_plan))
         problems.extend(observer_problems)
-    topology_problems = identity_topology_problems(identities, require_world_size=False, ordered=True)
+    topology_problems = identity_topology_problems(identities, require_world_size=True, ordered=True)
     world_size = len(identities) if isinstance(identities, (list, tuple)) else 0
     if world_size > 0:
-        if len(refusals_by_rank) != world_size:
-            topology_problems.append(
-                f"refusals_by_rank has {len(refusals_by_rank)} entries for {world_size} worker(s)")
-        for phase, per_rank in phases_by_rank.items():
-            if len(per_rank) != world_size:
-                topology_problems.append(
-                    f"{phase}: observed {len(per_rank)} rank record map(s) for {world_size} worker(s)")
+        topology_problems.extend(reply_count_problems(world_size, phases_by_rank, refusals_by_rank))
     invalid_topology = bool(topology_problems)
     problems.extend(topology_problems)
     rank_count = (min([world_size, len(refusals_by_rank), *(len(p) for p in phases_by_rank.values())])
@@ -1664,7 +1676,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
             if draft.get("contracts") else None
         )
         (draft_phase_records, draft_phase_owners, draft_rank_records,
-         draft_rank_identity, draft_problems, draft_rank_refusals, draft_invalid_structure) = (
+         draft_rank_identity, draft_problems, draft_rank_refusals, draft_invalid_credit) = (
             validate_draft_route_records(
                 draft_by_phase, source_to_module=source_to_module,
                 draft_declared=draft_declared, draft_structures=draft["structures"],
@@ -1677,13 +1689,13 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 declared_contracts=draft_module_contracts))
         problems.extend(draft_problems)
         draft_agreement, draft_agreement_problems = all_structure_agreement(
-            draft_phase_records, cells=() if invalid_topology else cells,
+            draft_phase_records, cells=() if (invalid_topology or draft_invalid_credit) else cells,
             phase_regimes=phase_regimes, platform=platform,
             declared_rungs=draft_module_rungs, record_owners=draft_phase_owners,
             families_by_route=families_by_route,
             runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
             world_size=agreement_world)
-        if draft_invalid_structure or invalid_topology:
+        if draft_invalid_credit or invalid_topology:
             draft_agreement["agrees"] = False
         problems.extend(f"draft: {message}" for message in draft_agreement_problems)
         required_draft_decoder = required_draft_native_decoders(
@@ -2202,6 +2214,9 @@ def main() -> int:
             f"--tensor-parallel-size {requested_world} was asked for and {world_size} worker(s) "
             "answered; pipeline, data and context parallel stay 1 here, so the world this census "
             "observed must be the world it requested")
+    reply_problems = reply_count_problems(world_size, phases_by_rank, refusals_by_rank)
+    if reply_problems:
+        raise SystemExit(reply_problems[0])
     # Ordered by rank, never by the order the executor happened to answer in.
     order = sorted(range(world_size), key=lambda i: int(identities[i]["rank"]))
     identities = [identities[i] for i in order]

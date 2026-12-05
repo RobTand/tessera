@@ -144,11 +144,11 @@ def _replay(receipt, *, compilation_config, shapes=None):
         phases_by_rank = {phase: [rank["records"][phase] for rank in ranks]
                           for phase in phases}
         refusals = [rank.get("lane_refusals", {}) for rank in ranks]
-        identities = [{"rank": rank.get("rank", i)} for i, rank in enumerate(ranks)]
+        identities = [{"rank": rank.get("rank", i), "world_size": world} for i, rank in enumerate(ranks)]
     else:
         phases_by_rank = {phase: [receipt["records"][phase]] for phase in phases}
         refusals = [receipt.get("lane_refusals", {})]
-        identities = [{"rank": 0}]
+        identities = [{"rank": 0, "world_size": 1}]
     if shapes is not None:
         phases_by_rank = {
             phase: [{name: {**record, "shape": shapes[phase]}

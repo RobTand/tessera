@@ -237,12 +237,13 @@ def test_tp2_serving_does_not_credit_tp1_only_gfx1201_cells(contract):
 
 
 @pytest.mark.parametrize("identities", [
+    [{"rank": 0}],
     [{"rank": 0, "world_size": 2}],
     [{"rank": 0, "world_size": 0}],
     [{"rank": 0, "world_size": True}],
     [{"rank": 0, "world_size": "2"}],
     [{"rank": 1, "world_size": 1}],
-], ids=["partial_tp2", "world_zero", "world_bool", "world_str", "wrong_rank"])
+], ids=["missing_world_size", "partial_tp2", "world_zero", "world_bool", "world_str", "wrong_rank"])
 def test_partial_or_malformed_worker_identities_earn_no_cell_credit(contract, identities):
     """Incomplete or invalid worker identities must fail the census and grant no cell credit."""
     from tessera.serving.dispatch_spec import launch_pairs
@@ -279,3 +280,12 @@ def test_partial_or_malformed_worker_identities_earn_no_cell_credit(contract, id
     for phase in CENSUS_PHASE_REGIMES:
         row = checked["cell_launch_agreement"]["structures"]["dense"]["phases"][phase]
         assert row["covered_by_cell"] == 0 and row["cells"] == {}
+
+
+def test_extra_rank_replies_are_refused_before_reordering():
+    """Live CLI and replay must refuse mismatched phase/refusal reply counts before reordering."""
+    problems = TOOL.reply_count_problems(1, {"prefill": [{}, {}], "decode": [{}]}, [{}])
+    assert any("prefill" in p and "2" in p and "1" in p for p in problems), problems
+    refusal_problems = TOOL.reply_count_problems(1, {"prefill": [{}], "decode": [{}]}, [{}, {}])
+    assert any("refusals" in p and "2" in p and "1" in p for p in refusal_problems), refusal_problems
+    assert TOOL.reply_count_problems(1, {"prefill": [{}], "decode": [{}]}, [{}]) == []
