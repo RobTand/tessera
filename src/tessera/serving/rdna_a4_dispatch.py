@@ -179,7 +179,22 @@ class PreparedRdnaA4DenseModule:
         input_global: float,
     ):
         self.__role_names = tuple(str(name) for name in role_names)
-        self.__stacks = tuple(stacks)
+        if len(stacks) == 1:
+            from ..rdna_fragment_wire_a4 import A4Fragment
+            s = stacks[0]
+            if isinstance(s, A4Fragment):
+                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime.
+                with torch.inference_mode(False), torch.no_grad():
+                    owned = A4Fragment(
+                        s.words, s.seeds, s.kperm.clone(), s.rate_offsets.clone(),
+                        s.expert_offsets.clone(), s.tables, s.scale_plane, s.scale_lut,
+                        s.weight_global, s.rows, s.window_bits,
+                    )
+                self.__stacks = (owned,)
+            else:
+                self.__stacks = tuple(stacks)
+        else:
+            self.__stacks = tuple(stacks)
         self.__role_rows = tuple(int(r) for r in role_rows)
         self.__window_bits = tuple(int(w) for w in window_bits)
         self.__rows = sum(self.__role_rows)

@@ -525,6 +525,7 @@ struct GatherArgs {
     const void* ids;  // int32 or int64 [tokens]
     uint16_t* out;    // BF16 [tokens, 16 * slots]
     int64_t tokens;
+    int64_t words_numel;
     int slots, rows;
     bool ids64;
 };
@@ -1025,7 +1026,7 @@ inline void def_route_pack(pybind11::module_& m) {
 
 // Refuse every ID, output and plane that the gather kernel cannot read or write by raw pointer.
 inline GatherArgs gather_args(const at::Tensor& ids, const at::Tensor& out, int64_t rows, int64_t groups,
-                              std::initializer_list<at::Tensor> planes) {
+                              int64_t words_numel, std::initializer_list<at::Tensor> planes) {
     TORCH_CHECK(ids.is_cuda() && ids.dim() == 1 && ids.is_contiguous() && !ids.is_neg() &&
                 (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong),
                 "RDNA gather ids must be contiguous int32 or int64 [tokens] on a ROCm device, not a lazy negative view");
@@ -1049,17 +1050,19 @@ inline GatherArgs gather_args(const at::Tensor& ids, const at::Tensor& out, int6
         disjoint(t);
     }
     return {ids.const_data_ptr(), reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>()), ids.size(0),
-            int(groups), int(rows), ids.scalar_type() == at::kLong};
+            words_numel, int(groups), int(rows), ids.scalar_type() == at::kLong};
 }
 
 // Validate the contents of expert_offsets, rate_offsets and kperm (and optional 16-byte alignment of
-// words + expert_offsets[0]) once per live tensor version so hot decode and HIP graphs incur zero
-// device-to-host copies while every exposed native binding refuses malformed index planes.
+// words + expert_offsets[0]). Only exclusive, non-inference, version-tracked index planes are cached
+// (for the live owner's full lifetime, with no FIFO eviction); aliased or inference index planes are
+// always validated directly without calling version_counter().
 inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kperm, const at::Tensor& rate_offsets,
                                  const at::Tensor& expert_offsets, int64_t tiles, int64_t groups,
                                  int64_t words_per_slot_rate, bool require_16b_words, hipStream_t stream) {
     struct Entry {
         c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl> words, kperm, rate_offsets, expert_offsets;
+        const c10::StorageImpl *kperm_storage, *rate_storage, *expert_storage;
         uint32_t kperm_ver, rate_ver, expert_ver;
         const void *words_ptr, *kperm_ptr, *rate_ptr, *expert_ptr;
         int64_t words_numel, tiles, groups, words_per_slot_rate;
@@ -1068,20 +1071,33 @@ inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kper
     static std::mutex mu;
     static std::deque<Entry> cache;
 
+    auto exclusive_tracked = [](const at::Tensor& t) {
+        return !t.is_inference() &&
+               t.storage_offset() == 0 &&
+               t.storage().nbytes() == t.nbytes() &&
+               t.storage().unique();
+    };
+    const bool cacheable = exclusive_tracked(kperm) && exclusive_tracked(rate_offsets) &&
+                           exclusive_tracked(expert_offsets);
     auto* const w_impl = words.unsafeGetTensorImpl();
     auto* const k_impl = kperm.unsafeGetTensorImpl();
     auto* const r_impl = rate_offsets.unsafeGetTensorImpl();
     auto* const e_impl = expert_offsets.unsafeGetTensorImpl();
-    const uint32_t k_ver = k_impl->version_counter().current_version();
-    const uint32_t r_ver = r_impl->version_counter().current_version();
-    const uint32_t e_ver = e_impl->version_counter().current_version();
     const void* const w_ptr = words.const_data_ptr();
     const void* const k_ptr = kperm.const_data_ptr();
     const void* const r_ptr = rate_offsets.const_data_ptr();
     const void* const e_ptr = expert_offsets.const_data_ptr();
     const int64_t w_numel = words.numel();
+    uint32_t k_ver = 0, r_ver = 0, e_ver = 0;
+    const c10::StorageImpl *k_st = nullptr, *r_st = nullptr, *e_st = nullptr;
 
-    {
+    if (cacheable) {
+        k_ver = k_impl->version_counter().current_version();
+        r_ver = r_impl->version_counter().current_version();
+        e_ver = e_impl->version_counter().current_version();
+        k_st = kperm.storage().unsafeGetStorageImpl();
+        r_st = rate_offsets.storage().unsafeGetStorageImpl();
+        e_st = expert_offsets.storage().unsafeGetStorageImpl();
         std::lock_guard<std::mutex> lock(mu);
         for (auto it = cache.begin(); it != cache.end();) {
             auto wl = it->words.lock(), kl = it->kperm.lock(), rl = it->rate_offsets.lock(), el = it->expert_offsets.lock();
@@ -1090,6 +1106,7 @@ inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kper
                 continue;
             }
             if (wl.get() == w_impl && kl.get() == k_impl && rl.get() == r_impl && el.get() == e_impl &&
+                it->kperm_storage == k_st && it->rate_storage == r_st && it->expert_storage == e_st &&
                 it->kperm_ver == k_ver && it->rate_ver == r_ver && it->expert_ver == e_ver &&
                 it->words_ptr == w_ptr && it->kperm_ptr == k_ptr && it->rate_ptr == r_ptr && it->expert_ptr == e_ptr &&
                 it->words_numel == w_numel && it->tiles == tiles && it->groups == groups &&
@@ -1141,16 +1158,24 @@ inline void gather_check_indices(const at::Tensor& words, const at::Tensor& kper
         seen[size_t(orig)] = 1;
     }
 
-    std::lock_guard<std::mutex> lock(mu);
-    if (cache.size() >= 64) cache.pop_front();
-    cache.push_back(Entry{
-        c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(words.getIntrusivePtr()),
-        c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(kperm.getIntrusivePtr()),
-        c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(rate_offsets.getIntrusivePtr()),
-        c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(expert_offsets.getIntrusivePtr()),
-        k_ver, r_ver, e_ver, w_ptr, k_ptr, r_ptr, e_ptr, w_numel, tiles, groups, words_per_slot_rate,
-        require_16b_words,
-    });
+    if (cacheable) {
+        std::lock_guard<std::mutex> lock(mu);
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (it->words.expired() || it->kperm.expired() || it->rate_offsets.expired() || it->expert_offsets.expired()) {
+                it = cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        cache.push_back(Entry{
+            c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(words.getIntrusivePtr()),
+            c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(kperm.getIntrusivePtr()),
+            c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(rate_offsets.getIntrusivePtr()),
+            c10::weak_intrusive_ptr<c10::TensorImpl, c10::UndefinedTensorImpl>(expert_offsets.getIntrusivePtr()),
+            k_st, r_st, e_st, k_ver, r_ver, e_ver, w_ptr, k_ptr, r_ptr, e_ptr, w_numel, tiles, groups,
+            words_per_slot_rate, require_16b_words,
+        });
+    }
 }
 
 // Fill a BF16 or E4M3 Params with the planes of a one-expert, one-projection window stack:
@@ -1163,8 +1188,8 @@ inline void gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor
     const auto& seeds = wire[1];
     const int64_t groups = seeds.size(3);
     const int64_t tiles = rows > 0 ? (int64_t(rows) + 63) / 64 : 0;
-    TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 &&
-                wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt &&
+    TORCH_CHECK(rows > 0 && groups > 0 && groups <= INT32_MAX / 16 && window >= 10 && window <= 14 &&
+                wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt && wire[0].numel() >= tiles * groups * 32 &&
                 seeds.sizes() == at::IntArrayRef({1, tiles, 1, groups, 4, 16}) &&
                 seeds.scalar_type() == at::kShort &&
                 reinterpret_cast<uintptr_t>(seeds.const_data_ptr()) % 16 == 0 &&
@@ -1175,7 +1200,7 @@ inline void gather_window(Params& p, GatherArgs& g, const std::vector<at::Tensor
                 scales.sizes() == at::IntArrayRef({1, 1, rows}) && scales.scalar_type() == at::kFloat,
                 "RDNA gather needs a one-expert, one-projection stack with 16-byte aligned seeds, one ", table,
                 " table and FP32 [1, 1, rows] scales");
-    g = gather_args(ids, out, rows, groups, {wire[0], seeds, wire[2], wire[3], wire[4], wire[5], scales});
+    g = gather_args(ids, out, rows, groups, wire[0].numel(), {wire[0], seeds, wire[2], wire[3], wire[4], wire[5], scales});
     gather_check_indices(wire[0], wire[2], wire[3], wire[4], tiles, groups, 32, false, stream);
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = seeds.mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();

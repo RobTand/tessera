@@ -224,11 +224,21 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
     gather_rows(g, [&](int row, int slot, uint16_t* out, int lane) {
         const int* prefix = p.rate_offsets;
-        const int original = p.kperm[slot], r = prefix[slot + 1] - prefix[slot];
-        if (lane >= 4 || unsigned(original) >= unsigned(p.groups) || r < 1 || r > 8) return;
+        const int original = p.kperm[slot];
+        const int64_t eo0 = p.expert_offsets[0], eo1 = p.expert_offsets[1];
+        const int64_t tiles = (int64_t(p.rows) + 63) >> 6;
+        const int64_t total_rate = prefix[p.groups];
+        const int64_t p0 = prefix[slot], p1 = prefix[slot + 1];
+        const int r = int(p1 - p0);
+        if (lane >= 4 || eo0 < 0 || eo0 > eo1 || eo1 > g.words_numel ||
+            ((reinterpret_cast<uintptr_t>(p.words) + size_t(eo0) * sizeof(int32_t)) & 15) != 0 ||
+            prefix[0] != 0 || p0 < 0 || p1 < p0 || p1 > total_rate || r < 1 || r > 8 ||
+            total_rate <= 0 || total_rate > int64_t(p.groups) * 8 ||
+            tiles * total_rate * 16 > eo1 - eo0 ||
+            unsigned(original) >= unsigned(p.groups)) return;
         const int pair = (row & 63) >> 1, odd = row & 1;
-        const auto* first = reinterpret_cast<const uint32_t*>(p.words) + p.expert_offsets[0]
-                            + (int64_t(row >> 6) * prefix[p.groups] + prefix[slot]) * 16;
+        const auto* first = reinterpret_cast<const uint32_t*>(p.words) + eo0
+                            + (int64_t(row >> 6) * total_rate + p0) * 16;
         const ReadPosition pos = run_position<L>(r, pair, lane);
         const int64_t at = gather_tile_slot(row, p.groups, slot);
         Quad words = load_words<false>(first + pos.word), before{};
@@ -964,8 +974,8 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
     const c10::DeviceGuard guard(out.device());
     TORCH_CHECK(wire.size() == 9 && wire[1].dim() == 5, "invalid W4A4 weights");
     const int64_t groups = wire[1].size(3), tiles = rows > 0 ? (int64_t(rows) + 63) / 64 : 0;
-    TORCH_CHECK(rows > 0 && rows % 2 == 0 && window >= 10 && window <= 14 &&
-                wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt &&
+    TORCH_CHECK(rows > 0 && rows % 2 == 0 && groups > 0 && groups <= INT32_MAX / 16 && window >= 10 && window <= 14 &&
+                wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt && wire[0].numel() >= tiles * groups * 16 &&
                 wire[1].sizes() == at::IntArrayRef({1, tiles, 1, groups, 16}) && wire[1].scalar_type() == at::kShort &&
                 wire[2].sizes() == at::IntArrayRef({1, groups}) && wire[2].scalar_type() == at::kInt &&
                 wire[3].sizes() == at::IntArrayRef({1, groups + 1}) && wire[3].scalar_type() == at::kInt &&
@@ -975,8 +985,9 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
                 wire[7].sizes() == at::IntArrayRef({1, 1, 16}) && wire[7].scalar_type() == at::kByte &&
                 wire[8].sizes() == at::IntArrayRef({1, 1}) && wire[8].scalar_type() == at::kFloat,
                 "W4A4 gather needs a one-expert, one-projection stack with one table and even rows");
-    auto g = tessera::rdna::gather_args(ids, out, rows, groups, {wire[0], wire[1], wire[2], wire[3], wire[4],
-                                                                 wire[5], wire[6], wire[7], wire[8]});
+    auto g = tessera::rdna::gather_args(ids, out, rows, groups, wire[0].numel(),
+                                        {wire[0], wire[1], wire[2], wire[3], wire[4],
+                                         wire[5], wire[6], wire[7], wire[8]});
     const auto stream = c10::hip::getCurrentHIPStream();
     tessera::rdna::gather_check_indices(wire[0], wire[2], wire[3], wire[4], tiles, groups, 16, true, stream);
     Params p{};

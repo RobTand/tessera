@@ -1711,20 +1711,25 @@ def test_rdna_dense_module_gathers_from_the_planes_apply_reads(monkeypatch, fami
 
 @pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
 def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
+    import io
     from torch._subclasses.fake_tensor import FakeTensorMode
 
-    stack, _, _ = _gather_case(family)
+    stack, want, _ = _gather_case(family)
     planes = list(stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables, stack.scales))
     target = {"value": "bf16", "e4m3": "e4m3", "e2m1": "e2m1"}[family]
     fn = getattr(torch.ops.tessera, f"rdna_regdirect_gather_{target}")
     empty_ids = torch.empty((0,), dtype=torch.int64)
     valid_ids = torch.tensor([0], dtype=torch.int64)
 
-    # Empty eager calls must still reject bad metadata and malformed index planes.
+    # Empty eager calls must still reject bad metadata, undersized words, and malformed index planes.
     bad_words = list(planes)
     bad_words[0] = planes[0].float()
     with pytest.raises(ValueError):
         fn(empty_ids, *bad_words, 130, 12)
+    short_words = list(planes)
+    short_words[0] = torch.empty((0,), dtype=torch.int32)
+    with pytest.raises(ValueError):
+        fn(empty_ids, *short_words, 130, 12)
     with pytest.raises(ValueError):
         fn(empty_ids, *planes, 0, 12)
     with pytest.raises(ValueError):
@@ -1745,7 +1750,30 @@ def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
             with pytest.raises(ValueError):
                 fn(ids, *bad, 130, 12)
 
-    # FakeTensorMode must enforce the exact same metadata checks as eager.
+    # Independent storage-alias mutation (without bumping version counter) must be caught on CPU.
+    alias_planes = [t.clone() for t in planes]
+    assert _same_bits(fn(valid_ids, *alias_planes, 130, 12), want[valid_ids])
+    eo_alias = torch.empty(0, dtype=torch.int64).set_(alias_planes[4].untyped_storage())
+    eo_alias[1] = alias_planes[0].numel() + 64
+    with pytest.raises(ValueError, match="expert_offsets"):
+        fn(valid_ids, *alias_planes, 130, 12)
+
+    # Owners built and gathered under torch.inference_mode() must work and stay torch.save-pickleable.
+    with torch.inference_mode():
+        inf_stack, inf_want, _ = _gather_case(family)
+        inf_owner = _gather_module(family, [inf_stack], 130)
+        assert _same_bits(inf_owner.gather(valid_ids), inf_want[valid_ids])
+    buf = io.BytesIO()
+    torch.save(dict(inf_owner.named_tensors()), buf)
+    assert buf.tell() > 0
+
+    # Owner isolates its private index planes from external mutations to the input stack.
+    iso_stack, iso_want, _ = _gather_case(family)
+    iso_owner = _gather_module(family, [iso_stack], 130)
+    (iso_stack.expert_offsets if family == "e2m1" else iso_stack.wire.expert_offsets)[1] = 999999
+    assert _same_bits(iso_owner.gather(valid_ids), iso_want[valid_ids])
+
+    # FakeTensorMode must enforce the exact same metadata checks (including minimum words length) as eager.
     with FakeTensorMode() as mode:
         fake = [mode.from_tensor(t) for t in planes]
         f_ids = mode.from_tensor(torch.zeros((2, 3), dtype=torch.int64))
@@ -1757,6 +1785,10 @@ def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
         bad_fake[0] = fake[0].float()
         with pytest.raises(ValueError):
             fn(f_ids, *bad_fake, 130, 12)
+        short_fake = list(fake)
+        short_fake[0] = mode.from_tensor(torch.empty((0,), dtype=torch.int32))
+        with pytest.raises(ValueError):
+            fn(f_ids, *short_fake, 130, 12)
         if family == "e2m1":
             with pytest.raises(ValueError):
                 fn(f_ids, *fake, 129, 12)
@@ -1865,3 +1897,41 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
         expect = want[fresh.clamp(0, rows - 1)].clone()
         expect[:2] = 0
         assert _same_bits(captured, expect)
+    if rows == 130:
+        # Inference-mode owner construction + gather + graph capture, alias resistance, and >64 live owners.
+        with torch.inference_mode():
+            inf_stack, inf_want, _ = _gather_case(family, rows, device)
+            inf_mod = _gather_module(family, [inf_stack], rows, device=device)
+            inf_ids = torch.tensor([0, -1, rows - 1, rows], dtype=torch.int64, device=device)
+            inf_expect = inf_want[[0, 0, rows - 1, 0]].clone()
+            inf_expect[1] = 0
+            inf_expect[3] = 0
+            assert _same_bits(inf_mod.gather(inf_ids), inf_expect)
+            # Warm 65 additional live owners so FIFO eviction would evict inf_mod if a cap existed.
+            extras = [_gather_module(family, [inf_stack], rows, device=device) for _ in range(65)]
+            for extra in extras:
+                extra.gather(inf_ids[:1])
+            torch.cuda.synchronize()
+            g2 = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g2):
+                inf_captured = inf_mod.gather(inf_ids)
+            g2.replay()
+            torch.cuda.synchronize()
+            assert _same_bits(inf_captured, inf_expect)
+        # Direct native binding must catch independent storage-alias mutation without hitting a stale cache.
+        flat = torch.tensor([0, rows - 1], device=device)
+        out = torch.empty((2, 128), device=device, dtype=torch.bfloat16)
+        raw_planes = [t.clone() for t in (stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables))]
+        eo_alias = torch.empty(0, dtype=torch.int64, device=device).set_(raw_planes[4].untyped_storage())
+        if family == "e2m1":
+            ext = rdna_regdirect_a4._extension(flat)
+            ext.gather(raw_planes, flat, out, rows, 12)
+            eo_alias[1] = raw_planes[0].numel() + 16
+            with pytest.raises(RuntimeError, match="expert_offsets"):
+                ext.gather(raw_planes, flat, out, rows, 12)
+        else:
+            ext = (rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(flat)
+            ext.gather(raw_planes, stack.scales, flat, out, rows, 12)
+            eo_alias[1] = raw_planes[0].numel() + 32
+            with pytest.raises(RuntimeError, match="expert_offsets"):
+                ext.gather(raw_planes, stack.scales, flat, out, rows, 12)

@@ -1,6 +1,4 @@
 """Shared metadata validation and row gather for RDNA register-direct vocabularies."""
-import weakref
-
 import torch
 
 _INT32_MAX = (1 << 31) - 1
@@ -47,6 +45,9 @@ def validate_window_gather_metadata(
         ("scales", scales, (1, 1, rows), torch.float32, True),
     ):
         _check_plane(tensor, shape, dtype, device, name, allow_neg=allow_neg)
+    min_words = 32 * tiles * groups
+    if words.numel() < min_words:
+        raise ValueError(f"RDNA gather words requires at least {min_words} int32 entries, got {words.numel()}")
     return tiles, groups
 
 
@@ -74,19 +75,14 @@ def validate_a4_gather_metadata(
         ("weight_global", weight_global, (1, 1), torch.float32, True),
     ):
         _check_plane(tensor, shape, dtype, device, name, allow_neg=allow_neg)
+    min_words = 16 * tiles * groups
+    if words.numel() < min_words:
+        raise ValueError(f"RDNA W4A4 gather words requires at least {min_words} int32 entries, got {words.numel()}")
     return tiles, groups
 
 
 def validate_gather_indices(words, kperm, rate_offsets, expert_offsets, tiles, groups, *, words_per_slot_rate):
-    """Validate expert_offsets, rate_offsets, and kperm contents once per tensor version."""
-    key = (
-        tiles, groups, words_per_slot_rate, words.numel(), words.data_ptr(),
-        kperm._version, rate_offsets._version, expert_offsets._version,
-    )
-    cached = getattr(expert_offsets, "_tessera_gather_checked", None)
-    if (cached is not None and cached[0]() is words and cached[1]() is kperm
-            and cached[2]() is rate_offsets and cached[3] == key):
-        return
+    """Validate CPU expert_offsets, rate_offsets, and kperm directly (inference_mode & pickle safe)."""
     eo = expert_offsets.tolist()
     if len(eo) != 2 or eo[0] < 0 or eo[0] > eo[1] or eo[1] > words.numel():
         raise ValueError("RDNA gather expert_offsets must define a valid interval inside words")
@@ -101,12 +97,6 @@ def validate_gather_indices(words, kperm, rate_offsets, expert_offsets, tiles, g
     kp = kperm[0].tolist()
     if sorted(kp) != list(range(groups)):
         raise ValueError("RDNA gather kperm must be a permutation of 0..groups-1")
-    try:
-        expert_offsets._tessera_gather_checked = (
-            weakref.ref(words), weakref.ref(kperm), weakref.ref(rate_offsets), key,
-        )
-    except (AttributeError, TypeError):
-        pass
 
 
 def gather_rows(ids, rows, cols, native, reference):

@@ -333,7 +333,22 @@ class PreparedRdnaWindowDenseModule:
         two_term: bool = False,
     ):
         self.__role_names = tuple(str(name) for name in role_names)
-        self.__stacks = tuple(stacks)
+        if len(stacks) == 1:
+            from ..rdna_fragment_wire import RDNAFragmentWire
+            s = stacks[0]
+            w = getattr(s, "wire", None)
+            if isinstance(w, RDNAFragmentWire):
+                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime.
+                with torch.inference_mode(False), torch.no_grad():
+                    wire = RDNAFragmentWire(
+                        w.words, w.seeds, w.kperm.clone(), w.rate_offsets.clone(),
+                        w.expert_offsets.clone(), w.rows, w.window_bits,
+                    )
+                self.__stacks = (type(s)(wire, s.tables, s.scales),)
+            else:
+                self.__stacks = tuple(stacks)
+        else:
+            self.__stacks = tuple(stacks)
         self.__role_rows = tuple(int(r) for r in role_rows)
         self.__window_bits = tuple(int(w) for w in window_bits)
         self.__rows = sum(self.__role_rows)

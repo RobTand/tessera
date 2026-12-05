@@ -644,13 +644,13 @@ static constexpr uint8_t palette[] = {0, 0xb8, 0x28, 0x32, 0xb0, 0x38, 0x3c, 0xb
 // Gather boundary and random rows, repeated rows and both out-of-range IDs through int32 and int64 IDs.
 // Each valid output is the exact E4M3FN value times its FP32 row scale, rounded once to BF16.
 template<class Id>
-static void gather_ids_check(Params a, const std::vector<float>& scales, const std::vector<uint8_t>& decoded,
-                             int N, int K, const std::vector<Id>& ids) {
+static void gather_ids_check(Params a, int64_t words_numel, const std::vector<float>& scales,
+                             const std::vector<uint8_t>& decoded, int N, int K, const std::vector<Id>& ids) {
     Buffer<float> ws(scales);
     Buffer<Id> id(ids);
     Buffer<uint16_t> out(std::vector<uint16_t>(ids.size() * K, 0xad));
     a.w_scale = ws.ptr;
-    GatherArgs g{id.ptr, out.ptr, int64_t(ids.size()), K / 16, N, sizeof(Id) == 8};
+    GatherArgs g{id.ptr, out.ptr, int64_t(ids.size()), words_numel, K / 16, N, sizeof(Id) == 8};
     check(gather_launch(gather_kernel_for(a.window), a, g, nullptr));
     check(hipDeviceSynchronize());
     std::vector<uint16_t> want(ids.size() * K, 0);
@@ -660,15 +660,15 @@ static void gather_ids_check(Params a, const std::vector<float>& scales, const s
     equal("GATHER", out.read(), want);
 }
 
-static void gather_rows_check(const Params& a, const std::vector<float>& scales, const std::vector<uint8_t>& decoded,
-                              int N, int K, std::mt19937& gen) {
+static void gather_rows_check(const Params& a, int64_t words_numel, const std::vector<float>& scales,
+                              const std::vector<uint8_t>& decoded, int N, int K, std::mt19937& gen) {
     std::vector<int64_t> ids{0, N - 1, -1, N, N - 1, 0, (N - 1) / 2, int64_t(1) << 40};
     // Cover every row % 64 position (all 4 waves and odd/even rows) inside a full tile.
     for (int r = 0; r < 64 && 64 + r < N; ++r) ids.push_back(64 + r);
     for (int i = 0; i < 61; ++i) ids.push_back(gen() % N);
-    gather_ids_check(a, scales, decoded, N, K, ids);
-    gather_ids_check(a, scales, decoded, N, K, std::vector<int32_t>(ids.begin(), ids.begin() + 7));
-    gather_ids_check(a, scales, decoded, N, K, std::vector<int32_t>{});
+    gather_ids_check(a, words_numel, scales, decoded, N, K, ids);
+    gather_ids_check(a, words_numel, scales, decoded, N, K, std::vector<int32_t>(ids.begin(), ids.begin() + 7));
+    gather_ids_check(a, words_numel, scales, decoded, N, K, std::vector<int32_t>{});
 }
 
 static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_only = false,
@@ -751,7 +751,7 @@ static void exercise(int L, int E, int P, int NT, int M, int a_mode, bool dump_o
     if (dump_only) {
         check(launch(a, P, NT, true, nullptr, shape, bytes_per_block));
         equal("DUMP", bytes.read(), decoded);
-        if (E == 1 && P == 1) gather_rows_check(a, scales, decoded, N, K, gen);
+        if (E == 1 && P == 1) gather_rows_check(a, int64_t(words.size()), scales, decoded, N, K, gen);
         return;
     }
 
