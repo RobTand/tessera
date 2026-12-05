@@ -3536,6 +3536,7 @@ def _main(resources):
             options["priced_inputs_sha256"] = priced_inputs.sha256
         options["native_libraries"] = {stack: spec["native_library"] for stack, spec in stack_plan.items()}
         options["plan"] = plan_snapshot.published() if plan_snapshot is not None else None
+        options["plan_schema"] = plan_snapshot.schema if plan_snapshot is not None else None
         options["plan_sha256"] = plan_snapshot.sha256 if plan_snapshot is not None else None
         # The authority file's digest also binds the canonical capture it
         # defines: the file is self-contained and ``producer_authority.load``

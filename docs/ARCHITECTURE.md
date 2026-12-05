@@ -9239,14 +9239,15 @@ exporter's consumed identities before
 an exclusive atomic marker publication; validation/publication failure is
 nonzero even when the exporter returned zero. Reused source digests retain
 the existing cache's explicit proof receipt, never an empty-seal completion.
-The plan's raw SHA-256 is over the same single `read_bytes` snapshot parsed
-as UTF-8, preserving CRLF and every original byte, and is reused from the
-PlanSnapshot that drove the
-encode, published in the manifest and part identity options, and checked at
-completion. Completion also checks the schema against `plan_schema` and the
-entries against the sealed plan by JSON type and value. Two plans with equal
-allocations and different bytes have different identities. Completion checks
-the raw digest, and assembly requires the parts to have the same identity.
+The exporter computes the raw plan SHA-256 from the same `read_bytes`
+snapshot it parses as UTF-8. It records the digest and schema declaration
+in the manifest and the part identity options. Part validation and assembly
+check those fields against the sealed values by JSON type and value. If an
+older part lacks a sealed schema, the manifest may omit it or declare the
+supported schema. Assembly requires agreement on the schema and shared
+identity across parts. Completion also checks the current digest, schema,
+and plan entries against the consumed values. Two plans with equal
+allocations and different bytes have different identities.
 
 The default unit-profile driver authenticates and records this receipt in its
 own process before source or CUDA access. Provisioning constrains environment
