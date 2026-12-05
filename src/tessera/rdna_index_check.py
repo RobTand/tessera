@@ -3,33 +3,31 @@ import weakref
 
 from .errors import GrammarError
 
-_CHECKED = {}
+_OWNED = {}
 
 
 def _evict(ref, key):
-    if _CHECKED.get(key, (None,))[0] is ref:
-        del _CHECKED[key]
+    if _OWNED.get(key, (None,))[0] is ref:
+        del _OWNED[key]
 
 
-def check_rdna_indices(wire, *, tiles, projections, groups, words_per_slot_rate):
+def check_rdna_indices(wire, *, tiles, projections, groups, words_per_slot_rate, own=False):
     """Refuse expert_offsets, rate_offsets and kperm values that index outside the planes.
 
-    The kernels use these values as raw offsets. The host reads them once per tensor version,
-    so a repeated forward or a graph capture reads nothing. An inference tensor has no version
-    counter, so its values are read on every call.
+    The kernels use these values as raw offsets, so the host reads caller planes on every call:
+    a write through ``tensor.data`` leaves the version counter unchanged. A serving owner passes
+    ``own=True`` for the copies it made and holds. The check reads them once and then trusts those
+    tensors at this geometry, so the owner's forwards and HIP graph captures read nothing.
     """
     planes = (wire.expert_offsets, wire.rate_offsets, wire.kperm)
     experts = planes[0].numel() - 1
     if (min(experts, groups) < 1 or planes[0].ndim != 1 or planes[1].shape != (experts, groups + 1)
             or planes[2].shape != (experts, groups)):
         raise GrammarError("index planes need expert_offsets [E+1], rate_offsets [E, groups+1] and kperm [E, groups]")
-    key = id(planes[0])
-    tracked = not any(t.is_inference() for t in planes)
-    if tracked:
-        state = (tiles, projections, groups, words_per_slot_rate, wire.words.numel(), *(t._version for t in planes))
-        entry = _CHECKED.get(key)
-        if entry and entry[3] == state and all(ref() is t for ref, t in zip(entry, planes)):
-            return
+    key, state = id(planes[0]), (tiles, projections, groups, words_per_slot_rate, wire.words.numel())
+    entry = _OWNED.get(key)
+    if entry and entry[3] == state and all(ref() is t for ref, t in zip(entry, planes)):
+        return
     ends, prefixes, permutations = (t.tolist() for t in planes)
     if ends[0] != 0 or ends[-1] != wire.words.numel():
         raise GrammarError("expert_offsets must cover the complete words plane")
@@ -41,6 +39,6 @@ def check_rdna_indices(wire, *, tiles, projections, groups, words_per_slot_rate)
             raise GrammarError("expert_offsets and rate_offsets disagree on the number of words")
         if sorted(perm) != list(range(groups)):
             raise GrammarError("kperm must contain every original K group once")
-    if tracked:
-        _CHECKED[key] = (weakref.ref(planes[0], lambda ref: _evict(ref, key)),
-                         *(weakref.ref(t) for t in planes[1:]), state)
+    if own:
+        _OWNED[key] = (weakref.ref(planes[0], lambda ref: _evict(ref, key)),
+                       *(weakref.ref(t) for t in planes[1:]), state)

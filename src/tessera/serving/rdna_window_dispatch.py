@@ -338,6 +338,24 @@ _rdna_routed_e4m3 = _window_routed_op(RDNA_ROUTED_FP8_PAIR[0], rdna_regdirect, p
 _rdna_routed_e4m3_t2 = _window_routed_op(RDNA_ROUTED_FP8_T2_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=True), modular_dtypes("e4m3", True))
 
 
+def _own(stack, family):
+    """Copy the index planes into tensors only this owner holds, and check the copies once."""
+    from dataclasses import replace
+    from ..rdna_fragment_wire import RDNAFragmentWire
+
+    w = getattr(stack, "wire", None)
+    if not isinstance(w, RDNAFragmentWire):
+        return stack
+    with torch.inference_mode(False), torch.no_grad():
+        owned = replace(stack, wire=replace(w, kperm=w.kperm.clone(), rate_offsets=w.rate_offsets.clone(),
+                                            expert_offsets=w.expert_offsets.clone()))
+    if family == "value":
+        rdna_regdirect_bf16._weight_shape(owned, own=True)
+    else:
+        rdna_regdirect._weights(owned.wire, owned.tables, own=True)
+    return owned
+
+
 class PreparedRdnaWindowDenseModule:
     """Resident W4A16 or W4A8 dense module packed into Wave32 RDNA fragment stacks."""
 
@@ -359,22 +377,7 @@ class PreparedRdnaWindowDenseModule:
         two_term: bool = False,
     ):
         self.__role_names = tuple(str(name) for name in role_names)
-        if len(stacks) == 1:
-            from ..rdna_fragment_wire import RDNAFragmentWire
-            s = stacks[0]
-            w = getattr(s, "wire", None)
-            if isinstance(w, RDNAFragmentWire):
-                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime.
-                with torch.inference_mode(False), torch.no_grad():
-                    wire = RDNAFragmentWire(
-                        w.words, w.seeds, w.kperm.clone(), w.rate_offsets.clone(),
-                        w.expert_offsets.clone(), w.rows, w.window_bits,
-                    )
-                self.__stacks = (type(s)(wire, s.tables, s.scales),)
-            else:
-                self.__stacks = tuple(stacks)
-        else:
-            self.__stacks = tuple(stacks)
+        self.__stacks = tuple(_own(s, family) for s in stacks)
         self.__role_rows = tuple(int(r) for r in role_rows)
         self.__window_bits = tuple(int(w) for w in window_bits)
         self.__rows = sum(self.__role_rows)
@@ -538,8 +541,8 @@ class ResidentRdnaWindowMoE(ResidentRdnaMoE):
         w2_window_bits: int,
         two_term: bool = False,
     ):
-        self.w13 = w13
-        self.w2 = w2
+        self.w13 = _own(w13, family)
+        self.w2 = _own(w2, family)
         self.family = str(family)
         self.device = torch.device(device)
         self.experts = int(experts)

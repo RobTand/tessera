@@ -601,29 +601,6 @@ def test_native_window_dispatches_to_rdna_and_refuses_ineligible_t2(monkeypatch)
         nw.prepare_dense_native_module(compact1, plan1, family=TESSERA_FP8, device="cpu", two_term=True)
 
 
-def test_a4_fragment_index_validation_caches_across_reconstructed_views_and_refuses_mutation(monkeypatch):
-    from tessera.errors import GrammarError
-    from tessera.rdna_fragment_wire_a4 import A4Fragment, repack_a4_unit
-    from tessera import rdna_regdirect_a4 as a4
-
-    unit = _make_lut_unit(64, 64, rates=(3,) * 16 + (5,) * 16 + (4,) * 16 + (2,) * 16, seed=91)
-    frag = repack_a4_unit(unit, device="cpu")
-    assert a4._wire(frag) == (1, 1, 4)
-
-    # Reconstructing A4Fragment inside a custom op from the same validated planes
-    # reuses the load-time index validation without invoking .tolist() host syncs.
-    rebuilt = A4Fragment(*frag.planes(), frag.rows, frag.window_bits)
-    with monkeypatch.context() as warm:
-        warm.setattr(torch.Tensor, "tolist", lambda _: pytest.fail("a rebuilt fragment read indices on the host"))
-        assert a4._wire(rebuilt) == (1, 1, 4)
-
-    # Any in-place mutation bumps ._version and fails closed on re-validation.
-    rebuilt.kperm[0, 0] = rebuilt.kperm[0, 1]
-    rebuilt2 = A4Fragment(*rebuilt.planes(), rebuilt.rows, rebuilt.window_bits)
-    with pytest.raises(GrammarError, match="kperm"):
-        a4._wire(rebuilt2)
-
-
 def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_tp2_and_fractional():
     from tessera.errors import GrammarError
     from tessera.serving import moe_route

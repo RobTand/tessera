@@ -170,6 +170,20 @@ def _project_e2m1(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
     return rdna_regdirect_a4.routed_down_sum(w2, hc, hsc, rt, input_global=float(gs2), shared=shared)
 
 
+def _own(frag):
+    """Copy the index planes into tensors only this owner holds, and check the copies once."""
+    from dataclasses import replace
+    from ..rdna_fragment_wire_a4 import A4Fragment
+
+    if not isinstance(frag, A4Fragment):
+        return frag
+    with torch.inference_mode(False), torch.no_grad():
+        owned = replace(frag, kperm=frag.kperm.clone(), rate_offsets=frag.rate_offsets.clone(),
+                        expert_offsets=frag.expert_offsets.clone())
+    rdna_regdirect_a4._wire(owned, own=True)
+    return owned
+
+
 class PreparedRdnaA4DenseModule:
     """Resident W4A4 dense module packed into Wave32 RDNA A4 fragment planes."""
 
@@ -190,25 +204,7 @@ class PreparedRdnaA4DenseModule:
         input_global: float,
     ):
         self.__role_names = tuple(str(name) for name in role_names)
-        if len(stacks) == 1:
-            from ..rdna_fragment_wire_a4 import A4Fragment
-            s = stacks[0]
-            if isinstance(s, A4Fragment):
-                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime,
-                # and validate the final owned planes so the first apply() inside HIP graph capture
-                # performs zero .tolist() host syncs.
-                with torch.inference_mode(False), torch.no_grad():
-                    owned = A4Fragment(
-                        s.words, s.seeds, s.kperm.clone(), s.rate_offsets.clone(),
-                        s.expert_offsets.clone(), s.tables, s.scale_plane, s.scale_lut,
-                        s.weight_global, s.rows, s.window_bits,
-                    )
-                    rdna_regdirect_a4._wire(owned)
-                self.__stacks = (owned,)
-            else:
-                self.__stacks = tuple(stacks)
-        else:
-            self.__stacks = tuple(stacks)
+        self.__stacks = tuple(_own(s) for s in stacks)
         self.__role_rows = tuple(int(r) for r in role_rows)
         self.__window_bits = tuple(int(w) for w in window_bits)
         self.__rows = sum(self.__role_rows)
@@ -323,9 +319,6 @@ def prepare_rdna_a4_dense(
 
     (_warm_a4_extensions if warm is None else warm)(dev)
     stacks = [rdna_regdirect_a4.repack_a4_unit(unit, device=dev) for _name, unit in role_units]
-    if len(stacks) > 1:
-        for frag in stacks:
-            rdna_regdirect_a4._wire(frag)
     return PreparedRdnaA4DenseModule(
         names, stacks, role_rows=role_rows, window_bits=wbits,
         columns=columns, device=dev, input_global=gs,
@@ -349,8 +342,8 @@ class ResidentRdnaA4MoE(ResidentRdnaMoE):
         gs13: float,
         gs2: float,
     ):
-        self.w13 = w13
-        self.w2 = w2
+        self.w13 = _own(w13)
+        self.w2 = _own(w2)
         self.family = "e2m1"
         self.device = torch.device(device)
         self.experts = int(experts)
@@ -425,8 +418,6 @@ def prepare_rdna_a4_moe_from_units(
     (_warm_a4_extensions if warm is None else warm)(dev)
     w13 = rdna_regdirect_a4.repack_a4_stack(list(zip(gate_units, up_units)), device=dev)
     w2 = rdna_regdirect_a4.repack_a4_stack([(u,) for u in down_units], device=dev)
-    rdna_regdirect_a4._wire(w13)
-    rdna_regdirect_a4._wire(w2)
     return ResidentRdnaA4MoE(
         w13, w2, device=dev, experts=experts,
         hidden=hidden, inter=inter, w13_window_bits=w13_wb, w2_window_bits=w2_wb,

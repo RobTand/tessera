@@ -117,17 +117,6 @@ class A4Fragment:
     rows: int
     window_bits: int
 
-    def __post_init__(self):
-        import torch
-
-        # Inference tensors can change without a version bump. Own a tracked
-        # index plane before caching its bounds, including for direct construction.
-        for name in ("expert_offsets", "rate_offsets", "kperm"):
-            plane = getattr(self, name)
-            if plane.is_inference():
-                with torch.inference_mode(False):
-                    object.__setattr__(self, name, plane.clone())
-
     def planes(self):
         return (self.words, self.seeds, self.kperm, self.rate_offsets, self.expert_offsets,
                 self.tables, self.scale_plane, self.scale_lut, self.weight_global)

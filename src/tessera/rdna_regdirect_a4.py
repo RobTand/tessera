@@ -31,7 +31,7 @@ def _resolve_all(tensors):
     return tuple(_resolve_neg(t) for t in tensors)
 
 
-def _wire(w):
+def _wire(w, own=False):
     import torch
 
     t = _geometry(w.rows, w.window_bits)
@@ -52,7 +52,7 @@ def _wire(w):
         _tensor(getattr(w, name), shape, dtype, device, name)
     if w.words.data_ptr() % 16:
         raise GrammarError("words must be 16-byte aligned")
-    check_rdna_indices(w, tiles=t, projections=p, groups=g, words_per_slot_rate=16)
+    check_rdna_indices(w, tiles=t, projections=p, groups=g, words_per_slot_rate=16, own=own)
     return e, p, g
 
 

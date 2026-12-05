@@ -146,14 +146,10 @@ def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, 
                                       for u in pair]) for pair in pairs])
     starts = torch.stack([torch.stack([u.initial_state.cpu() if u.initial_state is not None
                                        else torch.zeros(k, dtype=torch.int32) for u in pair]) for pair in pairs])
-    # Version-tracked index planes let every later forward reuse the bounds check made here.
-    with torch.inference_mode(False):
-        wire = repack_codes(codes, schedules, projection_group="down" if len(pairs[0]) == 1 else "gate_up",
-                            window_bits=window, start_state=starts).to(device)
+    wire = repack_codes(codes, schedules, projection_group="down" if len(pairs[0]) == 1 else "gate_up",
+                        window_bits=window, start_state=starts)
     scales = torch.stack([u.scale.to(device) for pair in pairs for u in pair]).view(len(pairs), -1, n)
-    stack = E4M3Stack(wire, _pack_e4m3_tables(byte_tables, scales.device, tables, table_experts, tables_per_expert), scales)
-    _weights(stack.wire, stack.tables)
-    return stack
+    return E4M3Stack(wire.to(device), _pack_e4m3_tables(byte_tables, scales.device, tables, table_experts, tables_per_expert), scales)
 
 
 def repack_e4m3_unit(unit, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
@@ -224,13 +220,13 @@ def topk_route(router_logits, **options):
     return rdna_topk_route(router_logits, (8, 16, 32, 64), load=_extension, **options)
 
 
-def _weights(wire, tables):
+def _weights(wire, tables, own=False):
     from .rdna_fragment_wire import table_view
 
     if wire.seeds.ndim != 6:
         raise GrammarError("RDNA seeds need [experts, tiles, projections, groups, 4, 16]")
     e, tiles, p, g = wire.seeds.shape[:4]
-    check_rdna_indices(wire, tiles=tiles, projections=p, groups=g, words_per_slot_rate=32)
+    check_rdna_indices(wire, tiles=tiles, projections=p, groups=g, words_per_slot_rate=32, own=own)
     return (*wire.planes(), table_view(tables, e, p, wire.window_bits))
 
 
