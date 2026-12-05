@@ -8,6 +8,7 @@ packing planes inside that payload; this module does not interpret them.
 from __future__ import annotations
 
 import dataclasses
+from numbers import Real
 import threading
 from typing import Protocol
 import weakref
@@ -194,7 +195,7 @@ def _rdna_topk_route_planes(router_logits, *, top_k, scoring_func="sigmoid", ren
     if scoring_func == "softmax":
         ex = torch.exp(x - x.amax(1, keepdim=True))
         part = torch.nn.functional.pad(ex, (0, -experts % 32)).reshape(tokens, (experts + 31) // 32, 32)
-        denom = torch.zeros(tokens, 32, device=x.device)
+        denom = torch.zeros(tokens, 32, dtype=torch.float32, device=x.device)
         for chunk in part.unbind(1):
             denom = denom + chunk
         for d in (16, 8, 4, 2, 1):
@@ -210,7 +211,7 @@ def _rdna_topk_route_planes(router_logits, *, top_k, scoring_func="sigmoid", ren
     chosen = scores.gather(1, ids)
     weights = chosen
     if renormalize:
-        total = torch.zeros(tokens, device=x.device)
+        total = torch.zeros(tokens, dtype=torch.float32, device=x.device)
         for column in chosen.unbind(1):
             total = total + column
         weights = chosen / total[:, None]
@@ -219,11 +220,10 @@ def _rdna_topk_route_planes(router_logits, *, top_k, scoring_func="sigmoid", ren
     return _rdna_route_planes(ids, weights, experts, expert_inverse)
 
 
-def _rdna_inverse(expert_inverse, experts, device):
-    if expert_inverse is not None and (expert_inverse.shape != (experts,) or expert_inverse.dtype != torch.int32
+def _check_rdna_inverse(expert_inverse, experts, device):
+    if expert_inverse is not None and (not isinstance(expert_inverse, torch.Tensor) or expert_inverse.shape != (experts,) or expert_inverse.dtype != torch.int32
                                        or expert_inverse.device != device):
         raise GrammarError(f"expert_inverse must be int32 [{experts}] on the routing device")
-    return None if expert_inverse is None else expert_inverse.contiguous().resolve_neg()
 
 
 def _rdna_routing(x, planes, experts, widths, top_k, checked, message) -> _Routing:
@@ -274,7 +274,8 @@ def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...
         raise GrammarError("routing_weights must be floating point")
     if routing_weights.device != expert_ids.device:
         raise GrammarError("expert_ids and routing_weights must share a device")
-    inverse = _rdna_inverse(expert_inverse, experts, expert_ids.device)
+    _check_rdna_inverse(expert_inverse, experts, expert_ids.device)
+    inverse = None if expert_inverse is None else expert_inverse.contiguous().resolve_neg()
     planes = _rdna_route_planes
     if (load is not None and torch.version.hip and expert_ids.device.type == "cuda"
             and routing_weights.dtype in (torch.float32, torch.bfloat16, torch.float16)):
@@ -289,6 +290,30 @@ def rdna_route(expert_ids, routing_weights, experts: int, widths: tuple[int, ...
     return _rdna_routing(expert_ids, tables, experts, widths, int(expert_ids.shape[1]), False, message)
 
 
+def validate_rdna_topk_args(router_logits, *, top_k, scoring_func="sigmoid", renormalize=True,
+                            routed_scaling_factor=1.0, bias=None, expert_inverse=None):
+    """Check routing metadata without reading tensor data or allocating storage."""
+    if (not isinstance(router_logits, torch.Tensor) or router_logits.ndim != 2 or router_logits.shape[1] < 1
+            or router_logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
+        raise GrammarError("router_logits must be FP32, BF16 or FP16 [tokens, positive experts]")
+    tokens, experts = router_logits.shape
+    if type(top_k) is not int or not 1 <= top_k <= min(experts, RDNA_ROUTE_MAX_TOP_K) or tokens * top_k > 2**31 - 1:
+        raise GrammarError(f"top_k must be an int in [1, min(experts, {RDNA_ROUTE_MAX_TOP_K})] "
+                           "with at most INT32_MAX routes")
+    if not isinstance(scoring_func, str) or scoring_func not in RDNA_ROUTE_SCORES:
+        raise GrammarError(f"scoring_func must be one of {sorted(RDNA_ROUTE_SCORES)}")
+    if type(renormalize) is not bool:
+        raise GrammarError("renormalize must be a bool")
+    fp32_max = torch.finfo(torch.float32).max
+    if (isinstance(routed_scaling_factor, bool) or not isinstance(routed_scaling_factor, Real)
+            or not -fp32_max <= routed_scaling_factor <= fp32_max):
+        raise GrammarError("routed_scaling_factor must be a finite FP32 number")
+    if bias is not None and (not isinstance(bias, torch.Tensor) or bias.shape != (experts,)
+                             or bias.dtype != torch.float32 or bias.device != router_logits.device):
+        raise GrammarError(f"bias must be FP32 [{experts}] on the router_logits device")
+    _check_rdna_inverse(expert_inverse, experts, router_logits.device)
+
+
 def rdna_topk_route(router_logits, widths: tuple[int, ...], *, top_k: int, scoring_func="sigmoid",
                     renormalize=True, routed_scaling_factor=1.0, bias=None, expert_inverse=None,
                     trusted_inverse=False, load=None) -> _Routing:
@@ -298,27 +323,15 @@ def rdna_topk_route(router_logits, widths: tuple[int, ...], *, top_k: int, scori
     Selected IDs lie in [0, E), so no ID check runs unless an ``expert_inverse`` that the caller
     did not validate at load (``trusted_inverse``) can map one out of range.
     """
-    if (router_logits.dim() != 2 or router_logits.shape[1] < 1
-            or router_logits.dtype not in (torch.float32, torch.bfloat16, torch.float16)):
-        raise GrammarError("router_logits must be FP32, BF16 or FP16 [tokens, positive experts]")
-    tokens, experts = (int(v) for v in router_logits.shape)
-    if (isinstance(top_k, bool) or not isinstance(top_k, int)
-            or not 1 <= top_k <= min(experts, RDNA_ROUTE_MAX_TOP_K) or tokens * top_k > 2**31 - 1):
-        raise GrammarError(f"top_k must be an int in [1, min(experts, {RDNA_ROUTE_MAX_TOP_K})] "
-                           "with at most INT32_MAX routes")
-    if scoring_func not in RDNA_ROUTE_SCORES:
-        raise GrammarError(f"scoring_func must be one of {sorted(RDNA_ROUTE_SCORES)}")
-    device = router_logits.device
-    if bias is not None:
-        if bias.shape != (experts,) or bias.dtype != torch.float32 or bias.device != device:
-            raise GrammarError(f"bias must be FP32 [{experts}] on the router_logits device")
-        bias = bias.contiguous().resolve_neg()
-    inverse = _rdna_inverse(expert_inverse, experts, device)
+    validate_rdna_topk_args(router_logits, top_k=top_k, scoring_func=scoring_func, renormalize=renormalize,
+                            routed_scaling_factor=routed_scaling_factor, bias=bias, expert_inverse=expert_inverse)
+    experts = router_logits.shape[1]
+    inverse = None if expert_inverse is None else expert_inverse.contiguous().resolve_neg()
     logits = router_logits.contiguous().resolve_neg()
-    options = dict(renormalize=bool(renormalize), routed_scaling_factor=float(routed_scaling_factor),
-                   bias=bias, expert_inverse=inverse)
+    options = dict(renormalize=renormalize, routed_scaling_factor=float(routed_scaling_factor),
+                   bias=None if bias is None else bias.contiguous().resolve_neg(), expert_inverse=inverse)
     tables = None
-    if load is not None and torch.version.hip and device.type == "cuda":
+    if load is not None and torch.version.hip and logits.device.type == "cuda":
         native = load(router_logits)
         if experts <= native.route_pack_max_experts:
             tables = native.topk_route_pack(logits, top_k, RDNA_ROUTE_SCORES[scoring_func], **options)

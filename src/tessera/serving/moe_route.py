@@ -1035,7 +1035,7 @@ def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
             inverse = None if self._identity_inverse else self._expert_inverse
             with torch.profiler.record_function(_profiler_label(self._native)):
                 out = self._native.apply_monolithic(x, router_logits, swiglu_limit=limit,
-                                                    expert_inverse=inverse, trusted_inverse=inverse is not None, **options)
+                                                    expert_inverse=inverse, **options)
             if x.shape[0]:
                 self._record(layer, x)
             return out

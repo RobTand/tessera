@@ -1151,9 +1151,25 @@ def test_live_rdna_routed_moe_all_families_match_reference():
                 assert torch.equal(got, want), (family, two_term, on_input, m)
 
 
+_ROUTER_MODULES = {
+    "GroupedTopKRouter": "grouped_topk_router",
+    "FusedTopKRouter": "fused_topk_router",
+    "FusedTopKBiasRouter": "fused_topk_bias_router",
+}
+
+
 def _routing_context(monkeypatch):
     import sys
 
+    _install_fake_vllm(monkeypatch)
+    envs = SimpleNamespace(VLLM_MOE_SKIP_PADDING=False)
+    monkeypatch.setattr(sys.modules["vllm"], "envs", envs, raising=False)
+    monkeypatch.setitem(sys.modules, "vllm.envs", envs)
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(
+        is_forward_context_available=lambda: False, get_forward_context=lambda: None))
+    for name, module in _ROUTER_MODULES.items():
+        path = "vllm.model_executor.layers.fused_moe.router." + module
+        monkeypatch.setitem(sys.modules, path, SimpleNamespace(**{name: type(name, (SimpleNamespace,), {})}))
     config = SimpleNamespace(model_config=SimpleNamespace(enable_return_routed_experts=False),
                              compilation_config=SimpleNamespace(static_forward_context={}))
     monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(get_current_vllm_config_or_none=lambda: config))
@@ -1167,14 +1183,16 @@ def _router(layer, name="GroupedTopKRouter"):
                       e_score_correction_bias=layer.e_score_correction_bias)
     if name == "GroupedTopKRouter":
         fields.update(num_expert_group=layer.num_expert_group, topk_group=layer.topk_group)
-    return type(name, (SimpleNamespace,), {})(**fields)
+    import sys
+    module = sys.modules["vllm.model_executor.layers.fused_moe.router." + _ROUTER_MODULES[name]]
+    return getattr(module, name)(**fields)
 
 
 @pytest.mark.parametrize("case", [
     "ZeroExpertRouter", "_hash_indices_table", "hash_indices_table", "bias_vl", "image_sentinel_lo", "_routing_replay_out", "capture_fn",
     "num_fused_shared_experts", "eplb_state", "missing_runner", "wrong_layer", "missing_router", "single_expert",
     "scoring_func", "renormalize", "routed_scaling_factor", "e_score_correction_bias", "top_k",
-    "num_expert_group", "topk_group",
+    "num_expert_group", "topk_group", "same_name", "subclass",
 ])
 def test_monolithic_requires_matching_runner_policy(monkeypatch, case):
     from tessera.serving import moe_route
@@ -1201,8 +1219,10 @@ def test_monolithic_requires_matching_runner_policy(monkeypatch, case):
         runner.routed_experts = torch.nn.Module()
     elif case == "missing_router":
         runner.router = None
-    elif case == "ZeroExpertRouter":
-        runner.router = _router(layer, case)
+    elif case in ("ZeroExpertRouter", "same_name", "subclass"):
+        base = type(router) if case == "subclass" else SimpleNamespace
+        name = case if case == "ZeroExpertRouter" else type(router).__name__
+        runner.router = type(name, (base,), {})(**vars(router))
     elif case == "single_expert":
         owner.experts = 1
     else:
@@ -1304,19 +1324,16 @@ def _check_monolithic_policy(monkeypatch, layer, model, owner, method, router):
                 method.apply_monolithic(layer, None, None)
 
 
-@pytest.mark.parametrize("family,two_term,permutation", [
+@pytest.fixture(params=[
     ("value", False, [0, 1, 2]), ("e4m3", False, [2, 0, 1]),
     ("e4m3", True, [1, 2, 0]), ("e2m1", False, [0, 1, 2]),
 ])
-def test_monolithic_method_routes_live_logits(monkeypatch, family, two_term, permutation):
-    import sys
-    from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+def routing_method(request, monkeypatch):
+    family, two_term, permutation = request.param
     from tessera.metadata import FP8_T2
     from tessera.serving import backend, moe_route, nvfp4_moe_route, rdna_target, rdna_dispatch
     from tessera.serving.scheme import ROUTES
-    from tessera.routed_class_dispatch import _rdna_topk_route_planes
 
-    _install_fake_vllm(monkeypatch)
     config = _routing_context(monkeypatch)
     monkeypatch.setattr(backend, "require_platform_backs", lambda *args: None)
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *args: "gfx1201")
@@ -1373,19 +1390,25 @@ def test_monolithic_method_routes_live_logits(monkeypatch, family, two_term, per
     assert not method.is_monolithic
     method.process_weights_after_loading(layer)
     assert method.is_monolithic
-    _check_monolithic_policy(monkeypatch, layer, config.model_config, owner, method, runner.router)
+    return SimpleNamespace(family=family, permutation=permutation, route=route, layer=layer, owner=owner,
+                           method=method, config=config, runner=runner)
+
+
+def test_monolithic_method_routes_live_logits(monkeypatch, routing_method):
+    from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+    from tessera.routed_class_dispatch import _rdna_topk_route_planes
+
+    case = routing_method
+    family, permutation, route = case.family, case.permutation, case.route
+    layer, owner, method, runner = case.layer, case.owner, case.method, case.runner
+    a4 = family == "e2m1"
+    moe = layer.moe_config
+    _check_monolithic_policy(monkeypatch, layer, case.config.model_config, owner, method, runner.router)
     assert layer._parameters["e_score_correction_bias"] is runner.router.e_score_correction_bias
 
     layer.e_score_correction_bias.copy_(torch.tensor([.7, -.8, .25]))
     x = torch.arange(3 * 64).reshape(3, 64).bfloat16()
     logits = torch.tensor([[-1., 3., 0.], [3., 2., -1.], [-2., 2., 1.]])
-    padding = torch.tensor([False, True, False])
-    if a4:
-        monkeypatch.setattr(sys.modules["vllm"], "envs", SimpleNamespace(VLLM_MOE_SKIP_PADDING=True), raising=False)
-        monkeypatch.setitem(sys.modules, "vllm.forward_context", SimpleNamespace(
-            is_forward_context_available=lambda: True, get_forward_context=lambda: SimpleNamespace(is_padding=padding)))
-        logits[padding] = float("nan")
-        x[padding] = float("nan")
     symbol, decoder = owner.launch_pair
     events = []
     monkeypatch.setattr(route, "emit_route", lambda _, **event: events.append(event))
@@ -1395,7 +1418,7 @@ def test_monolithic_method_routes_live_logits(monkeypatch, family, two_term, per
 
     def observe(rows, **kw):
         calls.append(kw)
-        assert torch.equal(rows, logits.masked_fill(padding[:, None], 0) if a4 else logits)
+        assert torch.equal(rows, logits)
         return topk(rows, **kw)
 
     monkeypatch.setattr(module, "topk_route", observe)
@@ -1420,11 +1443,7 @@ def test_monolithic_method_routes_live_logits(monkeypatch, family, two_term, per
                             down(kw["routing"]) if kw["a_row_mode"] else x)
         monkeypatch.setattr(module, "token_sum", reduce)
     else:
-        def quant(rows, gs):
-            if calls:
-                assert not rows[padding].any()
-            return rows, rows
-        monkeypatch.setattr(rdna_quant, "e2m1_group16_ue4m3_static", quant)
+        monkeypatch.setattr(rdna_quant, "e2m1_group16_ue4m3_static", lambda rows, gs: (rows, rows))
         monkeypatch.setattr(module, "routed_gate_up_quant", lambda w, a, s, rt, **kw: (a, s))
         monkeypatch.setattr(module, "routed_down_sum", lambda w, a, s, rt, **kw: reduce(down(rt), rt.top_k))
 
@@ -1444,11 +1463,12 @@ def test_monolithic_method_routes_live_logits(monkeypatch, family, two_term, per
             invoked.append(func._schema.name)
             return func(*args, **(kwargs or {}))
 
-    with RecordOps():
+    from vllm import envs
+    with monkeypatch.context() as m, RecordOps():
+        m.setattr(envs, "VLLM_MOE_SKIP_PADDING", True)
+        assert method.is_monolithic
         actual = method.apply_monolithic(layer, x, logits, input_ids=torch.arange(len(x)))
     assert symbol in invoked
-    if a4:
-        modular[padding] = 0
     assert torch.equal(actual, modular) and actual.dtype == torch.bfloat16
     assert len(events) == 2 and events[0] == events[1]
     assert (events[0]["symbol"], events[0]["decoder"], events[0]["state"]) == (symbol, decoder, "served")
@@ -1462,8 +1482,11 @@ def test_monolithic_method_routes_live_logits(monkeypatch, family, two_term, per
     if permutation == [0, 1, 2]:
         assert inverse is None
     else:
-        assert inverse.tolist() == [permutation.index(i) for i in range(3)] and calls[0]["trusted_inverse"]
-    assert method.apply_monolithic(layer, x[:0], logits[:0]).shape == (0, 64)
+        assert inverse.tolist() == [permutation.index(i) for i in range(3)]
+    events.clear()
+    empty = method.apply_monolithic(layer, x[:0], logits[:0])
+    assert empty.shape == (0, 64) and empty.dtype == torch.bfloat16
+    assert events == []
     for bad in (logits[:0, :2], logits[:0].double(), logits[:0].flatten(), logits[:0].to("meta")):
         with pytest.raises(ValueError, match="router_logits"):
             method.apply_monolithic(layer, x[:0], bad)
@@ -1478,3 +1501,60 @@ def test_monolithic_method_routes_live_logits(monkeypatch, family, two_term, per
         chosen, ids = logits.softmax(-1).topk(2)
         expected = method.apply(layer, x, chosen / chosen.sum(1, keepdim=True), ids, None, None)
         assert torch.equal(method.apply_monolithic(layer, x, logits), expected)
+
+
+@pytest.mark.parametrize("name", ["FusedTopKRouter", "FusedTopKBiasRouter"])
+def test_monolithic_fused_router_padding(monkeypatch, routing_method, name):
+    from vllm import envs
+
+    layer, method = routing_method.layer, routing_method.method
+    layer.use_grouped_topk = False
+    if name == "FusedTopKRouter":
+        layer.e_score_correction_bias = None
+    routing_method.runner.router = _router(layer, name)
+    assert method.is_monolithic
+    for setting in (True, 0, None):
+        with monkeypatch.context() as m:
+            if setting is None:
+                m.delattr(envs, "VLLM_MOE_SKIP_PADDING")
+            else:
+                m.setattr(envs, "VLLM_MOE_SKIP_PADDING", setting)
+            assert not method.is_monolithic
+            with pytest.raises(ValueError, match="external top-k"):
+                method.apply_monolithic(layer, None, None)
+
+
+def test_published_inverse_is_checked(routing_method):
+    from tessera.errors import GrammarError
+
+    owner = routing_method.owner
+    op = owner._op.default
+    assert "trusted_inverse" not in {arg.name for arg in op._schema.arguments}
+    logits = torch.zeros(1, owner.experts)
+    inverse = torch.full((owner.experts,), 99, dtype=torch.int32)
+    with pytest.raises(GrammarError, match="expert_inverse"):
+        op(torch.zeros(1, owner.hidden, dtype=torch.bfloat16), None, None, None,
+           *owner._projection_args(), *owner._input_globals, False, float("inf"),
+           router_logits=logits, top_k=1, expert_inverse=inverse)
+
+
+@pytest.mark.parametrize("boundary", ["owner", "eager", "fake"])
+@pytest.mark.parametrize("field", ["top_k", "scoring_func", "bias", "expert_inverse", "routed_scaling_factor"])
+def test_empty_monolithic_checks_metadata(routing_method, boundary, field):
+    from contextlib import nullcontext
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from tessera.errors import GrammarError
+
+    owner = routing_method.owner
+    with FakeTensorMode(allow_non_fake_inputs=True) if boundary == "fake" else nullcontext():
+        x = torch.empty(0, owner.hidden, dtype=torch.bfloat16)
+        logits = torch.empty(0, owner.experts)
+        options = dict(top_k=1)
+        options[field] = dict(top_k=0, scoring_func="bogus", bias=torch.empty(22),
+                              expert_inverse=torch.empty(22, dtype=torch.int32), routed_scaling_factor=float("inf"))[field]
+        with pytest.raises(GrammarError, match=field):
+            if boundary == "owner":
+                owner.apply_monolithic(x, logits, **options)
+            else:
+                owner._op(x, None, None, None, *owner._projection_args(), *owner._input_globals, False, float("inf"),
+                          router_logits=logits, **options)

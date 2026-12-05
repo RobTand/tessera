@@ -586,14 +586,10 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
         def apply_monolithic(self, layer, x, router_logits, input_ids=None):
             options = self._require_routing(layer)
             owner = layer.tessera_routed_fused
-            owner.check_inputs(x, router_logits)
-            padding = runtime_padding_mask(x.shape[0], x.device, local_rows=self._local_rows) if x.shape[0] else None
-            if padding is not None:
-                pad = padding[:, None]
-                x, router_logits = x.masked_fill(pad, 0), router_logits.masked_fill(pad, 0)
             out = owner.apply_monolithic(x, router_logits, swiglu_limit=getattr(layer, "swiglu_limit", None), **options)
-            self._record(layer, x)
-            return out if padding is None else out.masked_fill(pad, 0)
+            if x.shape[0]:
+                self._record(layer, x)
+            return out
 
 
         def _record(self, layer, x) -> None:

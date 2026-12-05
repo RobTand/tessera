@@ -9,7 +9,7 @@ import torch
 
 from ..errors import GrammarError
 from ..moe_activation import checked_swiglu_limit
-from ..routed_class_dispatch import RDNA_ROUTE_MAX_TOP_K, RDNA_ROUTE_SCORES
+from ..routed_class_dispatch import RDNA_ROUTE_MAX_TOP_K, RDNA_ROUTE_SCORES, validate_rdna_topk_args
 
 
 def routing_model_config():
@@ -31,13 +31,25 @@ def _registered_router(config, layer):
     if getattr(runner, "routed_experts", None) is not layer:
         return None
     router = getattr(runner, "router", None)
-    if type(router).__name__ not in ("GroupedTopKRouter", "FusedTopKRouter", "FusedTopKBiasRouter"):
-        return None
     if (any(getattr(router, field, None) is not None for field in
             ("_hash_indices_table", "hash_indices_table", "bias_vl", "_routing_replay_out", "capture_fn", "eplb_state"))
             or getattr(router, "image_sentinel_lo", 0) != 0 or getattr(router, "num_fused_shared_experts", 0) != 0):
         return None
-    return router
+    try:
+        from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import GroupedTopKRouter
+        if type(router) is GroupedTopKRouter:
+            return router, True, False
+        from vllm import envs
+        from vllm.model_executor.layers.fused_moe.router.fused_topk_router import FusedTopKRouter
+        from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import FusedTopKBiasRouter
+    except ImportError:
+        return None
+    if getattr(envs, "VLLM_MOE_SKIP_PADDING", None) is False:
+        if type(router) is FusedTopKRouter:
+            return router, False, True
+        if type(router) is FusedTopKBiasRouter:
+            return router, False, False
+    return None
 
 
 class RdnaRoutingMethod:
@@ -53,10 +65,10 @@ class RdnaRoutingMethod:
 
     def _routing_options(self):
         layer = self._routing_layer() if self._routing_layer is not None else None
-        router = _registered_router(self._routing_config, layer)
-        if router is None:
+        registered = _registered_router(self._routing_config, layer)
+        if registered is None:
             return None
-        kind = type(router).__name__
+        router, grouped_router, plain_router = registered
         moe, experts = self.moe, self._rdna_owner.experts
         parallel = moe.moe_parallel_config
         if (getattr(layer, "expert_map", None) is not None or getattr(layer, "use_ep", False)
@@ -68,8 +80,8 @@ class RdnaRoutingMethod:
         if grouped and (experts < 2 or getattr(layer, "num_expert_group", None) != 1
                         or getattr(layer, "topk_group", None) != 1):
             return None
-        if kind == "GroupedTopKRouter" and (not grouped or getattr(router, "num_expert_group", None) != 1
-                                            or getattr(router, "topk_group", None) != 1):
+        if grouped_router and (not grouped or getattr(router, "num_expert_group", None) != 1
+                               or getattr(router, "topk_group", None) != 1):
             return None
         method = getattr(moe, "routing_method", None)
         if method is not None and getattr(method, "name", method) not in (
@@ -97,8 +109,8 @@ class RdnaRoutingMethod:
                                  or bias.shape != (experts,) or bias.device != self._rdna_owner.device):
             return None
         # vLLM passes the scale only to its grouped and biased routers.
-        effective_scale = float(scale) if scale is not None and kind != "FusedTopKRouter" else 1.0
-        if kind == "FusedTopKRouter" and bias is not None:
+        effective_scale = float(scale) if scale is not None and not plain_router else 1.0
+        if plain_router and bias is not None:
             return None
         if (getattr(router, "routed_scaling_factor", 1.0) != effective_scale
                 or getattr(router, "e_score_correction_bias", None) is not bias):
@@ -117,7 +129,8 @@ class RdnaRoutingMethod:
         return options
 
 
-def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight):
+def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse):
     if router_logits is None:
         if expert_ids is None or routing_weights is None:
             raise ValueError("expert_ids and routing_weights are required without router_logits")
@@ -127,12 +140,15 @@ def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_pla
         if input_weight:
             raise ValueError("router_logits cannot apply router weight on input")
         _check_inputs(x, router_logits, w13_planes[1].shape[0], hidden, w13_planes[1].device)
+        validate_rdna_topk_args(router_logits, top_k=top_k, scoring_func=scoring_func, renormalize=renormalize,
+                                routed_scaling_factor=routed_scaling_factor, bias=bias, expert_inverse=expert_inverse)
 
 
 def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                inter, hidden, w13_window_bits, w2_window_bits, input_globals, input_weight, swiglu_limit,
-               router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, trusted_inverse):
-    _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight)
+               router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse):
+    _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
     if x.shape[0] == 0:
         return x.new_empty((0, hidden), dtype=torch.bfloat16)
     if router_logits is None:
@@ -146,14 +162,16 @@ def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_pla
     else:
         rt = backend.topk_route(router_logits, top_k=top_k, scoring_func=scoring_func, renormalize=renormalize,
                                 routed_scaling_factor=routed_scaling_factor, bias=bias,
-                                expert_inverse=expert_inverse, trusted_inverse=trusted_inverse)
+                                expert_inverse=expert_inverse)
     return project(x.contiguous(), rt, shared, w13_planes, w2_planes, inter, hidden,
                    w13_window_bits, w2_window_bits, *input_globals, input_weight, swiglu_limit)
 
 
 def routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
-                w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits=None, *args, **kwargs):
-    _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight)
+                w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits=None,
+                top_k=0, scoring_func="sigmoid", renormalize=True, routed_scaling_factor=1.0, bias=None, expert_inverse=None):
+    _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
     return x.new_empty((x.shape[0], hidden), dtype=torch.bfloat16)
 
 
@@ -180,14 +198,14 @@ class ResidentRdnaMoE:
     def check_inputs(self, x, router_logits):
         _check_inputs(x, router_logits, self.experts, self.hidden, self.device)
 
-    def apply_monolithic(self, x, router_logits, *, swiglu_limit=None, expert_inverse=None, trusted_inverse=False, **options):
+    def apply_monolithic(self, x, router_logits, *, swiglu_limit=None, expert_inverse=None, **options):
         self.check_inputs(x, router_logits)
+        limit = checked_swiglu_limit(swiglu_limit)
+        validate_rdna_topk_args(router_logits, expert_inverse=expert_inverse, **options)
         if x.shape[0] == 0:
             return x.new_empty((0, self.hidden), dtype=torch.bfloat16)
-        limit = checked_swiglu_limit(swiglu_limit)
         return self._op(x, None, None, None, *self._projection_args(), *self._input_globals, False,
-                        inf if limit is None else limit, router_logits=router_logits, expert_inverse=expert_inverse,
-                        trusted_inverse=trusted_inverse, **options)
+                        inf if limit is None else limit, router_logits=router_logits, expert_inverse=expert_inverse, **options)
 
     def __call__(self, x, expert_ids, routing_weights, *, shared=None, apply_router_weight_on_input=False,
                  swiglu_limit=None):

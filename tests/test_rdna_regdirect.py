@@ -1036,3 +1036,23 @@ def test_num_vgpr_missing_directive_names_the_kernel(text):
 
     with pytest.raises(ValueError, match="kern: missing .set"):
         num_vgpr(text, "kern")
+
+
+def test_topk_route_uses_fp32_under_default_fp64():
+    from tessera.routed_class_dispatch import rdna_topk_route
+
+    logits = torch.randn(8, 35, dtype=torch.float32, generator=torch.Generator().manual_seed(2492))
+    saved = torch.get_default_dtype()
+    try:
+        for score in ("softmax", "sigmoid"):
+            for renorm in (False, True):
+                options = dict(top_k=4, scoring_func=score, renormalize=renorm)
+                torch.set_default_dtype(torch.float32)
+                expected = rdna_topk_route(logits, (16,), **options)
+                torch.set_default_dtype(torch.float64)
+                actual = rdna_topk_route(logits, (16,), **options)
+                for name in ("offsets", "flat_sorted", "rw_sorted"):
+                    assert torch.equal(getattr(actual, name), getattr(expected, name))
+                assert torch.equal(actual.superblocks(16), expected.superblocks(16))
+    finally:
+        torch.set_default_dtype(saved)

@@ -90,19 +90,21 @@ def _rdna_routed_e2m1(
     gs13: float, gs2: float, input_weight: bool, swiglu_limit: float,
     router_logits: Optional[torch.Tensor] = None, top_k: int = 0, scoring_func: str = "sigmoid",
     renormalize: bool = True, routed_scaling_factor: float = 1.0, bias: Optional[torch.Tensor] = None,
-    expert_inverse: Optional[torch.Tensor] = None, trusted_inverse: bool = False,
+    expert_inverse: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     return run_routed(rdna_regdirect_a4, _project_e2m1, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                       inter, hidden, w13_window_bits, w2_window_bits, (gs13, gs2), input_weight, swiglu_limit,
-                      router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, trusted_inverse)
+                      router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
 
 
 @_rdna_routed_e2m1.register_fake
 def _rdna_routed_e2m1_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
                            w13_window_bits, w2_window_bits, gs13, gs2, input_weight, swiglu_limit,
-                           router_logits=None, *args, **kwargs):
+                           router_logits=None, top_k=0, scoring_func="sigmoid", renormalize=True,
+                           routed_scaling_factor=1.0, bias=None, expert_inverse=None):
     return routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
-                       w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits)
+                       w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits,
+                       top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
 
 
 def _project_e2m1(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,

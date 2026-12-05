@@ -1340,13 +1340,16 @@ Pinned vLLM Inductor kernel `triton_poi_fused_add_sigmoid_unsqueeze_0` widens BF
 The RDNA kernel uses the same score precision. Eager PyTorch `grouped_topk` rounds sigmoid to BF16 before adding the bias, which can change the selected expert.
 Served parity for ties, NaNs and reduction order still needs a measurement.
 After weight loading, the vLLM method looks up the layer name in `compilation_config.static_forward_context`.
-The runner must own this exact expert layer. Its router must be `GroupedTopKRouter`, `FusedTopKRouter` or `FusedTopKBiasRouter`.
+The runner must own this exact expert layer. Its router must have the exact pinned class `GroupedTopKRouter`, `FusedTopKRouter` or `FusedTopKBiasRouter`.
 The method checks the router's score, bias, scale, renormalization and pick count against the layer. The plain router applies unit scale.
 Grouped routing requires one group and at least two experts. The RDNA kernels support at most 16 picks and 16,383 experts.
 Hash tables, vision sentinels, replay, capture, fused shared experts, EPLB, EP, LoRA and input weighting keep routing in vLLM.
 For each family, modular and monolithic calls use the same published operator and projections. Route telemetry names that operator.
-The monolithic call passes a validated storage permutation only when it changes IDs.
-The runner owns shared experts and TP reduction. W4A4 clears padded input, logits and output rows.
+The published operator checks mapped IDs when the caller supplies a storage permutation. Identity order needs no permutation.
+The one-group `GroupedTopKRouter` path with at least two experts ignores `VLLM_MOE_SKIP_PADDING`.
+For `FusedTopKRouter` and `FusedTopKBiasRouter`, only an explicit false setting enables monolithic routing. Other settings keep padding handling in vLLM.
+Empty batches check the routing metadata and return without a kernel launch or a served event.
+The runner owns shared experts and TP reduction.
 These policies can select different tile widths and slice counts while preserving bitwise-identical FP32 summation order.
 Gate/up and down reuse these prefixes.
 When all routes fit one M tile (`routes <= bm`), the host plans for one live expert; for `routes > bm`, the host plans on the upper tile bound.

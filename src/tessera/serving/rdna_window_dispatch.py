@@ -223,11 +223,11 @@ def _window_routed_op(symbol, backend, project):
         input_weight: bool, swiglu_limit: float,
         router_logits: Optional[torch.Tensor] = None, top_k: int = 0, scoring_func: str = "sigmoid",
         renormalize: bool = True, routed_scaling_factor: float = 1.0, bias: Optional[torch.Tensor] = None,
-        expert_inverse: Optional[torch.Tensor] = None, trusted_inverse: bool = False,
+        expert_inverse: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                           inter, hidden, w13_window_bits, w2_window_bits, (), input_weight, swiglu_limit,
-                          router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, trusted_inverse)
+                          router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse)
 
     op.register_fake(routed_fake)
     return op
