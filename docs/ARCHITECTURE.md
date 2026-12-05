@@ -4733,6 +4733,16 @@ BuildBuddy (`--config=remote --full-history` at `e74be6e09`, parent
 `03d76860-6624-4519-a10d-2207463d04a6`) passed `8/8` targets with
 `artifact scan: PASS`.
 
+Re-stamped 2026-12-05 for the LUT swap passes' code gate (tessera#2475).
+`tests/test_lut_fused.py::test_the_default_tile_spills_at_no_lanes_a_plan_can_take`
+compiles the Triton `_blocks` at every `LANES` that `sum_plan` gives an admitted
+fit (32 to 512), and `_stage` at every `LANES` that splits a sum across blocks,
+at `_TILE_DEFAULT`, with 16-byte-aligned and unaligned pointers, for `sm_121a`
+on a CPU (`triton.compile` with `GPUTarget("cuda", 121, 32)`,
+`ptxas-blackwell -v --fmad=false`, `cuobjdump --dump-sass`). It refuses any stack frame, spill, `LDL`, `STL` or
+`FFMA`. The `@cuda` launch test it replaces read only Triton's spill count, did
+not reach `LANES=256` or `_stage`, and skipped on the CPU gate.
+
 Re-stamped 2026-09-15 for contract v29's tensor-parallel attestation
 (tessera#506, tessera#514). `tensor_parallel.units[].max_world_size` is 2 for
 `TESSERA_E2M1_K2`, `TESSERA_E4M3_K1` and `TESSERA_BF16_K1`, and each unit names
