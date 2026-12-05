@@ -290,7 +290,7 @@ def topk_route(router_logits, **options):
     return rdna_topk_route(router_logits, (16, 32, 64), load=_extension, **options)
 
 
-def _project(x, weight, p, routing, mode, limit, mul_weight):
+def _project(x, weight, p, routing, mode, limit, mul_weight, out=None):
     import torch
     from .moe_activation import checked_swiglu_limit
 
@@ -326,14 +326,18 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
     if count > 2**31-1 or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.shape != (m, 16*g):
         raise GrammarError("activations must be contiguous BF16 [M,K] with matching rows and columns")
     ext = _extension(x)
-    out = x.new_empty((count, w.rows))
+    if out is None:
+        out = x.new_empty((count, w.rows))
+    elif out.shape != (count, w.rows) or out.dtype != torch.bfloat16 or out.device != x.device or out.stride(-1) != 1:
+        raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
     ext.run((*w.planes(), _resolve_neg(tables)), (_resolve_neg(x), _resolve_neg(scales)),
             routes, out, w.rows, w.window_bits, top, mode, limit, bm)
     return out
 
 
-def dense(x, weight):
-    return _project(x, weight, 1, None, 0, inf, False)
+def dense(x, weight, *, out=None):
+    """Write into out when given: a [M, rows] view whose rows may sit in a wider output."""
+    return _project(x, weight, 1, None, 0, inf, False, out)
 
 
 def dense_gate_up(x, weight, *, limit=inf):

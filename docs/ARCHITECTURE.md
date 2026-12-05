@@ -1422,6 +1422,9 @@ Byte permutes select each column's codes. The decoder combines these with the in
 The compute loop loads the next rate-four group before it consumes the current group.
 The 64-row tile prefetches its first activation fragment and loads the other three at use.
 Only the 16-row compute tile on `gfx1201` uses non-temporal rate-four word loads.
+A dense module with several roles allocates one BF16 `[M, total]` output. The W4A16 and W4A4 launch of each role
+writes its own columns through `Params::out_stride` (0 means packed rows), so no role output is concatenated.
+LFM2.5 `short_conv.in_proj` serves three 2048-row roles this way.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.

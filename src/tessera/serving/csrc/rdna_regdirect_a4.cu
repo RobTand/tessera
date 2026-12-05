@@ -32,6 +32,7 @@ struct Params {
     const int32_t *offsets, *sorted, *prefix;
     union { uint8_t* dump; uint8_t* out_scales; int* inverse; };
     union { uint16_t* out; uint8_t* out_codes; };
+    int64_t out_stride;  // elements between BF16 output rows (0: rows); a role writes its columns of a wider output
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit, input_global;
     int split_capacity, wgps, lds_bytes, parts;
@@ -436,7 +437,7 @@ constexpr int projection_count(int op) { return op == GateUp || op == GateQuant 
                                 write_quant<1>(quant_output(out), int64_t(pos) * out.rows + n, bits); \
                             } else { \
                                 int row = !(DENSE) && P == 1 && out.sorted ? out.sorted[pos] : pos; \
-                                out.out[int64_t(row) * out.rows + n] = output<P, (DENSE)>(out, acc[0][m][i], acc[P-1][m][i], scale, pos); \
+                                out.out[row * out.out_stride + n] = output<P, (DENSE)>(out, acc[0][m][i], acc[P-1][m][i], scale, pos); \
                             } \
                         } \
                     } \
@@ -611,7 +612,7 @@ __device__ __forceinline__ void reduce_rows(Params p, int splits, unsigned chunk
             write_quant<V>(quant_output(p), int64_t(pos) * p.rows + n, result);
         } else {
             int row = P == 1 && p.sorted ? p.sorted[pos] : pos;
-            auto dest = p.out + int64_t(row) * p.rows + n;
+            auto dest = p.out + row * p.out_stride + n;
             __builtin_memcpy(__builtin_assume_aligned(dest, sizeof(result)), &result, sizeof(result));
         }
     }
@@ -790,6 +791,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
         p.inverse = token.inverse;
     }
     unsigned bytes = dynamic_lds_bytes(p.window, tables, shape.mt, dump);
+    if (!p.out_stride) p.out_stride = p.rows;
     p.split_capacity = shape.split_capacity;
     p.wgps = shape.wgps;
     p.lds_bytes = int(bytes);
@@ -814,7 +816,8 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
         return hipLaunchKernel(fn, dim3(grid_x), dim3(threads), args, 0, stream);
     };
     uintptr_t dest = quant.codes ? uintptr_t(quant.codes) : uintptr_t(split_tokens ? token.out : p.out);
-    if (reducer_vec_width(p.rows, dest, uintptr_t(p.partials)) == 4) return reduce(std::integral_constant<int, 4>{});
+    if (p.out_stride % 4 == 0 && reducer_vec_width(p.rows, dest, uintptr_t(p.partials)) == 4)
+        return reduce(std::integral_constant<int, 4>{});
     return reduce(std::integral_constant<int, 1>{});
 }
 
@@ -850,7 +853,10 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
          int rows, int window, int top_k, float limit, float input_global, int routed_bm,
          const std::optional<at::Tensor>& out_scales, float output_global, bool sum_tokens,
          const std::optional<at::Tensor>& shared) {
-    TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
+    const bool plain = !inputs.empty() && !out_scales && !sum_tokens;
+    TORCH_CHECK(out.is_cuda() && (out.is_contiguous() || (plain && out.dim() == 2 && out.stride(1) == 1 &&
+                                                          out.stride(0) >= out.size(1))),
+                "RDNA requires ROCm output with contiguous rows");
     TORCH_CHECK(!out.is_neg(), "RDNA output must not be a lazy negative view");
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
@@ -909,7 +915,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         } else {
             auto dest = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
             if (sum_tokens) token.out = dest;
-            else p.out = dest;
+            else { p.out = dest; p.out_stride = out.stride(0); }
         }
         if (shared) {
             TORCH_CHECK(!shared->is_neg(), "RDNA shared must not be a lazy negative view");

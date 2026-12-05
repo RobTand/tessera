@@ -158,7 +158,7 @@ def gather(ids, wire):
 
 
 def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit, *,
-             output_global=None, sum_tokens=False, shared=None):
+             output_global=None, sum_tokens=False, shared=None, out=None):
     import torch
 
     gs = _positive_fp32(input_global, "input_global")
@@ -206,15 +206,19 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
         if shared is not None:
             _tensor(shared, shape, torch.bfloat16, device, "shared")
             shared = _resolve_neg(shared)
-        out = a_codes.new_empty(shape, dtype=torch.bfloat16)
+        if out is None:
+            out = a_codes.new_empty(shape, dtype=torch.bfloat16)
+        elif out.shape != shape or out.dtype != torch.bfloat16 or out.device != device or out.stride(-1) != 1:
+            raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
     _extension(a_codes).run(_resolve_all(wire.planes()), _resolve_all((a_codes, a_scales)), _resolve_all(args),
                             out, wire.rows, wire.window_bits, top, inf if limit is None else limit, gs, bm, scales,
                             1. if output_global is None else output_global, sum_tokens, shared)
     return out if scales is None else (out, scales)
 
 
-def dense(wire, a_codes, a_scales, *, input_global=1.):
-    return _forward(wire, a_codes, a_scales, 1, None, input_global, None)
+def dense(wire, a_codes, a_scales, *, input_global=1., out=None):
+    """Write into out when given: a [M, rows] view whose rows may sit in a wider output."""
+    return _forward(wire, a_codes, a_scales, 1, None, input_global, None, out=out)
 
 
 def dense_gate_up(wire, a_codes, a_scales, *, input_global=1., limit=None):
