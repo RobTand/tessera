@@ -67,18 +67,24 @@ the tile knob moves launches and never floats.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
+import threading
 import warnings
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 
 from ._encode_tables import E4M3_NORMAL_BYTES, _lut_cost
-from .window_viterbi import _FUSED_UNAVAILABLE_REASON, _build_mul, fused_available
+from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul,
+                             _load_cuda_extension, fused_available)
 
-__all__ = ["STATS", "SumPlan", "eliminate_fused", "fused_available", "lut_eliminate_refusal",
-           "lut_swap_refusal", "position_costs", "sum_plan", "swap_passes_fused"]
+__all__ = ["STATS", "SumPlan", "eliminate_fused", "eliminate_fused_batched",
+           "fused_available", "lut_eliminate_refusal", "lut_swap_refusal",
+           "position_costs", "sum_plan", "swap_passes_fused",
+           "swap_passes_fused_batched"]
 
 #: The torch releases whose CUDA float32 ``sum`` order this module reproduces,
 #: each held to ``torch.sum`` bitwise by
@@ -110,9 +116,10 @@ _MIN_VECTORISED = 128
 #: split into sub-reductions -- and LUT fits are far shorter.
 _MAX_TARGETS = 33_333_331
 #: ``T`` or ``T,W``: trials per ``_blocks`` program and its warps, both powers
-#: of two.  Unset takes ``_TILE_DEFAULT``.  A measurement knob, never a
-#: correctness one: every program masks its trials and lanes, so every tile
-#: writes the same floats.  Read per fit.
+#: of two.  Unset takes ``_TILE_DEFAULT`` on Triton and enables the CUDA C++
+#: swap path when available; setting it selects the Triton swap path so the
+#: tile knob takes effect.  Never a correctness knob: every program masks its
+#: trials and lanes, so every tile writes the same floats.  Read per fit.
 #:
 #: ``(8, 16)`` keeps ``[T, LANES]`` at 8 fp32 elements per thread at ``LANES=512``
 #: (``89`` regs, ``0`` spills, ``0`` STL/LDL across ``LANES=32..512`` on GB10
@@ -277,6 +284,7 @@ class _Kernels:
     stage: object
     accept: object
     eliminate: object
+    eliminate_batched: object
 
 
 def _build() -> _Kernels:
@@ -489,31 +497,23 @@ def _build() -> _Kernels:
             lo = tl.where(act & (nearer == 0), mid + 1, lo)
         return lo
 
-    @triton.jit(do_not_specialize=["n", "bracket", "rounds"])
-    def _eliminate(ss, ws, tab, kept, n, bracket, rounds,
-                   VEC: tl.constexpr, BLOCK: tl.constexpr):
-        """Every elimination round in one program; writes the survivors' indices to ``kept``.
-
-        Entry ``k`` owns the sorted targets ``[bnd[k], bnd[next live])``.  A
-        round drops the live entry of least loss (the first NaN, else the
-        first minimum: ``argmin``), splits its targets between its two live
-        neighbours at the first one nearer the right, and re-sums those two
-        neighbours' losses from their targets.  Every other entry's targets
-        and neighbours are unchanged, so its loss is too.
-        """
+    @triton.jit
+    def _eliminate_body(ss_u, ws_u, tab_u, kept_u, n, bracket, rounds,
+                        VEC: tl.constexpr, BLOCK: tl.constexpr):
+        """Shared greedy backward elimination over one unit's sorted targets."""
         idx = tl.arange(0, VEC)
         alive = idx < bracket
-        t = tl.load(tab + idx, mask=alive, other=0.0)
-        t_prev = tl.load(tab + idx - 1, mask=alive & (idx > 0), other=0.0)
-        bnd = _first_nearer(ss, tl.zeros([VEC], tl.int32), tl.zeros([VEC], tl.int32) + n,
+        t = tl.load(tab_u + idx, mask=alive, other=0.0)
+        t_prev = tl.load(tab_u + idx - 1, mask=alive & (idx > 0), other=0.0)
+        bnd = _first_nearer(ss_u, tl.zeros([VEC], tl.int32), tl.zeros([VEC], tl.int32) + n,
                             t_prev, t)
         bnd = tl.where(idx == 0, 0, bnd)
         loss = tl.full([VEC], float("inf"), tl.float32)
         for k in range(0, bracket):
             a = _pick(bnd, idx, k)
             b = tl.where(k + 1 < bracket, _pick(bnd, idx, k + 1), n)
-            val = _segment_loss(ss, ws, a, b, tl.load(tab + tl.maximum(k - 1, 0)),
-                                tl.load(tab + k), tl.load(tab + tl.minimum(k + 1, bracket - 1)),
+            val = _segment_loss(ss_u, ws_u, a, b, tl.load(tab_u + tl.maximum(k - 1, 0)),
+                                tl.load(tab_u + k), tl.load(tab_u + tl.minimum(k + 1, bracket - 1)),
                                 k > 0, k + 1 < bracket, BLOCK)
             loss = tl.where(idx == k, val, loss)
         for _ in range(0, rounds):
@@ -527,34 +527,118 @@ def _build() -> _Kernels:
             lc, rc = tl.maximum(left, 0), tl.minimum(right, bracket - 1)
             alive = alive & (idx != drop)
             loss = tl.where(idx == drop, float("inf"), loss)
-            t_l, t_r = tl.load(tab + lc), tl.load(tab + rc)
+            t_l, t_r = tl.load(tab_u + lc), tl.load(tab_u + rc)
             a = _pick(bnd, idx, drop)
             end = tl.where(has_r, _pick(bnd, idx, rc), n)
             split_hi = tl.where(has_l & has_r, end, a)
-            split = tl.where(has_l & has_r, _first_nearer(ss, a, split_hi, t_l, t_r), a)
+            split = tl.where(has_l & has_r, _first_nearer(ss_u, a, split_hi, t_l, t_r), a)
             bnd = tl.where((idx == right) & has_r, split, bnd)
             far_l = tl.max(tl.where(alive & (idx < left), idx, -1), axis=0)
             far_r = tl.min(tl.where(alive & (idx > right), idx, VEC), axis=0)
             a_l = _pick(bnd, idx, lc)
-            val = _segment_loss(ss, ws, a_l, tl.where(has_l, tl.where(has_r, split, n), a_l),
-                                tl.load(tab + tl.maximum(far_l, 0)), t_l, t_r,
+            val = _segment_loss(ss_u, ws_u, a_l, tl.where(has_l, tl.where(has_r, split, n), a_l),
+                                tl.load(tab_u + tl.maximum(far_l, 0)), t_l, t_r,
                                 far_l >= 0, has_r, BLOCK)
             loss = tl.where((idx == left) & has_l, val, loss)
             b_r = tl.where(far_r < VEC, _pick(bnd, idx, tl.minimum(far_r, VEC - 1)), n)
-            val = _segment_loss(ss, ws, split, tl.where(has_r, b_r, split), t_l, t_r,
-                                tl.load(tab + tl.minimum(far_r, bracket - 1)),
+            val = _segment_loss(ss_u, ws_u, split, tl.where(has_r, b_r, split), t_l, t_r,
+                                tl.load(tab_u + tl.minimum(far_r, bracket - 1)),
                                 has_l, far_r < VEC, BLOCK)
             loss = tl.where((idx == right) & has_r, val, loss)
         pos = tl.cumsum(alive.to(tl.int32), axis=0) - 1
-        tl.store(kept + pos, idx.to(tl.int64), mask=alive)
+        tl.store(kept_u + pos, idx.to(tl.int64), mask=alive)
+
+    @triton.jit(do_not_specialize=["n", "bracket", "rounds"])
+    def _eliminate(ss, ws, tab, kept, n, bracket, rounds,
+                   VEC: tl.constexpr, BLOCK: tl.constexpr):
+        """Every elimination round in one program; writes the survivors' indices to ``kept``.
+
+        Entry ``k`` owns the sorted targets ``[bnd[k], bnd[next live])``.  A
+        round drops the live entry of least loss (the first NaN, else the
+        first minimum: ``argmin``), splits its targets between its two live
+        neighbours at the first one nearer the right, and re-sums those two
+        neighbours' losses from their targets.  Every other entry's targets
+        and neighbours are unchanged, so its loss is too.
+        """
+        _eliminate_body(ss, ws, tab, kept, n, bracket, rounds, VEC, BLOCK)
+
+    @triton.jit(do_not_specialize=["n", "tab_stride", "entries"])
+    def _eliminate_batched(ss, ws, tabs, kept, brackets, rounds_arr, n, tab_stride, entries,
+                           VEC: tl.constexpr, BLOCK: tl.constexpr):
+        """Batched ``_eliminate``: program ``pid`` runs unit ``pid`` across SMs."""
+        pid = tl.program_id(0).to(tl.int64)
+        _eliminate_body(
+            ss + pid * n,
+            ws + pid * n,
+            tabs + pid * tab_stride,
+            kept + pid * entries,
+            n,
+            tl.load(brackets + pid),
+            tl.load(rounds_arr + pid),
+            VEC,
+            BLOCK,
+        )
 
     return _Kernels(suffix=_suffix, prefix=_prefix, blocks=_blocks, stage=_stage,
-                    accept=_accept, eliminate=_eliminate)
+                    accept=_accept, eliminate=_eliminate, eliminate_batched=_eliminate_batched)
 
 
 @functools.lru_cache(maxsize=1)
 def _kernels() -> _Kernels:
     return _build()
+
+
+#: Producer-only batched CUDA C++ swap passes (relative to ``tessera``).
+_CUDA_SOURCE_REL = "csrc/lut_fused.cu"
+_CUDA_MAX_ENTRIES = 128
+_CUDA_TRIALS_PER_CTA = 8
+_CUDA_EXT_LOCK = threading.Lock()
+_CUDA_EXT_CACHE: dict = {}
+
+
+def _cuda_source_path() -> Path:
+    return Path(__file__).resolve().parent / _CUDA_SOURCE_REL
+
+
+def _cuda_ext_status(device) -> tuple:
+    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
+        return "no_toolchain", "CUDA unavailable or HIP build"
+    cap = torch.cuda.get_device_capability(device)
+    if cap not in _CUDA_EXT_CACHE:
+        with _CUDA_EXT_LOCK:
+            if cap not in _CUDA_EXT_CACHE:
+                res = _load_cuda_extension(
+                    _cuda_source_path(),
+                    "tessera_lut_fused",
+                    cap,
+                    default_ext_dir="~/tmp/torch-ext-lut",
+                    extra_cflags=["-O3", "-std=c++20"],
+                    extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
+                )
+                if res[0] == "build_failed":
+                    warnings.warn(
+                        f"tessera.lut_fused: CUDA C++ extension build failed ({res[1]}); "
+                        "falling back to Triton LUT swap passes.",
+                        RuntimeWarning, stacklevel=2,
+                    )
+                _CUDA_EXT_CACHE[cap] = res
+    return _CUDA_EXT_CACHE[cap]
+
+
+def _cuda_ext(device):
+    status, payload = _cuda_ext_status(device)
+    return payload if status == "loaded" else None
+
+
+def _can_use_cuda(device: torch.device, entries: int, trials: int) -> object:
+    if os.environ.get(_TILE_ENV, "") != "":
+        return None
+    if entries < 1 or entries > _CUDA_MAX_ENTRIES or trials > 65535 * _CUDA_TRIALS_PER_CTA:
+        return None
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            return None
+    return _cuda_ext(device)
 
 
 def _launch_costs(kernels: _Kernels, plan: SumPlan, s, w, dist, vals, cost, blk,
@@ -586,29 +670,38 @@ def position_costs(targets: torch.Tensor, weights: torch.Tensor, table: torch.Te
     """
     import triton
 
-    kernels = _kernels()
     s, w = targets.contiguous().resolve_neg(), weights.contiguous().resolve_neg()
     tab, vals = table.contiguous().resolve_neg(), values.contiguous().resolve_neg()
     n, entries, trials = s.numel(), tab.numel(), vals.numel()
     if not 0 <= position < entries:
         raise ValueError(f"position {position} is not an entry of a {entries}-entry table")
     device = s.device
-    cost = torch.empty(trials, dtype=torch.float32, device=device)
-    if trials == 0:
+    ctx = torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+    with ctx:
+        cost = torch.empty(trials, dtype=torch.float32, device=device)
+        if trials == 0:
+            return cost
+        plan = _plan(s)
+        blk = (torch.empty(trials * plan.blocks, dtype=torch.float32, device=device)
+               if plan.blocks > 1 else cost)
+        ext = _can_use_cuda(device, entries, trials)
+        if ext is not None:
+            ext.position_costs_cuda(
+                s, w, tab, vals, cost, blk, int(position),
+                plan.lanes, plan.blocks, plan.step, plan.vectors,
+            )
+            return cost
+        kernels = _kernels()
+        suf = torch.empty(entries * n, dtype=torch.float32, device=device)
+        pre = torch.full((n,), float("inf"), dtype=torch.float32, device=device)
+        dist = torch.empty(n, dtype=torch.float32, device=device)
+        grid = (triton.cdiv(n, _ELEMENTS),)
+        kernels.suffix[grid](s, tab, suf, n, entries, BLOCK=_ELEMENTS, enable_fp_fusion=False)
+        for i in range(position + 1):
+            kernels.prefix[grid](s, tab, suf, pre, dist, n, i, BLOCK=_ELEMENTS,
+                                 enable_fp_fusion=False)
+        _launch_costs(kernels, plan, s, w, dist, vals, cost, blk, trials, _resolve_tile())
         return cost
-    plan = _plan(s)
-    suf = torch.empty(entries * n, dtype=torch.float32, device=device)
-    pre = torch.full((n,), float("inf"), dtype=torch.float32, device=device)
-    dist = torch.empty(n, dtype=torch.float32, device=device)
-    grid = (triton.cdiv(n, _ELEMENTS),)
-    kernels.suffix[grid](s, tab, suf, n, entries, BLOCK=_ELEMENTS, enable_fp_fusion=False)
-    for i in range(position + 1):
-        kernels.prefix[grid](s, tab, suf, pre, dist, n, i, BLOCK=_ELEMENTS,
-                             enable_fp_fusion=False)
-    blk = (torch.empty(trials * plan.blocks, dtype=torch.float32, device=device)
-           if plan.blocks > 1 else cost)
-    _launch_costs(kernels, plan, s, w, dist, vals, cost, blk, trials, _resolve_tile())
-    return cost
 
 
 #: ``_eliminate``'s register width: the most bracket entries one program holds.
@@ -673,17 +766,87 @@ def eliminate_fused(targets: torch.Tensor, weights: torch.Tensor, table: torch.T
     already a race there.  Here the order is
     fixed by the sorted run alone, so the same targets give the same table.
     """
-    kernels = _kernels()
-    bracket = table.numel()
-    order = torch.sort(targets, stable=True)
-    ss = order.values.contiguous()
-    ws = weights.index_select(0, order.indices).contiguous()
-    kept = torch.empty(entries, dtype=torch.long, device=targets.device)
-    kernels.eliminate[(1,)](
-        ss, ws, table.contiguous().resolve_neg(), kept, ss.numel(), bracket, bracket - entries,
-        VEC=_ELIMINATE_VEC, BLOCK=_ELIMINATE_BLOCK, num_warps=4, enable_fp_fusion=False,
-    )
-    return kept
+    ctx = torch.cuda.device(targets.device) if targets.is_cuda else contextlib.nullcontext()
+    with ctx:
+        kernels = _kernels()
+        bracket = table.numel()
+        order = torch.sort(targets, stable=True)
+        ss = order.values.contiguous()
+        ws = weights.index_select(0, order.indices).contiguous()
+        kept = torch.empty(entries, dtype=torch.long, device=targets.device)
+        kernels.eliminate[(1,)](
+            ss, ws, table.contiguous().resolve_neg(), kept, ss.numel(), bracket, bracket - entries,
+            VEC=_ELIMINATE_VEC, BLOCK=_ELIMINATE_BLOCK, num_warps=4, enable_fp_fusion=False,
+        )
+        return kept
+
+
+def eliminate_fused_batched(
+    targets_list: "list[torch.Tensor]",
+    weights_list: "list[torch.Tensor]",
+    tables_list: "list[torch.Tensor]",
+    entries: int,
+) -> "list[torch.Tensor]":
+    """Run ``eliminate_fused`` across a batch of CUDA units in one sort + one launch.
+
+    Units sharing a target count ``n`` on one device are sorted together along
+    ``dim=1`` (identical per-row stable sort) and eliminated in one ``(B,)``
+    Triton launch across SMs, returning the exact same ascending ``int64``
+    indices as serial ``eliminate_fused``.
+    """
+    count = len(targets_list)
+    if len(weights_list) != count or len(tables_list) != count:
+        raise ValueError(
+            f"eliminate_fused_batched expects equal-length lists, got "
+            f"targets={count}, weights={len(weights_list)}, tables={len(tables_list)}"
+        )
+    if count == 0:
+        return []
+    for idx, (t, w, tab) in enumerate(zip(targets_list, weights_list, tables_list)):
+        reason = lut_eliminate_refusal(t, w, tab, entries)
+        if reason is not None:
+            raise ValueError(f"eliminate_fused_batched refused unit {idx}: {reason}")
+    if count == 1:
+        t0 = targets_list[0]
+        with torch.cuda.device(t0.device):
+            return [eliminate_fused(t0, weights_list[0], tables_list[0], entries)]
+    device = targets_list[0].device
+    n = targets_list[0].numel()
+    same_device = all(t.device == device for t in targets_list)
+    if not same_device:
+        out = []
+        for t, w, tab in zip(targets_list, weights_list, tables_list):
+            with torch.cuda.device(t.device):
+                out.append(eliminate_fused(t, w, tab, entries))
+        return out
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing() or not all(t.numel() == n for t in targets_list):
+            return [
+                eliminate_fused(t, w, tab, entries)
+                for t, w, tab in zip(targets_list, weights_list, tables_list)
+            ]
+        kernels = _kernels()
+        with torch.no_grad():
+            targets_b = torch.stack([t.detach().contiguous().resolve_neg() for t in targets_list])
+            weights_b = torch.stack([w.detach().contiguous().resolve_neg() for w in weights_list])
+            order = torch.sort(targets_b, dim=1, stable=True)
+            ss = order.values.contiguous()
+            ws = weights_b.gather(1, order.indices).contiguous()
+            brackets = [tab.numel() for tab in tables_list]
+            max_br = max(brackets)
+            tabs_b = torch.zeros((count, max_br), dtype=torch.float32, device=device)
+            for idx, tab in enumerate(tables_list):
+                tabs_b[idx, : brackets[idx]] = tab.detach().contiguous().resolve_neg()
+            br_cpu = torch.tensor(brackets, dtype=torch.int32)
+            rd_cpu = torch.tensor([b - entries for b in brackets], dtype=torch.int32)
+            brackets_t = br_cpu.pin_memory().to(device, non_blocking=True)
+            rounds_t = rd_cpu.pin_memory().to(device, non_blocking=True)
+            kept_b = torch.empty((count, entries), dtype=torch.long, device=device)
+            kernels.eliminate_batched[(count,)](
+                ss, ws, tabs_b, kept_b, brackets_t, rounds_t, n, max_br, entries,
+                VEC=_ELIMINATE_VEC, BLOCK=_ELIMINATE_BLOCK, num_warps=4, enable_fp_fusion=False,
+            )
+            return list(kept_b.unbind(0))
 
 
 def _fall_back(nonfinite: bool, plan: SumPlan) -> None:
@@ -700,6 +863,180 @@ def _fall_back(nonfinite: bool, plan: SumPlan) -> None:
     return None
 
 
+@dataclass
+class _SwapState:
+    idx: int
+    s: torch.Tensor
+    w: torch.Tensor
+    plan: SumPlan
+    first: int
+    swaps: int
+    grid: torch.Tensor
+    tab: torch.Tensor
+    cand: torch.Tensor
+    inuse: torch.Tensor
+    unused: torch.Tensor
+    vals: torch.Tensor
+    suf: torch.Tensor
+    pre: torch.Tensor
+    dist: torch.Tensor
+    cost: torch.Tensor
+    blk: torch.Tensor
+    base: torch.Tensor
+    flags: torch.Tensor
+    first_cost: torch.Tensor
+
+
+def _swap_passes_cuda_group(ext, states: "list[_SwapState]", lanes: int,
+                            results: list) -> None:
+    """Run batched CUDA C++ swap passes over ``states`` sharing ``lanes``."""
+    first_byte = E4M3_NORMAL_BYTES[0]
+    ext.init_unused_batched_cuda(
+        [st.inuse for st in states],
+        [st.unused for st in states],
+        [st.vals for st in states],
+        [st.grid for st in states],
+        [st.flags for st in states],
+    )
+    active = list(states)
+    need_final_check: list[_SwapState] = []
+    max_swaps = max(st.swaps for st in active)
+    for p in range(max_swaps):
+        if not active:
+            break
+        first_refs: list[torch.Tensor] = []
+        for st in active:
+            running = _lut_cost(st.s, st.w, st.tab).to(torch.float64)
+            if p:
+                st.flags[1:2].add_((st.base != running).to(torch.int32))
+            st.base.copy_(running)
+            st.flags[0].zero_()
+            if p == 0:
+                trial = st.tab.clone()
+                trial[0] = st.vals[0]
+                first_refs.append(_lut_cost(st.s, st.w, trial))
+        ext.swap_pass_batched_cuda(
+            [st.s for st in active],
+            [st.w for st in active],
+            [st.suf for st in active],
+            [st.pre for st in active],
+            [st.dist for st in active],
+            [st.tab for st in active],
+            [st.cand for st in active],
+            [st.inuse for st in active],
+            [st.unused for st in active],
+            [st.vals for st in active],
+            [st.grid for st in active],
+            [st.cost for st in active],
+            [st.blk for st in active],
+            [st.base for st in active],
+            [st.flags for st in active],
+            [st.first_cost if p == 0 else None for st in active],
+            lanes,
+            [st.plan.blocks for st in active],
+            [st.plan.step for st in active],
+            [st.plan.vectors for st in active],
+        )
+        if p == 0:
+            for st, fref in zip(active, first_refs):
+                st.flags[1:2].add_((fref != st.first_cost[0]).to(torch.int32))
+        all_flags = torch.stack([st.flags for st in active]).tolist()
+        next_active: list[_SwapState] = []
+        for st, (improved, differed, nonfinite) in zip(active, all_flags):
+            if nonfinite or differed:
+                _fall_back(bool(nonfinite), st.plan)
+                results[st.idx] = None
+            elif not improved:
+                STATS["fused"] += 1
+                results[st.idx] = (st.tab, st.cand.to(torch.long) + (st.first + first_byte))
+            elif p + 1 >= st.swaps:
+                need_final_check.append(st)
+            else:
+                next_active.append(st)
+        active = next_active
+
+    if need_final_check:
+        diffs = torch.stack([
+            _lut_cost(st.s, st.w, st.tab).to(torch.float64) != st.base
+            for st in need_final_check
+        ]).tolist()
+        for st, differed in zip(need_final_check, diffs):
+            if differed:
+                _fall_back(False, st.plan)
+                results[st.idx] = None
+            else:
+                STATS["fused"] += 1
+                results[st.idx] = (st.tab, st.cand.to(torch.long) + (st.first + first_byte))
+
+
+def swap_passes_fused_batched(items: "list[tuple]") -> list:
+    """Run ``swap_passes_fused`` across a batch of admitted CUDA units.
+
+    Each item is ``(targets, weights, table, candidate_bytes, grid_values,
+    first, last, swaps)``. Returns a list of ``(table, candidate_bytes)`` or
+    ``None`` (on tripwire) per item, bit-identical to serial
+    ``swap_passes_fused``.
+    """
+    count = len(items)
+    if count == 0:
+        return []
+    results: list = [None] * count
+    first_byte = E4M3_NORMAL_BYTES[0]
+    by_group: dict[tuple, list[_SwapState]] = {}
+    triton_items: list[tuple[int, tuple]] = []
+
+    for idx, item in enumerate(items):
+        targets, weights, table, candidate_bytes, grid_values, first, last, swaps = item
+        entries = table.numel()
+        bracket = last - first
+        trials = bracket - entries
+        if swaps <= 0 or trials <= 0:
+            results[idx] = (table, candidate_bytes)
+            continue
+        device = targets.device
+        ext = _can_use_cuda(device, entries, trials)
+        if ext is None:
+            triton_items.append((idx, item))
+            continue
+        with torch.cuda.device(device):
+            s = targets.detach().contiguous().resolve_neg()
+            w = weights.detach().contiguous().resolve_neg()
+            n = s.numel()
+            plan = _plan(s)
+            grid = grid_values[first:last].detach().contiguous().resolve_neg()
+            tab = table.detach().contiguous().clone()
+            cand = (candidate_bytes - (first + first_byte)).to(torch.int32)
+            inuse = torch.zeros(bracket, dtype=torch.int8, device=device)
+            inuse.index_fill_(0, cand.to(torch.long), 1)
+            unused = torch.empty(trials, dtype=torch.int32, device=device)
+            vals = torch.empty(trials, dtype=torch.float32, device=device)
+            suf = torch.empty(entries * n, dtype=torch.float32, device=device)
+            pre = torch.empty(n, dtype=torch.float32, device=device)
+            dist = torch.empty(n, dtype=torch.float32, device=device)
+            cost = torch.empty(trials, dtype=torch.float32, device=device)
+            blk = (torch.empty(trials * plan.blocks, dtype=torch.float32, device=device)
+                   if plan.blocks > 1 else cost)
+            base = torch.empty((), dtype=torch.float64, device=device)
+            flags = torch.zeros(3, dtype=torch.int32, device=device)
+            flags[2] = ~(torch.isfinite(s).all() & torch.isfinite(w).all())
+            first_cost = torch.empty(1, dtype=torch.float32, device=device)
+        st = _SwapState(
+            idx=idx, s=s, w=w, plan=plan, first=first, swaps=swaps,
+            grid=grid, tab=tab, cand=cand, inuse=inuse, unused=unused,
+            vals=vals, suf=suf, pre=pre, dist=dist, cost=cost, blk=blk,
+            base=base, flags=flags, first_cost=first_cost,
+        )
+        by_group.setdefault((device, plan.lanes, ext), []).append(st)
+
+    for (dev, lanes, ext), states in by_group.items():
+        with torch.cuda.device(dev):
+            _swap_passes_cuda_group(ext, states, lanes, results)
+
+    for idx, item in triton_items:
+        results[idx] = _swap_passes_triton(*item)
+    return results
+
+
 def swap_passes_fused(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor,
                       candidate_bytes: torch.Tensor, grid_values: torch.Tensor,
                       first: int, last: int, swaps: int):
@@ -711,74 +1048,92 @@ def swap_passes_fused(targets: torch.Tensor, weights: torch.Tensor, table: torch
     reference from the same arguments, which this does not modify.
     ``lut_swap_refusal`` must have admitted the call.
     """
-    import triton
-
     entries = table.numel()
     bracket = last - first
     trials = bracket - entries
     if swaps <= 0 or trials <= 0:
         # No pass has a trial to take: each reads the running cost and stops.
         return table, candidate_bytes
+    if _can_use_cuda(targets.device, entries, trials) is not None:
+        return swap_passes_fused_batched([
+            (targets, weights, table, candidate_bytes, grid_values, first, last, swaps)
+        ])[0]
+    return _swap_passes_triton(targets, weights, table, candidate_bytes, grid_values,
+                               first, last, swaps)
+
+
+def _swap_passes_triton(targets: torch.Tensor, weights: torch.Tensor, table: torch.Tensor,
+                        candidate_bytes: torch.Tensor, grid_values: torch.Tensor,
+                        first: int, last: int, swaps: int):
+    import triton
+
+    entries = table.numel()
+    bracket = last - first
+    trials = bracket - entries
+    if swaps <= 0 or trials <= 0:
+        return table, candidate_bytes
 
     kernels = _kernels()
     device = targets.device
-    s, w = targets.contiguous().resolve_neg(), weights.contiguous().resolve_neg()
-    n = s.numel()
-    plan = _plan(s)
-    tile = _resolve_tile()
-    first_byte = E4M3_NORMAL_BYTES[0]
+    ctx = torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+    with ctx:
+        s, w = targets.contiguous().resolve_neg(), weights.contiguous().resolve_neg()
+        n = s.numel()
+        plan = _plan(s)
+        tile = _resolve_tile()
+        first_byte = E4M3_NORMAL_BYTES[0]
 
-    grid = grid_values[first:last].contiguous().resolve_neg()
-    tab = table.contiguous().clone()
-    cand = (candidate_bytes - (first + first_byte)).to(torch.int32)
-    inuse = torch.zeros(bracket, dtype=torch.int8, device=device)
-    inuse.index_fill_(0, cand.to(torch.long), 1)
-    unused = torch.empty(trials, dtype=torch.int32, device=device)
-    vals = torch.empty(trials, dtype=torch.float32, device=device)
-    suf = torch.empty(entries * n, dtype=torch.float32, device=device)
-    pre = torch.empty(n, dtype=torch.float32, device=device)
-    dist = torch.empty(n, dtype=torch.float32, device=device)
-    cost = torch.empty(trials, dtype=torch.float32, device=device)
-    blk = (torch.empty(trials * plan.blocks, dtype=torch.float32, device=device)
-           if plan.blocks > 1 else cost)
-    base = torch.empty((), dtype=torch.float64, device=device)
-    # [a trial was taken this pass, the replica differed from torch, non-finite input]
-    flags = torch.zeros(3, dtype=torch.int32, device=device)
-    flags[2] = ~(torch.isfinite(s).all() & torch.isfinite(w).all())
+        grid = grid_values[first:last].contiguous().resolve_neg()
+        tab = table.contiguous().clone()
+        cand = (candidate_bytes - (first + first_byte)).to(torch.int32)
+        inuse = torch.zeros(bracket, dtype=torch.int8, device=device)
+        inuse.index_fill_(0, cand.to(torch.long), 1)
+        unused = torch.empty(trials, dtype=torch.int32, device=device)
+        vals = torch.empty(trials, dtype=torch.float32, device=device)
+        suf = torch.empty(entries * n, dtype=torch.float32, device=device)
+        pre = torch.empty(n, dtype=torch.float32, device=device)
+        dist = torch.empty(n, dtype=torch.float32, device=device)
+        cost = torch.empty(trials, dtype=torch.float32, device=device)
+        blk = (torch.empty(trials * plan.blocks, dtype=torch.float32, device=device)
+               if plan.blocks > 1 else cost)
+        base = torch.empty((), dtype=torch.float64, device=device)
+        # [a trial was taken this pass, the replica differed from torch, non-finite input]
+        flags = torch.zeros(3, dtype=torch.int32, device=device)
+        flags[2] = ~(torch.isfinite(s).all() & torch.isfinite(w).all())
 
-    egrid = (triton.cdiv(n, _ELEMENTS),)
-    kernels.accept[(1,)](cost, base, tab, cand, inuse, unused, vals, grid, flags,
-                         0, 0, bracket, num_warps=1, enable_fp_fusion=False)
-    improved = 0
-    for p in range(swaps):
-        running = _lut_cost(s, w, tab).to(torch.float64)
-        if p:
-            # The pass before improved, so its last running cost is a replica
-            # sum of exactly this table, which torch has just summed.
-            flags[1:2].add_((base != running).to(torch.int32))
-        base.copy_(running)
-        flags[0].zero_()
-        kernels.suffix[egrid](s, tab, suf, n, entries, BLOCK=_ELEMENTS,
-                              enable_fp_fusion=False)
-        pre.fill_(float("inf"))
-        for i in range(entries):
-            kernels.prefix[egrid](s, tab, suf, pre, dist, n, i, BLOCK=_ELEMENTS,
+        egrid = (triton.cdiv(n, _ELEMENTS),)
+        kernels.accept[(1,)](cost, base, tab, cand, inuse, unused, vals, grid, flags,
+                             0, 0, bracket, num_warps=1, enable_fp_fusion=False)
+        improved = 0
+        for p in range(swaps):
+            running = _lut_cost(s, w, tab).to(torch.float64)
+            if p:
+                # The pass before improved, so its last running cost is a replica
+                # sum of exactly this table, which torch has just summed.
+                flags[1:2].add_((base != running).to(torch.int32))
+            base.copy_(running)
+            flags[0].zero_()
+            kernels.suffix[egrid](s, tab, suf, n, entries, BLOCK=_ELEMENTS,
                                   enable_fp_fusion=False)
-            _launch_costs(kernels, plan, s, w, dist, vals, cost, blk, trials, tile)
-            if p == 0 and i == 0:
-                trial = tab.clone()
-                trial[0] = vals[0]
-                flags[1:2].add_((_lut_cost(s, w, trial) != cost[0]).to(torch.int32))
-            kernels.accept[(1,)](cost, base, tab, cand, inuse, unused, vals, grid, flags,
-                                 i, trials, bracket, num_warps=1, enable_fp_fusion=False)
-        improved, differed, nonfinite = flags.tolist()
-        if nonfinite or differed:
-            return _fall_back(bool(nonfinite), plan)
-        if not improved:
-            break
-    if improved:
-        # ``swaps`` ran out on an improving pass: hold its running cost to torch too.
-        if bool(_lut_cost(s, w, tab).to(torch.float64) != base):
-            return _fall_back(False, plan)
-    STATS["fused"] += 1
-    return tab, cand.to(torch.long) + (first + first_byte)
+            pre.fill_(float("inf"))
+            for i in range(entries):
+                kernels.prefix[egrid](s, tab, suf, pre, dist, n, i, BLOCK=_ELEMENTS,
+                                      enable_fp_fusion=False)
+                _launch_costs(kernels, plan, s, w, dist, vals, cost, blk, trials, tile)
+                if p == 0 and i == 0:
+                    trial = tab.clone()
+                    trial[0] = vals[0]
+                    flags[1:2].add_((_lut_cost(s, w, trial) != cost[0]).to(torch.int32))
+                kernels.accept[(1,)](cost, base, tab, cand, inuse, unused, vals, grid, flags,
+                                     i, trials, bracket, num_warps=1, enable_fp_fusion=False)
+            improved, differed, nonfinite = flags.tolist()
+            if nonfinite or differed:
+                return _fall_back(bool(nonfinite), plan)
+            if not improved:
+                break
+        if improved:
+            # ``swaps`` ran out on an improving pass: hold its running cost to torch too.
+            if bool(_lut_cost(s, w, tab).to(torch.float64) != base):
+                return _fall_back(False, plan)
+        STATS["fused"] += 1
+        return tab, cand.to(torch.long) + (first + first_byte)
