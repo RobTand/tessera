@@ -8090,7 +8090,9 @@ the cutter, not in the exporter's comment. Both keys go into
 `tessera_config.json` (`export._write_config`) and into the loader-visible
 `quantization_config` (`tessera.export_serving`,
 `serving_parts.merge_serving_parts`), because those are two different configs
-and only the second is what vLLM hands the plugin.
+and only the second is what vLLM hands the plugin. Part validation and assembly
+require a Boolean `tp_agnostic` and a non-negative integer `schema_minor` when
+the keys are present. Assembly requires all parts to agree on these declarations.
 
 `TesseraConfig._require_a_cutter` now asks two questions, not one:
 `sharding.require_a_cutter` (does this **build** carry `slicing.slice_unit`?) and
@@ -9038,10 +9040,12 @@ Both export wrappers require `PART_BOUND_S` in 1..2700; zero refuses rather
 than disabling GNU timeout. Completion and verified skip call the source-aware
 `serving_parts.validate_serving_part`, reusing assembly's single
 `_prove_part_contents` owner for exact source ownership/stamped shards, complete
-index, actual tensor headers and output seals/shards. The same proof matches
-the model config to the source and the research MoE metadata to the sealed
-identity. It requires `quantization_config.format` and a list of strings in
-`quantization_config.ignore`. A part cannot ignore a target it declares.
+index, actual tensor headers and output seals/shards. Both paths reject duplicate
+keys in the part manifest, part config, part index and source config. The proof
+compares JSON values by type and value, including nested values. It matches the
+model config to the source and the research MoE metadata to the sealed identity.
+It requires a nonblank string in `quantization_config.format` and a list of
+strings in `quantization_config.ignore`. A part cannot ignore a target it declares.
 Assembly also checks for conflicts between parts. Missing sealed payloads
 retain the serial file-open refusal; extra/unindexed shards still refuse
 directory coverage before publication. Integer partition/batch

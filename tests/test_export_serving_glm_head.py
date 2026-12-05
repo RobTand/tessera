@@ -25,7 +25,7 @@ from tessera.serving.contract import (
 from tessera.serving.head_route import require_head_geometry
 from tessera.serving.scheme import parse_compact_blob_for_scheme, parse_tessera_blob_for_scheme
 from tessera.serving_parts import (
-    merge_serving_parts, sha256_file, source_identity, source_part_identity, validate_serving_part,
+    consumed_input_content, merge_serving_parts, sha256_file, source_identity, source_part_identity, validate_serving_part,
     wire_input_scale_key,
 )
 from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
@@ -134,6 +134,147 @@ def test_qwen4_head_rejects_invalid_part_config(tmp_path, bf16_head_control, fie
         qconfig[field] = value
     path.write_text(json.dumps(config))
     assert_part_refused([part], src, tmp_path / "merged", reason)
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("tp_agnostic", 1),
+    ("schema_minor", True),
+    ("schema_minor", 7.0),
+    ("schema_minor", -1),
+    ("format", None),
+    ("format", ""),
+    ("format", " "),
+])
+def test_part_rejects_invalid_json_carrier(tmp_path, bf16_head_control, field, value):
+    src, control, _ = bf16_head_control
+    part = copytree(control, tmp_path / "part")
+    path = part / "tessera_part_config.json"
+    config = json.loads(path.read_text())
+    qconfig = config["quantization_config"]
+    assert type(qconfig.pop("tp_agnostic")) is bool
+    assert type(qconfig.pop("schema_minor")) is int
+    path.write_text(json.dumps(config))
+    merge_control(part, src)
+    merged = json.loads((tmp_path / "control" / "config.json").read_text())["quantization_config"]
+    assert {"schema_minor", "tp_agnostic"}.isdisjoint(merged)
+
+    qconfig[field] = value
+    path.write_text(json.dumps(config))
+    assert_part_refused([part], src, tmp_path / "merged", rf"quantization_config\.{field}")
+
+
+@pytest.mark.parametrize(("filename", "key", "shadow"), [
+    ("tessera_part_config.json", "ignore", ["language_model.lm_head"]),
+    ("model.safetensors.index.json", "weight_map", {}),
+    ("config.json", "tie_word_embeddings", True),
+])
+def test_merge_rejects_duplicate_json_keys(tmp_path, bf16_head_control, filename, key, shadow):
+    src, control, _ = bf16_head_control
+    src = copytree(src, tmp_path / "source")
+    part = copytree(control, tmp_path / "part")
+    merge_control(part, src)
+    path = (src if filename == "config.json" else part) / filename
+    original = path.read_text()
+    marker = json.dumps(key) + ":"
+    assert marker in original
+    path.write_text(original.replace(marker, marker + json.dumps(shadow) + "," + marker, 1))
+    if path.parent == src:
+        manifest_path = part / "tessera_serving_manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        stamp = manifest["export_partition"]["identity"]["source"]
+        stamp["config_sha256"] = stamp["auxiliary_sha256"][filename] = sha256_file(path)
+        manifest_path.write_text(json.dumps(manifest))
+
+    assert_part_refused([part], src, tmp_path / "merged", f"duplicate JSON object key: {key}")
+
+
+@pytest.mark.parametrize(("field", "original", "changed"), [
+    ("tie_word_embeddings", False, 0),
+    ("test_metadata", {"flags": [True]}, {"flags": [1]}),
+    ("test_metadata", {"values": [0]}, {"values": [0.0]}),
+    pytest.param("test_metadata", {"values": [-0.0]}, {"values": [0.0]}, id="signed-zero"),
+])
+def test_part_rejects_model_config_type_drift(tmp_path, field, original, changed):
+    source = config(64, 32)
+    source["architectures"] = [QWEN4]
+    source[field] = original
+    src = _write(tmp_path, {HEAD: torch.ones(64, 32, dtype=torch.bfloat16)}, source)
+    part = head_part(src, BF16_CHOICE)
+    merge_control(part, src)
+    path = part / "tessera_part_config.json"
+    config_record = json.loads(path.read_text())
+    config_record[field] = changed
+    path.write_text(json.dumps(config_record))
+    assert_part_refused([part], src, tmp_path / "merged", r"model config disagrees with source identity")
+
+
+@pytest.mark.parametrize("carrier", ["tp_agnostic", "identity"])
+def test_merge_rejects_type_drift_between_parts(tmp_path, monkeypatch, carrier):
+    src = qwen4_source(tmp_path, 64, 32, **{STACK + ".0.down_proj.weight": torch.ones(32, 32)})
+    parts = [
+        run_export(src, monkeypatch, {HEAD: CHOICE}, "--layers", "1", "--partition", f"{rank}/2",
+                   "--partition-runtime-image", "test/image@sha256:" + "a" * 64, out=tmp_path / f"part{rank}")
+        for rank in range(2)
+    ]
+    paths, records, claims = [], [], []
+    for rank, part in enumerate(parts):
+        path = part / ("tessera_part_config.json" if carrier == "tp_agnostic"
+                       else "tessera_serving_manifest.json")
+        record = json.loads(path.read_text())
+        if carrier == "tp_agnostic":
+            claim = record["quantization_config"]
+            claim.pop("schema_minor")
+        else:
+            claim = record["export_partition"]["identity"]["options"]
+        claim[carrier] = True
+        path.write_text(json.dumps(record))
+        validate_serving_part(part, src, partition=(rank, 2))
+        paths.append(path)
+        records.append(record)
+        claims.append(claim)
+    merge_serving_parts(parts, tmp_path / "control", src)
+
+    claims[1][carrier] = 1
+    paths[1].write_text(json.dumps(records[1]))
+    reason = r"quantization_config\.tp_agnostic" if carrier == "tp_agnostic" else "partition identity mismatch"
+    with pytest.raises(ValueError, match=reason):
+        merge_serving_parts(parts, tmp_path / "merged", src)
+    assert not (tmp_path / "merged").exists()
+
+
+def test_part_rejects_producer_receipt_type_drift(tmp_path, bf16_head_control):
+    src, control, _ = bf16_head_control
+    part = copytree(control, tmp_path / "part")
+    path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["export_partition"]["identity"]["producer"] = {"authenticated": True}
+    manifest["producer"] = {"authenticated": True}
+    path.write_text(json.dumps(manifest))
+    merge_control(part, src)
+
+    manifest["producer"]["authenticated"] = 1
+    path.write_text(json.dumps(manifest))
+    assert_part_refused([part], src, tmp_path / "merged", "producer disagrees with sealed export identity")
+
+
+def test_part_rejects_consumed_plan_type_drift(tmp_path, bf16_head_control):
+    src, control, _ = bf16_head_control
+    part = copytree(control, tmp_path / "part")
+    plan = src.parent / "plan.json"
+    path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    options = manifest["export_partition"]["identity"]["options"]
+    digest = sha256_file(plan)
+    options.update(hessian_sha256=digest, producer_authority_sha256=digest, input_scales_sha256=None)
+    path.write_text(json.dumps(manifest))
+    assert consumed_input_content(part, plan, plan, plan)["plan_sha256"] == digest
+
+    sealed_plan = options["plan"]
+    assert type(sealed_plan[HEAD]["q256"]) is int
+    sealed_plan[HEAD]["q256"] = float(sealed_plan[HEAD]["q256"])
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match=r"consumed\.plan: current allocation differs"):
+        consumed_input_content(part, plan, plan, plan)
 
 
 @pytest.fixture(scope="module")
