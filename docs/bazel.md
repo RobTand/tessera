@@ -18,6 +18,10 @@ Bazel disables pytest plugin autoload. It loads `gate_collect` and `pytest_timeo
 When Bazel sets `TEST_UNDECLARED_OUTPUTS_DIR`, the runner loads a pytest plugin for TL3b.
 It writes `test.outputs/tl3b_outcomes.json` with the selected nodes' native outcomes, reasons, timings, and raw pytest exit code.
 An empty shard records pytest exit 5. A missing snapshot marks the receipt incomplete.
+Under xdist, only the controller writes the snapshot (#2513). The workers send it their selected nodes,
+deselection count, collection seconds and torch import phase. A file's collection seconds are the sum over the workers,
+as its test phase seconds are the sum over its tests. The torch import phase is the earliest of any process.
+Workers that collect different nodes make the session incomplete.
 
 Bazel and hosted xdist keep consumers of a module fixture or an `xdist_group` mark together.
 A test that uses two fixtures or marks joins their consumers into one component.

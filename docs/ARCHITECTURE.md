@@ -12470,6 +12470,7 @@ Bazel assigns whole components by decreasing estimated node time when the file h
 The generator sends the target's per-lane JUnit times from `gate_durations.json` in its budget argument.
 Both runners disable pytest plugin autoload. Bazel loads the collector and timeout plugins. The hosted runner also loads xdist.
 When Bazel requests test outputs, a pytest plugin records the selected nodes for TL3b.
+Under xdist, the controller is the only writer; each worker sends it its collection.
 The runner publishes `test.outputs/tl3b_outcomes.json` before it applies the JUnit and budget rules.
 [The gate reference](ci_gate.md) describes selection, its fail-closed rules,
 budget warnings and the secret rules; [docs/bazel.md](bazel.md) the

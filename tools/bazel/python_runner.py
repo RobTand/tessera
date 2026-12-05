@@ -102,7 +102,12 @@ def _cpu_check(args):
 
 
 def install_tl3b_outcomes(config, snapshot):
-    """Record the native reports that pytest publishes for this file and shard."""
+    """Record the native reports that pytest publishes for this file and shard.
+
+    Under xdist the controller is the only writer (#2513). The workers relay
+    each test report and each failed or skipped collection report to it.
+    Only the workers collect, so each worker also sends its collection.
+    """
     from collections import defaultdict
     from heapq import nlargest
     from weakref import WeakSet
@@ -110,11 +115,14 @@ def install_tl3b_outcomes(config, snapshot):
     import pytest
 
     cpu_check = _cpu_check(config.invocation_params.args)
+    worker = hasattr(config, 'workerinput')
     device_skips = WeakSet()
     phase_names = ('setup_s', 'call_s', 'teardown_s')
+    # From latest to earliest import; a merge keeps the earliest, as TL3b merges partitions.
+    torch_phases = ('none', 'call', 'collect', 'startup')
     cases = defaultdict(lambda: dict.fromkeys(phase_names, 0.0))
     collect_times = defaultdict(float)
-    outcomes, reasons, terminal = {}, [], set()
+    outcomes, reasons, terminal, shares = {}, [], set(), {}
 
     class Recorder:
         selected = None
@@ -218,7 +226,28 @@ def install_tl3b_outcomes(config, snapshot):
                 kind = 'xpassed'
             reasons.append([node, phase, kind, text])
 
+        @pytest.hookimpl(optionalhook=True)
+        def pytest_testnodedown(self, node):
+            # A worker that died sent no output. xdist starts a replacement, which sends its own.
+            if (share := getattr(node, 'workeroutput', {}).get('tl3b')) is not None:
+                shares[node.gateway.id] = share
+
         def pytest_sessionfinish(self, session):
+            if worker:
+                config.workeroutput['tl3b'] = {
+                    'selected': self.selected, 'deselected': self.deselected,
+                    'collect_s': dict(collect_times), 'torch_import_phase': self.torch_import_phase}
+                return
+            for share in shares.values():
+                collection = share['selected'], share['deselected']
+                if self.selected is None:
+                    self.selected, self.deselected = collection
+                elif (self.selected, self.deselected) != collection:
+                    self.collection_error = True
+                for path, seconds in share['collect_s'].items():
+                    collect_times[path] += seconds
+                self.torch_import_phase = max(self.torch_import_phase, share['torch_import_phase'],
+                                              key=torch_phases.index)
             files = defaultdict(lambda: {'collect_s': 0.0, **dict.fromkeys(phase_names, 0.0), 'cases': 0})
             for path, seconds in collect_times.items():
                 files[path]['collect_s'] = seconds

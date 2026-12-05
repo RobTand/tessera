@@ -1037,6 +1037,8 @@ def tl3b_run(tmp_path, monkeypatch):
             parser.addoption('--surface-json')
 
         def pytest_sessionfinish(session):
+            if hasattr(session.config, 'workerinput'):
+                return
             reporter = session.config.pluginmanager.get_plugin('terminalreporter')
             Path(session.config.getoption('--surface-json')).write_text(json.dumps({
                 'schema': 'tessera.test_surface.v3', 'role': 'population', 'not_collected': [],
@@ -1168,6 +1170,30 @@ def test_shards_balance_whole_components_in_collection_order(tl3b_run, monkeypat
         monkeypatch.setenv('TEST_SHARD_INDEX', str(index))
         assert run(source, budget=budget) == 0
         assert json.loads(receipt.read_text())['outcomes'] == {path + '::' + n: 'pass' for n in expected[index]}
+
+
+def test_tl3b_xdist_controller_publishes_one_complete_record(tl3b_run, capfd):
+    path, receipt, run = tl3b_run
+    assert run("""
+        import sys, types
+        import pytest
+        def test_pass(): pass
+        def test_fail(): assert False, 'broken assertion'
+        def test_skip(): pytest.skip('skip detail')
+        def test_torch(): sys.modules.setdefault('torch', types.ModuleType('torch'))
+        def test_deselected(): pass
+    """, '-pxdist.plugin', '-n2', '--dist=worksteal', f'--deselect={path}::test_deselected') == 1
+    assert 'cannot write TL3b outcomes' not in capfd.readouterr().err
+    doc = json.loads(receipt.read_text())
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['exit_code'] == 1
+    assert doc['session_complete'] is True and doc['deselected'] == 1
+    assert doc['outcomes'] == {f'{path}::test_{name}': outcome for name, outcome in (
+        ('pass', 'pass'), ('fail', 'fail'), ('skip', 'skip'), ('torch', 'pass'))}
+    assert sorted(row[:3] for row in doc['reasons']) == [
+        [f'{path}::test_fail', 'call', 'failed'], [f'{path}::test_skip', 'call', 'skipped']]
+    assert doc['torch_import_phase'] == 'call'
+    file = doc['durations']['files'][path]
+    assert file['cases'] == 4 and file['collect_s'] > 0
 
 
 def test_tl3b_collection_failure(tl3b_run):
