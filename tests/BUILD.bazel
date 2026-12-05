@@ -390,6 +390,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_window_prepare.cuh",
         "//src/tessera:serving/csrc/rdna_window_reader.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_window.hip",
     ],
 )
@@ -19955,6 +19956,7 @@ ts_py_library(
         "//src/tessera:serving/csrc/rdna_window_reader.cuh",
         "//src/tessera:serving/csrc/rdna_wmma.cuh",
         "csrc/rdna_window_prepare.cpp",
+        "csrc/rdna_wmma_bounds.h",
         "csrc/test_rdna_window.hip",
     ],
     deps = [
