@@ -6923,7 +6923,7 @@ the mean SM clock falls from about 2 400 to 2 260 MHz
 `tests/test_window_rate_group.py` pins the tuple yield and the streams' bytes
 against the serial control's.
 
-**Producer-only CUDA C++ fused window Viterbi (2026-12-04, #2472).** For the
+**Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
 shipping `L = 14` window rungs (`R in {3, 4, 5}` at arity 1 and `R = 7` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
 holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
