@@ -49,6 +49,7 @@ import os
 
 import torch
 
+from .e2m1_scales import require_positive_scale, static_global_ratio
 from .errors import GrammarError
 from .routed_class_dispatch import _Routing
 from .routed_fused import (
@@ -322,12 +323,6 @@ def projection_tables(bundle) -> "tuple[torch.Tensor, torch.Tensor, int, int]":
             pair_tile_words(pair), slot_words_for_pair(pair))
 
 
-def _positive_scale(scale: torch.Tensor, what: str) -> torch.Tensor:
-    if not bool((torch.isfinite(scale) & (scale > 0)).all()):
-        raise GrammarError(f"{what} must have finite positive FP32 values")
-    return scale
-
-
 def _require_static_global_present(what: str, value) -> None:
     if value is None:
         raise GrammarError(f"{what} is required when two_term_act=False")
@@ -338,16 +333,12 @@ def _static_global(value, device: torch.device, what: str) -> torch.Tensor:
     g = torch.as_tensor(value, dtype=torch.float32, device=device).detach().clone()
     if g.numel() != 1:
         raise GrammarError(f"{what} is one static scalar per GEMM input; got {g.numel()} values")
-    return _positive_scale(g.reshape(()), what)
+    return require_positive_scale(g.reshape(()), what)
 
 
 def _refuse_t2_static_global(field: str, value) -> None:
     if value is not None:
         raise GrammarError(f"two_term_act uses dynamic activation scales and refuses static {field}")
-
-
-def _ratio(weight: torch.Tensor, activation: torch.Tensor, part: str) -> torch.Tensor:
-    return _positive_scale((weight.detach() / activation).contiguous(), f"{part} ratio")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -411,7 +402,7 @@ class FusedRoutedE2M1MoE:
             for field, value in (("gs13", gs13), ("gs2", gs2)):
                 _refuse_t2_static_global(field, value)
             for part, bundle in (("gate", gate), ("up", up), ("down", down)):
-                _positive_scale(bundle.global_all, f"{part} global_all")
+                require_positive_scale(bundle.global_all, f"{part} global_all")
             g13 = g2 = None
         else:
             g13 = _static_global(gs13, device, "gs13")
@@ -427,9 +418,9 @@ class FusedRoutedE2M1MoE:
                    tile_words_gate_up=tw_gate, tile_words_down=tw_down,
                    slot_words_gate_up=max(sw_gate, sw_up), slot_words_down=sw_down,
                    gs13=g13, gs2=g2,
-                   ratio_gate=None if two_term_act else _ratio(gate.global_all, g13, "gate"),
-                   ratio_up=None if two_term_act else _ratio(up.global_all, g13, "up"),
-                   ratio_down=None if two_term_act else _ratio(down.global_all, g2, "down"),
+                   ratio_gate=None if two_term_act else static_global_ratio(gate.global_all, g13, "gate"),
+                   ratio_up=None if two_term_act else static_global_ratio(up.global_all, g13, "up"),
+                   ratio_down=None if two_term_act else static_global_ratio(down.global_all, g2, "down"),
                    activation=activation, two_term_act=two_term_act)
 
     @property
@@ -759,8 +750,8 @@ def _dense_role(unit, g: "torch.Tensor | None") -> DenseE2M1Role | DenseE2M1Role
         desc=chunk_desc(unit.rep.perm.reshape(1, -1), int(pair[2]), cols).to(device),
         tile_words=pair_tile_words(pair), slot_words=slot_words_for_pair(pair))
     if g is None:
-        return DenseE2M1RoleT2(**operands, weight_global=_positive_scale(weight, "weight_global"))
-    return DenseE2M1Role(**operands, gs=g, ratio=_ratio(weight, g, "dense"))
+        return DenseE2M1RoleT2(**operands, weight_global=require_positive_scale(weight, "weight_global"))
+    return DenseE2M1Role(**operands, gs=g, ratio=static_global_ratio(weight, g, "dense"))
 
 
 def _checked_dense_split(role: _DenseWeights, k_split: int) -> int:

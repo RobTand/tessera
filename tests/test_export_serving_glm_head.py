@@ -1,4 +1,5 @@
 """The output head in the producer projection and on the serving wire."""
+from dataclasses import replace
 from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 import json
@@ -119,6 +120,77 @@ def t4_head_control(tmp_path_factory):
     return src, part
 
 
+def test_qwen4_t4_head_requires_qualified_rung_without_platform(tmp_path, monkeypatch):
+    src = qwen4_source(tmp_path, 128, 256)
+    scales = tmp_path / "scales.safetensors"
+    save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, scales)
+    args = ("--layers", "0", "--input-scales", str(scales))
+    qualified = run_export(src, monkeypatch, {HEAD: T4_CHOICE}, *args)
+    assert "language_model.lm_head.wire_bytes" in load_file(qualified / "model.safetensors")
+    out = tmp_path / "unqualified"
+    with pytest.raises(SystemExit, match=r"lm_head: no qualified dense cell.*q256=768"):
+        run_export(src, monkeypatch, {HEAD: {**T4_CHOICE, "q256": 768}}, *args, out=out)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("weight_global", "input_global"), [
+    pytest.param(16.0, 2.0**-126, id="overflow"),
+    # The wire uses a 64-bit denominator. The quotient 2**-151 rounds to zero.
+    pytest.param(2.0**-63, 2.0**88, id="underflow"),
+])
+@pytest.mark.parametrize("entry", ["export", "part-export", "validate", "merge"])
+def test_qwen4_t4_head_refuses_invalid_static_ratio(
+    tmp_path, monkeypatch, t4_head_control, weight_global, input_global, entry,
+):
+    src, control = t4_head_control
+    target = RUNTIME_HEAD.removesuffix(".weight")
+    wire_key = f"{target}.wire_bytes"
+    scale_key = wire_input_scale_key(wire_key)
+    (member,) = parse_fused(load_file(control / "model.safetensors")[wire_key].numpy().tobytes())
+    parsed = parse_unit_artifact(member.blob)
+    assert parsed.unit.scale_global != weight_global
+    parsed.unit.scale_global = weight_global
+    manifest, region, blob = build_unit_artifact(
+        parsed.unit, parsed.manifest.branch.unit_id, parsed.forests,
+        parsed.manifest.branch.root_q256, fixture_id=parsed.manifest.encoder_fixture_id)
+    out = tmp_path / "out"
+    reason = r"language_model\.lm_head.*weight_global / input_global_scale ratio.*finite positive FP32"
+    if entry in ("export", "part-export"):
+        src = copytree(src, tmp_path / "source")
+        scales = tmp_path / "scales.safetensors"
+        save_file({"lm_head.input_global_scale": torch.tensor([input_global], dtype=torch.float32)}, scales)
+        encode = export.encode_dense_role
+
+        def encode_with_scale(*args, **kwargs):
+            exported, unit, forests = encode(*args, **kwargs)
+            return replace(exported, blob=blob, exact_bytes=len(region)), unit, forests
+
+        monkeypatch.setattr(export, "encode_dense_role", encode_with_scale)
+        with pytest.raises(SystemExit, match=reason):
+            run_export(src, monkeypatch, {HEAD: T4_CHOICE}, "--layers", "0", "--target-platform", "sm_121",
+                       "--input-scales", str(scales), *(PART_ARGV if entry == "part-export" else ()), out=out)
+        assert not (out / "model.safetensors").exists()
+    else:
+        part = copytree(control, tmp_path / "part")
+        shard = part / "model.safetensors"
+        packed = pack_fused([(member.name, manifest.geometry.rows, blob)])
+        replace_head_wire(part, packed, len(region), len(blob))
+        tensors = load_file(shard)
+        tensors[scale_key] = torch.tensor([input_global], dtype=torch.float32)
+        save_file(tensors, shard)
+        path = part / "tessera_serving_manifest.json"
+        receipt = json.loads(path.read_text())
+        receipt["modules"][target]["input_global_scale"] = input_global
+        receipt["export_partition"]["output_sha256"][shard.name] = sha256_file(shard)
+        path.write_text(json.dumps(receipt))
+        with pytest.raises(ValueError, match=reason):
+            if entry == "validate":
+                validate_serving_part(part, src, partition=(0, 1))
+            else:
+                merge_serving_parts([part], out, src)
+        assert not out.exists()
+
+
 @pytest.fixture
 def qwen4_bf16_head(tmp_path):
     return qwen4_source(tmp_path, 64, 32)
@@ -139,7 +211,7 @@ def test_projection_requires_the_exact_selected_source_name(tmp_path):
     ("Glm5NextForConditionalGeneration", HEAD, "E4M3", 768, "TESSERA_FP8"),
     (QWEN4, HEAD, "E4M3", 768, "TESSERA_FP8"),
     (QWEN4, RUNTIME_HEAD, "E4M3", 768, "TESSERA_FP8"),
-    ("Glm5NextForConditionalGeneration", HEAD, "BF16", 1792, "TESSERA_BF16"),
+    ("Glm5NextForConditionalGeneration", HEAD, "BF16", BF16_CHOICE["q256"], "TESSERA_BF16"),
     ("Glm5NextForConditionalGeneration", HEAD, "E2M1x2", 896, "TESSERA_NVFP4"),
 ], ids=["glm-t8", "qwen4-t8", "qwen4-prefixed-t8", "glm-t16", "glm-t4"])
 def test_selected_head_wire_matches_the_plan_and_reader(
@@ -1008,7 +1080,7 @@ def test_t16_head_exports_odd_width_and_reads_all_tp4_cuts(tmp_path, monkeypatch
     source["architectures"] = [QWEN4]
     head = torch.arange(64 * 31).reshape(64, 31).sin().bfloat16()
     src = _write(tmp_path, {RUNTIME_HEAD: head}, source)
-    out = run_export(src, monkeypatch, {RUNTIME_HEAD: {"grid": "BF16", "q256": 1792}},
+    out = run_export(src, monkeypatch, {RUNTIME_HEAD: BF16_CHOICE},
                      "--fit-tp-size", "4", "--layers", "0", grid="BF16")
     target = RUNTIME_HEAD.removesuffix(".weight")
     quant = json.loads((out / "config.json").read_text())["quantization_config"]
