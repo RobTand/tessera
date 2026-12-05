@@ -262,6 +262,7 @@ def rdna_routed_stack_resident_bytes(
     passed down so this module stays a leaf) over each layout's ``table_sha256``:
     the banks ``rdna_target.pack_routed_stacks`` holds (tessera#2560).  A stack
     prices every gate, up and down projection of every expert, or nothing.
+    Each group is priced at its own window width, as the owner packs it.
     """
     require_rdna_pricing_backend(backend)
     if family not in _WINDOW_FAMILIES:
@@ -280,27 +281,30 @@ def rdna_routed_stack_resident_bytes(
         projection, group = part["projection"], "w2" if part["projection"] == "down_proj" else "w13"
         if part.get("group") != group:
             raise ValueError(f"RDNA routed {projection} belongs to group {group!r}, not {part.get('group')!r}")
-        _require_native_window_bits(part["window_bits"], "invalid RDNA routed window layout")
         rows, cols = _exact_int(part["rows"], "rows"), _exact_int(part["cols"], "cols")
         rates = tuple(_exact_int(r, "rate") for r in part["rates"])
         if len(rates) != cols:
             raise ValueError(f"RDNA routed expert {part['expert']} {projection}: rates length {len(rates)} != cols {cols}")
-        parts[projection, _exact_int(part["expert"], "expert")] = (rows, cols), rates
+        parts[projection, _exact_int(part["expert"], "expert")] = (rows, cols, _exact_int(part["window_bits"],
+                                                                                          "window_bits")), rates
 
     def stack(projection):
         shape = parts[projection, 0][0]
         if any(parts[projection, e][0] != shape for e in range(experts)):
-            raise ValueError(f"RDNA routed {projection}: experts disagree on shape")
+            raise ValueError(f"RDNA routed {projection}: experts disagree on shape or window_bits")
         return shape, [parts[projection, e][1] for e in range(experts)]
 
-    (inter, _), gate = stack("gate_proj")
+    (inter, _, bits13), gate = stack("gate_proj")
     if stack("up_proj") != stack("gate_proj"):
-        raise ValueError("RDNA routed gate_proj and up_proj must share one shape and one rate schedule per expert")
-    (hidden, _), down = stack("down_proj")
+        raise ValueError("RDNA routed gate_proj and up_proj must share one shape, window_bits and rate schedule "
+                         "per expert")
+    (hidden, _, bits2), down = stack("down_proj")
+    if shared and bits13 != bits2:
+        raise ValueError(f"RDNA routed w2 cannot read the w13 tables: their windows are {bits13} and {bits2} bits")
     units_bytes = (
-        rdna_regdirect_stack_bytes(family, inter, gate, projection_group="gate_up", window_bits=NATIVE_WINDOW_BITS,
+        rdna_regdirect_stack_bytes(family, inter, gate, projection_group="gate_up", window_bits=bits13,
                                    experts=experts, table_experts=experts13, tables_per_expert=tables13, backend=backend)
-        + rdna_regdirect_stack_bytes(family, hidden, down, projection_group="down", window_bits=NATIVE_WINDOW_BITS,
+        + rdna_regdirect_stack_bytes(family, hidden, down, projection_group="down", window_bits=bits2,
                                      experts=experts, table_experts=0 if shared else experts2, backend=backend))
     return units_bytes, 0 if family == "TESSERA_NVFP4" else 4 * experts
 

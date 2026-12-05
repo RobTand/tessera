@@ -171,6 +171,31 @@ def test_unequal_window_bits_never_share(cpu_rdna):
             for e in range(EXPERTS)]
     owner = _owner("fp8_t1", (gate, up, down), torch.device("cpu"))
     assert tuple(owner.w13.tables.shape) == (1, 1, 1 << 13) and tuple(owner.w2.tables.shape) == (1, 1, SIZE)
+    from tessera.table_plan import rdna_routed_table_plan
+
+    assert rdna_routed_stack_resident_bytes("TESSERA_FP8", EXPERTS, _layouts((gate, up, down)), backend="gfx1201",
+                                            table_plan=rdna_routed_table_plan) == (owner.resident_bytes(), 4 * EXPERTS)
+
+
+def test_rdna_routed_price_refuses_windows_no_owner_holds():
+    """Gate and up of one expert read one window width, an RDNA window is 10..14 bits, and w2
+    cannot read the w13 tables when the two widths differ."""
+    from tessera.table_plan import rdna_routed_table_plan
+
+    def price(bits, key=lambda e, role: _sha(f"{e}.{role}")):
+        layouts = [{"expert": e, "group": "w2" if role == "down_proj" else "w13", "projection": role, "rows": 64,
+                    "cols": 64, "rates": RATES, "window_bits": width, "table_sha256": key(e, role)}
+                   for e in range(2) for role, width in zip(("gate_proj", "up_proj", "down_proj"), bits)]
+        return sum(rdna_routed_stack_resident_bytes("TESSERA_FP8", 2, layouts, backend="gfx1201",
+                                                    table_plan=rdna_routed_table_plan))
+
+    assert price((13, 13, 14)) == price((14, 14, 14)) - 2 * 2 * ((1 << 14) - (1 << 13))   # 2 x 2 w13 tables
+    with pytest.raises(ValueError, match="gate_proj and up_proj must share"):
+        price((13, 14, 14))
+    with pytest.raises(ValueError, match="window_bits must be in 10..14"):
+        price((9, 9, 14))
+    with pytest.raises(ValueError, match="cannot read the w13 tables"):
+        price((13, 13, 14), key=lambda e, role: _sha("one table"))
 
 
 _LDS = r"""
