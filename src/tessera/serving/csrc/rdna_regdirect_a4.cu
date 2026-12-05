@@ -963,17 +963,22 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
 void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows, int window) {
     const c10::DeviceGuard guard(out.device());
     TORCH_CHECK(wire.size() == 9 && wire[1].dim() == 5, "invalid W4A4 weights");
-    const int64_t groups = wire[1].size(3), tiles = (int64_t(rows) + 63) / 64;
+    const int64_t groups = wire[1].size(3), tiles = rows > 0 ? (int64_t(rows) + 63) / 64 : 0;
     TORCH_CHECK(rows > 0 && rows % 2 == 0 && window >= 10 && window <= 14 &&
-                wire[1].sizes() == at::IntArrayRef({1, tiles, 1, groups, 16}) && wire[2].numel() == groups &&
-                wire[3].numel() == groups + 1 && wire[4].numel() == 2 &&
-                wire[5].sizes() == at::IntArrayRef({1, 1, 1LL << window}) &&
-                wire[6].sizes() == at::IntArrayRef({1, tiles, 1, groups, 32}) &&
-                wire[7].numel() == 16 && wire[8].numel() == 1 &&
-                reinterpret_cast<uintptr_t>(wire[0].const_data_ptr()) % 16 == 0,
-                "W4A4 gather needs a one-expert, one-projection stack with one table, even rows and 16-byte aligned words");
+                wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt &&
+                wire[1].sizes() == at::IntArrayRef({1, tiles, 1, groups, 16}) && wire[1].scalar_type() == at::kShort &&
+                wire[2].sizes() == at::IntArrayRef({1, groups}) && wire[2].scalar_type() == at::kInt &&
+                wire[3].sizes() == at::IntArrayRef({1, groups + 1}) && wire[3].scalar_type() == at::kInt &&
+                wire[4].sizes() == at::IntArrayRef({2}) && wire[4].scalar_type() == at::kLong &&
+                wire[5].sizes() == at::IntArrayRef({1, 1, 1LL << window}) && wire[5].scalar_type() == at::kByte &&
+                wire[6].sizes() == at::IntArrayRef({1, tiles, 1, groups, 32}) && wire[6].scalar_type() == at::kByte &&
+                wire[7].sizes() == at::IntArrayRef({1, 1, 16}) && wire[7].scalar_type() == at::kByte &&
+                wire[8].sizes() == at::IntArrayRef({1, 1}) && wire[8].scalar_type() == at::kFloat,
+                "W4A4 gather needs a one-expert, one-projection stack with one table and even rows");
     auto g = tessera::rdna::gather_args(ids, out, rows, groups, {wire[0], wire[1], wire[2], wire[3], wire[4],
                                                                  wire[5], wire[6], wire[7], wire[8]});
+    const auto stream = c10::hip::getCurrentHIPStream();
+    tessera::rdna::gather_check_indices(wire[0], wire[2], wire[3], wire[4], tiles, groups, 16, true, stream);
     Params p{};
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = wire[1].mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
@@ -981,7 +986,7 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
     p.scale_plane = wire[6].mutable_data_ptr<uint8_t>(); p.scale_lut = wire[7].mutable_data_ptr<uint8_t>();
     p.weight_global = wire[8].mutable_data_ptr<float>();
     p.experts = p.table_experts = 1; p.rows = rows; p.groups = int(groups); p.window = window;
-    C10_HIP_CHECK(gather_launch(gather_kernel_for(window), p, g, c10::hip::getCurrentHIPStream()));
+    C10_HIP_CHECK(gather_launch(gather_kernel_for(window), p, g, stream));
 }
 
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {

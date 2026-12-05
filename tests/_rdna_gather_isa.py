@@ -27,8 +27,13 @@ def gather_failures(text, target, windows, store_bytes):
             failures.append(f"{name}: private={private}, LDS={lds}, SGPR_spills={sgpr_spills}, "
                             f"VGPR_spills={vgpr_spills}, wave={wave}")
         body = text[text.rindex(name + ":", 0, match.start()):match.start()]
-        if not re.search(rf"(?:global|flat)_store_{STORE[store_bytes]}\b", body):
-            failures.append(f"{name}: no {8 * store_bytes}-bit global output store")
+        vec_stores = re.findall(rf"(?:global|flat)_store_{STORE[store_bytes]}\b", body)
+        need_stores = 2 if store_bytes == 16 else 1
+        if len(vec_stores) < need_stores:
+            failures.append(f"{name}: expected at least {need_stores} {8 * store_bytes}-bit global output store(s), "
+                            f"found {len(vec_stores)}")
+        if re.search(r"\b(?:global|flat)_store_(?:short|b16|byte|b8)\b", body):
+            failures.append(f"{name}: scalar 8/16-bit global store in gather kernel")
         if re.search(r"\bv_wmma_|\bds_(?:load|read|store|write)", body):
             failures.append(f"{name}: WMMA or LDS access in a gather kernel")
     if seen != set(windows):

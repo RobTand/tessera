@@ -663,6 +663,8 @@ static void gather_ids_check(Params a, const std::vector<float>& scales, const s
 static void gather_rows_check(const Params& a, const std::vector<float>& scales, const std::vector<uint8_t>& decoded,
                               int N, int K, std::mt19937& gen) {
     std::vector<int64_t> ids{0, N - 1, -1, N, N - 1, 0, (N - 1) / 2, int64_t(1) << 40};
+    // Cover every row % 64 position (all 4 waves and odd/even rows) inside a full tile.
+    for (int r = 0; r < 64 && 64 + r < N; ++r) ids.push_back(64 + r);
     for (int i = 0; i < 61; ++i) ids.push_back(gen() % N);
     gather_ids_check(a, scales, decoded, N, K, ids);
     gather_ids_check(a, scales, decoded, N, K, std::vector<int32_t>(ids.begin(), ids.begin() + 7));

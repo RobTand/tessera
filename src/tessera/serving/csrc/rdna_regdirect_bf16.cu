@@ -653,8 +653,9 @@ void gather(const Tensors& wire, const at::Tensor& scales, const at::Tensor& ids
     const c10::DeviceGuard guard(out.device());
     Params p{};
     GatherArgs g{};
-    const auto seeds = tessera::rdna::gather_window(p, g, wire, scales, ids, out, rows, window, at::kBFloat16);
-    C10_HIP_CHECK(gather_launch(gather_rows_kernel, p, g, c10::hip::getCurrentHIPStream()));
+    const auto stream = c10::hip::getCurrentHIPStream();
+    tessera::rdna::gather_window(p, g, wire, scales, ids, out, rows, window, at::kBFloat16, stream);
+    C10_HIP_CHECK(gather_launch(gather_rows_kernel, p, g, stream));
 }
 
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {
