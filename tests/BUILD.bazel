@@ -3262,6 +3262,8 @@ ts_py_library(
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
+        "test_metal_models.py",
+        "test_metal_ngram.py",
         "test_metal_planes.py",
         "test_metal_pull.py",
         "test_metal_reference.py",
@@ -11836,6 +11838,8 @@ ts_py_library(
         "//src/tessera:lut_fused.py",
         "//src/tessera:manifest.py",
         "//src/tessera:metadata.py",
+        "//src/tessera:metal_models.py",
+        "//src/tessera:metal_ngram.py",
         "//src/tessera:metal_planes.py",
         "//src/tessera:metal_pull.py",
         "//src/tessera:metal_reference.py",
@@ -12317,6 +12321,8 @@ ts_py_library(
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
+        "test_metal_models.py",
+        "test_metal_ngram.py",
         "test_metal_planes.py",
         "test_metal_pull.py",
         "test_metal_reference.py",
@@ -14930,6 +14936,79 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_models",
+    path = "tests/test_metal_models.py",
+    library = ":test_metal_models_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_models.bytes",
+    path = "tests/test_metal_models.py",
+    library = ":test_metal_models_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_models_lib",
+    srcs = [
+        "test_metal_models.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:checkpoint_files",
+        "//src/tessera:errors",
+        "//src/tessera:metal_models",
+        ":child_env",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_ngram",
+    path = "tests/test_metal_ngram.py",
+    library = ":test_metal_ngram_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_ngram.bytes",
+    path = "tests/test_metal_ngram.py",
+    library = ":test_metal_ngram_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_ngram_lib",
+    srcs = [
+        "test_metal_ngram.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:checkpoint_files",
+        "//src/tessera:errors",
+        "//src/tessera:metal_models",
+        "//src/tessera:metal_ngram",
+        ":child_env",
     ],
 )
 

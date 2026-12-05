@@ -238,26 +238,27 @@ def test_fused_per_role_rungs_and_tied_vocab_decode_bit_exact(family):
     assert np.array_equal(_bits(ref.gather_metal_rows(vocab.planes, bank, ids)), _bits(vocab_want[ids]))
 
 
-def _simulate_fp32_gemv(x_f32: np.ndarray, w_f32: np.ndarray, k_splits: int) -> np.ndarray:
-    """Simulate the float32 FMA lane accumulation + 5-level butterfly + sequential S-split merge."""
+def _simulate_gemv(x_f32: np.ndarray, w_f32: np.ndarray, k_splits: int, dtype=np.float32) -> np.ndarray:
+    """Simulate the ``dtype`` lane accumulation + 5-level butterfly + sequential S-split merge."""
     m, k = x_f32.shape
     rows = w_f32.shape[0]
     x64, w64 = x_f32.astype(np.float64), w_f32.astype(np.float64)
-    partials = np.zeros((k_splits, m, rows), dtype=np.float32)
+    partials = np.zeros((k_splits, m, rows), dtype=dtype)
     chunk = math.ceil(k / k_splits)
     for s in range(k_splits):
         k0, k1 = s * chunk, min(k, (s + 1) * chunk)
-        lanes = np.zeros((m, rows, 32), dtype=np.float32)
+        lanes = np.zeros((m, rows, 32), dtype=dtype)
         for col in range(k0, k1):
             lane = (col - k0) & 31
-            # Exact single-rounding FMA per step, matching Metal default contraction (P0-4).
-            lanes[:, :, lane] = (x64[:, col:col + 1] * w64[:, col][None, :] + lanes[:, :, lane].astype(np.float64)).astype(np.float32)
+            # A float64 multiply (exact for two float32s) and add, then one cast to ``dtype``: the add
+            # rounds twice, not once as an FMA does, and the result still sits inside the Higham bound.
+            lanes[:, :, lane] = (x64[:, col:col + 1] * w64[:, col][None, :] + lanes[:, :, lane].astype(np.float64)).astype(dtype)
         for stride in (16, 8, 4, 2, 1):
-            lanes[:, :, :stride] = (lanes[:, :, :stride] + lanes[:, :, stride:2 * stride]).astype(np.float32)
+            lanes[:, :, :stride] = (lanes[:, :, :stride] + lanes[:, :, stride:2 * stride]).astype(dtype)
         partials[s] = lanes[:, :, 0]
     acc = partials[0].copy()
     for s in range(1, k_splits):
-        acc = (acc + partials[s]).astype(np.float32)
+        acc = (acc + partials[s]).astype(dtype)
     return acc
 
 
@@ -270,10 +271,11 @@ def test_the_higham_bound_covers_the_simulated_fp32_gemv(family, k_splits):
     x = np.random.default_rng(1).standard_normal((2, planes.cols)).astype(np.float32)
     bound = ref.higham_gemv_bound(x, planes, bank, k_splits=k_splits)
     exact = x.astype(np.float64) @ want.astype(np.float64).T
-    sim = _simulate_fp32_gemv(x, want, k_splits)
-    err = np.abs(sim.astype(np.float64) - exact)
+    err = np.abs(_simulate_gemv(x, want, k_splits).astype(np.float64) - exact)
     assert (bound > 0).all() and (err <= bound).all()
-    assert not ((err + bound + 1e-6) <= bound).all(), "negative control: perturbation above bound must fail"
+    # Negative control: the same lanes, tree and merge accumulated in float16 owe the float32 bound nothing.
+    low = np.abs(_simulate_gemv(x, want, k_splits, np.float16).astype(np.float64) - exact)
+    assert (low > bound).any(), "the bound must be tight enough to refuse a float16 accumulator"
     with pytest.raises(GrammarError, match="k_splits"):
         ref.higham_gemv_bound(x, planes, bank, k_splits=0)
     with pytest.raises(GrammarError, match="Higham bound undefined"):
