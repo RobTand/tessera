@@ -40,7 +40,8 @@ CONFIGS = {  # family, two_term, published family, activation contract
 }
 #: (gate, up, down) table per expert, and the banks the stack holds: (w13 experts, w13 tables
 #: per expert, w2 experts, w2 reads the w13 bank).  "A" is "a" with one bit flipped: the sign
-#: of a zero on BF16 (equal as floats, different bytes), the low bit of a code otherwise.
+#: of its first entry's zero on BF16 and E4M3 (equal as numbers, different bytes), the low bit
+#: of a code on E2M1.
 PATTERNS = {
     "all_same": (("aaa", "aaa", "aaa"), (1, 1, 1, True)),
     "down_differs": (("aaa", "aaa", "bbb"), (1, 1, 1, False)),
@@ -57,20 +58,25 @@ def _sha(text):
 
 
 def _tables(family, symbols, size=SIZE):
+    """Seeded finite decode tables that open with special values: +0, -0 and a large finite
+    pair (BF16 +-65280; E4M3 +-448, its extrema).  Each E4M3FN NaN byte (0x7F, 0xFF) becomes
+    the extremum beside it."""
     gen = torch.Generator().manual_seed(7)
     tables = {}
     for symbol in sorted(set(symbols) - {"A"}):
         if family == "value":
-            tables[symbol] = (torch.randn(size, generator=gen) * 0.25).bfloat16()
-            tables[symbol][0] = 0.0
+            table = (torch.randn(size, generator=gen) * 0.25).bfloat16()
+            table[:4] = torch.tensor([0.0, -0.0, 65280.0, -65280.0])
         else:
-            tables[symbol] = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8)
+            table = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8)
+        if family == "e4m3":
+            table[(table & 0x7F) == 0x7F] -= 1
+            table[:4] = torch.tensor([0x00, 0x80, 0x7E, 0xFE], dtype=torch.uint8)
+            assert torch.isfinite(table.view(torch.float8_e4m3fn).float()).all()
+        tables[symbol] = table
     if "A" in symbols:
         tables["A"] = tables["a"].clone()
-        if family == "value":
-            tables["A"][0] = -0.0
-        else:
-            tables["A"][0] ^= 1
+        tables["A"].view(torch.uint8)[1 if family == "value" else 0] ^= 0x01 if family == "e2m1" else 0x80
     return tables
 
 
@@ -175,6 +181,12 @@ def test_unequal_window_bits_never_share(cpu_rdna):
 
     assert rdna_routed_stack_resident_bytes("TESSERA_FP8", EXPERTS, _layouts((gate, up, down)), backend="gfx1201",
                                             table_plan=rdna_routed_table_plan) == (owner.resident_bytes(), 4 * EXPERTS)
+
+
+def test_e4m3_test_tables_are_finite():
+    """The seeded E4M3 tables hold no NaN byte, so a bit-for-bit comparison compares numbers."""
+    for table in _tables("e4m3", "abcdefghiA").values():
+        assert torch.isfinite(table.view(torch.float8_e4m3fn).float()).all()
 
 
 def test_rdna_routed_price_refuses_windows_no_owner_holds():
@@ -301,7 +313,8 @@ def test_rdna_routed_price_refuses_a_stack_it_cannot_key():
 @pytest.mark.parametrize("config", CONFIGS)
 def test_live_shared_tables_serve_the_per_expert_tables_bit_for_bit(config, pattern):
     """The shared stack's launch (one LDS table, one table row for every expert) returns the
-    per-expert stack's output bit for bit, for 1, 16 and 256 tokens at top-2.  No RDNA device
+    per-expert stack's BF16 output bit for bit (as int16 words, so -0 and NaN are compared by
+    their bits), for 1, 16 and 256 tokens at top-2, with a +0 and a -0 token.  No RDNA device
     has run this test yet, on gfx1201 or gfx1151."""
     live_rdna()
     from tessera import rdna_regdirect_a4
@@ -324,7 +337,10 @@ def test_live_shared_tables_serve_the_per_expert_tables_bit_for_bit(config, patt
     assert owner.resident_bytes() < reference.resident_bytes()
     gen = torch.Generator().manual_seed(2560)
     for m in (1, 16, 256):
-        x = torch.randn((m, hidden), generator=gen).bfloat16().to(device)
+        x = torch.randn((m, hidden), generator=gen).bfloat16()
+        x[0], x[-1] = 0.0, -0.0                                  # a +0 token and a -0 token
+        x = x.to(device)
         ids = torch.stack([torch.randperm(EXPERTS, generator=gen)[:2] for _ in range(m)]).int().to(device)
         rw = torch.rand((m, 2), generator=gen).to(device)
-        assert torch.equal(owner(x, ids, rw, swiglu_limit=7.0), reference(x, ids, rw, swiglu_limit=7.0)), m
+        got, want = owner(x, ids, rw, swiglu_limit=7.0), reference(x, ids, rw, swiglu_limit=7.0)
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), m
