@@ -181,6 +181,9 @@ class FusedVocabulary:
             return x.new_empty((0, r.rows), dtype=torch.bfloat16)
         if quantized != (r.fp8 and not self.two_term):
             raise ValueError(f"{VOCAB_OWNER} one-term E4M3 projection takes the tied method's E4M3 codes and scales")
+        x = x.resolve_neg().contiguous()
+        if a_scale is not None:
+            a_scale = a_scale.resolve_neg().contiguous()
         planes = ([r.words], [r.table16], [r.init], [r.has_init], [r.wscale], [r.runs], [r.bdesc],
                   [r.rows], [r.tile_words], [r.slot_words], r.cols)
         if self.two_term:
@@ -229,6 +232,7 @@ class E2M1Vocabulary:
         if x.ndim != 2 or int(x.shape[1]) != r.cols or x.dtype != torch.bfloat16 or x.device != self.device:
             raise ValueError(f"{VOCAB_OWNER} E2M1 projection expects BF16 [M, {r.cols}] on {self.device}, "
                              f"got {x.dtype} {tuple(x.shape)} on {x.device}")
+        x = x.resolve_neg().contiguous()
         return _dense(x, r.gs, [r.rows], [r.tile_words], [r.slot_words], [r.words], [r.codes], [r.init],
                       [r.has_init], [r.plane], [r.lut], [r.ratio], [r.runs], [r.desc])
 
@@ -268,10 +272,8 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale):
     if requires_input_global_scale(scheme["activation_contract"]):
         unit = prepare_window_lut_compact(wire, rows=cut, device=device)
         if not on_rdna:
-            from ..routed_fused_e2m1 import prepare_dense_role
+            from ..routed_fused_e2m1 import _ext, prepare_dense_role
             from .native_ops import require_native_fp4_quant
-
-            from ..routed_fused_e2m1 import _ext
 
             if priced != "e2m1":
                 raise ValueError(f"{VOCAB_OWNER}: E2M1 tied_vocab needs native_library 'e2m1', got {priced!r}")

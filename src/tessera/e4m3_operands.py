@@ -7,6 +7,8 @@ from .regdirect_launch import REGDIRECT_T2_PAIR, REGDIRECT_T2_PLATFORM
 
 E2M1_MMA_PLATFORMS: tuple[str, ...] = ("sm_120", "sm_121")
 NVFP4_T2_PLATFORM: str = "sm_121"
+#: Minimum NVIDIA compute capability that TesseraConfig declares to vLLM.
+CUDA_PLUGIN_MIN_CAPABILITY: int = 89
 E4M3_MMA_MIN_CAPABILITY: tuple[int, int] = (8, 9)
 E4M3_MMA_MIN_SM: int = 10 * E4M3_MMA_MIN_CAPABILITY[0] + E4M3_MMA_MIN_CAPABILITY[1]
 

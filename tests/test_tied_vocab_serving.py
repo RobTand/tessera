@@ -506,3 +506,57 @@ def test_every_library_entry_the_tied_owners_call_is_registered():
     called = set(re.findall(r"_ext\([^)]*\)\.(\w+)\(", (root / "serving" / "tied_vocab.py").read_text()))
     defined = set(re.findall(r'm\.def\("(\w+)"', (root / "serving" / "csrc" / "routed_fused_window.cu").read_text()))
     assert len(called) == 2 and called <= defined, sorted(called - defined)
+
+
+def test_cuda_tied_vocab_plan_enforces_plugin_min_capability(tmp_path):
+    source(tmp_path, CUDA_CONFIG)
+    for platform in ("sm_80", "sm_86"):
+        for choice in (CHOICES[0], CHOICES[1], CHOICES[3]):
+            with pytest.raises(ValueError, match="sm_89"):
+                embedding_export.plan_embedding(tmp_path, {"model.safetensors": [KEY]}, CUDA_CONFIG, choice, 1,
+                                                platform=platform)
+
+
+def test_fused_vocabulary_apply_normalizes_noncontiguous_and_negative_activations(monkeypatch):
+    from tessera.serving import native_window, tied_vocab
+
+    seen = []
+    def record_dense(x, a_scale, *rest):
+        assert x.is_contiguous() and not x.is_neg()
+        seen.append(tuple(x.shape))
+        return torch.zeros((x.shape[0], 4), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(native_window, "_fused_window_dense", record_dense)
+    empty = torch.empty(0)
+    role = SimpleNamespace(
+        family="value", library="value", fp8=False, rows=4, cols=8, words=empty, table16=empty,
+        init=empty, has_init=empty, wscale=empty, runs=empty, bdesc=empty, tile_words=1, slot_words=1,
+    )
+    owner = tied_vocab.FusedVocabulary(role, two_term=False)
+    owner.apply(torch.eye(8, dtype=torch.bfloat16)[::2])
+    owner.apply(torch.ones(2, 8, dtype=torch.bfloat16)._neg_view())
+    assert seen == [(4, 8), (2, 8)]
+
+
+def test_swap_vocab_accepts_default_cuda_export_without_target_platform(tmp_path, monkeypatch):
+    from tessera.vocab_swap import swap_vocab
+
+    src, out, swapped = tmp_path / "source", tmp_path / "out", tmp_path / "swapped"
+    src.mkdir()
+    source(src, CUDA_CONFIG)
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({KEY: CHOICES[0]}))
+    encode = embedding_export.encode_linear
+    monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: encode(*a, **dict(kw, scale_refit=0)))
+    monkeypatch.setattr(sys, "argv", [
+        "export", str(src), str(out), "--device", "cpu", "--layers", "0", "--fit-tp-size", "2",
+        "--allow-unserveable", "--plan-json", str(plan),
+    ])
+    export_serving.main()
+    manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
+    assert "target_platform" not in manifest
+    swap_vocab(out, src / "model.safetensors", swapped, CHOICES[1], device="cpu")
+    swap_cfg = json.loads((swapped / "config.json").read_text())
+    scheme = swap_cfg["quantization_config"]["config_groups"]["tessera_model_embed_tokens"]["scheme"]
+    assert scheme["native_library"] == "e4m3mma"
+

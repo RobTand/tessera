@@ -9,7 +9,7 @@ import torch
 from .alphabet import PayloadGrid, grid_for_name
 from .wire_recipes import WireRecipe
 from .e2m1_scales import static_global_ratio
-from .e4m3_operands import library_for
+from .e4m3_operands import CUDA_PLUGIN_MIN_CAPABILITY, library_for
 from .embedding_layout import EmbeddingLayout
 from .metadata import module_activation_contract, requires_input_global_scale
 from .resident_pricing import FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates
@@ -102,6 +102,10 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None):
         width, _, _ = tied_partition(rows, fit_tp, 0, grid.name)
         _require_tied_serving(family_for(grid), width, columns, rates, backend)
         if backend == "cuda":
+            if platform is not None and (not platform[3:].isdigit() or int(platform[3:]) < CUDA_PLUGIN_MIN_CAPABILITY):
+                raise ValueError(
+                    f"{OWNER}: CUDA tied_vocab requires sm_{CUDA_PLUGIN_MIN_CAPABILITY} or later, got {platform!r}"
+                )
             library = library_for(TIED_LIBRARY_FAMILY[family_for(grid)], token=platform)
     return EmbeddingPlan(grid, q256, recipe, structure, operator, backend, library)
 

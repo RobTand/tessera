@@ -695,7 +695,7 @@ def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice, pl
 # The CUDA fused-window vocabulary gather (tessera#2434): metadata refusals and kernel parity.
 NVIDIA = torch.cuda.is_available() and torch.version.hip is None
 cuda = pytest.mark.skipif(not NVIDIA, reason="the gather is an NVIDIA CUDA kernel")
-UNIQUE = CHOICES[:3] + TWO_RUN[1:]  # BF16, E4M3 and E2M1 planes; a two-run E4M3 descriptor
+UNIQUE = CHOICES[:3] + TWO_RUN[1:]  # BF16, E4M3 and E2M1 planes; two-run E4M3 and E2M1 descriptors
 #: 1152 rows cross a 512-row tile (BF16, E4M3) and a 512-tuple tile (E2M1) at TP1; the TP2 rank-1 cut
 #: starts at row 576 from the wire's carried history.
 LARGE = dict(CUDA_CONFIG, vocab_size=1152)
@@ -873,6 +873,8 @@ def test_cuda_gather_matches_the_stock_twin_and_the_reference_decode(tmp_path, m
         monkeypatch.setenv(ENV_E4M3_MMA, library)
     encoded = encoded_vocab(tmp_path, monkeypatch, choice, LARGE, device_platform(choice))
     prepared, ref, price = prepared_cut(encoded, choice, torch.device("cuda"), monkeypatch, tp, rank)
+    if library == "f16":
+        assert prepared.role.library == "e4m3"
     assert resident_storage_bytes(prepared.named_tensors()) == price
     op, args = operands(prepared)
     width = len(ref)

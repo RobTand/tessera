@@ -31,7 +31,7 @@ if __package__:
         ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits,
         is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates,
         rdna_regdirect_stack_bytes, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
-        require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
+        FUSED_RATE_MAX, require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
         FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
         manifest_role_source, module_activation_contract, require_manifest_roles,
@@ -333,7 +333,7 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
             reason = e2m1_shape_reason(count, width)
             if (reason is not None or arity != 2 or half != 16 or width != cols
                     or len(rates) != width or tile != 512
-                    or any(rate < 1 or rate > 8 for rate in rates)
+                    or any(rate < 1 or rate > FUSED_RATE_MAX for rate in rates)
                     or max(rates) - min(rates) > 1):
                 raise ValueError(f"invalid native E2M1 WINDOW role layout: {reason}")
             padded_steps = -(-(count // arity) // tile) * tile
