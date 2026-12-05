@@ -234,3 +234,48 @@ def test_tp2_serving_does_not_credit_tp1_only_gfx1201_cells(contract):
     assert cell_covers_world_size(qwen4_fp8, 2, contract["tensor_parallel"]) is False
     assert cell_covers_world_size(gfx_fp8, 2, contract["tensor_parallel"]) is False
     assert cell_covers_world_size(gfx_fp8, 1, contract["tensor_parallel"]) is True
+
+
+@pytest.mark.parametrize("identities", [
+    [{"rank": 0, "world_size": 2}],
+    [{"rank": 0, "world_size": 0}],
+    [{"rank": 0, "world_size": True}],
+    [{"rank": 0, "world_size": "2"}],
+    [{"rank": 1, "world_size": 1}],
+], ids=["partial_tp2", "world_zero", "world_bool", "world_str", "wrong_rank"])
+def test_partial_or_malformed_worker_identities_earn_no_cell_credit(contract, identities):
+    """Incomplete or invalid worker identities must fail the census and grant no cell credit."""
+    from tessera.serving.dispatch_spec import launch_pairs
+
+    path = "experiments/results/lfm25_gfx1201_fp8_t1_r1024_eager_census.json"
+    receipt = json.loads((ROOT / path).read_text())
+    image = receipt["runtime"]["image"]
+    target = next(name for name, rec in receipt["records"]["decode"].items() if rec["kind"] == "dense")
+    phases_by_rank = {
+        phase: [{target: copy.deepcopy(receipt["records"][phase][target])}]
+        for phase in CENSUS_PHASE_REGIMES
+    }
+    full_identities = [
+        dict(node="celestia", device="cuda:0", local_rank=0, platform_token="gfx1201", runtime_image=image, **row)
+        for row in identities
+    ]
+    checked = TOOL.validate_census_observations(
+        phases_by_rank=phases_by_rank, identities=full_identities, refusals_by_rank=[{}],
+        declared={target: "TESSERA_FP8"}, declared_rungs={target: 1024},
+        declared_contracts={target: "fp8_per_token_dynamic"},
+        phase_plan={"phase_regimes": dict(CENSUS_PHASE_REGIMES), "expected_m": {}},
+        mode="resident", platform="gfx1201", runtime_image=image, execution_mode="eager",
+        compiled=False, cells=contract["lane_eligibility"]["cells"],
+        contract_for={"TESSERA_FP8": "fp8_per_token_dynamic"},
+        expected=lambda fam, regime, kind, op: launch_pairs(
+            fam, structure="routed_moe" if kind == "moe" else "dense", regime=regime,
+            activation_contract=op, platform="gfx1201", include_experimental=True),
+        symbol_for={"TESSERA_FP8": "torch._scaled_mm"},
+        symbol_base=lambda s: s, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+        policy_prefixes=("TESSERA_FP8:",),
+    )
+    assert checked["problems"], checked
+    assert checked["cell_launch_agreement"]["agrees"] is False
+    for phase in CENSUS_PHASE_REGIMES:
+        row = checked["cell_launch_agreement"]["structures"]["dense"]["phases"][phase]
+        assert row["covered_by_cell"] == 0 and row["cells"] == {}

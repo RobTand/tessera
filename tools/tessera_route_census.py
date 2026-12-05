@@ -1395,6 +1395,41 @@ def expected_pairs(family, regime, kind, activation_contract=None, *, compiled, 
         activation_contract=activation_contract, platform=platform, include_experimental=True)
 
 
+def identity_topology_problems(identities, *, require_world_size=False, ordered=False):
+    """Require complete, consistent rank identities before trusting world_size or crediting cells."""
+    if not isinstance(identities, (list, tuple)) or not identities or any(
+            not isinstance(row, dict) for row in identities):
+        return ["worker identities must be a non-empty list of rank objects"]
+    world_size = len(identities)
+    ranks = []
+    for row in identities:
+        rank = row.get("rank")
+        if type(rank) is not int:
+            return [f"worker identity rank must be an integer, got {rank!r}"]
+        ranks.append(rank)
+    expected_ranks = list(range(world_size))
+    if (ranks if ordered else sorted(ranks)) != expected_ranks:
+        return [
+            f"{world_size} worker(s) answered and they call themselves {ranks if ordered else sorted(ranks)}; a joined "
+            "census must cover each rank of the world exactly once"]
+    present = ["world_size" in row for row in identities]
+    if require_world_size and not all(present):
+        return ["every worker identity must report integer world_size"]
+    if any(present):
+        if not all(present):
+            return ["worker identities disagree on whether world_size is reported"]
+        for row in identities:
+            declared = row["world_size"]
+            if type(declared) is not int or declared < 1:
+                return [f"worker rank {row['rank']} reported invalid world_size {declared!r}"]
+        declared_world = {row["world_size"] for row in identities}
+        if declared_world != {world_size}:
+            return [
+                f"{world_size} worker(s) answered but they report world size(s) {sorted(declared_world)}; "
+                "a receipt must not name a world only part of it served"]
+    return []
+
+
 def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank, declared,
                                  declared_rungs, phase_plan, mode, platform, runtime_image,
                                  execution_mode, compiled, compilation_config=None,
@@ -1429,8 +1464,21 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         draft_by_phase, draft_phase_sources, draft_expected_m, observer_problems = (
             draft_observations_by_phase(draft["arms"], plan=phase_plan))
         problems.extend(observer_problems)
-    world_size = len(identities)
-    phases = {phase: per_rank[0] for phase, per_rank in phases_by_rank.items()}
+    topology_problems = identity_topology_problems(identities, require_world_size=False, ordered=True)
+    world_size = len(identities) if isinstance(identities, (list, tuple)) else 0
+    if world_size > 0:
+        if len(refusals_by_rank) != world_size:
+            topology_problems.append(
+                f"refusals_by_rank has {len(refusals_by_rank)} entries for {world_size} worker(s)")
+        for phase, per_rank in phases_by_rank.items():
+            if len(per_rank) != world_size:
+                topology_problems.append(
+                    f"{phase}: observed {len(per_rank)} rank record map(s) for {world_size} worker(s)")
+    invalid_topology = bool(topology_problems)
+    problems.extend(topology_problems)
+    rank_count = (min([world_size, len(refusals_by_rank), *(len(p) for p in phases_by_rank.values())])
+                  if world_size > 0 else 0)
+    phases = {phase: (per_rank[0] if per_rank else {}) for phase, per_rank in phases_by_rank.items()}
     # THE PER-MODULE CHECKS RUN ON EVERY RANK.  Each rank serves its own shard
     # of every module and writes its own route record, so a check run on the
     # head alone would pass a world in which rank 1 fell back on every unit.
@@ -1443,7 +1491,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     tessera_by_rank = []
     invalid_structure = False
     trace = torch_trace_active(compiled=compiled, compilation_config=compilation_config)
-    for rank in range(world_size):
+    for rank in range(rank_count):
         tag = "" if world_size == 1 else f"rank {rank} "
         rank_histogram = {}
         rank_owner = {}
@@ -1527,8 +1575,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         tessera_by_rank.append(rank_tessera)
     # THE JOINED HISTOGRAM IS THE SUM OVER RANKS, and it is what the
     # attestation reads.  At one rank it is that rank's histogram unchanged.
-    histogram = join_rank_histograms(histogram_by_rank)
-    record_owner = record_owner_by_rank[0]
+    histogram = join_rank_histograms(histogram_by_rank) if histogram_by_rank else {}
+    record_owner = record_owner_by_rank[0] if record_owner_by_rank else {}
     # THE TESSERA RECORDS ARE WHAT THIS RECEIPT ATTESTS, so they are what the
     # shape and agreement checks below read: a record from another quant
     # method's route is observed and counted, never used as evidence for a
@@ -1589,15 +1637,16 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     # the join is made here, per module, in both phases, under the actual
     # image and execution mode. Compiled dense records retain an explicit
     # unsupported result; a routed single-launch observation can be checked.
+    agreement_world = max(world_size, 1)
     agreement, agreement_problems = all_structure_agreement(
-        tessera_by_phase, cells=cells,
+        tessera_by_phase, cells=() if invalid_topology else cells,
         phase_regimes=phase_regimes,
         platform=platform,
         declared_rungs=declared_rungs, record_owners=record_owner_world,
         families_by_route=families_by_route,
         runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
-        world_size=world_size)
-    if invalid_structure:
+        world_size=agreement_world)
+    if invalid_structure or invalid_topology:
         agreement["agrees"] = False
     problems.extend(agreement_problems)
     draft_receipt = None
@@ -1628,13 +1677,13 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 declared_contracts=draft_module_contracts))
         problems.extend(draft_problems)
         draft_agreement, draft_agreement_problems = all_structure_agreement(
-            draft_phase_records, cells=cells,
+            draft_phase_records, cells=() if invalid_topology else cells,
             phase_regimes=phase_regimes, platform=platform,
             declared_rungs=draft_module_rungs, record_owners=draft_phase_owners,
             families_by_route=families_by_route,
             runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
-            world_size=world_size)
-        if draft_invalid_structure:
+            world_size=agreement_world)
+        if draft_invalid_structure or invalid_topology:
             draft_agreement["agrees"] = False
         problems.extend(f"draft: {message}" for message in draft_agreement_problems)
         required_draft_decoder = required_draft_native_decoders(
@@ -2143,17 +2192,10 @@ def main() -> int:
     # to prepare, and why.  Same for every phase by construction.
     refusals_by_rank = llm.collective_rpc(on_every_rank_model(lane_refusals))
     identities = llm.collective_rpc(on_every_rank_model(rank_identity))
+    topo_problems = identity_topology_problems(identities, require_world_size=True)
+    if topo_problems:
+        raise SystemExit(topo_problems[0])
     world_size = len(identities)
-    ranks_seen = sorted(int(identity["rank"]) for identity in identities)
-    if ranks_seen != list(range(world_size)):
-        raise SystemExit(
-            f"{world_size} worker(s) answered and they call themselves {ranks_seen}; a joined "
-            "census must cover each rank of the world exactly once")
-    declared_world = {int(identity["world_size"]) for identity in identities}
-    if declared_world != {world_size}:
-        raise SystemExit(
-            f"{world_size} worker(s) answered but they report world size(s) {sorted(declared_world)}; "
-            "a receipt must not name a world only part of it served")
     requested_world = topology_kwargs(args)["tensor_parallel_size"]
     if world_size != requested_world:
         raise SystemExit(
