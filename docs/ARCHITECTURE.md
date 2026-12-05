@@ -7231,6 +7231,44 @@ the mean SM clock falls from about 2 400 to 2 260 MHz
 `tests/test_window_rate_group.py` pins the grouped rate calls and the streams'
 bytes against the serial control's.
 
+**A default window chunk fits a byte budget (2026-12-05, tessera#2566).** A
+weights-only export gives `viterbi_window` all columns of a tensor in one call.
+At `lm_head [248320, 2048]` the fixed default of 512 columns asked for a
+65.1 GB traceback, and the export ran out of memory on GB10. `chunk=None` is now
+`window_cost.window_chunk(steps, 2^L, row_bytes)`: 512 columns, or the most
+columns whose scratch fits `WINDOW_CHUNK_BYTES` (4 GiB), and at least one. One
+column's scratch is `steps * (row_bytes + 8) + 4 * 2^L` bytes: the traceback as
+the path that runs stores it, the int64 state column and one fp32 cost front.
+`window_viterbi._back_row_bytes` is the one rule for the fused kernels and
+`_WindowPlan` allocates by it: a nibble per class in the a1 kernel to R = 4, a
+byte to R = 8, an int32 above. The reference stores a byte, or an int32 above
+R = 8. The code uses an explicit `chunk` as given. States do not change at any
+chunk. A call whose 512 columns fit the budget keeps chunk 512, and its `sse`
+float does not change either: at L = 14 and arity 1 that is up to 4048 steps at
+R = 3, 8064 at R = 4 and 16005 at R = 5 on the reference, and 8064 at R = 3
+and 16005 at R = 4 on the a1 kernel. When the budget caps an a1 call at R <= 4,
+the reference and the fused path cut it into different chunks, and their `sse`
+floats can differ in the rounding of the chunk sums; the states are equal. At
+`lm_head`, the reference and Triton take 8, 16, 33, 65, 126 and 239 columns at
+arity 1 and R = 3 to 8, and 33, 66, 130, 253 and 476 columns at arity 2 and
+R = 4 to 8; the a1 kernel takes 16, 33 and 33 at R = 3, 4 and 5. Each chunk
+holds at most 4.2 GB of traceback. The issue's GB10 Hessian smoke (q256 1088,
+R = 4 and 5, 32-column LDLQ blocks) stays in one chunk per call; a 32-column
+R = 3 call on that shape now runs as two. Two rate calls at once, the fp32
+targets, the int64 states and the persistent plans' input copy hold at most
+16.7 GB, which fits a 24 GB board. The budget is a choice between three limits;
+`window_cost.WINDOW_CHUNK_BYTES` names them. A narrower chunk runs fewer
+columns of a tall call in parallel. The GB10 wall time and peak memory of a
+weights-only `lm_head` are not measured yet. `tests/test_window_chunk.py`
+checks the chunk at both entry points and for each fused kernel, the fused plan
+layout, and the states, `sse` and non-finite columns across capped chunks on
+CPU. Its CUDA tests need a GPU box. Receipts (BuildBuddy, amd64 CPU, no CUDA
+device): on `1223fc248` with the new tests only, `dc41b300` reported 56 failed
+and 11 CUDA skips, 28 of them by assertion (the default chunk was 512 or
+`None`); on the fix, `2a39476d` passed 16 of 16 window, audit and graph targets,
+uncached, `test_window_chunk` at 56 passed and 11 skipped. The fused-path
+targets skip on that box, so no run here put `viterbi_window_fused` on a device.
+
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
 shipping `L = 14` window rungs (`R in {3, 4, 5}` at arity 1 and `R = 7` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
