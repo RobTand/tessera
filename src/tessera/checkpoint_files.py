@@ -48,14 +48,29 @@ def wire_input_scale_key(wire: str) -> str:
     return stem + {"wire": ".input_global_scale", "wire_bytes": ".trellis_input_global_scale"}[suffix]
 
 
-def tensor_names(path: Path) -> set[str]:
-    """Read the safetensors header without materializing its tensor payload."""
+def tensor_header(path: Path) -> tuple[int, dict[str, dict]]:
+    """``(payload start, header)`` of a safetensors file, read without its tensor payload.
+
+    The header maps each tensor to ``{dtype, shape, data_offsets}``; a tensor's bytes
+    are ``[start + lo, start + hi)``.  The one reader: ``tensor_names`` and the n-gram
+    table both take it.
+    """
     with path.open("rb") as handle:
-        length = struct.unpack("<Q", handle.read(8))[0]
+        prefix = handle.read(8)
+        if len(prefix) < 8:
+            raise ValueError(f"truncated safetensors header: {path}")
+        length = struct.unpack("<Q", prefix)[0]
         if length > path.stat().st_size - 8:
             raise ValueError(f"invalid safetensors header length: {path}")
-        header = json.loads(handle.read(length))
-    return set(header) - {"__metadata__"}
+        header = json.loads(handle.read(length), object_pairs_hook=unique_json_pairs)
+    if not isinstance(header, dict):
+        raise ValueError(f"safetensors header is not an object: {path}")
+    return 8 + length, header
+
+
+def tensor_names(path: Path) -> set[str]:
+    """Read the safetensors header without materializing its tensor payload."""
+    return set(tensor_header(path)[1]) - {"__metadata__"}
 
 
 def source_inventory(source: Path, *, snapshot=None, read_names=tensor_names) -> dict:
