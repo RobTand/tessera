@@ -987,6 +987,8 @@ def _prove_head_container(shard, scheme, module, target, source_shard, source_na
 
 def _prove_part_contents(rank, count, path, part, manifest, index, whole, source, source_config, hash_file, *, config):
     """The single-part ownership and written-payload proof used by assembly."""
+    from .serving_plan import SERVING_PLAN_SCHEMA
+
     _require_part_carriers(part, manifest)
     owned = set(part["source_tensors"])
     expected = {n for n in whole["tensors"] if partition_owner(n, count) == rank}
@@ -1001,6 +1003,13 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     modules = manifest["modules"]
     options = part["identity"]["options"]
     plan = options.get("plan")
+    if not _same_json(manifest.get("plan_sha256"), options.get("plan_sha256")):
+        raise ValueError(f"partition {rank}: plan_sha256 disagrees with sealed export identity")
+    schema = manifest.get("plan_schema")
+    if schema is not None and not _same_json(schema, SERVING_PLAN_SCHEMA):
+        raise ValueError(f"partition {rank}: unsupported plan_schema {schema!r}")
+    if not _same_json(schema, options.get("plan_schema", schema)):
+        raise ValueError(f"partition {rank}: plan_schema disagrees with sealed export identity")
     qconfig = config["quantization_config"]
     if not _same_json({k: v for k, v in config.items() if k != "quantization_config"}, source_config):
         raise ValueError(f"partition {rank}: model config disagrees with source identity")
@@ -1155,6 +1164,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     # artifact that declares nothing -- which the loader gate then refuses
     # above one rank rather than reading as permission (tessera#328).
     base_format = base_slicing = research_execution = None
+    plan_schema = loaded[0][3].get("plan_schema")
     modules, groups, weight_map, copies = {}, {}, {}, []
     ignore, covered = set(), set()
     passthrough_bytes = 0
@@ -1165,6 +1175,8 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
         for rank, path, part, manifest, config, index in loaded:
             owned, local_map, payloads, research_execution = _prove_part_contents(
                 rank, count, path, part, manifest, index, whole, source, source_config, hashed.sha256, config=config)
+            if not _same_json(manifest.get("plan_schema"), plan_schema):
+                raise ValueError(f"partition {rank}: the parts disagree on plan_schema")
             if covered & owned:
                 raise ValueError(f"partition {rank}: source tensor coverage disagrees with ownership")
             covered.update(owned)
