@@ -58,47 +58,101 @@ def test_cuda_ext_sass_has_zero_ffma_and_zero_spills():
     if not shutil.which(cuobjdump):
         pytest.skip("cuobjdump not available")
     out = subprocess.check_output([cuobjdump, "--dump-sass", ext.__file__], text=True)
-    assert "viterbi_a1_kernel" in out, "missing viterbi_a1_kernel in SASS dump"
-    assert "viterbi_r7_a2_u8_kernel" in out, "missing viterbi_r7_a2_u8_kernel in SASS dump"
-    parsed = ffma = ldl = stl = 0
+    counts: dict[str, dict[str, int]] = {}
+    fn = None
     for line in out.splitlines():
-        if "/*" not in line:
+        if line.strip().startswith("Function :"):
+            fn = line.split(":", 1)[1].strip()
+            counts.setdefault(fn, dict(parsed=0, FFMA=0, LDL=0, STL=0))
             continue
-        body = line.split("*/", 1)[1].strip()
-        parts = body.split(None, 2)
+        if fn is None or "/*" not in line:
+            continue
+        parts = line.split("*/", 1)[1].strip().split(None, 2)
         op = parts[1] if (parts and parts[0].startswith("@") and len(parts) > 1) else (parts[0] if parts else "")
         if not op:
             continue
-        parsed += 1
-        if op.startswith("FFMA"):
-            ffma += 1
-        elif op.startswith("LDL"):
-            ldl += 1
-        elif op.startswith("STL"):
-            stl += 1
-    assert parsed > 1000, f"unexpectedly small SASS dump ({parsed} instructions)"
-    assert (ffma, ldl, stl) == (0, 0, 0), f"SASS regression: FFMA={ffma} LDL={ldl} STL={stl}"
+        counts[fn]["parsed"] += 1
+        for kind in ("FFMA", "LDL", "STL"):
+            counts[fn][kind] += op.startswith(kind)
+    assert any("viterbi_a1_kernel" in name for name in counts), "missing viterbi_a1_kernel in SASS dump"
+    assert any("viterbi_r7_a2_u8_kernel" in name for name in counts), "missing viterbi_r7_a2_u8_kernel"
+    assert sum(c["parsed"] for c in counts.values()) > 1000, "unexpectedly small SASS dump"
+    offenders = {name: c for name, c in counts.items() if c["FFMA"] or c["LDL"] or c["STL"]}
+    assert not offenders, f"SASS regression (FFMA/LDL/STL per function): {offenders}"
 
 
-@pytest.mark.parametrize("rate,rows,cols,chunk,exact_bf16", [
-    (3, 1, 7, 512, True),       # steps == 1, BC=1
-    (3, 32, 33, 512, True),     # BC=1
-    (3, 32, 129, 512, True),    # BC=2 (dynamic 32 KiB bf16_s smem)
-    (3, 32, 129, 512, False),   # BC=2, non-BF16 FP32 table fallback
-    (4, 1, 5, 512, True),       # steps == 1, BC=1
-    (4, 32, 33, 512, True),     # BC=1
-    (4, 32, 65, 512, False),    # BC=2
-    (4, 32, 205, 512, True),    # BC=4 (width >= 4*sm_count on GB10)
-    (4, 32, 260, 200, True),    # BC=4 + partial chunk tail (60 cols)
-    (5, 1, 9, 512, True),       # steps == 1, BC=1
-    (5, 32, 49, 512, True),     # BC=2
-    (5, 32, 205, 512, True),    # BC=4
-    (5, 32, 205, 512, False),   # BC=4, non-BF16 FP32 table fallback
+def test_cuda_bc_r4_moves_to_bc4_only_when_each_sm_gets_two_ctas():
+    """The R=4 column split uses BC=2 below 8 * sm_count columns and BC=4 at or above it."""
+    # Measured GB10 widths (48 SMs): BC=2 wins at 256 columns, BC=4 at 512.
+    assert wv._cuda_bc("a1", 4, 256, 48) == 2
+    assert wv._cuda_bc("a1", 4, 512, 48) == 4
+    for sm, edge, below, narrow in (
+        (1, 8, 2, 1),
+        (48, 384, 2, 1),
+        (132, 1056, 2, 1),
+    ):
+        assert wv._cuda_bc("a1", 4, edge, sm) == 4
+        assert wv._cuda_bc("a1", 4, edge - 1, sm) == below
+        assert wv._cuda_bc("a1", 4, sm - 1, sm) == narrow
+
+
+def _a1_cols(rate: int, bc: int, sm: int) -> int:
+    """A column count whose batch width selects ``bc`` for ``rate`` on ``sm`` SMs."""
+    if bc == 1:
+        return max(1, sm - 1)
+    if bc == 2:
+        return 2 * sm + 1
+    return (4 * wv._A1_R4_BC4_MIN_CTAS_PER_SM if rate == 4 else 4) * sm + 5
+
+
+def _a1_shape(monkeypatch, rate: int, bc: int, tail: bool) -> tuple[int, int]:
+    """``(cols, chunk)`` that run the ``(rate, bc)`` specialization, with a 60-column tail batch."""
+    dev = torch.device("cuda")
+    sm = torch.cuda.get_device_properties(dev).multi_processor_count
+    base = _a1_cols(rate, bc, sm)
+    low = (1 << 14) >> rate
+    # High-SM GPUs with small L2 (e.g. 108 SMs / 40 MiB L2) cap R=4 width below
+    # 8 * sm under the default L2 budget; raise the test-local budget so the
+    # fixture always reaches the intended (rate, bc) specialization.
+    monkeypatch.setattr(wv, "_L2_BUDGET", max(wv._l2_budget(dev), base * 2 * low * 4))
+    cols, chunk = (base + 60, base) if tail else (base, max(base, 512))
+    width = wv._layout(dev, low, cols, chunk)[1]
+    assert wv._cuda_bc("a1", rate, width, sm) == bc, (rate, bc, cols, chunk, width)
+    return cols, chunk
+
+
+#: Every (rate, bc) that ``viterbi_a1_fused`` dispatches; (4, 2), (4, 4), and (5, 4) are double-buffered.
+_A1_SPECS = [(3, 1), (3, 2), (4, 1), (4, 2), (4, 4), (5, 1), (5, 2), (5, 4)]
+
+
+@pytest.mark.parametrize("rate,bc,rows,exact_bf16,tail", [
+    (3, 1, 1, True, False),     # steps == 1
+    (3, 1, 32, True, False),
+    (3, 2, 32, True, False),    # BF16 smem, full fan unroll, 2 CTAs/SM
+    (3, 2, 32, False, False),   # non-BF16 FP32 table fallback
+    (3, 2, 33, True, True),     # partial chunk tail
+    (4, 1, 1, True, False),     # steps == 1
+    (4, 1, 32, True, False),
+    (4, 2, 1, False, False),    # double buffer, steps == 1
+    (4, 2, 32, False, False),   # double buffer, odd transition count
+    (4, 2, 33, True, False),    # double buffer, even transition count
+    (4, 2, 33, False, True),    # double buffer + partial chunk tail
+    (4, 4, 1, True, False),     # double buffer, steps == 1
+    (4, 4, 32, True, False),    # double buffer, odd transition count
+    (4, 4, 33, False, False),   # double buffer, even transition count
+    (4, 4, 32, True, True),     # partial chunk tail
+    (5, 1, 1, True, False),     # steps == 1
+    (5, 2, 32, True, False),
+    (5, 4, 1, True, False),     # double buffer, steps == 1
+    (5, 4, 32, True, False),    # double buffer, odd transition count
+    (5, 4, 33, True, False),    # double buffer, even transition count
+    (5, 4, 32, False, False),   # non-BF16 FP32 table fallback
+    (5, 4, 33, False, True),    # partial chunk tail
 ])
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("graph", [False, True])
 def test_cuda_a1_matches_reference_bit_for_bit(
-    monkeypatch, rate, rows, cols, chunk, exact_bf16, weighted, graph
+    monkeypatch, rate, bc, rows, exact_bf16, tail, weighted, graph
 ):
     _require_cuda_ext()
     monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
@@ -106,7 +160,8 @@ def test_cuda_a1_matches_reference_bit_for_bit(
     monkeypatch.setenv(wv._GRAPH_ENV, "1" if graph else "0")
     wv.window_plan_cache_clear()
 
-    targets, vectors, weights = _a1_inputs(rate, rows, cols, seed=rate * 100 + cols + int(exact_bf16),
+    cols, chunk = _a1_shape(monkeypatch, rate, bc, tail)
+    targets, vectors, weights = _a1_inputs(rate, rows, cols, seed=rate * 100 + bc * 10 + rows + int(exact_bf16),
                                           exact_bf16=exact_bf16)
     w = weights if weighted else None
     assert wv._select_cuda_kind(targets.device, 14, rate, 1, False) == "a1"
@@ -115,6 +170,40 @@ def test_cuda_a1_matches_reference_bit_for_bit(
     got_st, got_sse = viterbi_window(targets, vectors, 14, rate, weights=w, chunk=chunk, impl="fused")
     assert torch.equal(got_st, ref_st)
     assert got_sse.hex() == ref_sse.hex()
+
+
+@pytest.mark.parametrize("rate,bc", _A1_SPECS)
+@pytest.mark.parametrize("case,weighted", [
+    ("nan-target", False), ("nan-target", True), ("big-target", False),
+    ("-inf-weight", True), ("inf-table", False),
+])
+def test_cuda_a1_slow_path_matches_reference_at_every_specialization(monkeypatch, rate, bc, case, weighted):
+    """Poison an odd step mid-run in a non-first column: the exact slow path, then the buffer flip."""
+    _require_cuda_ext()
+    monkeypatch.setenv(wv._GRAPH_ENV, "0")
+    wv.window_plan_cache_clear()
+    cols, chunk = _a1_shape(monkeypatch, rate, bc, False)
+    rows = 8
+    targets, vectors, weights = _a1_inputs(rate, rows, cols, seed=900 + rate * 10 + bc, exact_bf16=True)
+    col = bc + 1 if bc > 1 else 1  # second CTA (its second column when bc > 1, sole column when bc == 1)
+    if case == "nan-target":
+        targets[3, col] = float("nan")
+    elif case == "big-target":
+        targets[3, col] = 1e20  # finite, outside the fast path's no-overflow bound
+    elif case == "-inf-weight":
+        weights[5, col] = -float("inf")
+    else:
+        vectors[2, 0] = float("inf")
+
+    w = weights if weighted else None
+    flag = torch.zeros((), device="cuda", dtype=torch.bool)
+    ref_st, _ = viterbi_window(targets, vectors, 14, rate, weights=w, chunk=chunk,
+                               impl="reference", want_sse=False)
+    got_st, got_sse = viterbi_window(targets, vectors, 14, rate, weights=w, chunk=chunk,
+                                     impl="fused", want_sse=False, nonfinite=flag)
+    assert got_sse is None
+    assert torch.equal(got_st, ref_st)
+    assert flag.item() is True
 
 
 @pytest.mark.parametrize("rows,cols,chunk", [
