@@ -75,12 +75,7 @@ def unique_json_pairs(pairs):
 
 
 def read_serving_manifest(path: "str | Path") -> dict:
-    """Load ``tessera_serving_manifest.json``, refusing duplicate keys.
-
-    The strict counterpart to :func:`write_serving_manifest`: every reader
-    of a serving manifest goes through here so a duplicate-keyed sidecar is
-    refused at read instead of being admitted silently.
-    """
+    """Read a checkpoint JSON file and reject duplicate keys."""
     return json.loads(Path(path).read_text(), object_pairs_hook=unique_json_pairs)
 
 def sha256_file(path: Path) -> str:
@@ -282,7 +277,7 @@ def source_inventory(source: Path, *, snapshot: SourceSnapshot | None = None) ->
     if index_path.exists():
         if snapshot is not None:
             snapshot.watch(index_path)
-        declared = json.loads(index_path.read_text())["weight_map"]
+        declared = read_serving_manifest(index_path)["weight_map"]
         files = sorted({_leaf(name) for name in declared.values()})
     else:
         declared = None
