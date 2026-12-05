@@ -185,7 +185,7 @@ def repack_bf16_stack(experts, *, device=None, tables=None, table_experts=None, 
                 raise GrammarError("table must be contiguous BF16 or uint16 [2**window_bits] on the BODY device")
             if u.row_offset and u.initial_state is None:
                 raise GrammarError("a row cut requires initial_state")
-    codes = torch.stack([torch.stack([unpack_tile_words(u.rep).to(device="cpu", dtype=torch.uint8)
+    codes = torch.stack([torch.stack([unpack_tile_words(u.rep, device="cpu", dtype=torch.uint8)
                                       for u in pair]) for pair in pairs])
     starts = torch.stack([torch.stack([u.initial_state.cpu() if u.initial_state is not None
                                        else torch.zeros(k, dtype=torch.int32) for u in pair]) for pair in pairs])
