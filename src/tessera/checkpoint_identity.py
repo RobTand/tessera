@@ -677,6 +677,9 @@ def parse_census_manifest(raw):
 @contextmanager
 def open_census_checkpoint(model, *, weight_manifest_schema, tokenizer=None):
     """Keep the verified checkpoint load path through collection."""
+    if (type(weight_manifest_schema) is not str or not weight_manifest_schema
+            or weight_manifest_schema != weight_manifest_schema.strip()):
+        raise ValueError("weight_manifest_schema must be a non-blank string without surrounding whitespace")
     source = Path(model).resolve(strict=True)
     with ExitStack() as stack:
         source_fd = os.open(source, _DIRECTORY_FLAGS)

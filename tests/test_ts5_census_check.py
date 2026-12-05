@@ -523,6 +523,15 @@ def census_model(checkpoint_tmp_path):
     return model
 
 
+@pytest.mark.parametrize("schema", [None, "", " \t", 42, " prismaquant.weight_content_manifest/1 "])
+def test_census_rejects_invalid_weight_manifest_schema_before_accessing_checkpoint(tmp_path, schema):
+    from tessera.checkpoint_identity import open_census_checkpoint
+
+    with pytest.raises(ValueError, match="weight_manifest_schema"):
+        with open_census_checkpoint(tmp_path / "missing", weight_manifest_schema=schema):
+            pytest.fail("opened a checkpoint with an invalid schema")
+
+
 def _mock_read_only_mount(monkeypatch, mountpoint, *, ismount):
     from io import BytesIO
     from types import SimpleNamespace

@@ -9750,8 +9750,10 @@ differ: the raw census records `checkpoint_sidecars`, SHA256s of the exact
 and the campaign checker requires equality with both supplied file hashes.
 Before vLLM loads the model, the census captures the current PrismaQuant
 `model_sha` scope, the canonical `weight_content_sha256` over exact top-level
-safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The census
-validates the manifest structure even with `--no-manifest-lanes`. Before copying files or
+safetensors bytes, and the raw `tessera_serving_manifest_sha256`. The CLI supplies the
+weight manifest schema. Before it accesses the checkpoint, the API requires a
+non-blank schema string without surrounding whitespace. The census validates
+the manifest structure even with `--no-manifest-lanes`. Before copying files or
 parsing JSON, the census limits `tessera_serving_manifest.json`, `quant_config.json`,
 and `weight_content_manifest.json` to 128 MiB each. It limits `config.json` and
 other load configs to 16 MiB each. It resolves the source path once.
