@@ -235,7 +235,7 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
         Quad words = load_words<false>(first + pos.word), before{};
         if (pos.use_seed) {
             Vec<uint16_t, 4> incoming;
-            __builtin_memcpy(&incoming, p.seeds + at * 16 + 4 * lane, sizeof(incoming));
+            __builtin_memcpy(&incoming, __builtin_assume_aligned(p.seeds + at * 16 + 4 * lane, 8), sizeof(incoming));
             before = __builtin_convertvector(incoming, Quad);
         } else if (pos.need_before) {
             before = load_words<false>(first + pos.word - 4);
@@ -969,6 +969,7 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
     TORCH_CHECK(rows > 0 && rows % 2 == 0 && groups > 0 && groups <= INT32_MAX / 16 && window >= 10 && window <= 14 &&
                 wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt && wire[0].numel() >= tiles * groups * 16 &&
                 wire[1].sizes() == at::IntArrayRef({1, tiles, 1, groups, 16}) && wire[1].scalar_type() == at::kShort &&
+                reinterpret_cast<uintptr_t>(wire[1].const_data_ptr()) % 8 == 0 &&
                 wire[2].sizes() == at::IntArrayRef({1, groups}) && wire[2].scalar_type() == at::kInt &&
                 wire[3].sizes() == at::IntArrayRef({1, groups + 1}) && wire[3].scalar_type() == at::kInt &&
                 wire[4].sizes() == at::IntArrayRef({2}) && wire[4].scalar_type() == at::kLong &&
@@ -976,7 +977,7 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
                 wire[6].sizes() == at::IntArrayRef({1, tiles, 1, groups, 32}) && wire[6].scalar_type() == at::kByte &&
                 wire[7].sizes() == at::IntArrayRef({1, 1, 16}) && wire[7].scalar_type() == at::kByte &&
                 wire[8].sizes() == at::IntArrayRef({1, 1}) && wire[8].scalar_type() == at::kFloat,
-                "W4A4 gather needs a one-expert, one-projection stack with one table and even rows");
+                "W4A4 gather needs a one-expert, one-projection stack with 8-byte aligned seeds, one table and even rows");
     auto g = tessera::rdna::gather_args(ids, out, rows, groups, wire[0].numel(),
                                         {wire[0], wire[1], wire[2], wire[3], wire[4],
                                          wire[5], wire[6], wire[7], wire[8]});

@@ -1764,8 +1764,10 @@ def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
         inf_owner = _gather_module(family, [inf_stack], 130)
         assert _same_bits(inf_owner.gather(valid_ids), inf_want[valid_ids])
     buf = io.BytesIO()
-    torch.save(dict(inf_owner.named_tensors()), buf)
-    assert buf.tell() > 0
+    torch.save(inf_owner, buf)
+    buf.seek(0)
+    reloaded = torch.load(buf, weights_only=False)
+    assert _same_bits(reloaded.gather(valid_ids), inf_want[valid_ids])
 
     # Owner isolates its private index planes from external mutations to the input stack.
     iso_stack, iso_want, _ = _gather_case(family)
@@ -1861,6 +1863,17 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
             bad_align[4] = torch.tensor([1, 1 + planes[0].numel()], dtype=torch.int64, device=device)
             with pytest.raises(RuntimeError, match="16-byte aligned"):
                 ext.gather(bad_align, flat, out, rows, 12)
+            # Misaligned A4 seeds (2-byte shifted int16 view) must be refused on non-empty and empty IDs.
+            raw_buf = torch.empty(planes[1].numel() + 1, dtype=torch.int16, device=device)
+            mis_seeds = raw_buf[1:].view_as(planes[1])
+            mis_seeds.copy_(planes[1])
+            bad_seeds = list(planes)
+            bad_seeds[1] = mis_seeds
+            empty_ids = torch.empty((0,), dtype=torch.int64, device=device)
+            empty_out = torch.empty((0, 128), dtype=torch.bfloat16, device=device)
+            for test_ids, test_out in ((flat, out), (empty_ids, empty_out)):
+                with pytest.raises(RuntimeError, match="8-byte aligned seeds"):
+                    ext.gather(bad_seeds, test_ids, test_out, rows, 12)
         else:
             ext = (rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(flat)
             planes = list((*stack.wire.planes(), stack.tables))
@@ -1872,14 +1885,18 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
             bad_eo[4] = torch.tensor([0, planes[0].numel() + 32], dtype=torch.int64, device=device)
             with pytest.raises(RuntimeError, match="expert_offsets"):
                 ext.gather(bad_eo, stack.scales, flat, out, rows, 12)
-            # Misaligned seeds must be refused without cloning (never hiding overlap with out).
+            # Misaligned seeds must be refused without cloning (never hiding overlap with out),
+            # including for empty IDs.
             raw_buf = torch.empty(planes[1].numel() + 1, dtype=torch.int16, device=device)
             mis_seeds = raw_buf[1:].view_as(planes[1])
             mis_seeds.copy_(planes[1])
             bad_seeds = list(planes)
             bad_seeds[1] = mis_seeds
-            with pytest.raises(RuntimeError, match="16-byte aligned seeds"):
-                ext.gather(bad_seeds, stack.scales, flat, out, rows, 12)
+            empty_ids = torch.empty((0,), dtype=torch.int64, device=device)
+            empty_out = torch.empty((0, 128), dtype=torch.bfloat16, device=device)
+            for test_ids, test_out in ((flat, out), (empty_ids, empty_out)):
+                with pytest.raises(RuntimeError, match="16-byte aligned seeds"):
+                    ext.gather(bad_seeds, stack.scales, test_ids, test_out, rows, 12)
     static = torch.zeros(9, dtype=torch.int64, device=device)
     module.gather(static)
     torch.cuda.synchronize()
@@ -1973,7 +1990,20 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
                 ext.gather(post_planes, stack.scales, flat, post_out, rows, 12)
         saved_kp = post_planes[2].clone()
         saved_ro = post_planes[3].clone()
-        # 1. Duplicate kperm.
+        # 1a. Partial duplicate kperm (change one entry so untouched groups still appear uniquely):
+        #     the entire row must zero, never leaving partially decoded columns, and restoring the
+        #     single entry must restore bit-exact replay output.
+        orig_entry = post_planes[2][0, 1].clone()
+        post_planes[2][0, 1] = post_planes[2][0, 0]
+        post_out.fill_(3.25)
+        g3.replay()
+        torch.cuda.synchronize()
+        assert _same_bits(post_out, torch.zeros_like(post_out))
+        post_planes[2][0, 1] = orig_entry
+        g3.replay()
+        torch.cuda.synchronize()
+        assert _same_bits(post_out, want[flat.cpu()])
+        # 1b. All-zero duplicate kperm.
         post_planes[2].zero_()
         post_out.fill_(3.25)
         g3.replay()
@@ -1998,3 +2028,50 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
         g3.replay()
         torch.cuda.synchronize()
         assert _same_bits(post_out, want[flat.cpu()])
+
+
+def test_rdna_gather_isa_audit_rejects_all_scalar_8_and_16_bit_store_spellings():
+    from _rdna_gather_isa import gather_failures
+
+    def _asm(body_lines, *, name="_ZN7tessera4rdna18gather_rows_kernelILi12EEEvv"):
+        return "\n".join([
+            f"{name}:",
+            *body_lines,
+            f".amdhsa_kernel {name}",
+            "  .amdhsa_private_segment_fixed_size 0",
+            "  .amdhsa_group_segment_fixed_size 0",
+            ".end_amdhsa_kernel",
+            ".amdgpu_metadata",
+            "  - .args: []",
+            "    .name: " + name,
+            "    .sgpr_spill_count: 0",
+            "    .vgpr_spill_count: 0",
+            "    .vgpr_count: 48",
+            "    .wavefront_size: 32",
+        ])
+
+    vec16 = ["  global_store_b128 v[0:1], v[2:5], off", "  global_store_b128 v[0:1], v[6:9], off"]
+    vec8 = ["  global_store_b64 v[0:1], v[2:3], off"]
+    assert gather_failures(_asm(vec16), "gfx1201", (12,), 16) == []
+    assert gather_failures(_asm(vec8), "gfx1201", (12,), 8) == []
+
+    for bad_store in (
+        "global_store_short v[0:1], v2, off",
+        "global_store_short_d16_hi v[0:1], v2, off",
+        "flat_store_short v[0:1], v2",
+        "flat_store_short_d16_hi v[0:1], v2",
+        "global_store_byte v[0:1], v2, off",
+        "global_store_byte_d16_hi v[0:1], v2, off",
+        "flat_store_byte v[0:1], v2",
+        "flat_store_byte_d16_hi v[0:1], v2",
+        "global_store_b16 v[0:1], v2, off",
+        "global_store_d16_hi_b16 v[0:1], v2, off",
+        "flat_store_b16 v[0:1], v2",
+        "flat_store_d16_hi_b16 v[0:1], v2",
+        "global_store_b8 v[0:1], v2, off",
+        "global_store_d16_hi_b8 v[0:1], v2, off",
+        "flat_store_b8 v[0:1], v2",
+        "flat_store_d16_hi_b8 v[0:1], v2",
+    ):
+        fails = gather_failures(_asm([*vec16, f"  {bad_store}"]), "gfx1201", (12,), 16)
+        assert any("scalar 8/16-bit global store" in msg for msg in fails), (bad_store, fails)

@@ -18988,6 +18988,7 @@ ts_py_library(
         "//src/tessera:serving/telemetry",
         "//src/tessera:window_gemm_grouped",
         "//src/tessera:wire",
+        ":_rdna_gather_isa",
         ":window_pack_reference",
     ],
 )
