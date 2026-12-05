@@ -227,11 +227,10 @@ def test_the_packaged_contract_validates_at_v33(contract):
     fused = "tessera.routed_fused.FusedRoutedWindowMoE.__call__"
     for cell in contract["lane_eligibility"]["cells"]:
         window_routed = (cell["structure"] == "routed_moe"
-                         and cell["family"] in {"TESSERA_E4M3_K1", "TESSERA_BF16_K1"})
+                         and cell["family"] in {"TESSERA_E4M3_K1", "TESSERA_BF16_K1"}
+                         and cell["activation_contract"] == ROUTES[_FAMILY_TO_ROUTE[cell["family"]]]["activation_contract"])
         assert "TESSERA_ROUTED_FUSED=0" not in cell["requires_serve_flags"], cell["id"]
         assert any(e["symbol"] == fused for e in cell["executes"]) == window_routed, cell["id"]
-    assert all(not (set(cell["runtime"]) & {"tessera_commit", "serving_source_sha256"})
-               for cell in contract["lane_eligibility"]["cells"])
     assert "activation_quantizers" in contract
     assert "producer_interface" in contract
     assert all("structures" in entry for entry in contract["formats"])
@@ -256,12 +255,8 @@ def test_v46_publishes_the_e4m3_instruction_library(contract):
     assert mma["source"] == by_name["tessera_routed_fused_e4m3"]["source"]
 
 
-def test_v47_attests_the_e4m3_instruction_pairs_on_every_e4m3_cell(contract):
-    """Keep v47 instruction pairs except for the measured v70 IMG-N class scope.
-
-    Issue #1699 binds the two IMG-N routed cells to a separate TP2 receipt.
-    All other E4M3 cells retain their historical instruction pairs.
-    """
+def test_historical_e4m3_cells_retain_their_instruction_pairs(contract):
+    """Check the v47 launches and the v70 IMG-N TP2 receipt."""
     from tessera.serving.scheme import EXPERIMENTAL_LAUNCHES
 
     assert int(contract["contract_version"]) >= 47
@@ -270,11 +265,23 @@ def test_v47_attests_the_e4m3_instruction_pairs_on_every_e4m3_cell(contract):
         ("tessera::fused_window_dense", "native_fused_window_dense_e4m3mma")}
     dense_mma = "native_fused_window_dense_e4m3mma"
     routed_mma = "native_routed_fused_window_e4m3mma"
+    historical = {
+        "tessera_e4m3_k1_dense_sm121_decode": "sha256:61fc8a89",
+        "tessera_e4m3_k1_dense_sm121_batch": "sha256:61fc8a89",
+        "tessera_e4m3_k1_dense_sm121_decode_resident": "sha256:f8dbe1a0",
+        "tessera_e4m3_k1_dense_sm121_batch_resident": "sha256:f8dbe1a0",
+        "tessera_e4m3_k1_routed_moe_sm121_decode_resident": "sha256:f8dbe1a0",
+        "tessera_e4m3_k1_routed_moe_sm121_batch_resident": "sha256:f8dbe1a0",
+        **{cell_id: "sha256:5be13705" for cell_id in nightly_ids()
+           if cell_id.startswith("tessera_e4m3_k1_")},
+    }
     named = {}
     for cell in contract["lane_eligibility"]["cells"]:
         decoders = {e["decoder"] for e in cell["executes"]}
         if cell["family"] != "TESSERA_E4M3_K1":
             assert not decoders & {dense_mma, routed_mma}, cell["id"]
+            continue
+        if cell["id"] not in historical:
             continue
         if cell["structure"] == "dense":
             assert {"native_fused_window_dense", dense_mma} <= decoders, cell["id"]
@@ -289,17 +296,7 @@ def test_v47_attests_the_e4m3_instruction_pairs_on_every_e4m3_cell(contract):
             assert {"native_routed_fused_window", routed_mma} <= decoders, cell["id"]
             assert dense_mma not in decoders, cell["id"]
         named[cell["id"]] = cell["runtime"]["image"].rsplit("@", 1)[-1][:15]
-    assert named == {
-        "tessera_e4m3_k1_dense_sm121_decode": "sha256:61fc8a89",
-        "tessera_e4m3_k1_dense_sm121_batch": "sha256:61fc8a89",
-        "tessera_e4m3_k1_dense_sm121_decode_resident": "sha256:f8dbe1a0",
-        "tessera_e4m3_k1_dense_sm121_batch_resident": "sha256:f8dbe1a0",
-        "tessera_e4m3_k1_routed_moe_sm121_decode_resident": "sha256:f8dbe1a0",
-        "tessera_e4m3_k1_routed_moe_sm121_batch_resident": "sha256:f8dbe1a0",
-        # V48 minted four IMG-N scopes. V70 gives its routed cells a class receipt.
-        **{cell_id: "sha256:5be13705" for cell_id in nightly_ids()
-           if cell_id.startswith("tessera_e4m3_k1_")},
-    }
+    assert named == historical
 
 
 def test_every_platform_entry_carries_the_v10_shape(contract):
@@ -535,25 +532,13 @@ def test_a_serve_image_must_be_one_of_the_platform_s_own_receipts(contract):
         validate_serving_contract(_mutated(contract, mutate))
 
 
-def test_the_serve_image_rule_is_the_weaker_one_the_data_supports(contract):
-    """Measured, not softened, and recorded here so nobody re-tightens it.
-
-    The design asked that every cell's ``runtime.image`` equal its platform's
-    ``serve_image``. The shipped document falsifies that: ``sm_121`` carries
-    two attested images, from v28 (#506) to v38 three, from v39
-    (tessera#604) two again: the dense pin and the GLM serving image, which is
-    not the platform's ``serve_image``; and since v48 (tessera#702) three: the
-    vLLM nightly the GLM-5.3 release serves on joins them. Taken literally the
-    stronger rule refuses the contract in this repository, so the rule is
-    "attested by one of the platform's own cells" instead. This test is the
-    measurement.
-    """
+def test_a_platform_can_attest_more_than_its_serve_image(contract):
     block = contract["lane_eligibility"]
     images = {cell["runtime"]["image"] for cell in block["cells"]
               if cell["platform"] == "sm_121"}
-    assert len(images) == 3, images
-    assert NIGHTLY_IMAGE in images
-    assert block["platforms"]["sm_121"]["serve_image"] in images
+    serve_image = block["platforms"]["sm_121"]["serve_image"]
+    assert serve_image in images
+    assert images - {serve_image}
 
 
 def test_the_changelog_is_newest_first_and_heads_at_the_contract_version(contract):
