@@ -65,6 +65,13 @@ _OWNED_FIELDS = ("grid", "q256", "source_layout", "unit_q256", "activation_contr
 _SOURCE_LAYOUTS = ("unpacked_per_expert", "out_first_chunked", "in_first_interleaved")
 
 
+def split_serving_plan(document) -> tuple[str | None, dict]:
+    """Validate a plan document and return its schema and entries."""
+    validate_serving_plan(document)
+    entries = dict(document)
+    return entries.pop(SCHEMA_KEY, None), entries
+
+
 def validate_serving_plan(entries) -> None:
     """Refuse a plan outside ``tessera.serving_plan.v1``, naming the entry.
 

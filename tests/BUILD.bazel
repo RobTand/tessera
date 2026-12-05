@@ -7673,6 +7673,7 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:unit_artifact",
         ":export_serving_support",
+        ":reuse_authority_fixture",
     ],
 )
 

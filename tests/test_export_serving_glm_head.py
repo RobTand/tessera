@@ -13,6 +13,7 @@ torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
 from export_serving_support import HIDDEN, PART_ARGV, STACK, _config, _declare_fixture_geometry, _write
+from reuse_authority_fixture import PATH as AUTHORITY_PATH
 from tessera import cached_unit, export_serving as export
 from tessera.compact_prep import require_compact_cut
 from tessera.errors import GrammarError
@@ -55,7 +56,7 @@ def config(vocab=128, hidden=32):
 def run_export(src, monkeypatch, plan, *args, grid="E4M3", out=None):
     out = out if out is not None else src.parent / "out"
     plan_path = src.parent / "plan.json"
-    plan_path.write_text(json.dumps(plan))
+    plan_path.write_text(plan if isinstance(plan, str) else json.dumps(plan))
     monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--device", "cpu",
                                      "--grid", grid, "--q256", "1024",
                                      "--plan-json", str(plan_path), *args])
@@ -69,6 +70,28 @@ def qwen4_source(root, rows, cols, **other):
     source = config(rows, cols)
     source["architectures"] = [QWEN4]
     return _write(root, {HEAD: torch.ones(rows, cols, dtype=torch.bfloat16), **other}, source)
+
+
+@pytest.mark.parametrize("document, key, error", [
+    ("config", "tie_word_embeddings", ValueError),
+    ("plan", HEAD, SystemExit),
+    ("index", HEAD, ValueError),
+])
+def test_direct_head_export_rejects_duplicate_json_keys(tmp_path, monkeypatch, document, key, error):
+    src = qwen4_source(tmp_path, 64, 32)
+    plan = {HEAD: CHOICE}
+    if document == "config":
+        path = src / "config.json"
+        path.write_text('{"tie_word_embeddings": true,' + path.read_text()[1:])
+    elif document == "plan":
+        plan = '{"lm_head.weight": "PASSTHROUGH",' + json.dumps(plan)[1:]
+    else:
+        (src / "model.safetensors.index.json").write_text(
+            '{"weight_map": {"lm_head.weight": "missing.safetensors",'
+            '"lm_head.weight": "model.safetensors"}}')
+    with pytest.raises(error, match=f"duplicate JSON object key: {key}"):
+        run_export(src, monkeypatch, plan, "--layers", "0")
+    assert not (tmp_path / "out").exists()
 
 
 def head_part(src, choice, *args, grid="E4M3"):
@@ -275,6 +298,32 @@ def test_part_rejects_consumed_plan_type_drift(tmp_path, bf16_head_control):
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match=r"consumed\.plan: current allocation differs"):
         consumed_input_content(part, plan, plan, plan)
+
+
+@pytest.mark.parametrize("manifest_schema", ["tessera.serving_plan.v1", None, "tessera.serving_plan.v2", 1])
+def test_declared_plan_schema_survives_part_completion(tmp_path, monkeypatch, manifest_schema):
+    src = qwen4_source(tmp_path, 64, 32)
+    hessian = tmp_path / "fit.pt"
+    torch.save({"H": {"lm_head": torch.eye(32)}, "provenance": {
+        "text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 32}}, hessian)
+    schema = "tessera.serving_plan.v1"
+    part = run_export(src, monkeypatch, {"schema": schema, HEAD: CHOICE}, "--layers", "0", *PART_ARGV,
+                      "--hessian", str(hessian), "--ldlq-sigma", "-1", "--refit-metric", "plain",
+                      "--producer-authority", str(AUTHORITY_PATH))
+    plan = tmp_path / "plan.json"
+    validate_serving_part(part, src, partition=(0, 1))
+    if manifest_schema != schema:
+        path = part / "tessera_serving_manifest.json"
+        manifest = json.loads(path.read_text())
+        manifest["plan_schema"] = manifest_schema
+        path.write_text(json.dumps(manifest))
+        with pytest.raises(ValueError, match=r"consumed\.plan_schema:"):
+            consumed_input_content(part, plan, hessian, AUTHORITY_PATH)
+        return
+    assert consumed_input_content(part, plan, hessian, AUTHORITY_PATH)["plan_sha256"] == sha256_file(plan)
+    manifest = merge_serving_parts([part], tmp_path / "merged", src)
+    assert manifest["plan_schema"] == schema
+    assert manifest["plan"] == {HEAD: CHOICE}
 
 
 @pytest.mark.parametrize("choice", ["PASSTHROUGH", {"grid": "BF16", "q256": 1024.0}])
