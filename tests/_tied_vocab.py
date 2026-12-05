@@ -44,3 +44,22 @@ def cpu_repack(monkeypatch):
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda *args: "gfx1201")
     monkeypatch.setattr(rdna_a4_dispatch, "_warm_a4_extensions", lambda *args: None)
     monkeypatch.setattr(rdna_window_dispatch, "_warm_window_extensions", lambda *args: None)
+
+
+def fp8_logits(blob, x, terms):
+    """Decode wire codes on CPU and apply the row scales after the activation dot."""
+    from tessera.decode import unit_scale_field
+    from tessera.unit_artifact import parse_unit_artifact, reconstruct_unit
+
+    parsed = parse_unit_artifact(blob)
+    rows, cols = parsed.unit.body_bits.shape
+    weights = reconstruct_unit(parsed.unit, parsed.forests, parsed.code, scale=torch.ones(rows, cols))
+    scales = unit_scale_field(parsed.unit, rows, cols)[:, 0]
+    residual = x.cpu().float()
+    dot = torch.zeros(len(x), rows)
+    for _ in range(terms):
+        scale = residual.abs().amax(dim=1, keepdim=True) / torch.finfo(torch.float8_e4m3fn).max
+        codes = (residual / torch.where(scale == 0, 1., scale)).to(torch.float8_e4m3fn).float()
+        dot += (codes @ weights.T) * scale
+        residual = residual - codes * scale
+    return (dot * scales).bfloat16()

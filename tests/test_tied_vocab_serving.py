@@ -7,7 +7,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from _tied_vocab import CHOICES, CONFIG, KEY, OWNER, SCALE, WIRE, cpu_repack, source
+from _tied_vocab import CHOICES, CONFIG, KEY, OWNER, SCALE, WIRE, cpu_repack, fp8_logits, source
 from serving_dispatch_support import runtime_modules
 from tessera import embedding_export, export_serving
 from tessera.fused import parse_fused
@@ -55,7 +55,9 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     expected_disk = sum(t.nbytes for k, t in payload.items() if k.startswith(OWNER + "."))
     assert manifest["modules"][OWNER]["checkpoint_tensor_bytes"] == expected_disk
     assert manifest["totals"]["on_disk_bytes"] == expected_disk
-    ref = read_unit_artifact(parse_fused(payload[WIRE].numpy().tobytes())[0].blob).bfloat16()
+    unit_blob = parse_fused(payload[WIRE].numpy().tobytes())[0].blob
+    decoded = read_unit_artifact(unit_blob)
+    ref = decoded.bfloat16()
     hf = SimpleNamespace(**CONFIG)
     model = SimpleNamespace(hf_config=hf, hf_text_config=hf, model=str(exported))
     current = SimpleNamespace(model_config=model, parallel_config=SimpleNamespace(pipeline_parallel_size=1))
@@ -79,11 +81,14 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
 
     ids = torch.tensor([0, 63, 64, 127, 64], device=device)
     if device.type == "cuda":
-        decoded = read_unit_artifact(parse_fused(payload[WIRE].numpy().tobytes())[0].blob)
         operator = manifest["modules"][OWNER]["activation_contract"]
         magnitude = 2**-22 if operator == "e4m3_per_row_unfloored" else (6 if SCALE in payload else 1)
         basis = (torch.eye(64, dtype=torch.bfloat16, device=device) * magnitude)[::7]
-        logits = (basis.cpu().float() @ decoded.float().T).bfloat16()
+        if operator.startswith("e4m3_"):
+            basis[:, 1] = magnitude * 0.13
+            logits = fp8_logits(unit_blob, basis, terms=2 if operator.endswith("_t2") else 1)
+        else:
+            logits = (basis.cpu().float() @ decoded.float().T).bfloat16()
     for tp in (1, 2):
         outputs, projections = [], []
         for rank in range(tp):
