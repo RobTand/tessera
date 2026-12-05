@@ -28529,6 +28529,14 @@
     "state": "CLOSED",
     "title": "NVFP4 JIT identity hashes a different nvcc selection than the compiler used for the build"
    },
+   "2422": {
+    "state": "OPEN",
+    "title": "[P2] Qualify gfx1201 TP1 served cells on LFM2.5-8B-A1B-BF16 (Contract v82)"
+   },
+   "2426": {
+    "state": "OPEN",
+    "title": "[P2] gfx1201 v82 cells grade route_only although full-vocabulary served KL is measured: move the scorer in tree, or decide the grade"
+   },
    "243": {
     "state": "CLOSED",
     "title": "Window extension skips CUDA_HOME repair when an unrelated nvcc is already on PATH"
