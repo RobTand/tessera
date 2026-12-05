@@ -762,7 +762,9 @@ def _stale(manifest, extra):
 
 def test_the_repricer_moves_shared_candidate_prices(exported):
     """A repriced module's private price in ``shared_candidate_resident_pricing``
-    moves with it, so the block's private plus shared composition still adds up."""
+    moves with it, so the block's private plus shared composition still adds up.  The
+    private price is the module's price less its shared groups (``build_pricing``); one
+    that is not is refused, even when the block's total was moved to match it."""
     import copy
 
     from tessera import shared_candidate as sc
@@ -770,7 +772,7 @@ def test_the_repricer_moves_shared_candidate_prices(exported):
     manifest, wires, _tensors = exported
     components = [{"name": name, "shape": [4 if i == 0 else 2, 8], "dtype": "int64", "layout": "contiguous",
                    "bytes": (4 if i == 0 else 2) * 8 * 8} for i, name in enumerate(sc.COMPONENT_NAMES)]
-    private = manifest["modules"][STACK]["resident_bytes_resident_mode"]
+    private = manifest["modules"][STACK]["resident_bytes_resident_mode"] - sum(c["bytes"] for c in components)
     priced = copy.deepcopy(manifest)
     priced["shared_candidate_resident_pricing"] = sc.validate_pricing({
         "schema": sc.PRICING_SCHEMA, "scope": "per_process_rank_device",
@@ -787,6 +789,12 @@ def test_the_repricer_moves_shared_candidate_prices(exported):
         "resident_bytes": private + sum(c["bytes"] for c in components)})
     with pytest.raises(ValueError, match="shared_candidate_resident_pricing.*missing"):
         export.reprice_routed_tables(missing, wires.__getitem__)
+    skewed = copy.deepcopy(priced)
+    skewed["shared_candidate_resident_pricing"]["private_resident_bytes"][STACK] += 1
+    skewed["shared_candidate_resident_pricing"]["resident_bytes"] += 1
+    sc.validate_pricing(skewed["shared_candidate_resident_pricing"])
+    with pytest.raises(ValueError, match="private"):
+        export.reprice_routed_tables(skewed, wires.__getitem__)
 
 
 def test_the_repricer_refuses_a_wire_that_is_not_its_roles(exported_rdna):
@@ -816,6 +824,21 @@ def test_the_repricer_refuses_a_library_or_contract_it_cannot_price(exported_rdn
         broken = copy.deepcopy(manifest)
         broken["modules"][STACK][field] = "invalid"
         with pytest.raises(ValueError, match=field):
+            export.reprice_routed_tables(broken, wires.__getitem__)
+
+
+def test_the_repricer_refuses_a_rank_roster_it_cannot_price(exported_rdna):
+    """A ``tp_size`` that is not a positive integer, and per-rank rows that do not price
+    ranks ``0 .. tp_size - 1`` exactly once, are refused rather than written back."""
+    import copy
+
+    manifest, wires, _tensors = exported_rdna
+    ranks = manifest["totals"]["per_rank"]["ranks"]
+    for tp_size, rows in ((2, []), (2, [ranks[0], ranks[0]]), (2, ranks[:1]), (1, ranks), (0, ranks),
+                          ("2", ranks), (2, [dict(ranks[0]), dict(ranks[1], rank=2)])):
+        broken = copy.deepcopy(manifest)
+        broken["totals"]["per_rank"].update(tp_size=tp_size, ranks=copy.deepcopy(rows))
+        with pytest.raises(ValueError, match="rank"):
             export.reprice_routed_tables(broken, wires.__getitem__)
 
 

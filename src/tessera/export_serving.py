@@ -1754,7 +1754,10 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     each routed module's ``resident_bytes_resident_mode``, the totals and each
     rank's ``routed_moe_resident_mode_bytes``, and moves each repriced
     module's ``shared_candidate_resident_pricing`` private price by the same
-    amount.  Each role must read its own wire (``routed_role_wire``).  The accountant is the one the manifest's declared
+    amount.  Each role must read its own wire (``routed_role_wire``), the
+    per-rank rows must price ranks ``0 .. tp_size - 1`` exactly once, and each
+    private price must be its module's price less its shared groups
+    (``shared_candidate.reprice_private``).  The accountant is the one the manifest's declared
     ``target_platform`` selects, CUDA or RDNA.  It does not write the file: a
     bound manifest's identity is its bytes, so the caller decides.
     """
@@ -1845,27 +1848,31 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
             record["resident_bytes_resident_mode"] = sum(price())
         except ValueError as exc:
             raise ValueError(f"{name}: {exc}") from exc
-        moved[name] = record["resident_bytes_resident_mode"] - old
+        moved[name] = old, record["resident_bytes_resident_mode"]
         prices.append(price)
     totals = out["totals"]
     out["totals"] = {**totals, **summarize_modules(out["modules"], totals["passthrough_bytes"],
                                                      totals["checkpoint_bytes"])}
     fit = totals["per_rank"]
+    tp_size, ranks = fit["tp_size"], [row.get("rank") for row in fit["ranks"]]
+    if (type(tp_size) is not int or tp_size < 1 or any(type(rank) is not int for rank in ranks)
+            or sorted(ranks) != list(range(tp_size))):
+        raise ValueError(f"totals.per_rank must price each rank 0..tp_size - 1 exactly once; got tp_size "
+                         f"{tp_size!r} and ranks {ranks}")
     for row in fit["ranks"]:
         row["items"]["routed_moe_resident_mode_bytes"] = sum(
             sum(price(tp_size=fit["tp_size"], tp_rank=row["rank"])) for price in prices)
         row["total_bytes"] = sum(row["items"].values())
     pricing = out.get("shared_candidate_resident_pricing")
     if pricing is not None:
-        from tessera.shared_candidate import validate_pricing
+        from tessera.shared_candidate import reprice_private, validate_pricing
 
         validate_pricing(pricing)
         missing = sorted(name for name in moved if name not in pricing["private_resident_bytes"])
         if missing:
             raise ValueError(f"shared_candidate_resident_pricing is missing repriced routed module(s) {missing}")
-        for name, delta in moved.items():
-            pricing["private_resident_bytes"][name] += delta
-            pricing["resident_bytes"] += delta
+        for name, (old, new) in moved.items():
+            reprice_private(pricing, name, old, new)
         validate_pricing(pricing)
     return out
 
