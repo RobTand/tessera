@@ -647,6 +647,7 @@ def test_explicit_plan_checks_each_emitted_role(tmp_path, field, value):
 ])
 def test_explicit_plan_refuses_manifest_type_drift(tmp_path, keys, value, reason):
     source, paths, _ = _moe_plan_parts(tmp_path, count=1)
+    parts.validate_serving_part(paths[0], source, partition=(0, 1))
     parts.merge_serving_parts(paths, tmp_path / "control", source)
 
     def mutate(manifest):
@@ -659,6 +660,8 @@ def test_explicit_plan_refuses_manifest_type_drift(tmp_path, keys, value, reason
     with pytest.raises(ValueError, match=reason):
         parts.merge_serving_parts(paths, tmp_path / "merged", source)
     assert not (tmp_path / "merged").exists()
+    with pytest.raises(ValueError, match=reason):
+        parts.validate_serving_part(paths[0], source, partition=(0, 1))
 
 
 def test_explicit_plan_checks_declared_group_rungs(tmp_path):

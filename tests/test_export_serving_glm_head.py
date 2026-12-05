@@ -277,6 +277,17 @@ def test_part_rejects_consumed_plan_type_drift(tmp_path, bf16_head_control):
         consumed_input_content(part, plan, plan, plan)
 
 
+@pytest.mark.parametrize("choice", ["PASSTHROUGH", {"grid": "BF16", "q256": 1024.0}])
+def test_part_rejects_published_plan_drift(tmp_path, bf16_head_control, choice):
+    src, control, _ = bf16_head_control
+    part = copytree(control, tmp_path / "part")
+    path = part / "tessera_serving_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["plan"][HEAD] = choice
+    path.write_text(json.dumps(manifest))
+    assert_part_refused([part], src, tmp_path / "merged", "plan disagrees with sealed export identity")
+
+
 def test_part_rejects_duplicate_source_index_keys(tmp_path, bf16_head_control):
     src, control, _ = bf16_head_control
     src = copytree(src, tmp_path / "source")
