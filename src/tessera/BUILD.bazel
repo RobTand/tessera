@@ -999,6 +999,9 @@ ts_py_library(
     srcs = [
         "lut_fused.py",
     ],
+    data = [
+        "csrc/lut_fused.cu",
+    ],
     deps = [
         ":__init__",
         ":_encode_tables",
