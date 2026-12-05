@@ -1744,6 +1744,10 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     Both modes retain run pairs, descriptors and per-part run offsets.
     T1 also retains three FP32 ratios per expert and two static input scales per stack.
     """
+    from tessera.resident_pricing import held_table_bytes
+    from tessera.routed_fused import routed_table_plan
+
+    layouts = list(layouts)
     units_total, parts, refused, fused_total = 0, set(), False, 0
     schedules = {}
     for layout in layouts:
@@ -1767,7 +1771,8 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
     if refused:
         raise SystemExit("the fused E2M1 stack has unequal expert schedules or gate/up strides")
     stack_total = len(parts) * routed_window_part_resident_bytes(experts)
-    return units_total, stack_total + fused_total + 2 * static_input_scale_bytes(NVFP4, activation_contract)
+    codes = held_table_bytes(layouts, experts, element_bytes=1, table_plan=routed_table_plan)
+    return units_total, stack_total + codes + fused_total + 2 * static_input_scale_bytes(NVFP4, activation_contract)
 
 
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None,

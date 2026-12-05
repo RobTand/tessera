@@ -59,6 +59,7 @@ from .routed_fused import (
     SLOT_WORDS_MAX,
     TABLE_ENTRIES,
     require_shared_table_layout,
+    shared_tables,
     WINDOW_BITS,
     BM,
     _cflags,
@@ -290,7 +291,9 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
             return why
         if b.device != down.device:
             return f"{name} lives on {b.device}, down on {down.device}"
-        for field, shape, dtype in (("codes_all", (e, TABLE_ENTRIES), torch.uint8),
+        # One code table every expert reads (tessera#2560), or one per expert.
+        tables = 1 if b.codes_all is not None and b.codes_all.shape[:1] == (1,) else e
+        for field, shape, dtype in (("codes_all", (tables, TABLE_ENTRIES), torch.uint8),
                                     ("scale_plane_all", (e, b.rows * (b.cols // 16) // 2), torch.uint8),
                                     ("scale_lut_all", (e, 16), torch.uint8),
                                     ("global_all", (e,), torch.float32)):
@@ -402,6 +405,10 @@ class FusedRoutedE2M1MoE:
         if activation != "silu":
             raise GrammarError(f"activation {activation!r} is not served; the fused lane computes silu")
         _ext()
+        # Hold equal code tables once (tessera#2560): the kernel reads a
+        # [1, 16384] table once per CTA and one table for gate and up.
+        gate, up, down = (dataclasses.replace(b, codes_all=c) for b, c in zip(
+            (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)])))
         device = down.device
         if two_term_act:
             for field, value in (("gs13", gs13), ("gs2", gs2)):

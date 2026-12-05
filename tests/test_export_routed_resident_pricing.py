@@ -603,8 +603,9 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
         rates = bresenham_rate_schedule(Fraction(q256, 128), cols, cap=8)
         for projection in projections:
             for expert in range(experts):
-                full = {"group": group, "projection": projection, "rows": rows, "cols": cols,
-                        "rates": rates, "window_bits": WINDOW_BITS}
+                full = {"group": group, "projection": projection, "expert": expert, "rows": rows,
+                        "cols": cols, "rates": rates, "window_bits": WINDOW_BITS,
+                        "table_sha256": hashlib.sha256(bytes(1 << WINDOW_BITS)).hexdigest()}
                 layouts.append(full)
                 cuts[group, projection, expert] = export.routed_unit_rank_cut(full, tp_size, 0)
 
@@ -642,7 +643,10 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
         + sum(routed_fused_unit_bytes(WINDOW_BITS, cut["cols"], family="TESSERA_NVFP4")
               for cut in cuts.values())
         + 8  # gs13 and gs2 static input scales only
+        + (1 << WINDOW_BITS)  # the one zero code table every unit serves, held once
     )
+    assert {tuple(owner.gate.codes_all.shape)} == {(1, 1 << WINDOW_BITS)}
+    assert owner.gate.codes_all is owner.up.codes_all is owner.down.codes_all
     assert priced[1] == expected_tables
     assert sum(priced) == actual
     from tessera.metadata import NVFP4_T2

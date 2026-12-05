@@ -6513,6 +6513,9 @@ The exporter applies it to each unit's `table_sha256`, the digest of the bytes t
 (`unit_codec.served_table_row`: bf16 values, or the E4M3 bytes `native[codes]`).
 `resident_pricing.lut_stack_resident_bytes` takes the rule as its `table_plan` argument, so the pricing module stays a leaf.
 The kernel loads a `[1, 16384]` table once per CTA, and gate and up that read one tensor hold one shared-memory table.
+The E2M1 stack holds its code tables by the same rule: `FusedRoutedE2M1MoE.from_bundles` passes the bundles' `codes_all` through `shared_tables`.
+Its unit price (`routed_window_unit_resident_bytes`) no longer includes the 16 KiB code table;
+`resident_pricing.held_table_bytes` charges the held code tables once per stack, as it does the LUT tables.
 The inverse map costs 4 bytes per expert. Class counters cost 8 bytes per class.
 Raw runs, permutations, offsets and grid planes belong to preparation and have no retained native owner.
 The TP1 total and `totals.per_rank` use the same accountant on each actual rank cut.

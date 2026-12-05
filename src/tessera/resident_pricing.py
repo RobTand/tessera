@@ -349,7 +349,8 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
             raise ValueError("invalid paired LUT window layout")
         padded = -(-(rows // 2) // tile) * tile
         words = padded * sum(rates) // 8
-        return (words + (1 << bits) + rows * cols // 32 + 16 + 4
+        # The 2^bits code table is the stack's (held_table_bytes, tessera#2560).
+        return (words + rows * cols // 32 + 16 + 4
                 + len(set(rates)) * 16 + cols * 8 + 16)
     padded = -(-rows // tile) * tile
     words = padded * sum(rates) // 8
@@ -411,6 +412,16 @@ def _stack_table_keys(layouts, experts: int) -> list[tuple]:
     return [tuple(row[e] for e in range(experts)) for row in keys.values()]
 
 
+def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backend="cuda") -> int:
+    """The bytes of the routed decode tables a stack holds: each table the
+    runtime's ``table_plan`` (``routed_fused.routed_table_plan``) keeps, over
+    each layout's ``table_sha256`` (tessera#2560).  ``element_bytes`` is 2
+    for the 16-bit LUT libraries and 1 for the E4M3 instruction and E2M1."""
+    table = routed_fused_table_bytes(NATIVE_WINDOW_BITS, element_bytes=element_bytes, backend=backend)
+    plan = table_plan(_stack_table_keys(layouts, _exact_int(experts, "experts")))
+    return table * sum(rows for p, (rows, owner) in enumerate(plan) if owner == p)
+
+
 def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows, table_element_bytes, table_plan,
                              backend="cuda"):
     """Price the rank-local projections, their held tables, inverse expert map and class counters.
@@ -430,7 +441,6 @@ def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows
         launch += _lut_descriptor_bytes(part["cols"])
     if not units:
         return 0, 0
-    table = routed_fused_table_bytes(NATIVE_WINDOW_BITS, element_bytes=table_element_bytes, backend=backend)
-    held = sum(rows for p, (rows, owner) in enumerate(table_plan(_stack_table_keys(layouts, experts)))
-               if owner == p)
-    return units, held * table + launch + 4 * experts + 8 * class_count
+    tables = held_table_bytes(layouts, experts, element_bytes=table_element_bytes, table_plan=table_plan,
+                              backend=backend)
+    return units, tables + launch + 4 * experts + 8 * class_count

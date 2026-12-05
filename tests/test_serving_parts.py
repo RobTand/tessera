@@ -909,7 +909,8 @@ def test_native_routed_unit_pricing_refuses_non_14_window_bits(family, window_bi
 @pytest.mark.parametrize("family,expected", [
     ("TESSERA_BF16", 512 * 32 * 4 // 8 + 64 * 4 + 32 * 4 + 4),
     ("TESSERA_FP8", 512 * 32 * 4 // 8 + 64 * 4 + 32 * 4 + 4),
-    ("TESSERA_NVFP4", 512 * 32 * 4 // 8 + (1 << 14) + 64 * 32 // 32 + 16 + 4 + 16 + 32 * 8 + 16),
+    # The 2^14 code table is the stack's (held_table_bytes, tessera#2560).
+    ("TESSERA_NVFP4", 512 * 32 * 4 // 8 + 64 * 32 // 32 + 16 + 4 + 16 + 32 * 8 + 16),
 ])
 def test_native_routed_unit_pricing_accepts_l14(family, expected):
     assert parts.routed_window_unit_resident_bytes(

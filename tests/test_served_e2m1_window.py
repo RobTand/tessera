@@ -99,7 +99,8 @@ def test_routed_unit_price_matches_cpu_reference_packed_tensors(q256):
     rep = pack_bitstream(unit.body_bits, tuple(unit.rates))
     scale = unit.scale_refine.reshape(ROWS, COLS // 16).T.contiguous()
     plane = ((scale[:, 0::2] << 4) | scale[:, 1::2]).to(torch.uint8)
-    tensors = [rep.words, rep.runs, rep.perm, unit.window_codes.to(torch.uint8),
+    # The code table is the stack's, held once (resident_pricing.held_table_bytes).
+    tensors = [rep.words, rep.runs, rep.perm,
                torch.zeros(COLS, dtype=torch.int32), plane, unit.scale_lut,
                torch.tensor([unit.scale_global], dtype=torch.float32),
                torch.zeros(4, dtype=torch.int32)]
