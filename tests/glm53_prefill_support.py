@@ -154,7 +154,7 @@ class Layer(torch.nn.Module):
     def _pre(self, residual, fn, scale, base, norm_weight=None, norm_eps=0.0):
         flat = residual.reshape(residual.shape[0], -1)
         projected = _token_linear(flat, fn)
-        mix = torch.sigmoid(projected * scale[0] + base)              # (T, N)
+        mix = torch.stack([torch.sigmoid(row) for row in projected * scale[0] + base])
         comb = torch.softmax(torch.einsum("ti,tj->tij", mix, mix), -1)  # (T, N, N)
         x = (mix.unsqueeze(-1) * residual).sum(1)
         x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm_eps) * norm_weight
