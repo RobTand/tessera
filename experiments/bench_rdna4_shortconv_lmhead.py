@@ -186,6 +186,15 @@ def timed(torch, call, warmup, iters, graph_calls):
         end.record()
     torch.cuda.synchronize()
     eager = median(a.elapsed_time(b) * 1e3 for a, b in events)
+    try:
+        return eager, graphed(torch, call, iters, graph_calls), None
+    except RuntimeError as error:  # keep the eager row; the report names the capture failure
+        torch.cuda.synchronize()
+        return eager, None, str(error)
+
+
+def graphed(torch, call, iters, graph_calls):
+    """Median microseconds per call of a HIP graph that replays graph_calls calls, as vLLM decode does."""
     graph = torch.cuda.CUDAGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -203,7 +212,7 @@ def timed(torch, call, warmup, iters, graph_calls):
         graph.replay()
         end.record()
     torch.cuda.synchronize()
-    return eager, median(a.elapsed_time(b) * 1e3 for a, b in replays) / graph_calls
+    return median(a.elapsed_time(b) * 1e3 for a, b in replays) / graph_calls
 
 
 def bench(args):
@@ -229,14 +238,14 @@ def bench(args):
                     for m in args.m:
                         xm = x[:m].contiguous()
                         out = call(xm)
-                        eager, graph = timed(torch, lambda: call(xm), args.warmup, args.iters, args.graph_calls)
+                        eager, graph, error = timed(torch, lambda: call(xm), args.warmup, args.iters, args.graph_calls)
                         moved = weight_bytes + xm.nbytes + out.nbytes
                         row = dict(family=family, shape=shape, roles=list(SHAPES[shape]), k=K, rate=rate, m=m,
-                                   eager_us=eager, graph_us=graph, weight_bytes=weight_bytes,
-                                   effective_gb_s=moved / graph / 1e3,
+                                   eager_us=eager, graph_us=graph, graph_error=error, weight_bytes=weight_bytes,
+                                   effective_gb_s=moved / (graph or eager) / 1e3,
                                    output_sha256=sha256(out.cpu().view(torch.int16).numpy().tobytes()).hexdigest())
                         rows.append(row)
-                        print(f"{family} {shape} R={rate} M={m}: eager {eager:.1f} us, graph {graph:.1f} us, "
+                        print(f"{family} {shape} R={rate} M={m}: eager {eager:.1f} us, graph {graph or error} us, "
                               f"{row['effective_gb_s']:.1f} GB/s, sha256 {row['output_sha256'][:16]}", flush=True)
                     del planes, roles
                     torch.cuda.empty_cache()
