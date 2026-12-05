@@ -142,6 +142,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 import copy
+import functools
 import hashlib
 import json
 import math
@@ -175,7 +176,7 @@ from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
     ActivationSource, encode_linear_planes, encode_linears_planes, served_recipe)
-from tessera.fused import pack_fused, shared_input_global_scale  # noqa: E402
+from tessera.fused import pack_fused, parse_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
     PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung,
@@ -1734,6 +1735,47 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     return lut_stack_resident_bytes(family, experts, cuts, class_count=len(classes), tile_rows=TILE_ROWS,
                                     table_element_bytes=1 if library_mma8(native_library) else 2,
                                     table_plan=routed_table_plan, backend=backend)
+
+
+def reprice_routed_tables(manifest: dict, read_wire, *, backend: str = "cuda") -> dict:
+    """A copy of ``manifest`` with each routed stack priced by its held tables.
+
+    A manifest written before tessera#2560 charges one decode table per expert
+    and projection, and the runtime now holds equal tables once.  This reads
+    each role's written wire (``read_wire(name) -> bytes``), keys it by
+    ``served_table_sha256`` and prices the stack as the exporter does now:
+    each routed module's ``resident_bytes_resident_mode``, the totals and each
+    rank's ``routed_moe_resident_mode_bytes``.  It does not write the file: a
+    bound manifest's identity is its bytes, so the caller decides.
+    """
+    out = copy.deepcopy(manifest)
+    prices = []
+    for record in out["modules"].values():
+        if record.get("structure") != STRUCTURE_ROUTED_MOE:
+            continue
+        layouts = []
+        for role in record["roles"]:
+            (member,) = parse_fused(bytes(read_wire(role["wire"])))
+            meta = parse_unit_metadata(member.blob)
+            layouts.append({"expert": role["storage_expert"], "group": role["group"], "projection": role["role"],
+                            "rows": int(meta.rows), "cols": int(meta.columns),
+                            "rates": tuple(int(r) for r in meta.rates),
+                            "window_bits": int(meta.manifest.window_bits), "table_sha256": served_table_sha256(meta)})
+        price = functools.partial(
+            routed_stack_resident_bytes, record["family"], record["experts"], layouts,
+            expert_classes=record["expert_classes"], native_library=record["native_library"],
+            activation_contract=record["activation_contract"], backend=backend)
+        record["resident_bytes_resident_mode"] = sum(price())
+        prices.append(price)
+    totals = out["totals"]
+    out["totals"] = {**totals, **summarize_modules(out["modules"], totals["passthrough_bytes"],
+                                                     totals["checkpoint_bytes"])}
+    fit = totals["per_rank"]
+    for row in fit["ranks"]:
+        row["items"]["routed_moe_resident_mode_bytes"] = sum(
+            sum(price(tp_size=fit["tp_size"], tp_rank=row["rank"])) for price in prices)
+        row["total_bytes"] = sum(row["items"].values())
+    return out
 
 
 def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,

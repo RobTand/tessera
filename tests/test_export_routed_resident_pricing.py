@@ -658,3 +658,28 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
         activation_contract=NVFP4_T2, tp_size=tp_size, tp_rank=0)
     assert t2[0] == priced[0]
     assert sum(t2) == weight_storage == actual - 4 * (2 + 3 * experts)
+
+
+def test_a_manifest_priced_per_expert_table_is_repriced_from_its_wires(exported):
+    """A manifest written before tessera#2560 charged one table per expert and
+    projection.  ``reprice_routed_tables`` reads the written wires and gives
+    back exactly what the exporter writes now, routed module, totals and
+    every rank; a current manifest is its own fixed point."""
+    import copy
+
+    manifest, wires, _tensors = exported
+    record = manifest["modules"][STACK]
+    library = record["native_library"]
+    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+    table = (1 << WINDOW_BITS) * (1 if routed_fused.library_mma8(library) else 2)
+    held = 1                                      # every unit of this export serves one table
+    stale = copy.deepcopy(manifest)
+    extra = (len(record["roles"]) - held) * table
+    stale["modules"][STACK]["resident_bytes_resident_mode"] += extra
+    stale["totals"]["resident_mode_bytes"] += extra
+    stale["totals"]["by_family"][record["family"]]["resident_mode_bytes"] += extra
+    for row in stale["totals"]["per_rank"]["ranks"]:
+        row["items"]["routed_moe_resident_mode_bytes"] += extra
+        row["total_bytes"] += extra
+    assert stale != manifest
+    assert export.reprice_routed_tables(stale, wires.__getitem__) == manifest
