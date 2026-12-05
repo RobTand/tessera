@@ -541,6 +541,7 @@ ts_py_library(
         ":alphabet",
         ":bf16_route",
         ":cached_unit",
+        ":checkpoint_identity",
         ":container",
         ":control",
         ":e2m1_scales",

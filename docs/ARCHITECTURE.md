@@ -9252,6 +9252,8 @@ index, actual tensor headers and output seals/shards. Both paths reject duplicat
 keys in the part manifest and in the part and source configs and indexes. The proof
 compares JSON values by type and value, including nested values. It matches the
 model config to the source and the research MoE metadata to the sealed identity.
+The direct exporter also rejects duplicate keys in the source config, source
+index, and input plan.
 It requires a nonblank string in `quantization_config.format` and a list of
 strings in `quantization_config.ignore`. A part cannot ignore a target it declares.
 Assembly also checks for conflicts between parts. Missing sealed payloads
@@ -9267,9 +9269,10 @@ The plan's raw SHA-256 is over the same single `read_bytes` snapshot parsed
 as UTF-8, preserving CRLF and every original byte, and is reused from the
 PlanSnapshot that drove the
 encode, published in the manifest and part identity options, and checked at
-completion. Equal parsed allocations with different raw bytes are different
-consumed snapshots: they cannot be restamped as the file the exporter read,
-and the existing exact part-identity comparison refuses their join.
+completion. Completion also checks the schema against `plan_schema` and the
+entries against the sealed plan by JSON type and value. Two plans with equal
+allocations and different bytes have different identities. Completion checks
+the raw digest, and assembly requires the parts to have the same identity.
 
 The default unit-profile driver authenticates and records this receipt in its
 own process before source or CUDA access. Provisioning constrains environment
