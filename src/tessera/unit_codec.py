@@ -18,7 +18,9 @@ from .alphabet import (
 )
 from .grammar import (
     RELEASE_BITS,
+    release_quota,
     require_column_groups,
+    require_release_counts,
     require_release_defined,
     require_scale_groups,
     completion_capacity,
@@ -28,6 +30,7 @@ from .grammar import (
 )
 from .container import ParsedArtifact, parse, serialize
 from .decode import reconstruct_unit
+from .diagonals import Diagonals, require_invertible_diagonals, rotation_block_for
 from .encode import EncodedUnit
 from .errors import GrammarError
 from .layout import TerminalSpec, build_plane_region, build_planes, build_terminal
@@ -55,6 +58,7 @@ from .scale_codec import GROUP_WEIGHTS
 from .trellis import (
     ConvCode,
     _ODS_GENERATORS,
+    body_bits_total,
     replayable_codes,
     require_replayable_code,
 )
@@ -376,8 +380,6 @@ def serialize_unit(
     # plausible wrong weights, so it is refused here, where the bytes are
     # decided (tessera#210).  Under NONE no consumer reads the block.
     if unit.rotation is not RotationState.NONE:
-        from .diagonals import rotation_block_for
-
         derivable = rotation_block_for(unit.rotation, cols)
         if int(unit.rotation_block) != derivable:
             raise GrammarError(
@@ -766,6 +768,8 @@ class ParsedMetadata:
     completion_limit: int
     widths: "tuple[int, ...]"
     n_released: int
+    release_counts: tuple[int, ...] | None
+    diagonals: Diagonals | None
     forests: "dict[int, AnchorForest] | PayloadGrid"
     shard_state: "torch.Tensor | None"
 
@@ -791,15 +795,7 @@ class ParsedMetadata:
 
     @property
     def has_diagonals(self) -> bool:
-        """A rank-1 DIAG_SU/DIAG_SV pair is on the wire for this unit.
-
-        The same reading ``_read_diagonals`` makes: a CHANNEL plane's DIAG_SV
-        is its row scale and its DIAG_SU is refused, so diagonals exist only
-        on the other plane kinds and only when DIAG_SU is present.
-        """
-        if self.manifest.scale_plane.kind is ScalePlaneKind.CHANNEL:
-            return False
-        return bool(self.chunks.get(PlaneKind.DIAG_SU))
+        return self.diagonals is not None
 
     @property
     def release_positions(self) -> int:
@@ -956,10 +952,7 @@ def _check_scale_plane_shape(plane_kind: ScalePlaneKind, elements, geometry) -> 
     Refuses a plane whose declared counts disagree with its kind: a LUT or
     CHANNEL plane carries no SCALE_BASE, a CHANNEL plane carries no
     SCALE_REFINE and no DIAG_SU, and its DIAG_SV holds exactly one word per
-    output row; an MX plane carries no SCALE_REFINE and no diagonals.  ONE
-    home: ``_read_scale_planes`` (which then materialises) and
-    ``parse_unit_metadata`` (which must refuse the same bytes without
-    expanding them) both call this.
+    output row. An MX plane carries no SCALE_REFINE and no diagonals.
     """
     rows = geometry.rows
     n_base, n_refine = elements(PlaneKind.SCALE_BASE), elements(PlaneKind.SCALE_REFINE)
@@ -1013,7 +1006,7 @@ def _require_state_width(manifest: Manifest, code: "ConvCode | None") -> None:
     A register of another code's memory would be written into the wrong pad
     positions and read as a different state, so a WINDOW body's start state is
     its window width and a TCQ body's is the convolutional code's memory.
-    ONE home: ``_as_unit`` and ``parse_unit_metadata`` both call it.
+    The metadata reader checks the width before it unpacks the state.
     """
     shard = manifest.shard
     if shard is None or not shard.has_initial_state:
@@ -1074,13 +1067,9 @@ def _window_table(chunks, grid: PayloadGrid, window_bits: int) -> torch.Tensor:
 def parse_unit_metadata(blob: bytes, device="cpu", memo: "dict | None" = None) -> ParsedMetadata:
     """Parse an artifact to its **verified metadata**, expanding no weight plane.
 
-    Every refusal ``parse_unit_artifact`` makes about structure, digests,
-    profile, rates, slack, geometry, plane ranges and the shard record fires
-    here, through the same helpers -- so a compact reader and the reference
-    reader answer identically about the same bytes -- and the difference is
-    what is *not* done: BODY and COMPLETION stay packed bytes and no block
-    scale is materialised. Scale-plane shape checks and LUT index checks
-    operate on the packed representation.
+    Both readers use these checks for the profile, rates, geometry, release
+    counts, transform factors and shard record. BODY, COMPLETION and block
+    scales stay packed. The reader checks scale words and LUT indices in place.
 
     The container parse is unconditional and identical: payload digests,
     canonical padding, sub-byte slack and terminal truncation all run in
@@ -1103,24 +1092,38 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
     plane = manifest.scale_plane
     body, window_bits, span = manifest.body, manifest.window_bits, manifest.span
     elements = _plane_element_lookup(manifest, terminal)
+    n_released = elements(PlaneKind.RELEASE)
+    if body is BodyKind.WINDOW:
+        code, grid = None, _resolve_window_grid(manifest)
+    else:
+        code, grid = _resolve_tcq_profile(manifest, memo)
+    _require_plane_grid(plane.kind, grid)
+    if n_released:
+        require_release_defined(grid)
+    release_counts = _shard_release_counts(manifest, n_released)
+    if n_released:
+        superblock = geometry.superblock_columns
+        if release_counts is None:
+            # A terminal selects a prefix of the order at the full plane count.
+            release_counts = release_quota(manifest.plane(PlaneKind.RELEASE).element_count, cols, superblock)
+        require_release_counts(release_counts, rows, cols, superblock)
+    _check_scale_plane_shape(plane.kind, elements, geometry)
+    require_legal_scale_base(chunks.get(PlaneKind.SCALE_BASE, b""), "artifact SCALE_BASE plane")
+    diagonals = _read_diagonals(plane, chunks, rows, cols)
     if plane.kind is ScalePlaneKind.LUT and len(plane.table) < 16:
         if any(max(byte >> 4, byte & 15) >= len(plane.table)
                for byte in set(chunks.get(PlaneKind.SCALE_REFINE, b""))):
             raise GrammarError(f"SCALE_REFINE index outside the {len(plane.table)}-entry LUT")
+    cap = grid.payload_bits if body is BodyKind.WINDOW else grid.rate_cap
+    validate_rate_schedule(rates, manifest.branch.root, cap, memo=memo)
+    if rows % grid.arity:
+        raise GrammarError(
+            f"geometry declares {rows} rows, not a whole number of arity-"
+            f"{grid.arity} tuples over grid {grid.name}"
+        )
+    steps = rows // grid.arity
     if body is BodyKind.WINDOW:
-        # No convolutional code to recover: the profile binds the body kind,
-        # the window width, the rates and the grid.
-        grid = _resolve_window_grid(manifest)
-        _require_plane_grid(plane.kind, grid)
-        # A window position may spend the grid's whole width (``_plan_for``).
-        validate_rate_schedule(rates, manifest.branch.root, grid.payload_bits,
-                               memo=memo)
-        if rows % grid.arity:
-            raise GrammarError(
-                f"geometry declares {rows} rows, not a whole number of arity-"
-                f"{grid.arity} tuples over grid {grid.name}"
-            )
-        body_bits = (rows // grid.arity) * sum(rates)
+        body_bits = steps * sum(rates)
         if elements(PlaneKind.BODY) != body_bits:
             raise GrammarError(f"BODY declares {elements(PlaneKind.BODY)} bits for a {body_bits}-bit WINDOW")
         if elements(PlaneKind.DESCENDANT) or elements(PlaneKind.COMPLETION):
@@ -1130,48 +1133,27 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
                 f"{elements(PlaneKind.COMPLETION)}"
             )
         _window_table(chunks, grid, window_bits)
-        _check_scale_plane_shape(plane.kind, elements, geometry)
-        return ParsedMetadata(
-            manifest=manifest, terminal=terminal, body=body, code=None, grid=grid,
-            chunks=chunks, completion_limit=0, widths=(0,) * cols,
-            n_released=elements(PlaneKind.RELEASE), forests=grid,
-            shard_state=_shard_state_checked(manifest, chunks, device, None),
+        completion_limit, widths, forests = 0, (0,) * cols, grid
+    else:
+        if steps % span:
+            raise GrammarError(
+                f"geometry declares {steps} trellis positions per column, not a "
+                f"whole number of span-{span} super-symbols"
+            )
+        body_bits = body_bits_total(rates, steps, span)
+        if elements(PlaneKind.BODY) != body_bits:
+            raise GrammarError(f"BODY declares {elements(PlaneKind.BODY)} bits for a {body_bits}-bit TCQ")
+        completion_limit = completion_limit_from_elements(
+            elements(PlaneKind.COMPLETION), rates, steps, cap, memo=memo,
         )
-
-    code, grid = _resolve_tcq_profile(manifest, memo)
-    _require_plane_grid(plane.kind, grid)
-    # The manifest deferred the rate ceiling because it had no grid; there is
-    # one now, so apply it before a single code becomes a weight.
-    validate_rate_schedule(rates, manifest.branch.root, grid.rate_cap,
-                           memo=memo)
-    if rows % grid.arity:
-        raise GrammarError(
-            f"geometry declares {rows} rows, not a whole number of arity-"
-            f"{grid.arity} tuples over grid {grid.name}"
+        widths = completion_widths_for(rates, cap, completion_limit, memo=memo)
+        forests = _read_forest_planes(
+            rates, chunks[PlaneKind.ALPHABET], chunks[PlaneKind.DESCENDANT], grid
         )
-    steps = rows // grid.arity
-    if steps % span:
-        raise GrammarError(
-            f"geometry declares {steps} trellis positions per column, not a "
-            f"whole number of span-{span} super-symbols"
-        )
-    # The COMPLETION plane's element count is on the wire, and the depth is the
-    # unique solution of ``sum(min(limit, cap - R)) * steps``.  Recomputing the
-    # ceiling here instead would mis-slice every unit encoded shallower than its
-    # rate allows -- silently, since the bits would still unpack.
-    completion_limit = completion_limit_from_elements(
-        elements(PlaneKind.COMPLETION), rates, steps, grid.rate_cap, memo=memo,
-    )
-    widths = completion_widths_for(rates, grid.rate_cap, completion_limit,
-                                   memo=memo)
-    forests = _read_forest_planes(
-        rates, chunks[PlaneKind.ALPHABET], chunks[PlaneKind.DESCENDANT], grid
-    )
-    _check_scale_plane_shape(plane.kind, elements, geometry)
     return ParsedMetadata(
         manifest=manifest, terminal=terminal, body=body, code=code, grid=grid,
         chunks=chunks, completion_limit=completion_limit, widths=widths,
-        n_released=elements(PlaneKind.RELEASE), forests=forests,
+        n_released=n_released, release_counts=release_counts, diagonals=diagonals, forests=forests,
         shard_state=_shard_state_checked(manifest, chunks, device, code),
     )
 
@@ -1202,8 +1184,6 @@ def _parse_container_artifact(art: ParsedArtifact, device) -> ParsedUnit:
 def _tcq_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
     """``parse_unit_artifact``'s TCQ half: the metadata plus every plane a
     decode reads, expanded exactly as the materialising reader always did."""
-    from .diagonals import rotation_block_for
-
     manifest, terminal = metadata.manifest, metadata.terminal
     geometry, rates = manifest.geometry, manifest.rates
     rows, cols = geometry.rows, geometry.columns
@@ -1213,10 +1193,9 @@ def _tcq_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
     span = manifest.span
     steps = rows // grid.arity
     wire = manifest.plane_order
-    n_released = metadata.n_released
     seed, wsigma, csigma = _reach_attrs(manifest)
     scales = _read_scale_planes(plane, chunks, terminal, geometry, device, wire)
-    unit = _as_unit(manifest, dict(
+    unit = _as_unit(metadata, device, dict(
         rates=rates,
         anchors=torch.zeros(steps, cols, dtype=torch.long, device=device),
         codes=torch.zeros(steps, cols, dtype=torch.long, device=device),
@@ -1240,7 +1219,6 @@ def _tcq_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
         # Derived from the same canonical rule the encoder used; the writer
         # refuses any unit this derivation would not reproduce (tessera#210).
         rotation_block=rotation_block_for(manifest.branch.rotation, cols),
-        diagonals=_read_diagonals(plane, chunks, rows, cols, device),
         group=geometry.group_weights,
         half=geometry.half_weights,
         span=span,
@@ -1252,50 +1230,13 @@ def _tcq_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
         window_sigma=wsigma,
         channel_sigma=csigma,
         **scales,
-    ), chunks, device, code, n_released)
-    if n_released and grid.arity > 1:
-        raise GrammarError(
-            "release is not defined at arity > 1: an override replaces one "
-            "position's code, and a k-tuple code has no per-position code to "
-            "replace. The encoder refuses to produce this; an artifact "
-            "carrying it was not written by this implementation."
-        )
-    if n_released:
-        # The writer's rule, read back.  ``encode.encode_unit`` refuses to
-        # release on a grid whose codes the RELEASE plane cannot name, and one
-        # rule means the reader refuses the same byte string rather than
-        # decoding it: the plane is a legal 4-bit field on any grid, so nothing
-        # else here would notice, and the unit would decode to values no
-        # encoder chose (tessera#180, finding S5).
-        require_release_defined(grid)
-        # §9's placement is *derived*, not stored: decode without release,
-        # rank by descending decoded magnitude per superblock, and the RELEASE
-        # plane's codes land on those positions in that order.
-        #
-        # The ranking is over the *resolved grid's* values, which is what the
-        # encoder ranks by (``encode.encode_unit``).  The E2M1 table is the
-        # 16-code case of it, and reaching for it directly made the ordering a
-        # restatement of one grid's roster: on any wider grid the pre-release
-        # codes run past 15 and the gather is an ``IndexError`` in a reader
-        # that has already accepted the artifact.
-        from .decode import decode_codes_mixed, unit_scale_field
-        from .encode import grid_value_table
-
-        pre = decode_codes_mixed(unit, forests, code, apply_release=False)
-        scale = unit_scale_field(unit, rows, cols)
-        decoded = grid_value_table(grid, device)[pre.int()] * scale
-        unit.release_index = _release_placement(manifest, decoded, cols, n_released)
-        unit.release_code = unpack_uniform(
-            chunks[PlaneKind.RELEASE], n_released, RELEASE_BITS, device
-        )
+    ))
     return ParsedUnit(unit=unit, forests=forests, code=code, grid=grid, manifest=manifest)
 
 
 def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
     """``parse_unit_artifact``'s WINDOW half: the table off the ALPHABET plane,
     ranges checked by the metadata reader, plus the planes a decode installs."""
-    from .diagonals import rotation_block_for
-
     manifest, terminal = metadata.manifest, metadata.terminal
     geometry, rates = manifest.geometry, manifest.rates
     rows, cols = geometry.rows, geometry.columns
@@ -1305,7 +1246,6 @@ def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
     plane = manifest.scale_plane
     wire = manifest.plane_order
     steps = rows // grid.arity
-    n_released = metadata.n_released
     table = _window_table(chunks, grid, window_bits)
     seed, wsigma, csigma = _reach_attrs(manifest)
     scales = _read_scale_planes(plane, chunks, terminal, geometry, device, wire)
@@ -1318,7 +1258,7 @@ def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
     # ``any``, ``torch.equal``, indexing, ``slice_unit``); nothing writes these
     # fields, and a write across its shared elements raises.
     zeros = torch.zeros((), dtype=torch.long, device=device).expand(steps, cols)
-    unit = _as_unit(manifest, dict(
+    unit = _as_unit(metadata, device, dict(
         rates=rates,
         anchors=zeros,
         codes=zeros,
@@ -1331,7 +1271,6 @@ def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
         rotation=manifest.branch.rotation,
         # Derived, not assumed: one rule for both body parsers (tessera#210).
         rotation_block=rotation_block_for(manifest.branch.rotation, cols),
-        diagonals=_read_diagonals(plane, chunks, rows, cols, device),
         group=geometry.group_weights,
         half=geometry.half_weights,
         span=1,
@@ -1342,23 +1281,7 @@ def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
         window_sigma=wsigma,
         channel_sigma=csigma,
         **scales,
-    ), chunks, device, None, n_released)
-    if n_released and grid.arity > 1:
-        raise GrammarError("release is not defined at arity > 1")
-    if n_released:
-        # The writer's rule, read back; and below, the grid's own value table.
-        # Both for the reason the TCQ reader gives.
-        require_release_defined(grid)
-        from .decode import decode_codes_mixed, unit_scale_field
-        from .encode import grid_value_table
-
-        pre = decode_codes_mixed(unit, grid, None, apply_release=False)
-        scale = unit_scale_field(unit, rows, cols)
-        decoded = grid_value_table(grid, device)[pre.int()] * scale
-        unit.release_index = _release_placement(manifest, decoded, cols, n_released)
-        unit.release_code = unpack_uniform(
-            chunks[PlaneKind.RELEASE], n_released, RELEASE_BITS, device
-        )
+    ))
     return ParsedUnit(unit=unit, forests=grid, code=None, grid=grid, manifest=manifest)
 
 
@@ -1378,22 +1301,13 @@ def _require_plane_grid(kind: ScalePlaneKind, grid: PayloadGrid) -> None:
 
 
 def _read_scale_planes(plane, chunks, terminal, geometry, device, order) -> dict:
-    """Segment 2b off the wire, for every plane kind: the unit's scale fields.
-
-    Refuses, before any scale is derived, a terminal whose declared plane
-    counts disagree with the kind: a LUT or CHANNEL plane carries no
-    SCALE_BASE, a CHANNEL plane carries no SCALE_REFINE and no DIAG_SU, and
-    its DIAG_SV holds exactly one word per output row.
-    """
+    """Read the scale fields after the metadata reader checks their planes."""
     def elements(kind: PlaneKind) -> int:
         return terminal.plane_elements[order.index(kind)]
 
     rows = geometry.rows
     n_base, n_refine = elements(PlaneKind.SCALE_BASE), elements(PlaneKind.SCALE_REFINE)
     empty = torch.zeros(0, dtype=torch.uint8, device=device)
-    # The shape rules are ONE function with ``parse_unit_metadata``'s, which
-    # must refuse the same terminals without expanding a value.
-    _check_scale_plane_shape(plane.kind, elements, geometry)
     if plane.kind is ScalePlaneKind.CHANNEL:
         return dict(
             scale_base=empty, scale_refine=empty, scale_plane=plane.kind,
@@ -1405,7 +1319,6 @@ def _read_scale_planes(plane, chunks, terminal, geometry, device, order) -> dict
             chunks[PlaneKind.SCALE_BASE], n_base,
             NORMATIVE_ELEMENT_BITS[PlaneKind.SCALE_BASE], device,
         )
-        require_legal_scale_base(scale_base, "artifact SCALE_BASE plane")
         return dict(
             scale_base=scale_base, scale_refine=empty, scale_plane=plane.kind,
             scale_lut=None, scale_global=1.0, scale_rows=None,
@@ -1421,11 +1334,6 @@ def _read_scale_planes(plane, chunks, terminal, geometry, device, order) -> dict
             chunks[PlaneKind.SCALE_BASE], n_base,
             NORMATIVE_ELEMENT_BITS[PlaneKind.SCALE_BASE], device,
         )
-        # A reserved word already on disk is byte-self-consistent -- every
-        # hash agrees with it -- so the writer's gate cannot be the only one:
-        # an artifact from a nonconforming encoder must be refused here, at
-        # acceptance, not decoded to nonfinite weights (tessera#208).
-        require_legal_scale_base(scale_base, "artifact SCALE_BASE plane")
         scale_lut = None
     halves = geometry.positions // geometry.half_weights
     width = NORMATIVE_ELEMENT_BITS[PlaneKind.SCALE_REFINE]
@@ -1613,9 +1521,7 @@ def _shard_release_counts(manifest, n_released: int):
     descriptor instead would tell the reader, and the next writer, that the
     shard holds releases its terminal never carried.
 
-    One home for that prefix rule: ``_release_placement`` places the codes by
-    it and ``_as_unit`` restores it onto the unit, and the two answering
-    separately is how a parsed shard came back with an empty count vector
+    The metadata reader checks the prefix before either reader uses it
     (tessera#336).
     """
     from .planes import CountGranularity
@@ -1662,81 +1568,47 @@ def _shard_release_counts(manifest, n_released: int):
     return tuple(counts)
 
 
-def _release_placement(manifest, decoded, cols: int, n_released: int):
-    """Which positions the RELEASE plane overrides, in plane order.
+def _release_placement(metadata: ParsedMetadata, unit: EncodedUnit, device):
+    """Apply the terminal's prefix of the validated release order."""
+    from .decode import decode_codes_mixed, release_order, unit_scale_field
+    from .encode import grid_value_table
 
-    A whole unit's per-superblock counts are ``grammar.release_quota`` of the
-    total -- the total at a uniform release density -- which the reader
-    regenerates (``encode._canonical_release_order``).  A **shard**'s are not a
-    quota over anything -- they are the restriction of its parent's -- so they
-    travel on the wire as the RELEASE descriptor's per-superblock ``counts``
-    and are read back here.
-    """
-    from .decode import release_order
-    from .encode import _canonical_release_order
-
-    superblock = manifest.geometry.superblock_columns
-    descriptor = manifest.plane(PlaneKind.RELEASE)
-    counts = _shard_release_counts(manifest, n_released)
-    if counts is not None:
-        # The terminal's own prefix of the descriptor's vector, so the order
-        # this returns is exactly ``n_released`` long by construction rather
-        # than by a trailing slice.
-        return release_order(decoded, cols, superblock, counts)
-    if descriptor is None:
-        return _canonical_release_order(decoded, cols, superblock, n_released)
-    # A whole unit's placement is the canonical order at the *plane's* total
-    # -- the total the writer placed and ranked -- and a shorter terminal
-    # reads its first ``n_released`` codes against the first ``n_released``
-    # positions of that same order (tessera#144, obstacle 3).  Respreading
-    # the quota at the terminal's count instead, as this did before minor 7,
-    # ranks a different set and lands every code past the first superblock's
-    # share on a position the encoder never chose.
-    if n_released > descriptor.element_count:
-        raise GrammarError(
-            f"the terminal declares {n_released} released positions, the "
-            f"RELEASE plane holds {descriptor.element_count}"
-        )
-    return _canonical_release_order(
-        decoded, cols, superblock, descriptor.element_count
-    )[:n_released]
-
-
-def _as_unit(manifest, fields: dict, chunks, device, code, n_released: int):
-    """``EncodedUnit``, or the ``SlicedUnit`` a shard's manifest describes.
-
-    A shard is a unit plus a start state, so this is where the reader learns
-    that its body does not begin at the pinned zero -- and where a state whose
-    width contradicts the body is refused, after the profile id has resolved
-    the convolutional code the manifest could not check against.
-
-    It is also where the shard's RELEASE count vector comes back onto the unit.
-    That vector is the one thing about a shard's releases that no reader
-    derives -- ``grammar.release_quota`` reproduces a whole unit's counts and
-    nothing reproduces a restriction of them -- so leaving it at its empty
-    default meant a parsed shard, written out again, declared a whole unit's
-    total and had the reader respread it onto different positions (tessera#336).
-    """
-
-    shard = manifest.shard
-    if shard is None:
-        return EncodedUnit(**fields)
-    _require_state_width(manifest, code)
-    counts = _shard_release_counts(manifest, n_released)
-    return SlicedUnit(
-        **fields,
-        row_offset=shard.row_offset,
-        col_offset=shard.col_offset,
-        initial_state=_shard_state(manifest, chunks, device),
-        parent_rows=shard.parent_rows,
-        parent_columns=shard.parent_columns,
-        parent_digest=shard.parent_digest,
-        release_counts=() if counts is None else counts,
-        state_bits=shard.state_bits,
+    rows, cols = metadata.rows, metadata.columns
+    superblock = metadata.manifest.geometry.superblock_columns
+    pre = decode_codes_mixed(unit, metadata.forests, metadata.code, apply_release=False)
+    decoded = grid_value_table(metadata.grid, device)[pre.int()] * unit_scale_field(unit, rows, cols)
+    unit.release_index = release_order(decoded, cols, superblock, metadata.release_counts)[:metadata.n_released]
+    unit.release_code = unpack_uniform(
+        metadata.chunks[PlaneKind.RELEASE], metadata.n_released, RELEASE_BITS, device
     )
 
 
-def _read_diagonals(plane, chunks, rows, cols, device):
+def _as_unit(metadata: ParsedMetadata, device, fields: dict):
+    """Build the reference unit from the metadata and the expanded planes."""
+    pair = metadata.diagonals
+    fields["diagonals"] = None if pair is None else Diagonals(pair.sv.to(device), pair.su.to(device))
+    shard = metadata.manifest.shard
+    if shard is None:
+        unit = EncodedUnit(**fields)
+    else:
+        state = metadata.shard_state
+        unit = SlicedUnit(
+            **fields,
+            row_offset=shard.row_offset,
+            col_offset=shard.col_offset,
+            initial_state=None if state is None else state.to(device),
+            parent_rows=shard.parent_rows,
+            parent_columns=shard.parent_columns,
+            parent_digest=shard.parent_digest,
+            release_counts=metadata.release_counts or (),
+            state_bits=shard.state_bits,
+        )
+    if metadata.n_released:
+        _release_placement(metadata, unit, device)
+    return unit
+
+
+def _read_diagonals(plane, chunks, rows, cols):
     """Segment 2a, present only when DIAG_SU is: under a CHANNEL plane DIAG_SV
     is the row scale and there is no rank-1 pair to build.
 
@@ -1746,13 +1618,11 @@ def _read_diagonals(plane, chunks, rows, cols, device):
     NaN with nothing else raising (tessera#229), and an artifact carrying one
     was not written by this implementation.
     """
-    from .diagonals import Diagonals, require_invertible_diagonals
-
     if plane.kind is ScalePlaneKind.CHANNEL or not chunks.get(PlaneKind.DIAG_SU):
         return None
     return require_invertible_diagonals(Diagonals(
-        sv=unpack_fp16(chunks[PlaneKind.DIAG_SV], rows, device),
-        su=unpack_fp16(chunks[PlaneKind.DIAG_SU], cols, device),
+        sv=unpack_fp16(chunks[PlaneKind.DIAG_SV], rows),
+        su=unpack_fp16(chunks[PlaneKind.DIAG_SU], cols),
     ))
 
 

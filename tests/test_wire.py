@@ -714,6 +714,8 @@ def test_a_reserved_scale_base_word_on_disk_is_refused_at_read():
                                          CODE, fixture_id=None)
     with pytest.raises(ScaleCodecError, match="SCALE_BASE.*0xFF"):
         read_unit_artifact(blob)
+    with pytest.raises(ScaleCodecError, match="SCALE_BASE.*0xFF"):
+        unit_codec.parse_unit_metadata(blob)
 
 
 def test_the_scale_base_domain_is_exactly_the_scalar_codecs():

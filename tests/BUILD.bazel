@@ -7671,6 +7671,7 @@ ts_py_library(
         "//src/tessera:serving/head_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
+        "//src/tessera:unit_artifact",
         ":export_serving_support",
     ],
 )
