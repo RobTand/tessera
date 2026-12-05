@@ -8226,7 +8226,8 @@ contract does not move: `column_rates_routed_moe` stays [1..8]
 "routed")` stops at 2048, and no routed cell covers a rung above 8, so the plan
 gate refuses a routed BF16 stack above rate 8 until a contract attests the
 shared set. The GPU oracle at these rates (`tests/test_routed_fused_window.py`,
-`SHARED_Q256`) has not run yet.
+`SHARED_Q256`) has not run yet. Receipts:
+[value routed rates 9 to 14](measurements/2026-12-05-bf16-routed-rates-9-14.md).
 The two extra words at an odd rate are the copy path: a column's words
 start 16-byte
 aligned and a 64-row half at rate r is 8r bytes, so an odd rate's half is
