@@ -6812,21 +6812,35 @@ contract correction; no released-schema migration is provided.
 
 `encode.encode_units` (tessera#385) encodes `B` same-shape units through one
 LDLQ schedule. Each unit keeps its own scale plane, its own LDL feedback
-(`residual @ ldl_factor`, at the same shapes and strides as alone), its own
-scale refit and its own `sse`; only the Viterbi is shared. Where a unit would
-call `viterbi_window` or `viterbi_columns` on its `[rows, n]` column slice,
-the batch joins the `B` slices along the column axis into one `[rows, B*n]`
-call. Both trellises are per column -- branch metric, min-scan and traceback
--- so each unit's columns of the joined answer are the columns its own call
-would return, and the blob each unit gets out is **byte-identical** to the
-blob `encode_linear` writes for it alone. `encode_unit` is this driver at
-`B=1`: the per-unit body is a generator that yields each trellis call and
-receives its own columns back, so there is one implementation and not a fast
-path beside a reference. A window span yields its rate calls together, as a
-tuple, and receives a tuple of answers (tessera#668). `encoder_fixture_id` does
-not move. `tests/test_batched_encode_identity.py` pins blob equality unit by
-unit at BF16_K1@1792, E4M3_K1@1024, E2M1_K2@896, the mixed-rate E4M3@1042 and
-the mixed-rate BF16_K1@1088 with LDLQ on at the default refit schedule.
+(`residual @ ldl_factor`, at the same shapes, strides and alignment as alone),
+its own scale refit and its own `sse`. The per-unit body is a generator that
+yields each trellis pass (`_Pass`) and receives that pass's decoded units
+back; `_run_pass` runs the `B` passes of a round as one, over tensors stacked
+on a leading unit axis (tessera#2472). Each LDLQ block's elementwise
+arithmetic, gathers and scatters are one launch for the batch and compute each
+unit's elements as the unit's own op would. Two steps stay per unit: the LDL feedback (one `mm` into 512-byte `_pitched`
+slabs for contiguous bases, `@` when autocast is active, and `empty_like` slabs
+when a base is non-contiguous), and the completion choice above level 0. Where a unit would call `viterbi_window` or `viterbi_columns`
+on its `[rows, n]` column slice, the batch makes one `[rows, B*n]` call on the
+`B` slices joined along the column axis. Both trellises are per column --
+branch metric, min-scan and traceback -- so each unit's columns of the joined
+answer are the columns its own call would return, and the blob each unit gets
+out is **byte-identical** to the blob `encode_linear` writes for it alone.
+`encode_unit` is this driver at `B=1`, so there is one implementation and not
+a fast path beside a reference (at `B=1`, `_run_pass` uses zero-copy views
+rather than stacking copies). A window span's rate calls reach
+`_run_group` together (tessera#668). At completion level 0 -- every rung at
+its body cap -- each anchor reaches one code, which the pass reads without a
+completion choice. On GB10 interleaved ABBA against `fc7580c91` (Flux `ƒ6TR92Phyq1`, `sparky`,
+bit-exact SHA-256 across all 6 MoE shapes, tessera#2472), `E2M1x2_896`
+`moe_down` drops from `886.1 → 514.9 ms` (`1.72×`, `55.4 → 32.2 ms/u`) at
+`B=16` and from `1719.1 → 927.3 ms` (`1.85×`, `53.7 → 29.0 ms/u`) at `B=32`,
+and `moe_up` drops `412.0 → 385.9 ms` (`1.07×`) at `B=16`. `encoder_fixture_id` does not move.
+`tests/test_batched_encode_identity.py` pins blob equality unit by unit at
+BF16_K1@1792, E4M3_K1@1024, E2M1_K2@896, the mixed-rate E4M3@1042 and the
+mixed-rate BF16_K1@1088 with LDLQ on at the default refit schedule, and every
+`EncodedUnit` field on CPU across both bodies, all four scale planes, arity 1
+and 2, completion level 0 and above, span 1 and 2, and the reach floor.
 
 The batched entry points are `export.encode_linears_planes` /
 `export.encode_linears`: one recipe, one rate schedule and one set of forests
@@ -6912,7 +6926,7 @@ sync: the host sat in `cudaStreamSynchronize` 80-85 % of a pass while the GPU
 ran 87-90 % busy and every batch started from an empty queue. When a caller requests the SSE, the fused Viterbi adds each chunk's fp32 sum to a float64 device scalar.
 It reads that scalar once, returning the reference float bit for bit.
 With `want_sse=False`, the CUDA trellises skip the chunk sums and host read.
-`viterbi_columns` (TCQ) takes the same `want_sse`, and `_run_joined` passes `False`.
+`viterbi_columns` (TCQ) takes the same `want_sse`, and `_run_pass` passes `False`.
 The batch driver gives each concurrent rate a separate error flag.
 The caller's stream waits for each rate and combines its flag with the batch flag.
 The encoder checks the batch flag when it reads the first unit's reconstruction SSE, before it returns any codes.
@@ -6930,8 +6944,8 @@ rate and wait for its answer before it built the next, so each block's R4 and R5
 Viterbi ran back to back on one stream. That chain is the bound: on the PACT G2
 expert shapes the GPU is busy 99 % of a pass, each block step runs about 4 970
 kernels with a median of 11 us, the host waits in a full launch queue, and the
-GPU draws 57 % of the 140 W envelope. A window span now yields every rate call
-at once. `_drive_in_step` joins each rate across the batch and `_run_group` runs
+GPU draws 57 % of the 140 W envelope. A window span now hands every rate call
+over at once. `_run_pass` joins each rate across the batch and `_run_group` runs
 the rates on per-thread side streams forked from the caller's stream and joined
 back to it, with `record_stream` ordering the allocator's reuse. The same
 tensors reach the same plans and kernels, so the bytes do not move.
@@ -6940,8 +6954,8 @@ encodes 18.5-22.4 % faster at 1.18-1.23x the units per joule, and the
 serial control is within 1 % of `master`; the GPU draws 59 % of the envelope and
 the mean SM clock falls from about 2 400 to 2 260 MHz
 (`docs/measurements/tessera668-window-rate-streams-2026-09-27.md`).
-`tests/test_window_rate_group.py` pins the tuple yield and the streams' bytes
-against the serial control's.
+`tests/test_window_rate_group.py` pins the grouped rate calls and the streams'
+bytes against the serial control's.
 
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
 shipping `L = 14` window rungs (`R in {3, 4, 5}` at arity 1 and `R = 7` at
@@ -6987,7 +7001,7 @@ tessera#2472), `E4M3_896` B=16 drops `1416 → 1312 ms` (`1.079×`),
 trade only on `E4M3_896` B=32 (`width = 512` mixed `R = 3 + R = 4`).
 `R = 7` stages the
 16 KiB `uint8` code table and 2 KiB `float2` 256-entry grid vectors in shared
-memory. Joined calls in `encode._TrellisCall.same_call_as` require identical
+memory. Joined passes (`encode._Pass.same_pass_as`) require identical
 `window_table_key` provenance before sharing a batch. Because `tessera.serving`
 was decoupled from `tessera.encode` via `tessera._encode_tables`, this
 extension is unreachable from `tessera.serving` and carries no
