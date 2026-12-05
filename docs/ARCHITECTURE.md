@@ -5255,6 +5255,63 @@ two claims. `close()` drops the owner's references to the population as well as
 its descriptors, so its hold ends with its lifetime; `resident_bound` survives
 as the historical claim, and the caller's own mapping is not touched.
 
+Re-stamped 2026-12-05 for one read of a unit across all planes and rates.
+When a caller invokes `ActivationSource.for_unit` repeatedly for the same unit
+across multiple planes or rates, `(H, ldl, ldl_block)` depend only on the unit,
+its width, the device and the rotation -- never on the plane, the grid or the
+rate. Thus `ActivationSource._unit_metric` holds one unit in a single slot. It
+holds a unit only when the owner is an unbound `REFERENCE_OWNER_TYPES` instance
+and `_read_and_verify` returned a private clone verified against the
+commitment; this is decoupled from `TESSERA_SEAL_PREFETCH` (when prefetch is
+disabled via `TESSERA_SEAL_PREFETCH=0`, the miss still runs the inline seal
+digest before holding the verified metric). It never holds a plain mapping's
+tensor, a resident binding's tensor (including a binding made after a disk
+read) or a `with_diagonals` metric: the caller owns those tensors, or the
+weight changes the metric. A call for a different unit, width, device or
+rotation clears the slot before reading, so the slot holds at most one `H` and
+one LDL factor (retaining `2 * 4 * n^2` bytes for an `n x n` float32 Hessian
+with LDLQ on, or `4 * n^2` bytes with LDLQ off, until the next unit/miss or the
+source's lifetime ends). On a miss, `H_reg` is freed immediately after
+`block_ldl`; `for_unit` clones `ldl` when held and clones `H` only when an
+objective exposes `"hessian"`. On a miss, the slot also records whether the
+captured Hessian is all zero. It checks the full matrix only if every diagonal
+entry has zero magnitude bits. For a nonzero diagonal, transient miss peak is
+`3 * 4 * n^2` without a `"hessian"` objective or `4 * 4 * n^2` with one,
+and an encode that writes into returned kwargs cannot mutate the held slot. On
+CUDA hits, the current stream waits on the producer event and records itself on
+the held tensors before reading or cloning. The body refusals of `for_unit` run
+on a hit, and the key check still refuses a closed owner or a replaced metadata
+file; the miss already checked the seal digest and tensor shape for that slot
+key. One contract changes: a hit does not re-read the unit file on disk. The
+held bytes are the committed bytes verified at read time, so they are the bytes
+that shape the wire; a unit file edited on disk under a held unit is refused at
+the next real read of that unit. `loaded_entries` counts physical reads, so a
+held unit adds one read rather than one per call; `verified_units` names the
+unit as before. The wire bytes do not change.
+`tests/test_activation_source_multirate_cache.py` checks this contract on CPU
+against a plain-mapping oracle with `torch.equal`. BuildBuddy receipts (amd64
+CPU, `torch 2.11.0+cpu`, no CUDA device, `--nocache_test_results
+--noremote_accept_cached`, `artifact scan: PASS`): pre-fix RED `5fe6e1a1`
+(outer `a6f6c6d6`) on `ec4eaef37` fails 17/17 cases; at fix `a56222b2f`,
+`757bfe79` (outer `1e14b6a3`) passes 17/17 with 0 skipped and 0 GPU
+allocations, and `267c1f90` (outer `2b9f70ff`) passes 18/18 uncached targets
+(`test_activation_source_multirate_cache`, `test_hessian_reference_capture`,
+`test_hessian_reference_collection`, `test_hessian_reference_fifo`,
+`test_hessian_resident_binding`, `test_hessian_digest_once`,
+`test_seal_prefetch`, `test_export_serving_activation`,
+`test_cached_producer`, `test_reuse_authority_boundary`,
+`test_producer_authority_drivers`, `test_compensate`, `test_encoder_identity`,
+`test_refit_trailing`, `test_bazel_gate`, `test_audit_byte_baseline.bytes`,
+`test_directory_read_census`, `test_graph_impact`; other `for_unit` callers
+outside that list, the generated no-torch `.bytes` target, and CUDA tests did
+not run here).
+The claim here is a count of reads and factorizations; wall time, peak memory
+and GPU execution are not measured here (while a disk-backed encode runs, the
+held slot plus returned clones retain up to `4 * 4 * n^2` bytes with a
+`"hessian"` objective versus `2 * 4 * n^2` on base). The cached-input identity
+path (`cached_unit.encoding_input_identity`) still reads
+`activation.hessians[name]` once per format (tessera#2576).
+
 A reference-backed source records `hessian_role` and `path` in the
 `activation_aware.hessian` block a plain-mapping source does not, and its
 `reference_binding()` is not null. The merge guard compares every field of that
@@ -6083,7 +6140,11 @@ read by either path -- `capture_sha256` or `for_unit`, whichever comes first
 unit. Every H `for_unit` hands the encoder is then digested (that unit only,
 the same `tensor_identity` construction the cache intake pays for it) and
 refused by name when it is not the H the seal covered -- an in-place edit, or
-an entry swapped in the mapping. The digest may be one the seal already took:
+an entry swapped in the mapping. A disk-backed reference unit asked for again
+at another plane is served from the one read that `for_unit` holds, which was
+verified when it was read (the 2026-12-05 re-stamp under "Routed
+expert-class storage and execution").
+The digest may be one the seal already took:
 a plain mapping keeps, per unit, the digest it computed while sealing beside
 the tensor's signature and an exact fingerprint of its bytes, and a unit whose
 bytes fingerprint the same at consumption is served without a second stage
@@ -12965,3 +13026,8 @@ A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 Both equal `decode.reconstruct_unit` bit for bit (`tests/test_metal_reference.py`), `-0.0` included, over the three served families, mixed rates, row and column cuts with a non-zero incoming state, and more than one tile.
 `dense_a16_reference`, `routed_swiglu_a16_reference` and `higham_gemv_bound` give the `W_tessera A16` product in float64 and its error bound.
 Planes and oracle are screens of the weight values. They say nothing about served KL or about Metal execution.
+
+`metal_pull.pull` links one Hugging Face revision, pinned to its 40-hex commit SHA, into a directory of symlinks to the shared blob cache. It selects no tier: a custom budget is prismaquant's `CheckpointCatalog.select` (prismaquant#5869).
+It refuses, before any link, a fetched path that is not a regular file, a file whose size differs from the revision's listing, an index shard that the revision does not hold or that is not a local filename, and a non-empty output directory holding a different pull.
+The manifest's `optional_heads` declares the heads. A requested head that is absent is refused. Any declared head that was not requested is skipped by the caller's `head_of(tensor)` rule, shard by shard on an indexed revision, so requested heads and mixed shards are kept; without an index and `head_of`, the pull is refused. The linked index and manifest remain unchanged and still name any skipped shards, so readers take `skipped_files` from the pull receipt.
+It imports no `torch`, `numpy`, `mlx` or `huggingface_hub`; only the CLI `main` imports `huggingface_hub`, and the receipt records the requested ref and its SHA.

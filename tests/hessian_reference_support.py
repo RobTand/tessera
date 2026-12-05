@@ -25,12 +25,14 @@ def write_json(path, value):
 
 
 
-def build_reference(tmp_path, canonical_capture=CANONICAL_CAPTURE, *, unit_a=None, census_a=None):
-    """A reference document over a canonical capture named ``canonical_capture``."""
+def build_reference(tmp_path, canonical_capture=CANONICAL_CAPTURE, H=None, *, unit_a=None, census_a=None):
+    """Build a reference using the supplied Hessians or the default two units."""
     schema, source = canonical_capture
-    units = {name: dict(inputs=torch.ones(2, 4), hessian=torch.eye(4)*diagonal,
+    if H is None:
+        H = {'a': torch.eye(4)*3, 'b': torch.eye(4)*7}
+    units = {name: dict(inputs=torch.ones(2, 4), hessian=hessian,
                         name=name, source=source, count=8, max_abs=1.0)
-             for name, diagonal in (('a', 3), ('b', 7))}
+             for name, hessian in H.items()}
     units['a'].update(unit_a or {})
     H = {name: unit['hessian'] for name, unit in units.items()}
     provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64,
