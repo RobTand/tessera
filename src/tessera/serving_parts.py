@@ -41,7 +41,7 @@ else:
     import ast
     import sys
     from importlib import import_module
-    from importlib.util import spec_from_file_location
+    from importlib.util import module_from_spec, spec_from_file_location
     from types import ModuleType
 
     _directory = Path(__file__).parent
@@ -55,11 +55,29 @@ else:
     DISTRIBUTION = _constants.get("DISTRIBUTION")
     if not isinstance(DISTRIBUTION, str) or not DISTRIBUTION:
         raise ImportError(f"{_init} must declare DISTRIBUTION as a nonempty string literal")
-    _namespace = f"{__name__}_siblings_{hashlib.sha256(bytes(_directory.resolve())).hexdigest()}"
-    _siblings = ModuleType(_namespace)
-    _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
-    _siblings.__path__ = [str(_directory)]
-    sys.modules[_namespace] = _siblings
+    _resolved = _directory.resolve()
+    _namespace = f"{__name__}_siblings_{hashlib.sha256(bytes(_resolved)).hexdigest()}"
+
+    def _sibling_attribute(name):
+        # The serving package reads __version__ on import. Resolve it on that first
+        # read, so a caller that never imports the serving package needs no version (#2512).
+        if name != "__version__":
+            raise AttributeError(f"module {_namespace!r} has no attribute {name!r}")
+        # A private module, not run_path: run_path changes sys.argv[0] and sys.modules while it runs.
+        spec = spec_from_file_location(_namespace, _init)
+        initializer = module_from_spec(spec)
+        spec.loader.exec_module(initializer)
+        _siblings.__version__ = initializer.__version__
+        return _siblings.__version__
+
+    # A repeat load of this directory under this name, through any symlink, keeps the
+    # package its cached children are bound to.
+    _siblings = sys.modules.get(_namespace)
+    if [Path(entry).resolve() for entry in getattr(_siblings, "__path__", ())] != [_resolved]:
+        _siblings = sys.modules[_namespace] = ModuleType(_namespace)
+        _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
+        _siblings.__path__ = [str(_directory)]
+        _siblings.__getattr__ = _sibling_attribute
     __spec__ = spec_from_file_location(f"{_namespace}.serving_parts", __file__)
     __package__ = _namespace
     _identity = import_module(".checkpoint_identity", _namespace)
@@ -79,9 +97,6 @@ else:
     vocab_parallel_rows = import_module(".vocab_geometry", _namespace).vocab_parallel_rows
 
     def require_part_runtime_names(config, output_keys, **kwargs):
-        from runpy import run_path
-
-        _siblings.__version__ = run_path(str(_init))["__version__"]
         contract = import_module(".serving.contract", _namespace)
         return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
@@ -1112,7 +1127,6 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     field = "research_selected_moe"
     execution = None
     if field in options or field in qconfig or field in manifest:
-        # The runtime-name check above loads the serving package for file-path callers.
         from .moe_execution import ResearchSelectedMoeInput
 
         execution = ResearchSelectedMoeInput.from_record(options[field]) if field in options else None
