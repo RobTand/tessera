@@ -13259,7 +13259,7 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 - `metal_modules` is the swap contract that `metal_serve` calls: `upload_tables`, `TesseraMetalLinear` (one unit, a `MetalFusedUnit` or a sequence of member planes, whose outputs are concatenated on the last axis), `TesseraMetalSwitchGLU` and `TesseraMetalEmbedding` (`__call__` and `as_linear` read one upload).
   The planes are held in frozen dataclasses under `_`-prefixed attributes. So `parameters()` and `children()` are empty, and `load_weights(..., strict=True)` expects no tensor. The integer counters `calls` and `linear_calls` record each dispatch.
 
-`tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound, and compiles each kernel that the dispatch emits with `xcrun metal -std=metal4.1 -Wall -Wextra`.
+`tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound. It also compiles, with `xcrun metal -std=metal4.1 -Wall -Wextra`, each structural variant that the dispatch emits, at the test units' rate ceilings and at every widened BF16 ceiling 9–14.
 It runs only where `mlx.core` imports. On every other host it skips at its first line, so a Linux pass is not evidence for it.
 `runtime_contract.json` still makes no claim about Metal. These kernels are not served-KL evidence.
 The M5 Pro receipts for parity, the audit and the AC benchmarks are in `docs/measurements/2026-12-06-metal-m5pro-kernels.md`. That page also records two open default decisions: the dense thresholds `GEMV_M_MAX` and `P1_M_MIN` (P1 beats P2 at M = 64), and the launch floor that large bound buffers add.

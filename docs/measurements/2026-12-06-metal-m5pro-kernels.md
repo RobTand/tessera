@@ -23,10 +23,17 @@ Status: kernel screens. This page has no served-KL number, and `runtime_contract
 `PYTHONPATH=src:tests python -m pytest tests/test_metal_kernels.py -v -s` on the same archive gave **241 passed in 26.41 s** (exit 0).
 The device is the M5 Pro GPU through MLX. Torch reports no CUDA device, so the CUDA-gated surface was not run and is not claimed.
 
-- `test_every_emitted_kernel_compiles_without_a_warning` built every kernel the dispatch emits for the three families with `xcrun -sdk macosx metal -std=metal4.1 -Wall -Wextra`: **84 kernels, 0 errors, 0 warnings**.
-  The set compared is the names MLX compiled, not a list in the test. The roster covers gather; dense M = 1, 2, 4, 8, 64 and 192; routed T = 1, 8 and 16, lockstep and not; at float16, bfloat16 and float32.
+- `test_every_emitted_kernel_compiles_without_a_warning` builds kernels the dispatch emits with `xcrun -sdk macosx metal -std=metal4.1 -Wall -Wextra`. It compares the set of names that MLX compiled, not a list kept in the test.
+  On this commit its roster gave **84 kernels, 0 errors, 0 warnings**. That roster had one rate ceiling per family and covered gather; dense M = 1, 2, 4, 8, 64 and 192; routed T = 1, 8 and 16 with int32 ids, lockstep and not; at float16, bfloat16 and float32.
+  Some emitted variants were missing from it. The wider roster is in the next item.
 - **After the merge of `origin/master` 0e113f34a** (branch commit `398ab173e2320e26bfb61875c6e0c74c24bf91b3`): the merge changed `metal_planes.py` (stricter family and scale-plane checks) and `tests/_metal_fixtures.py`. The kernel sources are unchanged (sha256 above).
   The same test file, from a `git archive` of that commit, gave **241 passed in 25.53 s**, and the audit gave 84 kernels with 0 errors and 0 warnings. The benchmark was not run again.
+- **Wider audit roster** (commit `1b4f60ae0`, test file sha256 `450dc8c67d08e85199db8fa1d92b351323b6184ae74c0c725c5b970582c4acbb`, run on the archive of `398ab173e` plus that file): it adds the following, and gave **143 kernels, 0 errors, 0 warnings; 241 passed in 48.50 s**:
+  - P2 at tm 32 (M = 20), sorted decode at mt 1 (T = 4) and routed NAX at tm 32 (T = 72)
+  - uint32 ids (the dtype `mlx-lm` routes with) for gather and routed
+  - every widened BF16 rate ceiling 9–14 of the contract's run tables, on each dense path and gather (float16)
+
+  Each family's other rate ceilings (1–8) differ only in how many switch cases are compiled, and they were not each built.
 - **Rule 8 RED:** with the prototype's `canonical_e4m3` (E4M3 NaN codes saturated to ±448) put back into `_kernel_table`, 3 tests failed and 13 passed:
   - `tests/test_metal_kernels.py:114 AssertionError: assert (np.False_)`
   - `tests/test_metal_kernels.py:127 AssertionError: assert False` (float16 and float32 cases)
@@ -37,7 +44,9 @@ The device is the M5 Pro GPU through MLX. Torch reports no CUDA device, so the C
 - One `flock` on `~/tessera-mac/probes/.gpu_bench.lock` per timed block. No lock was held for CPU parity. The largest lock wait was 0.0 s.
 - All 54 blocks ran on `AC Power` with no wait for it. GPU idle residency at block entry was ≥ 90.41 % (`powermetrics`).
 - Every round reads ≥ 288 MiB (301,989,888 B) of distinct weight copies. Reps are ≥ 100 ms, 5 reps per arm, and arms interleave rep by rep.
-- Each arm passed parity against `metal_reference` in the same process before it was timed. The check uses sampled rows and the any-order NAX bound `n = K + 8`. The worst error / bound is ≤ 0.001 in every block. Gather is bit-exact.
+- **Parity at bench shape** covers the dispatched path only. Before each block was timed, `metal_dense` (the dispatched path), `metal_gather_rows` or `metal_routed_swiglu` passed parity against `metal_reference` in the same process.
+  The check uses sampled rows (dense) or the first token's pairs (MoE), with the any-order NAX bound `n = K + 8`. The worst error / bound is ≤ 0.001 in every block. Gather is bit-exact.
+  The prefill blocks also time the paths that are not dispatched, and those were not checked at bench shape. The suite checks every path on three-tile units of all three families: GEMV at M = 3 and 33, P2 at M = 1 and 200, P1 at M = 1 and 70, and each at the widened BF16 rates.
 - `eval us` is `mx.eval` time per call. `build us` is the Python graph build per call, timed apart.
 - **Bytes per call:** words, plus 12 B of column metadata per column, plus the scales. The 16–32 KiB decode tables are not counted. MoE bytes are those of the experts that a call's routing touches.
 - GPU power is the median `powermetrics gpu_power` sample at 200 ms over a loop of about 3 s. GB/J = GB/s / W.
@@ -97,6 +106,11 @@ At B = 1 the gather costs the same as a no-op kernel that binds the same arrays.
 ## Routed MoE, one layer (float16 x)
 
 Qwen4 shape: E 256, top 8, H 2048, I 512. LFM2.5 shape: E 32, top 4, H 2048, I 1792. Each call draws a new routing, and the layers alternate.
+
+Two defects of `tools/metal_bench.py` at the measured sha256 change how this table reads. The tool was not changed, so that the receipt still binds it.
+- **Live GB/s counts tile padding.** `live_bytes` takes each expert's prepared words (`words.nbytes / E`), padding rows of the last 512-code tile included, but the kernels skip those rows.
+  So the live GB/s (and GB/J) are too high: ×1.67 for Qwen4 E2M1 (256 code rows of gate and up in a 512-row tile), ×1.09 for every LFM2.5 family (1792 rows in 2048), ×1.00 for Qwen4 BF16 and E4M3. For example, Qwen4 E2M1 T = 1 is about 93 GB/s, not 154.8.
+- **The stream control is truncated.** It reads `gate.words[:bytes // 4]`, so it covers at most one projection's words. In the rows where a call's bytes exceed that (Qwen4 T ≥ 64, LFM2.5 T ≥ 8), the stream µs covers fewer bytes than the call, and the receipt's `stream.GBps` is not valid.
 
 | Model | Family q256 | T | Plan | Tessera ms | Live GB/s | No-op µs | Stream µs | MLX q4 ms | GPU W | GB/J |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -162,7 +176,7 @@ Between sessions this Mac varied by 10–15 % here (LFM2.5 BF16: 168–171 µs i
    - Untested levers: `MLX_MAX_MB_PER_BUFFER`, or binding a view per expert below 50 MB.
 4. **Tessera against stock MLX at 4 bits.** Stock `quantized_matmul` reads about the same bytes and is 1.7–1.9× faster on dense M = 1 (in_proj_qkv: 39.5 against 65.8 µs). `gather_qmm` is 1.8–2.2× faster on routed T = 1.
    Tessera reaches 107–134 GB/s on dense units against a 216–273 GB/s stream read of the same words. This agrees with Sprint 5: the window decode body binds, not DRAM.
-5. **Routed grouped NAX** at T = 512 runs at 14–67 live GB/s. At T = 64, the Qwen4 decode path (M_e = 2, mt 2) reaches 66–87 GB/s.
+5. **Routed grouped NAX** at T = 512 runs at 14–67 live GB/s, and at T = 64 the Qwen4 decode path (M_e = 2, mt 2) reaches 66–87 GB/s. Both ranges are as the receipt counts them, padding included (see the MoE section).
 
 ## Not measured
 
