@@ -481,19 +481,29 @@ def test_switch_glu_and_embedding_hold_no_weights_and_count_calls():
 
 
 def _dispatch_roster(family):
-    """One call per kernel variant the dispatch can emit for ``family``: dense (GEMV mt 1 / 2 / 4, P2,
-    P1) and routed (direct, sorted, NAX; lockstep and not) at each activation dtype, and gather."""
+    """One call per kernel variant the dispatch can emit for ``family`` at its units' rate ceiling, at each
+    activation dtype: dense (GEMV mt 1 / 2 / 4, P2 tm 16 / 32 / 64, P1), gather, and routed (direct;
+    sorted mt 1 / 2; NAX tm 16 / 32; lockstep and not) with int32 and uint32 ids.  For BF16, also every
+    widened rate ceiling 9..14 of the contract's run tables on each dense path and gather (float16)."""
     planes, bank = _dense_unit(family)
     arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
-    calls = [lambda d=d: mo.metal_gather_rows(arrs, [0, 1], out_dtype=d) for d in (mx.float32, mx.bfloat16)]
+    calls = [lambda d=d, i=i: mo.metal_gather_rows(arrs, i, out_dtype=d)
+             for d in (mx.float32, mx.bfloat16) for i in ([0, 1], mx.array(np.array([0, 1], np.uint32)))]
     for dtype in DTYPES.values():
-        calls += [lambda m=m, d=dtype: mo.metal_dense(arrs, mx.zeros((m, planes.cols), d)) for m in (1, 2, 4, 8, 64, 192)]
+        calls += [lambda m=m, d=dtype: mo.metal_dense(arrs, mx.zeros((m, planes.cols), d)) for m in (1, 2, 4, 8, 20, 64, 192)]
         for kind in ("lockstep", "not_lockstep"):
             stack, sbank = _stack(family, kind)
             ra = mo.upload_metal_routed_stack(stack, mo.upload_metal_table_bank(sbank))
-            calls += [lambda t=t, d=dtype, ra=ra: mo.metal_routed_swiglu(
-                ra, mx.zeros((t, HIDDEN), d), mx.array(np.tile(np.arange(K_SLOTS, dtype=np.int32), (t, 1))))
-                for t in (1, 8, 16)]
+            calls += [lambda t=t, d=dtype, ra=ra, ids=ids: mo.metal_routed_swiglu(
+                ra, mx.zeros((t, HIDDEN), d), mx.array(np.tile(np.arange(K_SLOTS, dtype=ids), (t, 1))))
+                for t in (1, 4, 8, 16, 72) for ids in (np.int32, np.uint32)]
+    if family == "TESSERA_BF16_K1":
+        widest = {max(t): t for t in _widened_run_tables()}
+        for run_table in widest.values():
+            wide, wbank = sy.synth_planes(family, 1100, 64, 1024, rates=np.resize(np.array(run_table), 64))
+            warrs = mo.upload_metal_planes(wide, mo.upload_metal_table_bank(wbank))
+            calls.append(lambda a=warrs: mo.metal_gather_rows(a, [0, 1]))
+            calls += [lambda a=warrs, m=m: mo.metal_dense(a, mx.zeros((m, 64), mx.float16)) for m in (1, 8, 192)]
     return calls
 
 
