@@ -70,7 +70,7 @@ class IndexedWindowTable:
 
     Instances are constructed exclusively via :meth:`from_codes`, which clones
     the ``uint8`` codes and 256-entry float32 grid vectors into private storage.
-    Neither backing tensor is exposed directly: the CUDA ``R = 7`` kernel reads
+    Neither backing tensor is exposed directly: the CUDA arity-2 kernel reads
     the private pair directly, while reference and Triton paths derive their
     dense ``[2^L, arity]`` view via :meth:`materialize` from the same copies.
     Disagreement between paths is therefore unrepresentable, and no tensor
@@ -249,13 +249,14 @@ def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int) -> int:
     """Columns per CTA for the CUDA C++ kernel, derived from ``sm_count``.
 
     Keeps at least one CTA per SM on narrow widths and scales up to four
-    columns per CTA on wide batches (two columns at ``R=3``, whose per-column
-    class buffer is 2048 floats; at ``R=4``, ``BC=4`` begins at
-    ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns, i.e. at least
-    ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column groups).
+    columns per CTA on wide batches (two columns at ``R <= 3``, whose
+    per-column class buffer is at least 2048 floats; at arity-1 ``R=4``,
+    ``BC=4`` begins at ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns,
+    i.e. at least ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column
+    groups).
     """
     sm = max(1, int(sm_count))
-    if cuda_kind == "a1" and rate == 3:
+    if rate <= 3:
         return 2 if width >= 2 * sm else 1
     if cuda_kind == "a1" and rate == 4:
         # BC=4 uses 256-thread double-buffered CTAs (32 KiB static SMEM,
@@ -855,16 +856,19 @@ def _triton_override_active() -> bool:
     return "k" in _CACHE and _CACHE["k"] is not _BUILT_KERNELS
 
 
+#: The L=14 rates ``window_viterbi.cu`` compiles, per CUDA C++ kernel kind:
+#: arity 1 over a dense FP32 table, arity 2 over an ``IndexedWindowTable``.
+_CUDA_RATES = {"a1": range(2, 9), "a2_u8": range(3, 9)}
+
+
 def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
                       has_u8_table: bool) -> "str | None":
     """Return the CUDA C++ kernel variant for this shape, or ``None`` for Triton."""
-    if _triton_override_active() or window_bits != 14:
+    kind = "a1" if arity == 1 else "a2_u8" if arity == 2 and has_u8_table else None
+    if (kind is None or window_bits != 14 or rate not in _CUDA_RATES[kind]
+            or _triton_override_active()):
         return None
-    if arity == 1 and rate in (3, 4, 5):
-        return "a1" if _cuda_ext(device) is not None else None
-    if arity == 2 and rate == 7 and has_u8_table:
-        return "r7_u8" if _cuda_ext(device) is not None else None
-    return None
+    return kind if _cuda_ext(device) is not None else None
 
 
 #: Zero selects a flat scan. Positive values unroll the runtime loop.
@@ -968,12 +972,12 @@ def _fan_tile(fan: int, low: int, bl: int, bc: int, warps: int, props,
 
 
 def _back_row_bytes(cuda_kind, fan: int, low: int) -> int:
-    """Traceback bytes per step and column: the a1 kernel packs ``fan <= 16`` in nibbles.
+    """Traceback bytes per step and column: CUDA C++ kernels pack ``fan <= 16`` in nibbles.
 
     Delegates non-nibble sizing to ``window_cost.traceback_row_bytes`` so the
     CUDA, Triton and reference paths share one width rule.
     """
-    return traceback_row_bytes(fan, low, nibble=(cuda_kind == "a1" and fan <= 16))
+    return traceback_row_bytes(fan, low, nibble=(cuda_kind is not None and fan <= 16))
 
 
 def _layout(device, low: int, cols: int, chunk: int):
@@ -1087,7 +1091,7 @@ class _WindowPlan:
                                       device=device)
             self.wrows = (torch.empty(steps, arity, cols, dtype=torch.float32,
                                       device=device) if has_weights else None)
-            if cuda_kind == "r7_u8":
+            if cuda_kind == "a2_u8":
                 self.table = None
                 self.wcodes = torch.empty(size, dtype=torch.uint8, device=device)
                 self.gvecs = torch.empty(gvec_rows, arity, dtype=torch.float32, device=device)
@@ -1153,7 +1157,7 @@ class _WindowPlan:
                 self.tuples.copy_(t.reshape(steps, arity, cols))
                 if self.wrows is not None:
                     self.wrows.copy_(w.reshape(steps, arity, cols))
-                if self.cuda_kind == "r7_u8":
+                if self.cuda_kind == "a2_u8":
                     self.wcodes.copy_(wc)
                     self.gvecs.copy_(gv)
                 else:
@@ -1162,7 +1166,7 @@ class _WindowPlan:
                 self.tuples = t.float().reshape(steps, arity, cols).contiguous().resolve_neg()
                 self.wrows = (None if w is None else
                               w.float().reshape(steps, arity, cols).contiguous().resolve_neg())
-                if self.cuda_kind == "r7_u8":
+                if self.cuda_kind == "a2_u8":
                     wcodes = wc.to(device=self.device, dtype=torch.uint8).contiguous()
                     if wcodes.data_ptr() % 4 != 0:
                         wcodes = wcodes.clone()
@@ -1188,11 +1192,11 @@ class _WindowPlan:
                 self.rate, self.width, self.bbc,
             )
             return
-        if self.cuda_kind == "r7_u8":
-            self.cuda_ext.viterbi_r7_a2_u8_fused(
+        if self.cuda_kind == "a2_u8":
+            self.cuda_ext.viterbi_a2_u8_fused(
                 self.tuples, self.wrows, self.wcodes, self.gvecs, self.ctl,
                 self.back, self.states_buf, self.final_cost,
-                self.width, self.bbc,
+                self.rate, self.width, self.bbc,
             )
             return
         kernels = _kernels()
@@ -1368,9 +1372,9 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     cuda_kind = _select_cuda_kind(device, window_bits, rate, arity, has_u8_table)
     if chunk is None:
         chunk = window_chunk(steps, size, _back_row_bytes(cuda_kind, 1 << rate, low))
-    gvec_rows = 256 if cuda_kind == "r7_u8" else 0
+    gvec_rows = 256 if cuda_kind == "a2_u8" else 0
     dense_vectors = (
-        None if cuda_kind == "r7_u8"
+        None if cuda_kind == "a2_u8"
         else (vectors.materialize(device) if has_u8_table else vectors)
     )
 
@@ -1380,8 +1384,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
         cuda_kind=cuda_kind, gvec_rows=gvec_rows)
     plan.wait_previous()      # a cache hit on another stream must not overwrite
     plan.bind(targets, dense_vectors, weights,
-              window_codes=vectors._window_codes if cuda_kind == "r7_u8" else None,
-              grid_vectors=vectors._grid_vectors if cuda_kind == "r7_u8" else None)
+              window_codes=vectors._window_codes if cuda_kind == "a2_u8" else None,
+              grid_vectors=vectors._grid_vectors if cuda_kind == "a2_u8" else None)
     if wants_graph and plan.graph is None:
         plan.capture()
 
