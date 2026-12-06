@@ -400,3 +400,24 @@ def transport_metric(
         else:
             work = work * su.unsqueeze(0) * su.unsqueeze(1)
     return work
+
+
+def ldl_diagonals_match(factors, block):
+    """Check the diagonal blocks of compatible factors in one device read."""
+    factors = list(factors)
+    m = factors[0].shape[0] // block
+    diags = [ldl.reshape(m, block, m, block).diagonal(dim1=0, dim2=2)
+             for ldl in factors]
+    diagonal = diags[0] if len(diags) == 1 else torch.stack(diags)
+    eye = torch.eye(block, dtype=diagonal.dtype, device=diagonal.device).unsqueeze(-1)
+    return torch.allclose(diagonal, eye.expand_as(diagonal), atol=1e-5)
+
+
+
+def require_ldl_diagonal(ldl, block):
+    if not ldl_diagonals_match((ldl,), block):
+        raise GrammarError(
+            f"the LDL factor's {block}-column diagonal blocks are not the "
+            f"identity: it was not produced by block_ldl at block {block}. "
+            "Pass the ldl_block the factor was built with."
+        )

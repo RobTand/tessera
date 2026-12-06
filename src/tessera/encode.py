@@ -66,6 +66,8 @@ from .diagonals import (
     apply_diagonals,
     apply_rotation,
     fit_diagonals,
+    ldl_diagonals_match,
+    require_ldl_diagonal,
     undo_diagonals,
 )
 from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
@@ -3166,18 +3168,8 @@ def encode_units(
                 for l in ldl_
             )
         ):
-            _m = cols // ldl_block
-            _unique_ldls = list({id(l): l for l in ldl_}.values())
-            _diags = torch.stack([
-                torch.diagonal(
-                    l.reshape(_m, ldl_block, _m, ldl_block), dim1=0, dim2=2
-                )
-                for l in _unique_ldls
-            ])
-            _eye = torch.eye(
-                ldl_block, dtype=first_ldl.dtype, device=first_ldl.device
-            ).view(1, ldl_block, ldl_block, 1)
-            ldl_checked = bool(torch.allclose(_diags, _eye.expand_as(_diags), atol=1e-5))
+            unique_ldls = {id(l): l for l in ldl_}
+            ldl_checked = ldl_diagonals_match(unique_ldls.values(), ldl_block)
 
     nonfinite = (torch.zeros((), dtype=torch.bool, device=weights[0].device)
                  if BodyKind(body) is BodyKind.WINDOW else None)
@@ -3791,28 +3783,8 @@ def _encode_unit_steps(
                 "block_ldl refuses the same shape, so the factor and the schedule "
                 "cannot both be right"
             )
-        # The factor and the schedule must agree on the block size.  block_ldl
-        # leaves the identity on its own diagonal blocks, so this catches the
-        # dangerous direction: a factor built FINER than the schedule has spent
-        # compensation on columns the schedule then quantises together, and the
-        # arithmetic stays well-formed while pricing an arm that is neither
-        # block size.  (The reverse -- a coarser factor read at a finer block --
-        # keeps the identity here and merely compensates less, so it passes.)
         if not _ldl_checked:
-            _m = cols // ldl_block
-            _diag = torch.diagonal(
-                ldl.reshape(_m, ldl_block, _m, ldl_block), dim1=0, dim2=2
-            ).permute(2, 0, 1)
-            if not torch.allclose(
-                _diag,
-                torch.eye(ldl_block, dtype=ldl.dtype, device=ldl.device).expand(_m, -1, -1),
-                atol=1e-5,
-            ):
-                raise GrammarError(
-                    f"the LDL factor's {ldl_block}-column diagonal blocks are not the "
-                    f"identity: it was not produced by block_ldl at block {ldl_block}. "
-                    "Pass the ldl_block the factor was built with."
-                )
+            require_ldl_diagonal(ldl, ldl_block)
         # LDLQ used to refuse every plane but CHANNEL, on the reasoning that a
         # block plane's within-row column spans "would have to be scheduled
         # with the blocks".  They do not: the plane is read ONCE per pass,
