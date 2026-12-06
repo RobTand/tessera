@@ -12950,6 +12950,7 @@ A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 `metal_reference` is the oracle for a kernel. It shares no arithmetic with `decode`, `compact_prep` or the repack.
 `decode_metal_weights` replays each column's window from the stream, and `gather_metal_rows` computes only the requested rows from the last `ceil(L / R)` codes, as a `gather_rows` kernel will.
 Both equal `decode.reconstruct_unit` bit for bit (`tests/test_metal_reference.py`), `-0.0` included, over the three served families, mixed rates, row and column cuts with a non-zero incoming state, and more than one tile.
+`tests/test_metal_widened.py` adds every BF16 rate above `WINDOW_GEMM_RATE_MAX` (9 to 14), in uneven Bresenham pairs that cross a tile boundary, fused modules with a rung per role, and routed stacks whose `w13` and `w2`, gate and up, or expert strata take different rungs. In each case one bank row serves every rung of a family.
 `dense_a16_reference`, `routed_swiglu_a16_reference` and `higham_gemv_bound` give the `W_tessera A16` product in float64 and its error bound.
 Planes and oracle are screens of the weight values. They say nothing about served KL or about Metal execution.
 
