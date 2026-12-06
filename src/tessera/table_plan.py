@@ -25,6 +25,25 @@ def routed_table_plan(keys) -> "tuple[tuple[int, int], ...]":
     return tuple((len(rows), held.index(rows)) for rows in held)
 
 
+def rdna_routed_table_plan(keys) -> "tuple[int, int, int, bool]":
+    """The banks of one routed RDNA stack: ``(w13 experts, w13 tables per expert, w2 experts, shared)``.
+
+    ``keys`` is ``(gate, up, down)``, one key per expert each, as for :func:`routed_table_plan`.
+    The ``w13`` bank is the smallest rectangle of ``(gate, up)`` pairs: one row when every
+    expert serves one pair, else one per expert, and one table per row when gate and up agree
+    on every held row, else two.  ``w2`` holds one row when every expert serves one table,
+    else one per expert.  ``shared``: ``w2`` reads the ``w13`` tensor, which needs that tensor
+    to be exactly the down rows -- one table per row (a gate/up pair bank holds no ``[Et, 1]``
+    tensor of its own) and the same held rows.  The packers refuse a view into a larger
+    allocation, so no bank is ever part of another.
+    """
+    keys = [tuple(row) for row in keys]
+    if len(keys) != 3 or not keys[0] or len({len(row) for row in keys}) != 1:
+        raise GrammarError("an RDNA routed table plan needs gate, up and down keys for one positive count of experts")
+    (gate, _), (up, up_owner), (down, down_owner) = routed_table_plan(keys)
+    return max(gate, up), 1 if up_owner == 0 else 2, down, up_owner == down_owner == 0
+
+
 def physical_table_counts(tables, *, equal) -> "tuple[int, int]":
     """Smallest ``(Et, Pt)`` for a rectangular ``[expert][projection]`` table matrix.
 

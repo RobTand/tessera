@@ -78,6 +78,19 @@ def validate_pricing(pricing):
     return pricing
 
 
+def reprice_private(pricing, module, old, new):
+    """Move ``module`` from ``old`` to ``new`` resident bytes in ``pricing``.  Its private price
+    is ``old`` less the shared groups it is a member of, as :func:`build_pricing` composes it;
+    any other private price is refused before it moves."""
+    shared = sum(validate_components(group["components"]) for group in pricing["groups"]
+                 if module in group["members"])
+    if pricing["private_resident_bytes"][module] != old - shared:
+        _refuse(f"private_resident_bytes.{module}: {pricing['private_resident_bytes'][module]} is not its "
+                f"resident price {old} less its shared groups ({shared})")
+    pricing["private_resident_bytes"][module] = new - shared
+    pricing["resident_bytes"] += new - old
+
+
 def build_pricing(modules, module_groups):
     """Compose additive artifact metadata, never rewrite legacy module prices."""
     groups, private = {}, {m: entry["resident_bytes_resident_mode"] for m, entry in modules.items()}
