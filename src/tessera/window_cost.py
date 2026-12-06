@@ -1,9 +1,58 @@
-"""Window Viterbi cost checks shared by the three trellises."""
+"""Window Viterbi column chunks and cost checks shared by the three trellises."""
 import math
 
 import torch
 
 from .errors import GrammarError, NonFiniteWindowCost
+
+#: The column batch of a window Viterbi call that names no ``chunk``.
+WINDOW_CHUNK = 512
+#: The most scratch bytes one default chunk holds (tessera#2566).
+#: Cuts ``lm_head [248320, 2048]`` traceback scratch from 65.10 GB to <= 4.20 GB
+#: per chunk, keeps the GB10 Hessian smoke's 32-column LDLQ blocks at q256 1088
+#: (R = 4 and 5) in one chunk per call (the CUDA a1 kernel holds 33 columns),
+#: and keeps ``chunk = 512`` up to 8064 steps at R >= 4 (4048 at R = 3 on byte
+#: traceback), covering standard expert shapes such as ``[2048, 4096]`` and
+#: ``[4096, 2048]``. Non-scratch pass tensors (targets, weights, output states,
+#: persistent plan input copies) are outside this per-chunk scratch budget.
+WINDOW_CHUNK_BYTES = 1 << 32
+
+
+def traceback_dtype(fan: int) -> torch.dtype:
+    """Element dtype for non-nibble traceback storage: ``uint8`` up to R = 8, else ``int32``."""
+    return torch.uint8 if fan <= 256 else torch.int32
+
+
+def traceback_row_bytes(fan: int, low: int, *, nibble: bool = False) -> int:
+    """Traceback bytes per step and column on one window Viterbi path."""
+    if nibble:
+        return low // 2
+    return low * traceback_dtype(fan).itemsize
+
+
+def require_window_chunk(chunk: int) -> int:
+    """Refuse non-positive or non-int explicit ``chunk`` values by name."""
+    if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1:
+        raise GrammarError(
+            f"window Viterbi chunk must be a positive int, got {chunk!r}"
+        )
+    return chunk
+
+
+def window_chunk(steps: int, size: int, back_row_bytes: int) -> int:
+    """The default chunk: ``WINDOW_CHUNK`` columns, or fewer when their scratch exceeds the budget.
+
+    A column's scratch is its traceback (``steps * back_row_bytes``, as the
+    path that runs stores it), its int64 state column and one fp32 cost front
+    of ``size`` states. The chunk is at least one column.
+
+    The reference and the fused path cut a call into the same chunks, except
+    when the budget caps a call at arity 1 and R <= 4 on the CUDA kernel, which
+    stores a nibble where the reference stores a byte. The states are equal at
+    every chunk; the ``sse`` floats can then differ in the chunk sums' rounding.
+    """
+    column = steps * (back_row_bytes + 8) + 4 * size
+    return max(1, min(WINDOW_CHUNK, WINDOW_CHUNK_BYTES // column))
 
 
 class WindowCost:

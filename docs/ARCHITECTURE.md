@@ -7307,6 +7307,64 @@ the mean SM clock falls from about 2 400 to 2 260 MHz
 `tests/test_window_rate_group.py` pins the grouped rate calls and the streams'
 bytes against the serial control's.
 
+**A default window chunk fits a byte budget (2026-12-05, tessera#2566).** A
+weights-only export gives `viterbi_window` all columns of a tensor in one call.
+At `lm_head [248320, 2048]` the fixed default of 512 columns asked for a
+65.1 GB traceback, and the export ran out of memory on GB10. `chunk=None` is now
+`window_cost.window_chunk(steps, 2^L, row_bytes)`: 512 columns, or the most
+columns whose scratch fits `WINDOW_CHUNK_BYTES` (4 GiB), and at least one. One
+column's scratch model is `steps * (row_bytes + 8) + 4 * 2^L` bytes: the
+traceback as the path that runs stores it, the int64 state column and one fp32
+cost front (`_viterbi_window_cpu` also holds working fronts and tournament
+buffers, under 2% of the traceback at `lm_head`). `window_cost.traceback_dtype`
+and `window_cost.traceback_row_bytes` own the single Python traceback-width rule
+for allocation and chunk sizing across every path, with
+`window_viterbi._back_row_bytes` enabling nibble packing for the `a1` CUDA
+kernel up to R = 4 (`uint8` up to R = 8, `int32` above) and the native CUDA
+entry validating the packed row width with `TORCH_CHECK`. An explicit `chunk` is
+validated by `window_cost.require_window_chunk` (refusing non-positive or
+non-int values with `GrammarError`) and otherwise used as given. States do not
+change at any chunk. A call whose 512 columns fit the budget keeps chunk 512,
+and its `sse` float does not change either: at L = 14 and arity 1 that is up to
+4048 steps at R = 3, 8064 at R = 4 and 16005 at R = 5 on the reference, and 8064
+at R = 3 and 16005 at R = 4 on the a1 kernel. When the budget caps an a1 call at
+R <= 4, the reference and the fused path cut it into different chunks, and their
+`sse` floats can differ in the rounding of the chunk sums; the states are equal.
+At `lm_head`, the reference and Triton take 8, 16, 33, 65, 126 and 239 columns
+at arity 1 and R = 3 to 8, and 33, 66, 130, 253 and 476 columns at arity 2 and
+R = 4 to 8; the a1 kernel takes 16, 33 and 33 at R = 3, 4 and 5. Each chunk
+holds at most 4.20 GB of traceback. The issue's GB10 Hessian smoke (q256 1088,
+R = 4 and 5, 32-column LDLQ blocks) stays in one chunk per call; a 32-column
+R = 3 call on that shape now runs as two. `WINDOW_CHUNK_BYTES` bounds per-chunk Viterbi scratch only; non-scratch pass
+tensors (source weights, targets, joined per-rate slices, branch weights, output
+states and persistent plans' input/weight copies) are outside this budget, so
+whole-pass peak memory on a 24 GB board is not established here. A narrower
+chunk runs fewer columns of a tall call in parallel and can leave short tail
+batches when the capped chunk does not divide `_layout`'s batch width.
+`tests/test_window_chunk.py` checks the chunk at both entry points and for each
+fused kernel, non-positive chunk refusals, the fused plan layout, and the
+states, `sse` and non-finite columns across capped chunks on CPU and CUDA.
+BuildBuddy CPU receipts (amd64, `torch 2.11.0+cpu`, no CUDA device,
+`--nocache_test_results --noremote_accept_cached`, `artifact scan: PASS`):
+pre-fix RED `d223a5a1` (outer `29796c44`) on `dd1c27560` fails 59/59 CPU cases
+with 11 CUDA skips; Commit 2 pre-fix RED `19c5722a` (outer `7be9a141`) on
+`1a59d78b2` fails 4/4 `encode-*` non-positive chunk cases for the defect
+(`0`/`False` zero range step, `-1` did not raise, `1.5` `TypeError`) and 4/4
+`fused-*` cases because the CPU box lacks CUDA; at fix `45b14ae3d`, `2f613305`
+(outer `864ef348`) passes 59/59 CPU cases with 11 CUDA skips and 0 GPU
+allocations, and `fa1686c9` (outer `5bd6ff7d`) passes 16/16 uncached window,
+audit, doc, census and graph targets. Live GB10 CUDA receipts (`NVIDIA GB10`,
+`torch 2.14.0+cu130`, Flux `ƒ6c85a8dr9V` and `ƒ6cNTW7gqao`):
+`tests/test_window_chunk.py --strict-cuda` passes `70/70` (`0` skipped, `11`
+tests allocated on GPU, `7.83 s` / `7.85 s`, `surface-pr4a.json` sha256
+`f61aa14965ff09ed4accf92b6fcfaf1287e84fd1e0fe896192c9eb638802a06b`); direct
+weights-only `viterbi_window(..., chunk=None, impl="fused")` on Qwen4 `lm_head`
+(`248320` rows, `L = 14`, `E4M3` table, `ƒ6cNTW7gqao`) runs `[248320, 2048]` at
+`R = 4` (`default_chunk = 33`) in `32.891 s` with `9.653 GiB` peak allocated
+VRAM and finite SSE, and `[248320, 256]` at `R = 5` (`default_chunk = 33`) in
+`3.432 s` with `4.681 GiB` peak allocated VRAM and finite SSE. Full
+`encode_linear` whole-pass peak memory on a 24 GB board remains unmeasured.
+
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
 shipping `L = 14` window rungs (`R in {3, 4, 5}` at arity 1 and `R = 7` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
