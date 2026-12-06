@@ -163,14 +163,45 @@ def _plane_list(family, stack):
     return list(stack.planes()) if family == "W4A4" else [*stack.wire.planes(), stack.tables, stack.scales]
 
 
-@pytest.mark.parametrize("family", FAMILIES)
-def test_capture_refuses_planes_that_no_owner_checked(family, monkeypatch):
-    owner, caller = _dense_owner(family, _planes(family)), _stack(family, _planes(family))
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    _apply(family, owner, monkeypatch)  # the owner's checked copies need no host read
+class _DevicePlane:
+    """A CPU index plane that reports a CUDA device, so the capture check takes its device guard."""
+
+    is_cuda = True
+
+    def __init__(self, tensor, device):
+        self.tensor, self.device = tensor, device
+
+    def __getattr__(self, name):
+        return getattr(self.tensor, name)
+
+
+def test_capture_refuses_unchecked_planes_on_their_own_device(monkeypatch):
+    """The process's current device is cuda:0; the planes and the capture are on cuda:1."""
+    from contextlib import contextmanager
+    from tessera.rdna_index_check import check_rdna_indices
+
+    device, current, capturing = torch.device("cuda", 1), [torch.device("cuda", 0)], [False]
+
+    @contextmanager
+    def guard(target):
+        current.append(torch.device(target))
+        yield
+        current.pop()
+
+    def wire():
+        planes = _planes("W4A16")
+        names = {"kperm": KPERM, "rate_offsets": RATE_OFFSETS, "expert_offsets": EXPERT_OFFSETS}
+        return SimpleNamespace(words=planes[0], **{n: _DevicePlane(planes[i], device) for n, i in names.items()})
+
+    monkeypatch.setattr(torch.cuda, "device", guard)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0] and current[-1] == device)
+    geometry = dict(tiles=1, projections=1, groups=len(RATES), words_per_slot_rate=32)
+    owned = wire()
+    check_rdna_indices(owned, **geometry, own=True)  # before the capture
+    capturing[0] = True
+    check_rdna_indices(owned, **geometry)  # an owner's checked planes need no host read
     with pytest.raises(GrammarError, match="graph capture"):
-        _validate(family, caller)
+        check_rdna_indices(wire(), **geometry)
 
 
 @pytest.mark.parametrize("family", FAMILIES)

@@ -19508,6 +19508,7 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:rdna_fragment_wire",
         "//src/tessera:rdna_fragment_wire_a4",
+        "//src/tessera:rdna_index_check",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect",
         "//src/tessera:rdna_regdirect_a4",

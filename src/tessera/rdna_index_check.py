@@ -29,11 +29,13 @@ def check_rdna_indices(wire, *, tiles, projections, groups, words_per_slot_rate,
     entry = _OWNED.get(key)
     if entry and entry[3] == state and all(ref() is t for ref, t in zip(entry, planes)):
         return
-    import torch
+    if planes[0].is_cuda:
+        import torch
 
-    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-        raise GrammarError("a graph capture cannot read index planes on the host: check them with own=True "
-                           "before the capture")
+        with torch.cuda.device(planes[0].device):  # the capture state belongs to the planes' device
+            if torch.cuda.is_current_stream_capturing():
+                raise GrammarError("a graph capture cannot read index planes on the host: check them with "
+                                   "own=True before the capture")
     ends, prefixes, permutations = (t.tolist() for t in planes)
     if ends[0] != 0 or ends[-1] != wire.words.numel():
         raise GrammarError("expert_offsets must cover the complete words plane")
