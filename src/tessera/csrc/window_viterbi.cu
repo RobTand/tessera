@@ -14,6 +14,9 @@
  *     16 KiB uint8 code table + 2 KiB float2 256-entry grid vectors in shared
  *     memory, arity 1 reads the FP32 table via __ldg.
  *
+ *   - Arity 1, R in 9..14 (viterbi_wide_kernel): lanes reduce one class
+ *     across the fan and store its predecessor in a 16-bit word.
+ *
  * Every rate with 2^R <= 16 nibble-packs 4-bit backpointers.
  *
  * Every kernel fuses all T-1 step transitions, the final step, exact
@@ -24,7 +27,7 @@
  *
  * Compiled with ``-O3 -fmad=false -std=c++20`` and explicit IEEE-754 intrinsics
  * (``__fsub_rn``, ``__fmul_rn``, ``__fadd_rn``) so zero FFMA instructions are
- * emitted and every state and winning cost matches the torch reference bit-for-bit.
+ * emitted. The CUDA tests compare states and winning costs with the torch reference.
  */
 
 #include <atomic>
@@ -1286,6 +1289,163 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
     }
 }
 
+// Each group of BF threads finds one low class's first minimum. Keep the
+// absolute state index so the same ordering also selects the final state.
+constexpr int kWideThreads = 256;
+
+struct StateCost {
+    float cost;
+    uint16_t state;
+
+    __device__ void take(StateCost other) {
+        if (other.cost < cost || (other.cost == cost && other.state < state)) {
+            *this = other;
+        }
+    }
+};
+
+__device__ inline StateCost warp_first(StateCost best, int width) {
+    for (int off = width / 2; off; off /= 2) {
+        const float cost = __shfl_down_sync(0xffffffffu, best.cost, off, width);
+        const unsigned state = __shfl_down_sync(0xffffffffu, unsigned(best.state), off, width);
+        best.take({cost, static_cast<uint16_t>(state)});
+    }
+    return best;
+}
+
+template <int RATE, int BC, bool HAS_W>
+__global__ void __launch_bounds__(kWideThreads) viterbi_wide_kernel(
+    const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ table,
+    const int32_t* __restrict__ ctl, uint16_t* __restrict__ back,
+    int64_t* __restrict__ states_out, float* __restrict__ final_cost,
+    int cols, int steps, int nmax, int width
+) {
+    constexpr int LOW = kStates >> RATE, FAN = 1 << RATE;
+    constexpr int BF = kWideThreads / LOW, WARPS = kWideThreads / 32;
+    static_assert(RATE >= 9 && RATE <= kWindowBits);
+    const int goff = ctl[0], loff = ctl[1], m = ctl[2];
+    if (goff < 0 || loff < 0 || m <= 0 || m > width || m > cols - goff || m > nmax - loff) {
+        __trap();
+    }
+    const int col = static_cast<int>(blockIdx.x) * BC;
+    if (col >= m) {
+        return;
+    }
+    const int tid = threadIdx.x, li = tid / BF, part = tid % BF;
+    extern __shared__ __align__(16) uint16_t bf16[];
+    int exact = 1;
+    for (int i = 4 * tid; i < kStates; i += 4 * kWideThreads) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(table + i));
+        const uint4 bits = make_uint4(__float_as_uint(v.x), __float_as_uint(v.y),
+                                      __float_as_uint(v.z), __float_as_uint(v.w));
+        exact &= ((bits.x | bits.y | bits.z | bits.w) & 0xffffu) == 0;
+        const uint2 packed = make_uint2((bits.x >> 16) | (bits.y & 0xffff0000u),
+                                        (bits.z >> 16) | (bits.w & 0xffff0000u));
+        std::memcpy(bf16 + i, &packed, sizeof(packed));
+    }
+    __shared__ float best_s[2][BC][LOW];
+    __shared__ StateCost warp_best[BC][WARPS];
+    const int64_t stride = static_cast<int64_t>(steps) * LOW;
+    if (part == 0) {
+        #pragma unroll
+        for (int c = 0; c < BC; ++c) {
+            best_s[0][c][li] = li == 0 ? 0.0f : INFINITY;
+            if (col + c < m) {
+                back[(static_cast<int64_t>(loff) + col + c) * stride + li] = 0;
+            }
+        }
+    }
+    const bool use_bf16 = __syncthreads_and(exact);
+    for (int t = 0; t < steps; ++t) {
+        const bool last = t == steps - 1;
+        const int64_t row = static_cast<int64_t>(t) * cols + goff + col;
+        float xv[BC], wv[BC];
+        StateCost winners[BC];
+        // At LOW=1 the four fan entries are contiguous in either table.
+        constexpr int K = LOW == 1 ? 4 : 1;
+        #pragma unroll
+        for (int c = 0; c < BC; ++c) {
+            if (col + c < m) {
+                load_targets<HAS_W>(xv[c], wv[c], x, w, row + c, cols);
+            } else {
+                blank_targets(xv[c], wv[c]);
+            }
+            winners[c] = {INFINITY, static_cast<uint16_t>(part * K * LOW + li)};
+        }
+        for (int f = part * K; f < FAN; f += BF * K) {
+            const int st = f * LOW + li;
+            float v[K];
+            if constexpr (K == 4) {
+                if (use_bf16) {
+                    load_row<K, true>(v, table, bf16, st);
+                } else {
+                    load_row<K, false>(v, table, nullptr, st);
+                }
+            } else {
+                v[0] = use_bf16 ? bf16_u16_to_f32(bf16[st]) : __ldg(table + st);
+            }
+            #pragma unroll
+            for (int k = 0; k < K; ++k) {
+                const uint16_t state = static_cast<uint16_t>(st + k * LOW);
+                #pragma unroll
+                for (int c = 0; c < BC; ++c) {
+                    const float br = branch_cost<HAS_W>(xv[c], wv[c], v[k]);
+                    const float cost = path_cost_exact(best_s[t & 1][c][state >> RATE], br);
+                    // The lane scans ascending states, including when all costs are +inf.
+                    if (cost < winners[c].cost) {
+                        winners[c] = {cost, state};
+                    }
+                }
+            }
+        }
+        constexpr int GROUP = BF < 32 ? BF : 32;
+        #pragma unroll
+        for (int c = 0; c < BC; ++c) {
+            winners[c] = warp_first(winners[c], last ? 32 : GROUP);
+            if ((last || BF > 32) && tid % 32 == 0) {
+                warp_best[c][tid / 32] = winners[c];
+            }
+        }
+        if (last || BF > 32) {
+            __syncthreads();
+        }
+        if (last) {
+            if (tid < BC && col + tid < m) {
+                StateCost best = warp_best[tid][0];
+                for (int i = 1; i < WARPS; ++i) {
+                    best.take(warp_best[tid][i]);
+                }
+                const int lcol = loff + col + tid;
+                final_cost[lcol] = best.cost;
+                int state = best.state;
+                for (int step = t; step >= 0; --step) {
+                    states_out[static_cast<int64_t>(step) * nmax + lcol] = state;
+                    const int low = state >> RATE;
+                    const uint16_t pred = back[static_cast<int64_t>(lcol) * stride
+                                               + static_cast<int64_t>(step) * LOW + low];
+                    state = pred * LOW + low;
+                }
+            }
+            return;
+        }
+        if (part == 0) {
+            #pragma unroll
+            for (int c = 0; c < BC; ++c) {
+                StateCost best = winners[c];
+                for (int i = 1; i < BF / 32; ++i) {
+                    best.take(warp_best[c][tid / 32 + i]);
+                }
+                best_s[(t + 1) & 1][c][li] = best.cost;
+                if (col + c < m) {
+                    back[(static_cast<int64_t>(loff) + col + c) * stride
+                         + static_cast<int64_t>(t + 1) * LOW + li] = best.state >> (kWindowBits - RATE);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <typename S>
 void dispatch_a1_weighted(
     const float* xptr, const float* wptr, const float* tbl, const int32_t* ctl,
@@ -1397,9 +1557,10 @@ Launch checked_launch(
     TORCH_CHECK(ctl.device() == dev && ctl.is_contiguous() && ctl.dtype() == torch::kInt32
                 && !ctl.is_neg() && ctl.numel() >= 3,
                 "ctl must be contiguous non-negated int32[3] on tuples device");
-    TORCH_CHECK(back.device() == dev && back.is_contiguous() && back.dtype() == torch::kUInt8
+    TORCH_CHECK(back.device() == dev && back.is_contiguous() && back.dtype() == (rate > 8 ? torch::kInt16 : torch::kUInt8)
                 && !back.is_neg() && back.dim() == 3,
-                "back must be contiguous non-negated uint8[nmax, steps, row_bytes] on tuples device");
+                "back must be contiguous non-negated ", rate > 8 ? "int16" : "uint8",
+                "[nmax, steps, row_elements] on tuples device");
     TORCH_CHECK(states_out.device() == dev && states_out.is_contiguous() && states_out.dtype() == torch::kInt64
                 && !states_out.is_neg() && states_out.dim() == 2,
                 "states_out must be contiguous non-negated int64[steps, nmax] on tuples device");
@@ -1427,9 +1588,9 @@ Launch checked_launch(
     const bool nibble = (int64_t{1} << rate) <= 16;
     TORCH_CHECK(back.size(1) == steps64 && back.size(2) == (nibble ? low / 2 : low),
                 "back shape mismatch for arity-", arity, " rate ", rate);
-    if (nibble) {
-        TORCH_CHECK(reinterpret_cast<uintptr_t>(back.data_ptr<uint8_t>()) % 2 == 0,
-                    "nibble-packed back buffer must be 2-byte aligned");
+    if (nibble || rate > 8) {
+        TORCH_CHECK(reinterpret_cast<uintptr_t>(back.data_ptr()) % 2 == 0,
+                    "back buffer must be 2-byte aligned");
     }
     TORCH_CHECK(states_out.size(0) == steps64 && states_out.size(1) == nmax64,
                 "states_out shape mismatch");
@@ -1453,7 +1614,7 @@ void viterbi_a1_fused(
     int64_t width,
     int64_t bc
 ) {
-    TORCH_CHECK(rate >= 2 && rate <= 8, "viterbi_a1_fused supports rate in 2..8, got ", rate);
+    TORCH_CHECK(rate >= 2 && rate <= kWindowBits, "viterbi_a1_fused supports rate in 2..14, got ", rate);
     TORCH_CHECK(table.device() == tuples.device() && table.is_contiguous() && table.dtype() == torch::kFloat32
                 && !table.is_neg() && table.numel() == kStates,
                 "table must be contiguous non-negated float32[16384] on tuples device");
@@ -1478,6 +1639,14 @@ void viterbi_a1_fused(
             tuples.data_ptr<float>(), l.wptr, table.data_ptr<float>(), nullptr, nullptr, ctl.data_ptr<int32_t>(),
             back.data_ptr<uint8_t>(), states_out.data_ptr<int64_t>(), final_cost.data_ptr<float>(),
             l.cols, l.steps, l.nmax, l.width, wrows.has_value(), stream);
+    };
+    auto wide = [&]<int R, int B>() {
+        const int blocks = (l.width + B - 1) / B;
+        auto kernel = wrows.has_value() ? viterbi_wide_kernel<R, B, true> : viterbi_wide_kernel<R, B, false>;
+        kernel<<<blocks, kWideThreads, kBf16SmemBytes, stream>>>(
+            tuples.data_ptr<float>(), l.wptr, table.data_ptr<float>(), ctl.data_ptr<int32_t>(),
+            reinterpret_cast<uint16_t*>(back.data_ptr<int16_t>()), states_out.data_ptr<int64_t>(),
+            final_cost.data_ptr<float>(), l.cols, l.steps, l.nmax, l.width);
     };
     // A1Spec<RATE, BC, THREADS, BF16 smem, double buffer, full fan unroll, min CTAs/SM>.
     // Shared memory per CTA = class minima (BUFS * BC * LOW * 4) + 32 KiB when BF16.
@@ -1520,9 +1689,45 @@ void viterbi_a1_fused(
         fan(FanOf<1, 8, 2>{});
     } else if (rate == 8 && bc == 1) {
         fan(FanOf<1, 8, 1>{});
+    } else if (rate == 9 && bc == 4) {
+        wide.operator()<9, 4>();
+    } else if (rate == 9 && bc == 2) {
+        wide.operator()<9, 2>();
+    } else if (rate == 9 && bc == 1) {
+        wide.operator()<9, 1>();
+    } else if (rate == 10 && bc == 4) {
+        wide.operator()<10, 4>();
+    } else if (rate == 10 && bc == 2) {
+        wide.operator()<10, 2>();
+    } else if (rate == 10 && bc == 1) {
+        wide.operator()<10, 1>();
+    } else if (rate == 11 && bc == 4) {
+        wide.operator()<11, 4>();
+    } else if (rate == 11 && bc == 2) {
+        wide.operator()<11, 2>();
+    } else if (rate == 11 && bc == 1) {
+        wide.operator()<11, 1>();
+    } else if (rate == 12 && bc == 4) {
+        wide.operator()<12, 4>();
+    } else if (rate == 12 && bc == 2) {
+        wide.operator()<12, 2>();
+    } else if (rate == 12 && bc == 1) {
+        wide.operator()<12, 1>();
+    } else if (rate == 13 && bc == 4) {
+        wide.operator()<13, 4>();
+    } else if (rate == 13 && bc == 2) {
+        wide.operator()<13, 2>();
+    } else if (rate == 13 && bc == 1) {
+        wide.operator()<13, 1>();
+    } else if (rate == 14 && bc == 4) {
+        wide.operator()<14, 4>();
+    } else if (rate == 14 && bc == 2) {
+        wide.operator()<14, 2>();
+    } else if (rate == 14 && bc == 1) {
+        wide.operator()<14, 1>();
     } else {
         TORCH_CHECK(false, "viterbi_a1_fused rate=", rate, " does not support bc=", bc,
-                    " (rates 2, 3: bc in {1, 2}; rates 4..8: bc in {1, 2, 4})");
+                    " (rates 2, 3: bc in {1, 2}; rates 4..14: bc in {1, 2, 4})");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -7513,20 +7513,19 @@ columns whose scratch fits `WINDOW_CHUNK_BYTES` (4 GiB), and at least one. One
 column's scratch model is `steps * (row_bytes + 8) + 4 * 2^L` bytes: the
 traceback as the path that runs stores it, the int64 state column and one fp32
 cost front (`_viterbi_window_cpu` also holds working fronts and tournament
-buffers, under 2% of the traceback at `lm_head`). `window_cost.traceback_dtype`
-and `window_cost.traceback_row_bytes` own the single Python traceback-width rule
-for allocation and chunk sizing across every path, with
-`window_viterbi._back_row_bytes` enabling nibble packing for the `a1` CUDA
-kernel up to R = 4 (`uint8` up to R = 8, `int32` above) and the native CUDA
-entry validating the packed row width with `TORCH_CHECK`. An explicit `chunk` is
-validated by `window_cost.require_window_chunk` (refusing non-positive or
+buffers, under 2% of the traceback at `lm_head`). The reference and Triton use
+`uint8` through R = 8 and `int32` above it. In the fused plan, `_back_row` supplies the element count
+and dtype for both allocation and chunk sizing. Native CUDA stores two
+predecessors per byte through R = 4, one per byte through R = 8, then one
+per `int16` at R = 9..14. The native binding checks the row shape and dtype.
+An explicit `chunk` is validated by `window_cost.require_window_chunk` (refusing non-positive or
 non-int values with `GrammarError`) and otherwise used as given. States do not
 change at any chunk. A call whose 512 columns fit the budget keeps chunk 512,
 and its `sse` float does not change either: at L = 14 and arity 1 that is up to
 4048 steps at R = 3, 8064 at R = 4 and 16005 at R = 5 on the reference, and 8064
-at R = 3 and 16005 at R = 4 on the a1 kernel. When the budget caps an a1 call at
-R <= 4, the reference and the fused path cut it into different chunks, and their
-`sse` floats can differ in the rounding of the chunk sums; the states are equal.
+at R = 3 and 16005 at R = 4 on the a1 kernel. At R <= 4 or R >= 9, the
+reference and native traceback sizes can give different chunk boundaries.
+The boundaries affect rounding of the SSE sum. Each column keeps its states.
 At `lm_head`, the reference and Triton take 8, 16, 33, 65, 126 and 239 columns
 at arity 1 and R = 3 to 8, and 33, 66, 130, 253 and 476 columns at arity 2 and
 R = 4 to 8; the a1 kernel takes 16, 33 and 33 at R = 3, 4 and 5. Each chunk
@@ -7563,7 +7562,7 @@ VRAM and finite SSE, and `[248320, 256]` at `R = 5` (`default_chunk = 33`) in
 `encode_linear` whole-pass peak memory on a 24 GB board remains unmeasured.
 
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
-shipping `L = 14` window rungs (`R in 2..8` at arity 1 and `R in 3..8` at
+shipping `L = 14` window rungs (`R in 2..14` at arity 1 and `R in 3..8` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
 holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
 which both the CUDA kernel and any reference/Triton fallback derive their
@@ -7617,6 +7616,19 @@ any other `(L, R, arity)` shape or explicit Triton measurement knob
 (`TESSERA_WINDOW_BEST_TILE`, `TESSERA_WINDOW_SCAN_UNROLL`); the CUDA test suite
 inspects `_cuda_ext_status` directly and fails loudly on `build_failed`.
 
+**Dense L = 14 at R = 9..14 (tessera#2651).** In the fused path,
+`viterbi_wide_kernel` assigns 256 threads to one, two, or four columns.
+A group of `256 / LOW` threads finds each class minimum. Each lane adds the
+previous FP32 cost before it compares states, including at `R = 14`, where
+all states share one class. Equal costs select the lowest state index.
+Groups reduce within a warp, then combine warp winners when the group spans
+warps. The final step reduces across the block. Each block stages a 32 KiB
+table if every FP32 entry has an exact BF16 representation and reads the
+original FP32 values otherwise. The indexed E2M1 pair has eight payload bits.
+The public `impl="auto"` default admits rates through 11. Explicit
+`impl="fused"` reaches the full native range when the extension loads.
+Live GB10 execution, bit identity, and timing at R = 9..14 await verification.
+
 **The whole L = 14 ladder in CUDA C++ (2026-12-05, PR 4B, tessera#2472).** Qwen4
 Stage 1 (`wire-shard`) encodes `E2M1_K2` at `R in {4, 5, 6, 8}` and `E4M3_K1` /
 `BF16_K1` at `R in {2, 6, 7, 8}`. Those rates used the Triton `_run_best` kernel.
@@ -7638,7 +7650,7 @@ double-buffered only when `BF = 1` and both buffers fit. A `static_assert` holds
 static shared memory at or below 48 KiB per spec, with no dynamic shared memory.
 Arity 1 at `R = 2` is a new `A1Spec` of the unchanged `viterbi_a1_kernel` (1024
 threads, `K = 4`, FP32 `__ldg`, 32 KiB). `_select_cuda_kind` routes `a1` at
-`R in 2..8` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`), and `_cuda_bc` caps `BC`
+`R in 2..14` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`), and `_cuda_bc` caps `BC`
 at 2 for `R <= 3`. On CPU, `tests/test_window_viterbi_cuda.py` reads the
 `(kind, rate, bc)` arms from `window_viterbi.cu` and requires routing and
 `_cuda_bc` to reach exactly those arms; `tests/test_window_viterbi_fast.py`

@@ -843,7 +843,7 @@ def _triton_override_active() -> bool:
 
 #: The L=14 rates ``window_viterbi.cu`` compiles, per CUDA C++ kernel kind:
 #: arity 1 over a dense FP32 table, arity 2 over an ``IndexedWindowTable``.
-_CUDA_RATES = {"a1": range(2, 9), "a2_u8": range(3, 9)}
+_CUDA_RATES = {"a1": range(2, 15), "a2_u8": range(3, 9)}
 
 
 def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
@@ -956,13 +956,18 @@ def _fan_tile(fan: int, low: int, bl: int, bc: int, warps: int, props,
     return 1, warps
 
 
-def _back_row_bytes(cuda_kind, fan: int, low: int) -> int:
-    """Traceback bytes per step and column: CUDA C++ kernels pack ``fan <= 16`` in nibbles.
+def _back_row(cuda_kind, fan: int, low: int):
+    """Return the number of elements and their dtype for one traceback row."""
+    if cuda_kind is not None:
+        if fan > 256:
+            return low, torch.int16
+        return traceback_row_bytes(fan, low, nibble=fan <= 16), torch.uint8
+    return low, traceback_dtype(fan)
 
-    Delegates non-nibble sizing to ``window_cost.traceback_row_bytes`` so the
-    CUDA, Triton and reference paths share one width rule.
-    """
-    return traceback_row_bytes(fan, low, nibble=(cuda_kind is not None and fan <= 16))
+
+def _back_row_bytes(cuda_kind, fan: int, low: int) -> int:
+    elements, dtype = _back_row(cuda_kind, fan, low)
+    return elements * dtype.itemsize
 
 
 def _layout(device, low: int, cols: int, chunk: int):
@@ -1022,7 +1027,7 @@ class _WindowPlan:
         self.steps = steps = rows // arity
         self.fan = fan = 1 << rate
         self.low = low = size >> rate
-        back_dtype = traceback_dtype(fan)
+        back_width, back_dtype = _back_row(cuda_kind, fan, low)
         self.back_u8 = back_dtype == torch.uint8
 
         nmax, width, descs = _layout(device, low, cols, chunk)
@@ -1031,7 +1036,6 @@ class _WindowPlan:
         if cuda_kind is not None:
             props = torch.cuda.get_device_properties(device)
             buffers = {
-                "back": ((nmax, steps, _back_row_bytes(cuda_kind, fan, low)), torch.uint8),
                 "states_buf": ((steps, nmax), torch.long),
                 "final_cost": ((nmax,), torch.float32),
             }
@@ -1047,7 +1051,6 @@ class _WindowPlan:
 
             buffers = {
                 "front_all": ((nmax, size), torch.float32),
-                "back": ((nmax, steps, low), back_dtype),
                 "cur": ((width, low), torch.float32),
                 "nxt": ((width, low), torch.float32),
             }
@@ -1063,6 +1066,7 @@ class _WindowPlan:
             self.bgrid = (triton.cdiv(width, self.bbc),)
 
         self.batches = len(descs)
+        buffers["back"] = ((nmax, steps, back_width), back_dtype)
         buffers["ctl"] = ((3,), torch.int32)
         self.tuples = self.wrows = self.table = self.wcodes = self.gvecs = None
         if owns_input:
