@@ -204,3 +204,37 @@ def test_a_platform_without_sched_getaffinity_sizes_the_pool_by_cpu_count(monkey
     results = list(_pipeline(lambda item: item, finish, [1, 2, 3]))
     assert [(item, val) for item, (val, _) in results] == [(1, 2), (2, 3), (3, 4)]
     assert all(ident != me for _, (_, ident) in results)
+
+
+def test_batch_stages_wire_fields_once_and_reports_the_first_bad_unit(monkeypatch):
+    """Use CPU storage to count copy submissions and exercise the real packer."""
+    weights = [torch.randn(7, 32, generator=torch.Generator().manual_seed(i)) for i in range(8)]
+    opts = dict(stamp=lambda: None, grid=E4M3_GRID, q256=768, window_bits=6, scale_refit=0)
+    exports = encode_linears_planes(weights, **opts)
+    units = [unit for _, unit, _ in exports]
+    forests = exports[0][2]
+    copies = []
+    original = torch.Tensor.to
+
+    def record(t, *args, **kwargs):
+        if kwargs.get("non_blocking") and str(args[0]) == "cpu":
+            copies.append(tuple(t.shape))
+        return original(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", record)
+    units[2].completion_bits[0, 1] = 1
+    units[5].completion_bits[1, 2] = 1
+    for count in (1, 8):
+        copies.clear()
+        staged = linear_encoding._stage_framing_planes(units[:count])
+        # Window alphabet, CHANNEL words, and zero-width completion status.
+        assert copies == [(count, 64), (count, 7), (count,)]
+        for i, unit in enumerate(staged):
+            def frame():
+                return linear_encoding.prepare_unit(
+                    unit, "unit", forests, 768, linear_encoding.DEFAULT_CODE, stamp=lambda: None)()
+            if i == 2:
+                with pytest.raises(GrammarError, match="completion"):
+                    frame()
+                break
+            assert frame()[2] == exports[i][0].blob

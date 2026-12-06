@@ -816,11 +816,9 @@ def _grid_and_forests(forest):
 
 
 def _decode_window(unit: "EncodedUnit", grid: PayloadGrid, code_dtype) -> torch.Tensor:
-    device = unit.body_bits.device
-    rows, cols = unit.body_bits.shape
     if unit.window_codes is None:
         raise GrammarError("a window body needs the unit's table")
-    table = unit.window_codes.to(device).long()
+    table = unit.window_codes.to(unit.body_bits.device).long()
     if table.numel() != 1 << unit.window_bits:
         raise GrammarError(
             f"the window table holds {table.numel()} entries, window_bits "
@@ -831,6 +829,12 @@ def _decode_window(unit: "EncodedUnit", grid: PayloadGrid, code_dtype) -> torch.
             f"the window table names code {int(table.max())} outside the "
             f"{grid.size}-code {grid.name} grid"
         )
+    return _replay_window_codes(unit, table, code_dtype)
+
+
+def _replay_window_codes(unit, table, code_dtype):
+    device = unit.body_bits.device
+    rows, cols = unit.body_bits.shape
     groups = _rate_columns(tuple(unit.rates), device)
     start = getattr(unit, "initial_state", None)
     if len(groups) == 1 and groups[0][1] == slice(None):
@@ -998,13 +1002,17 @@ def unit_scale_field(unit: "EncodedUnit", rows: int, cols: int) -> torch.Tensor:
         # One E8M0 per block of ``group`` consecutive columns of one row, laid
         # along the row: block ``b`` covers flat positions ``[32 b, 32 b + 32)``.
         blocks = mx_scales_from_plane(unit.scale_base)
-        if blocks.numel() * unit.group != rows * cols:
-            raise GrammarError(
-                f"an MX plane holds one word per {unit.group} weights: "
-                f"{blocks.numel()} words for a {rows}x{cols} unit"
-            )
-        return torch.repeat_interleave(blocks, unit.group).reshape(rows, cols)
+        return _expand_mx_blocks(unit, blocks, rows, cols)
     return torch.repeat_interleave(unit_half_scales(unit), unit.half).reshape(rows, cols)
+
+
+def _expand_mx_blocks(unit, blocks, rows, cols):
+    if blocks.numel() * unit.group != rows * cols:
+        raise GrammarError(
+            f"an MX plane holds one word per {unit.group} weights: "
+            f"{blocks.numel()} words for a {rows}x{cols} unit"
+        )
+    return torch.repeat_interleave(blocks, unit.group).reshape(rows, cols)
 
 
 def require_untransformed(unit: "EncodedUnit", consumer: str) -> None:
@@ -1347,11 +1355,36 @@ def reconstruct_unit(
     without.  The argument survives only so a test can pass a *different* scale
     and watch the reconstruction move.
     """
-    from .decode import decode_codes as _decode
+    grid, _ = _grid_and_forests(forest)
+    return _weights_from_codes(unit, grid, decode_codes_mixed(unit, forest, code, completion), scale)
+
+
+def _reconstruct_framed_unit(unit, forest, code):
+    """Reconstruct after the writer or metadata reader checked the actual plane words."""
+    from .wire import _mx_scales_from_words, _scales_from_lut_indices
+
+    grid, _ = _grid_and_forests(forest)
+    if unit.body is BodyKind.WINDOW and not unit.release_index.numel():
+        table = unit.window_codes.to(unit.body_bits.device)
+        codes = _replay_window_codes(unit, table, torch.uint8 if grid.size <= 256 else torch.int32)
+    else:
+        codes = decode_codes_mixed(unit, forest, code)
+    scale = None
+    steps, cols = unit.body_bits.shape
+    rows = steps * grid.arity
+    if unit.scale_plane is ScalePlaneKind.MX:
+        scale = _expand_mx_blocks(unit, _mx_scales_from_words(unit.scale_base), rows, cols)
+    elif unit.scale_plane is ScalePlaneKind.LUT:
+        # The reader checked indices for short tables. Every packed nibble
+        # addresses a full table. Both checks precede verification.
+        halves = _scales_from_lut_indices(unit.scale_refine.long(), unit.scale_lut, unit.scale_global)
+        scale = torch.repeat_interleave(halves, unit.half).reshape(rows, cols)
+    return _weights_from_codes(unit, grid, codes, scale)
+
+
+def _weights_from_codes(unit, grid, codes, scale):
     from .diagonals import undo_diagonals, undo_rotation
 
-    codes = decode_codes_mixed(unit, forest, code, completion)
-    grid, _forests = _grid_and_forests(forest)
     # ``body_bits`` is one row per CODE; the scale planes are per position.
     steps, cols = unit.body_bits.shape
     rows = steps * grid.arity

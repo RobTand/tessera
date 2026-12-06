@@ -392,6 +392,23 @@ def pack_body(
     return packed.cpu().numpy().tobytes()
 
 
+def pack_bodies(bodies, rates: tuple[int, ...], span: int = 1) -> list[bytes]:
+    """Pack a batch in column order. Each unit has its own trailing zero bits."""
+    if not bodies:
+        return []
+    rows, cols = bodies[0].shape
+    if any(body.shape != (rows, cols) for body in bodies) or len(rates) != cols:
+        raise GrammarError("batched BODY planes must share one shape and rate schedule")
+    count = len(bodies)
+    packed = pack_body(torch.cat(bodies, dim=1), rates * count, span)
+    bits = _body_bits_total(rates, rows, span)
+    if bits % 8 == 0:
+        size = bits // 8
+        return [packed[i * size:(i + 1) * size] for i in range(count)]
+    stream = np.unpackbits(np.frombuffer(packed, dtype=np.uint8), count=bits * count, bitorder="big")
+    return [row.tobytes() for row in np.packbits(stream.reshape(count, bits), axis=1, bitorder="big")]
+
+
 def _bit_cube(plane: torch.Tensor, width: int) -> torch.Tensor:
     """``plane``'s values as ``width`` bits each, most significant first, one
     byte per bit: shape ``(*plane.shape, width)``."""
@@ -717,6 +734,10 @@ def mx_scales_from_plane(scale_base: torch.Tensor) -> torch.Tensor:
     whole number of blocks (``grammar.require_scale_groups``).
     """
     require_legal_scale_base(scale_base, "MX SCALE_BASE plane")
+    return _mx_scales_from_words(scale_base)
+
+
+def _mx_scales_from_words(scale_base):
     exponent = scale_base.to(torch.int32)
     bits = torch.where(exponent == 0, torch.full_like(exponent, 1 << 22), exponent << 23)
     return bits.view(torch.float32)
@@ -792,6 +813,10 @@ def scales_from_lut(
             f"a scale index {int(index.max())} addresses past the "
             f"{table.numel()}-entry LUT"
         )
+    return _scales_from_lut_indices(index, table, global_scale)
+
+
+def _scales_from_lut_indices(index, table, global_scale):
     # The table is the manifest's 16 bytes and lives wherever the caller keeps
     # the manifest; the index is a plane and lives wherever the unit was
     # parsed.  Indexing needs both on one device, so the table follows the

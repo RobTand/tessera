@@ -30,7 +30,8 @@ exactly what the decoder reconstructs.
 from __future__ import annotations
 
 import math
-from functools import lru_cache
+from functools import lru_cache, partial
+from typing import NamedTuple
 
 import torch
 
@@ -187,10 +188,36 @@ def channel_global(scale: torch.Tensor) -> float:
     and is refused at ``2**-60``; BF16 (sigma 1) writes at ``2**-63`` and is
     refused at ``2**-64`` -- a dead tensor either way.
     """
-    positive = scale[torch.isfinite(scale) & (scale > 0)]
-    if positive.numel() == 0:
-        return 1.0
-    return float(2.0 ** math.floor(math.log2(float(positive.median()))))
+    return _channel_globals(scale.reshape(1, -1))[0]
+
+
+def _channel_globals(scales):
+    # Sorting puts invalid rows last. Integer ranks select the same lower
+    # median as positive.median(), without a variable-length boolean index.
+    if not scales.shape[1]:
+        return [1.0] * scales.shape[0]
+    if not scales.is_floating_point():
+        scales = scales.double()
+    positive = scales.isfinite() & (scales > 0)
+    ordered = scales.masked_fill(~positive, float("inf")).sort(dim=1).values
+    rank = (positive.sum(dim=1, keepdim=True) - 1).clamp_min(0) // 2
+    medians = ordered.gather(1, rank).flatten().tolist()
+    return [2.0 ** math.floor(math.log2(m)) if math.isfinite(m) else 1.0 for m in medians]
+
+
+class _ChannelInit(NamedTuple):
+    work: torch.Tensor
+    sigma: float
+    reach: float | None
+
+
+class _ChannelRefit(NamedTuple):
+    work: torch.Tensor
+    units: torch.Tensor
+    stored: torch.Tensor
+    global_scale: float
+    metric: torch.Tensor | None
+    floor: torch.Tensor | None
 
 
 def land_channel_scale(
@@ -274,11 +301,19 @@ def initial_channel_scale(
 
     Returns ``(stored fp16 [rows], effective fp32 [rows], global)``.
     """
+    targets = _initial_targets(work, sigma, reach)
+    global_scale = channel_global(targets[0])
+    stored, effective = _land_initial(*targets, global_scale, _bump_below_floor)
+    return stored, effective, global_scale
+
+
+def _initial_targets(work, sigma, reach):
     if not sigma > 0:
         raise GrammarError(f"the channel source sigma must be positive, got {sigma}")
     w = work.float()
     rms = w.pow(2).mean(dim=1).sqrt()
     row_sigma = torch.full_like(rms, float(sigma))
+    floor = over = None
     if reach is not None:
         if not reach > 0:
             raise GrammarError(f"the body's reach must be positive grid units, got {reach}")
@@ -288,17 +323,14 @@ def initial_channel_scale(
         over = amax * float(sigma) > float(reach) * rms
         row_sigma = torch.where(over, float(reach) * rms / amax.clamp_min(1e-30), row_sigma)
         floor = amax / float(reach)
-    scale = rms / row_sigma
-    global_scale = channel_global(scale)
+    return rms / row_sigma, floor, over
+
+
+def _land_initial(scale, floor, where, global_scale, bump):
     stored, effective = land_channel_scale(scale, global_scale)
-    if reach is not None:
-        # A lower bound must not be rounded below itself.  Restrict the bump to
-        # rows the reach raise touched; all other rows retain their ordinary
-        # RMS landing byte for byte (#87; the wider boundary is #115).
-        stored, effective = _bump_below_floor(
-            stored, effective, floor, global_scale, where=over,
-        )
-    return stored, effective, global_scale
+    if floor is None:
+        return stored, effective
+    return bump(stored, effective, floor, global_scale, where=where)
 
 
 def _bump_below_floor(
@@ -307,6 +339,7 @@ def _bump_below_floor(
     floor: torch.Tensor,
     global_scale: float,
     where: "torch.Tensor | None" = None,
+    *, failures: list | None = None,
 ) -> "tuple[torch.Tensor, torch.Tensor]":
     """Step landed words below ``floor`` to the next fp16 word upward.
 
@@ -328,13 +361,17 @@ def _bump_below_floor(
     short = effective < floor
     if where is not None:
         short = short & where
-    if not bool(short.any()):
-        return stored, effective
     bits = stored.contiguous().view(torch.int16)
     bumped = (bits + 1).view(torch.float16)
     stored = torch.where(short, bumped, stored)
     effective = stored.float() * global_scale
     over = short & ~torch.isfinite(effective)
+    failed = (over | (short & (effective < floor))).any()
+    if failures is not None:
+        failures.append(failed)
+        return stored, effective
+    if not bool(failed):
+        return stored, effective
     if bool(over.any()):
         raise GrammarError(
             f"{int(over.sum())} of {effective.numel()} row scale floors are above "
@@ -342,12 +379,10 @@ def _bump_below_floor(
             f"{float(floor.float()[short].max())} and the largest word is "
             f"{_FP16_MAX * global_scale}"
         )
-    if bool((short & (effective < floor)).any()):
-        raise GrammarError(
-            "landing a row scale upward left it below its floor; one ulp above "
-            "a round-to-nearest cast should always clear it"
-        )
-    return stored, effective
+    raise GrammarError(
+        "landing a row scale upward left it below its floor; one ulp above "
+        "a round-to-nearest cast should always clear it"
+    )
 
 
 def land_at_least(
@@ -360,8 +395,7 @@ def land_at_least(
     one ulp clips the very weight it was raised for, so this casts and then
     delegates the exact next-word step to :func:`_bump_below_floor`.
     """
-    stored, effective = land_channel_scale(floor, global_scale)
-    return _bump_below_floor(stored, effective, floor, global_scale)
+    return _land_initial(floor, floor, None, global_scale, _bump_below_floor)
 
 
 def refit_channel_scale(
@@ -416,6 +450,11 @@ def refit_channel_scale(
     bound is applied after the guard, so a row is never left both clipping and
     "improved".
     """
+    A, B = _refit_quadratic(work, units, metric)
+    return _land_refit(A, B, stored, floor, global_scale, _bump_below_floor)
+
+
+def _refit_quadratic(work, units, metric):
     W = work.float()
     U = units.float()
     if metric is None:
@@ -432,6 +471,10 @@ def refit_channel_scale(
             UH = U @ H
             A = (UH * U).sum(dim=1)
             B = (UH * W).sum(dim=1)
+    return A, B
+
+
+def _land_refit(A, B, stored, floor, global_scale, bump):
     old_eff = stored.float() * global_scale
     valid = (A > 0) & (B > 0)
     candidate = torch.where(valid, B / A.clamp_min(1e-30), old_eff)
@@ -443,10 +486,44 @@ def refit_channel_scale(
     keep_new = valid & (delta < 0)
     stored_out = torch.where(keep_new, new_stored, stored)
     if floor is not None:
-        floor_stored, floor_eff = land_at_least(floor.float(), global_scale)
+        floor = floor.float()
+        floor_stored, floor_eff = _land_initial(floor, floor, None, global_scale, bump)
         below = stored_out.float() * global_scale < floor_eff
         stored_out = torch.where(below, floor_stored, stored_out)
     return stored_out, stored_out.float() * global_scale
+
+
+def _land_batch(inputs, globals_, land):
+    # A Python scalar divisor and a tensor divisor can take different CUDA
+    # division kernels. Group equal globals to retain the single-unit op.
+    groups = {}
+    for i, g in enumerate(globals_):
+        groups.setdefault(g, []).append(i)
+    failures = []
+    bump = partial(_bump_below_floor, failures=failures)
+    results = [None] * len(inputs)
+    for g, indices in groups.items():
+        fields = zip(*(inputs[i] for i in indices))
+        args = [None if col[0] is None else torch.stack(col) for col in fields]
+        stored, effective = land(*args, g, bump)
+        for i, result in zip(indices, zip(stored.unbind(), effective.unbind())):
+            results[i] = result
+    if failures and bool(torch.stack(failures).any()):
+        # Recreate the first refusal with its own row count, floor and global.
+        for args, g in zip(inputs, globals_):
+            land(*args, g, _bump_below_floor)
+    return results
+
+
+def _run_channel_inits(reqs):
+    inputs = [_initial_targets(*r) for r in reqs]
+    globals_ = _channel_globals(torch.stack([scale for scale, _, _ in inputs]))
+    return [(*pair, g) for pair, g in zip(_land_batch(inputs, globals_, _land_initial), globals_)]
+
+
+def _run_channel_refits(reqs):
+    inputs = [(*_refit_quadratic(r.work, r.units, r.metric), r.stored, r.floor) for r in reqs]
+    return _land_batch(inputs, [r.global_scale for r in reqs], _land_refit)
 
 
 def channel_scale_field(

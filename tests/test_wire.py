@@ -952,3 +952,26 @@ def test_the_body_packer_refuses_a_word_its_column_cannot_hold():
         pack_body(torch.ones(6, 1, dtype=torch.long), (0,))
     with pytest.raises(GrammarError, match="negative"):
         pack_body(body, (4, -1, 4, 4))
+
+
+@pytest.mark.parametrize("rows,rates,span", [
+    (7, (3, 2, 0), 1), (8, (4, 4), 1), (6, (2, 3, 1), 2), (5, (0, 0), 1),
+])
+def test_batch_body_pack_preserves_each_units_padding(monkeypatch, rows, rates, span):
+    from tessera import wire
+
+    gen = torch.Generator().manual_seed(3)
+    widths = torch.tensor([wire.field_widths(r, span) for r in rates]).T.repeat(rows // span, 1)
+    bodies = [(torch.randint(256, widths.shape, generator=gen) % (1 << widths)).T.contiguous().T
+              for _ in range(8)]
+    separate = [wire.pack_body(b, rates, span) for b in bodies]
+    calls = []
+    pack = wire.pack_body
+
+    def tracked(values, schedule, span):
+        calls.append(values.shape)
+        return pack(values, schedule, span)
+
+    monkeypatch.setattr(wire, "pack_body", tracked)
+    assert wire.pack_bodies(bodies, rates, span) == separate
+    assert calls == [(rows, 8 * len(rates))]
