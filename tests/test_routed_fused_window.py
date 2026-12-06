@@ -20,6 +20,7 @@ as a Flux GPU job inside the pinned serving image (Flux GPU path rendered, not q
 import dataclasses
 import functools
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -945,10 +946,11 @@ def test_the_superblock_width_is_a_host_choice_of_the_launch(monkeypatch):
     """``superblock_rows`` reads host integers and the environment only (so a
     captured forward records the width with its shapes).  128 routes exist on
     the E4M3 family's one-table launch in both libraries and on its gate/up
-    launch on the E4M3 instruction; ``auto`` takes them from
-    ``WIDE_MIN_ROWS`` routed tokens on the E4M3 instruction and from
-    ``WIDE_UNMEASURED`` elsewhere (dense rows, the f16 instruction), ``1``
-    always, ``0`` never.  The wide A region is one
+    launch on the E4M3 instruction; ``auto`` takes them on the E4M3
+    instruction only, from ``WIDE_MIN_ROWS`` routed tokens and wherever they
+    cut a dense launch's superblocks (rows of ``x`` past ``BM``, or past
+    ``BM_T2`` with two terms; tessera#2586), ``1`` always, ``0`` never.  The
+    wide A region is one
     more A tile per stage (8 KB on 16-bit tiles, 4 KB on 8-bit ones), which
     every launch that has the width holds at every slot it decodes; the
     published formula and the lanes' rates do not move."""
@@ -959,18 +961,22 @@ def test_the_superblock_width_is_a_host_choice_of_the_launch(monkeypatch):
             has = mode in modes
             assert rf.has_width(library, mode, rf.BM) and rf.has_width(library, mode, rf.BM_WIDE) == has
             assert not rf.has_width(library, mode, 96)
-            floor = rf.WIDE_MIN_ROWS if rf.library_mma8(library) else rf.WIDE_UNMEASURED
-            assert rf.superblock_rows(library, mode, floor) == (rf.BM_WIDE if has else rf.BM)
-            assert rf.superblock_rows(library, mode, floor - 1) == rf.BM
-            assert rf.superblock_rows(library, mode, rf.WIDE_UNMEASURED - 1, dense=True) == rf.BM
-            assert rf.superblock_rows(library, mode, rf.WIDE_UNMEASURED, dense=True) \
-                == (rf.BM_WIDE if has else rf.BM)
+            take = has and library == "e4m3mma"                # auto widens on the E4M3 instruction only
+            assert rf.superblock_rows(library, mode, rf.WIDE_MIN_ROWS) == (rf.BM_WIDE if take else rf.BM)
+            assert rf.superblock_rows(library, mode, rf.WIDE_MIN_ROWS - 1) == rf.BM
+    for terms, logical in (({}, rf.BM), ({"two_term": True}, rf.BM_T2)):
+        for library, modes in wide_modes.items():
+            take = library == "e4m3mma"
+            for m in range(3 * rf.BM):
+                assert rf.superblock_rows(library, 2, m, dense=True, **terms) \
+                    == (rf.BM_WIDE if take and m > logical else rf.BM), (library, terms, m)
     monkeypatch.setenv(rf.ENV_WIDE, "1")
     for library, modes in wide_modes.items():
         assert [rf.superblock_rows(library, mode, 1) for mode in (0, 1, 2)] \
             == [rf.BM_WIDE if mode in modes else rf.BM for mode in (0, 1, 2)], library
     monkeypatch.setenv(rf.ENV_WIDE, "0")
-    assert rf.superblock_rows("e4m3mma", 0, rf.WIDE_UNMEASURED) == rf.BM
+    assert rf.superblock_rows("e4m3mma", 0, rf.WIDE_MIN_ROWS) == rf.BM
+    assert rf.superblock_rows("e4m3mma", 2, rf.WIDE_MIN_ROWS, dense=True) == rf.BM
     monkeypatch.setenv(rf.ENV_WIDE, "yes")
     with pytest.raises(GrammarError, match=rf.ENV_WIDE):
         rf.superblock_rows("e4m3", 2, 1)
@@ -990,6 +996,38 @@ def test_the_superblock_width_is_a_host_choice_of_the_launch(monkeypatch):
     assert rf.smem_bytes(0, 4) + 8192 > rf.SM121_MAX_DYNAMIC_SMEM
     assert rf.smem_bytes(2, 16) == 70_928
     assert rf.ROUTED_LANE_RATES == rf.RATES
+
+
+def test_the_dense_launch_asks_the_width_with_its_term_rows(monkeypatch):
+    """The module launch gives ``superblock_rows`` its term layout
+    (tessera#2586): unsplit on the E4M3 instruction it widens past ``BM_T2``
+    rows of ``x`` with two terms and past ``BM`` with one, and a split keeps
+    ``BM``.  The library records the launch, so this runs without a device."""
+    seen = []
+
+    class Recorder:
+        def dense_forward_roles(self, _fp8, *planes):
+            seen.append((planes[12], planes[16]))              # (k_split, bm)
+
+        def dense_forward_roles_t2(self, *args):
+            self.dense_forward_roles(True, *args[:-2])         # the last two: executed, zero_counter
+
+    monkeypatch.delenv(rf.ENV_WIDE, raising=False)
+    monkeypatch.setattr(rf, "_ext", lambda _library: Recorder())
+    monkeypatch.setattr(rf, "_sm_count", lambda _index: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    role = types.SimpleNamespace(fp8=True, library="e4m3mma", rows=rf.BN, cols=rf.BK, tile_words=0, slot_words=0,
+                                 words=None, table16=None, init=None, has_init=None, wscale=None, runs=None,
+                                 bdesc=None)
+    for two_term, logical in ((True, rf.BM_T2), (False, rf.BM)):
+        for split, m, want in ((1, logical, rf.BM), (1, logical + 1, rf.BM_WIDE), (2, logical + 1, rf.BM)):
+            monkeypatch.setattr(rf, "dense_k_split", lambda *_a, _s=split, **_k: _s)
+            x = torch.zeros((2, m, role.cols) if two_term else (m, role.cols))
+            scale = torch.ones((2, m) if two_term else (m,))
+            seen.clear()
+            launch = rf.dense_forward_roles_t2 if two_term else rf.dense_forward_roles
+            launch([role], x, scale, torch.empty(m, role.rows))
+            assert seen == [(split, want)], (two_term, split, m)
 
 
 def _skewed(ids):
