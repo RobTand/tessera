@@ -33,19 +33,19 @@ from .window_layout import TILE_ROWS
 ALIGN = 16
 FP32_TINY = float(np.finfo(np.float32).tiny)
 FP16_MAX = float(np.finfo(np.float16).max)
-#: the GEMV serves M while ``ceil(M / MT_MAX)`` passes beat one P2 pass (M <= 4); P2 decodes once per M
-#: tile and P1 once in all, crossing at M = 192 (the PR 2 prototype's M5 Pro receipt, 8192 x 2048)
+#: dense dispatch thresholds (8192 x 2048 AC receipt in docs/measurements/2026-12-06-metal-m5pro-kernels.md):
+#: the GEMV serves M <= MT_MAX (and K off the NAX grain), P2 serves 4 < M < 64, and P1 serves M >= 64
+#: where P1 beats P2 by 3.6-4.3x in all three families; the M = 5..64 sweep is tracked in #2647
 LANE_ACC, MT_MAX, RB_MAX = 64, 4, 32
-GEMV_M_MAX, P1_M_MIN = MT_MAX, 192
-#: Sprint 1's measured crossover (every expert given M_e pairs, 3 families x 2 shapes): the routed
-#: decode path wins at M_e <= 2, grouped NAX from M_e = 3; tm 16 up to M_e 16, tm 32 above
+GEMV_M_MAX, P1_M_MIN = MT_MAX, 64
+#: routed crossover (uncommitted Sprint 1 measurement, 3 families x 2 shapes; crossover sweep in #2647):
+#: the routed decode path serves M_e <= 2, grouped NAX from M_e = 3; tm 16 up to M_e 16, tm 32 above
 ME_STAR, NAX_TM_SMALL_MAX = 3, 16
-#: weight rows a lane holds in the routed gate/up GEMV (two accumulator sets).  M5 Pro T = 1 A/B on the
-#: Qwen4 (E 256, H 2048, I 512) and LFM2.5 (E 32, I 1792) shapes: BF16 at 32 rows (Qwen4 109-115 us against
-#: 123 at 16; LFM2.5 168-171 against 201); E4M3 and E2M1 at 16 (Qwen4 114 / 121 us against 141 / 170 at 32)
+#: weight rows a lane holds in the routed gate/up GEMV (two accumulator sets).  Chosen from uncommitted
+#: dev A/B probes on Qwen4 (E 256, I 512) and LFM2.5 (E 32, I 1792); LFM2.5 E4M3/E2M1 A/B tracked in #2649
 GATE_UP_ROWS = {mk.FAM_BF16: 32, mk.FAM_E4M3: 16, mk.FAM_E2M1: 16}
-#: P1 chunk bytes by B element size (prototype ``ab_prefill``: one bfloat chunk per 8192 x 2048 unit,
-#: 4 MiB of fp8 bytes)
+#: P1 chunk bytes by B element size (uncommitted prototype ``ab_prefill``: one bfloat chunk per
+#: 8192 x 2048 unit, 4 MiB of fp8 bytes)
 CHUNK_BYTES = {1: 4 << 20, 2: 64 << 20}
 
 
@@ -182,8 +182,6 @@ def _scale_arrays(experts: "tuple[MetalPlanes, ...]", table_max: float) -> dict:
     s16g = (s16r * gsc[:, None]).astype(np.float32)
     # the smallest non-zero E2M1 value is 0.5, so a block scale of 2 * tiny keeps every weight normal
     _refuse_subnormal("E2M1 block scale fl32(e4m3 * global_scale)", s16g, 2 * FP32_TINY)
-    if not np.isfinite(s16g[np.isfinite(s16g)] * np.float32(1 << 14)).all():
-        raise GrammarError("E2M1 block scale fl32(e4m3 * global_scale) * 2^14 (the kernels' staged scale) is not finite")
     return dict(splane=_upload("scale_plane", np.concatenate([p.scale_plane for p in experts]
                                                              + [np.zeros(TILE_ROWS, np.uint8)]), np.uint8),
                 splane_n=first.scale_plane.size, half=int(first.half), s16g=_upload("s16g", s16g, np.float32),
@@ -333,9 +331,8 @@ def metal_gather_rows(arrs: MetalArrays, ids, out_dtype=mx.float32) -> mx.array:
 def gemv_cfg(arity: int, m: int) -> mk.DecodeCfg:
     """The activation tile grows to MT_MAX rows; a lane holds LANE_ACC accumulators and at most RB_MAX weight rows.
 
-    M5 Pro A/B (8192 x 2048, every family): 64 accumulators win at M = 2 and 4 (BF16 70 vs 86 us at M = 2),
-    and 32 weight rows win for E2M1 at M = 1 (70 vs 90 us); s 1, g 4 wins at the widest tile (BF16 M = 4:
-    103 vs 114 us), s 2, g 2 is level below it.
+    Chosen from uncommitted dev A/B probes on M5 Pro (8192 x 2048): 64 accumulators at M = 2 and 4,
+    32 weight rows for E2M1 at M = 1, and s 1, g 4 at the widest tile (s 2, g 2 below it).
     """
     mt = min(_pow2(m), MT_MAX)
     s, g = (1, 4) if mt == MT_MAX else (2, 2)
@@ -475,7 +472,7 @@ def routed_plan(ra: MetalRoutedArrays, t: int, k: int) -> RoutedPlan:
     m_e = 1 if t == 1 else -(-t * k // ra.n_experts)
     if m_e >= ME_STAR and not (ra.gate.cols % mk.KT or ra.down.cols % mk.KT):
         return RoutedPlan("nax", tm=16 if m_e <= NAX_TM_SMALL_MAX else 32)
-    mt, ar = _pow2(m_e), ra.gate.arity
+    mt, ar = min(_pow2(m_e), MT_MAX), ra.gate.arity
     return RoutedPlan("decode", gate_up=mk.DecodeCfg(max(4, GATE_UP_ROWS[ra.gate.fam] // (ar * mt)), mt, s=4, g=2),
                       down=mk.DecodeCfg(max(4, RB_MAX // (ra.down.arity * mt)), mt, s=1, g=4))
 
