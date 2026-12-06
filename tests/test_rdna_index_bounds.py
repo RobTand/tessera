@@ -278,3 +278,33 @@ def test_routed_ops_refuse_plane_lists_of_other_lengths(op, extra):
     with pytest.raises(ValueError, match="planes in w13_planes"):
         fn(torch.empty(0, HIDDEN, dtype=torch.bfloat16), torch.empty(0, 2, dtype=torch.int32), torch.empty(0, 2),
            None, w13, w2, ROWS, HIDDEN, BITS, BITS, *((1., 1.) if family == "W4A4" else ()), False, inf)
+
+
+def _reload(owner):
+    import io
+
+    buffer = io.BytesIO()
+    torch.save(owner, buffer)
+    buffer.seek(0)
+    return torch.load(buffer, weights_only=False)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_reloaded_owners_check_their_planes_once_at_load(family, monkeypatch):
+    dense, moe = _reload(_dense_owner(family, _planes(family))), _reload(_moe_owner(family))
+    _no_host_reads(monkeypatch)
+    for _ in range(2):
+        _apply(family, dense, monkeypatch)
+        assert _routed(moe, *moe._planes()).shape == (0, HIDDEN)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_reload_refuses_tampered_index_planes(family):
+    dense, moe = _dense_owner(family, _planes(family)), _moe_owner(family)
+    owner = "_PreparedRdnaA4DenseModule__stacks" if family == "W4A4" else "_PreparedRdnaWindowDenseModule__stacks"
+    stack = getattr(dense, owner)[0]
+    (stack if family == "W4A4" else stack.wire).kperm.data[0, 1] = 0  # a pickle carrying a bad plane
+    list(moe._planes())[0][KPERM].data[0, 1] = 0
+    for tampered in (dense, moe):
+        with pytest.raises(GrammarError, match="kperm"):
+            _reload(tampered)

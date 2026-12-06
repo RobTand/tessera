@@ -1136,6 +1136,7 @@ The host reads caller planes on every call, because a write through `tensor.data
 `PreparedRdnaWindowDenseModule`, `ResidentRdnaWindowMoE`, `PreparedRdnaA4DenseModule` and `ResidentRdnaA4MoE` copy their index planes at construction and check the copies once with `own=True` ([issue 2593](https://github.com/RobTand/tessera/issues/2593)).
 The check then trusts those tensors at that geometry, so an owner's forwards and HIP graph captures read nothing on the host.
 During a graph capture the check refuses, by name, planes that no owner checked, because the host read cannot run then.
+Unpickling an owner (`torch.load`, `copy.copy`) copies and checks its index planes again, as construction does, so a reloaded owner reads nothing on its forwards and refuses tampered planes at load.
 The dense custom ops refuse per-role lists whose lengths differ from `role_rows`, and the routed custom ops refuse plane lists of the wrong length, in eager and fake mode, before any role is built.
 An owner hands out none of its checked copies, so a caller cannot pass them to an op in place of its own planes or change them.
 `named_tensors()` declares each index plane as an empty view of its storage, which storage accounting charges in full, and the MoE owners' `w13` and `w2` return stacks with copies of the index planes.

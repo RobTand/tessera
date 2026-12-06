@@ -498,6 +498,12 @@ class PreparedRdnaWindowDenseModule:
             for name, tensor in stack.named_tensors():
                 yield f"roles.{index}.{name}", declare_plane(name, tensor)
 
+    def __setstate__(self, state):
+        """Unpickled index planes are new tensors: copy and check them once, as construction does."""
+        for name, value in state[1].items():
+            object.__setattr__(self, name, value)
+        self.__stacks = tuple(_own(s, self.__family) for s in self.__stacks)
+
     def packed_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())
 
@@ -593,6 +599,11 @@ class ResidentRdnaWindowMoE(ResidentRdnaMoE):
         for prefix, stack in (("w13", self._w13), ("w2", self._w2)):
             for name, tensor in stack.named_tensors():
                 yield f"{prefix}.{name}", declare_plane(name, tensor)
+
+    def __setstate__(self, state):
+        """Unpickled index planes are new tensors: copy and check them once, as construction does."""
+        self.__dict__.update(state)
+        self._w13, self._w2 = _own(self._w13, self.family), _own(self._w2, self.family)
 
     def resident_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())
