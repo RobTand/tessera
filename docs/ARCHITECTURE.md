@@ -5439,8 +5439,75 @@ The claim here is a count of reads and factorizations; wall time, peak memory
 and GPU execution are not measured here (while a disk-backed encode runs, the
 held slot plus returned clones retain up to `4 * 4 * n^2` bytes with a
 `"hessian"` objective versus `2 * 4 * n^2` on base). The cached-input identity
-path (`cached_unit.encoding_input_identity`) still reads
-`activation.hessians[name]` once per format (tessera#2576).
+path holds its own verified unit; see the next paragraph.
+
+The cached-input identity holds one verified unit (2026-12-05, tessera#2576).
+PrismaQuant's `wire-shard` loop asks `export_serving.cached_input_identity` for
+one unit at each of its 12 to 16 formats. Before this change, each call read the
+unit's canonical `.pt` (file SHA-256, `torch.load`, clone, `tensor_identity`)
+and then digested the returned H again in `encoding_input_identity`. Now, with
+no historical producer (`producer=None`), `encoding_input_identity` gets a
+reference owner's H identity from `ReferenceHessians.verified_identity(name)`;
+a `ReferenceHessianCollection` sends the call to the child that owns the unit.
+On an unbound owner, the first call for a unit reads and verifies it through
+`__getitem__` and returns the document's commitment, which that read proved
+equal to the `tensor_identity` of the bytes. The owner then holds the unit's
+name, not a tensor (and clears it under lock on `bind_resident()` or any miss). A later call
+for the same unit runs `require_current()`, so a closed owner or a replaced
+metadata file is refused, and returns the commitment with no read and no
+digest. The shape refusal in `encoding_input_identity` runs on every call. A
+call for another unit drops the hold before its read, so a refused read leaves
+nothing held. The check and the read run under the owner lock, so concurrent
+callers of one unit share one read. A resident binding holds nothing and a
+plain mapping has no owner: each call digests the caller's tensor, as before.
+The receipt names the unit under `verified_units`, `committed_units_served`
+does not move, and `loaded_entries` counts physical reads, so N formats of one
+unit add one read, not N. One contract changes, the same one as the `for_unit`
+hold: a held unit's file is not read again, and an edit to it is refused at the
+next real read of that unit. The identity bytes do not change:
+`tests/test_cached_unit_identity_reuse.py` compares each dense and routed
+identity with a plain-mapping oracle by its JSON bytes, and checks the
+refusals on a hit, the collection, the resident and plain cases and concurrent
+callers. The identity hold and the `for_unit` hold are separate, so a unit that
+a campaign both encodes and identifies costs two physical reads, one in each.
+The claim is a count of reads and digests; wall time is not measured.
+BuildBuddy receipts (amd64 CPU, `torch 2.11.0+cpu`, no CUDA device,
+`--nocache_test_results --noremote_accept_cached`, `artifact scan: PASS`):
+pre-fix RED `ecb494fa` (outer `cb707844`) on `346b244b7`, which is master
+`47e10913b` with only the test file and BUILD entries of the fix, fails 10/10
+cases on read counts (for example `assert 6 == 1` for 3 formats, dense and
+routed, and `assert 12 == 1` for 4 concurrent callers). At fix `d759786c2`,
+`35218b70` (outer `749bc587`) passes 10/10 with 0 skipped, 0 modules not
+collected and 0 GPU allocations; the no-torch `.bytes` target collects
+nothing. `3135bba3` (outer `c9afbdb9`) passes 33 of 34 uncached targets: the
+new test and its `.bytes` target, `test_cached_producer`,
+`test_hessian_reference_capture`, `test_hessian_reference_collection`,
+`test_hessian_reference_fifo`, `test_hessian_resident_binding`,
+`test_hessian_digest_once`, `test_activation_source_multirate_cache`,
+`test_seal_prefetch`, `test_export_serving`, `test_export_serving_glm_head`,
+`test_export_serving_phases`, `test_served_recipe_receipt`,
+`test_cached_unit_reader_gamut`, `test_cached_cohort_composition`,
+`test_rooted_cached_bundle`, `test_reuse_authority_boundary`,
+`test_producer_authority_drivers`, `test_priced_inputs_snapshot`,
+`test_merge_guard`, `test_source_profiles`, `test_glm_routed_owner_inputs`,
+`test_glm_cpu_export_progress`, `test_glm_routed_owner_publication`,
+`test_tessera_producer_plan`, `test_standalone_boundary`,
+`test_full_engine_worker`, `test_t8_partition_launcher`, `test_bazel_gate`,
+`test_directory_read_census`, `test_graph_impact` and
+`test_audit_byte_baseline.bytes`. Their `test.log` population blocks (read
+through the BuildBuddy API) show 0 device allocations, 0 modules not collected
+on the torch lane, and these skips, verbatim: `encoder is a GPU job` (43,
+`test_merge_guard`), `the production scanner uses Python 3.14` (2),
+`TESSERA_SRCDEPS_RS names no tessera-srcdeps-rs binary` (2), `needs CUDA` (2),
+`needs a device` (1) and `the installed-source control requires a noneditable
+Git package` (1). Both no-torch `.bytes` targets collect no test, so the byte
+baseline audit did not run; this change moves no rendering, plane or layout.
+The 34th, `test_export_serving_activation`, timed out at 300 s in that run. It
+uses a legacy `.pt` capture, which this change does not hold. As the only
+target in its invocation (executor load not measured), it passes 19/19 in 243
+s at the fix (`c4abc94f`, outer `3c2d572b`) and times out at 300 s on master
+`47e10913b` (`cffd8208`, outer `2c19fa12`); tessera#2585 owns that timeout.
+CUDA tests did not run here.
 
 A reference-backed source records `hessian_role` and `path` in the
 `activation_aware.hessian` block a plain-mapping source does not, and its
