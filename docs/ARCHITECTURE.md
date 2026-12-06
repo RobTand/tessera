@@ -7359,6 +7359,29 @@ Single and batched encodes skip this check for a registered factor while its blo
 `torch.sub(..., out=residual[:, :, start:stop])`
 (`tests/test_pass_memory_perf.py`; `experiments/audit_byte_baseline.py` adds
 the joined `batch-e2m1x2-896-64c-b2-ldlq` LUT+TCQ+LDLQ multi-refit matrix row).
+
+CHANNEL initialization reads all positive row-scale medians together. The initial
+landing and each refit with a reach floor check one combined failure flag.
+Units with the same power-of-two global share the elementwise fp16 landing.
+Each unit keeps its own matrix multiply and row reductions for the refit quadratic.
+The LDLQ feedback also keeps its single-unit matrix dimensions, strides and alignment.
+Changing the BLAS entry point or stacking rows can change the fp32 summation order.
+
+LUT initialization and table refits share the exponent and bracket reads on CPU
+and CUDA. MX checks the weights for finiteness once per batch and shares its
+body alphabet and reach across units. MX and S6b refits need no host scalar.
+
+The batch writer packs BODY columns together and restores each unit's trailing
+padding. CUDA staging copies the scale fields, window tables and completion checks
+to the host on the producer stream. Framing and verification retain unit order.
+Verification decodes the actual bytes on the weight's device. Consecutive
+units with identical WINDOW alphabet bytes reuse one checked device table on
+the same stream. The writer and metadata reader check their own WINDOW table
+and MX scale words. The reader checks LUT indices against short tables.
+Verification replays the checked words without another host read.
+Standalone reconstruction checks tensors supplied by its caller.
+Parsed units returned to callers own their tables.
+
 A window span's rate calls reach
 `_run_group` together (tessera#668). At completion level 0 -- every rung at
 its body cap -- each anchor reaches one code, which the pass reads without a

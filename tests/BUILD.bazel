@@ -2218,6 +2218,7 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:manifest",
+        "//src/tessera:scale_channel",
     ],
 )
 

@@ -636,3 +636,82 @@ def test_read_container_artifact_memo_reuses_isolates_and_detects_forest_mismatc
     assert "__window_grid" in wmemo
     assert torch.equal(w0, unit_codec.read_unit_artifact(out_w[0][0].blob, "cpu"))
     assert torch.equal(w1, unit_codec.read_unit_artifact(out_w[1][0].blob, "cpu"))
+
+
+def test_verify_uploads_each_distinct_window_alphabet_once(monkeypatch):
+    import sys
+
+    opts = dict(grid=E4M3_GRID, q256=768, window_bits=6, stamp=lambda: None, scale_refit=0)
+    w = torch.randn(7, 32, generator=torch.Generator().manual_seed(11))
+    # Changing the seed changes the actual ALPHABET bytes.
+    units = [linear_encoding.encode_linear_planes(w, window_seed=seed, **opts)[0]
+             for seed in (0, 7)]
+    arts = [unit_codec.parse(u.blob) for u in units]
+    direct = [unit_codec.read_unit_artifact(u.blob) for u in units]
+    assert not torch.equal(*direct)
+    transfers = []
+    transfer = torch.Tensor.to
+
+    def counted(t, *args, **kwargs):
+        if t.numel() == 64 and sys._getframe(1).f_code.co_name in ("_window_unit", "_decode_window_table"):
+            transfers.append(t.shape)
+        return transfer(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", counted)
+    memo = {}
+    for i in [0] * 8 + [1] * 8:
+        assert torch.equal(unit_codec._read_container_artifact(arts[i], memo=memo), direct[i])
+    assert len(transfers) == 2, len(transfers)
+
+
+@pytest.mark.parametrize("grid,plane", [(E4M3_GRID, ScalePlaneKind.MX), (K2, ScalePlaneKind.LUT)],
+                         ids=["mx", "lut"])
+def test_verify_reuses_window_and_scale_wire_checks(monkeypatch, grid, plane):
+    import sys
+    from tessera.errors import ScaleCodecError
+
+    opts = dict(stamp=lambda: None, grid=grid, q256=768, window_bits=6,
+                scale_plane=plane, verify=True, scale_refit=0)
+    weights = [torch.randn(8, 32, generator=torch.Generator().manual_seed(i)) for i in range(8)]
+    singles = [linear_encoding.encode_linear_planes(w, **opts) for w in weights]
+    _, unit, forests = singles[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(unit, "window_codes", torch.full_like(unit.window_codes.long(), grid.size))
+        with pytest.raises(GrammarError, match="window table names code"):
+            decode.reconstruct_unit(unit, forests, ConvCode())
+    with monkeypatch.context() as patch:
+        if plane is ScalePlaneKind.MX:
+            patch.setattr(unit, "scale_base", torch.full_like(unit.scale_base, 255))
+            error, message = ScaleCodecError, "reserved E8M0 NaN word"
+        else:
+            patch.setattr(unit, "scale_refine", torch.full_like(unit.scale_refine, unit.scale_lut.numel()))
+            error, message = GrammarError, "addresses past the"
+        with pytest.raises(error, match=message):
+            decode.reconstruct_unit(unit, forests, ConvCode())
+
+    reads = [0, 0]
+    to_int, to_bool = torch.Tensor.__int__, torch.Tensor.__bool__
+
+    def read_max(t):
+        name = sys._getframe(1).f_code.co_name
+        if name == "_decode_window":
+            reads[0] += 1
+        elif name == "scales_from_lut":
+            reads[1] += 1
+        return to_int(t)
+
+    def read_reserved(t):
+        frame = sys._getframe(1)
+        if frame.f_code.co_name == "require_legal_scale_base" and frame.f_locals["where"] == "MX SCALE_BASE plane":
+            reads[1] += 1
+        return to_bool(t)
+
+    monkeypatch.setattr(torch.Tensor, "__int__", read_max)
+    monkeypatch.setattr(torch.Tensor, "__bool__", read_reserved)
+    observed = {}
+    for size in (1, 8):
+        reads[:] = [0, 0]
+        batch = linear_encoding.encode_linears_planes(weights[:size], **opts)
+        assert [e.blob for e, _, _ in batch] == [e.blob for e, _, _ in singles[:size]]
+        observed[size] = tuple(reads)
+    assert observed == {1: (0, 0), 8: (0, 0)}
