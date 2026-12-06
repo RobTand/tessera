@@ -1047,6 +1047,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "metal_kernels",
+    srcs = [
+        "metal_kernels.py",
+    ],
+)
+
+ts_py_library(
     name = "metal_planes",
     srcs = [
         "metal_planes.py",

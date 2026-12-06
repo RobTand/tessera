@@ -11836,6 +11836,7 @@ ts_py_library(
         "//src/tessera:lut_fused.py",
         "//src/tessera:manifest.py",
         "//src/tessera:metadata.py",
+        "//src/tessera:metal_kernels.py",
         "//src/tessera:metal_planes.py",
         "//src/tessera:metal_pull.py",
         "//src/tessera:metal_reference.py",
