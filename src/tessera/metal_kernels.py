@@ -41,6 +41,7 @@ TG_BYTES = 32768
 PAD_WORDS = 4
 #: ``cmeta.x`` packs ``(base << RATE_BITS) | rate``
 RATE_BITS = 4
+_RATE_MASK = (1 << RATE_BITS) - 1
 #: the NAX K step: permuted columns decoded into threadgroup memory per step
 KT = 32
 ACT = {mx.float16: "half", mx.bfloat16: "bfloat", mx.float32: "float"}
@@ -92,9 +93,14 @@ def header(src: str, nax: bool = False) -> str:
 
 
 def threadgroup_bytes(src: str) -> int:
-    """Bytes of every ``threadgroup T name[N];`` array the source declares (an unknown type is refused)."""
+    """Bytes of every ``threadgroup T name[N];`` array the source declares (any other form or unknown type is refused)."""
+    decls = re.findall(r"(?<![<(])\bthreadgroup\b", src)
+    matches = re.findall(r"threadgroup\s+(\w+)\s+(\w+)\[(\d+)\];", src)
+    if len(matches) != len(decls):
+        raise ValueError(
+            f"threadgroup: found {len(decls)} declaration(s) but only {len(matches)} matched 'threadgroup T name[N];'")
     total = 0
-    for ctype, name, count in re.findall(r"threadgroup\s+(\w+)\s+(\w+)\[(\d+)\];", src):
+    for ctype, name, count in matches:
         if ctype not in _CT_BYTES:
             raise ValueError(f"threadgroup array {name}: element type {ctype!r} has no known size")
         total += _CT_BYTES[ctype] * int(count)
@@ -183,7 +189,7 @@ def _setup(P: str, fam: int, wb: int, tr: int, aligned: bool) -> str:
     """Per column: chunk word, block word, the state before the block, the E2M1 scale row."""
     mask = (1 << wb) - 1
     if aligned:
-        st0 = (f"const uint {P}raw0 = {P}words[e0 != 0u ? {P}wi - 1u : (t != 0u ? {P}cw - {P}tw + 16u * r - 1u : {P}cw)];\n"
+        st0 = (f"const uint {P}raw0 = {P}words[e0 != 0u ? {P}wi - 1u : (t != 0u ? {P}cw - {P}tw + {tr // 32}u * r - 1u : {P}cw)];\n"
                f"        const uint {P}st0 = (e0 == 0u && t == 0u ? uint({P}pi[p]) : {P}raw0) & {mask}u;")
     else:
         st0 = (f"const uint {P}st0 = tk_window<{wb}, {tr}>({P}words, {P}cw, {P}tw, t, r, e0, {P}pi, p);\n"
@@ -274,7 +280,7 @@ def gather_kernel(fam: int, wb: int, tr: int, ar: int) -> Kernel:
     if (id < 0 || id >= long(rows)) {{ out[o] = OT(NAN); return; }}
     const uint i = uint(id) / {ar}u;
     const uint t = i / {tr}u, loc = i % {tr}u;
-    const uint r = cmv.x & 15u;
+    const uint r = cmv.x & {_RATE_MASK}u;
     const ulong tw = emeta[1];
     const ulong cw = ulong(t) * tw + ulong(cmv.x >> {RATE_BITS}u);
     const uint st = tk_window<{wb}, {tr}>(words, cw, tw, t, r, (loc + 1u) * r, pinit, p);
@@ -377,7 +383,7 @@ def _column_loop(projs, cfg: DecodeCfg, wb: int, tr: int, rmax: int) -> str:
     if (live) {{
       for (uint p = lam; p < uint(K); p += {32 * cfg.s}u) {{
         const uint2 cmv = {P0}cm[p];
-        const uint r = cmv.x & 15u;
+        const uint r = cmv.x & {_RATE_MASK}u;
         const uint col = cmv.y;
         const uint e0 = loc0 * r;
         float xv[{cfg.mt}];
@@ -524,8 +530,6 @@ def route_kernel(n_experts: int, mts: "tuple[int, ...]") -> Kernel:
     Ids outside ``0..E-1`` go to bucket ``E``.  The order inside a bucket comes from atomics, so it is
     not fixed; each pair's arithmetic does not depend on where it sits.
     """
-    if n_experts + 1 > ROUTE_TG * 4:
-        raise ValueError(f"route: {n_experts} experts exceed the one-threadgroup bucket table")
     ne1 = n_experts + 1
     tiles = "".join(f"\n            tile_off{i}[i] = ts{i}; ts{i} += (c + {mt}u - 1u) / {mt}u;" for i, mt in enumerate(mts))
     tiles_end = "".join(f" tile_off{i}[{ne1}] = ts{i};" for i in range(len(mts)))
@@ -620,7 +624,7 @@ def nax_kernel(kind: str, item: str, fams: tuple, a_ct: str, tm: int, tn: int, w
         decodes.append(f"""
       {{
         const uint2 cmv = {cm}cm[p];
-        const uint r = cmv.x & 15u;
+        const uint r = cmv.x & {_RATE_MASK}u;
         const uint col = cmv.y;
         const uint e0 = loc0 * r;
         if (blk == 0u) {colbuf}[cc] = col;
@@ -754,7 +758,7 @@ def chunk_decode_kernel(fam: int, bt: str, wb: int, tr: int, ar: int, rmax: int)
     const uint i0 = uint(code0) + il;
     const uint t = i0 / {tr}u, loc0 = i0 % {tr}u;
     const uint2 cmv = cm[p];
-    const uint r = cmv.x & 15u;
+    const uint r = cmv.x & {_RATE_MASK}u;
     const uint col = cmv.y;
     const uint e0 = loc0 * r;
     {_setup("", fam, wb, tr, False)}
