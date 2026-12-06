@@ -16,6 +16,8 @@ import subprocess
 import pytest
 
 mx = pytest.importorskip("mlx.core", reason="MLX runs only on Apple Silicon (darwin arm64)")
+if not mx.metal.is_available():
+    pytest.skip("MLX Metal backend unavailable", allow_module_level=True)
 np = pytest.importorskip("numpy")
 torch = pytest.importorskip("torch")
 
@@ -226,7 +228,7 @@ def _dense_case(planes, bank, arrs, m, dtype, path, seed=0):
 
 
 @pytest.mark.parametrize("dtype", list(DTYPES))
-@pytest.mark.parametrize("m", [0, 1, 2, 4, 8, 16, 33, 64, 192, 256])
+@pytest.mark.parametrize("m", [0, 1, 2, 4, 8, 20, 33, 64, 192, 256])
 def test_dense_matches_the_oracle_on_the_path_it_dispatches(dense, m, dtype):
     planes, bank, arrs = dense
     want_path = "gemv" if m <= mo.GEMV_M_MAX else "p2" if m < mo.P1_M_MIN else "p1"
@@ -241,7 +243,7 @@ def test_dense_matches_the_oracle_on_the_path_it_dispatches(dense, m, dtype):
     assert np.array_equal(_np(y.reshape(m, planes.rows)), _np(y32.astype(DTYPES[dtype]))), "OT(fp32 result)"
 
 
-@pytest.mark.parametrize("path,m", [("gemv", 33), ("gemv", 3), ("p2", 1), ("p2", 200), ("p1", 1), ("p1", 70)])
+@pytest.mark.parametrize("path,m", [("gemv", 33), ("gemv", 3), ("p2", 1), ("p2", 64), ("p2", 200), ("p1", 1), ("p1", 70)])
 def test_every_dense_path_serves_any_m(dense, path, m):
     planes, bank, arrs = dense
     ok, worst, _, _ = _dense_case(planes, bank, arrs, m, "float16", path)
@@ -314,6 +316,8 @@ def test_an_over_budget_threadgroup_schedule_is_refused_by_name():
     with pytest.raises(ValueError, match=r"tk_nax_linear_dense_bf16_float_tm128_tn256.*exceed the 32768 B"):
         mk.nax_kernel("linear", "dense", (mk.FAM_BF16,), "float", 128, 256, 14, 512, 1, 4, False)
     assert mk.threadgroup_bytes("threadgroup float a[16];\n threadgroup uchar b[8];") == 72
+    with pytest.raises(ValueError, match="matched"):
+        mk.threadgroup_bytes("threadgroup float a[4][4];")
 
 
 # ---------------------------------------------------------------------------
@@ -344,11 +348,12 @@ def _stack(family, kind):
 def _routed_bound(x, ids, stack, bank, plan):
     """Per element of ``[T, k, H]``: gate/up bounds through SwiGLU, then down over ``h`` and its bound."""
     gate, up, down = stack.projections
-    n_gu = _gemv_n(HIDDEN, 0, plan.gate_up.s) if plan.path == "decode" else _nax_n(HIDDEN)
-    n_d = _gemv_n(INTER, 0, plan.down.s) if plan.path == "decode" else _nax_n(INTER)
-    out = np.zeros(ids.shape + (HIDDEN,))
+    hidden, inter, n_experts = gate.experts[0].cols, down.experts[0].cols, len(gate.experts)
+    n_gu = _gemv_n(hidden, 0, plan.gate_up.s) if plan.path == "decode" else _nax_n(hidden)
+    n_d = _gemv_n(inter, 0, plan.down.s) if plan.path == "decode" else _nax_n(inter)
+    out = np.zeros(ids.shape + (hidden,))
     x = x.astype(np.float64)
-    for e in np.unique(ids[(ids >= 0) & (ids < E)]):
+    for e in np.unique(ids[(ids >= 0) & (ids < n_experts)]):
         tok, slot = np.nonzero(ids == e)
         wg, wu, wd = (_weights(p.experts[e], bank) for p in (gate, up, down))
         xe = x[tok]
@@ -381,6 +386,53 @@ def test_routed_swiglu_matches_the_oracle(family, kind, t):
     assert ok, worst
     again = mo.metal_routed_swiglu(ra, mx.array(x), mx.array(ids), mx.float32)
     assert np.array_equal(_bits(np.array(y)), _bits(np.array(again))), "two routings, two answers"
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("t", [8, 16])
+@pytest.mark.parametrize("family", fx.FAMILIES)
+def test_routed_swiglu_matches_the_oracle_for_bf16_and_fp32_activations(family, t, dtype):
+    stack, bank = _stack(family, "lockstep")
+    ra = mo.upload_metal_routed_stack(stack, mo.upload_metal_table_bank(bank))
+    plan = mo.routed_plan(ra, t, K_SLOTS)
+    rng = np.random.default_rng(100 + t)
+    ids = np.stack([rng.choice(E, K_SLOTS, replace=False) for _ in range(t)]).astype(np.int32)
+    xm = mx.array(rng.standard_normal((t, HIDDEN)).astype(np.float32)).astype(DTYPES[dtype])
+    x = _np(xm)
+    want = ref.routed_swiglu_a16_reference(x, ids, stack, bank)
+    y = mo.metal_routed_swiglu(ra, xm, mx.array(ids), mx.float32)
+    ok, worst = _within(np.array(y), want, _routed_bound(x, ids, stack, bank, plan))
+    assert ok, (dtype, t, worst)
+
+
+@pytest.mark.parametrize("family", fx.FAMILIES)
+def test_routed_swiglu_nax_tm32_and_non_kt_fallback(family):
+    stack, bank = _stack(family, "lockstep")
+    ra = mo.upload_metal_routed_stack(stack, mo.upload_metal_table_bank(bank))
+    t = (mo.NAX_TM_SMALL_MAX + 2) * E // K_SLOTS
+    plan = mo.routed_plan(ra, t, K_SLOTS)
+    assert plan.path == "nax" and plan.tm == 32
+    rng = np.random.default_rng(72)
+    ids = np.stack([rng.choice(E, K_SLOTS, replace=False) for _ in range(t)]).astype(np.int32)
+    x = rng.standard_normal((t, HIDDEN)).astype(np.float16)
+    want = ref.routed_swiglu_a16_reference(x.astype(np.float32), ids, stack, bank)
+    y = mo.metal_routed_swiglu(ra, mx.array(x), mx.array(ids), mx.float32)
+    ok, worst = _within(np.array(y), want, _routed_bound(x, ids, stack, bank, plan))
+    assert ok, ("tm32", worst)
+
+    non_kt_inter = 48
+    assert non_kt_inter % mk.KT != 0
+    s2, b2 = sy.synth_routed(family, E, HIDDEN, non_kt_inter, fx.rung(family, "mixed"), seed=19)
+    ra2 = mo.upload_metal_routed_stack(s2, mo.upload_metal_table_bank(b2))
+    p2 = mo.routed_plan(ra2, 16, K_SLOTS)
+    assert p2.path == "decode" and p2.gate_up.mt == mo.MT_MAX
+    assert mo.routed_plan(ra2, 256, K_SLOTS).gate_up.mt == mo.MT_MAX
+    ids2 = np.stack([rng.choice(E, K_SLOTS, replace=False) for _ in range(16)]).astype(np.int32)
+    x2 = rng.standard_normal((16, HIDDEN)).astype(np.float16)
+    want2 = ref.routed_swiglu_a16_reference(x2.astype(np.float32), ids2, s2, b2)
+    y2 = mo.metal_routed_swiglu(ra2, mx.array(x2), mx.array(ids2), mx.float32)
+    ok2, worst2 = _within(np.array(y2), want2, _routed_bound(x2, ids2, s2, b2, p2))
+    assert ok2, ("non_kt", worst2)
 
 
 @pytest.mark.parametrize("t", [1, 8, 16])
@@ -489,21 +541,26 @@ def _dispatch_roster(family):
     arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
     calls = [lambda d=d, i=i: mo.metal_gather_rows(arrs, i, out_dtype=d)
              for d in (mx.float32, mx.bfloat16) for i in ([0, 1], mx.array(np.array([0, 1], np.uint32)))]
+    dense_ms = sorted({1, 2, mo.GEMV_M_MAX, mo.GEMV_M_MAX + 1, 20, mo.P1_M_MIN, max(mo.P1_M_MIN, 192)})
+    routed_ts = (1, E // K_SLOTS, (mo.ME_STAR - 1) * E // K_SLOTS, mo.ME_STAR * E // K_SLOTS,
+                 (mo.NAX_TM_SMALL_MAX + 2) * E // K_SLOTS)
     for dtype in DTYPES.values():
-        calls += [lambda m=m, d=dtype: mo.metal_dense(arrs, mx.zeros((m, planes.cols), d)) for m in (1, 2, 4, 8, 20, 64, 192)]
+        calls += [lambda m=m, d=dtype: mo.metal_dense(arrs, mx.zeros((m, planes.cols), d)) for m in dense_ms]
+        calls.append(lambda d=dtype: mo.metal_dense_fused(arrs, mx.zeros((64, planes.cols), d), d))
         for kind in ("lockstep", "not_lockstep"):
             stack, sbank = _stack(family, kind)
             ra = mo.upload_metal_routed_stack(stack, mo.upload_metal_table_bank(sbank))
             calls += [lambda t=t, d=dtype, ra=ra, ids=ids: mo.metal_routed_swiglu(
                 ra, mx.zeros((t, HIDDEN), d), mx.array(np.tile(np.arange(K_SLOTS, dtype=ids), (t, 1))))
-                for t in (1, 4, 8, 16, 72) for ids in (np.int32, np.uint32)]
+                for t in routed_ts for ids in (np.int32, np.uint32)]
     if family == "TESSERA_BF16_K1":
         widest = {max(t): t for t in _widened_run_tables()}
         for run_table in widest.values():
             wide, wbank = sy.synth_planes(family, 1100, 64, 1024, rates=np.resize(np.array(run_table), 64))
             warrs = mo.upload_metal_planes(wide, mo.upload_metal_table_bank(wbank))
             calls.append(lambda a=warrs: mo.metal_gather_rows(a, [0, 1]))
-            calls += [lambda a=warrs, m=m: mo.metal_dense(a, mx.zeros((m, 64), mx.float16)) for m in (1, 8, 192)]
+            calls += [lambda a=warrs, m=m: mo.metal_dense(a, mx.zeros((m, 64), mx.float16))
+                      for m in (1, mo.GEMV_M_MAX + 1, mo.P1_M_MIN)]
     return calls
 
 
