@@ -1607,17 +1607,21 @@ def routed_unit_rank_cut(layout: dict, tp_size: int, tp_rank: int) -> dict:
     return cut
 
 
-def require_plannable_unit_layout(layout, q256, target, *, manifest=None):
+def require_plannable_unit_layout(layout, q256, target, *, family, manifest=None):
     """Refuse a mixed unit whose TP sizes cannot be declared from its rung.
 
     Full/quota-aligned cuts have exact grammar counts for every legal
     placement. Other cuts are accepted only when the actual verified
-    manifest has the canonical count/stride the loader can preallocate.
+    manifest has the canonical count/stride the loader can preallocate:
+    the schedule capped at the ``family``'s routed rate bound, as the
+    loader's sizes are (``moe_route._mixed_axis_word_runs``).
     This runs before the shard is written, never as a late load surprise.
     """
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
+    from tessera.routed_fused import ROUTED_RATE_MAX
 
-    canonical = bresenham_rate_schedule(root_from_q256(q256), int(layout["cols"]), cap=8)
+    cap = ROUTED_RATE_MAX["value" if family == BF16 else "e4m3"]
+    canonical = bresenham_rate_schedule(root_from_q256(q256), int(layout["cols"]), cap=cap)
     for size in (1, 2):
         if manifest is not None and size > 1:
             from tessera.slicing import can_shard, shard_granularity
@@ -4152,7 +4156,7 @@ def _main(resources):
                                     f"{exported.rows}x{exported.columns}")
                             if "unit_q256" in stack_spec:
                                 require_plannable_unit_layout(layout, unit_q256, unit["tensor"],
-                                                             manifest=unit_manifest)
+                                                             family=stack_spec["family"], manifest=unit_manifest)
                         if not is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
                             try:
                                 stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(

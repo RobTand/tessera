@@ -8217,7 +8217,8 @@ two tables' `data_ptr`. Every library publishes `GATE_UP_RATE_MAX` (8, two
 tables) and `GATE_UP_SHARED_RATE_MAX` (14 on the value library, 8 on the
 others); the loader checks them against `routed_lane_rates(library)` and
 `routed_lane_rates(library, shared=True)`. The routed loader
-(`moe_route._compact_expert_units`), the mixed-stack sizes, the class schedule
+(`moe_route._compact_expert_units`), the mixed-stack sizes and the exporter's
+mixed-rung check (`require_plannable_unit_layout`), the class schedule
 check and the unit price (`resident_pricing.ROUTED_RATE_MAX`) read the family's
 bound. The kernels of rates 1..8 do not move: an x86 nvcc 13.0.88 build of the
 four libraries against master `1223fc248` gives value 163 of 163, E4M3 263 of

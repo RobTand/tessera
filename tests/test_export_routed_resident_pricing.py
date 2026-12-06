@@ -895,22 +895,27 @@ def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
         export.reprice_routed_tables(mismatched_schedule, schedule_wires.__getitem__)
 
 
-@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
-    ("BF16", 1024, "sm_121", "value", 2, 128, 128),
-    ("BF16", 2304, "sm_121", "value", 2, 128, 128),
-    ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
-    ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
-    ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
+@pytest.mark.parametrize("grid,q256,unit,target,library,element_bytes,hidden,inter", [
+    ("BF16", 1024, None, "sm_121", "value", 2, 128, 128),
+    ("BF16", 2304, None, "sm_121", "value", 2, 128, 128),
+    ("BF16", 1024, 2304, "sm_121", "value", 2, 128, 128),
+    ("E4M3", 1024, None, "sm_86", "e4m3", 2, 128, 128),
+    ("E4M3", 1024, None, "sm_121", "e4m3mma", 1, 128, 128),
+    ("E2M1x2", 896, None, "sm_121", "e2m1", 1, 256, 256),
 ])
 @pytest.mark.parametrize("tables", ["shared", "distinct"])
 def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
-        tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
+        tmp_path, monkeypatch, native_cpu_control, grid, q256, unit, target, library, element_bytes, hidden, inter,
+        tables):
     """Priced == written == served for all four CUDA routed libraries on real
     exported wires, with both one shared table and heterogeneous per-expert
     tables (gate/down shared [1, 2^14], up distinct [2, 2^14]).  At rate 9
     (BF16 q256 2304) the value gate/up launch holds one table: one shared
     table is written and served, and distinct gate and up tables are refused
-    at write, by name."""
+    at write, by name.  ``unit``: expert 1's rung (``unit_q256``), here a
+    rate-9 class beside a rate-4 class, through the exporter's mixed-rung
+    planning.  (An 8/9 pair's TP2 down cut needs 512 columns, which this
+    fixture does not have.)"""
     from tessera import kernel_wire, routed_fused_e2m1 as fp4
     from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
     from tessera.native_window_moe import WindowUnitAxis
@@ -938,8 +943,10 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
             if k.endswith(".weight") and not k.startswith(STACK + ".")
             and k not in ("lm_head.weight", "model.embed_tokens.weight", f"{moe_write.LAYER}.mlp.gate.weight")}
     plan[STACK] = {"grid": grid, "q256": q256}
+    if unit is not None:
+        plan[STACK]["unit_q256"] = {f"{STACK}.1.{p}": unit for p in export.EXPERT_PROJECTIONS}
     extra = ["--device", "cpu", "--fit-tp-size", "1", "--allow-unserveable", "--target-platform", target]
-    if q256 > 2048 and tables == "distinct":
+    if max(q256, unit or 0) > 2048 and tables == "distinct":
         # an existing output keeps every byte: the refusal comes before any shard is published
         previous = {name: f"previous {name}".encode() for name in
                     ("model.safetensors", "config.json", "tessera_serving_manifest.json")}

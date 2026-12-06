@@ -110,12 +110,12 @@ def test_mixed_rank_layout_refuses_unpredictable_cut_before_write():
     rates = bresenham_rate_schedule(root_from_q256(1088), 32, cap=8)
     layout = {"group": "w2", "projection": "down_proj", "rows": 64, "cols": 32,
               "window_bits": 14, "rates": rates}
-    owner.require_plannable_unit_layout(layout, 1088, "unit-X")
+    owner.require_plannable_unit_layout(layout, 1088, "unit-X", family=owner.FP8)
     # Same full quota, but a non-aligned importance placement changes both
     # rank-local sizes. A q256-only declaration cannot price/preallocate it.
     wrong = dict(layout, rates=(5,) * 8 + (4,) * 24)
     with pytest.raises(SystemExit, match="unit-X.*TP2.*rank"):
-        owner.require_plannable_unit_layout(wrong, 1088, "unit-X")
+        owner.require_plannable_unit_layout(wrong, 1088, "unit-X", family=owner.FP8)
 
 @pytest.mark.parametrize("target,library", [(None, "e4m3mma"), ("sm_86", "e4m3")])
 def test_public_producer_api_and_safe_path_cli_use_real_expert_geometry(tmp_path, monkeypatch, target, library):
