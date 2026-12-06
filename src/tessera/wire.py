@@ -392,6 +392,23 @@ def pack_body(
     return packed.cpu().numpy().tobytes()
 
 
+def pack_bodies(bodies, rates: tuple[int, ...], span: int = 1) -> list[bytes]:
+    """Pack a batch in column order. Each unit has its own trailing zero bits."""
+    if not bodies:
+        return []
+    rows, cols = bodies[0].shape
+    if any(body.shape != (rows, cols) for body in bodies) or len(rates) != cols:
+        raise GrammarError("batched BODY planes must share one shape and rate schedule")
+    count = len(bodies)
+    packed = pack_body(torch.cat(bodies, dim=1), rates * count, span)
+    bits = _body_bits_total(rates, rows, span)
+    if bits % 8 == 0:
+        size = bits // 8
+        return [packed[i * size:(i + 1) * size] for i in range(count)]
+    stream = np.unpackbits(np.frombuffer(packed, dtype=np.uint8), count=bits * count)
+    return [row.tobytes() for row in np.packbits(stream.reshape(count, bits), axis=1)]
+
+
 def _bit_cube(plane: torch.Tensor, width: int) -> torch.Tensor:
     """``plane``'s values as ``width`` bits each, most significant first, one
     byte per bit: shape ``(*plane.shape, width)``."""

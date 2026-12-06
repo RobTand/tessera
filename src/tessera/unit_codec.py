@@ -64,6 +64,7 @@ from .trellis import (
     require_replayable_code,
 )
 from .wire import (
+    pack_bodies,
     pack_body,
     pack_fp16,
     pack_levels,
@@ -350,6 +351,24 @@ def serialize_unit(*args, **kwargs):
     return prepare_unit(*args, **kwargs)()
 
 
+class _BatchBodies:
+    """Packed columns from a single encoder schedule, keyed by their source tensor."""
+
+    def __init__(self, units):
+        self.rates, self.span = units[0].rates, units[0].span
+        bits = [u.body_bits for u in units]
+        try:
+            self.packed = dict(zip(bits, pack_bodies(bits, self.rates, self.span)))
+        except GrammarError:
+            # The unit's own packer reports its column number at its turn.
+            self.packed = {}
+
+    def pack(self, unit):
+        if unit.rates == self.rates and unit.span == self.span and unit.body_bits in self.packed:
+            return self.packed[unit.body_bits]
+        return pack_body(unit.body_bits, unit.rates, unit.span)
+
+
 def prepare_unit(
     unit: EncodedUnit,
     unit_id: str,
@@ -360,7 +379,7 @@ def prepare_unit(
     alignment_bytes: int = 1,
     container: ContainerClass = ContainerClass.GRIDBOOK,
     layout: PlaneLayout = PlaneLayout.LADDER,
-    *, stamp,
+    *, stamp, _body_batch: _BatchBodies | None = None,
 ):
     """``serialize_unit`` in two halves: this one packs the planes, which reads
     tensors and so belongs to the thread that owns them, and returns the
@@ -589,7 +608,7 @@ def prepare_unit(
     payloads = {
         PlaneKind.ALPHABET: alphabet,
         PlaneKind.DESCENDANT: descendant,
-        PlaneKind.BODY: pack_body(unit.body_bits, rates, span),
+        PlaneKind.BODY: pack_body(unit.body_bits, rates, span) if _body_batch is None else _body_batch.pack(unit),
         # The descriptor table, not a literal, for the reason the RELEASE
         # line below gives: these two planes have no constant in ``grammar``
         # to point at, so the table ``layout.build_planes`` charges the bytes
@@ -774,7 +793,8 @@ def _read_container_artifact(
     """Private half of ``read_unit_artifact``: decode tensors from a
     ``ParsedArtifact`` returned directly by ``container.parse`` (which has
     already verified container, terminal and plane digests)."""
-    parsed = _parse_container_artifact(art, device, memo=memo)
+    metadata = _metadata_from_container(art, device, memo=memo)
+    parsed = _expand_unit(metadata, device, decode_memo=memo)
     return reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
 
 
@@ -1262,9 +1282,12 @@ def parse_unit_artifact(blob: bytes, device="cpu") -> ParsedUnit:
 def _parse_container_artifact(
     art: ParsedArtifact, device, memo: "dict | None" = None
 ) -> ParsedUnit:
-    metadata = _metadata_from_container(art, device, memo=memo)
+    return _expand_unit(_metadata_from_container(art, device, memo=memo), device)
+
+
+def _expand_unit(metadata, device, decode_memo=None):
     if metadata.body is BodyKind.WINDOW:
-        return _window_unit(metadata, device)
+        return _window_unit(metadata, device, decode_memo=decode_memo)
     return _tcq_unit(metadata, device)
 
 
@@ -1321,7 +1344,22 @@ def _tcq_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
     return ParsedUnit(unit=unit, forests=forests, code=code, grid=grid, manifest=manifest)
 
 
-def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
+def _decode_window_table(metadata, device, memo):
+    grid, bits = metadata.grid, metadata.manifest.window_bits
+    if memo is None:
+        return _window_table(metadata.chunks, grid, bits).to(device)
+    target = torch.device(device or "cpu")
+    stream = torch.cuda.current_stream(target) if target.type == "cuda" else None
+    key = (metadata.chunks[PlaneKind.ALPHABET], grid.code_bytes, grid.size, bits, target, stream)
+    cached = memo.get("__decode_window_table")
+    if cached is None or cached[0] != key:
+        table = _window_table(metadata.chunks, grid, bits).to(device, non_blocking=True)
+        memo["__decode_window_table"] = key, table
+        return table
+    return cached[1]
+
+
+def _window_unit(metadata: ParsedMetadata, device, *, decode_memo=None) -> ParsedUnit:
     """``parse_unit_artifact``'s WINDOW half: the table off the ALPHABET plane,
     ranges checked by the metadata reader, plus the planes a decode installs."""
     manifest, terminal = metadata.manifest, metadata.terminal
@@ -1333,7 +1371,7 @@ def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
     plane = manifest.scale_plane
     wire = manifest.plane_order
     steps = rows // grid.arity
-    table = _window_table(chunks, grid, window_bits)
+    table = _decode_window_table(metadata, device, decode_memo)
     seed, wsigma, csigma = _reach_attrs(manifest)
     scales = _read_scale_planes(plane, chunks, terminal, geometry, device, wire)
     # A window body has no anchors, no TCQ codes and no completion words: it
@@ -1363,7 +1401,7 @@ def _window_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
         span=1,
         body=BodyKind.WINDOW,
         window_bits=window_bits,
-        window_codes=table.to(device),
+        window_codes=table,
         window_seed=seed,
         window_sigma=wsigma,
         channel_sigma=csigma,

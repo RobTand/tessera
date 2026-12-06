@@ -636,3 +636,29 @@ def test_read_container_artifact_memo_reuses_isolates_and_detects_forest_mismatc
     assert "__window_grid" in wmemo
     assert torch.equal(w0, unit_codec.read_unit_artifact(out_w[0][0].blob, "cpu"))
     assert torch.equal(w1, unit_codec.read_unit_artifact(out_w[1][0].blob, "cpu"))
+
+
+def test_verify_uploads_each_distinct_window_alphabet_once(monkeypatch):
+    import sys
+
+    opts = dict(grid=E4M3_GRID, q256=768, window_bits=6, stamp=lambda: None, scale_refit=0)
+    w = torch.randn(7, 32, generator=torch.Generator().manual_seed(11))
+    # Changing the seed changes the actual ALPHABET bytes.
+    units = [linear_encoding.encode_linear_planes(w, window_seed=seed, **opts)[0]
+             for seed in (0, 7)]
+    arts = [unit_codec.parse(u.blob) for u in units]
+    direct = [unit_codec.read_unit_artifact(u.blob) for u in units]
+    assert not torch.equal(*direct)
+    transfers = []
+    transfer = torch.Tensor.to
+
+    def counted(t, *args, **kwargs):
+        if t.numel() == 64 and sys._getframe(1).f_code.co_name in ("_window_unit", "_decode_window_table"):
+            transfers.append(t.shape)
+        return transfer(t, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", counted)
+    memo = {}
+    for i in [0] * 8 + [1] * 8:
+        assert torch.equal(unit_codec._read_container_artifact(arts[i], memo=memo), direct[i])
+    assert len(transfers) == 2, len(transfers)

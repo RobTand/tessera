@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import lru_cache
 import os
@@ -25,7 +25,7 @@ from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA,
                            _resolve_recipe, rung_ceiling, tcq_cap_q256)
 from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
 from .trellis import ConvCode
-from .unit_codec import _frame_and_parse, _read_container_artifact, prepare_unit
+from .unit_codec import _BatchBodies, _frame_and_parse, _read_container_artifact, prepare_unit
 
 
 DEFAULT_CODE = ConvCode(memory=6)
@@ -307,6 +307,34 @@ def _pipeline(prepare, finish, items):
         pool.shutdown(cancel_futures=True)
 
 
+def _stage_framing_planes(units):
+    """Copy wire fields on the producer stream. Packing reads them after one wait."""
+    def host(fields):
+        return torch.stack([t.detach() for t in fields]).to("cpu", non_blocking=True).unbind()
+
+    first = units[0]
+    staged = [{} for _ in units]
+    for name in ("window_codes", "scale_rows", "scale_lut", "scale_base", "scale_refine"):
+        field = getattr(first, name)
+        if field is not None and field.numel():
+            for out, value in zip(staged, host(getattr(u, name) for u in units)):
+                out[name] = value
+    if first.diagonals is not None:
+        sv = host(u.diagonals.sv for u in units)
+        su = host(u.diagonals.su for u in units)
+        for out, v, u in zip(staged, sv, su):
+            out["diagonals"] = replace(first.diagonals, sv=v, su=u)
+    if first.body is BodyKind.WINDOW or first.completion_limit == 0:
+        # pack_levels checks only whether a zero-width plane has a nonzero word.
+        completion = [flag.expand_as(u.completion_bits) for u, flag in
+                      zip(units, host(u.completion_bits.any() for u in units))]
+    else:
+        completion = host(u.completion_bits for u in units)
+    if first.body_bits.is_cuda:
+        torch.cuda.current_stream(first.body_bits.device).synchronize()
+    return [replace(unit, completion_bits=c, **out) for unit, c, out in zip(units, completion, staged)]
+
+
 def encode_linears_planes(
     weights: "Sequence[torch.Tensor]",
     *,
@@ -478,9 +506,12 @@ def encode_linears_planes(
     # per-position number straight through produces a legal artifact whose
     # manifest states half the rate it carries -- silent, and exactly the
     # confusion ``build_unit_artifact``'s own comment flags.
-    def prepare_one(entry):
-        name, _weight, unit = entry
-        return prepare_unit(unit, name, forests, q256 * grid.arity, code, stamp=batch_stamp)
+    framing_units = _stage_framing_planes(units) if count > 1 and units[0].body_bits.is_cuda else units
+    bodies = _BatchBodies(units) if count > 1 else None
+
+    def prepare_one(i):
+        return prepare_unit(framing_units[i], names[i], forests, q256 * grid.arity, code,
+                            stamp=batch_stamp, _body_batch=bodies)
 
     def finish_one(frame):
         return _frame_and_parse(frame, verify)
@@ -515,8 +546,8 @@ def encode_linears_planes(
 
     out = []
     try:
-        for (name, weight, unit), (region, blob, parsed) in _pipeline(
-                prepare_one, finish_one, zip(names, weights, units)):
+        for i, (region, blob, parsed) in _pipeline(prepare_one, finish_one, range(count)):
+            name, weight, unit = names[i], weights[i], units[i]
             if verify:
                 recovered = _read_container_artifact(parsed, device=weight.device, memo=verify_memo)
                 reference = reconstruct_unit(unit, forests, code)
