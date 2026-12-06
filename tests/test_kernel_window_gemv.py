@@ -472,7 +472,7 @@ def test_prepare_value_unit_aligns_a_contiguous_table_view():
         values = torch.arange((1 << L) + 1, device=body.device).to(dtype)[1:]
         assert values.is_contiguous() and values.data_ptr() % 16 == values.element_size()
         if budget := _refused_budget(kg, dtype):
-            with pytest.raises(GrammarError, match=f"grants {budget} B per block"):
+            with pytest.raises(GrammarError, match=rf"a {dtype} table needs .* grants {budget} B per block"):
                 kg.prepare_value_unit(body, (2, 2), L, values, table_dtype=dtype)
             continue
         unit = kg.prepare_value_unit(body, (2, 2), L, values, table_dtype=dtype)
@@ -496,7 +496,7 @@ def test_native_gemv_refuses_invalid_storage(field, dtype, alignment):
     body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
     values = torch.ones(1 << L, dtype=dtype, device=body.device)
     if budget := _refused_budget(kg, dtype):
-        with pytest.raises(GrammarError, match=f"grants {budget} B per block"):
+        with pytest.raises(GrammarError, match=rf"a {dtype} table needs .* grants {budget} B per block"):
             kg.prepare_value_unit(body, (4, 4), L, values, table_dtype=dtype)
         return
     unit = kg.prepare_value_unit(body, (4, 4), L, values, table_dtype=dtype)
