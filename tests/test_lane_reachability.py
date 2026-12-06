@@ -992,7 +992,7 @@ def test_the_core_decides_the_routed_set_against_the_structure():
     routed6 = dict(RATE7_FACTS, structure=STRUCTURE_ROUTED_MOE)
     refusals = decide_lane_requirements(FUSED_LANE, requires, routed6)
     assert len(refusals) == 1 and refusals[0].startswith("column_rates_routed_moe [7]"), refusals
-    assert "routed-expert launch" in refusals[0] and "compact adapter" in refusals[0]
+    assert "routed-expert launch" in refusals[0] and "native class route refuses the stack" in refusals[0]
     assert decide_lane_requirements(FUSED_LANE, requires, dict(RATE7_FACTS, structure=STRUCTURE_DENSE)) == []
     unstated = decide_lane_requirements(FUSED_LANE, requires, RATE7_FACTS)
     assert len(unstated) == 1 and "structure was not read" in unstated[0] \
@@ -1030,7 +1030,7 @@ def test_the_plan_gate_reads_the_structure_and_has_no_passing_default(monkeypatc
     with pytest.raises(ValueError) as caught:
         plan(1792, structure=STRUCTURE_ROUTED_MOE)
     message = str(caught.value)
-    assert "column_rates_routed_moe [7]" in message and "compact adapter" in message
+    assert "column_rates_routed_moe [7]" in message and "native class route refuses" in message
     assert "plan it as a dense structure" in message
     assert plan(1792, structure=STRUCTURE_DENSE) == (7,)
     with pytest.raises(ValueError, match="structure was not read"):

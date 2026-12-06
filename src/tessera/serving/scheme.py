@@ -682,8 +682,8 @@ def refuse_unreachable_lane(lane: str, *, grid: str, q256: int, rate_cap: int,
             f" q256={q256} realises column rates {list(rates)}; the lane reads them on the "
             f"wire (runtime_contract.json native_extensions[{lane}].lane.requires."
             "column_rates) but its routed-expert launch reaches only column_rates_routed_moe "
-            "on the target, so an expert stack at this rung is served by the compact adapter "
-            "and an artifact built to measure the lane on it would measure that adapter. "
+            "on the target, so the native class route refuses an expert stack at this rung "
+            "(no compact adapter serves it) and an artifact built at it would not load. "
             "Re-plan the stack on a rung whose rate set is inside column_rates_routed_moe, "
             "or plan it as a dense structure, which the lane's one-table dense launch reads "
             "at every rate of column_rates.")
