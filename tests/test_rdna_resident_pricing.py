@@ -13,18 +13,14 @@ Covers:
 """
 from __future__ import annotations
 
-from dataclasses import replace
-
 import pytest
 import torch
 
-from tessera import kernel_window_gemv as kg
+from _rdna_units import channel_unit as _channel_unit, live_rdna as _live_rdna, lut_unit as _lut_unit, table_sha256
 from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
-from tessera.compact_prep import WindowLutUnit
 from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T2, NVFP4_T2
 from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from tessera.resident_pricing import (
-    NATIVE_WINDOW_BITS,
     RDNA_PRICING_PLATFORMS,
     RDNA_TILE_ROWS,
     _NVFP4_T2,
@@ -35,75 +31,6 @@ from tessera.resident_pricing import (
 from tessera.serving import rdna_a4_dispatch as rd_a4
 from tessera.serving import rdna_target as rd_target
 from tessera.serving import rdna_window_dispatch as rd_win
-from tessera.serving.backend import probed_platform_token
-from window_pack_reference import pack_bitstream
-
-
-def _pack_rep(codes: torch.Tensor, rates, device: torch.device) -> kg.Repacked:
-    rep = pack_bitstream(codes, list(rates))
-    return replace(
-        rep,
-        words=rep.words.to(device).contiguous(),
-        perm=rep.perm.to(device).contiguous(),
-        runs=rep.runs.to(device).contiguous(),
-    )
-
-
-def _channel_unit(rows: int, cols: int, *, family: str, rates, window_bits: int = NATIVE_WINDOW_BITS,
-                  seed: int = 0, device: torch.device = torch.device("cpu")) -> kg.WindowGemvUnit:
-    gen = torch.Generator().manual_seed(seed)
-    codes = torch.zeros((rows, cols), dtype=torch.int64)
-    for col, rate in enumerate(rates):
-        codes[:, col] = torch.randint(0, 1 << int(rate), (rows,), generator=gen, dtype=torch.int64)
-    rep = _pack_rep(codes, rates, device)
-    size = 1 << window_bits
-    scale = (0.1 + 0.05 * torch.rand(rows, generator=gen, dtype=torch.float32)).to(device).contiguous()
-    init = torch.randint(0, size, (cols,), generator=gen, dtype=torch.int32).to(device).contiguous()
-    if family == "value":
-        table = (torch.randn(size, generator=gen, dtype=torch.float32) * 0.25).to(torch.bfloat16).to(device).contiguous()
-        return kg.WindowGemvUnit(
-            rep=rep, table=table, scale=scale, window_bits=window_bits, plan=kg.Plan(),
-            family="value", initial_state=init, row_offset=0,
-        )
-    codes_of_state = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8).to(device).contiguous()
-    native = torch.arange(256, dtype=torch.uint8, device=device).contiguous()
-    table = torch.zeros(size, dtype=torch.bfloat16, device=device).contiguous()
-    return kg.WindowGemvUnit(
-        rep=rep, table=table, scale=scale,
-        window_bits=window_bits, plan=kg.Plan(),
-        codes_of_state=codes_of_state, native=native,
-        family="e4m3", initial_state=init, row_offset=0,
-    )
-
-
-def _lut_unit(rows: int, cols: int, *, rates, window_bits: int = NATIVE_WINDOW_BITS,
-              global_scale: float = 0.5, seed: int = 0,
-              device: torch.device = torch.device("cpu")) -> WindowLutUnit:
-    gen = torch.Generator().manual_seed(seed)
-    pair_rows = rows // 2
-    codes = torch.zeros((pair_rows, cols), dtype=torch.int64)
-    for col, rate in enumerate(rates):
-        codes[:, col] = torch.randint(0, 1 << int(rate), (pair_rows,), generator=gen, dtype=torch.int64)
-    rep = _pack_rep(codes, rates, device)
-    size = 1 << window_bits
-    table = torch.randint(0, 256, (size,), generator=gen, dtype=torch.uint8).to(device).contiguous()
-    scale_plane = torch.randint(0, 256, ((cols // 16) * pair_rows,), generator=gen, dtype=torch.uint8).to(device).contiguous()
-    scale_lut = torch.randint(16, 80, (16,), generator=gen, dtype=torch.uint8).to(device).contiguous()
-    init = torch.randint(0, size, (cols,), generator=gen, dtype=torch.int32).to(device).contiguous()
-    return WindowLutUnit(
-        rep=rep, codes=table, scale_plane=scale_plane, scale_lut=scale_lut,
-        global_scale=float(global_scale), window_bits=window_bits,
-        rows=rows, cols=cols, arity=2, half=16, initial_state=init, row_offset=0,
-    )
-
-
-def _live_rdna() -> str:
-    if not (torch.cuda.is_available() and getattr(torch.version, "hip", None)):
-        pytest.skip("requires live ROCm gfx1151 or gfx1201")
-    token = probed_platform_token(torch.device("cuda:0"), torch)
-    if token not in RDNA_REGDIRECT_PLATFORMS:
-        pytest.skip(f"requires live ROCm gfx1151 or gfx1201, got {token}")
-    return token
 
 
 def test_rdna_pricing_leaf_constants_match_owners():
@@ -206,15 +133,18 @@ def _assert_served_equals_priced(device: torch.device, platform: str, *, warm=No
             expected_stack = 4 * experts
         layouts = [
             {"expert": e, "group": "w13", "projection": role, "rows": 64, "cols": 64,
-             "rates": rates_gu[e], "window_bits": 14}
-            for e in range(experts) for role in ("gate_proj", "up_proj")
+             "rates": rates_gu[e], "window_bits": 14, "table_sha256": table_sha256(unit)}
+            for e in range(experts) for role, unit in (("gate_proj", g[e]), ("up_proj", u[e]))
         ] + [
             {"expert": e, "group": "w2", "projection": "down_proj", "rows": 64, "cols": 64,
-             "rates": rates_dn[e], "window_bits": 14}
+             "rates": rates_dn[e], "window_bits": 14, "table_sha256": table_sha256(d[e])}
             for e in range(experts)
         ]
+        from tessera.table_plan import rdna_routed_table_plan
+
         priced_units, priced_stack = rdna_routed_stack_resident_bytes(
             pub_family, experts, layouts, backend=platform, activation_contract=contract,
+            table_plan=rdna_routed_table_plan,
         )
         assert priced_units == owner.resident_bytes()
         assert priced_stack == expected_stack

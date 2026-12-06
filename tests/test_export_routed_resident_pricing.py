@@ -411,7 +411,7 @@ def _single_profile_stack_layouts(rates_w13, rates_w2) -> list:
             for expert in range(EXPERTS):
                 layouts.append({"group": group, "projection": part, "expert": expert,
                                 "rows": INTER if group == "w13" else HIDDEN, "cols": len(rates), "rates": rates,
-                                "window_bits": WINDOW_BITS, "table_sha256": "one table"})
+                                "window_bits": WINDOW_BITS, "table_sha256": hashlib.sha256(b"one table").hexdigest()})
     return layouts
 
 
@@ -441,10 +441,8 @@ def test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables(monkeypatch):
         family, EXPERTS, layouts, expert_classes=metadata["expert_classes"], native_library=library) == priced
 
 
-@pytest.fixture(scope="module", params=[(None, "e4m3mma"), ("sm_86", "e4m3"), ("sm_121", "e4m3mma")])
-def exported(tmp_path_factory, request):
+def _export(tmp_path_factory, request, target, library):
     """Export real E4M3 wires for two experts with native-valid TP2 cuts."""
-    target, library = request.param
     base = tmp_path_factory.getbasetemp()
     out = (base.parent if hasattr(request.config, "workerinput") else base) / f"routed-pricing-{target}"
     tensors = moe_write._checkpoint(experts=EXPERTS, inter=INTER)
@@ -468,6 +466,16 @@ def exported(tmp_path_factory, request):
         wires = {key: handle.get_tensor(key).numpy().tobytes()
                  for key in handle.keys() if key.startswith(STACK) and key.endswith(".wire")}
     return manifest, wires, tensors
+
+
+@pytest.fixture(scope="module", params=[(None, "e4m3mma"), ("sm_86", "e4m3"), ("sm_121", "e4m3mma")])
+def exported(tmp_path_factory, request):
+    return _export(tmp_path_factory, request, *request.param)
+
+
+@pytest.fixture(scope="module")
+def exported_rdna(tmp_path_factory, request):
+    return _export(tmp_path_factory, request, "gfx1201", "e4m3mma")
 
 
 def _served_rows(wires: dict) -> dict:
@@ -752,22 +760,19 @@ def _stale(manifest, extra):
     return stale
 
 
-def test_the_repricer_prices_by_the_declared_platform_and_moves_shared_candidate_prices(exported):
-    """A manifest declaring an RDNA target is refused by name (its routed
-    stacks are the RDNA accountant's), and a repriced module's private price
-    in ``shared_candidate_resident_pricing`` moves with it, so the block's
-    private plus shared composition still adds up."""
+def test_the_repricer_moves_shared_candidate_prices(exported):
+    """A repriced module's private price in ``shared_candidate_resident_pricing``
+    moves with it, so the block's private plus shared composition still adds up.  The
+    private price is the module's price less its shared groups (``build_pricing``); one
+    that is not is refused, even when the block's total was moved to match it."""
     import copy
 
     from tessera import shared_candidate as sc
 
     manifest, wires, _tensors = exported
-    rdna = dict(manifest, target_platform="gfx1201")
-    with pytest.raises(ValueError, match="target_platform 'gfx1201' prices routed stacks with the gfx1201"):
-        export.reprice_routed_tables(rdna, wires.__getitem__)
     components = [{"name": name, "shape": [4 if i == 0 else 2, 8], "dtype": "int64", "layout": "contiguous",
                    "bytes": (4 if i == 0 else 2) * 8 * 8} for i, name in enumerate(sc.COMPONENT_NAMES)]
-    private = manifest["modules"][STACK]["resident_bytes_resident_mode"]
+    private = manifest["modules"][STACK]["resident_bytes_resident_mode"] - sum(c["bytes"] for c in components)
     priced = copy.deepcopy(manifest)
     priced["shared_candidate_resident_pricing"] = sc.validate_pricing({
         "schema": sc.PRICING_SCHEMA, "scope": "per_process_rank_device",
@@ -784,6 +789,118 @@ def test_the_repricer_prices_by_the_declared_platform_and_moves_shared_candidate
         "resident_bytes": private + sum(c["bytes"] for c in components)})
     with pytest.raises(ValueError, match="shared_candidate_resident_pricing.*missing"):
         export.reprice_routed_tables(missing, wires.__getitem__)
+    skewed = copy.deepcopy(priced)
+    skewed["shared_candidate_resident_pricing"]["private_resident_bytes"][STACK] += 1
+    skewed["shared_candidate_resident_pricing"]["resident_bytes"] += 1
+    sc.validate_pricing(skewed["shared_candidate_resident_pricing"])
+    with pytest.raises(ValueError, match="private"):
+        export.reprice_routed_tables(skewed, wires.__getitem__)
+
+
+def test_the_repricer_refuses_a_wire_that_is_not_its_roles(exported_rdna):
+    """Each role reads the wire of its own storage expert and projection.  A role pointed at
+    another expert's wire of the same shape would price that expert's table twice and the
+    other's not at all, so it is refused by name."""
+    import copy
+
+    manifest, wires, _tensors = exported_rdna
+    roles = {(role["storage_expert"], role["role"]): role for role in manifest["modules"][STACK]["roles"]}
+    for source, target in (((1, "up_proj"), (0, "up_proj")), ((1, "down_proj"), (1, "gate_proj"))):
+        swapped = copy.deepcopy(manifest)
+        moved = next(role for role in swapped["modules"][STACK]["roles"]
+                     if (role["storage_expert"], role["role"]) == source)
+        moved["wire"] = roles[target]["wire"]
+        with pytest.raises(ValueError, match="must read its own wire"):
+            export.reprice_routed_tables(swapped, wires.__getitem__)
+    # A renamed tensor+wire pair under the same storage expert id must still match the declared projection.
+    spoofed = copy.deepcopy(manifest)
+    spoofed_wires = dict(wires)
+    moved = next(role for role in spoofed["modules"][STACK]["roles"]
+                 if (role["storage_expert"], role["role"]) == (1, "up_proj"))
+    moved["tensor"] = f"{STACK}.1.review_extra.weight"
+    moved["wire"] = f"{STACK}.1.review_extra.wire"
+    spoofed_wires[moved["wire"]] = wires[roles[0, "up_proj"]["wire"]]
+    with pytest.raises(ValueError, match="projection"):
+        export.reprice_routed_tables(spoofed, spoofed_wires.__getitem__)
+    # Legitimate shard aliases (e.g. w3 -> up_proj) remain accepted.
+    aliased = copy.deepcopy(manifest)
+    aliased_wires = dict(wires)
+    moved_alias = next(role for role in aliased["modules"][STACK]["roles"]
+                       if (role["storage_expert"], role["role"]) == (1, "up_proj"))
+    orig_wire = moved_alias["wire"]
+    moved_alias["tensor"] = f"{STACK}.1.w3.weight"
+    moved_alias["wire"] = f"{STACK}.1.w3.wire"
+    aliased_wires[moved_alias["wire"]] = wires[orig_wire]
+    assert export.reprice_routed_tables(aliased, aliased_wires.__getitem__)["modules"][STACK][
+        "resident_bytes_resident_mode"
+    ] == manifest["modules"][STACK]["resident_bytes_resident_mode"]
+
+
+def test_the_repricer_refuses_a_library_or_contract_it_cannot_price(exported_rdna):
+    """An invalid ``native_library`` or ``activation_contract`` (including explicit ``null``)
+    is refused rather than written back, while a legacy omitted ``activation_contract``
+    resolves through the canonical validator."""
+    import copy
+
+    manifest, wires, _tensors = exported_rdna
+    for field in ("native_library", "activation_contract"):
+        broken = copy.deepcopy(manifest)
+        broken["modules"][STACK][field] = "invalid"
+        with pytest.raises(ValueError, match=field):
+            export.reprice_routed_tables(broken, wires.__getitem__)
+    null_contract = copy.deepcopy(manifest)
+    null_contract["modules"][STACK]["activation_contract"] = None
+    with pytest.raises(ValueError, match="activation_contract"):
+        export.reprice_routed_tables(null_contract, wires.__getitem__)
+    omitted_contract = copy.deepcopy(manifest)
+    omitted_contract["modules"][STACK].pop("activation_contract")
+    repriced = export.reprice_routed_tables(omitted_contract, wires.__getitem__)
+    assert (repriced["modules"][STACK]["resident_bytes_resident_mode"]
+            == manifest["modules"][STACK]["resident_bytes_resident_mode"])
+
+
+def test_the_repricer_refuses_a_rank_roster_it_cannot_price(exported_rdna):
+    """A ``tp_size`` that is not a positive integer, and per-rank rows that do not price
+    ranks ``0 .. tp_size - 1`` exactly once, are refused rather than written back."""
+    import copy
+
+    manifest, wires, _tensors = exported_rdna
+    ranks = manifest["totals"]["per_rank"]["ranks"]
+    for tp_size, rows in ((2, []), (2, [ranks[0], ranks[0]]), (2, ranks[:1]), (1, ranks), (0, ranks),
+                          ("2", ranks), (2, [dict(ranks[0]), dict(ranks[1], rank=2)])):
+        broken = copy.deepcopy(manifest)
+        broken["totals"]["per_rank"].update(tp_size=tp_size, ranks=copy.deepcopy(rows))
+        with pytest.raises(ValueError, match="rank"):
+            export.reprice_routed_tables(broken, wires.__getitem__)
+
+
+def test_an_rdna_manifest_is_priced_by_the_tables_its_owner_holds(exported_rdna, monkeypatch):
+    """A gfx1201 export prices the routed stack by the tables the RDNA owner holds: the
+    wires' units build an owner that holds one E4M3 table for every expert and projection,
+    and its bytes plus the inverse map are the manifest's price.  A manifest written before
+    the RDNA lane shared tables (one table per expert and projection) is repriced to the
+    current one, which is its own fixed point."""
+    from tessera import kernel_wire
+    from tessera.compact_prep import prepare_window_compact
+    from tessera.serving import rdna_target, rdna_window_dispatch
+
+    manifest, wires, _tensors = exported_rdna
+    record = manifest["modules"][STACK]
+    # The word repack is a CUDA kernel; its CPU stand-in leaves the words as allocated.
+    # Residency counts allocations, and the tables come from the wires.
+    monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, context="": "gfx1201")
+    units = [[prepare_window_compact(parse_compact_expert(wires[f"{STACK}.{e}.{part}.wire"], device="cpu")[0],
+                                     device="cpu", plan=kg.Plan()) for e in range(EXPERTS)]
+             for part in ("gate_proj", "up_proj", "down_proj")]
+    owner = rdna_window_dispatch.prepare_rdna_window_moe_from_units(*units, family="e4m3", device="cpu",
+                                                                    warm=lambda *_: None)
+    assert tuple(owner.w13.tables.shape) == (1, 1, 1 << WINDOW_BITS) and owner.w2.tables is owner.w13.tables
+    assert record["resident_bytes_resident_mode"] == owner.resident_bytes() + 4 * EXPERTS
+    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+    stale = _stale(manifest, (len(record["roles"]) - 1) * (1 << WINDOW_BITS))
+    assert stale != manifest
+    assert export.reprice_routed_tables(stale, wires.__getitem__) == manifest
 
 
 def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
@@ -831,24 +948,8 @@ def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
         export.reprice_routed_tables(mismatched_schedule, schedule_wires.__getitem__)
 
 
-@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
-    ("BF16", 1024, "sm_121", "value", 2, 128, 128),
-    ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
-    ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
-    ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
-])
-@pytest.mark.parametrize("tables", ["shared", "distinct"])
-def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
-        tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
-    """Priced == written == served for all four CUDA routed libraries on real
-    exported wires, with both one shared table and heterogeneous per-expert
-    tables (gate/down shared [1, 2^14], up distinct [2, 2^14])."""
-    from tessera import kernel_wire, routed_fused_e2m1 as fp4
-    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
-    from tessera.native_window_moe import WindowUnitAxis
-    from tessera.serving import nvfp4_moe_route
-    from tessera.unit_codec import served_table_sha256
-
+def _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter, tables):
+    """Export two experts' real wires; ``distinct`` gives each expert's up its own window seed."""
     experts = 2
     monkeypatch.setattr(moe_write, "HIDDEN", hidden)
     tensors = moe_write._checkpoint(experts=experts, inter=inter)
@@ -886,6 +987,30 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
     parsed = {(role["group"], role["role"], role["storage_expert"]): parse_compact_expert(
                   wires[role["wire"]], device="cpu")[0]
               for role in record["roles"]}
+    return manifest, record, wires, parsed
+
+
+@pytest.mark.parametrize("grid,q256,target,library,element_bytes,hidden,inter", [
+    ("BF16", 1024, "sm_121", "value", 2, 128, 128),
+    ("E4M3", 1024, "sm_86", "e4m3", 2, 128, 128),
+    ("E4M3", 1024, "sm_121", "e4m3mma", 1, 128, 128),
+    ("E2M1x2", 896, "sm_121", "e2m1", 1, 256, 256),
+])
+@pytest.mark.parametrize("tables", ["shared", "distinct"])
+def test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct(
+        tmp_path, monkeypatch, native_cpu_control, grid, q256, target, library, element_bytes, hidden, inter, tables):
+    """Priced == written == served for all four CUDA routed libraries on real
+    exported wires, with both one shared table and heterogeneous per-expert
+    tables (gate/down shared [1, 2^14], up distinct [2, 2^14])."""
+    from tessera import kernel_wire, routed_fused_e2m1 as fp4
+    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
+    from tessera.native_window_moe import WindowUnitAxis
+    from tessera.serving import nvfp4_moe_route
+    from tessera.unit_codec import served_table_sha256
+
+    experts = 2
+    manifest, record, wires, parsed = _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter,
+                                                          tables)
     digests = {served_table_sha256(wire.metadata) for wire in parsed.values()}
     assert len(digests) == (1 if tables == "shared" else 3)
 
@@ -921,4 +1046,42 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
         assert tuple(int(t.shape[0]) for t in held) == (1, 2, 1)
         assert held[0] is held[2] and held[1] is not held[0] and held[1].data_ptr() != held[0].data_ptr()
     assert record["resident_bytes_resident_mode"] == actual
+    assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+
+
+@pytest.mark.parametrize("grid,q256,family,hidden,inter", [
+    ("BF16", 1024, "value", 128, 128),
+    ("E4M3", 1024, "e4m3", 128, 128),
+    ("E2M1x2", 896, "e2m1", 256, 256),
+])
+@pytest.mark.parametrize("tables", ["shared", "distinct"])
+def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkeypatch, grid, q256, family, hidden,
+                                                                inter, tables):
+    """Priced == written == served for the three RDNA routed families on real gfx1201 wires.
+    One shared table: one [1, 1, 2^14] bank that w2 reads.  Each expert's up on its own window
+    seed: w13 holds [2, 2, 2^14] and w2 its own [1, 1, 2^14]."""
+    from tessera import kernel_wire
+    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
+    from tessera.serving import rdna_a4_dispatch, rdna_target, rdna_window_dispatch
+
+    experts = 2
+    manifest, record, wires, parsed = _export_two_experts(tmp_path, monkeypatch, grid, q256, "gfx1201", hidden, inter,
+                                                          tables)
+    monkeypatch.setattr(kernel_wire, "window_repack_stream_cuda", lambda plane, *, out, **_kw: out)
+    monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, context="": "gfx1201")
+    prepare = (prepare_window_lut_compact if family == "e2m1"
+               else partial(prepare_window_compact, plan=kg.Plan()))
+    units = [[prepare(parsed["w2" if part == "down_proj" else "w13", part, e], device="cpu") for e in range(experts)]
+             for part in ("gate_proj", "up_proj", "down_proj")]
+    if family == "e2m1":
+        owner = rdna_a4_dispatch.prepare_rdna_a4_moe_from_units(*units, device="cpu", gs13=2.0, gs2=2.0,
+                                                                warm=lambda *_: None)
+    else:
+        owner = rdna_window_dispatch.prepare_rdna_window_moe_from_units(*units, family=family, device="cpu",
+                                                                        warm=lambda *_: None)
+    shared = tables == "shared"
+    assert tuple(owner.w13.tables.shape) == ((1, 1) if shared else (2, 2)) + (1 << WINDOW_BITS,)
+    assert tuple(owner.w2.tables.shape) == (1, 1, 1 << WINDOW_BITS)
+    assert (owner.w2.tables is owner.w13.tables) == shared
+    assert record["resident_bytes_resident_mode"] == owner.resident_bytes() + (0 if family == "e2m1" else 4 * experts)
     assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest

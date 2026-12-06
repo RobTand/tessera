@@ -143,6 +143,23 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_units",
+    srcs = [
+        "_rdna_units.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        ":window_pack_reference",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_wmma_bounds",
     srcs = [
         "_rdna_wmma_bounds.py",
@@ -2926,6 +2943,7 @@ ts_py_library(
         "_rdna_route_checks.py",
         "_rdna_staging_check.py",
         "_rdna_sum_routes_isa.py",
+        "_rdna_units.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "_short_conv.py",
@@ -3371,6 +3389,7 @@ ts_py_library(
         "test_rdna_regdirect_two_term.py",
         "test_rdna_resident_pricing.py",
         "test_rdna_serving_dispatch.py",
+        "test_rdna_shared_tables.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
         "test_rdna_wmma_arith_probe.py",
@@ -7933,6 +7952,9 @@ ts_py_library(
         "//src/tessera:routed_fused_e2m1",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/rdna_a4_dispatch",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/rdna_window_dispatch",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:shared_candidate",
@@ -12033,6 +12055,7 @@ ts_py_library(
         "_rdna_route_checks.py",
         "_rdna_staging_check.py",
         "_rdna_sum_routes_isa.py",
+        "_rdna_units.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "_short_conv.py",
@@ -12477,6 +12500,7 @@ ts_py_library(
         "test_rdna_regdirect_two_term.py",
         "test_rdna_resident_pricing.py",
         "test_rdna_serving_dispatch.py",
+        "test_rdna_shared_tables.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
         "test_rdna_wmma_arith_probe.py",
@@ -20039,8 +20063,6 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:compact_prep",
-        "//src/tessera:kernel_window_gemv",
         "//src/tessera:metadata",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect",
@@ -20050,11 +20072,11 @@ ts_py_library(
         "//src/tessera:rdna_window",
         "//src/tessera:resident_pricing",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/backend",
         "//src/tessera:serving/rdna_a4_dispatch",
         "//src/tessera:serving/rdna_target",
         "//src/tessera:serving/rdna_window_dispatch",
-        ":window_pack_reference",
+        "//src/tessera:table_plan",
+        ":_rdna_units",
     ],
 )
 
@@ -20118,6 +20140,7 @@ ts_py_library(
         "//src/tessera:rdna_regdirect_a4",
         "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:resident_pricing",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
@@ -20142,6 +20165,60 @@ ts_py_library(
         "//src/tessera:wire",
         ":_rdna_gather_isa",
         ":window_pack_reference",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_shared_tables",
+    path = "tests/test_rdna_shared_tables.py",
+    library = ":test_rdna_shared_tables_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_shared_tables.bytes",
+    path = "tests/test_rdna_shared_tables.py",
+    library = ":test_rdna_shared_tables_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_shared_tables_lib",
+    srcs = [
+        "test_rdna_shared_tables.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:export_serving",
+        "//src/tessera:metadata",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_fragment_wire_a4",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:rdna_regdirect_a4",
+        "//src/tessera:rdna_regdirect_bf16",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/rdna_a4_dispatch",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/rdna_window_dispatch",
+        "//src/tessera:table_plan",
+        ":_rdna_units",
     ],
 )
 
