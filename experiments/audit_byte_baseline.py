@@ -860,15 +860,20 @@ def fragment_hashes() -> dict:
 def rdna_column_slot_hashes() -> dict:
     """A fractional rung mixes rates inside K=16 groups, so RDNA sorts single columns into slots.
 
-    A real E4M3 unit at q256 896 (rates 3 and 4, 32 columns each) must decode its serialized BODY,
-    restore it, and hold the bytes ``resident_bytes`` prices with a per-column ``kperm``. The unit is
-    64 x 64 so the row adds little to this test's time.
+    A real E4M3 unit at q256 896 (rates 3 and 4, 32 columns each) goes through the production
+    preparation: ``parse_compact_wire`` and ``prepare_window_compact`` on the serialized artifact, then
+    ``repack_e4m3_stack``. The stack must decode the window states, restore the bytes of the
+    artifact's own BODY plane, and hold exactly the bytes ``resident_bytes`` prices with a per-column
+    ``kperm``. The unit is 64 x 64 so the row adds little to this test's time.
     """
+    from tessera import rdna_regdirect
+    from tessera.compact_prep import parse_compact_wire, prepare_window_compact
+    from tessera.container import plane_ranges
     from tessera.decode import replay_window
     from tessera.encode import encode_unit
     from tessera.export import _plan_for
-    from tessera.rdna_fragment_wire import decode_rdna_fragment, repack_fragment as repack_rdna
-    from tessera.rdna_regdirect import resident_bytes
+    from tessera.planes import PlaneKind
+    from tessera.rdna_fragment_wire import decode_rdna_fragment
     from tessera.trellis import ConvCode
     from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
     from tessera.wire import pack_body
@@ -880,26 +885,28 @@ def rdna_column_slot_hashes() -> dict:
                        rates, completion=0, span=recipe.span, scale_plane=recipe.scale_plane, body=recipe.body,
                        window_bits=recipe.window_bits, window_seed=recipe.window_seed,
                        window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma, scale_refit=2)
-    _m, _r, blob = build_unit_artifact(unit, "fragment-audit", forests, q256, ConvCode())
-    parsed = parse_unit_artifact(blob)
-    table = torch.tensor(E4M3_GRID.native, dtype=torch.uint8)[parsed.unit.window_codes.long()]
-    body = pack_body(parsed.unit.body_bits, rates)
+    manifest, region, blob = build_unit_artifact(unit, "fragment-audit", forests, q256, ConvCode())
+    body = next(bytes(region[start:start + size]) for plane, start, size, _ in
+                plane_ranges(manifest, manifest.terminals[0]) if plane.kind == PlaneKind.BODY)
+    bits = parse_unit_artifact(blob).unit.body_bits
     # Columns are independent shift registers, so each rate's columns replay on their own.
     column_rates = torch.tensor(rates)
-    state = torch.empty(parsed.unit.body_bits.shape, dtype=torch.long)
+    state = torch.empty(bits.shape, dtype=torch.long)
     for rate in sorted(set(rates)):
         columns = (column_rates == rate).nonzero().flatten()
-        state[:, columns] = replay_window(parsed.unit.body_bits[:, columns], 14, rate)
+        state[:, columns] = replay_window(bits[:, columns], 14, rate)
+    prepared = prepare_window_compact(parse_compact_wire(blob, device="cpu"), device="cpu", family="e4m3")
+    table = prepared.native[prepared.codes_of_state.long()]
     identity = (torch.arange(1 << 14) & 255).to(torch.uint8)[None]
     for group, count in (("gate_up", 2), ("down", 1)):
         label = f"fragment-{group}-q{q256}"
-        rdna = repack_rdna((body,) * count, rates, rows=n, cols=n, projection_group=group, window_bits=14)
-        result[label + "/rdna_kperm_entries"] = rdna.kperm.numel()
-        result[label + "/rdna_resident_bytes"] = rdna.residency_bytes() + table.nbytes + 4 * count * n
-        result[label + "/rdna_priced_bytes"] = resident_bytes(n, rates, projection_group=group, window_bits=14,
-                                                              table_experts=1, tables_per_expert=1)
-        codes = decode_rdna_fragment(rdna, identity)[0] & ((1 << column_rates) - 1).to(torch.uint8)
-        payloads = {"rdna_decode": decode_rdna_fragment(rdna, table).numpy().tobytes(),
+        stack = rdna_regdirect.repack_e4m3_stack([(prepared,) * count], table_experts=1, tables_per_expert=1)
+        result[label + "/rdna_kperm_entries"] = stack.wire.kperm.numel()
+        result[label + "/rdna_resident_bytes"] = rdna_regdirect.prepared_bytes(stack)
+        result[label + "/rdna_priced_bytes"] = rdna_regdirect.resident_bytes(
+            n, rates, projection_group=group, window_bits=14, table_experts=1, tables_per_expert=1)
+        codes = decode_rdna_fragment(stack.wire, identity)[0] & ((1 << column_rates) - 1).to(torch.uint8)
+        payloads = {"rdna_decode": decode_rdna_fragment(stack.wire, stack.tables).numpy().tobytes(),
                     "reference": table[state].repeat(count, 1).numpy().tobytes(),
                     "rdna_restored_body": b"".join(pack_body(plane, rates) for plane in codes),
                     "body": body * count}
