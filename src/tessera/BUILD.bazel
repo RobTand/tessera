@@ -1054,6 +1054,21 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "metal_ops",
+    srcs = [
+        "metal_ops.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+        ":metal_kernels",
+        ":metal_planes",
+        ":metal_reference",
+        ":window_layout",
+    ],
+)
+
+ts_py_library(
     name = "metal_planes",
     srcs = [
         "metal_planes.py",
