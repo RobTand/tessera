@@ -135,8 +135,8 @@ def test_serving_parts_loads_by_file_path(tmp_path, monkeypatch):
         standalone.require_json({"rank": manifest}, "manifest")
 
 
-def _load_by_path(tmp_path, isolated):
-    spec = importlib.util.spec_from_file_location(f"fresh_parts_{tmp_path.name}", parts.__file__)
+def _load_by_path(tmp_path, isolated, path=parts.__file__):
+    spec = importlib.util.spec_from_file_location(f"fresh_parts_{tmp_path.name}", path)
     standalone = importlib.util.module_from_spec(spec)
     for name in tuple(sys.modules):
         if name == "tessera" or name.startswith("tessera."):
@@ -189,6 +189,20 @@ def test_by_path_version_read_leaves_process_state_alone(tmp_path, monkeypatch):
         isolated.setattr(Path, "read_text", recording)
         _load_by_path(tmp_path, isolated).validate_explicit_plan({}, {}, {})
     assert seen and set(seen) == {(sys.argv[0], False)}
+
+
+def test_by_path_reload_keeps_the_sibling_package(tmp_path, monkeypatch):
+    linked = tmp_path / "linked"
+    linked.symlink_to(Path(parts.__file__).parent, target_is_directory=True)
+    with monkeypatch.context() as isolated:
+        first = _load_by_path(tmp_path, isolated)
+        first.validate_explicit_plan({}, {}, {})
+        package = sys.modules[first.__package__]
+        for path in (parts.__file__, linked / "serving_parts.py"):
+            again = _load_by_path(tmp_path, isolated, path)
+            assert again.__package__ == first.__package__ and sys.modules[again.__package__] is package, path
+            again.validate_explicit_plan({}, {}, {})
+        assert sys.modules[package.__name__ + ".serving"].__version__ == package.__version__
 
 
 def test_partitions_keep_whole_layers_and_balance_lfm_routed_stack_range():
