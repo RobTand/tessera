@@ -203,13 +203,20 @@ class MetalPlanes:
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class MetalFusedUnit:
-    """A ``tessera.fused`` container's members, in container order."""
+    """A ``tessera.fused`` container's members, in container order: one family and width, a rung each."""
 
     roles: "tuple[tuple[str, MetalPlanes], ...]"
 
     def __post_init__(self) -> None:
         if not self.roles:
             raise GrammarError("a fused unit holds at least one role")
+        names = [name for name, _ in self.roles]
+        if len(set(names)) != len(names):
+            raise GrammarError(f"fused roles duplicate name(s): {names}")
+        if len({(planes.family, planes.cols) for _, planes in self.roles}) != 1:
+            raise GrammarError(
+                f"fused roles disagree on (family, cols): {[(n, p.family, p.cols) for n, p in self.roles]}; "
+                "a fused module's roles share both (FUSED_MODULE_FIELDS)")
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -341,18 +348,22 @@ def validate_metal_planes(planes: MetalPlanes, bank: MetalTableBank) -> None:
         raise GrammarError(f"initial_state: outside 0..{(1 << planes.window_bits) - 1}")
     table = bank.get(planes.table_key)
     _array("table", table, _table_dtype(planes.grid_name), 1, (1 << planes.window_bits,))
-    _check_scales(planes, rows, cols, arity)
+    _check_scales(planes, rows, cols, arity, plane=fmt["plane"])
 
 
-def _check_scales(planes: MetalPlanes, rows: int, cols: int, arity: int) -> None:
+def _check_scales(planes: MetalPlanes, rows: int, cols: int, arity: int, *, plane: str) -> None:
     lut = (planes.scale_plane, planes.scale_lut, planes.global_scale, planes.half)
     if planes.row_scale is not None:
+        if plane != "channel":
+            raise GrammarError(f"{planes.family} uses scale plane {plane!r}, not CHANNEL row_scale")
         if any(v is not None for v in lut):
             raise GrammarError("a CHANNEL unit (row_scale) carries no LUT scale fields")
         row_scale = _array("row_scale", planes.row_scale, np.float32, 1, (rows,))
         if not np.isfinite(row_scale).all():
             raise GrammarError("row_scale: non-finite")
         return
+    if plane == "channel":
+        raise GrammarError(f"{planes.family} uses scale plane 'channel' and requires row_scale")
     if any(v is None for v in lut):
         raise GrammarError("a unit with no row_scale carries the LUT scale fields: scale_plane, scale_lut, global_scale, half")
     half = _int("half", planes.half, 1)
@@ -402,6 +413,9 @@ def validate_metal_routed_stack(stack: MetalRoutedStack, bank: MetalTableBank) -
             if (planes.rows, planes.cols, planes.family) != (first.rows, first.cols, first.family):
                 raise GrammarError(f"{name}.experts[{e}]: rows/cols/family differ from expert 0")
     gate, up, down = (p.experts[0] for p in stack.projections)
+    if len({gate.family, up.family, down.family}) != 1:
+        raise GrammarError(f"gate {gate.family}, up {up.family}, down {down.family}: a routed stack's "
+                           "projections share one family (routed_fused.fused_routed_window_supported)")
     if (gate.rows, gate.cols) != (up.rows, up.cols) or (down.cols, down.rows) != (gate.rows, gate.cols):
         raise GrammarError(
             f"gate {gate.rows}x{gate.cols}, up {up.rows}x{up.cols}, down {down.rows}x{down.cols}: "

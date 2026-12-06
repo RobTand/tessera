@@ -28,10 +28,6 @@ def _cut(kind, rows, cols):
     return (r0, rows), (c0, cols)
 
 
-def _bits(a):
-    return np.ascontiguousarray(a, np.float32).view(np.uint32)
-
-
 def _weights(family, kind="uniform", size="compact", seed=1):
     """``(blob, reference weights float32 [rows, cols])``."""
     blob, unit, forests = fx.unit(family, kind, size, seed=seed)
@@ -50,7 +46,7 @@ def test_e4m3_bytes_are_the_hardware_floats():
     nan = np.isnan(torch_value)
     assert nan[0x7F] and nan[0xFF] and int(nan.sum()) == 2
     assert np.isnan(got[nan]).all()
-    assert np.array_equal(_bits(got)[~nan], _bits(torch_value)[~nan])
+    assert np.array_equal(fx.bits(got)[~nan], fx.bits(torch_value)[~nan])
     assert ref.e4m3fn_to_float32(np.array([0x7E, 0xFE, 0x80, 0x00], np.uint8)).tolist() == [
         448.0, -448.0, -0.0, 0.0]
     assert math.copysign(1, float(ref.e4m3fn_to_float32(np.uint8(0x80)))) == -1
@@ -61,8 +57,8 @@ def test_bf16_bits_are_the_hardware_floats():
     want = torch.from_numpy(bits.copy()).view(torch.bfloat16).float().numpy()
     got = ref.bf16_int16_to_float32(bits)
     nan = np.isnan(want)
-    assert np.array_equal(_bits(got)[~nan], _bits(want)[~nan]) and np.isnan(got[nan]).all()
-    assert _bits(ref.bf16_int16_to_float32(np.array([0, -(1 << 15)], np.int16))).tolist() == [0, 0x80000000]
+    assert np.array_equal(fx.bits(got)[~nan], fx.bits(want)[~nan]) and np.isnan(got[nan]).all()
+    assert fx.bits(ref.bf16_int16_to_float32(np.array([0, -(1 << 15)], np.int16))).tolist() == [0, 0x80000000]
 
 
 def test_e2m1_nibbles_are_the_hardware_floats():
@@ -87,7 +83,7 @@ def test_decode_is_bit_exact_against_the_reference_decoder(family, kind, cut):
     assert (planes.row_offset != 0) == (cut in ("rows", "both")) and planes.initial_state.any() == (planes.row_offset != 0)
     got = ref.decode_metal_weights(planes, bank)
     assert got.dtype == np.float32 and got.shape == (r1 - r0, c1 - c0)
-    assert np.array_equal(_bits(got), _bits(want[r0:r1, c0:c1]))
+    assert np.array_equal(fx.bits(got), fx.bits(want[r0:r1, c0:c1]))
 
 
 @pytest.mark.parametrize("kind", ["uniform", "mixed", "wide"])
@@ -97,18 +93,10 @@ def test_decode_is_bit_exact_over_more_than_one_tile(family, kind):
     bank = mp.MetalTableBank()
     planes = mp.prepare_metal_unit(blob, bank)
     assert planes.n_tiles == 2
-    assert np.array_equal(_bits(ref.decode_metal_weights(planes, bank)), _bits(want))
+    assert np.array_equal(fx.bits(ref.decode_metal_weights(planes, bank)), fx.bits(want))
     half = planes.rows // 2 - planes.rows // 2 % 2
     cut = mp.prepare_metal_unit(blob, bank, rows=(half, planes.rows))
-    assert np.array_equal(_bits(ref.decode_metal_weights(cut, bank)), _bits(want[half:]))
-
-
-def _zero_some_entries(table, grid_name, negative):
-    """The table with every fourth state's value ``+0.0`` (or ``-0.0``): a nibble at a time on the pair grid."""
-    table = table.copy()
-    zero = {"BF16": -(1 << 15), "E4M3": 0x80}.get(grid_name, 0x88) if negative else 0
-    table[np.arange(table.size) % 4 == 0] = zero
-    return table
+    assert np.array_equal(fx.bits(ref.decode_metal_weights(cut, bank)), fx.bits(want[half:]))
 
 
 @pytest.mark.parametrize("family", fx.FAMILIES)
@@ -121,7 +109,7 @@ def test_a_negative_zero_keeps_its_sign_bit_through_decode_and_gather(family):
     for negative in (False, True):
         banks.append(mp.MetalTableBank())
         banks[-1]._rows[planes.table_key] = mp._align16(
-            _zero_some_entries(bank.get(planes.table_key), planes.grid_name, negative))
+            fx.zero_some_entries(bank.get(planes.table_key), planes.grid_name, negative))
     ids = np.arange(planes.rows, dtype=np.int64)
     for read in (lambda b: ref.decode_metal_weights(planes, b), lambda b: ref.gather_metal_rows(planes, b, ids)):
         positive, negative = (read(b) for b in banks)
@@ -130,18 +118,9 @@ def test_a_negative_zero_keeps_its_sign_bit_through_decode_and_gather(family):
         flipped = np.signbit(negative[zero])
         assert (negative[zero] == 0).all() and flipped.any()
         assert flipped.all() or planes.arity == 2, "a pair's other row may be an untouched +0"
-        assert np.array_equal(_bits(negative[~zero]), _bits(positive[~zero]))
-        assert np.array_equal(_bits(positive[~zero]), _bits(want[~zero])), "every other state is untouched"
-        assert not np.array_equal(_bits(positive), _bits(negative)), "+0.0 and -0.0 are different bits"
-
-
-def _tau_ids(planes):
-    """Rows at code row 0, inside the first ``tau`` codes, across the tile boundary and at the end."""
-    rate = int(planes.runs[-1, 0])
-    tau = -(-planes.window_bits // rate)
-    codes = [0, 1, tau - 1, tau, tau + 1, 509, 510, 511, 512, 513, 514, 515, planes.code_rows - 1]
-    rows = [c * planes.arity + o for c in codes if 0 <= c < planes.code_rows for o in range(planes.arity)]
-    return np.array(sorted(set(rows)), np.int64)
+        assert np.array_equal(fx.bits(negative[~zero]), fx.bits(positive[~zero]))
+        assert np.array_equal(fx.bits(positive[~zero]), fx.bits(want[~zero])), "every other state is untouched"
+        assert not np.array_equal(fx.bits(positive), fx.bits(negative)), "+0.0 and -0.0 are different bits"
 
 
 @pytest.mark.parametrize("cut, kind", [("whole", "uniform"), ("whole", "mixed"), ("whole", "wide"),
@@ -153,12 +132,12 @@ def test_gather_is_bit_exact_against_the_reference_decoder(family, kind, cut):
     (r0, r1), (c0, c1) = _cut(cut, *want.shape)
     bank = mp.MetalTableBank()
     planes = mp.prepare_metal_unit(blob, bank, rows=(r0, r1), cols=(c0, c1))
-    ids = _tau_ids(planes) if size == "multitile" else np.arange(planes.rows, dtype=np.int64)
+    ids = fx.tau_ids(planes) if size == "multitile" else np.arange(planes.rows, dtype=np.int64)
     ids = np.concatenate([ids, ids[::-1]])
     got = ref.gather_metal_rows(planes, bank, ids)
     assert got.dtype == np.float32 and got.shape == (ids.size, planes.cols)
-    assert np.array_equal(_bits(got), _bits(want[r0:r1, c0:c1][ids]))
-    assert np.array_equal(_bits(got), _bits(ref.decode_metal_weights(planes, bank)[ids]))
+    assert np.array_equal(fx.bits(got), fx.bits(want[r0:r1, c0:c1][ids]))
+    assert np.array_equal(fx.bits(got), fx.bits(ref.decode_metal_weights(planes, bank)[ids]))
 
 
 def test_gather_reads_odd_and_even_rows_of_a_code_pair():
@@ -169,7 +148,7 @@ def test_gather_reads_odd_and_even_rows_of_a_code_pair():
     assert planes.arity == 2
     for ids in ([0], [1], [2 * 511], [2 * 511 + 1], [2 * 512], [2 * 512 + 1], [planes.rows - 1]):
         got = ref.gather_metal_rows(planes, bank, np.array(ids))
-        assert np.array_equal(_bits(got), _bits(want[ids]))
+        assert np.array_equal(fx.bits(got), fx.bits(want[ids]))
     assert ref.gather_metal_rows(planes, bank, np.array([], np.int64)).shape == (0, planes.cols)
 
 
@@ -212,7 +191,7 @@ def test_dense_a16_is_the_float64_product_of_the_reference_weights(family):
               rng.standard_normal(planes.cols)):
         got = ref.dense_a16_reference(x, planes, bank)
         assert got.dtype == np.float32 and got.shape == (*x.shape[:-1], planes.rows)
-        assert np.array_equal(_bits(got), _bits((x.astype(np.float64) @ want.astype(np.float64).T)))
+        assert np.array_equal(fx.bits(got), fx.bits((x.astype(np.float64) @ want.astype(np.float64).T)))
     with pytest.raises(GrammarError, match="x:"):
         ref.dense_a16_reference(np.zeros((1, planes.cols + 1), np.float32), planes, bank)
     with pytest.raises(GrammarError, match="x:"):
@@ -228,14 +207,14 @@ def test_fused_per_role_rungs_and_tied_vocab_decode_bit_exact(family):
     role_runs = []
     for role_name, planes in fused.roles:
         role_runs.append(tuple(int(r) for r in planes.runs[:, 0]))
-        assert np.array_equal(_bits(ref.decode_metal_weights(planes, bank)), _bits(want_roles[role_name]))
+        assert np.array_equal(fx.bits(ref.decode_metal_weights(planes, bank)), fx.bits(want_roles[role_name]))
     assert len(set(role_runs)) == 2, "fused members carry distinct per-role q256 rate tables"
 
     vocab_blob, vocab_want = _weights(family, "mixed", "multitile")
     vocab = mp.prepare_metal_tied_vocab(vocab_blob, bank)
-    assert np.array_equal(_bits(ref.decode_metal_weights(vocab.planes, bank)), _bits(vocab_want))
+    assert np.array_equal(fx.bits(ref.decode_metal_weights(vocab.planes, bank)), fx.bits(vocab_want))
     ids = np.array([0, 1, 511, 512, 513, vocab_want.shape[0] - 1], dtype=np.int64)
-    assert np.array_equal(_bits(ref.gather_metal_rows(vocab.planes, bank, ids)), _bits(vocab_want[ids]))
+    assert np.array_equal(fx.bits(ref.gather_metal_rows(vocab.planes, bank, ids)), fx.bits(vocab_want[ids]))
 
 
 def _simulate_gemv(x_f32: np.ndarray, w_f32: np.ndarray, k_splits: int, dtype=np.float32) -> np.ndarray:
@@ -287,11 +266,6 @@ def _expert_weights(family, odd_seed):
     return blobs, [{p: w.astype(np.float64) for p, w in expert.items()} for expert in weights]
 
 
-def _swiglu(x, w):
-    g = w["gate_proj"] @ x
-    return w["down_proj"] @ (g / (1 + np.exp(-g)) * (w["up_proj"] @ x))
-
-
 @pytest.mark.parametrize("odd_seed", [None, 5], ids=["shared-tables", "per-expert-tables"])
 @pytest.mark.parametrize("family", fx.FAMILIES)
 def test_routed_swiglu_is_the_float64_chain_of_the_reference_weights(family, odd_seed):
@@ -306,8 +280,8 @@ def test_routed_swiglu_is_the_float64_chain_of_the_reference_weights(family, odd
     assert got.dtype == np.float32 and got.shape == (3, 2, fx.HIDDEN)
     for t in range(3):
         for j in range(2):
-            expect = _swiglu(x[t].astype(np.float64), want[ids[t, j]]).astype(np.float32)
-            assert np.array_equal(_bits(got[t, j]), _bits(expect))
+            expect = fx.swiglu(x[t].astype(np.float64), want[ids[t, j]]).astype(np.float32)
+            assert np.array_equal(fx.bits(got[t, j]), fx.bits(expect))
 
 
 def test_routed_swiglu_refuses_a_bad_expert_or_shape_by_name():
