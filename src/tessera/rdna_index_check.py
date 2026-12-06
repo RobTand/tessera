@@ -19,8 +19,12 @@ def check_rdna_indices(wire, *, tiles, projections, groups, words_per_slot_rate,
     ``own=True`` for the copies it made and holds. The check reads them once and then trusts those
     tensors at this geometry, so the owner's forwards and HIP graph captures read nothing. During a
     capture, planes that no owner checked are refused by name, because the host read cannot run.
+    Each index plane must share the words device, so the capture check sees every plane's device.
     """
     planes = (wire.expert_offsets, wire.rate_offsets, wire.kperm)
+    for name, plane in zip(("expert_offsets", "rate_offsets", "kperm"), planes):
+        if plane.device != wire.words.device:
+            raise GrammarError(f"{name} must share the words device ({wire.words.device}, got {plane.device})")
     experts = planes[0].numel() - 1
     if (min(experts, groups) < 1 or planes[0].ndim != 1 or planes[1].shape != (experts, groups + 1)
             or planes[2].shape != (experts, groups)):

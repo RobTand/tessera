@@ -175,12 +175,17 @@ class _DevicePlane:
         return getattr(self.tensor, name)
 
 
-def test_capture_refuses_unchecked_planes_on_their_own_device(monkeypatch):
-    """The process's current device is cuda:0; the planes and the capture are on cuda:1."""
-    from contextlib import contextmanager
-    from tessera.rdna_index_check import check_rdna_indices
+CUDA1 = torch.device("cuda", 1)
+GEOMETRY = dict(tiles=1, projections=1, groups=len(RATES), words_per_slot_rate=32)
+INDEX = {"expert_offsets": EXPERT_OFFSETS, "rate_offsets": RATE_OFFSETS, "kperm": KPERM}
 
-    device, current, capturing = torch.device("cuda", 1), [torch.device("cuda", 0)], [False]
+
+def _capture_on_cuda1(monkeypatch):
+    """Stand-ins for torch.cuda's device guard and capture query. The process's current device is
+    cuda:0; cuda:1 captures once the returned flag is set."""
+    from contextlib import contextmanager
+
+    current, capturing = [torch.device("cuda", 0)], [False]
 
     @contextmanager
     def guard(target):
@@ -188,20 +193,41 @@ def test_capture_refuses_unchecked_planes_on_their_own_device(monkeypatch):
         yield
         current.pop()
 
+    monkeypatch.setattr(torch.cuda, "device", guard)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0] and current[-1] == CUDA1)
+    return capturing
+
+
+def test_capture_refuses_unchecked_planes_on_their_own_device(monkeypatch):
+    """The planes, their words and the capture are on cuda:1."""
+    from tessera.rdna_index_check import check_rdna_indices
+
     def wire():
         planes = _planes("W4A16")
-        names = {"kperm": KPERM, "rate_offsets": RATE_OFFSETS, "expert_offsets": EXPERT_OFFSETS}
-        return SimpleNamespace(words=planes[0], **{n: _DevicePlane(planes[i], device) for n, i in names.items()})
+        return SimpleNamespace(words=_DevicePlane(planes[0], CUDA1),
+                               **{name: _DevicePlane(planes[i], CUDA1) for name, i in INDEX.items()})
 
-    monkeypatch.setattr(torch.cuda, "device", guard)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing[0] and current[-1] == device)
-    geometry = dict(tiles=1, projections=1, groups=len(RATES), words_per_slot_rate=32)
+    capturing = _capture_on_cuda1(monkeypatch)
     owned = wire()
-    check_rdna_indices(owned, **geometry, own=True)  # before the capture
+    check_rdna_indices(owned, **GEOMETRY, own=True)  # before the capture
     capturing[0] = True
-    check_rdna_indices(owned, **geometry)  # an owner's checked planes need no host read
+    check_rdna_indices(owned, **GEOMETRY)  # an owner's checked planes need no host read
     with pytest.raises(GrammarError, match="graph capture"):
-        check_rdna_indices(wire(), **geometry)
+        check_rdna_indices(wire(), **GEOMETRY)
+
+
+@pytest.mark.parametrize("name", sorted(INDEX))
+def test_index_planes_off_the_words_device_are_refused_before_any_read(name, monkeypatch):
+    """One index plane is on a capturing cuda:1; words and the other planes are on the CPU."""
+    from tessera.rdna_index_check import check_rdna_indices
+
+    _capture_on_cuda1(monkeypatch)[0] = True
+    planes = _planes("W4A16")
+    index = {other: planes[i] for other, i in INDEX.items()}
+    index[name] = _DevicePlane(index[name], CUDA1)
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda _: pytest.fail("an index plane was read on the host"))
+    with pytest.raises(GrammarError, match=f"^{name} must share the words device"):
+        check_rdna_indices(SimpleNamespace(words=planes[0], **index), **GEOMETRY)
 
 
 @pytest.mark.parametrize("family", FAMILIES)
