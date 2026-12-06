@@ -20,6 +20,7 @@ as a Flux GPU job inside the pinned serving image (Flux GPU path rendered, not q
 import dataclasses
 import functools
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -995,6 +996,38 @@ def test_the_superblock_width_is_a_host_choice_of_the_launch(monkeypatch):
     assert rf.smem_bytes(0, 4) + 8192 > rf.SM121_MAX_DYNAMIC_SMEM
     assert rf.smem_bytes(2, 16) == 70_928
     assert rf.ROUTED_LANE_RATES == rf.RATES
+
+
+def test_the_dense_launch_asks_the_width_with_its_term_rows(monkeypatch):
+    """The module launch gives ``superblock_rows`` its term layout
+    (tessera#2586): unsplit on the E4M3 instruction it widens past ``BM_T2``
+    rows of ``x`` with two terms and past ``BM`` with one, and a split keeps
+    ``BM``.  The library records the launch, so this runs without a device."""
+    seen = []
+
+    class Recorder:
+        def dense_forward_roles(self, _fp8, *planes):
+            seen.append((planes[12], planes[16]))              # (k_split, bm)
+
+        def dense_forward_roles_t2(self, *args):
+            self.dense_forward_roles(True, *args[:-2])         # the last two: executed, zero_counter
+
+    monkeypatch.delenv(rf.ENV_WIDE, raising=False)
+    monkeypatch.setattr(rf, "_ext", lambda _library: Recorder())
+    monkeypatch.setattr(rf, "_sm_count", lambda _index: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    role = types.SimpleNamespace(fp8=True, library="e4m3mma", rows=rf.BN, cols=rf.BK, tile_words=0, slot_words=0,
+                                 words=None, table16=None, init=None, has_init=None, wscale=None, runs=None,
+                                 bdesc=None)
+    for two_term, logical in ((True, rf.BM_T2), (False, rf.BM)):
+        for split, m, want in ((1, logical, rf.BM), (1, logical + 1, rf.BM_WIDE), (2, logical + 1, rf.BM)):
+            monkeypatch.setattr(rf, "dense_k_split", lambda *_a, _s=split, **_k: _s)
+            x = torch.zeros((2, m, role.cols) if two_term else (m, role.cols))
+            scale = torch.ones((2, m) if two_term else (m,))
+            seen.clear()
+            launch = rf.dense_forward_roles_t2 if two_term else rf.dense_forward_roles
+            launch([role], x, scale, torch.empty(m, role.rows))
+            assert seen == [(split, want)], (two_term, split, m)
 
 
 def _skewed(ids):
