@@ -1594,9 +1594,11 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:activation_source",
+        "//src/tessera:alphabet",
         "//src/tessera:compensate",
         "//src/tessera:errors",
         "//src/tessera:hessian_capture",
+        "//src/tessera:linear_encoding",
         "//src/tessera:manifest",
         ":hessian_reference_support",
         ":reuse_authority_fixture",
