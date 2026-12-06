@@ -29,6 +29,8 @@ manufacture an artifact no runtime can honour, which principle 9 forbids.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
+import weakref
 
 import torch
 
@@ -402,16 +404,62 @@ def transport_metric(
     return work
 
 
+_validated_ldls = {}
+_ldl_lock = threading.Lock()
+
+
+def _ldl_signature(ldl):
+    return (ldl.shape, ldl.dtype, ldl.device, ldl.stride(), ldl.data_ptr(), ldl._version)
+
+
+def checked_ldl_for_encode(ldl, block, *, clone=False):
+    """Publish a checked factor. A held factor stays private to its source."""
+    require_ldl_diagonal(ldl, block)
+    if clone or ldl.is_inference():
+        # A caller can mutate the result through a view, even in inference mode.
+        # Allocate a normal tensor so these writes increment its version.
+        grad = torch.is_grad_enabled()
+        with torch.inference_mode(False), torch.set_grad_enabled(grad):
+            ldl = ldl.clone()
+    key = id(ldl)
+
+    def forget(ref):
+        with _ldl_lock:
+            if _validated_ldls.get(key, (None,))[0] is ref:
+                del _validated_ldls[key]
+
+    entry = weakref.ref(ldl, forget), block, _ldl_signature(ldl)
+    with _ldl_lock:
+        _validated_ldls[key] = entry
+    return ldl
+
+
 def ldl_diagonals_match(factors, block):
-    """Check the diagonal blocks of compatible factors in one device read."""
-    factors = list(factors)
-    m = factors[0].shape[0] // block
+    """Check one diagonal per distinct untrusted factor in one device read."""
+    unchecked = []
+    other_block = None
+    for ldl in factors:
+        with _ldl_lock:
+            entry = _validated_ldls.get(id(ldl))
+        if entry is not None and entry[0]() is ldl:
+            if entry[1] != block:
+                other_block = entry[1]
+            elif ldl.layout == torch.strided and entry[2] == _ldl_signature(ldl):
+                continue
+        unchecked.append(ldl)
+    if not unchecked:
+        return True
+    m = unchecked[0].shape[0] // block
     diags = [ldl.reshape(m, block, m, block).diagonal(dim1=0, dim2=2)
-             for ldl in factors]
+             for ldl in unchecked]
     diagonal = diags[0] if len(diags) == 1 else torch.stack(diags)
     eye = torch.eye(block, dtype=diagonal.dtype, device=diagonal.device).unsqueeze(-1)
-    return torch.allclose(diagonal, eye.expand_as(diagonal), atol=1e-5)
-
+    if not torch.allclose(diagonal, eye.expand_as(diagonal), atol=1e-5):
+        return False
+    if other_block is not None:
+        raise GrammarError(f"the LDL factor was produced by block_ldl at block {other_block}, "
+                           f"but ldl_block is {block}. Pass the ldl_block the factor was built with.")
+    return True
 
 
 def require_ldl_diagonal(ldl, block):

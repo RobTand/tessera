@@ -250,3 +250,86 @@ def test_prefetch_disabled_and_replaced_metadata_preserve_hold_and_refusal(
     with pytest.raises(GrammarError, match="replaced"):
         source.for_unit("a.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
     source.hessians.close()
+
+
+def _diagonal_checks(monkeypatch):
+    sizes = []
+    allclose = torch.allclose
+
+    def count(a, b, **kwargs):
+        if kwargs.get("atol") == 1e-5 and a.ndim in (3, 4):
+            sizes.append(a.numel())
+        return allclose(a, b, **kwargs)
+
+    monkeypatch.setattr(torch, "allclose", count)
+    return sizes
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_repeated_planes_reuse_one_ldl_check_and_write_the_same_bytes(dense, monkeypatch, inference):
+    from tessera.alphabet import E4M3_GRID
+    from tessera.linear_encoding import encode_linear_planes, encode_linears_planes
+
+    source = _source(dense[0], refit_objective="plain")
+    checks = _diagonal_checks(monkeypatch)
+    weights = torch.randn(2, 16, 4, generator=torch.Generator().manual_seed(37))
+    opts = dict(grid=E4M3_GRID, window_bits=6, group=4, half=2, stamp=lambda: None)
+    with source.hessians, torch.inference_mode(inference):
+        for index, (plane, q256) in enumerate(((ScalePlaneKind.CHANNEL, 768),
+                                               (ScalePlaneKind.LUT, 1024))):
+            kwargs = dict(opts, scale_plane=plane, q256=q256)
+            extras = [source.for_unit("a.weight", 4, scale_plane=plane) for _ in weights]
+            cached = [encode_linear_planes(w, **kwargs, **kw)[0].blob
+                      for w, kw in zip(weights, extras)]
+            joined = encode_linears_planes(weights, per_unit=extras, **kwargs)
+            assert [item[0].blob for item in joined] == cached
+            assert checks == ([8] if index == 0 else [])
+            raw = [dict(kw, ldl=kw["ldl"].clone()) for kw in extras]
+            checks.clear()
+            mixed = encode_linears_planes(weights, per_unit=[raw[0], extras[1]], **kwargs)
+            assert [item[0].blob for item in mixed] == cached
+            assert checks == [8]
+            for w, kw, blob in zip(weights, raw, cached):
+                assert encode_linear_planes(w, **kwargs, **kw)[0].blob == blob
+            assert checks == [8, 8, 8]
+            checks.clear()
+
+
+def test_only_the_validated_factor_and_block_skip_the_diagonal_check(dense, monkeypatch):
+    from tessera.alphabet import E4M3_GRID
+    from tessera.linear_encoding import encode_linear_planes, encode_linears_planes
+
+    source = _source(dense[0], refit_objective="plain")
+    weight = torch.ones(16, 4)
+    kwargs = dict(grid=E4M3_GRID, window_bits=6, q256=768, group=4, half=2,
+                  stamp=lambda: None, scale_refit=0)
+    with source.hessians:
+        extra = source.for_unit("a.weight", 4, scale_plane=ScalePlaneKind.CHANNEL)
+        invalid = torch.zeros_like(extra["ldl"])
+        error = "diagonal blocks are not the identity"
+        with pytest.raises(GrammarError, match=error):
+            encode_linear_planes(weight, **dict(extra, ldl=invalid), **kwargs)
+        with pytest.raises(GrammarError, match=error):
+            encode_linears_planes([weight, weight], per_unit=[extra, dict(extra, ldl=invalid)], **kwargs)
+        with pytest.raises(GrammarError, match=error):
+            encode_linear_planes(weight, **dict(extra, ldl_block=4), **kwargs)
+        with pytest.raises(GrammarError, match="block_ldl at block 2"):
+            encode_linear_planes(weight, **dict(extra, ldl_block=1), **kwargs)
+        with torch.inference_mode():
+            extra["ldl"][:1].zero_()
+        with pytest.raises(GrammarError, match=error):
+            encode_linear_planes(weight, **extra, **kwargs)
+        monkeypatch.setattr(compensate, "block_ldl", lambda H, block: torch.zeros_like(H))
+        with pytest.raises(GrammarError, match=error):
+            source.for_unit("b.weight", 4, scale_plane=ScalePlaneKind.CHANNEL)
+
+
+@pytest.mark.parametrize("invalid", [lambda L: L[:2], lambda L: L.double(),
+                                     lambda L: L.to("meta"), lambda L: L.T,
+                                     lambda L: L.to_sparse()],
+                         ids=["shape", "dtype", "device", "strides", "layout"])
+def test_invalid_factor_metadata_cannot_enter_the_cache(dense, monkeypatch, invalid):
+    source = _source(dense[0])
+    monkeypatch.setattr(compensate, "block_ldl", lambda H, block: invalid(torch.eye(4)))
+    with source.hessians, pytest.raises(GrammarError, match="block_ldl must return"):
+        source.for_unit("a.weight", 4, scale_plane=ScalePlaneKind.CHANNEL)
