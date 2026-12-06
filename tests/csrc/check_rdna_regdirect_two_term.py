@@ -279,6 +279,7 @@ def time_pair(calls):
 def measure():
     for p, mode in [(1, 1), (2, 0)]:
         args, w, sw = fixture(4, p, 1024, 1024)
+        rd._weights(*args[:2], own=True)  # time_pair captures, and a capture reads no unchecked index plane
         ids = (torch.arange(16) % 4).reshape(8, 2)
         rw = torch.rand(ids.shape)
         routing = rd.route(ids.cuda(), rw.cuda(), len(w))
@@ -365,6 +366,7 @@ def main():
     tail_ids_d, tail_rw_d = tail_ids.cuda(), tail_rw.cuda()
     for p in (1, 2):
         case_args, w, sw = fixture(len(tail_counts), p, 67, 112)
+        rd._weights(*case_args[:2], own=True)  # the script owns this stack; the capture below reads no index
         hi, lo = torch.randint(-6, 7, (2, len(tail_ids), 112)).to(torch.float8_e4m3fn)
         sh, sl = fixture_scales(len(tail_ids))
         hi_d, lo_d, sh_d, sl_d = hi.cuda(), lo.cuda(), sh.cuda(), sl.cuda()
