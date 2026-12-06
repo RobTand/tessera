@@ -1140,7 +1140,7 @@ Unpickling an owner (`torch.load`, `copy.copy`) copies and checks its index plan
 The dense custom ops refuse per-role lists whose lengths differ from `role_rows`, and the routed custom ops refuse plane lists of the wrong length, in eager and fake mode, before any role is built.
 An owner hands out none of its checked copies, so a caller cannot pass them to an op in place of its own planes or change them.
 `named_tensors()` declares each index plane as an empty view of its storage, which storage accounting charges in full, and the MoE owners' `w13` and `w2` return stacks with copies of the index planes.
-The storage handle of a declared view still reaches the checked values; only a device-side check in the dense and routed kernels, like `gather_validate_slot` for gather, would close that path ([issue 2623](https://github.com/RobTand/tessera/issues/2623)).
+Resizing a declared view or reading its storage handle still reaches the checked values; only a device-side check in the dense and routed kernels, like `gather_validate_slot` for gather, would close that path ([issue 2623](https://github.com/RobTand/tessera/issues/2623)).
 
 The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
 On `gfx1201`, each lane loads eight E4M3FN activation bytes. WMMA takes FP8 operands.

@@ -137,8 +137,8 @@ def declare_plane(name, tensor):
 
     An index plane is declared as an empty view of its storage. Storage accounting charges the same
     allocation, but the view carries none of the checked values, so it cannot be passed to an op in
-    their place or changed through. Its storage handle still reaches them: only a device-side check
-    in the kernels would close that path.
+    their place or changed through. Resizing the view or reading its storage handle still reaches the
+    backing values: only a device-side check in the kernels would close that path (#2623).
     """
     return tensor.view(-1)[:0] if name in INDEX_PLANES else tensor
 
