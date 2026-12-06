@@ -93,6 +93,13 @@ def test_the_contracts_widest_rate_is_prepared_by_default_and_refused_below_it(f
             mp.prepare_metal_routed([{"w1": blob, "w3": blob, "w2": blob}], mp.MetalTableBank(), rate_max=top)
 
 
+def test_a_routed_stack_takes_rate_max_none_as_the_window_gemm_max():
+    blobs, _ = fx.routed_experts("TESSERA_E2M1_K2", n_experts=2)
+    got = mp.prepare_metal_routed(blobs, mp.MetalTableBank(), rate_max=None)
+    want = mp.prepare_metal_routed(blobs, mp.MetalTableBank(), rate_max=mp.WINDOW_GEMM_RATE_MAX)
+    assert np.array_equal(got.projections[0].words, want.projections[0].words)
+
+
 def test_a_rate_above_the_contracts_is_refused():
     family = "TESSERA_E4M3_K1"
     with pytest.raises(GrammarError, match="above the contract's"):

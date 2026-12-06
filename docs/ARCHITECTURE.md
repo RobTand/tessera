@@ -13262,6 +13262,7 @@ They prepare it with `prepare_window_compact` or `prepare_window_lut_compact` on
 `MetalPlanes.words` is `Repacked.words` byte for byte. The scales, the permutation, the run table and the incoming window state are those preparers' fields.
 A wire is served only if its `(grid, body, span, plane, window_bits)` is in a `tessera_wire` format of the serving contract (`served_metal_formats`), and its post-decode transforms are refused by `lane_planes.require_no_post_decode_transforms`.
 The default rate bound is the contract's `max_rate` for the family; a routed stack uses `WINDOW_GEMM_RATE_MAX`.
+`validate_metal_planes` also ties `code_arity` and `run_tables` to the family's contract entry, and `validate_metal_routed_stack` enforces `WINDOW_GEMM_RATE_MAX`.
 
 Each distinct decode table is held once, in `MetalTableBank`, under `unit_codec.served_table_sha256`.
 The row is `served_table_row` unchanged: `uint8` for E2M1x2 and E4M3, `int16` bf16 bits for BF16. It is read-only and 16-byte aligned.
@@ -13281,3 +13282,16 @@ Planes and oracle are screens of the weight values. They say nothing about serve
 It refuses, before any link, a fetched path that is not a regular file, a file whose size differs from the revision's listing, an index shard that the revision does not hold or that is not a local filename, and a non-empty output directory holding a different pull.
 The manifest's `optional_heads` declares the heads. A requested head that is absent is refused. Any declared head that was not requested is skipped by the caller's `head_of(tensor)` rule, shard by shard on an indexed revision, so requested heads and mixed shards are kept; without an index and `head_of`, the pull is refused. The linked index and manifest remain unchanged and still name any skipped shards, so readers take `skipped_files` from the pull receipt.
 It imports no `torch`, `numpy`, `mlx` or `huggingface_hub`; only the CLI `main` imports `huggingface_hub`, and the receipt records the requested ref and its SHA.
+
+`metal_models` is the pure load plan for a Tessera checkpoint on Apple Silicon. It imports no `mlx`, `torch` or `numpy`, and it never reads the family name or `q256`.
+`plan_load(manifest, weight_map, translate, ple)` reads `tessera_serving_manifest.json` as the exporters write it: a module with no `structure` (or `"dense"`) is a dense container at `<module>.wire_bytes`, `routed_moe` lists each expert's `wire` keys, and `tied_vocab` is the one vocabulary wire.
+`translate` and `ple` are the model's own name rules (`mlx-lm`'s `sanitize`), so the plan has one home for them.
+Roles that share a source tensor become one `DenseSwap`, in row-offset order, and must tile contiguously from row 0 with `rows > 0` and `padding_rows == 0` (Qwen4's `in_proj_qkv.0/.1/.2` rejoin into one 8192-row linear).
+Every other tensor is a passthrough for `sanitize`, a dropped key (vision, MTP; a shard holding only dropped keys is never opened), or one of the n-gram shards, which must be `0..S-1` with no gap or repeat.
+The activation scales that `wire_input_scale_key` names are listed as `ignored_scales`: A16 does not read them.
+A non-mapping `modules`, a non-local shard filename (`_leaf`), a wire tensor the manifest does not declare (even under a dropped prefix), a declared wire or routed `<parent>.gate.weight` router the weight map lacks, a wire claimed twice, an expert set that is not `gate_proj`/`up_proj`/`down_proj` for each of `0..E-1`, non-contiguous or padded dense roles, and two swaps of one module are refused by name.
+`check_coverage` runs before `load_weights(strict=True)`: the swapped model's parameters must equal the sanitized passthrough by key and shape, and each dense swap's rows must equal the replaced linear's `out_features`.
+
+`metal_ngram` serves Qwen4's n-gram (PLE) table from the checkpoint's own bytes: one read-only `mmap` per file and one `uint16` view per shard, each addressed by its own header byte range, so a mixed file is read the same way as a pure one.
+It is 0 B GPU-resident. `checkpoint_files.tensor_header` is the one safetensors header reader; `table_from_checkpoint` takes `expected_dim` from its caller and refuses by tensor name a non-local shard filename, a missing tensor, a dtype other than BF16, a shape other than `[r, expected_dim]`, unequal shards or bytes outside the file, and `gather` refuses a row outside `0..rows-1` before it reads.
+Both modules are leaves; `metal_serve` (not yet written) will bind them to `mlx`.
