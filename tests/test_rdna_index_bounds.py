@@ -308,3 +308,22 @@ def test_reload_refuses_tampered_index_planes(family):
     for tampered in (dense, moe):
         with pytest.raises(GrammarError, match="kperm"):
             _reload(tampered)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_moe_pickles_from_before_private_stacks_still_load(family, monkeypatch):
+    """A pickle from 3e69afda8 or master keeps the stacks under w13 and w2."""
+    import pickle
+
+    owner = _moe_owner(family)
+    state = {("w13" if name == "_w13" else "w2" if name == "_w2" else name): value
+             for name, value in owner.__dict__.items()}
+    legacy = object.__new__(type(owner))
+    legacy.__dict__.update(state)
+    restored = object.__new__(type(owner))
+    restored.__setstate__(state)
+    assert "w13" in state and "_w13" not in state, "__setstate__ must not change the caller's dict"
+    for loaded in (restored, pickle.loads(pickle.dumps(legacy))):
+        with monkeypatch.context() as patch:
+            _no_host_reads(patch)
+            assert _routed(loaded, *loaded._planes()).shape == (0, HIDDEN)

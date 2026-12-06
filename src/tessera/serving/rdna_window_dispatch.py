@@ -600,10 +600,8 @@ class ResidentRdnaWindowMoE(ResidentRdnaMoE):
             for name, tensor in stack.named_tensors():
                 yield f"{prefix}.{name}", declare_plane(name, tensor)
 
-    def __setstate__(self, state):
-        """Unpickled index planes are new tensors: copy and check them once, as construction does."""
-        self.__dict__.update(state)
-        self._w13, self._w2 = _own(self._w13, self.family), _own(self._w2, self.family)
+    def _adopt(self, stack):
+        return _own(stack, self.family)
 
     def resident_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())

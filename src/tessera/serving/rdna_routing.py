@@ -237,6 +237,15 @@ class ResidentRdnaMoE:
     supports_shared_fold = False
     _input_globals = ()
 
+    def __setstate__(self, state):
+        """Unpickled index planes are new tensors: copy and check them once, as construction does."""
+        state = dict(state)
+        for name in ("w13", "w2"):  # a pickle from before the checked stacks moved to _w13 and _w2
+            if "_" + name not in state and name in state:
+                state["_" + name] = state.pop(name)
+        self.__dict__.update(state)
+        self._w13, self._w2 = self._adopt(self._w13), self._adopt(self._w2)
+
     @property
     def _op(self):
         namespace, name = self.launch_pair[0].split("::")

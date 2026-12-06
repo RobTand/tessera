@@ -393,10 +393,8 @@ class ResidentRdnaA4MoE(ResidentRdnaMoE):
             for name, tensor in zip(_A4_PLANE_NAMES, frag.planes()):
                 yield f"{prefix}.{name}", declare_plane(name, tensor)
 
-    def __setstate__(self, state):
-        """Unpickled index planes are new tensors: copy and check them once, as construction does."""
-        self.__dict__.update(state)
-        self._w13, self._w2 = _own(self._w13), _own(self._w2)
+    def _adopt(self, frag):
+        return _own(frag)
 
     def resident_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())
