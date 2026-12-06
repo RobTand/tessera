@@ -8156,9 +8156,12 @@ and both widths give the same bits.
   `route_worklist` kernel),
   `/mnt/shared/flux-jobs/tessera-sm121-lbopt/gb10/jobs/densewide-41a1ee44b-Eg2GR7/densewide.json`,
   sha256 `43d660041e6a5b0e24ca0110c9ec6c5fd2b07c0759ef694c460f67a8e3f29b3f`.
-  It times one role of 2048 columns and 4096 or 32768 rows, with one and two
-  terms, at M = 1, 16, 32, 33, 48, 64, 65, 128, 512 and 2048, and compares
-  the outputs of the two widths. All 80 rows are bitwise equal.
+  It times one role of 2048 columns at rate 4 and 4096 or 32768 rows, with
+  one and two terms, at M = 1, 16, 32, 33, 48, 64, 65, 128, 512 and 2048,
+  under `TESSERA_ROUTED_FUSED_WIDE=0` and `=1`, and compares the two outputs.
+  All 80 pairs are bitwise equal. In 70 of them, the two runs used 64 and 128
+  rows. In the other 10 (M = 1, and M = 16 with one term and 4096 rows), K
+  was split (S = 2 or 3), so both runs used 64 rows.
 - `e4m3mma`: on all 22 rows where the wide tile cuts the superblock count, the
   wide tile is faster than the narrow tile by more than the spread of seven
   trials, 1.04x to 1.89x.
