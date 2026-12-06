@@ -18,6 +18,7 @@ from .rdna_layout import (
     _exact_int,
     is_rdna_pricing_backend,
     rdna_dense_rate_max,
+    rdna_gather_slot_rates,
     rdna_regdirect_stack_bytes,
     rdna_slot_rates,
     require_rdna_pricing_backend,
@@ -123,6 +124,8 @@ def rdna_dense_resident_bytes(
             if tile != RDNA_TILE_ROWS:
                 raise ValueError(f"RDNA dense role tile_rows must be {RDNA_TILE_ROWS}, got {tile}")
         bits = _require_native_window_bits(role["window_bits"], "invalid RDNA dense window layout")
+        if tied_vocab:
+            rdna_gather_slot_rates(family, rates)
         if family == "TESSERA_NVFP4":
             arity = _exact_int(role.get("arity", 2), "arity")
             half = _exact_int(role.get("half", 16), "half")

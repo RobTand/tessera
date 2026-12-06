@@ -141,16 +141,20 @@ def mainloop_column_reason(family: str, columns: int) -> str | None:
     return None
 
 
-def e2m1_expert_rate_reason(rungs) -> "str | None":
+def e2m1_expert_rate_reason(rungs, *, one_schedule: bool = True) -> "str | None":
     """The native stride rule for a normalized [experts][roles] rate matrix.
 
     The caller validates dimensions and positive rungs first.
     A row holds down, gate/up, or gate/up/down in that order.
     Column permutations remain each projection and expert's own data.
+    Every native owner reads one tile stride for gate and up. ``one_schedule`` is the CUDA fused
+    E2M1 lane's rule: one run table per stack. The RDNA owner reads each expert's own schedule
+    (expert strata), so a platform-agnostic check (the sidecar) passes ``one_schedule=False`` and the
+    CUDA lane refuses a mixed stack itself (``routed_fused._run_stack_reason``).
     """
-    if any(row != rungs[0] for row in rungs[1:]):
+    if one_schedule and any(row != rungs[0] for row in rungs[1:]):
         return "experts disagree on their run tables; the lane reads one schedule per stack"
-    if len(rungs[0]) >= MOE_GROUP_ROLES["w13"] and rungs[0][0] != rungs[0][1]:
+    if len(rungs[0]) >= MOE_GROUP_ROLES["w13"] and any(row[0] != row[1] for row in rungs):
         return "the gate/up launch reads one tile stride for both; gate and up need the same q256"
     return None
 

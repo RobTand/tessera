@@ -215,9 +215,15 @@ def topk_route(router_logits, **options):
 
 
 def _weights(wire, tables):
+    """The planes a launch reads, after the index planes the kernel trusts are checked."""
     from .rdna_fragment_wire import table_view
+    from .rdna_layout import RDNA_RATE_MAX, checked_slot_rate_max
 
-    e, _, p = wire.seeds.shape[:3]
+    e, tiles, p, g = wire.seeds.shape[:4]
+    try:
+        checked_slot_rate_max(wire, tiles=tiles, projections=p, groups=g, words_per_rate=32, rate_max=RDNA_RATE_MAX)
+    except ValueError as exc:
+        raise GrammarError(str(exc)) from None
     return (*wire.planes(), table_view(tables, e, p, wire.window_bits))
 
 
@@ -225,10 +231,11 @@ def dump(wire, tables):
     """Decode every expert to E4M3FN bytes in original [E,P,N,K] order."""
     import torch
 
+    weights = _weights(wire, tables)
     ext = _extension(wire.words)
     e, _, p, g = wire.seeds.shape[:4]
     out = torch.empty((e, p, wire.rows, 16 * g), device=wire.words.device, dtype=torch.uint8)
-    ext.run(_weights(wire, tables), (), (), out, wire.rows, wire.window_bits, 1, 0, inf)
+    ext.run(weights, (), (), out, wire.rows, wire.window_bits, 1, 0, inf)
     return out
 
 

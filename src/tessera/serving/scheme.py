@@ -244,7 +244,7 @@ def _expert_role_rungs(group: Mapping, experts: int, roles, family: str,
         matrix = [[_positive_int(v, f"q256[{e}][{j}]", target)
                    for j, v in enumerate(row)] for e, row in enumerate(declared)]
         if family == TESSERA_NVFP4:
-            reason = e2m1_expert_rate_reason(matrix)
+            reason = e2m1_expert_rate_reason(matrix, one_schedule=False)
             if reason is not None:
                 raise ValueError(f"tessera target {target!r}: {reason}")
         return matrix
@@ -786,7 +786,8 @@ def _validate_group(group: Mapping, family: str, target: str, *, byte_field: str
     if experts is not None:
         matrix = _expert_role_rungs(group, experts, roles, family, target)
         if family == TESSERA_NVFP4:
-            reason = e2m1_expert_rate_reason(matrix)
+            # The sidecar serves either platform; the CUDA lane refuses expert strata at finalize.
+            reason = e2m1_expert_rate_reason(matrix, one_schedule=False)
             if reason is not None:
                 raise ValueError(f"tessera target {target!r}: {reason}")
         for e, row in enumerate(matrix):

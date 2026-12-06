@@ -26,12 +26,8 @@ def _check_plane(tensor, shape, dtype, device, name, *, allow_neg=False, platfor
 
 def validate_window_gather_metadata(
     ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits, *, table_dtype,
-    rate_max=8,
 ):
-    """Validate BF16 or E4M3 gather metadata identically across eager, empty, and FakeTensor paths.
-
-    ``rate_max`` is the stack's highest slot rate: 8, or up to 14 for BF16.
-    """
+    """Validate BF16 or E4M3 gather metadata identically across eager, empty, and FakeTensor paths."""
     tiles, table_size = _check_ids_and_geometry(ids, rows, window_bits)
     if not isinstance(seeds, torch.Tensor) or seeds.ndim != 6:
         raise ValueError("RDNA gather seeds must be a 6-D [1, tiles, 1, groups, 4, 16] tensor")
@@ -41,8 +37,6 @@ def validate_window_gather_metadata(
     if isinstance(kperm, torch.Tensor) and tuple(kperm.shape) == (1, 16 * groups):
         raise ValueError("RDNA gather writes whole original K=16 groups; a stack that permutes single "
                          "columns (a fractional rung) has no gather")
-    if isinstance(rate_max, bool) or rate_max not in range(1, (14 if table_dtype == torch.bfloat16 else 8) + 1):
-        raise ValueError(f"RDNA gather rate_max {rate_max!r} is outside this table's launch rates")
     device = ids.device
     for name, tensor, shape, dtype, allow_neg in (
         ("words", words, (words.numel(),) if isinstance(words, torch.Tensor) else (), torch.int32, False),
@@ -92,7 +86,10 @@ def validate_a4_gather_metadata(
 
 def validate_gather_indices(words, kperm, rate_offsets, expert_offsets, tiles, groups, *, words_per_slot_rate,
                             rate_max=8):
-    """Validate CPU expert_offsets, rate_offsets, and kperm directly (inference_mode & pickle safe)."""
+    """Validate CPU expert_offsets, rate_offsets, and kperm directly (inference_mode & pickle safe).
+
+    ``rate_max`` is the table's gather bound: 14 for BF16, 8 otherwise.
+    """
     eo = expert_offsets.tolist()
     if len(eo) != 2 or eo[0] < 0 or eo[0] > eo[1] or eo[1] > words.numel():
         raise ValueError("RDNA gather expert_offsets must define a valid interval inside words")

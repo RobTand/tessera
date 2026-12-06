@@ -812,7 +812,7 @@ def test_an_nvfp4_stack_pairs_logical_input_scales_with_storage_wires(
 
     monkeypatch.setattr(*cpu_trellis_patch)
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
-    monkeypatch.setattr(serving_scheme, "e2m1_expert_rate_reason", lambda _rungs: None)
+    monkeypatch.setattr(serving_scheme, "e2m1_expert_rate_reason", lambda _rungs, **_kw: None)
     monkeypatch.setattr(export, "_e2m1_stack_resident_bytes", lambda *_args, **_kwargs: (0, 0))
     plan = {STACK: {
         "grid": "E2M1x2",

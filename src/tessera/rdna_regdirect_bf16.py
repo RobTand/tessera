@@ -7,7 +7,8 @@ from operator import index
 from typing import TYPE_CHECKING
 
 from .errors import GrammarError
-from .rdna_layout import RDNA_DENSE_BF16_RATE_MAX, RDNA_RATE_MAX, rdna_regdirect_stack_bytes
+from .rdna_layout import (RDNA_DENSE_BF16_RATE_MAX, RDNA_RATE_MAX, checked_slot_rate_max, rdna_rate_bound,
+                          rdna_regdirect_stack_bytes, require_rdna_rate_max)
 from .table_plan import physical_table_counts as _physical_table_counts
 from .lazy_neg import resolve_neg_float as _resolve_neg
 
@@ -80,8 +81,6 @@ class BF16Stack:
     wire: RDNAFragmentWire
     tables: torch.Tensor  # BF16 [physical experts, physical projections, 2**L]
     scales: torch.Tensor  # FP32 [experts, projections, rows]
-    #: The highest slot rate. Above 8 only the dense one-projection launch reads it.
-    rate_max: int = RDNA_RATE_MAX
 
     def named_tensors(self):
         for name, plane in zip(("words", "seeds", "kperm", "rate_offsets", "expert_offsets"), self.wire.planes()):
@@ -145,6 +144,10 @@ def repack_bf16_stack(experts, *, device=None, tables=None, table_experts=None, 
     pairs = [tuple(item) if isinstance(item, (tuple, list)) else (item,) for item in experts]
     if not pairs or len(pairs[0]) not in (1, 2) or any(len(pair) != len(pairs[0]) for pair in pairs):
         raise GrammarError("provide one projection or a gate/up pair for each expert")
+    try:
+        require_rdna_rate_max("TESSERA_BF16", rate_max, projections=len(pairs[0]), experts=len(pairs))
+    except ValueError as exc:
+        raise GrammarError(str(exc)) from None
     first = pairs[0][0]
     n, k, window = first.rows, first.cols, first.window_bits
     size = _size(window)
@@ -178,7 +181,7 @@ def repack_bf16_stack(experts, *, device=None, tables=None, table_experts=None, 
                         window_bits=window, start_state=starts, rate_max=rate_max)
     scales = torch.stack([u.scale.to(device) for pair in pairs for u in pair]).view(len(pairs), -1, n)
     return BF16Stack(wire.to(device), _pack_tables(pairs, scales.device, tables, table_experts, tables_per_expert),
-                     scales, highest)
+                     scales)
 
 
 def repack_bf16_unit(unit, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
@@ -218,10 +221,14 @@ def _weight_shape(weight):
     if (scale.shape != (e, p, w.rows) or scale.device != w.words.device
             or scale.dtype != torch.float32 or not scale.is_contiguous()):
         raise GrammarError("scale must be contiguous FP32 [experts, projections, rows] on the BODY device")
-    if not 1 <= _count(weight.rate_max, "rate_max") <= (RDNA_DENSE_BF16_RATE_MAX if (e, p) == (1, 1) else RDNA_RATE_MAX):
-        raise GrammarError(f"rate_max {weight.rate_max} is outside 1..{RDNA_RATE_MAX} for {e} expert(s) and "
-                           f"{p} projection(s); only the dense one-projection launch reads rates 9..14")
-    return e, p, g
+    # The kernels trust kperm, rate_offsets and expert_offsets; read them once per plane version. The highest
+    # slot rate comes from rate_offsets, so nothing restates it.
+    bound = rdna_rate_bound("TESSERA_BF16", p, e)
+    try:
+        highest = checked_slot_rate_max(w, tiles=tiles, projections=p, groups=g, words_per_rate=32, rate_max=bound)
+    except ValueError as exc:
+        raise GrammarError(f"{exc} (the {e}-expert, {p}-projection BF16 launch reads rates 1..{bound})") from None
+    return e, p, g, highest
 
 
 def dump(weight):
@@ -230,7 +237,7 @@ def dump(weight):
     from .rdna_fragment_wire import decode_rdna_fragment
 
     w, tab = weight.wire, weight.tables
-    e, p, g = _weight_shape(weight)
+    e, p, g, highest = _weight_shape(weight)
     if w.words.device.type == "cpu":
         # Replay both bytes through the same Wave32 reference decoder.
         octets = _resolve_neg(tab).view(torch.uint8).reshape(*tab.shape, 2)
@@ -238,7 +245,7 @@ def dump(weight):
         return torch.stack(parts, -1).view(torch.bfloat16).squeeze(-1)
     ext = _extension(w.words)
     out = tab.new_empty((e, p, w.rows, 16*g))
-    ext.run((*w.planes(), _resolve_neg(tab)), (), (), out, w.rows, w.window_bits, 1, 0, inf, 16, weight.rate_max)
+    ext.run((*w.planes(), _resolve_neg(tab)), (), (), out, w.rows, w.window_bits, 1, 0, inf, 16, highest)
     return out
 
 
@@ -251,15 +258,16 @@ def gather(ids, weight):
     w = weight.wire
     tiles, g = validate_window_gather_metadata(
         ids, *w.planes(), weight.tables, weight.scales, w.rows, w.window_bits, table_dtype=torch.bfloat16,
-        rate_max=weight.rate_max,
     )
     tables, scales = _resolve_neg(weight.tables), _resolve_neg(weight.scales)
+    # The gather decodes every BF16 dense rate and checks the live index planes on each call.
     if w.words.device.type == "cpu":
         validate_gather_indices(w.words, w.kperm, w.rate_offsets, w.expert_offsets,
-                                tiles, g, words_per_slot_rate=32, rate_max=weight.rate_max)
+                                tiles, g, words_per_slot_rate=32, rate_max=RDNA_DENSE_BF16_RATE_MAX)
 
     def native(flat, out):
-        _extension(flat).gather((*w.planes(), tables), scales, flat, out, w.rows, w.window_bits, weight.rate_max)
+        _extension(flat).gather((*w.planes(), tables), scales, flat, out, w.rows, w.window_bits,
+                                RDNA_DENSE_BF16_RATE_MAX)
 
     def reference(tile_list, rows):
         octets = tables.view(torch.uint8).reshape(*tables.shape, 2)
@@ -295,7 +303,7 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
     if limit is None:
         raise GrammarError("swiglu_limit must be positive or +inf")
     w = weight.wire
-    e, actual_p, g = _weight_shape(weight)
+    e, actual_p, g, highest = _weight_shape(weight)
     scales, tables = weight.scales, weight.tables
     if p != actual_p or w.words.device != x.device:
         raise GrammarError("activation device and projection count must match the prepared stack")
@@ -322,12 +330,12 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
                 raise GrammarError(f"{name} requires contiguous {dtype} [{length}] on the activation device")
     if count > 2**31-1 or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.shape != (m, 16*g):
         raise GrammarError("activations must be contiguous BF16 [M,K] with matching rows and columns")
+    if routing is not None and highest > RDNA_RATE_MAX:
+        raise GrammarError(f"the routed launch reads rates 1..{RDNA_RATE_MAX}, this stack holds rate {highest}")
     ext = _extension(x)
     out = x.new_empty((count, w.rows))
-    if routing is not None and weight.rate_max > RDNA_RATE_MAX:
-        raise GrammarError(f"the routed launch reads rates 1..{RDNA_RATE_MAX}, this stack holds {weight.rate_max}")
     ext.run((*w.planes(), _resolve_neg(tables)), (_resolve_neg(x), _resolve_neg(scales)),
-            routes, out, w.rows, w.window_bits, top, mode, limit, bm, weight.rate_max)
+            routes, out, w.rows, w.window_bits, top, mode, limit, bm, highest)
     return out
 
 

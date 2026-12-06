@@ -5,6 +5,7 @@ gates and ``resident_pricing`` read it here, so none of them pulls in the others
 """
 from __future__ import annotations
 
+import weakref
 from operator import index as _index
 
 
@@ -138,6 +139,7 @@ def rdna_regdirect_stack_bytes(
     e = len(groups) if experts is None else _exact_int(experts, "experts")
     if e <= 0 or len(groups) not in (1, e):
         raise ValueError("RDNA rates need one schedule or one per expert")
+    require_rdna_rate_max(family, rate_max, projections=p, experts=e)
     te = e if table_experts is None else _exact_int(table_experts, "table_experts")
     pt = p if tables_per_expert is None else _exact_int(tables_per_expert, "tables_per_expert")
     if te not in (0, 1, e):
@@ -155,6 +157,89 @@ def rdna_regdirect_stack_bytes(
     return 128 * tiles * p * (rate_sum + e * g) + index + table_elem * te * pt * (1 << wb) + 4 * e * p * n
 
 
+def rdna_rate_bound(family: str, projections: int, experts: int) -> int:
+    """The highest slot rate an RDNA launch of this shape reads: 14 for the BF16 dense one-projection
+    launch, its DUMP and its gather; 8 for every routed, gate/up, E4M3 and E2M1x2 launch."""
+    one = projections == 1 and experts == 1
+    return RDNA_DENSE_BF16_RATE_MAX if family == "TESSERA_BF16" and one else RDNA_RATE_MAX
+
+
+def require_rdna_rate_max(family: str, rate_max, *, projections: int, experts: int) -> int:
+    """Refuse a declared slot-rate bound the launch of this family and shape cannot read."""
+    bound = rdna_rate_bound(family, projections, experts)
+    if isinstance(rate_max, bool) or type(rate_max) is not int or not RDNA_RATE_MIN <= rate_max <= bound:
+        raise ValueError(f"RDNA rate_max {rate_max!r} is outside 1..{bound}: the {family} launch over "
+                         f"{experts} expert(s) and {projections} projection(s) reads rates 1..{bound}")
+    return rate_max
+
+
 def rdna_dense_rate_max(family: str) -> int:
     """The highest rate a dense role of ``family`` reads on RDNA."""
-    return RDNA_DENSE_BF16_RATE_MAX if family == "TESSERA_BF16" else RDNA_RATE_MAX
+    return rdna_rate_bound(family, 1, 1)
+
+
+def rdna_gather_slot_rates(family: str, rates):
+    """The slots of a vocabulary the RDNA gather reads: the gather writes whole original K=16
+    groups, so a schedule that sorts single columns (a fractional rung) is refused."""
+    return rdna_slot_rates(rates, rate_max=rdna_dense_rate_max(family))
+
+
+_CHECKED = {}
+
+
+def _evict_checked(ref, key):
+    entry = _CHECKED.get(key)
+    if entry is not None and entry[0] is ref:
+        _CHECKED.pop(key, None)
+
+
+def checked_slot_rate_max(w, *, tiles: int, projections: int, groups: int, words_per_rate: int,
+                          rate_max: int) -> int:
+    """Validate a packed stack's index planes and return its highest slot rate.
+
+    ``expert_offsets``, ``rate_offsets`` and ``kperm`` decide every word, seed, table row and activation
+    column a launch reads, and the kernels trust them: ``kperm`` must be a bijection over each expert's
+    original groups ``[E, G]`` or original columns ``[E, 16 * G]``, every slot rate must lie in
+    ``1..rate_max`` in sorted order, and each expert's words must be ``words_per_rate * tiles *
+    projections`` per summed rate. The answer is cached on ``w`` and, for a stack rebuilt from the
+    same planes, by plane identity and version, so a launch reads the planes once; an in-place edit
+    bumps a version and is checked again. Raises ``ValueError`` naming the plane.
+    """
+    planes = (w.expert_offsets, w.rate_offsets, w.kperm)
+    try:
+        versions = (tiles, projections, groups, words_per_rate, rate_max, w.words.numel(),
+                    *(t._version for t in planes))
+    except RuntimeError:  # inference tensors track no version: check them on every call
+        versions = None
+    cached = getattr(w, "_checked_indices", None)
+    if versions is not None and cached is not None and cached[0] == versions:
+        return cached[1]
+    key = id(w.expert_offsets)
+    entry = _CHECKED.get(key) if versions is not None else None
+    if (entry is not None and entry[0]() is w.expert_offsets and entry[1]() is w.rate_offsets
+            and entry[2]() is w.kperm and entry[3] == versions):
+        object.__setattr__(w, "_checked_indices", (versions, entry[4]))
+        return entry[4]
+    ends, offsets, permutations = (t.tolist() for t in planes)
+    experts = len(offsets)
+    if len(ends) != experts + 1 or ends[0] != 0 or ends[-1] != w.words.numel():
+        raise ValueError("expert_offsets must cover the complete words plane")
+    highest = 0
+    for i, (prefix, perm) in enumerate(zip(offsets, permutations)):
+        rates = [hi - lo for lo, hi in zip(prefix, prefix[1:])]
+        if (len(rates) != groups or prefix[0] or rates != sorted(rates)
+                or not RDNA_RATE_MIN <= rates[0] <= rates[-1] <= rate_max):
+            raise ValueError(f"rate_offsets must start at zero and hold {groups} sorted rates in 1..{rate_max}")
+        if ends[i + 1] - ends[i] != words_per_rate * tiles * projections * prefix[-1]:
+            raise ValueError("expert_offsets and rate_offsets disagree on the number of words")
+        if len(perm) not in (groups, RDNA_GROUP_COLS * groups) or sorted(perm) != list(range(len(perm))):
+            raise ValueError("kperm must name every original K group, or every original column, exactly once")
+        highest = max(highest, rates[-1])
+    if versions is not None:
+        object.__setattr__(w, "_checked_indices", (versions, highest))
+        try:
+            ref = weakref.ref(w.expert_offsets, lambda r, k=key: _evict_checked(r, k))
+            _CHECKED[key] = (ref, weakref.ref(w.rate_offsets), weakref.ref(w.kperm), versions, highest)
+        except TypeError:
+            pass
+    return highest

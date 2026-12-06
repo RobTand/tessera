@@ -132,7 +132,8 @@ def test_bf16_dense_decodes_every_rate_above_8_exactly(q256, window_bits):
     unit, codes, init = channel_unit(96, rates, family="value", window_bits=window_bits, start=True, seed=q256)
     stack = repack_unit(unit, "value")
     assert torch.equal(decoded(stack, "value")[0, 0], expected_values(unit, codes, init))
-    assert stack.rate_max == max(rates)
+    # The highest slot rate is read off rate_offsets; nothing restates it.
+    assert int(stack.wire.rate_offsets.diff(dim=1).max()) == max(rates)
 
 
 @pytest.mark.parametrize("q256", WIDE + WIDE_FRACTIONAL)
@@ -540,6 +541,152 @@ def test_nvfp4_strata_load_through_flat_bundles_to_the_rdna_owner(cpu_rdna):
     assert stack_bytes == 4 * experts
 
 
+def test_nvfp4_strata_plan_for_rdna_validate_and_finalize(monkeypatch, cpu_rdna):
+    """An RDNA export plans E2M1 strata, its sidecar validates, and the RDNA owner finalizes them.
+
+    CUDA's fused E2M1 lane reads one run table per stack: its plan refuses the strata by name.
+    """
+    import sys
+    import types
+
+    from tessera import compact_prep, export_serving as export, rdna_quant, rdna_regdirect_a4
+    from tessera.fused import pack_fused
+    from tessera.serving import backend, nvfp4_moe_route, rdna_target
+    from tessera.serving.rdna_a4_dispatch import ResidentRdnaA4MoE
+    from tessera.serving.scheme import TESSERA_NVFP4, validate_tessera_moe_scheme
+    from serving_nvfp4_moe_route_support import _layer, _load_wires
+    from window_lut_reference import prepare_reference, window_blob
+    from window_nvfp4_serving_support import install_moe_protocol
+
+    stack, hidden, inter, experts = "model.layers.0.mlp.experts", 512, 512, 2
+    roles = ("gate_proj", "up_proj", "down_proj")
+    shapes = {f"{stack}.{e}.{role}.weight": (hidden, inter) if role == "down_proj" else (inter, hidden)
+              for e in range(experts) for role in roles}
+    config = {"hidden_size": hidden, "moe_intermediate_size": inter, "num_experts": experts}
+    # Expert 1 is a lower stratum, so it is stored first: expert_ids [1, 0].
+    choice = {"grid": "E2M1x2", "q256": 896, "unit_q256": {f"{stack}.1.{role}": 768 for role in roles}}
+    with pytest.raises(SystemExit, match="one schedule per stack"):
+        export.project_expert_plan(shapes, config, {stack: choice}, target_platform="sm_121")
+    record = export.project_expert_plan(shapes, config, {stack: choice}, target_platform="gfx1201")["stacks"][stack]
+    assert record["expert_ids"] == [1, 0]
+    rung = {e: 768 if e == 1 else 896 for e in range(experts)}
+
+    wires = {}
+    for storage, logical in enumerate(record["expert_ids"]):
+        for index, (shard, part) in enumerate(zip(("w1", "w3", "w2"), roles)):
+            blob = window_blob(rung[logical], seed=7 * logical + index, name=part)
+            wires[storage, shard] = pack_fused([(part, hidden if part == "down_proj" else inter, blob)])
+    groups = {
+        "w13": {"rows": 2 * inter, "columns": hidden, "q256": export.expert_group_q256(record, "w13"),
+                "wire_stride": max(len(wires[e, s]) for e in range(experts) for s in ("w1", "w3")),
+                "roles": [["gate_proj", inter], ["up_proj", inter]]},
+        "w2": {"rows": hidden, "columns": inter, "q256": export.expert_group_q256(record, "w2"),
+               "wire_stride": max(len(wires[e, "w2"]) for e in range(experts)), "roles": [["down_proj", hidden]]}}
+    scheme = {"family": TESSERA_NVFP4, "structure": "routed_moe", "grid": "E2M1x2", "body": "WINDOW",
+              "plane": "LUT", "experts": experts, "expert_ids": record["expert_ids"],
+              "expert_classes": record["expert_classes"], "groups": groups}
+    declared = validate_tessera_moe_scheme(scheme, stack)
+    assert declared["groups"]["w13"]["expert_role_q256"] == [[768, 768], [896, 896]]
+
+    for name in ("vllm", "vllm.model_executor", "vllm.model_executor.layers", "vllm.model_executor.layers.fused_moe"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    install_moe_protocol(monkeypatch)
+    monkeypatch.setattr(backend, "require_platform_backs", lambda *a, **k: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(compact_prep, "prepare_window_lut_compact", prepare_reference)
+    monkeypatch.setattr(rdna_target, "is_rdna_device", lambda device: True)
+    for module in (rdna_quant, rdna_regdirect_a4):
+        monkeypatch.setattr(module, "_extension", lambda *a, **k: None)
+    layer = _layer()
+    method = nvfp4_moe_route.build_tessera_nvfp4_moe_method(scheme, stack, "resident", layer)
+    method.create_weights(layer, experts, hidden, inter, torch.bfloat16)
+    _load_wires(method, layer, wires)
+    layer.w13_input_global_scale.data.fill_(1)
+    layer.w2_input_global_scale.data.fill_(1)
+    method.process_weights_after_loading(layer)
+    owner = layer.tessera_routed_fused
+    assert isinstance(owner, ResidentRdnaA4MoE) and owner.experts == experts
+    assert layer.tessera_expert_inverse.tolist() == [1, 0]
+    # Each storage expert keeps its own code rate: 2 * q256 / 256 per E2M1 pair.
+    for stacked in (owner.w13, owner.w2):
+        slot = stacked.rate_offsets.diff(dim=1)
+        assert slot[0].unique().tolist() == [6] and slot[1].unique().tolist() == [7]
+
+
+def test_rate_bounds_follow_family_and_launch():
+    """14 is the BF16 dense one-projection bound; every routed, gate/up and non-BF16 launch reads 1..8."""
+    from tessera import rdna_regdirect_bf16
+    from tessera.resident_pricing import rdna_regdirect_stack_bytes
+
+    rates = (9,) * 64
+    assert rdna_regdirect_stack_bytes("TESSERA_BF16", 64, rates, projection_group="down", window_bits=14,
+                                      rate_max=14) > 0
+    for family, group, experts in (("TESSERA_FP8", "down", 1), ("TESSERA_NVFP4", "down", 1),
+                                   ("TESSERA_BF16", "gate_up", 1), ("TESSERA_BF16", "down", 2)):
+        with pytest.raises(ValueError, match="rate_max 14"):
+            rdna_regdirect_stack_bytes(family, 64, rates, projection_group=group, window_bits=14,
+                                       experts=experts, rate_max=14)
+    unit, _, _ = channel_unit(64, rates, family="value")
+    with pytest.raises(GrammarError, match="rate_max 14"):
+        rdna_regdirect_bf16.repack_bf16_stack([(unit, unit)], rate_max=14)
+
+
+def test_a_wide_stack_is_refused_by_the_routed_launch_whatever_it_claims():
+    """The highest slot rate is read from rate_offsets, not restated: a rate-9 stack never reaches a routed launch."""
+    from tessera import rdna_regdirect_bf16
+    from tessera.rdna_fragment_wire import RDNAFragmentWire
+    from tessera.routed_class_dispatch import _rdna_route_planes, _rdna_routing
+
+    unit, _, _ = channel_unit(64, (9,) * 64, family="value")
+    stack = rdna_regdirect_bf16.repack_bf16_unit(unit)
+    # The stack as the custom op rebuilds it from its planes: nothing restates the rate.
+    rebuilt = rdna_regdirect_bf16.BF16Stack(RDNAFragmentWire(*stack.wire.planes(), 64, 14), stack.tables,
+                                            stack.scales)
+    ids, weights = torch.zeros((2, 1), dtype=torch.int32), torch.ones((2, 1))
+    routing = rdna_regdirect_bf16.route(ids, weights, 1)
+    with pytest.raises(GrammarError, match="1..8"):
+        rdna_regdirect_bf16.routed_down(torch.zeros((2, 64), dtype=torch.bfloat16), rebuilt, routing)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+@pytest.mark.parametrize("q256", (1024, 896))
+@pytest.mark.parametrize("fault", ("duplicate", "out_of_range"))
+def test_a_bad_kperm_is_refused_before_any_launch(family, q256, fault):
+    """kperm drives the DUMP scatter and the activation gathers: a duplicate or out-of-range entry is refused."""
+    from tessera import rdna_regdirect, rdna_regdirect_bf16
+    from tessera.rdna_fragment_wire import RDNAFragmentWire
+
+    unit, _, _ = channel_unit(64, schedule(q256, 64), family=family)
+    stack = repack_unit(unit, family)
+    kperm = stack.wire.kperm.clone()
+    if fault == "duplicate":
+        kperm[0, 0] = kperm[0, 1]
+    else:
+        kperm[0, -1] = kperm.shape[1]
+    w = stack.wire
+    bad = RDNAFragmentWire(w.words, w.seeds, kperm, w.rate_offsets, w.expert_offsets, w.rows, w.window_bits)
+    if family == "value":
+        with pytest.raises(GrammarError, match="kperm"):
+            rdna_regdirect_bf16.dump(rdna_regdirect_bf16.BF16Stack(bad, stack.tables, stack.scales))
+    else:
+        with pytest.raises(GrammarError, match="kperm"):
+            rdna_regdirect.dump(bad, stack.tables)
+
+
+def test_tied_vocabulary_prices_only_what_the_gather_reads():
+    """The RDNA gather writes whole K=16 groups: a fractional tied schedule is refused, not priced."""
+    from tessera.resident_pricing import rdna_dense_resident_bytes
+
+    for family in ("TESSERA_BF16", "TESSERA_FP8"):
+        rates = schedule(896, 64)
+        roles = [{"rows": 64, "cols": 64, "rates": rates, "window_bits": 14, "tile_rows": 64}]
+        assert rdna_dense_resident_bytes(family, 64, 64, roles, backend="gfx1201") > 0
+        with pytest.raises(ValueError, match="K=16 group"):
+            rdna_dense_resident_bytes(family, 64, 64, roles, backend="gfx1201", tied_vocab=True)
+    wide = [{"rows": 64, "cols": 64, "rates": schedule(2304, 64), "window_bits": 14, "tile_rows": 64}]
+    assert rdna_dense_resident_bytes("TESSERA_BF16", 64, 64, wide, backend="gfx1201", tied_vocab=True) > 0
+
+
 # ---------------------------------------------------------------------------
 # Host-compiled helpers: wide bit extraction and Qwen4 E=256, top_k=8 routing
 # ---------------------------------------------------------------------------
@@ -626,11 +773,9 @@ def test_live_column_permuted_dense_equals_its_sorted_twin_bitwise(family, two_t
     unit, codes, init = channel_unit(96, rates, family=family, start=True, seed=q256, device=device)
     twin, order = _sorted_twin(unit, codes, init, family)
     stack, twin_stack = repack_unit(unit, family), repack_unit(twin, family)
-    stack = type(stack)(stack.wire.to(device), stack.tables.to(device), stack.scales.to(device),
-                        **({"rate_max": stack.rate_max} if family == "value" else {}))
+    stack = type(stack)(stack.wire.to(device), stack.tables.to(device), stack.scales.to(device))
     twin_stack = type(twin_stack)(twin_stack.wire.to(device), twin_stack.tables.to(device),
-                                  twin_stack.scales.to(device),
-                                  **({"rate_max": twin_stack.rate_max} if family == "value" else {}))
+                                  twin_stack.scales.to(device))
     gen = torch.Generator().manual_seed(1)
     for m in (1, 5, 33, 130):
         x = torch.randn((m, 128), generator=gen).to(torch.bfloat16).to(device)

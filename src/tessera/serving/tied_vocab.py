@@ -298,8 +298,14 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale):
                                      prequantized=not two_term)
         _require_gather_entry(rf._ext(role.library), "dense_gather", role.library)
         return FusedVocabulary(role, two_term=two_term)
+    from ..rdna_layout import rdna_dense_rate_max, rdna_gather_slot_rates
     from .rdna_window_dispatch import prepare_rdna_window_dense
-    unit = prepare_window_compact(wire, rows=cut, device=device)
+    # The tied owner reads its rows with the gather: the dense launch's rates, in whole K=16 groups.
+    unit = prepare_window_compact(wire, rows=cut, device=device, rate_max=rdna_dense_rate_max(scheme["family"]))
+    try:
+        rdna_gather_slot_rates(scheme["family"], unit.rep.rates)
+    except ValueError as exc:
+        raise ValueError(f"{VOCAB_OWNER}: the RDNA tied vocabulary's gather cannot read this wire: {exc}") from None
     return prepare_rdna_window_dense([(name, unit)], device=device, family=unit.family,
                                      two_term=two_term, context=VOCAB_OWNER)
 

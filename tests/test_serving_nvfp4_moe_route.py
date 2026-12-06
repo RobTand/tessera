@@ -221,15 +221,27 @@ def test_cpu_is_not_misrepresented_as_native_serving(stack, runtime):
 
 
 @pytest.mark.parametrize("group", ["w13", "w2"])
-def test_expert_rate_matrix_refuses_different_strides_before_intake(stack, group):
+def test_expert_rate_matrix_admits_strata_and_refuses_split_gate_up_before_intake(stack, group):
+    """The sidecar serves either platform: RDNA reads each stratum's schedule, so expert strata
+    validate (the CUDA lane refuses them at finalize); gate and up still share one tile stride."""
     import copy
 
     _wires, scheme, _units = stack
-    bad = copy.deepcopy(scheme)
-    bad["groups"][group]["q256"] = ([[896, 896], [1024, 1024]] if group == "w13"
-                                        else [[896], [1024]])
-    with pytest.raises(ValueError, match="experts disagree on their run tables"):
-        validate_tessera_moe_scheme(bad, "mixed-stride")
+    strata = copy.deepcopy(scheme)
+    strata["groups"][group]["q256"] = [[896, 896], [1024, 1024]] if group == "w13" else [[896], [1024]]
+
+    def rungs(g, e):
+        q256 = strata["groups"][g]["q256"]
+        return list(q256[e]) if isinstance(q256, list) else [q256] * (2 if g == "w13" else 1)
+
+    strata["expert_classes"] = [{"start": e, "end": e + 1, "q256": {g: rungs(g, e) for g in ("w13", "w2")}}
+                                for e in range(2)]
+    declared = validate_tessera_moe_scheme(strata, "mixed-stride")
+    assert declared["groups"][group]["expert_role_q256"] == strata["groups"][group]["q256"]
+    if group == "w13":
+        strata["groups"]["w13"]["q256"] = [[896, 1024], [896, 1024]]
+        with pytest.raises(ValueError, match="one tile stride"):
+            validate_tessera_moe_scheme(strata, "split-gate-up")
 
 
 def test_uniform_expert_rate_matrix_is_not_a_new_refusal(stack):

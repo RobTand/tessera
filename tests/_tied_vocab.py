@@ -7,6 +7,7 @@ from safetensors.torch import save_file
 
 from tessera import compact_prep
 from tessera.planes import PlaneKind
+from tessera.window_layout import WINDOW_GEMM_RATE_MAX, require_window_rates
 from window_pack_reference import pack_bitstream
 
 OWNER = "model.embed_tokens"
@@ -41,7 +42,9 @@ def cpu_repack(monkeypatch, platform="gfx1201"):
     from tessera import routed_fused, routed_fused_e2m1
     from tessera.serving import native_ops, rdna_a4_dispatch, rdna_target, rdna_window_dispatch
 
-    def repack(meta, rows, cols, device, scratch=None, **kwargs):
+    def repack(meta, rows, cols, device, scratch=None, rate_max=WINDOW_GEMM_RATE_MAX):
+        # The rate bound is the caller's lane, not the device: keep the real repack's check.
+        require_window_rates(meta.rates, rate_max=rate_max)
         rate_bits = "".join(f"{b:08b}" for b in meta.chunks[PlaneKind.BODY])
         n = meta.rows // meta.grid.arity
         start, stop = (r // meta.grid.arity for r in rows)

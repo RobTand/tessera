@@ -1549,7 +1549,7 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
                 record["native_library"] = library_for("value" if family == BF16 else "e4m3", token=target_platform)
         except (ValueError, GrammarError) as exc:
             raise SystemExit(f"{stack}: {exc}") from exc
-    assign_expert_unit_rungs(record, selection.get("unit_q256", {}))
+    assign_expert_unit_rungs(record, selection.get("unit_q256", {}), target_platform)
     check_native_class_geometry(record, allow_unserveable=allow_unserveable, target_platform=target_platform)
     return record
 
@@ -2224,8 +2224,11 @@ def expert_unit_q256(record, unit):
         unit["tensor"].removesuffix(".weight"), record["q256"]))
 
 
-def assign_expert_unit_rungs(record, assignments):
-    """Resolve projected names before reading weights; uniform spelling stays exact."""
+def assign_expert_unit_rungs(record, assignments, target_platform=None):
+    """Resolve projected names before reading weights; uniform spelling stays exact.
+
+    An E2M1 stack served on CUDA reads one schedule per stack; RDNA reads each stratum's own.
+    """
     names = {u["tensor"].removesuffix(".weight") for u in record["units"]}
     unknown = sorted(set(assignments) - names)
     if unknown:
@@ -2244,7 +2247,7 @@ def assign_expert_unit_rungs(record, assignments):
                    for unit in record["units"]}
         matrix = [[by_slot[expert, projection] for projection in EXPERT_PROJECTIONS]
                   for expert in range(record["experts"])]
-        reason = e2m1_expert_rate_reason(matrix)
+        reason = e2m1_expert_rate_reason(matrix, one_schedule=not is_rdna_pricing_backend(target_platform))
         if reason is not None:
             raise SystemExit(f"{record['stack']}: {reason}")
     if len(set(effective.values())) == 1:

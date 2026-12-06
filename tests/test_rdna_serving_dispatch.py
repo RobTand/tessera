@@ -439,7 +439,7 @@ def test_rdna_custom_ops_fake_kernels_preserve_output_shapes_and_dtypes():
 
         y = rd._rdna_dense_bf16(
             x, *([t] for t in f_planes(s_bf16.wire.planes())),
-            f_planes([s_bf16.tables]), f_planes([s_bf16.scales]), [64], [12], [s_bf16.rate_max],
+            f_planes([s_bf16.tables]), f_planes([s_bf16.scales]), [64], [12],
         )
         assert y.shape == (5, 64) and y.dtype == torch.bfloat16
 

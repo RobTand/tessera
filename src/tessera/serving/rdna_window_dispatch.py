@@ -63,7 +63,6 @@ def _rdna_dense_bf16(
     scales: List[torch.Tensor],
     role_rows: List[int],
     window_bits: List[int],
-    rate_max: List[int],
 ) -> torch.Tensor:
     from ..rdna_fragment_wire import RDNAFragmentWire
     from ..rdna_regdirect_bf16 import BF16Stack, dense
@@ -84,13 +83,13 @@ def _rdna_dense_bf16(
             words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
             int(rows), int(window_bits[i]),
         )
-        parts.append(dense(xc, BF16Stack(wire, tables[i], scales[i], int(rate_max[i]))))
+        parts.append(dense(xc, BF16Stack(wire, tables[i], scales[i])))
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
 @_rdna_dense_bf16.register_fake
 def _rdna_dense_bf16_fake(
-    x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits, rate_max,
+    x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, role_rows, window_bits,
 ):
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
@@ -207,23 +206,21 @@ def _rdna_gather_bf16(
     scales: torch.Tensor,
     rows: int,
     window_bits: int,
-    rate_max: int = 8,
 ) -> torch.Tensor:
     from ..rdna_fragment_wire import RDNAFragmentWire
     from ..rdna_regdirect_bf16 import BF16Stack, gather
 
     wire = RDNAFragmentWire(words, seeds, kperm, rate_offsets, expert_offsets, int(rows), int(window_bits))
-    return gather(ids, BF16Stack(wire, tables, scales, int(rate_max)))
+    return gather(ids, BF16Stack(wire, tables, scales))
 
 
 @_rdna_gather_bf16.register_fake
-def _rdna_gather_bf16_fake(ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits,
-                           rate_max=8):
+def _rdna_gather_bf16_fake(ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits):
     from ..vocab_gather import validate_window_gather_metadata
 
     _, groups = validate_window_gather_metadata(
         ids, words, seeds, kperm, rate_offsets, expert_offsets, tables, scales, rows, window_bits,
-        table_dtype=torch.bfloat16, rate_max=rate_max,
+        table_dtype=torch.bfloat16,
     )
     return ids.new_empty((*ids.shape, 16 * groups), dtype=torch.bfloat16)
 
@@ -342,6 +339,25 @@ _rdna_routed_e4m3 = _window_routed_op(RDNA_ROUTED_FP8_PAIR[0], rdna_regdirect, p
 _rdna_routed_e4m3_t2 = _window_routed_op(RDNA_ROUTED_FP8_T2_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=True), modular_dtypes("e4m3", True))
 
 
+def _owned(stack):
+    """Own private, non-inference, version-tracked index planes for the owner's lifetime and check
+    them once (``rdna_layout.checked_slot_rate_max``), so no launch, also under graph capture, reads
+    an index plane on the host again."""
+    from ..rdna_fragment_wire import RDNAFragmentWire
+
+    w = getattr(stack, "wire", None)
+    if not isinstance(w, RDNAFragmentWire):
+        return stack
+    with torch.inference_mode(False), torch.no_grad():
+        owned = replace(stack, wire=RDNAFragmentWire(w.words, w.seeds, w.kperm.clone(), w.rate_offsets.clone(),
+                                                     w.expert_offsets.clone(), w.rows, w.window_bits))
+        if isinstance(owned, rdna_regdirect_bf16.BF16Stack):
+            rdna_regdirect_bf16._weight_shape(owned)
+        else:
+            rdna_regdirect._weights(owned.wire, owned.tables)
+    return owned
+
+
 class PreparedRdnaWindowDenseModule:
     """Resident W4A16 or W4A8 dense module packed into Wave32 RDNA fragment stacks."""
 
@@ -363,22 +379,7 @@ class PreparedRdnaWindowDenseModule:
         two_term: bool = False,
     ):
         self.__role_names = tuple(str(name) for name in role_names)
-        if len(stacks) == 1:
-            from ..rdna_fragment_wire import RDNAFragmentWire
-            s = stacks[0]
-            w = getattr(s, "wire", None)
-            if isinstance(w, RDNAFragmentWire):
-                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime.
-                with torch.inference_mode(False), torch.no_grad():
-                    wire = RDNAFragmentWire(
-                        w.words, w.seeds, w.kperm.clone(), w.rate_offsets.clone(),
-                        w.expert_offsets.clone(), w.rows, w.window_bits,
-                    )
-                self.__stacks = (replace(s, wire=wire),)
-            else:
-                self.__stacks = tuple(stacks)
-        else:
-            self.__stacks = tuple(stacks)
+        self.__stacks = tuple(_owned(s) for s in stacks)
         self.__role_rows = tuple(int(r) for r in role_rows)
         self.__window_bits = tuple(int(w) for w in window_bits)
         self.__rows = sum(self.__role_rows)
@@ -455,7 +456,7 @@ class PreparedRdnaWindowDenseModule:
         if self.__family == "value":
             if a_scale is not None:
                 raise ValueError("RDNA BF16 dense dispatch does not accept a_scale")
-            return _rdna_dense_bf16(x, *planes, role_rows, window_bits, [s.rate_max for s in self.__stacks])
+            return _rdna_dense_bf16(x, *planes, role_rows, window_bits)
         if self.__two_term:
             if a_scale is not None:
                 raise ValueError("two-term dense FP8 takes BF16 x without a_scale")
@@ -467,10 +468,8 @@ class PreparedRdnaWindowDenseModule:
         if len(self.__stacks) != 1:
             raise ValueError(f"RDNA gather needs a one-role module, got roles {self.__role_names}")
         s = self.__stacks[0]
-        if self.__family == "value":
-            return _rdna_gather_bf16(ids, *s.wire.planes(), s.tables, s.scales, self.__rows, self.__window_bits[0],
-                                     s.rate_max)
-        return _rdna_gather_e4m3(ids, *s.wire.planes(), s.tables, s.scales, self.__rows, self.__window_bits[0])
+        op = _rdna_gather_bf16 if self.__family == "value" else _rdna_gather_e4m3
+        return op(ids, *s.wire.planes(), s.tables, s.scales, self.__rows, self.__window_bits[0])
 
     def named_tensors(self):
         for index, stack in enumerate(self.__stacks):
@@ -544,8 +543,8 @@ class ResidentRdnaWindowMoE(ResidentRdnaMoE):
         w2_window_bits: int,
         two_term: bool = False,
     ):
-        self.w13 = w13
-        self.w2 = w2
+        self.w13 = _owned(w13)
+        self.w2 = _owned(w2)
         self.family = str(family)
         self.device = torch.device(device)
         self.experts = int(experts)

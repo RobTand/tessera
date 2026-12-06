@@ -56,7 +56,8 @@ def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_s
 @pytest.fixture
 def exported(tmp_path, monkeypatch, request):
     index, platform = request.param if isinstance(request.param, tuple) else (request.param, "gfx1201")
-    src, out = export_checkpoint(tmp_path, monkeypatch, CHOICES[index % len(CHOICES)], platform)
+    spec = index if isinstance(index, dict) else CHOICES[index % len(CHOICES)]
+    src, out = export_checkpoint(tmp_path, monkeypatch, spec, platform)
     if index == len(CHOICES):
         from tessera.vocab_swap import swap_vocab
         swapped = tmp_path / "swapped"
@@ -81,8 +82,12 @@ def cuda_tied_pairs(spec):
     return ("tessera::fused_window_gather", "native_fused_window_gather_" + library), projection
 
 
-@pytest.mark.parametrize("exported", [(i, p) for p in ("gfx1201", "sm_121") for i in range(len(CHOICES) + 1)],
-                         indirect=True)
+#: The RDNA BF16 dense launch and gather read rates 9..14: q256 2304 writes, prices and loads.
+WIDE_RDNA = (dict(grid="BF16", q256=2304), "gfx1201")
+
+
+@pytest.mark.parametrize("exported", [(i, p) for p in ("gfx1201", "sm_121") for i in range(len(CHOICES) + 1)]
+                         + [WIDE_RDNA], indirect=True)
 def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     from vllm import config
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
@@ -269,6 +274,21 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
         if projections:
             assert torch.equal(torch.cat(projections, dim=1).cpu().view(torch.int16), logits.view(torch.int16))
     lane.reset_for_tests()
+
+
+def test_rdna_tied_vocabulary_refuses_a_schedule_its_gather_cannot_read(tmp_path, monkeypatch):
+    """A fractional rung sorts single columns on the RDNA dense launch; the gather writes whole K=16
+    groups, so the RDNA tied owner refuses it at load, as the exporter and the price do."""
+    from _tied_vocab import TWO_RUN
+    from tessera.serving.tied_vocab import prepare_tied_vocab
+
+    _src, out = export_checkpoint(tmp_path, monkeypatch, TWO_RUN[0], "sm_121")
+    side = json.loads((out / "config.json").read_text())["quantization_config"]
+    scheme = dict(side["config_groups"]["tessera_model_embed_tokens"]["scheme"], native_library=None)
+    blob = load_file(out / "model.safetensors")[WIRE].numpy().tobytes()
+    cpu_repack(monkeypatch, "gfx1201")
+    with pytest.raises(ValueError, match="K=16 group"):
+        prepare_tied_vocab(blob, scheme, None, torch.device("cpu"), None)
 
 
 @pytest.mark.parametrize("scale,weight_scale", [(1e-45, 1.0), (3e38, 1e-6)])
