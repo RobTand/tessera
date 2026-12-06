@@ -13269,12 +13269,15 @@ The row is `served_table_row` unchanged: `uint8` for E2M1x2 and E4M3, `int16` bf
 A routed stack holds its tables by `table_plan.routed_table_plan`, as the CUDA lane does (tessera#2560).
 Its experts' words are one allocation per projection, each expert on a 16-byte boundary (`word_offsets`).
 A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
-`validate_metal_planes` and `validate_metal_routed_stack` refuse, by field, a wrong dtype, rank, contiguity, alignment, extent, permutation, run table, incoming state, table key or table shape.
+`validate_metal_planes` and `validate_metal_routed_stack` refuse, by field, a wrong dtype, rank, contiguity, alignment, extent, permutation, run table, incoming state, table key, table shape or scale-plane form (`channel` vs `lut16`).
+`validate_metal_routed_stack` also refuses a stack whose gate, up and down differ in family, matching the CUDA lane's `routed_fused.fused_routed_window_supported` (`FUSED_MODULE_FIELDS` makes family a module fact).
+`MetalFusedUnit` refuses duplicate role names or roles that differ in family or `cols`, which `FUSED_MODULE_FIELDS` also makes shared. Each role keeps its own rows and rung.
 `metal_resident_bytes` counts each distinct byte of storage once; it is a count of what the arrays hold, not the exporter's price.
 
 `metal_reference` is the oracle for a kernel. It shares no arithmetic with `decode`, `compact_prep` or the repack.
 `decode_metal_weights` replays each column's window from the stream, and `gather_metal_rows` computes only the requested rows from the last `ceil(L / R)` codes, as a `gather_rows` kernel will.
 Both equal `decode.reconstruct_unit` bit for bit (`tests/test_metal_reference.py`), `-0.0` included, over the three served families, mixed rates, row and column cuts with a non-zero incoming state, and more than one tile.
+`tests/test_metal_widened.py` adds every BF16 rate above `WINDOW_GEMM_RATE_MAX` (9 to 14), in uneven Bresenham pairs that cross a tile boundary, fused modules with a rung per role, and routed stacks whose `w13` and `w2`, gate and up, or expert strata take different rungs. In each case one bank row serves every rung of a family.
 `dense_a16_reference`, `routed_swiglu_a16_reference` and `higham_gemv_bound` give the `W_tessera A16` product in float64 and its error bound.
 Planes and oracle are screens of the weight values. They say nothing about served KL or about Metal execution.
 
