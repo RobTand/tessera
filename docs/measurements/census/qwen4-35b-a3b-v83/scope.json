@@ -1,0 +1,80 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "model_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "runtime_image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+  "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+  "tessera_commit": "5d683aa93ccb31cc09e1e7908bdee747da97a115",
+  "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+  "tp_size": 1,
+  "ep": false,
+  "residency": "resident",
+  "execution_mode": "eager",
+  "graph_mode": "none",
+  "ladder_arms": [
+    {
+      "arm": "bf16-ladder",
+      "host": "sparklina",
+      "flux_job": "\u01926bDqSJhkv3",
+      "sha256": {
+        "census.json": "1aa3fb1b454366eee458043f866a91aaee2817fa01898b243a265d40ae6c24b7",
+        "census-trace.json": "7b9d89366a00f7859c01688dcb5f334fd1608d7f3a31c1e4334ac83c19faaeb2",
+        "config.json": "49c60791febb0d5ad54b4d5dd113ad40994865195a7531ab5bf4c8035b66dd04"
+      }
+    },
+    {
+      "arm": "e4m3-t2-ladder",
+      "host": "sparklina",
+      "flux_job": "\u01926bDqSJhkv3",
+      "sha256": {
+        "census.json": "c49e0a3386e84c1ade4ed68f8747280d71f9a0d23111b86fb4757c3354992edb",
+        "census-trace.json": "f973a429d376f224a1aadb264d4de0c14f3fa54bbdd8be5f5ecc509097b50b85",
+        "config.json": "52c51288f080189061c84ed7c0b27bbf2cf45b49baa29e283bd50ab66cba5de4"
+      }
+    },
+    {
+      "arm": "e2m1-t2-ladder",
+      "host": "sparklina",
+      "flux_job": "\u01926bDqSJhkv3",
+      "sha256": {
+        "census.json": "d0e697bf7a66925a2b813e634d5962141d35454890132b4e791e2e137895f743",
+        "census-trace.json": "81ec4e6daa39b1000e9e5a1b1886e10d093f417a706398b22b0a502d45c67a88",
+        "config.json": "0d5c564915acfee2ccfd459c05df73f2bca61e4befe66c5b328057be59f31a04"
+      }
+    }
+  ],
+  "lm_head_arms": [
+    {
+      "arm": "bf16-lm-head",
+      "host": "sparklina",
+      "flux_job": "\u01926bvQekyKfD",
+      "sha256": {
+        "lm_head_receipt.json": "1376ddebf7d3e6383755de9dc025fdfd94d1e0d3dca691c90a96046c178bd9c1",
+        "route-decode.json": "6e70a259acba1788555434184954e5f24761813ae4eba085b080de20af6ac927",
+        "route-batch.json": "89d750a77bd09df22bba2322d9c5f345f26eecc01aba31c6c8228021262eb802",
+        "config.json": "d94f8215f121d472d606bb9cf0e434f9f4c50e64bdb41f30adbc4456e1329610"
+      }
+    },
+    {
+      "arm": "e4m3-t2-lm-head",
+      "host": "sparklina",
+      "flux_job": "\u01926c6EBQ3FKu",
+      "sha256": {
+        "lm_head_receipt.json": "9ce43bbab162f9d63d72232cb90308aa00ba5b8b9fe04659a0cb10e7f86cde7d",
+        "route-decode.json": "a92463ab152d605d9965258f3dea7d54f3f859bad8c0453c4dd8fedb65fad852",
+        "route-batch.json": "42e3ccda78825758c970e6b801f4fe73f63363d07953c8d227c57ce118631f39",
+        "config.json": "4d03ba830da2ede9dbeec49c3d729db2d6c312c3dae75f033da715d80b84a954"
+      }
+    },
+    {
+      "arm": "e2m1-t2-lm-head",
+      "host": "sparklina",
+      "flux_job": "\u01926c6EBQ3FKu",
+      "sha256": {
+        "lm_head_receipt.json": "b50905f0da4be65fa489779d1ed1d56ccf5ae8104c5fc2e01da19da8d61d23ee",
+        "route-decode.json": "d2576cb2761b8b7331585228d6b787ea15ae851ffbeeec3ce3b64ef08359ff2f",
+        "route-batch.json": "83526158d6dbb98adcff2d7c6efb3133687405e5af97d3dc3b16616b29c8f908",
+        "config.json": "4f26e7c667e0b84a5aa61cdc3101e7e109281ea15ab0c67e3eff26cf1bd9dcad"
+      }
+    }
+  ]
+}

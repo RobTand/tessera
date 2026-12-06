@@ -104,10 +104,12 @@ _CELL_LAWS: dict[str, dict[str, object]] = {}
 #: (``docs/measurements/2026-10-01-t8-dense-census.md``).
 _T8_RUNGS = sorted({256, 384, 512, 640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1664, 1792,
                     1920, 2048})
-_FAMILY_RUNGS = {"TESSERA_E2M1_K2": [896],
+_V68_BF16_DENSE_RUNGS = [832, 880, 960, 1024, 1088]
+_FAMILY_RUNGS = {"TESSERA_E2M1_K2": list(range(128, 1025, 64)),
                  "TESSERA_E4M3_K1": sorted({832, 864, 896, 928, 944, 960, 1024, 1088}
                                            | set(_T8_RUNGS)),
-                 "TESSERA_BF16_K1": [832, 880, 960, 1024, 1088]}
+                 "TESSERA_BF16_K1": sorted(set(_V68_BF16_DENSE_RUNGS)
+                                           | set(range(256, 3585, 128)))}
 
 #: MINTED at contract v38 (tessera#604): eight cells on the GLM serving image,
 #: from one TP1 eager route census of a GLM-5.3-Flash stub whose nine Tessera
@@ -228,7 +230,7 @@ for _family, _runtime, _activation, _dense, _routed in (
             _law = {**_CELL_LAWS[f"tessera_e4m3_k1_dense_sm121_{_regime}_resident"],
                     "family": _family, "structure": _structure,
                     "activation_contract": _activation,
-                    "rungs_q256": ([1024] if _structure == "routed_moe" else _FAMILY_RUNGS[_family])
+                    "rungs_q256": ([1024] if _structure == "routed_moe" else _V68_BF16_DENSE_RUNGS)
                                   if _family == "TESSERA_BF16_K1" else [896],
                     "executes": [{"symbol": _pair[0], "decoder": _pair[1]}],
                     "runtime": _runtime}
@@ -285,7 +287,8 @@ for _family, _contract, _rung in (("TESSERA_E4M3_K1", "fp8_per_token_dynamic", 1
 
 #: MINTED at contract v82 (tessera#2422): the gfx1201 RDNA register-direct cells, one
 #: eager LFM2.5-8B-A1B route census per activation arm on the pinned ROCm image
-#: (tests/test_gfx1201_v82_census.py replays them). Every cell grades route_only.
+#: (tests/test_gfx1201_v82_census.py replays them). At v83 (#2426 Part 2), the eight
+#: batch cells promote to kl_full_vocab; the eight decode cells stay route_only.
 GFX1201_RUNTIME = {
     "image": ("192.168.1.107:5000/prismaquant/vllm-rocm@sha256:"
               "0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000"),
