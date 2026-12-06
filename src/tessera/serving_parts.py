@@ -355,8 +355,10 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
             raise ValueError(f"a CUDA tied vocabulary needs native roles and native_library in {libraries}, "
                              f"got {native_library!r}")
         element = 1 if native_library == "e4m3mma" else 2
+        # The tied gather and projection read rates 1..8 (``embedding_export``, ``serving.tied_vocab``).
         return sum(routed_window_unit_resident_bytes(family, r["rows"], r["cols"], r["rates"], backend=backend,
-                                                     window_bits=r["window_bits"], tile_rows=r["tile_rows"])
+                                                     window_bits=r["window_bits"], tile_rows=r["tile_rows"],
+                                                     rate_max=FUSED_RATE_MAX)
                    + lut_launch_bytes(r["window_bits"], r["cols"], element, backend) for r in native_roles)
     if decoder == "torch_window":
         return rows * cols * (2 if family == "TESSERA_BF16" else 1) + rows * 4

@@ -352,8 +352,12 @@ ROUTED_RATE_MAX = {"TESSERA_BF16": 14, "TESSERA_FP8": FUSED_RATE_MAX, "TESSERA_N
 
 
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
-                                      *, window_bits: int, tile_rows: int, backend: str = "cuda") -> int:
-    """Price packed words, weight scales, init and has_init for one rank-local projection."""
+                                      *, window_bits: int, tile_rows: int, backend: str = "cuda",
+                                      rate_max: int | None = None) -> int:
+    """Price packed words, weight scales, init and has_init for one rank-local projection.
+
+    ``rate_max``: the consuming launch's rate bound; ``None`` is the family's
+    routed launches' (:data:`ROUTED_RATE_MAX`)."""
     require_resident_pricing_backend(backend)
     if family not in _WINDOW_FAMILIES:
         raise ValueError(f"no native routed accounting for family {family!r}")
@@ -362,7 +366,7 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     if rows <= 0 or cols <= 0 or len(rates) != cols or tile <= 0 or tile % 8:
         raise ValueError("invalid native routed unit geometry")
     bits = _require_native_window_bits(window_bits, "invalid native routed window layout")
-    if any(rate < 1 or rate > ROUTED_RATE_MAX[family] for rate in rates):
+    if any(rate < 1 or rate > (ROUTED_RATE_MAX[family] if rate_max is None else rate_max) for rate in rates):
         raise ValueError("invalid native routed window layout")
     if family == "TESSERA_NVFP4":
         if tile != 512 or rows % 2 or cols % 16:

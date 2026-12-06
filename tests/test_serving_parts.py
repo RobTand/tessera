@@ -879,6 +879,24 @@ def test_native_dense_nvfp4_pricing_refuses_non_14_window_bits(window_bits):
         parts.dense_resident_bytes_resident_mode("TESSERA_NVFP4", 32, 256, native_roles=[role])
 
 
+@pytest.mark.parametrize("family,library", [("TESSERA_BF16", "value"), ("TESSERA_FP8", "e4m3mma")])
+@pytest.mark.parametrize("rate", [8, 9, 14])
+def test_tied_vocab_pricing_keeps_the_tied_lane_rates(family, library, rate):
+    """The tied gather and projection read rates 1..8 (``embedding_export``
+    refuses a tied vocabulary above that), so its price refuses a rate the
+    lane does not read, though the value family's routed launches read 9..14."""
+    role = {"rows": 64, "cols": 32, "rates": [rate] * 32, "window_bits": 14, "tile_rows": 512}
+    def price():
+        return parts.dense_resident_bytes_resident_mode(family, 64, 32, native_roles=[role],
+                                                        tied_vocab=True, native_library=library)
+
+    if rate <= 8:
+        assert price() > 0
+        return
+    with pytest.raises(ValueError, match="invalid native routed window layout"):
+        price()
+
+
 @pytest.mark.parametrize("family,elem_bytes,extra_table", [
     ("TESSERA_BF16", 2, 0),
     ("TESSERA_FP8", 1, 256),

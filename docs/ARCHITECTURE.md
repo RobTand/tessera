@@ -8221,7 +8221,8 @@ others); the loader checks them against `routed_lane_rates(library)` and
 (`moe_route._compact_expert_units`), the mixed-stack sizes and the exporter's
 mixed-rung check (`require_plannable_unit_layout`), the class schedule
 check and the unit price (`resident_pricing.ROUTED_RATE_MAX`) read the family's
-bound. The kernels of rates 1..8 do not move: an x86 nvcc 13.0.88 build of the
+bound. The tied vocabulary stays at rates 1..8: its price passes that lane's
+`FUSED_RATE_MAX`. The kernels of rates 1..8 do not move: an x86 nvcc 13.0.88 build of the
 four libraries against master `1223fc248` gives value 163 of 163, E4M3 263 of
 263, E4M3-MMA 299 of 299 and E2M1 163 of 163 kernels with identical SASS, and the
 36 new value kernels (modes 0, 1 and routed 2 at rates 9..14 and pairs
