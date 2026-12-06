@@ -25,6 +25,8 @@ The device is the M5 Pro GPU through MLX. Torch reports no CUDA device, so the C
 
 - `test_every_emitted_kernel_compiles_without_a_warning` built every kernel the dispatch emits for the three families with `xcrun -sdk macosx metal -std=metal4.1 -Wall -Wextra`: **84 kernels, 0 errors, 0 warnings**.
   The set compared is the names MLX compiled, not a list in the test. The roster covers gather; dense M = 1, 2, 4, 8, 64 and 192; routed T = 1, 8 and 16, lockstep and not; at float16, bfloat16 and float32.
+- **After the merge of `origin/master` 0e113f34a** (branch commit `398ab173e2320e26bfb61875c6e0c74c24bf91b3`): the merge changed `metal_planes.py` (stricter family and scale-plane checks) and `tests/_metal_fixtures.py`. The kernel sources are unchanged (sha256 above).
+  The same test file, from a `git archive` of that commit, gave **241 passed in 25.53 s**, and the audit gave 84 kernels with 0 errors and 0 warnings. The benchmark was not run again.
 - **Rule 8 RED:** with the prototype's `canonical_e4m3` (E4M3 NaN codes saturated to ±448) put back into `_kernel_table`, 3 tests failed and 13 passed:
   - `tests/test_metal_kernels.py:114 AssertionError: assert (np.False_)`
   - `tests/test_metal_kernels.py:127 AssertionError: assert False` (float16 and float32 cases)
