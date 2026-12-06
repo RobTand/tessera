@@ -1,0 +1,235 @@
+"""A reference owner reads a unit's H once for all the formats it is priced at (#2576).
+
+A campaign asks ``export_serving.cached_input_identity`` for one unit at every
+format it prices, back to back; with no historical producer that calls
+``encoding_input_identity`` (dense) or ``unit_input_identity`` (routed).  On an
+unbound disk-backed owner the first call reads and verifies the unit, and later
+calls for that unit serve the verified identity with no read and no digest.
+Every test here counts the owner's reads, because a test that never reaches a
+held identity says nothing about one.
+"""
+import copy
+from concurrent.futures import ThreadPoolExecutor
+import json
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from tessera import tensor_digest
+from tessera.activation_source import ActivationSource
+from tessera.alphabet import E4M3_GRID, grid_for_name
+from tessera.cached_unit import encoding_input_identity, unit_input_identity
+from tessera.errors import GrammarError
+from tessera.hessian_capture import capture_sha256_from_units
+from tessera.wire_recipes import recipe_table
+from reuse_authority_fixture import CANONICAL_CAPTURE
+from hessian_reference_support import build_reference, write_json
+
+#: One rung from each recipe range the code states for each grid.
+FORMATS = [(grid, entry.q256_lo) for grid in (grid_for_name("E2M1x2"), E4M3_GRID)
+           for entry in recipe_table(grid)]
+#: Wider than H, so a digest of the weight is never counted as one of H.
+WEIGHT = torch.ones(8, 4)
+WORKERS = 4
+
+
+@pytest.fixture
+def reference(tmp_path, monkeypatch):
+    monkeypatch.delenv("TESSERA_SEAL_PREFETCH", raising=False)
+    handoff, payload, H, canonical, _ = build_reference(tmp_path)
+    return handoff, payload, H, canonical.parent / "inputs"
+
+
+def _source(path):
+    return ActivationSource.from_capture(path, canonical_capture=CANONICAL_CAPTURE)
+
+
+def _identity(source, grid, q256, unit="a", *, routed=False, weight=WEIGHT):
+    """The dense or routed identity, as ``export_serving.cached_input_identity`` asks for it."""
+    if not routed:
+        return encoding_input_identity(weight, f"{unit}.weight", grid, q256, activation=source)
+    projection = dict(tensor=f"{unit}.weight", source_tensor=f"{unit}.weight",
+                      source_layout="fixture", source_slice=[0, 8], expert=0,
+                      projection="gate", group=0, rows=8, cols=4)
+    return unit_input_identity(weight, projection, grid, q256, activation=source)
+
+
+def _reads(source):
+    return source.hessians.receipt()["loaded_entries"]
+
+
+def _flip(path):
+    raw = bytearray(path.read_bytes())
+    raw[-1] ^= 1
+    path.write_bytes(raw)
+
+
+def _replace(path):
+    replacement = path.with_suffix(".new")
+    replacement.write_bytes(path.read_bytes())
+    replacement.replace(path)
+
+
+def test_formats_of_one_unit_read_and_digest_its_h_once(reference, monkeypatch):
+    handoff, payload, H, inputs = reference
+    assert len(FORMATS) > 1
+    digests = []
+    original = tensor_digest.tensor_identity
+
+    def counted(tensor):
+        if tensor.shape == H["a"].shape and torch.equal(tensor.detach().cpu(), H["a"]):
+            digests.append(tensor)
+        return original(tensor)
+
+    monkeypatch.setattr(tensor_digest, "tensor_identity", counted)
+    source = _source(handoff)
+    calls = [(grid, q256, routed) for grid, q256 in FORMATS for routed in (False, True)]
+    held = [_identity(source, grid, q256, routed=routed) for grid, q256, routed in calls]
+    receipt = source.hessians.receipt()
+    assert receipt["loaded_entries"] == 1, f"{len(calls)} dense and routed calls for one unit"
+    assert receipt["source_read_bytes"] == (inputs / "a.pt").stat().st_size
+    assert len(digests) == 1, "the digest the verified read takes, and no other"
+    assert receipt["verified_units"] == ["a"] and receipt["committed_units_served"] == []
+    # A plain mapping is the oracle: the same bytes, in the same key order.
+    oracle = ActivationSource(H, payload["provenance"])
+    for (grid, q256, routed), identity in zip(calls, held):
+        assert json.dumps(identity) == json.dumps(_identity(oracle, grid, q256, routed=routed))
+    source.hessians.close()
+
+
+def test_another_unit_or_a_refused_read_ends_the_hold(reference):
+    handoff, _, _, inputs = reference
+    source = _source(handoff)
+    for unit in ("a", "a", "b", "a"):
+        _identity(source, *FORMATS[0], unit)
+    assert _reads(source) == 3
+    _flip(inputs / "b.pt")
+    with pytest.raises(GrammarError, match="checksum"):
+        _identity(source, *FORMATS[0], "b")
+    _identity(source, *FORMATS[0], "a")
+    assert _reads(source) == 4, "the refused read of b must leave nothing held"
+    # A held unit's file is not read again; its edit is refused at the next real read.
+    _flip(inputs / "a.pt")
+    _identity(source, *FORMATS[1], "a")
+    assert _reads(source) == 4
+    with pytest.raises(GrammarError, match="checksum"):
+        _identity(source, *FORMATS[0], "b")
+    with pytest.raises(GrammarError, match="checksum"):
+        _identity(source, *FORMATS[0], "a")
+    receipt = source.hessians.receipt()
+    assert receipt["verified_units"] == ["a", "b"] and receipt["live_payloads"] == 0
+    source.hessians.close()
+
+
+@pytest.mark.parametrize("edit", ["closed", "handoff", "canonical", "census", "shape"])
+def test_a_held_identity_still_refuses_a_closed_or_replaced_owner_and_a_wrong_shape(
+        reference, edit):
+    handoff, payload, _, inputs = reference
+    source = _source(handoff)
+    for grid, q256 in FORMATS[:2]:
+        _identity(source, grid, q256)
+    assert _reads(source) == 1
+    weight, error, match = WEIGHT, GrammarError, "changed or was replaced"
+    if edit == "closed":
+        source.hessians.close()
+        match = "owner is closed"
+    elif edit == "shape":
+        weight, error, match = torch.ones(8, 8), ValueError, "shape disagrees with columns"
+    else:
+        _replace({"handoff": handoff, "canonical": inputs.parent / "capture_manifest.json",
+                  "census": Path(payload["census"]["path"])}[edit])
+    with pytest.raises(error, match=match):
+        _identity(source, *FORMATS[0], weight=weight)
+    if edit != "shape":
+        with pytest.raises(GrammarError, match=match):
+            source.hessians.verified_identity("a")
+    assert _reads(source) == 1
+    source.hessians.close()
+
+
+def test_only_an_unbound_reference_owner_holds_an_identity(reference):
+    handoff, payload, H, _ = reference
+    source = _source(handoff)
+    for grid, q256 in FORMATS:
+        _identity(source, grid, q256)
+    assert _reads(source) == 1
+
+    def hessian(source):
+        return _identity(source, *FORMATS[0])["calibration"]["hessian"]
+
+    # Bound after a hit, the owner serves the caller's tensor and digests it on each call.
+    resident = {name: value * 2 for name, value in H.items()}
+    source.hessians.bind_resident(resident)
+    assert hessian(source) == tensor_digest.tensor_identity(resident["a"])
+    resident["a"].add_(1)
+    assert hessian(source) == tensor_digest.tensor_identity(resident["a"])
+    receipt = source.hessians.receipt()
+    assert receipt["loaded_entries"] == 1 and receipt["resident_units_observed"] == ["a"]
+    source.hessians.close()
+    # A plain mapping is digested on each call.
+    plain_h = {name: value.clone() for name, value in H.items()}
+    plain = ActivationSource(plain_h, payload["provenance"])
+    assert hessian(plain) == tensor_digest.tensor_identity(plain_h["a"])
+    plain_h["a"].mul_(2)
+    assert hessian(plain) == tensor_digest.tensor_identity(plain_h["a"])
+
+
+def test_a_collection_holds_one_identity_in_each_child(reference, tmp_path):
+    _, payload, H, _ = reference
+    references = []
+    for unit in ("a", "b"):
+        part = copy.deepcopy(payload)
+        part["hessians"] = {unit: payload["hessians"][unit]}
+        digest = capture_sha256_from_units(part["provenance"], {unit: part["hessians"][unit]["sha256"]})
+        part["capture_sha256"] = digest
+        part["rows"] = [dict(units=[unit], capture_sha256=digest)]
+        path = tmp_path / f"part-{unit}.references.json"
+        references.append(dict(path=str(path), sha256=write_json(path, part)))
+    document = tmp_path / "both.collection.references.json"
+    write_json(document, dict(schema="tessera.hessian_capture.collection.v1",
+                              references=references, units=["a", "b"],
+                              capture_sha256=payload["capture_sha256"]))
+    source = _source(document)
+    oracle = ActivationSource(H, payload["provenance"])
+    for unit in ("a", "b"):
+        for grid, q256 in FORMATS:
+            assert json.dumps(_identity(source, grid, q256, unit)) == \
+                json.dumps(_identity(oracle, grid, q256, unit))
+    receipt = source.hessians.receipt()
+    assert [child["loaded_entries"] for child in receipt["references"]] == [1, 1]
+    assert receipt["verified_units"] == ["a", "b"] and receipt["committed_units_served"] == []
+    _replace(document)
+    with pytest.raises(GrammarError, match="changed or was replaced"):
+        source.hessians.verified_identity("b")
+    source.hessians.close()
+
+
+def test_concurrent_callers_of_one_unit_share_one_read(reference):
+    handoff, payload, H, _ = reference
+    source = _source(handoff)
+    oracle = ActivationSource(H, payload["provenance"])
+    expected = {(unit, index): json.dumps(_identity(oracle, *fmt, unit))
+                for unit in ("a", "b") for index, fmt in enumerate(FORMATS)}
+    barrier = threading.Barrier(WORKERS, timeout=120)
+
+    def run(order):
+        barrier.wait()
+        return [((unit, index), json.dumps(_identity(source, *fmt, unit)))
+                for unit in order for index, fmt in enumerate(FORMATS)]
+
+    with ThreadPoolExecutor(WORKERS) as pool:
+        results = list(pool.map(run, [("a",)] * WORKERS))
+    assert all(value == expected[key] for result in results for key, value in result)
+    assert _reads(source) == 1, f"{WORKERS} concurrent callers of one unit"
+    # Interleaved units stay exact; how often the hold changes hands is scheduling.
+    with ThreadPoolExecutor(WORKERS) as pool:
+        results = list(pool.map(run, [("a", "b") if index % 2 else ("b", "a")
+                                      for index in range(WORKERS)]))
+    assert all(value == expected[key] for result in results for key, value in result)
+    receipt = source.hessians.receipt()
+    assert receipt["verified_units"] == ["a", "b"] and receipt["live_payloads"] == 0
+    source.hessians.close()
