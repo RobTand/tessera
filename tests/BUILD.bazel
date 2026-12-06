@@ -11837,6 +11837,7 @@ ts_py_library(
         "//src/tessera:manifest.py",
         "//src/tessera:metadata.py",
         "//src/tessera:metal_kernels.py",
+        "//src/tessera:metal_modules.py",
         "//src/tessera:metal_ops.py",
         "//src/tessera:metal_planes.py",
         "//src/tessera:metal_pull.py",

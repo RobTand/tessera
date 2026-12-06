@@ -12987,7 +12987,7 @@ bindings.
 
 `metal_planes` and `metal_reference` prepare and check the window wire's planes for a Metal kernel.
 They run on any host with torch and NumPy. Nothing executes on a GPU, and `runtime_contract.json` makes no claim about Metal.
-No module under `src/tessera/` imports either one, and neither imports `mlx`, `triton`, `vllm` or `routed_fused`.
+Outside the Metal lane (`metal_ops`, below) no module under `src/tessera/` imports either one, and neither imports `mlx`, `triton`, `vllm` or `routed_fused`.
 Preparing planes loads none of `mlx`, `triton`, `vllm`, `tessera.kernel_wire` or `tessera.routed_fused`; `tests/test_metal_planes.py` blocks each and checks `sys.modules`.
 
 The planes are the bytes of the CPU preparers, not a new quantization.
@@ -13010,6 +13010,37 @@ A tied vocabulary is one `MetalPlanes` for both `gather_rows` and `lm_head`.
 Both equal `decode.reconstruct_unit` bit for bit (`tests/test_metal_reference.py`), `-0.0` included, over the three served families, mixed rates, row and column cuts with a non-zero incoming state, and more than one tile.
 `dense_a16_reference`, `routed_swiglu_a16_reference` and `higham_gemv_bound` give the `W_tessera A16` product in float64 and its error bound.
 Planes and oracle are screens of the weight values. They say nothing about served KL or about Metal execution.
+
+### Metal kernels (unattested, tessera#2567)
+
+Three modules execute the planes on an Apple Silicon GPU through MLX. The import graph goes one way: `metal_kernels` <- `metal_ops` <- `metal_modules`.
+
+- `metal_kernels` imports only the standard library and `mlx.core`. It holds every kernel as MSL 4.1 text in Python strings, and `mx.fast.metal_kernel` compiles that text. The repository holds no `.metal` file.
+  Before a source compiles, `_kernel` adds up every `threadgroup` array that the source declares. A source above 32,768 B (the M5 Pro's `maxThreadgroupMemoryLength`) is refused with its kernel name.
+- `metal_ops` uploads planes once. Each buffer is checked for its exact dtype and for 16-byte alignment, and words get `PAD_WORDS` zero words after them.
+  A dense unit is a projection of one expert, so dense and routed units use one upload, one GEMV body and one NAX body.
+  E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
+- The upload refuses values that the GPU would flush to zero (FTZ): a `row_scale` in `(0, 2^-126)` and an E2M1 block scale `fl32(e4m3 * global_scale)` in `(0, 2^-125)`.
+  A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
+- Dense dispatch (`dense_path`):
+  - The GEMV serves `M <= 4`, and every `M` when `K % 32 != 0`.
+  - P2 serves `4 < M < 192`: each K step decodes B into threadgroup memory, then a `matmul2d` runs.
+  - P1 serves `M >= 192`: whole tiles are decoded into a device chunk, then a `matmul2d` runs.
+- Routed dispatch (`routed_plan`):
+  - The GEMV path serves the call while `M_e = ceil(T k / E) < 3`. At `T == 1` it keeps router order.
+  - Grouped NAX serves `M_e >= 3`, after a one-threadgroup GPU route kernel puts the pairs into buckets by expert.
+  - `h` stays FP32 between gate/up and down.
+- No path reads ids back to the host. A kernel reads each id at its own integer dtype and compares it as a 64-bit value. An id outside the range gives a NaN row and reads no plane. Host ids are refused by name.
+- Numerics:
+  - The GEMV accumulates with `fma`, reduces lanes with a xor butterfly (each sum is the xor tree's, bit for bit) and merges K-splits in fixed order.
+  - BF16 and E4M3 multiply by `row_scale` after the dot. E2M1 forms the oracle's weight `e2m1 * fl32(e4m3 * global_scale)`. SwiGLU uses `precise::exp` and `precise::divide`.
+  - The test bound for the GEMV has `n = ceil(K / 32S) + 5 + (S - 1) + 1`, plus 2 when the arm scales after the dot. NAX accumulates in an order the hardware sets, so its bound uses `n = K + 8`, which covers any order. Float32 `gather_rows` is bit-exact.
+- `metal_modules` is the swap contract that `metal_serve` calls: `upload_tables`, `TesseraMetalLinear` (one unit, a `MetalFusedUnit` or a sequence of member planes, whose outputs are concatenated on the last axis), `TesseraMetalSwitchGLU` and `TesseraMetalEmbedding` (`__call__` and `as_linear` read one upload).
+  The planes are held in frozen dataclasses under `_`-prefixed attributes. So `parameters()` and `children()` are empty, and `load_weights(..., strict=True)` expects no tensor. The integer counters `calls` and `linear_calls` record each dispatch.
+
+`tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound, and compiles each kernel that the dispatch emits with `xcrun metal -std=metal4.1 -Wall -Wextra`.
+It runs only where `mlx.core` imports. On every other host it skips at its first line, so a Linux pass is not evidence for it.
+`runtime_contract.json` still makes no claim about Metal. These kernels are not served-KL evidence.
 
 `metal_pull.pull` links one Hugging Face revision, pinned to its 40-hex commit SHA, into a directory of symlinks to the shared blob cache. It selects no tier: a custom budget is prismaquant's `CheckpointCatalog.select` (prismaquant#5869).
 It refuses, before any link, a fetched path that is not a regular file, a file whose size differs from the revision's listing, an index shard that the revision does not hold or that is not a local filename, and a non-empty output directory holding a different pull.
