@@ -8210,10 +8210,11 @@ A gate/up launch at such a slot serves a stack only when gate and up read one
 table. One sentence (`routed_fused.gate_up_tables_refusal`) refuses the other
 stacks in three places: the load predicate (`fused_routed_window_supported`,
 given the whole stack's `shared_tables` answer, because every class launch
-passes the stack's tensors), the exporter when it prices the stack
-(`stack_tables_refusal` over the `table_sha256` plan, in
-`routed_stack_resident_bytes`), and the kernel's host entry, which compares the
-two tables' `data_ptr`. Every library publishes `GATE_UP_RATE_MAX` (8, two
+passes the stack's tensors), the stack's price
+(`resident_pricing.lut_stack_resident_bytes` runs the injected
+`stack_tables_refusal` over the `table_sha256` plan, so a refused stack has no
+price; the exporter prices before it publishes any shard), and the kernel's host
+entry, which compares the two tables' `data_ptr`. Every library publishes `GATE_UP_RATE_MAX` (8, two
 tables) and `GATE_UP_SHARED_RATE_MAX` (14 on the value library, 8 on the
 others); the loader checks them against `routed_lane_rates(library)` and
 `routed_lane_rates(library, shared=True)`. The routed loader

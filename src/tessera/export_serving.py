@@ -1727,19 +1727,16 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
         return 0, 0
     if native_library is None:
         raise ValueError("native WINDOW residency requires its selected library")
-    from tessera.resident_pricing import lut_stack_resident_bytes, routed_table_keys
+    from tessera.resident_pricing import lut_stack_resident_bytes
     from tessera.routed_fused import library_mma8, stack_tables_refusal
     from tessera.table_plan import routed_table_plan
     from tessera.window_geometry import TILE_ROWS
 
-    # A gate/up launch with room for one table serves only a stack whose gate and up share it.
-    why = stack_tables_refusal(layouts, routed_table_plan(routed_table_keys(layouts, experts)), native_library)
-    if why is not None:
-        raise ValueError(why)
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
     return lut_stack_resident_bytes(family, experts, cuts, class_count=len(classes), tile_rows=TILE_ROWS,
                                     table_element_bytes=1 if library_mma8(native_library) else 2,
-                                    table_plan=routed_table_plan, backend=backend)
+                                    table_plan=routed_table_plan, backend=backend,
+                                    tables_refusal=functools.partial(stack_tables_refusal, library=native_library))
 
 
 def reprice_routed_tables(manifest: dict, read_wire) -> dict:

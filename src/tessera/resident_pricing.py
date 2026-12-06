@@ -443,13 +443,18 @@ def held_table_bytes(layouts, experts, *, element_bytes: int, table_plan, backen
 
 
 def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows, table_element_bytes, table_plan,
-                             backend="cuda"):
+                             tables_refusal, backend="cuda"):
     """Price the rank-local projections, their held tables, inverse expert map and class counters.
 
     ``table_plan`` is the runtime's rule (``table_plan.routed_table_plan``,
     passed down so this module stays a leaf) applied to each layout's
     ``table_sha256``: a table every expert of a projection shares is one row,
     and projections with equal tables share one allocation (tessera#2560).
+    ``tables_refusal(layouts, plan)`` is the selected library's reason it
+    cannot hold that plan's tables, or ``None``
+    (``routed_fused.stack_tables_refusal``: above rate 8 the value gate/up
+    launch holds one table, so gate and up must read one); a stack it refuses
+    has no price and raises ``ValueError``.
     """
     require_resident_pricing_backend(backend)
     layouts = list(layouts)
@@ -461,6 +466,9 @@ def lut_stack_resident_bytes(family, experts, layouts, *, class_count, tile_rows
         launch += _lut_descriptor_bytes(part["cols"])
     if not units:
         return 0, 0
+    why = tables_refusal(layouts, table_plan(routed_table_keys(layouts, experts)))
+    if why is not None:
+        raise ValueError(why)
     tables = held_table_bytes(layouts, experts, element_bytes=table_element_bytes, table_plan=table_plan,
                               backend=backend)
     return units, tables + launch + 4 * experts + 8 * class_count

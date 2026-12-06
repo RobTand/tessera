@@ -447,8 +447,9 @@ def test_routed_fp8_t2_serving(monkeypatch):
     assert sum(regdirect_stack_resident_bytes(EXPERTS, layouts)) == live
     legacy_bytes = resident_storage_bytes(legacy.resident_tensors(legacy_layer))
     assert sum(lut_stack_resident_bytes("TESSERA_FP8", EXPERTS, layouts, class_count=len(scheme["expert_classes"]),
-                                        tile_rows=TILE_ROWS, table_element_bytes=1,
-                                        table_plan=rf.routed_table_plan)) == legacy_bytes
+                                        tile_rows=TILE_ROWS, table_element_bytes=1, table_plan=rf.routed_table_plan,
+                                        tables_refusal=lambda layouts, plan: rf.stack_tables_refusal(
+                                            layouts, plan, "e4m3mma"))) == legacy_bytes
     print(f"resident bytes: fragment T1={fragment_t1_bytes}, fragment T2={live}, LUT T1={legacy_bytes}")
     gu, down, gs, ds, resources, key = bind(True)
     starts = [c["start"] for c in definition.expert_classes]

@@ -9,6 +9,7 @@ to it.
 """
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import subprocess
@@ -304,13 +305,20 @@ def _layouts(keys):
             for p, row in zip(("gate_proj", "up_proj", "down_proj"), keys) for e, key in enumerate(row)]
 
 
-@pytest.mark.parametrize("element_bytes", [1, 2])
-def test_lut_stack_price_charges_each_held_table_once(element_bytes):
+def _lut_price(family, layouts, *, element_bytes, library, class_count=1):
     from tessera.resident_pricing import lut_stack_resident_bytes
 
+    return lut_stack_resident_bytes(family, 4, layouts, class_count=class_count, tile_rows=512,
+                                    table_element_bytes=element_bytes, table_plan=rf.routed_table_plan,
+                                    tables_refusal=lambda parts, plan: rf.stack_tables_refusal(parts, plan, library))
+
+
+@pytest.mark.parametrize("element_bytes", [1, 2])
+def test_lut_stack_price_charges_each_held_table_once(element_bytes):
+    library = "e4m3mma" if element_bytes == 1 else "e4m3"
+
     def price(keys):
-        return sum(lut_stack_resident_bytes("TESSERA_FP8", 4, _layouts(keys), class_count=1, tile_rows=512,
-                                            table_element_bytes=element_bytes, table_plan=rf.routed_table_plan))
+        return sum(_lut_price("TESSERA_FP8", _layouts(keys), element_bytes=element_bytes, library=library))
 
     table = element_bytes << 14
     same = ("t",) * 4
@@ -319,10 +327,8 @@ def test_lut_stack_price_charges_each_held_table_once(element_bytes):
     assert price([same, ("u",) * 4, same]) - shared == table
     assert price([tuple("abcd"), tuple("efgh"), tuple("ijkl")]) - shared == 11 * table
     with pytest.raises(ValueError, match="table_sha256"):
-        lut_stack_resident_bytes("TESSERA_FP8", 4, [{k: v for k, v in part.items() if k != "table_sha256"}
-                                                    for part in _layouts([same] * 3)],
-                                 class_count=1, tile_rows=512, table_element_bytes=element_bytes,
-                                 table_plan=rf.routed_table_plan)
+        _lut_price("TESSERA_FP8", [{k: v for k, v in part.items() if k != "table_sha256"}
+                                   for part in _layouts([same] * 3)], element_bytes=element_bytes, library=library)
     layouts = _layouts([same] * 3)
     for broken, why in ((layouts[1:], r"gate_proj has no table key for expert\(s\) \[0\]"),
                         (layouts[:8], r"down_proj has no table key for expert\(s\) \[0, 1, 2, 3\]"),
@@ -330,8 +336,30 @@ def test_lut_stack_price_charges_each_held_table_once(element_bytes):
                         (layouts + [dict(layouts[9], expert=4)], "down_proj expert 4 is outside 0..3"),
                         (layouts + [dict(layouts[0], projection="gate_up_proj")], "'gate_up_proj' is not one of")):
         with pytest.raises(ValueError, match=why):
-            lut_stack_resident_bytes("TESSERA_FP8", 4, broken, class_count=1, tile_rows=512,
-                                     table_element_bytes=element_bytes, table_plan=rf.routed_table_plan)
+            _lut_price("TESSERA_FP8", broken, element_bytes=element_bytes, library=library)
+
+
+@pytest.mark.parametrize("classes,up,refused", [
+    ((9, 9, 9, 9), ("t", "t", "t", "u"), "gate_proj expert 0"),    # one class: up differs in expert 3
+    ((4, 4, 9, 9), ("u", "t", "t", "t"), "gate_proj expert 2"),    # the rate-4 class's up differs
+    ((4, 4, 9, 9), ("t", "t", "t", "t"), None),
+])
+def test_the_stack_price_refuses_distinct_gate_up_tables_above_rate_8(classes, up, refused):
+    """The stack's price is the one home of the rule: a value stack whose
+    gate/up launch holds one table (rates 9..14) is priced only when gate and
+    up read one table in the WHOLE stack, as the runtime holds them.  A
+    mismatch in a rate-4 class still refuses the rate-9 class, because every
+    class launch reads the stack's tables."""
+    layouts = [dict(part, rates=(classes[part["expert"]],) * 128)
+               for part in _layouts([("t",) * 4, up, ("t",) * 4])]
+    price = functools.partial(_lut_price, "TESSERA_BF16", layouts, element_bytes=2, library="value",
+                              class_count=len(set(classes)))
+    if refused is None:
+        assert sum(price()) > 0
+        return
+    with pytest.raises(ValueError, match=f"{refused}: the gate/up launch at 20-word slots .* "
+                                         "gate and up must read one table"):
+        price()
 
 
 def test_a_library_built_before_the_shared_table_layout_is_refused_at_load(monkeypatch):
