@@ -405,7 +405,7 @@ def transport_metric(
 
 
 _validated_ldls = {}
-_ldl_lock = threading.Lock()
+_ldl_lock = threading.RLock()  # GC can call forget while this thread holds the lock.
 
 
 def _ldl_signature(ldl):
