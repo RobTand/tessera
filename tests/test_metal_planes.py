@@ -243,6 +243,21 @@ def test_a_fused_unit_with_duplicate_role_names_is_refused():
         mp.MetalFusedUnit((("q_proj", planes), ("q_proj", planes)))
 
 
+def test_validate_metal_planes_refuses_scale_plane_form_disagreeing_with_family():
+    e2m1, e2m1_bank = _prepared("TESSERA_E2M1_K2")
+    bad_channel = dataclasses.replace(
+        e2m1, row_scale=np.ones(e2m1.rows, np.float32),
+        scale_plane=None, scale_lut=None, global_scale=None, half=None)
+    with pytest.raises(GrammarError, match="scale plane 'lut16', not CHANNEL row_scale"):
+        mp.validate_metal_planes(bad_channel, e2m1_bank)
+    bf16, bf16_bank = _prepared("TESSERA_BF16_K1")
+    bad_lut = dataclasses.replace(
+        bf16, row_scale=None, scale_plane=np.zeros(bf16.cols // 16 * (bf16.rows // 2), np.uint8),
+        scale_lut=np.ones(16, np.uint8), global_scale=1.0, half=16)
+    with pytest.raises(GrammarError, match="scale plane 'channel' and requires row_scale"):
+        mp.validate_metal_planes(bad_lut, bf16_bank)
+
+
 @pytest.mark.parametrize("family", fx.FAMILIES)
 def test_a_routed_stack_holds_one_table_per_shared_projection(family):
     blobs, _ = fx.routed_experts(family)
@@ -473,7 +488,7 @@ def test_scale_fields_are_exclusive_and_exact():
         (channel, dict(row_scale=_writable_copy(np.full_like(channel.row_scale, np.nan))), "non-finite"),
         (channel, dict(row_scale=_writable_copy(channel.row_scale[:-1])), "row_scale"),
         (channel, dict(global_scale=1.0), "no LUT scale fields"),
-        (channel, dict(row_scale=None), "LUT scale fields"),
+        (channel, dict(row_scale=None), "scale plane 'channel' and requires row_scale"),
         (lut, dict(scale_plane=_writable_copy(lut.scale_plane[:-1])), "scale_plane"),
         (lut, dict(scale_lut=_writable_copy(lut.scale_lut[:8])), "scale_lut"),
         (lut, dict(global_scale=float("inf")), "global_scale"),
@@ -482,7 +497,7 @@ def test_scale_fields_are_exclusive_and_exact():
         (lut, dict(half=0), "half"),
         (lut, dict(half=24), "half"),
         (lut, dict(half=None), "LUT scale fields"),
-        (lut, dict(row_scale=_writable_copy(np.ones(lut.rows, np.float32))), "no LUT scale fields"),
+        (lut, dict(row_scale=_writable_copy(np.ones(lut.rows, np.float32))), "scale plane 'lut16', not CHANNEL row_scale"),
     ):
         with pytest.raises(GrammarError, match=match):
             mp.validate_metal_planes(_replace(planes, **kw), bank if planes is channel else lut_bank)

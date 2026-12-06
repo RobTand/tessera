@@ -348,18 +348,22 @@ def validate_metal_planes(planes: MetalPlanes, bank: MetalTableBank) -> None:
         raise GrammarError(f"initial_state: outside 0..{(1 << planes.window_bits) - 1}")
     table = bank.get(planes.table_key)
     _array("table", table, _table_dtype(planes.grid_name), 1, (1 << planes.window_bits,))
-    _check_scales(planes, rows, cols, arity)
+    _check_scales(planes, rows, cols, arity, plane=fmt["plane"])
 
 
-def _check_scales(planes: MetalPlanes, rows: int, cols: int, arity: int) -> None:
+def _check_scales(planes: MetalPlanes, rows: int, cols: int, arity: int, *, plane: str) -> None:
     lut = (planes.scale_plane, planes.scale_lut, planes.global_scale, planes.half)
     if planes.row_scale is not None:
+        if plane != "channel":
+            raise GrammarError(f"{planes.family} uses scale plane {plane!r}, not CHANNEL row_scale")
         if any(v is not None for v in lut):
             raise GrammarError("a CHANNEL unit (row_scale) carries no LUT scale fields")
         row_scale = _array("row_scale", planes.row_scale, np.float32, 1, (rows,))
         if not np.isfinite(row_scale).all():
             raise GrammarError("row_scale: non-finite")
         return
+    if plane == "channel":
+        raise GrammarError(f"{planes.family} uses scale plane 'channel' and requires row_scale")
     if any(v is None for v in lut):
         raise GrammarError("a unit with no row_scale carries the LUT scale fields: scale_plane, scale_lut, global_scale, half")
     half = _int("half", planes.half, 1)
