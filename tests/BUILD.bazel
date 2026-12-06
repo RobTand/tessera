@@ -3568,6 +3568,7 @@ ts_py_library(
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
         "test_window_body.py",
+        "test_window_chunk.py",
         "test_window_fp8_dense_serving_t2.py",
         "test_window_gemm.py",
         "test_window_gemm_grouped.py",
@@ -12623,6 +12624,7 @@ ts_py_library(
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
         "test_window_body.py",
+        "test_window_chunk.py",
         "test_window_fp8_dense_serving_t2.py",
         "test_window_gemm.py",
         "test_window_gemm_grouped.py",
@@ -32552,6 +32554,42 @@ ts_py_library(
         "//src/tessera:scale_channel",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
+    ],
+)
+
+ts_py_test(
+    name = "test_window_chunk",
+    path = "tests/test_window_chunk.py",
+    library = ":test_window_chunk_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_window_chunk.bytes",
+    path = "tests/test_window_chunk.py",
+    library = ":test_window_chunk_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_window_chunk_lib",
+    srcs = [
+        "test_window_chunk.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:window_cost",
+        "//src/tessera:window_viterbi",
     ],
 )
 
