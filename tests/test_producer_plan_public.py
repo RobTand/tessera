@@ -1,5 +1,6 @@
 """Public producer geometry requires the declared scientific dependencies."""
 import copy
+from functools import partial
 import json
 import os
 import subprocess
@@ -10,10 +11,22 @@ import torch
 import pytest
 from safetensors.torch import load_file, save_file
 
+_SUBPROCESS_REFIT0 = (
+    "from functools import partial; import sys; "
+    "from tessera import export_serving; "
+    "export_serving.encode_linear_planes = partial(export_serving.encode_linear_planes, scale_refit=0); "
+    "export_serving.encode_linears_planes = partial(export_serving.encode_linears_planes, scale_refit=0); "
+    "sys.argv = ['tessera.export_serving', *sys.argv[1:]]; "
+    "export_serving.main()"
+)
+
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_path, monkeypatch):
-    from tessera.export_serving import project_expert_plan, expert_work_units, main
+    from tessera import export_serving
+    project_expert_plan = export_serving.project_expert_plan
+    expert_work_units = export_serving.expert_work_units
+    main = export_serving.main
 
     stack = "model.layers.2.mlp.experts"
     config = {"num_experts": 2, "hidden_size": 128, "moe_intermediate_size": 128}
@@ -74,6 +87,10 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
     (source / "config.json").write_text(json.dumps(dict(
         config, architectures=["Glm5NextForConditionalGeneration"])))
     root = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(export_serving, "encode_linear_planes",
+                        partial(export_serving.encode_linear_planes, scale_refit=0))
+    monkeypatch.setattr(export_serving, "encode_linears_planes",
+                        partial(export_serving.encode_linears_planes, scale_refit=0))
     artifacts = {}
     for label, spec in [("r1024", choice), ("r1088", dict(choice, q256=1088)),
                         ("mixed", dict(choice, unit_q256=assignments))]:
@@ -83,7 +100,7 @@ def test_substack_projection_keeps_uniform_plan_and_prices_units(packed, tmp_pat
         args = [str(source), str(out), "--grid", "E4M3", "--q256", "1024",
                 "--device", "cpu", "--no-verify", "--plan-json", str(plan), "--allow-unrouted"]
         if label == "mixed":
-            proc = subprocess.run([sys.executable, "-m", "tessera.export_serving", *args],
+            proc = subprocess.run([sys.executable, "-c", _SUBPROCESS_REFIT0, *args],
                                   cwd=root, env=dict(os.environ, PYTHONPATH=str(root / "src")),
                                   capture_output=True, text=True, timeout=600)
             assert proc.returncode == 0, proc.stderr[-4000:]
