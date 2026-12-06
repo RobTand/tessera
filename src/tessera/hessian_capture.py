@@ -8,6 +8,7 @@ change. Commitments are not reported as verification of unconsumed payloads.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import closing
 import copy
 import hashlib
 import json
@@ -15,10 +16,12 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import stat
+import struct
 import threading
 from types import MappingProxyType
 
 from .grammar import GrammarError
+from .tensor_digest import zero_float32_square_digest
 
 #: The three provenance fields that name *which* token prefix a Hessian was
 #: fit on.  ``capture_h_full.py`` writes all three: the sha of the calibration
@@ -84,6 +87,40 @@ def _sha(value):
 
 def _positive(value):
     return type(value) is int and value > 0
+
+
+def _nonnegative(value):
+    return type(value) is int and value >= 0
+
+
+def _zero_max_abs(value):
+    if type(value) is int:
+        return value == 0
+    return (type(value) is float and
+            (struct.unpack('>Q', struct.pack('>d', value))[0] & 0x7FFFFFFFFFFFFFFF) == 0)
+
+
+class _RoundedZero(float):
+    """A nonzero census number that decoded to zero."""
+
+
+def _census_float(token):
+    value = float(token)
+    if _zero_max_abs(value) and any(digit in '123456789' for digit in token.lower().partition('e')[0]):
+        return _RoundedZero(value)
+    return value
+
+
+def _require_hessian_values(name, H, count, source):
+    import torch
+
+    if count == 0:
+        if H.resolve_neg().view(torch.int32).any():
+            raise GrammarError(f'{name}: {source} Hessian must contain only +0.0 at zero count')
+    else:
+        low, high = torch.aminmax(H)
+        if not (math.isfinite(float(low)) and math.isfinite(float(high))):
+            raise GrammarError(f'{name}: {source} Hessian is nonfinite')
 
 
 def _pairs(items):
@@ -257,18 +294,18 @@ class ReferenceHessians(Mapping):
             self._canonical, _ = self._metadata(p['canonical_capture']['path'],
                 policy['max_metadata_bytes'], p['canonical_capture']['sha256'])
             self._census, _ = self._metadata(p['census']['path'],
-                policy['max_metadata_bytes'], p['census']['sha256'])
+                policy['max_metadata_bytes'], p['census']['sha256'], parse_float=_census_float)
             self._validate()
         except BaseException:
             self.close()
             raise
 
-    def _metadata(self, path, cap, expected=None):
+    def _metadata(self, path, cap, expected=None, *, parse_float=None):
         owned = _HeldFile(path, cap=cap)
         self._held.append(owned)
         raw, digest = owned.read(expected=expected, keep=True)
         try:
-            return json.loads(raw, object_pairs_hook=_pairs), digest
+            return json.loads(raw, object_pairs_hook=_pairs, parse_float=parse_float), digest
         except (ValueError, UnicodeError) as error:
             raise GrammarError(f'invalid Hessian reference metadata: {error}') from error
 
@@ -287,11 +324,15 @@ class ReferenceHessians(Mapping):
                 set(entries) != set(units) or census.get('unit_shapes') != units or
                 not _positive(identity.get('max_act_rows'))):
             raise GrammarError('Hessian references require one complete canonical capture and its exact census')
-        if (not isinstance(p['counts'], dict) or p['counts'] != census.get('counts') or
-                set(p['counts']) != set(units) or
-                not all(_positive(n) for n in p['counts'].values()) or
-                not isinstance(census.get('max_abs'), dict) or set(census['max_abs']) != set(units)):
+        counts, census_counts, max_abs = p['counts'], census.get('counts'), census.get('max_abs')
+        if (not isinstance(counts, dict) or counts != census_counts or
+                set(counts) != set(units) or
+                not all(_nonnegative(n) for table in (counts, census_counts) for n in table.values()) or
+                not isinstance(max_abs, dict) or set(max_abs) != set(units)):
             raise GrammarError('Hessian reference counts/roster differ from the canonical census')
+        for name, count in counts.items():
+            if count == 0 and not _zero_max_abs(max_abs[name]):
+                raise GrammarError(f'{name}: census max_abs must be zero at zero count')
         provenance = p['provenance']
         if (not isinstance(provenance, dict) or provenance.get('hessian_role') != 'fit' or
                 {k:v for k,v in provenance.items() if k != 'hessian_role'} != identity.get('calibration')):
@@ -322,6 +363,10 @@ class ReferenceHessians(Mapping):
             if path in paths:
                 raise GrammarError('two Hessian units name one canonical source file')
             paths.add(path)
+            if counts[name] == 0:
+                with closing(_HeldFile(path, cap=self._policy['max_file_bytes'])) as source_file:
+                    if 4*shape[1]**2 > source_file.stat.st_size:
+                        raise GrammarError(f'{name}: zero-count Hessian width exceeds its canonical file size')
         commitments = {name: item['sha256'] for name,item in hessians.items()}
         if not _sha(p['capture_sha256']) or capture_sha256_from_units(provenance, commitments) != p['capture_sha256']:
             raise GrammarError('Hessian reference commitments disagree with the capture seal')
@@ -379,7 +424,7 @@ class ReferenceHessians(Mapping):
                     census_sha256=self._document['census']['sha256'])
 
     def bind_resident(self, mapping):
-        """Serve the caller's own resident H instead of reading the canonical files.
+        """Serve the caller's own resident H.
 
         What this binds is WHERE the bytes come from, never WHAT they must be.
         The commitments, the census, the provenance and the held descriptors are
@@ -398,8 +443,9 @@ class ReferenceHessians(Mapping):
         the population ends when its lifetime does; the receipt still records
         that a binding happened.
 
-        CPU and CUDA tensors are both served as they are.  Nothing is staged at
-        bind or at lookup by this owner.  The per-unit consumption digest is
+        The owner returns CPU and CUDA tensors on their existing device. The
+        first lookup of a zero-count unit also verifies its canonical payload.
+        The per-unit consumption digest is
         still paid before the encoder sees a byte, but no longer necessarily
         on the encoder's thread: ``ActivationSource`` digests the population
         ahead of time on a helper (``resident_mapping`` is the read it walks)
@@ -480,18 +526,14 @@ class ReferenceHessians(Mapping):
         that population cost back one unit at a time, which is the cost this
         exists to remove.
 
-        Finiteness is the one property no commitment covers, so it is checked
-        on a unit's first lookup and memoised.  A later edit to nonfinite
-        changes the bytes and is caught by that consumption digest.
+        The first lookup of a positive-count unit checks finiteness. Every
+        lookup of a zero-count unit checks that its Hessian contains only +0.0.
         """
-        import torch
-
         H = self._resident[name]
         self._require_resident_shape(name, H, expected, 'served')
-        if name not in self._resident_finite:
-            low, high = torch.aminmax(H)
-            if not (math.isfinite(float(low)) and math.isfinite(float(high))):
-                raise GrammarError(f'{name}: resident Hessian is nonfinite')
+        count = self._document['counts'][name]
+        if count == 0 or name not in self._resident_finite:
+            _require_hessian_values(name, H, count, 'resident')
             self._resident_finite.add(name)
         self.require_current()
         self._resident_observed.add(name)
@@ -499,7 +541,15 @@ class ReferenceHessians(Mapping):
 
     def committed_units(self):
         self.require_current()
-        return {name:item['sha256'] for name,item in self._document['hessians'].items()}
+        return {name: self._checked_commitment(name)['sha256'] for name in self._document['hessians']}
+
+    def _checked_commitment(self, name):
+        item = self._document['hessians'][name]
+        if self._document['counts'][name] == 0:
+            columns = self._canonical['identity']['units'][name][1]
+            if item['sha256'] != zero_float32_square_digest(columns):
+                raise GrammarError(f'{name}: zero-count Hessian commitment must describe an all-+0.0 tensor')
+        return item
 
     def commitment(self, name):
         """One unit's sealed tensor identity, served without reading its bytes.
@@ -518,7 +568,7 @@ class ReferenceHessians(Mapping):
         """
         with self._lock:
             self.require_current()
-            item = self._document['hessians'][name]
+            item = self._checked_commitment(name)
             self._committed_served.add(name)
             return dict(item, shape=list(item['shape']))
 
@@ -566,7 +616,9 @@ class ReferenceHessians(Mapping):
         with self._lock:
             self.require_current()
             expected = self._document['hessians'][name]
-            if self._resident is not None:
+            count = self._document['counts'][name]
+            resident = self._resident is not None
+            if resident and (count > 0 or name in self._verified):
                 return self._resident_unit(name, expected), None
             entry = self._canonical['entries'][name]
             path = Path(self._document['canonical_capture']['path']).parent/entry['path']
@@ -582,14 +634,17 @@ class ReferenceHessians(Mapping):
                         'inputs', 'hessian', 'name', 'source', 'count', 'max_abs'}:
                     raise GrammarError(f'{name}: canonical H source has unexpected owners')
                 H, X = payload['hessian'], payload['inputs']
-                count = self._document['counts'][name]
                 columns = expected['shape'][0]
                 rows = min(count, self._canonical['identity']['max_act_rows'])
                 if (payload['name'] != name or payload['source'] != self._canonical_capture[1] or
-                        type(payload['count']) is not int or payload['count'] != count or
-                        payload['max_abs'] != self._census['max_abs'][name] or
-                        not math.isfinite(float(payload['max_abs']))):
+                        type(payload['count']) is not int or payload['count'] != count):
                     raise GrammarError(f'{name}: canonical H source metadata differs from census')
+                max_abs = payload['max_abs']
+                valid_max_abs = (_zero_max_abs(max_abs) if count == 0 else
+                                 max_abs == self._census['max_abs'][name] and
+                                 math.isfinite(float(max_abs)))
+                if not valid_max_abs:
+                    raise GrammarError(f'{name}: canonical H source max_abs differs from census or is invalid')
                 for tensor, shape in ((H, [columns,columns]), (X,[rows,columns])):
                     if (not isinstance(tensor, torch.Tensor) or tensor.dtype != torch.float32 or
                             list(tensor.shape) != shape or not tensor.is_contiguous() or
@@ -602,9 +657,7 @@ class ReferenceHessians(Mapping):
                 result = H.clone()
                 if tensor_identity(result) != expected:
                     raise GrammarError(f'{name}: consumed Hessian tensor differs from its commitment')
-                low, high = torch.aminmax(result)
-                if not (math.isfinite(float(low)) and math.isfinite(float(high))):
-                    raise GrammarError(f'{name}: consumed Hessian is nonfinite')
+                _require_hessian_values(name, result, count, 'consumed')
                 held.check()
                 self.require_current()
                 self._verified.add(name)
@@ -612,6 +665,8 @@ class ReferenceHessians(Mapping):
                 self._read_bytes += held.stat.st_size
                 self._peak_file = max(self._peak_file, held.stat.st_size)
                 self._peak_h = max(self._peak_h, result.numel()*result.element_size())
+                if resident:
+                    return self._resident_unit(name, expected), None
                 return result, expected['sha256']
             finally:
                 payload = H = X = tensor = None
