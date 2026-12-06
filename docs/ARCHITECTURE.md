@@ -4702,7 +4702,7 @@ ranks/dtypes/devices, and validate device-side `inuse`/`cand`/`unused` tables
 before running pass kernels (writing quiet `NaN` to `first_cost[0]` when
 validation flags a unit so first-pass checks never read unwritten memory).
 `swap_passes_fused_batched` groups admitted CUDA units by
-`(device, plan.lanes, ext)`, executes each pass's suffix, prefix, block/stage
+`(device, plan.lanes, ext)`, executes each pass's per-position distance, block/stage
 reductions, and float64 accept across active units in `swap_pass_batched_cuda`
 with 1 stacked host flag read per pass (plus 1 final-check read for units
 reaching `swaps`), and preserves the per-unit first-trial and running-cost
@@ -4732,6 +4732,124 @@ BuildBuddy (`--config=remote --full-history` at `e74be6e09`, parent
 `76ee05fa-ea4d-404c-ae36-35b33da23ffb` / child
 `03d76860-6624-4519-a10d-2207463d04a6`) passed `8/8` targets with
 `artifact scan: PASS`.
+
+Re-stamped 2026-12-05 for the LUT swap passes' code gate (tessera#2475).
+`tests/test_lut_fused.py::test_the_default_tile_spills_at_no_lanes_a_plan_can_take`
+compiles the Triton `_blocks` at every `LANES` that `sum_plan` gives an admitted
+fit (32 to 512), and `_stage` at every `LANES` that splits a sum across blocks,
+at `_TILE_DEFAULT`, with 16-byte-aligned and unaligned pointers, for `sm_121a`
+on a CPU (`triton.compile` with `GPUTarget("cuda", 121, 32)`,
+`ptxas-blackwell -v --fmad=false`, `cuobjdump --dump-sass`). It refuses any
+stack frame, spill, `LDL`, `STL` or `FFMA`. The `@cuda` launch test it replaces read only Triton's spill count, did
+not reach `LANES=256` or `_stage`, and skipped on the CPU gate.
+`lut_fused.cu`'s `require_disjoint` sorts a call's operand spans once, where it
+checked every pair: an output must still miss every other output and every
+input, inputs may share, and a refusal still names both spans. On dl380g10's
+CPU, one check over the operands of a 16-unit pass took 459.8 us before and
+5.6 us after, and of a 32-unit pass 1830.8 us and 10.8 us.
+Each position's distance `min_{j != pos} |s - tab_j|` is one batched kernel,
+`dist_batched_kernel`, over the table as it stands; `position_costs_cuda` uses
+it too. At a position, the entries below it are the ones the pass has
+settled and those above it are untouched, so the set is the one the
+`suffix`/`prefix` kernels read, and a minimum's value does not depend on its
+order. Those two kernels and their `entries * n` and `n` scratch buffers per
+unit are gone. Per pass and unit that is one launch less, and the distance
+moves `2n` floats a position where it moved `5n` a position plus `entries * n`
+once: a third as much at 16 entries. The arithmetic goes the other way: a pass
+now takes `entries * (entries - 1)` subtract-abs-min steps an element, where
+`suffix` and `prefix` took about `3 * entries` (240 against 48 at 16 entries,
+and quadratic up to 128). On GB10 (Flux `ƒ6coGUzRheF` below), the direct
+`swap_passes_fused_batched` benchmark ran `1.055x` to `1.390x` faster at head
+`1299c4d7e` than at the overlap-only commit `70d654645`. The head arm also
+contains `6aff2d8db`, so this run does not separate the two commits.
+The host still sums torch's own `_lut_cost` of every unit's table at the start
+of each pass, and hands those floats to `swap_pass_batched_cuda`.
+`validate_pass_batched_kernel` makes each one the pass's base and, after an
+improving pass, adds the tripwire bit when the replica's last running cost
+differs from it. That replaces six per-unit host launches a pass (`to`, `!=`,
+`to`, `add_`, `copy_`, `zero_`); the first-trial and final-pass checks are
+unchanged.
+Receipts, 2026-12-05. The pre-fix arm `c2dced3b5` (this test with
+`_TILE_DEFAULT = (16, 4)`) failed uncached on BuildBuddy (parent
+`7f50869b-9dff-4c4d-ae5c-3c1f434f62ac`, child
+`d1f0bb06-5eba-42b0-a1ea-c1b3903f1afc`): `_blocks` at `LANES=512` had a
+1168 B stack frame, 1660/1452 B of spill stores/loads, 292 `LDL` and 319 `STL`
+with aligned pointers, and 728 B, 1160/1056 B, 255 `LDL` and 277 `STL`
+unaligned (the numbers tessera#2475 reported). At `6aff2d8db` the uncached run (parent
+`7a51306b-7f3a-421c-b40d-6001fdbe3c43`, child
+`95f0d8d7-1a7e-44c7-868a-ead52f93c1a5`) passed 8 of 8 targets
+(`test_lut_fused`, `test_lut_fused_cuda`, their `.bytes` lanes,
+`test_audit_byte_baseline.bytes`, `test_bazel_gate`,
+`test_directory_read_census`, `test_graph_impact`) with `artifact scan: PASS`.
+Its population is CPU only: `torch 2.11.0+cpu`, 83 `test_lut_fused.py` tests
+skipped ("the fused LUT swap passes are a CUDA path and need triton"), all 16
+`test_lut_fused_cuda.py` tests skipped ("requires CUDA and Triton"), and each
+`.bytes` lane collected no module (no torch). The new test took 36.9 s of its
+80 s budget. On dl380g10 (Flux `ƒ6cJrXR2Vkj` at `6aff2d8db`, Triton 3.8.0, `ptxas` 13.3) the
+12 default-tile compiles have at most 89 registers (`_blocks`, `LANES=512`) and
+0 stack, spill, `LDL`, `STL` and `FFMA`. Flux `ƒ6cY18mMQTZ` held the sorted
+overlap check to the pairwise one on 20,000 random operand sets: both refused
+the same 9,108, with 0 disagreements. The timings above are Flux
+`ƒ6cHSPJnPDR`; `ƒ6cY18mMQTZ` measured 861.2 to 9.1 us and 3231.0 to 11.5 us on
+a busier host. `nvcc` 13.0 with the JIT's flags plus `-Wall -Wextra`, for
+`sm_121a` and `sm_121`, built every kernel in `lut_fused.cu` with 0 stack,
+spill, `LDL`, `STL` and `FFMA` and no warning master's build lacks, at the
+sorting commit `70d654645` (Flux `ƒ6cYvQZvc3y`: all 16 kernels' SASS identical
+to master's), the distance commit `1e7d08db8` (`ƒ6cYvQbQbLK`) and `6aff2d8db`
+(`ƒ6cYvQYScmd`). At `6aff2d8db` each of the 12 kernels it keeps from master
+(`blocks_batched_kernel` and `stage_batched_kernel` at five widths,
+`init_unused_batched_kernel`, `accept_batched_kernel`) has master's register
+count, instruction count and opcode sequence; only operands moved, with the
+descriptor's layout. `dist_batched_kernel` takes 28 registers and the new
+`validate_pass_batched_kernel` 21 (20 before).
+Live GB10 receipt (2026-12-05, Flux `ƒ6coGUzRheF` on `sparky`,
+`/mnt/shared/flux-jobs/tessera-2475-gb10-verify/r1-2301`, `NVIDIA GB10`,
+`torch 2.14.0+cu130`, `triton 3.8.0`, `cleanup=absent`, `flux-exit=1`,
+`payload-exit=1`, `status.json` `waitstatus=256`/`result=2`, all from
+`phase-pr4c=1` only; `phase-build=0`, `phase-tests=0`, `phase-abba=0`;
+`head.tar` archived at `1299c4d7e`, whose `src/` and `tests/` are
+byte-identical to PR HEAD and `lut_fused.cu` sha256 is `d003865a6840...`):
+(1) Live GB10 `cuobjdump --dump-sass` and `--dump-resource-usage` on the
+JIT-built `tessera_lut_fused` extension confirmed all 14 kernels have `0`
+`FFMA`, `0` `DFMA`, `0` `LDL`, `0` `STL`, and `0` stack (`dist_batched_kernel`
+28 regs, `validate_pass_batched_kernel` 21 regs, `blocks_batched_kernel<32..512,8>`
+72–80 regs, `stage_batched_kernel<32..512>` 16 regs, `accept_batched_kernel`
+40 regs, `init_unused_batched_kernel` 30 regs).
+(2) `--strict-cuda -n 4 --dist worksteal` across `tests/test_lut_fused.py`,
+`tests/test_lut_fused_cuda.py`, and `tests/test_lut_eliminate.py` passed
+`118 / 0 / 0` (`0` skipped, `0` uncollected, `cuda_surface.executed=103`,
+64.07 s, `surface-lut.json` sha256 `d387450b3800...`;
+`source_identity.verification="unknown"` because the detached `git archive`
+tree omits `.git`). `test_the_default_tile_spills_at_no_lanes_a_plan_can_take`
+passed on GB10 (6.41 s, not skipped). The two new `@cuda` tests in
+`tests/test_lut_fused_cuda.py`
+(`test_a_pass_starts_from_torchs_running_cost_and_holds_the_base_to_it`,
+`test_outputs_are_disjoint_across_units_and_inputs_may_share`) passed on GB10
+in `ƒ6coGUzRheF` with no separate pre-fix GB10 mutation run.
+(3) 6-arm interleaved 3-way ABBA (`A1/O1/H1/H2/O2/A2` comparing `base 47e10913b`,
+`overlap 70d654645`, and `head 1299c4d7e`, `abba_summary.json`) held `10/10`
+cases 100% SHA-256 bit-exact across all six arms. Direct
+`swap_passes_fused_batched` batch times (`ms/batch`, `O/A`, `H/O`, `H/A`):
+`n=4096 B=1` `1.316 -> 1.358 -> 1.247` (`0.969x` / `1.089x` / `1.055x`),
+`n=4096 B=16` `5.804 -> 5.517 -> 4.685` (`1.052x` / `1.177x` / `1.239x`),
+`n=4096 B=32` `12.344 -> 11.116 -> 9.320` (`1.111x` / `1.193x` / `1.325x`),
+`n=65536 B=1` `1.644 -> 1.663 -> 1.577` (`0.988x` / `1.055x` / `1.042x`),
+`n=65536 B=16` `12.744 -> 12.733 -> 10.517` (`1.001x` / `1.211x` / `1.212x`),
+`n=65536 B=32` `25.758 -> 25.520 -> 18.357` (`1.009x` / `1.390x` / `1.403x`).
+End-to-end `encode_linears_planes` with the served `E2M1x2_896` recipe on
+synthetic seeded weights and Hessians (`moe_down` 512x2048, `dense` 4096x2048;
+`ms/unit` and `Mp/J`, `base -> overlap -> head`, ratios `H/A`, all 100% wire
+SHA-256 identical): `moe_down B=1` `184.592 -> 184.468 -> 184.682 ms/u`
+(`H/A 1.000x`, `0.2862 -> 0.2843 -> 0.3110 Mp/J`, `H/A 1.087x`, inside the
+spread between the two base arms `0.3026` and `0.2698` so not an efficiency
+gain), `moe_down B=16` `59.478 -> 59.297 -> 59.066 ms/u` (`H/A 1.007x`,
+`0.2969 -> 0.2969 -> 0.2937 Mp/J`, `H/A 0.989x`), `moe_down B=32`
+`59.220 -> 59.330 -> 58.854 ms/u` (`H/A 1.006x`,
+`0.2939 -> 0.2894 -> 0.2889 Mp/J`, `H/A 0.983x`), `dense B=2`
+`858.475 -> 857.365 -> 857.666 ms/u` (`H/A 1.001x`,
+`0.2382 -> 0.2385 -> 0.2393 Mp/J`, `H/A 1.005x`). (Note: an unrelated bonus probe
+phase `phase-pr4c=1` in the same job exited on a harness `TypeError` calling
+`ActivationSource` without `provenance`; all three `tessera#2475` phases exited `0`.)
 
 Re-stamped 2026-09-15 for contract v29's tensor-parallel attestation
 (tessera#506, tessera#514). `tensor_parallel.units[].max_world_size` is 2 for
