@@ -295,3 +295,74 @@ def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate,
         assert torch.equal(states, whole) and (states >= 0).all()
     finally:
         wv.window_plan_cache_clear()
+
+
+@pytest.mark.parametrize("columns", [32, 512])
+def test_moe_plan_residency_and_lru(monkeypatch, columns):
+    """Allocate the native plans on meta. Drive reuse, capacity eviction and clear."""
+    from types import SimpleNamespace
+
+    wv.window_plan_cache_clear()
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    drained = []
+    monkeypatch.setattr(wv._WindowPlan, "drain", lambda p: drained.append(p))
+
+    def plan(rows, arity, rate, cols):
+        kind = "a1" if arity == 1 else "a2_u8"
+        chunk = window_cost.window_chunk(rows // arity, 1 << L,
+                                         wv._back_row_bytes(kind, 1 << rate, 1 << (L - rate)))
+        return wv._plan_for_call(device=torch.device("meta"), rows=rows, cols=cols,
+                                 arity=arity, size=1 << L, rate=rate, chunk=chunk,
+                                 has_weights=True, cuda_kind=kind,
+                                 gvec_rows=256 if arity == 2 else 0)[0]
+
+    keys = [(rows, arity, rate, cols)
+            for rows in (512, 2048)
+            for arity, rates, cols in ((1, range(2, 9), columns),
+                                       (1, range(2, 6), columns // 2),
+                                       (2, range(3, 9), columns))
+            for rate in rates]
+    try:
+        made = [plan(*key) for key in keys]
+        plans, seen = wv._window_maps()
+        sizes = {p: sum(t.nbytes for field in p.__slots__
+                        if isinstance(t := getattr(p, field), torch.Tensor)) for p in made}
+        if columns == 32:
+            assert len(drained) == 0
+            assert [plan(*key) for key in keys] == made
+            assert len(plans) == len(made) == 34
+            for rows in range(1, 65 - len(keys)):
+                plan(rows, 1, 8, 1)
+            assert plan(*keys[0]) is made[0]
+            plan(65, 1, 8, 1)
+            assert drained == [made[1]]
+        else:
+            # Retain the longest LRU suffix whose real tensors fit the budget.
+            remaining = list(made)
+            while sum(sizes[p] for p in remaining) > window_cost.WINDOW_CHUNK_BYTES:
+                remaining.pop(0)
+            assert len(plans) == len(remaining)
+            assert list(plans.values()) == remaining
+            assert drained == made[:len(made) - len(remaining)]
+            # Its two input copies alone exceed the budget.
+            empty = torch.empty
+            with monkeypatch.context() as patch:
+                def allocate(*args, **kwargs):
+                    assert not plans, "drain old plans before allocating an oversized plan"
+                    return empty(*args, **kwargs)
+
+                patch.setattr(torch, "empty", allocate)
+                large = plan(2048, 1, 2, 1 << 19)
+            assert list(plans.values()) == [large]
+        assert all(p.buffer_bytes == size for p, size in sizes.items())
+        retained = list(plans.values())
+        before = len(drained)
+        wv.window_plan_cache_clear()
+        assert drained[before:] == retained
+        assert not plans and not seen
+    finally:
+        wv.window_plan_cache_clear()

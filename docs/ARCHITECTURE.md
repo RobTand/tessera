@@ -7352,9 +7352,10 @@ the stacked tensor once with `repeat_interleave(sr, dim=2)` when
 `base` across passes keyed by `(id(p.base), p.base._version)` with strong refs
 so in-place mutations invalidate immediately, bypassing the versioned cache
 whenever any `p.base` is an inference tensor (`is_inference()`) so
-`torch.inference_mode()` and pre-built inference weights stay safe;
-`encode_units` deduplicates identical `ldl` objects in its diagonal check, and
-matching-dtype LDL updates write via
+`torch.inference_mode()` and pre-built inference weights stay safe.
+`ActivationSource` checks each new LDL factor for identity diagonal blocks before caching it.
+Single and batched encodes skip this check for a registered factor while its block size, tensor metadata and version still match.
+`encode_units` checks each distinct untrusted factor in the batch. Matching-dtype LDL updates write via
 `torch.sub(..., out=residual[:, :, start:stop])`
 (`tests/test_pass_memory_perf.py`; `experiments/audit_byte_baseline.py` adds
 the joined `batch-e2m1x2-896-64c-b2-ldlq` LUT+TCQ+LDLQ multi-refit matrix row).
@@ -7457,14 +7458,13 @@ All states and SSE matched. Each timing block had power samples at both ends.
 Flux `f5zmKfDB8wy` recorded these sparky default-path runs (kernel/encoder code identical to `420532479`), confirmed on sparklina by `f5ztcYBVUxX` at `420532479` (LDLQ 1.97×/1.71×/1.86× speed and 1.74×/1.81×/2.74× Work/J; wide R7 6.34× speed and 5.49× Work/J).
 [Tile screen and method](measurements/tessera-window-viterbi-tiles-2026-12-02.md)
 
-The batch made two changes necessary. The encoder computes the per-(block, rate) column index once
-from the schedule instead of a `torch.nonzero` sync per block per pass, and a
-wide window call now keeps a persistent plan like a narrow one -- under the
-old six-batch rule every batched LDLQ block would have captured a fresh graph
-(device sync, allocator flush) hundreds of times a pass. `_plan_for_call`
-has two rules now: eager under `TESSERA_WINDOW_GRAPH=0`, otherwise a
-persistent plan on the second call of a shape (`_WINDOW_GRAPH_MIN_CALLS`),
-bounded at `_WINDOW_PLAN_CACHE` plans per thread.
+The encoder computes the column index once per block and rate from the schedule.
+This avoids a `torch.nonzero` sync per block per pass.
+The former six-batch rule forced wide LDLQ calls to capture hundreds of graphs per pass.
+By default, `_plan_for_call` keeps a persistent plan on the second call for a shape, including wide shapes.
+`TESSERA_WINDOW_GRAPH=0` keeps every call eager. A value of `1` requests a persistent plan on the first call.
+Each thread keeps up to 64 plans. Before allocation, it drains the least recently used plans to fit the 4 GiB window scratch budget.
+If a single plan exceeds that budget, the cache holds it alone.
 
 The pass never waits on the device between chunks (2026-09-11). On the GLM
 census the joined call ended every chunk in `float(final.sum())` and every
