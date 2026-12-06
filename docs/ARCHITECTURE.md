@@ -1946,6 +1946,7 @@ A routing serves one launch per mode. A second claim of a slot is refused by nam
 The launch writes the offsets, the stable expert sort of the routes, their fp32 weights, every declared width's item prefix and two zeroed claim counters.
 It replaces the per-layer chain of fills, `scatter_add_`, CUB scans, the stable sort, gathers and copies, and the two seed copies of the uniform launch.
 One CTA counts each expert, scans the offsets and each width's prefix with one warp each, then places the routes chunk by chunk with `__match_any_sync` ranks.
+Each thread loads its route of the next chunk before it places the current one, so a chunk takes two barriers and no global load waits between them (tessera#2550).
 The torch body of `_routing_tables` is the bitwise reference: `tests/test_route_worklist.py` compares every plane, `rw_sorted` through its int32 view, in eager and in graph replay.
 CPU routes, HIP and bindings without the entry (register-direct, RDNA) take the torch body. `tessera::routed_window_classes` (the mixed-class custom op) also keeps it.
 The worklist serves up to `WORKLIST_EXPERTS_MAX` = 1228 experts: the shared memory a block takes without an opt-in, at 40 bytes per expert. A layer with more experts takes the torch body.
