@@ -7563,7 +7563,7 @@ VRAM and finite SSE, and `[248320, 256]` at `R = 5` (`default_chunk = 33`) in
 `encode_linear` whole-pass peak memory on a 24 GB board remains unmeasured.
 
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
-shipping `L = 14` window rungs (`R in {3, 4, 5}` at arity 1 and `R = 7` at
+shipping `L = 14` window rungs (`R in 2..8` at arity 1 and `R in 3..8` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
 holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
 which both the CUDA kernel and any reference/Triton fallback derive their
@@ -7576,8 +7576,8 @@ first-minimal argmin reduction, winning cost writeout, and in-CTA traceback
 inside one CTA per column group while reading and bounds-checking
 `(goff, loff, m)` from `plan.ctl` (trapping fail-closed on out-of-range
 descriptors) so persistent CUDA graph capture and replay stay identical.
-`R in {3, 4}` nibble-pack 4-bit backpointers (halving traceback VRAM and DRAM
-writes). Arity 1 selects one launch specialization per `(R, BC)` (`A1Spec` in
+Every rate with `2^R <= 16` nibble-packs 4-bit backpointers at both arities
+(halving traceback VRAM and DRAM writes). Arity 1 at `R in 2..5` selects one launch specialization per `(R, BC)` (`A1Spec` in
 `window_viterbi.cu`), overlays the final-step reduction scratch on the class
 minima so static shared memory is exactly `BUFS * BC * LOW * 4` bytes, and
 hoists the uniform per-CTA exact-BF16 check outside the unrolled fan loop
@@ -7604,7 +7604,7 @@ tessera#2472), `E4M3_896` B=16 drops `1416 → 1312 ms` (`1.079×`),
 `1216 → 1155 ms` (`1.053×`), and `BF16_1024` B=16 drops `1558 → 1499 ms`
 (`1.039×`), with a `+1.9%` (`2427 → 2474 ms`) side-stream SMEM co-residency
 trade only on `E4M3_896` B=32 (`width = 512` mixed `R = 3 + R = 4`).
-`R = 7` stages the
+Arity 2 stages the
 16 KiB `uint8` code table and 2 KiB `float2` 256-entry grid vectors in shared
 memory. Joined passes (`encode._Pass.same_pass_as`) require identical
 `window_table_key` provenance before sharing a batch. Because `tessera.serving`
@@ -7616,6 +7616,110 @@ states and SSE when `nvcc`/`ninja` is absent, if JIT compilation fails, or for
 any other `(L, R, arity)` shape or explicit Triton measurement knob
 (`TESSERA_WINDOW_BEST_TILE`, `TESSERA_WINDOW_SCAN_UNROLL`); the CUDA test suite
 inspects `_cuda_ext_status` directly and fails loudly on `build_failed`.
+
+**The whole L = 14 ladder in CUDA C++ (2026-12-05, PR 4B, tessera#2472).** Qwen4
+Stage 1 (`wire-shard`) encodes `E2M1_K2` at `R in {4, 5, 6, 8}` and `E4M3_K1` /
+`BF16_K1` at `R in {2, 6, 7, 8}`. Those rates used the Triton `_run_best` kernel.
+On GB10 the `R = 4` `E2M1x2_512` MoE down shape spent `740.30 ms` of its
+`892.23 ms` instrumented encode in `_run_pass` (83.0%, the whole trellis pass
+including LDL feedback -- an upper bound on the Viterbi time;
+`/mnt/shared/flux-jobs/tessera-2472-w5-profile-20261205`). `viterbi_fan_kernel`
+(`FanSpec`, `FanOf`) covers arity 2 at `R in {3, 4, 5, 6, 8}` and arity 1 at
+`R in 6..8`, while arity 2 `R = 7` keeps base `1223fc248`'s `viterbi_r7_a2_u8_kernel`
+verbatim inside `viterbi_a2_u8_fused` (live GB10 ABBA on `ƒ6c85a8dr9V` showed
+generic `FanSpec<2, 7>` regressed `E2M1x2_896` to `0.907x` B16 / `0.951x` B1;
+keeping `viterbi_r7_a2_u8_kernel` restored `0.998x` B16 / `0.996x` B1 on
+`ƒ6cNTW7gqao`). In `viterbi_fan_kernel`, a thread owns `K` classes of `BC`
+columns and one of `BF` fan partitions. `THREADS` (256 at `BC = 4`, else 512)
+sets the split: `K = LOW / THREADS` when `LOW >= THREADS`, else
+`BF = THREADS / LOW` and `K = 1`. Partition minima combine in ascending order
+with a strict `<`, so the first minimal predecessor wins. Class minima are
+double-buffered only when `BF = 1` and both buffers fit. A `static_assert` holds
+static shared memory at or below 48 KiB per spec, with no dynamic shared memory.
+Arity 1 at `R = 2` is a new `A1Spec` of the unchanged `viterbi_a1_kernel` (1024
+threads, `K = 4`, FP32 `__ldg`, 32 KiB). `_select_cuda_kind` routes `a1` at
+`R in 2..8` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`), and `_cuda_bc` caps `BC`
+at 2 for `R <= 3`. On CPU, `tests/test_window_viterbi_cuda.py` reads the
+`(kind, rate, bc)` arms from `window_viterbi.cu` and requires routing and
+`_cuda_bc` to reach exactly those arms; `tests/test_window_viterbi_fast.py`
+forces the original 2 GiB traceback guard onto Triton and adds a 2.15 GiB CUDA
+`R = 2` (`2056` rows) traceback guard.
+Receipts:
+- x86 dual-arch compile gate (`9b2c32f7a`, pre-R=7 restore, `.cu` sha256
+  `58f1f553…`, identical `.cu` to `a493a4f6a`, Flux `ƒ6baAQbz8ym` on `dl380g10`,
+  `/mnt/shared/flux-jobs/tessera-w5-pr4b-kernels/final-9b2c32f7a/`, nvcc
+  13.0.88, `-Wall -Wextra`, `sm_121a` + `sm_121`, vs base `1223fc248`
+  `ƒ6bPs3NUNfh` which exited 1 intentionally with 114 pre-existing torch-header
+  warnings and no baseline): 72/72 kernels with `0` stack, `0` spill bytes, `0`
+  LDL, `0` STL, `0` FFMA, `0` new warnings; 16/16 `a1 R in 3..5` kernels
+  SASS-identical to base (`136 s` / `137 s` per arch vs `61 s` base).
+- BuildBuddy CPU (amd64, `torch 2.11.0+cpu`, `--nocache_test_results
+  --noremote_accept_cached`, `artifact scan: PASS`; logs for the RED and the
+  prior GREEN under `/mnt/shared/flux-jobs/tessera-w5-pr4b-kernels/bb/`
+  (`red.*`, `final.*`); the final GREEN reads from the BuildBuddy API
+  (`GetInvocation`/`GetTarget`/`GetLog`)): pre-fix RED `590a492b`
+  (outer `5ac1cbc3`) on `f52b558` failed 3/3 new CPU contract tests; prior
+  GREEN `73075e90` (outer `c3b7904f`) on `4e7dd48a2` passed 10/10 targets
+  (`test_window_viterbi_cuda` 5 passed / 1073 CUDA skips); final GREEN
+  `f16a108d` (outer `c6446a27`) on `e2263bd59` (the final code/test tree with
+  restored `R = 7` and F1/F8) passed `12/12` uncached targets
+  (`test_window_viterbi_cuda`, `test_window_viterbi_fast`, `test_window_graph`,
+  `test_window_viterbi_best_form`, `test_window_rate_group`,
+  `test_window_best_tile`, `test_encode_host_sync_contract`, `test_window_body`,
+  `test_audit_byte_baseline.bytes`, `test_graph_impact`,
+  `test_directory_read_census`, `test_bazel_gate`; CUDA-gated cases skip on CPU).
+- Live GB10 full ladder (`NVIDIA GB10`, `torch 2.14.0+cu130`, `triton 3.8.0`,
+  Flux `ƒ6c85a8dr9V`, `a0afba964`, `.cu` sha256 `58f1f553…`,
+  `/mnt/shared/flux-jobs/tessera-w5-pr4b-ready/r1-ladder-2135/`): `36/36` launch
+  shapes eager + CUDA graph bit-exact; live `cuobjdump --dump-sass` PASS (`0`
+  FFMA, `0` LDL, `0` STL); `ABBA_MODE=ladder` 20/20 rows `100%` SHA-256
+  bit-identical (`E2M1x2_512` `2.908x` B16 [`3.189x` Mp/J] / `2.343x` B1
+  [`2.220x` Mp/J], `E2M1x2_640` `1.743x` / `1.383x`, `E2M1x2_768` `2.068x` /
+  `1.687x`, `E2M1x2_1024` `2.422x` / `2.061x`, `E4M3_512` `1.131x` / `1.516x`,
+  `E4M3_1536` `1.941x` / `2.200x`, `E4M3_2048` `1.613x` / `1.651x`,
+  `BF16_1792` `1.633x` / `1.650x`, `E4M3_1024` control `0.998x` / `1.006x`);
+  `bc_probe` (`a2_u8`, `512x512`) `BC = 4` beats `BC = 2` by `1.244x`–`1.382x`
+  across `R = 4..8`; `--strict-cuda` 8-file matrix `1364` passed (`0` skips,
+  `1305` GPU allocations). Flux job `ƒ6c85a8dr9V` exited 1 overall due to
+  `phase-build.rc=1` (parallel `TMPDIR` nvcc race; fixed to serial build for
+  `ƒ6cNTW7gqao`), `phase-matrix.rc=1` (the new F1 test's `device="meta"` mock
+  `ValueError`), and `phase-bonus.rc=1` (unrelated PR 4A/4C bonus scripts, not
+  PR 4B).
+- Live GB10 `r7-restored` confirmation (Flux `ƒ6cNTW7gqao`, `10734f443` --
+  byte-identical `src/` and `tests/` to `e2263bd59`, `.cu` sha256 `ba941ca2…`,
+  `/mnt/shared/flux-jobs/tessera-w5-pr4b-ready/r7-confirm-2206/`): GB10 JIT
+  build `27.2 s` base / `32.7 s` head (`phase-build.rc=0`); `36/36` launch
+  shapes eager + CUDA graph bit-exact; live GB10
+  `test_cuda_ext_sass_has_zero_ffma_and_zero_spills` PASS in `1.70 s` (`0` FFMA,
+  `0` LDL, `0` STL); `E2M1x2_896` ABBA `0.998x` B16 (`59.55 ms` vs `59.67 ms`,
+  `1.003x` Mp/J) / `0.996x` B1 (`184.22 ms` vs `184.94 ms`, `0.983x` Mp/J over
+  25–44 W arm power, bit-identical); `bc_probe` `R = 7` `2.759 ms` BC=4
+  (`1.273x` vs BC=2); F1 2 GiB Triton + CUDA tests `2/2` passed in `9.57 s`
+  (`surface-f1.json`, `0` skips, `2` GPU allocations). Flux job `ƒ6cNTW7gqao`
+  exited 1 overall only on `phase-bonus.rc=1` (the unrelated PR 4C `pr4c_cuda`
+  bonus script); `phase-build`, `-smoke`, `-abba` and `-f1` returned `0`, and
+  the `bc_probe` row ran in that bonus phase and completed. Both GB10 jobs ran
+  from git-archive tar extracts without `.git`, so `surface-head.json` and
+  `surface-f1.json` record `source_identity.verification: "unknown"`; these
+  receipts bind by `head.sha` and by the JIT module each run loaded, named by
+  `sha256(.cu, torch, python)[:12]`: `tessera_window_viterbi_sm121_49a6307894e9`
+  (`a0afba964`, `.cu` `58f1f553…`) on `ƒ6c85a8dr9V`,
+  `tessera_window_viterbi_sm121_2d7618957796` (`10734f443`, `.cu` `ba941ca2…`)
+  on `ƒ6cNTW7gqao`, and base `tessera_window_viterbi_sm121_64abe3771a98` in
+  both.
+- **Not measured / not re-run:** no pre-fix GPU mutation failure line exists
+  for the new 2 GiB CUDA test
+  `test_the_cuda_traceback_offset_survives_a_two_gigabyte_predecessor_buffer`
+  (the test did not exist at CPU RED commit `f52b558`, and its only GPU failure,
+  on `r1-ladder-2135`, was the `device="meta"` mock rather than an int32 wrap
+  mutation). After restoring verbatim base `viterbi_r7_a2_u8_kernel`, the x86
+  dual-arch `sm_121` compile gate (base `viterbi_r7_a2_u8_kernel` passed
+  `sm_121` on `ƒ6bPs3NUNfh` and live GB10 `sm_121a` JIT + SASS passed on
+  `ƒ6cNTW7gqao`) and the remaining 1362 cases of the 8-file `--strict-cuda`
+  matrix (36/36 launch shapes + SASS + F1 2/2 re-ran on `ƒ6cNTW7gqao`) were not
+  re-run. The `--strict-cuda` byte-baseline audit did not run on CUDA in either
+  cited GB10 job; only the CPU `test_audit_byte_baseline.bytes` target ran
+  (`f16a108d`).
 
 **Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
 `tcq_fused.viterbi_columns_fused` now JIT-builds
