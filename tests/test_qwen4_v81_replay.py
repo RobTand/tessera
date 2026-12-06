@@ -193,4 +193,15 @@ def test_qwen4_image_qualifies_only_its_measured_run_tables():
         assert cell["evidence"]["grade"] == "route_only"
         assert cell["evidence"]["kl"] == []
         actual[key] = set(cell["rungs_q256"])
-    assert actual == expected
+    assert set(actual) == set(expected)
+    # Contract v83 widens the BF16, E4M3 T2, and E2M1 T2 cells to their full
+    # multi-rung ladders (pinned to exact equality by test_qwen4_v83_replay.py);
+    # every v81 rung remains covered and the static/T1 cells remain unchanged.
+    v83_widened_operators = {
+        "bf16_unquantized", "e4m3_per_row_unfloored_t2", "e2m1_group16_ue4m3_dynamic_t2",
+    }
+    for key, v81_rungs in expected.items():
+        if key[1] in v83_widened_operators:
+            assert v81_rungs <= actual[key], (key, v81_rungs, actual[key])
+        else:
+            assert actual[key] == v81_rungs, (key, v81_rungs, actual[key])
