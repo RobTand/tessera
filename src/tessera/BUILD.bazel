@@ -1054,6 +1054,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "metal_models",
+    srcs = [
+        "metal_models.py",
+    ],
+    deps = [
+        ":__init__",
+        ":checkpoint_files",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "metal_modules",
     srcs = [
         "metal_modules.py",
@@ -1062,6 +1074,18 @@ ts_py_library(
         ":__init__",
         ":metal_ops",
         ":metal_planes",
+    ],
+)
+
+ts_py_library(
+    name = "metal_ngram",
+    srcs = [
+        "metal_ngram.py",
+    ],
+    deps = [
+        ":__init__",
+        ":checkpoint_files",
+        ":errors",
     ],
 )
 
@@ -2857,6 +2881,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":checkpoint_files",
         ":checkpoint_identity",
         ":e2m1_scales",
         ":errors",

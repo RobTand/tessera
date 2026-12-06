@@ -93,6 +93,13 @@ def test_the_contracts_widest_rate_is_prepared_by_default_and_refused_below_it(f
             mp.prepare_metal_routed([{"w1": blob, "w3": blob, "w2": blob}], mp.MetalTableBank(), rate_max=top)
 
 
+def test_a_routed_stack_takes_rate_max_none_as_the_window_gemm_max():
+    blobs, _ = fx.routed_experts("TESSERA_E2M1_K2", n_experts=2)
+    got = mp.prepare_metal_routed(blobs, mp.MetalTableBank(), rate_max=None)
+    want = mp.prepare_metal_routed(blobs, mp.MetalTableBank(), rate_max=mp.WINDOW_GEMM_RATE_MAX)
+    assert np.array_equal(got.projections[0].words, want.projections[0].words)
+
+
 def test_a_rate_above_the_contracts_is_refused():
     family = "TESSERA_E4M3_K1"
     with pytest.raises(GrammarError, match="above the contract's"):
@@ -225,6 +232,39 @@ def test_a_fused_container_with_no_member_or_mismatched_rows_is_refused():
         mp.prepare_metal_fused(bad, mp.MetalTableBank())
 
 
+@pytest.mark.parametrize("other_family, other_cols", [("TESSERA_E4M3_K1", 32), ("TESSERA_BF16_K1", 64)],
+                         ids=["family", "cols"])
+def test_a_fused_container_whose_roles_differ_in_family_or_width_is_refused(other_family, other_cols):
+    """A fused module's roles share a family and an input width (``FUSED_MODULE_FIELDS``)."""
+    from tessera.fused_frame import pack_fused
+
+    q = fx.encoded("TESSERA_BF16_K1", 16, 32, fx.rung("TESSERA_BF16_K1", "uniform"), 7)[0]
+    k = fx.encoded(other_family, 16, other_cols, fx.rung(other_family, "uniform"), 8)[0]
+    with pytest.raises(GrammarError, match=r"fused roles disagree on \(family, cols\)"):
+        mp.prepare_metal_fused(pack_fused([("q_proj", 16, q), ("k_proj", 16, k)]), mp.MetalTableBank())
+
+
+def test_a_fused_unit_with_duplicate_role_names_is_refused():
+    planes, _ = _prepared("TESSERA_BF16_K1")
+    with pytest.raises(GrammarError, match="duplicate name"):
+        mp.MetalFusedUnit((("q_proj", planes), ("q_proj", planes)))
+
+
+def test_validate_metal_planes_refuses_scale_plane_form_disagreeing_with_family():
+    e2m1, e2m1_bank = _prepared("TESSERA_E2M1_K2")
+    bad_channel = dataclasses.replace(
+        e2m1, row_scale=np.ones(e2m1.rows, np.float32),
+        scale_plane=None, scale_lut=None, global_scale=None, half=None)
+    with pytest.raises(GrammarError, match="scale plane 'lut16', not CHANNEL row_scale"):
+        mp.validate_metal_planes(bad_channel, e2m1_bank)
+    bf16, bf16_bank = _prepared("TESSERA_BF16_K1")
+    bad_lut = dataclasses.replace(
+        bf16, row_scale=None, scale_plane=np.zeros(bf16.cols // 16 * (bf16.rows // 2), np.uint8),
+        scale_lut=np.ones(16, np.uint8), global_scale=1.0, half=16)
+    with pytest.raises(GrammarError, match="scale plane 'channel' and requires row_scale"):
+        mp.validate_metal_planes(bad_lut, bf16_bank)
+
+
 @pytest.mark.parametrize("family", fx.FAMILIES)
 def test_a_routed_stack_holds_one_table_per_shared_projection(family):
     blobs, _ = fx.routed_experts(family)
@@ -249,6 +289,15 @@ def test_one_expert_with_its_own_table_falls_back_to_a_row_per_expert(family):
     assert len(set(stack.table_keys[1])) == 2
     assert stack.table_keys[2] == stack.table_keys[0]
     mp.validate_metal_routed_stack(stack, bank)
+
+
+def test_a_routed_stack_whose_projections_differ_in_family_is_refused():
+    """``w13`` and ``w2`` are groups of one expert stack, so they share its family (``FUSED_MODULE_FIELDS``)."""
+    gate_up, _ = fx.routed_experts("TESSERA_E4M3_K1", n_experts=2)
+    down, _ = fx.routed_experts("TESSERA_BF16_K1", n_experts=2)
+    blobs = [{**g, "down_proj": d["down_proj"]} for g, d in zip(gate_up, down)]
+    with pytest.raises(GrammarError, match="down TESSERA_BF16_K1: a routed stack's projections share one family"):
+        mp.prepare_metal_routed(blobs, mp.MetalTableBank())
 
 
 @pytest.fixture(scope="module")
@@ -446,7 +495,7 @@ def test_scale_fields_are_exclusive_and_exact():
         (channel, dict(row_scale=_writable_copy(np.full_like(channel.row_scale, np.nan))), "non-finite"),
         (channel, dict(row_scale=_writable_copy(channel.row_scale[:-1])), "row_scale"),
         (channel, dict(global_scale=1.0), "no LUT scale fields"),
-        (channel, dict(row_scale=None), "LUT scale fields"),
+        (channel, dict(row_scale=None), "scale plane 'channel' and requires row_scale"),
         (lut, dict(scale_plane=_writable_copy(lut.scale_plane[:-1])), "scale_plane"),
         (lut, dict(scale_lut=_writable_copy(lut.scale_lut[:8])), "scale_lut"),
         (lut, dict(global_scale=float("inf")), "global_scale"),
@@ -455,7 +504,7 @@ def test_scale_fields_are_exclusive_and_exact():
         (lut, dict(half=0), "half"),
         (lut, dict(half=24), "half"),
         (lut, dict(half=None), "LUT scale fields"),
-        (lut, dict(row_scale=_writable_copy(np.ones(lut.rows, np.float32))), "no LUT scale fields"),
+        (lut, dict(row_scale=_writable_copy(np.ones(lut.rows, np.float32))), "scale plane 'lut16', not CHANNEL row_scale"),
     ):
         with pytest.raises(GrammarError, match=match):
             mp.validate_metal_planes(_replace(planes, **kw), bank if planes is channel else lut_bank)

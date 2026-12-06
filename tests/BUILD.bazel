@@ -3079,6 +3079,7 @@ ts_py_library(
         "test_contract_is_portable.py",
         "test_contract_platform_axis.py",
         "test_contract_versions_block.py",
+        "test_cuda_ext_cache_key.py",
         "test_cuda_surface.py",
         "test_d41_e2m1_geometry.py",
         "test_d41_e2m1_quality_scope.py",
@@ -3277,9 +3278,12 @@ ts_py_library(
         "test_merged_linear_partitions.py",
         "test_metadata.py",
         "test_metal_kernels.py",
+        "test_metal_models.py",
+        "test_metal_ngram.py",
         "test_metal_planes.py",
         "test_metal_pull.py",
         "test_metal_reference.py",
+        "test_metal_widened.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
         "test_mla_build_reuse.py",
@@ -3583,6 +3587,7 @@ ts_py_library(
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
         "test_window_body.py",
+        "test_window_chunk.py",
         "test_window_fp8_dense_serving_t2.py",
         "test_window_gemm.py",
         "test_window_gemm_grouped.py",
@@ -5476,6 +5481,47 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/runtime_image",
+    ],
+)
+
+ts_py_test(
+    name = "test_cuda_ext_cache_key",
+    path = "tests/test_cuda_ext_cache_key.py",
+    library = ":test_cuda_ext_cache_key_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_cuda_ext_cache_key.bytes",
+    path = "tests/test_cuda_ext_cache_key.py",
+    library = ":test_cuda_ext_cache_key_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_cuda_ext_cache_key_lib",
+    srcs = [
+        "test_cuda_ext_cache_key.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:lut_fused",
+        "//src/tessera:tcq_fused",
+        "//src/tessera:window_viterbi",
     ],
 )
 
@@ -11391,7 +11437,9 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
         "//src/tessera:cached_unit",
+        "//src/tessera:compensate",
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:hessian_capture",
@@ -11852,7 +11900,9 @@ ts_py_library(
         "//src/tessera:manifest.py",
         "//src/tessera:metadata.py",
         "//src/tessera:metal_kernels.py",
+        "//src/tessera:metal_models.py",
         "//src/tessera:metal_modules.py",
+        "//src/tessera:metal_ngram.py",
         "//src/tessera:metal_ops.py",
         "//src/tessera:metal_planes.py",
         "//src/tessera:metal_pull.py",
@@ -12140,6 +12190,7 @@ ts_py_library(
         "test_contract_is_portable.py",
         "test_contract_platform_axis.py",
         "test_contract_versions_block.py",
+        "test_cuda_ext_cache_key.py",
         "test_cuda_surface.py",
         "test_d41_e2m1_geometry.py",
         "test_d41_e2m1_quality_scope.py",
@@ -12337,9 +12388,12 @@ ts_py_library(
         "test_merged_linear_partitions.py",
         "test_metadata.py",
         "test_metal_kernels.py",
+        "test_metal_models.py",
+        "test_metal_ngram.py",
         "test_metal_planes.py",
         "test_metal_pull.py",
         "test_metal_reference.py",
+        "test_metal_widened.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
         "test_mla_build_reuse.py",
@@ -12641,6 +12695,7 @@ ts_py_library(
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
         "test_window_body.py",
+        "test_window_chunk.py",
         "test_window_fp8_dense_serving_t2.py",
         "test_window_gemm.py",
         "test_window_gemm_grouped.py",
@@ -14994,6 +15049,79 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_metal_models",
+    path = "tests/test_metal_models.py",
+    library = ":test_metal_models_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_models.bytes",
+    path = "tests/test_metal_models.py",
+    library = ":test_metal_models_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_models_lib",
+    srcs = [
+        "test_metal_models.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:checkpoint_files",
+        "//src/tessera:errors",
+        "//src/tessera:metal_models",
+        ":child_env",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_ngram",
+    path = "tests/test_metal_ngram.py",
+    library = ":test_metal_ngram_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_ngram.bytes",
+    path = "tests/test_metal_ngram.py",
+    library = ":test_metal_ngram_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_ngram_lib",
+    srcs = [
+        "test_metal_ngram.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:checkpoint_files",
+        "//src/tessera:errors",
+        "//src/tessera:metal_models",
+        "//src/tessera:metal_ngram",
+        ":child_env",
+    ],
+)
+
+ts_py_test(
     name = "test_metal_planes",
     path = "tests/test_metal_planes.py",
     library = ":test_metal_planes_lib",
@@ -15108,6 +15236,44 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:metal_planes",
         "//src/tessera:metal_reference",
+        ":_metal_fixtures",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_widened",
+    path = "tests/test_metal_widened.py",
+    library = ":test_metal_widened_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_widened.bytes",
+    path = "tests/test_metal_widened.py",
+    library = ":test_metal_widened_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_widened_lib",
+    srcs = [
+        "test_metal_widened.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:grammar",
+        "//src/tessera:metal_planes",
+        "//src/tessera:metal_reference",
+        "//src/tessera:window_layout",
         ":_metal_fixtures",
     ],
 )
@@ -32610,6 +32776,42 @@ ts_py_library(
         "//src/tessera:scale_channel",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
+    ],
+)
+
+ts_py_test(
+    name = "test_window_chunk",
+    path = "tests/test_window_chunk.py",
+    library = ":test_window_chunk_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_window_chunk.bytes",
+    path = "tests/test_window_chunk.py",
+    library = ":test_window_chunk_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_window_chunk_lib",
+    srcs = [
+        "test_window_chunk.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:window_cost",
+        "//src/tessera:window_viterbi",
     ],
 )
 
