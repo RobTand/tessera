@@ -3360,6 +3360,7 @@ ts_py_library(
         "test_projection_smoke.py",
         "test_provenance.py",
         "test_qwen4_v81_replay.py",
+        "test_qwen4_v83_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
@@ -12465,6 +12466,7 @@ ts_py_library(
         "test_projection_smoke.py",
         "test_provenance.py",
         "test_qwen4_v81_replay.py",
+        "test_qwen4_v83_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna_quant_contract.py",
@@ -19586,6 +19588,63 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_qwen4_v83_replay",
+    path = "tests/test_qwen4_v83_replay.py",
+    library = ":test_qwen4_v83_replay_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_qwen4_v83_replay.bytes",
+    path = "tests/test_qwen4_v83_replay.py",
+    library = ":test_qwen4_v83_replay_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_qwen4_v83_replay_lib",
+    srcs = [
+        "test_qwen4_v83_replay.py",
+    ],
+    data = [
+        "//:docs/measurements/census/qwen4-35b-a3b-v83/scope.json",
+        "//:docs/measurements/served_kl/gfx1201-lfm25-2426-part2/bf16_r1024_kl_16f481d2b.json",
+        "//:docs/measurements/served_kl/gfx1201-lfm25-2426-part2/fp8_t1_r1024_kl_16f481d2b.json",
+        "//:docs/measurements/served_kl/gfx1201-lfm25-2426-part2/fp8_t2_r1024_kl_16f481d2b.json",
+        "//:docs/measurements/served_kl/gfx1201-lfm25-2426-part2/nvfp4_t1_r896_kl_16f481d2b.json",
+        "//experiments:results/lfm25_gfx1201_bf16_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_bf16_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t1_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t1_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t2_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t2_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_nvfp4_t1_r896_config.json",
+        "//experiments:results/lfm25_gfx1201_nvfp4_t1_r896_eager_census.json",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/census",
+        "//src/tessera:serving/contract",
+        "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
     name = "test_r768_tp2_census",
     path = "tests/test_r768_tp2_census.py",
     library = ":test_r768_tp2_census_lib",
@@ -21911,6 +21970,7 @@ ts_py_library(
     ],
     data = [
         "//:docs/measurements/census/qwen4-35b-a3b-v81/scope.json",
+        "//:docs/measurements/census/qwen4-35b-a3b-v83/scope.json",
         "//experiments:results/glm53_img_n_v70_config.json",
         "//experiments:results/glm53_img_n_v70_tp2_census.json",
         "//experiments:results/glm53_r768_stub_base_config.json",

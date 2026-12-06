@@ -67,7 +67,7 @@ def test_research_selected_recipe_reads_decoder_range_without_production_cell():
     config = ResearchSelectedMoeConfig.from_checkpoint(_block())
     assert config.require_wire_recipe(grid="E4M3", q256=896, body="WINDOW",
                                       plane="CHANNEL", span=1, target="m") == "TESSERA_FP8"
-    assert config.require_wire_recipe(grid="BF16", q256=1792, body="WINDOW",
+    assert config.require_wire_recipe(grid="BF16", q256=2304, body="WINDOW",
                                       plane="CHANNEL", span=1, target="m") == "TESSERA_BF16"
     with pytest.raises(ValueError, match="outside.*reader range"):
         config.require_wire_recipe(grid="BF16", q256=4097, body="WINDOW",

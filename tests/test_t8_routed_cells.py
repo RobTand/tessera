@@ -3,7 +3,9 @@
 The base-image TP2 receipt proves the current class decoder at R768.
 The runtime twins retain their master scope.
 The D41 slice remains kernel evidence, not a receipt allowance.
-R640 and R1280-R2048 remain refused.
+R640 and R1280-R2048 remain refused on the base cells; the export gate refuses
+rungs above the attested routed E4M3 cells (R1300, R1536, R2048; v83 attested
+R1280 on the sm_121 E4M3 T2 runtime cells).
 """
 from __future__ import annotations
 
@@ -76,7 +78,7 @@ def test_the_export_gate_admits_r768_with_a_qualified_base_operation(contract):
         target="stack.probe", structure=STRUCTURE_ROUTED_MOE, contract=contract) == "TESSERA_FP8"
 
 
-@pytest.mark.parametrize("q", [1280, 1536, 2048])
+@pytest.mark.parametrize("q", [1300, 1536, 2048])
 def test_the_export_gate_refuses_a_routed_stack_above_the_sweep(contract, q):
     from tessera.serving.scheme import STRUCTURE_ROUTED_MOE, refuse_unserveable_wire
 
