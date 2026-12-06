@@ -542,8 +542,9 @@ def _projection(name: str, experts: "Sequence[MetalPlanes]") -> MetalRoutedProje
 
 
 def prepare_metal_routed(expert_blobs: "Sequence[Mapping[str, bytes]]", bank: MetalTableBank, *,
-                         rate_max: int = WINDOW_GEMM_RATE_MAX, name: str = "routed") -> MetalRoutedStack:
+                         rate_max: int | None = None, name: str = "routed") -> MetalRoutedStack:
     """One routed layer from each expert's ``{w1|gate_proj: blob, w3|up_proj: blob, w2|down_proj: blob}``."""
+    rate_max = WINDOW_GEMM_RATE_MAX if rate_max is None else rate_max
     if not expert_blobs:
         raise GrammarError(f"{name}: a routed stack holds at least one expert")
     if rate_max > WINDOW_GEMM_RATE_MAX:

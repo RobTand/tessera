@@ -85,6 +85,7 @@ else:
         contract = import_module(".serving.contract", _namespace)
         return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
+from .checkpoint_files import wire_input_scale_key
 from .window_layout import DENSE_WINDOW_RATE_MAX as NATIVE_DENSE_WINDOW_RATE_MAX
 
 SCHEMA = "tessera.serving-part.v1"
@@ -561,11 +562,6 @@ def _validate_part_schemes(qconfig, modules, rank, options):
 def source_input_scale_key(tensor: str) -> str:
     """Return the donor key under the original expert ID."""
     return tensor.removesuffix(".weight") + ".input_global_scale"
-
-
-def wire_input_scale_key(wire: str) -> str:
-    stem, suffix = wire.rsplit(".", 1)
-    return stem + {"wire": ".input_global_scale", "wire_bytes": ".trellis_input_global_scale"}[suffix]
 
 
 def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
