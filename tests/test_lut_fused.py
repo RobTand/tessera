@@ -18,6 +18,7 @@ So these hold that line where it can break:
   brackets, short tables and swap caps.
 - A tie the test proves, which must go to the first trial in byte order.
 - The dispatch rules, the refusals by name, the tripwire and the tile knob.
+- The default tile's GB10 code, compiled on CPU: no stack, spill, LDL, STL or FFMA.
 """
 import dataclasses
 import json
@@ -433,24 +434,72 @@ def test_a_junk_tile_is_refused(monkeypatch):
         lf._resolve_tile()
 
 
-@cuda
-@pytest.mark.parametrize("n", [128, 300, 1000, 65536])
-def test_default_blocks_tile_spills_nothing(n, monkeypatch):
-    """The default ``_blocks`` tile must compile with zero register spills across
-    every ``LANES`` width torch's reduction selects (32, 64, 128, 512)."""
-    import triton
+def test_the_default_tile_spills_at_no_lanes_a_plan_can_take(tmp_path, monkeypatch):
+    """Compile ``_blocks`` and ``_stage`` for GB10 on CPU and read ptxas and the SASS.
 
-    monkeypatch.delenv("TESSERA_LUT_FUSED_TILE", raising=False)
-    s, w = _unit(n, "halves", seed=17)
-    dist = torch.ones_like(s)
-    vals = torch.linspace(0.1, 10.0, 80, device="cuda")
-    plan = lf._plan(s)
-    per, warps = lf._resolve_tile()
-    blk = torch.empty(80 * plan.blocks, dtype=torch.float32, device="cuda")
-    compiled = lf._kernels().blocks[(plan.blocks, triton.cdiv(80, per))](
-        s, w, dist, vals, blk, plan.n // 4, plan.tail, plan.step, plan.vectors, 80,
-        plan.blocks, LANES=plan.lanes, TRIALS=per, num_warps=warps, enable_fp_fusion=False,
-    )
-    assert compiled.n_spills == 0, (
-        f"n={n} (LANES={plan.lanes}) tile=({per},{warps}) spilled {compiled.n_spills} regs"
-    )
+    At the default tile, ``_blocks`` at every ``LANES`` that ``sum_plan``
+    gives an admitted fit, and ``_stage`` at every ``LANES`` that splits a sum
+    across blocks, have no stack, spill, ``LDL``, ``STL`` or ``FFMA``
+    (tessera#2475: four ``[16, 512]`` accumulators over four warps spilled).
+    """
+    import re
+    import subprocess
+
+    pytest.importorskip("triton")
+    import triton
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler import ASTSource
+    nvidia = pytest.importorskip("triton.backends.nvidia.compiler")
+    if getattr(torch.version, "hip", None):
+        pytest.skip("a ROCm torch builds the HIP multiply, not the one GB10 runs")
+
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    monkeypatch.delenv(lf._TILE_ENV, raising=False)
+    capability = 121
+    try:
+        ptxas = nvidia.get_ptxas(capability).path
+    except RuntimeError as exc:
+        pytest.skip(f"this Triton bundles no ptxas for sm_{capability}: {exc}")
+    cuobjdump = triton.knobs.nvidia.cuobjdump.path
+    arch = nvidia.sm_arch_from_capability(capability)
+    trials, warps = lf._resolve_tile()
+    # Every power of two from the vectorised minimum to the longest admitted fit
+    # reaches every block width and the block split.
+    sizes = [lf._MIN_VECTORISED << k
+             for k in range((lf._MAX_TARGETS // lf._MIN_VECTORISED).bit_length())]
+    plans = [sum_plan(n, 48, 1536, 32) for n in sizes]
+    kernels = lf._kernels()
+    launches = ({("blocks", p.lanes) for p in plans}
+                | {("stage", p.lanes) for p in plans if p.blocks > 1})
+    found = {}
+    # A launch specialises its pointers on 16-byte alignment: fresh allocator blocks
+    # are aligned, an offset view is not.
+    for name, lanes, aligned in sorted((*launch, a) for launch in launches for a in (0, 1)):
+        kernel = getattr(kernels, name)
+        values = dict(LANES=lanes, TRIALS=trials)
+        signature = {arg: "constexpr" if arg in values else "*fp32" if arg in (
+            "sp", "wp", "mp", "vals", "out", "blk") else "i32" for arg in kernel.arg_names}
+        attrs = {(i,): [["tt.divisibility", 16]]
+                 for i, t in enumerate(signature.values()) if aligned and t == "*fp32"}
+        compiled = triton.compile(ASTSource(kernel, signature, values, attrs),
+                                  target=GPUTarget("cuda", capability, 32),
+                                  options=dict(num_warps=warps, enable_fp_fusion=False))
+        ptx = tmp_path / f"{name}{lanes}a{aligned}.ptx"
+        ptx.write_text(compiled.asm["ptx"])
+        log = subprocess.run([ptxas, "-v", "--fmad=false", "--gpu-name", arch, str(ptx),
+                              "-o", str(ptx.with_suffix(".ptxas.cubin"))],
+                             capture_output=True, text=True, check=True)
+        stack, stored, loaded = map(int, re.search(
+            r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+            log.stdout + log.stderr).groups())
+        cubin = ptx.with_suffix(".cubin")
+        cubin.write_bytes(compiled.asm["cubin"])
+        sass = subprocess.run([cuobjdump, "--dump-sass", str(cubin)], capture_output=True,
+                              text=True, check=True).stdout
+        ops = re.findall(r"/\*[0-9a-f]{4,}\*/\s+(?:@!?U?P\w+\s+)?([A-Z][A-Z0-9]*)", sass)
+        assert ops, f"{name} LANES={lanes}: no SASS read"
+        found[name, lanes, "aligned" if aligned else "unaligned"] = dict(stack=stack, spill_stores=stored, spill_loads=loaded,
+                                  **{k: sum(op.startswith(k) for op in ops)
+                                     for k in ("LDL", "STL", "FFMA")})
+    assert not any(any(v.values()) for v in found.values()), (
+        f"tile ({trials}, {warps}): " + repr({k: v for k, v in found.items() if any(v.values())}))
