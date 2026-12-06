@@ -13041,6 +13041,7 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 `tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound, and compiles each kernel that the dispatch emits with `xcrun metal -std=metal4.1 -Wall -Wextra`.
 It runs only where `mlx.core` imports. On every other host it skips at its first line, so a Linux pass is not evidence for it.
 `runtime_contract.json` still makes no claim about Metal. These kernels are not served-KL evidence.
+The M5 Pro receipts for parity, the audit and the AC benchmarks are in `docs/measurements/2026-12-06-metal-m5pro-kernels.md`. That page also records two open default decisions: the dense thresholds `GEMV_M_MAX` and `P1_M_MIN` (P1 beats P2 at M = 64), and the launch floor that large bound buffers add.
 
 `metal_pull.pull` links one Hugging Face revision, pinned to its 40-hex commit SHA, into a directory of symlinks to the shared blob cache. It selects no tier: a custom budget is prismaquant's `CheckpointCatalog.select` (prismaquant#5869).
 It refuses, before any link, a fetched path that is not a regular file, a file whose size differs from the revision's listing, an index shard that the revision does not hold or that is not a local filename, and a non-empty output directory holding a different pull.
