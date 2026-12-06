@@ -335,9 +335,14 @@ def test_a_routed_stack_is_gated_against_the_routed_moe_cells_not_the_dense_rang
 def test_routed_paired_window_reader_support_is_not_a_serving_attestation(q256):
     from tessera.serving.scheme import STRUCTURE_ROUTED_MOE, attested_cells
 
-    # v68 re-mints IDs from new R896 scope receipts; reader support alone attests no other rung.
+    # v68 re-mints IDs from R896 scope receipts for static cells; v83 widens T2 cells across their measured ladder.
     cells = attested_cells("TESSERA_E2M1_K2", STRUCTURE_ROUTED_MOE)
-    assert cells and all(c["rungs_q256"] == [896] and c["runtime"]["execution_modes"] == ["eager"] for c in cells)
+    static_cells = [c for c in cells if c["activation_contract"] == "e2m1_group16_ue4m3_static"]
+    t2_cells = [c for c in cells if c["activation_contract"] == "e2m1_group16_ue4m3_dynamic_t2"]
+    assert static_cells and t2_cells and len(static_cells) + len(t2_cells) == len(cells)
+    assert all(c["rungs_q256"] == [896] and c["runtime"]["execution_modes"] == ["eager"] for c in static_cells)
+    assert all(c["rungs_q256"] == list(range(128, 1025, 64)) and c["runtime"]["execution_modes"] == ["eager"]
+               for c in t2_cells)
     stamped = []
     recipe = EXPORT.check_recipe(GRIDS["E2M1x2"], q256, where="stack.probe",
                                  structure=STRUCTURE_ROUTED_MOE, overrides=stamped)

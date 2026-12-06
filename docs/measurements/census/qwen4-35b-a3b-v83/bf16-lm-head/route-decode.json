@@ -1,0 +1,40 @@
+{
+ "schema": "tessera.route_trace/1",
+ "identity_version": 1,
+ "rank": 0,
+ "world_size": 1,
+ "rank_source": "torch.distributed",
+ "rank_conflict": null,
+ "platform": "sm_121",
+ "serving_source_sha256": "b2be94c8c10a677d4e87a600f0b220d271a36a8fdb8fca4b5b768b6f45594f41",
+ "backend_execution_identity": null,
+ "backend_execution_identity_conflict": null,
+ "dispatch_coverage": {
+  "python_dispatches_counted": true,
+  "torch_compile_tracing_counted": false,
+  "cuda_graph_replays_counted": false
+ },
+ "pid": 1,
+ "started_utc": "2026-12-05T21:15:43.819474+00:00",
+ "flushed_utc": "2026-12-05T21:15:44.848132+00:00",
+ "flushes": 1,
+ "note": "launches counted per module per served dispatch; a shape of M* means the record was written while torch.compile was tracing, where one graph serves every M and a count is not a launch count.  Since identity_version 1 each entry also names the modules it counted (module_names, sorted).  module_names holds real prefixes ONLY: a layer with no usable prefix is unnamed, reported as the count unnamed_modules (with dispatches_without_prefix for how many dispatches came from them) and never given a made-up name.  'modules' is len(module_names) + unnamed_modules, which is the same number it carried before this version.  A complete per-module identity needs unnamed_modules == 0; otherwise the names present are exact and the rest are honestly unknown.",
+ "entries": [
+  {
+   "policy": "TESSERA_BF16:resident",
+   "shape": "M1:N248320:K2048",
+   "symbol": "tessera::fused_window_dense",
+   "decoder": "native_fused_window_dense_bf16",
+   "contract": "bf16_unquantized",
+   "kind": "dense",
+   "launches": 4,
+   "num_terms": null,
+   "modules": 1,
+   "module_names": [
+    "language_model.lm_head"
+   ],
+   "unnamed_modules": 0,
+   "dispatches_without_prefix": 0
+  }
+ ]
+}
