@@ -2574,6 +2574,7 @@ ts_py_library(
         ":rdna_regdirect_launch",
         ":serving/__init__",
         ":serving/backend",
+        ":table_plan",
         ":window_geometry",
     ],
 )

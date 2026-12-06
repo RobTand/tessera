@@ -133,7 +133,7 @@ def test_t2_routed_serving_bytes_and_replay(monkeypatch):
                     p.weight_loader(p, torch.tensor([4.]), "input_global_scale", shard, expert)
         method.process_weights_after_loading(layer)
         price = sum(routed_stack_resident_bytes(route.TESSERA_NVFP4, EXPERTS, layouts,
-                                                expert_classes=scheme["expert_classes"], native_library="e2m1",
+                                                expert_classes=scheme["expert_classes"], native_library=None,
                                                 activation_contract=operator))
         measured.append(residency(method, layer, price))
         weight_tables.append(weight_bytes(method, layer, {"gs13", "gs2", "ratio_gate", "ratio_up", "ratio_down"}))

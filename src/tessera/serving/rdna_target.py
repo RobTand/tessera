@@ -1,6 +1,7 @@
 """Shared RDNA target gating, eligibility, and grouped-bundle unpacking."""
 from __future__ import annotations
 
+import hashlib
 from math import isfinite
 
 import torch
@@ -19,12 +20,14 @@ from ..rdna_regdirect_launch import (
     RDNA_ROUTED_FP8_T2_PAIR,
     rdna_window_layout_reason,
 )
+from ..table_plan import rdna_routed_table_plan
 from . import backend as _backend
 
 __all__ = [
     "LANE_RDNA_REGDIRECT",
     "canonical_device",
     "is_rdna_device",
+    "pack_routed_stacks",
     "rdna_launch_pair",
     "rdna_unit_refusal",
     "require_positive_global",
@@ -141,6 +144,22 @@ def require_positive_global(value, name: str) -> float:
     if not (isfinite(out) and out > 0.0):
         raise ValueError(f"{name} must be a finite positive float, got {value!r}")
     return out
+
+
+def pack_routed_stacks(gate_units, up_units, down_units, *, repack, table):
+    """Pack the ``w13`` and ``w2`` stacks of a routed RDNA MoE, holding each decode table once.
+
+    ``table(unit)`` is the tensor whose bytes the unit's launch reads.  The banks are
+    ``table_plan.rdna_routed_table_plan`` over the SHA-256 of those bytes (the
+    ``unit_codec.served_table_sha256`` key), the rule the exporter prices by.  ``repack``
+    packs one stack; when the plan shares, ``w2`` takes the ``w13`` tensor itself.
+    """
+    keys = [[hashlib.sha256(table(unit).resolve_neg().contiguous().view(torch.uint8).cpu().numpy()).hexdigest()
+             for unit in units] for units in (gate_units, up_units, down_units)]
+    experts13, tables13, experts2, shared = rdna_routed_table_plan(keys)
+    w13 = repack(list(zip(gate_units, up_units)), table_experts=experts13, tables_per_expert=tables13)
+    w2 = repack([(unit,) for unit in down_units], **({"tables": w13.tables} if shared else {"table_experts": experts2}))
+    return w13, w2
 
 
 def units_from_grouped_bundle(bundle, context: str) -> list:

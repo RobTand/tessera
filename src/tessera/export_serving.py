@@ -186,7 +186,7 @@ from tessera.serving.contract import (  # noqa: E402
 from tessera.errors import GrammarError
 from tessera.embedding_export import EMBEDDING_WEIGHT, OWNER as EMBEDDING_OWNER, encode_embedding, plan_embedding
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
-                              module_activation_contract, requires_input_global_scale)
+                              module_activation_contract, requires_input_global_scale, routed_native_library)
 from tessera.serving.dense_ownership import (  # noqa: E402
     partition_members, source_padding_rows)
 from tessera.serving.scheme import (  # noqa: E402
@@ -208,7 +208,7 @@ from tessera.serving_parts import (  # noqa: E402
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
     is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
     partition_owner, per_rank_fit_items, rdna_group_rates, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
-    require_json, require_resident_pricing_backend, routed_fused_unit_bytes,
+    require_json, require_resident_pricing_backend, routed_fused_unit_bytes, routed_role_wire,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
     source_input_scale_key, static_input_scale_bytes, summarize_modules, validate_explicit_plan,
     wire_input_scale_key, write_serving_manifest)
@@ -1701,13 +1701,23 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
     owner after cutover. The one inverse and per-class counters are the only
     stack-wide tensors. CUDA E2M1 is priced by :func:`_e2m1_stack_resident_bytes`.
     RDNA (``gfx1151``/``gfx1201``): priced directly from ``rdna_routed_stack_resident_bytes``
-    over rank-local cuts without vendor-locking portable ``native_library`` metadata.
+    over rank-local cuts, holding the tables ``table_plan.rdna_routed_table_plan`` keeps,
+    without vendor-locking portable ``native_library`` metadata.  On every backend the
+    library and the activation contract are the planner's (``metadata.routed_native_library``,
+    ``metadata.module_activation_contract``); ``None`` is the legacy omission.
     """
     require_resident_pricing_backend(backend, allow_rdna=True)
+    fields = {key: value for key, value in (("native_library", native_library),
+                                            ("activation_contract", activation_contract)) if value is not None}
+    module_activation_contract(family, fields, "routed stack")
+    routed_native_library(family, fields, "routed stack")
     if is_rdna_pricing_backend(backend):
+        from tessera.table_plan import rdna_routed_table_plan
+
         cuts = [routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts]
         return rdna_routed_stack_resident_bytes(
             family, experts, cuts, backend=backend, activation_contract=activation_contract,
+            table_plan=rdna_routed_table_plan,
         )
     if activation_contract == FP8_T2:
         from tessera.fragment_geometry import regdirect_stack_resident_bytes
@@ -1744,20 +1754,18 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     each routed module's ``resident_bytes_resident_mode``, the totals and each
     rank's ``routed_moe_resident_mode_bytes``, and moves each repriced
     module's ``shared_candidate_resident_pricing`` private price by the same
-    amount.  Only a CUDA manifest is repriced: the accountant is the one its
-    declared ``target_platform`` selects, and the RDNA accountant does not
-    read table digests.  It does not write the file: a bound manifest's
-    identity is its bytes, so the caller decides.
+    amount.  Each role must read its own wire (``routed_role_wire``), the
+    per-rank rows must price ranks ``0 .. tp_size - 1`` exactly once, and each
+    private price must be its module's price less its shared groups
+    (``shared_candidate.reprice_private``).  The accountant is the one the manifest's declared
+    ``target_platform`` selects, CUDA or RDNA.  It does not write the file: a
+    bound manifest's identity is its bytes, so the caller decides.
     """
     from tessera.expert_classes import normalize_expert_classes, validate_gate_up_schedule
     from tessera.resident_pricing import routed_table_keys
     from tessera.serving.scheme import parse_compact_tessera_expert_blob
 
-    target = manifest.get("target_platform")
-    backend = _pricing_backend(target)
-    if backend != "cuda":
-        raise ValueError(f"target_platform {target!r} prices routed stacks with the {backend} accountant, "
-                         "which this CUDA held-table repricer does not change")
+    backend = _pricing_backend(manifest.get("target_platform"))
     out = copy.deepcopy(manifest)
     prices, moved = [], {}
     for name, record in out["modules"].items():
@@ -1805,6 +1813,10 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
             if type(storage_expert) is not int or not 0 <= storage_expert < record["experts"]:
                 raise ValueError(f"{name} {role['wire']}: storage_expert {storage_expert!r} is outside "
                                  f"0..{record['experts'] - 1}")
+            own = routed_role_wire(name, role)
+            if role["wire"] != own:
+                raise ValueError(f"{name} {role['wire']}: a {projection} role of storage expert {storage_expert} "
+                                 f"must read its own wire {own!r}")
             expected_q256 = int(class_of[storage_expert]["q256"][group][MOE_GROUP_PROJECTIONS[group].index(projection)])
             if int(role["q256"]) != expected_q256:
                 raise ValueError(f"{name} {role['wire']}: role q256={role['q256']} disagrees with "
@@ -1827,33 +1839,43 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
                             "rates": tuple(int(r) for r in meta.rates),
                             "window_bits": int(meta.manifest.window_bits), "table_sha256": served_table_sha256(meta)})
         routed_table_keys(layouts, record["experts"])   # every projection and expert, exactly once
+        activation_contract = module_activation_contract(record["family"], record, name)
+        native_library = routed_native_library(
+            record["family"], {**record, "activation_contract": activation_contract}, name)
         price = functools.partial(
             routed_stack_resident_bytes, record["family"], record["experts"], layouts,
-            expert_classes=record["expert_classes"], native_library=record["native_library"],
-            activation_contract=record["activation_contract"], backend=backend)
+            expert_classes=record["expert_classes"], native_library=native_library,
+            activation_contract=activation_contract, backend=backend)
         old = record["resident_bytes_resident_mode"]
-        record["resident_bytes_resident_mode"] = sum(price())
-        moved[name] = record["resident_bytes_resident_mode"] - old
+        try:
+            record["resident_bytes_resident_mode"] = sum(price())
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from exc
+        moved[name] = old, record["resident_bytes_resident_mode"]
         prices.append(price)
     totals = out["totals"]
     out["totals"] = {**totals, **summarize_modules(out["modules"], totals["passthrough_bytes"],
                                                      totals["checkpoint_bytes"])}
     fit = totals["per_rank"]
+    tp_size, ranks = fit["tp_size"], [row.get("rank") for row in fit["ranks"]]
+    if (type(tp_size) is not int or tp_size < 1 or any(type(rank) is not int for rank in ranks)
+            or sorted(ranks) != list(range(tp_size))):
+        raise ValueError(f"totals.per_rank must price each rank 0..tp_size - 1 exactly once; got tp_size "
+                         f"{tp_size!r} and ranks {ranks}")
     for row in fit["ranks"]:
         row["items"]["routed_moe_resident_mode_bytes"] = sum(
             sum(price(tp_size=fit["tp_size"], tp_rank=row["rank"])) for price in prices)
         row["total_bytes"] = sum(row["items"].values())
     pricing = out.get("shared_candidate_resident_pricing")
     if pricing is not None:
-        from tessera.shared_candidate import validate_pricing
+        from tessera.shared_candidate import reprice_private, validate_pricing
 
         validate_pricing(pricing)
         missing = sorted(name for name in moved if name not in pricing["private_resident_bytes"])
         if missing:
             raise ValueError(f"shared_candidate_resident_pricing is missing repriced routed module(s) {missing}")
-        for name, delta in moved.items():
-            pricing["private_resident_bytes"][name] += delta
-            pricing["resident_bytes"] += delta
+        for name, (old, new) in moved.items():
+            reprice_private(pricing, name, old, new)
         validate_pricing(pricing)
     return out
 
@@ -2271,9 +2293,7 @@ def assign_expert_unit_rungs(record, assignments):
     inverse = inverse_expert_ids(record["expert_ids"])
     for unit in record["units"]:
         unit["storage_expert"] = inverse[unit["expert"]]
-        prefix = f"{record['stack']}.{unit['expert']}."
-        projection = unit["tensor"].removeprefix(prefix).removesuffix(".weight")
-        unit["wire"] = f"{record['stack']}.{unit['storage_expert']}.{projection}.wire"
+        unit["wire"] = routed_role_wire(record["stack"], unit, unit["projection"])
     return record
 
 
