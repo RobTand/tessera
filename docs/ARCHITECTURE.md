@@ -7422,10 +7422,17 @@ inspects `_cuda_ext_status` directly and fails loudly on `build_failed`.
 
 **Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
 `tcq_fused.viterbi_columns_fused` now JIT-builds
-`src/tessera/csrc/tcq_viterbi.cu` with the window kernel's flags
+`src/tessera/csrc/tcq_viterbi.cu` through the window kernel's loader,
+`window_viterbi._load_cuda_extension`, with the window kernel's flags
 (`-O3 -fmad=false -std=c++20`, explicit `__fsub_rn`/`__fmul_rn`/`__fadd_rn`)
 and runs the whole trellis -- best point per subset, Z/4 fold, front, first
-minimal final state and traceback -- with no host synchronization.
+minimal final state and traceback -- with no host synchronization. That
+loader, shared with `lut_fused`, names the module and its build directory from
+the `.cu` bytes, the compute capability, `torch.__version__` and the Python
+major.minor, so no process loads a library built under another
+`torch.__version__` or Python major.minor from a shared `TORCH_EXTENSIONS_DIR`,
+and it changes `PATH` only under one process
+lock (`tests/test_cuda_ext_cache_key.py`, tessera#2527).
 
 - The shipping E2M1x2@896 shape (`S = 64`, `P = 64`, `J = 1`, span 2,
   arity 2) takes two launches. `tcq_viterbi_hot_minima_kernel` gives one
