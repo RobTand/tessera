@@ -317,10 +317,27 @@ def moe_parity(stack, bank, ra, x: mx.array, ids: np.ndarray) -> float:
 
 
 def live_bytes(ra, experts: int) -> int:
-    """Bytes of ``experts`` distinct experts' words, column metadata and scales over the three projections."""
-    per = sum((p.words.nbytes - 4 * mk.PAD_WORDS) / p.n_experts + 12 * p.cols
-              + (4 * p.rows if p.rs is not None else p.splane_n) for p in (ra.gate, ra.up, ra.down))
+    """Live bytes of ``experts`` distinct experts' words (excluding tile padding), column metadata and scales."""
+    per = 0.0
+    for p in (ra.gate, ra.up, ra.down):
+        n_tiles = math.ceil(p.code_rows / mo.TILE_ROWS)
+        live_frac = p.code_rows / (n_tiles * mo.TILE_ROWS)
+        per += ((p.words.nbytes - 4 * mk.PAD_WORDS) / p.n_experts) * live_frac + 12 * p.cols + (
+            4 * p.rows if p.rs is not None else p.splane_n)
     return int(experts * per)
+
+
+def _stream_moe_words(ra, n_bytes: int):
+    """Stream up to ``n_bytes`` across gate, up and down word buffers without truncating to one projection."""
+    rem = n_bytes // 4
+    out = []
+    for p in (ra.gate, ra.up, ra.down):
+        if rem <= 0:
+            break
+        take = min(rem, p.words.size)
+        out.append(mx.sum(p.words[:take]))
+        rem -= take
+    return out
 
 
 def stock_moe(spec: dict, n_layers: int):
@@ -375,11 +392,12 @@ def bench_moe(receipt: dict) -> None:
                 grids = moe_grids(layers[0], plan, t, spec["k"])
                 pick = [(layers[i % len(layers)], stock[i % len(layers)], r) for i, r in enumerate(routings)]
                 stock_bytes = sum(a.nbytes for w in stock[0] for a in w) * distinct / spec["experts"]
+                stream_bytes = min(per_call, sum(p.words.nbytes for p in (layers[0].gate, layers[0].up, layers[0].down)))
                 arms = {
                     "tessera": ([lambda ra=ra, r=r: mo.metal_routed_swiglu(ra, x, r) for ra, _, r in pick], per_call),
                     "noop": ([lambda ra=ra: [noop({"x": x, **ra.gate.bind("g_"), **ra.up.bind("u_")}, *grids[0]),
                                             noop({"x": x, **ra.down.bind()}, *grids[1])] for ra, _, _ in pick], 0),
-                    "stream": ([lambda ra=ra: mx.sum(ra.gate.words[:per_call // 4]) for ra, _, _ in pick], per_call),
+                    "stream": ([lambda ra=ra, sb=stream_bytes: _stream_moe_words(ra, sb) for ra, _, _ in pick], stream_bytes),
                     "mlx_q4": ([lambda w=w, r=r: stock_switch_glu(x.astype(mx.bfloat16), r, w) for _, w, r in pick],
                                int(stock_bytes)),
                 }
