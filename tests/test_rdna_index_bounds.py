@@ -88,72 +88,124 @@ def _no_host_reads(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "tolist", lambda _: pytest.fail("an owner forward read indices on the host"))
 
 
+def _dense_owner(family, planes):
+    from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch
+
+    common = dict(role_rows=[ROWS], window_bits=[BITS], columns=16 * len(RATES), device="cpu")
+    if family == "W4A4":
+        return rdna_a4_dispatch.PreparedRdnaA4DenseModule(["role"], [_stack(family, planes)], input_global=1.,
+                                                          **common)
+    return rdna_window_dispatch.PreparedRdnaWindowDenseModule(
+        ["role"], [_stack(family, planes)], family="value" if family == "W4A16" else "e4m3", **common)
+
+
+def _apply(family, owner, monkeypatch, m=1):
+    """owner.apply() on m rows, with the kernels and the W4A4 quantizer replaced by stand-ins."""
+    from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+
+    module = {"W4A16": rdna_regdirect_bf16, "W4A8": rdna_regdirect, "W4A4": rdna_regdirect_a4}[family]
+    monkeypatch.setattr(module, "_extension", lambda _: SimpleNamespace(run=lambda *args: None))
+    monkeypatch.setattr(rdna_quant, "e2m1_group16_ue4m3_static", lambda x, _: (
+        x.new_zeros((x.shape[0], 8 * len(RATES)), dtype=torch.uint8),
+        x.new_zeros((x.shape[0], len(RATES)), dtype=torch.uint8)))
+    x = torch.zeros(m, 16 * len(RATES), dtype=torch.bfloat16)
+    if family == "W4A8":
+        return owner.apply(x.to(torch.float8_e4m3fn), torch.ones(m))
+    return owner.apply(x)
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 def test_dense_owner_checks_its_copies_before_the_first_apply(family, monkeypatch):
     """#2593: a one-role owner's first nonempty apply() can run inside HIP graph capture."""
-    from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+    planes = _planes(family)
+    owner = _dense_owner(family, planes)
+    planes[KPERM].data[0, 1] = 0  # the owner holds copies, not the caller's tensors
+    _no_host_reads(monkeypatch)
+    _apply(family, owner, monkeypatch)
+
+
+HIDDEN = 16 * len(RATES)
+
+
+def _moe_owner(family):
     from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch
 
-    planes = _planes(family)
-    common = dict(role_rows=[ROWS], window_bits=[BITS], columns=16 * len(RATES), device="cpu")
-    x, a_scale = torch.zeros(1, 16 * len(RATES), dtype=torch.bfloat16), None
+    w13 = _stack(family, _planes(family, projections=2))
+    w2 = _stack(family, _planes(family, rows=HIDDEN, rates=(1, 1, 2, 2)), rows=HIDDEN)
+    common = dict(device="cpu", experts=1, hidden=HIDDEN, inter=ROWS, w13_window_bits=BITS, w2_window_bits=BITS)
     if family == "W4A4":
-        owner = rdna_a4_dispatch.PreparedRdnaA4DenseModule(["role"], [_stack(family, planes)], input_global=1.,
-                                                           **common)
-        monkeypatch.setattr(rdna_quant, "e2m1_group16_ue4m3_static", lambda x, _: (
-            x.new_zeros((x.shape[0], 8 * len(RATES)), dtype=torch.uint8),
-            x.new_zeros((x.shape[0], len(RATES)), dtype=torch.uint8)))
-        module = rdna_regdirect_a4
-    else:
-        owner = rdna_window_dispatch.PreparedRdnaWindowDenseModule(
-            ["role"], [_stack(family, planes)], family="value" if family == "W4A16" else "e4m3", **common)
-        module = rdna_regdirect_bf16 if family == "W4A16" else rdna_regdirect
-        if family == "W4A8":
-            x, a_scale = x.to(torch.float8_e4m3fn), torch.ones(1)
-    planes[KPERM].data[0, 1] = 0  # the owner holds copies, not the caller's tensors
-    monkeypatch.setattr(module, "_extension", lambda _: SimpleNamespace(run=lambda *args: None))
-    _no_host_reads(monkeypatch)
-    owner.apply(x, a_scale)
+        return rdna_a4_dispatch.ResidentRdnaA4MoE(w13, w2, gs13=1., gs2=1., **common)
+    return rdna_window_dispatch.ResidentRdnaWindowMoE(w13, w2, family="value" if family == "W4A16" else "e4m3",
+                                                      **common)
+
+
+def _routed(owner, w13_planes, w2_planes):
+    """The owner's published routed op with zero tokens: it checks both plane sets and launches nothing."""
+    from math import inf
+
+    return owner._op(torch.empty(0, HIDDEN, dtype=torch.bfloat16), torch.empty(0, 2, dtype=torch.int32),
+                     torch.empty(0, 2), None, w13_planes, w2_planes, ROWS, HIDDEN, BITS, BITS,
+                     *owner._input_globals, False, inf)
+
+
+def _plane_list(family, stack):
+    return list(stack.planes()) if family == "W4A4" else [*stack.wire.planes(), stack.tables, stack.scales]
 
 
 @pytest.mark.parametrize("family", FAMILIES)
 def test_moe_owner_checks_its_copies_at_construction(family, monkeypatch):
-    from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch
-
-    hidden = 16 * len(RATES)
-    w13 = _stack(family, _planes(family, projections=2))
-    w2 = _stack(family, _planes(family, rows=hidden, rates=(1, 1, 2, 2)), rows=hidden)
-    common = dict(device="cpu", experts=1, hidden=hidden, inter=ROWS, w13_window_bits=BITS, w2_window_bits=BITS)
-    if family == "W4A4":
-        owner = rdna_a4_dispatch.ResidentRdnaA4MoE(w13, w2, gs13=1., gs2=1., **common)
-    else:
-        owner = rdna_window_dispatch.ResidentRdnaWindowMoE(
-            w13, w2, family="value" if family == "W4A16" else "e4m3", **common)
+    owner = _moe_owner(family)
     _no_host_reads(monkeypatch)
-    _validate(family, owner.w13)
-    _validate(family, owner.w2)
+    assert _routed(owner, *owner._planes()).shape == (0, HIDDEN)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_dense_owner_tensors_are_not_checked_planes(family):
+    """named_tensors() declares the owner's storage; passing it to the published op is a caller's call."""
+    owner = _dense_owner(family, _planes(family))
+    with pytest.raises(GrammarError):
+        _dense_call(family, [tensor for _, tensor in owner.named_tensors()],
+                    torch.empty(0, 16 * len(RATES), dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("family", FAMILIES)
+def test_moe_w13_and_w2_hand_out_copies(family, monkeypatch):
+    owner = _moe_owner(family)
+    w13, w2 = owner.w13, owner.w2
+    (w13 if family == "W4A4" else w13.wire).kperm.data[0, 1] = 0  # a write through the public reference
+    with pytest.raises(GrammarError, match="kperm"):
+        _routed(owner, _plane_list(family, w13), _plane_list(family, w2))
+    _no_host_reads(monkeypatch)
+    assert _routed(owner, *owner._planes()).shape == (0, HIDDEN)
+    assert torch.equal(list(owner._planes())[0][KPERM], torch.arange(len(RATES), dtype=torch.int32)[None])
 
 
 OPS = ("W4A16", "W4A8", "W4A8 two-term", "W4A4")
 
 
-@pytest.mark.parametrize("op", OPS)
-def test_zero_token_dense_ops_check_the_planes(op):
+def _dense_call(op, planes, x, roles=1):
+    """The published dense op for ``op`` with one-role planes repeated for ``roles`` roles."""
     from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch as w
 
+    lists = [[plane] * roles for plane in planes]
+    rows, bits = [ROWS] * roles, [BITS] * roles
+    if op == "W4A16":
+        return w._rdna_dense_bf16(x, *lists, rows, bits)
+    if op == "W4A8":
+        return w._rdna_dense_e4m3(x, None, *lists, rows, bits)
+    if op == "W4A8 two-term":
+        return w._rdna_dense_e4m3_t2(x, *lists, rows, bits)
+    return rdna_a4_dispatch._rdna_dense_e2m1(x, *lists, rows, bits, 1.)
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_zero_token_dense_ops_check_the_planes(op):
     planes = _planes(op.split()[0])
-    lists = [[plane] for plane in planes]
     x = torch.empty(0, 16 * len(RATES), dtype=torch.bfloat16)
-    call = {
-        "W4A16": lambda: w._rdna_dense_bf16(x, *lists, [ROWS], [BITS]),
-        "W4A8": lambda: w._rdna_dense_e4m3(x, None, *lists, [ROWS], [BITS]),
-        "W4A8 two-term": lambda: w._rdna_dense_e4m3_t2(x, *lists, [ROWS], [BITS]),
-        "W4A4": lambda: rdna_a4_dispatch._rdna_dense_e2m1(x, *lists, [ROWS], [BITS], 1.),
-    }[op]
-    assert call().shape == (0, ROWS)
+    assert _dense_call(op, planes, x).shape == (0, ROWS)
     planes[KPERM].data[0, 1] = 0
     with pytest.raises(GrammarError, match="kperm"):
-        call()
+        _dense_call(op, planes, x)
 
 
 @pytest.mark.parametrize("side", ["w13", "w2"])

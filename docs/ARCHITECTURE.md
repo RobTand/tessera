@@ -1135,7 +1135,9 @@ The kernels use `kperm`, `rate_offsets` and `expert_offsets` as raw offsets. Bef
 The host reads caller planes on every call, because a write through `tensor.data` leaves the version counter unchanged.
 `PreparedRdnaWindowDenseModule`, `ResidentRdnaWindowMoE`, `PreparedRdnaA4DenseModule` and `ResidentRdnaA4MoE` copy their index planes at construction and check the copies once with `own=True` ([issue 2593](https://github.com/RobTand/tessera/issues/2593)).
 The check then trusts those tensors at that geometry, so an owner's forwards and HIP graph captures read nothing on the host.
-A write into an owner's copies is outside this contract: only a host read on every forward could see it.
+An owner hands out none of its checked copies, so a caller cannot pass them to an op in place of its own planes or change them.
+`named_tensors()` declares each index plane as an empty view of its storage, which storage accounting charges in full, and the MoE owners' `w13` and `w2` return stacks with copies of the index planes.
+The storage handle of a declared view still reaches the checked values; only a device-side check in the dense and routed kernels, like `gather_validate_slot` for gather, would close that path ([issue 2623](https://github.com/RobTand/tessera/issues/2623)).
 
 The kernel uses the Wave32 primitives and JIT loader in §5.3.2.
 On `gfx1201`, each lane loads eight E4M3FN activation bytes. WMMA takes FP8 operands.

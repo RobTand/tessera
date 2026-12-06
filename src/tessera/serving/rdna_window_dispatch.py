@@ -18,7 +18,7 @@ from ..rdna_regdirect_launch import (
 )
 from . import rdna_target as _target
 from .residency import resident_storage_bytes
-from .rdna_routing import ResidentRdnaMoE, modular_dtypes, routed_fake, run_routed
+from .rdna_routing import ResidentRdnaMoE, declare_plane, modular_dtypes, routed_fake, run_routed
 
 __all__ = [
     "PreparedRdnaWindowDenseModule",
@@ -341,8 +341,8 @@ _rdna_routed_e4m3 = _window_routed_op(RDNA_ROUTED_FP8_PAIR[0], rdna_regdirect, p
 _rdna_routed_e4m3_t2 = _window_routed_op(RDNA_ROUTED_FP8_T2_PAIR[0], rdna_regdirect, partial(_project_e4m3, two_term=True), modular_dtypes("e4m3", True))
 
 
-def _own(stack, family):
-    """Copy the index planes into tensors only this owner holds, and check the copies once."""
+def _copy_indices(stack):
+    """The stack with copies of its index planes: changing the copies cannot change the original."""
     from dataclasses import replace
     from ..rdna_fragment_wire import RDNAFragmentWire
 
@@ -350,11 +350,16 @@ def _own(stack, family):
     if not isinstance(w, RDNAFragmentWire):
         return stack
     with torch.inference_mode(False), torch.no_grad():
-        owned = replace(stack, wire=replace(w, kperm=w.kperm.clone(), rate_offsets=w.rate_offsets.clone(),
-                                            expert_offsets=w.expert_offsets.clone()))
-    if family == "value":
+        return replace(stack, wire=replace(w, kperm=w.kperm.clone(), rate_offsets=w.rate_offsets.clone(),
+                                           expert_offsets=w.expert_offsets.clone()))
+
+
+def _own(stack, family):
+    """Copy the index planes into tensors only this owner holds, and check the copies once."""
+    owned = _copy_indices(stack)
+    if owned is not stack and family == "value":
         rdna_regdirect_bf16._weight_shape(owned, own=True)
-    else:
+    elif owned is not stack:
         rdna_regdirect._weights(owned.wire, owned.tables, own=True)
     return owned
 
@@ -475,13 +480,14 @@ class PreparedRdnaWindowDenseModule:
     def named_tensors(self):
         for index, stack in enumerate(self.__stacks):
             for name, tensor in stack.named_tensors():
-                yield f"roles.{index}.{name}", tensor
+                yield f"roles.{index}.{name}", declare_plane(name, tensor)
 
     def packed_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())
 
     def fingerprints(self):
-        return tuple((t.data_ptr(), t._version, tuple(t.shape), t.dtype) for _, t in self.named_tensors())
+        return tuple((t.data_ptr(), t._version, tuple(t.shape), t.dtype)
+                     for stack in self.__stacks for _, t in stack.named_tensors())
 
 
 def prepare_rdna_window_dense(
@@ -544,8 +550,8 @@ class ResidentRdnaWindowMoE(ResidentRdnaMoE):
         w2_window_bits: int,
         two_term: bool = False,
     ):
-        self.w13 = _own(w13, family)
-        self.w2 = _own(w2, family)
+        self._w13 = _own(w13, family)
+        self._w2 = _own(w2, family)
         self.family = str(family)
         self.device = torch.device(device)
         self.experts = int(experts)
@@ -557,16 +563,26 @@ class ResidentRdnaWindowMoE(ResidentRdnaMoE):
         self.launch_pair = _target.rdna_launch_pair(family, structure="routed_moe", two_term=two_term)
         self.PROFILER_LABEL = self.launch_pair[0]
 
+    @property
+    def w13(self):
+        """The gate/up stack with copies of its index planes."""
+        return _copy_indices(self._w13)
+
+    @property
+    def w2(self):
+        """The down stack with copies of its index planes."""
+        return _copy_indices(self._w2)
+
     def named_tensors(self):
-        for prefix, stack in (("w13", self.w13), ("w2", self.w2)):
+        for prefix, stack in (("w13", self._w13), ("w2", self._w2)):
             for name, tensor in stack.named_tensors():
-                yield f"{prefix}.{name}", tensor
+                yield f"{prefix}.{name}", declare_plane(name, tensor)
 
     def resident_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())
 
     def _planes(self):
-        return ([*stack.wire.planes(), stack.tables, stack.scales] for stack in (self.w13, self.w2))
+        return ([*stack.wire.planes(), stack.tables, stack.scales] for stack in (self._w13, self._w2))
 
 
 def prepare_rdna_window_moe_from_units(

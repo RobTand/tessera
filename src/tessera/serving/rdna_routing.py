@@ -129,6 +129,20 @@ class RdnaRoutingMethod:
         return options
 
 
+INDEX_PLANES = ("kperm", "rate_offsets", "expert_offsets")
+
+
+def declare_plane(name, tensor):
+    """The tensor an owner's named_tensors() declares for the plane ``name``.
+
+    An index plane is declared as an empty view of its storage. Storage accounting charges the same
+    allocation, but the view carries none of the checked values, so it cannot be passed to an op in
+    their place or changed through. Its storage handle still reaches them: only a device-side check
+    in the kernels would close that path.
+    """
+    return tensor.view(-1)[:0] if name in INDEX_PLANES else tensor
+
+
 def modular_dtypes(family: str, two_term: bool = False):
     if family == "value":
         return (torch.bfloat16,)

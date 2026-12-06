@@ -1716,9 +1716,9 @@ def test_rdna_dense_module_gathers_from_the_planes_apply_reads(monkeypatch, fami
                    (rdna_window_dispatch, {"value": "_rdna_gather_bf16", "e4m3": "_rdna_gather_e4m3"}[family]))
     seen = []
     monkeypatch.setattr(owner, name, lambda ids, *planes: seen.extend(
-        t.data_ptr() for t in planes if isinstance(t, torch.Tensor)))
+        t.untyped_storage().data_ptr() for t in planes if isinstance(t, torch.Tensor)))
     module.gather(ids)
-    assert seen == [t.data_ptr() for _, t in module.named_tensors()]
+    assert seen == [t.untyped_storage().data_ptr() for _, t in module.named_tensors()]
     with pytest.raises(ValueError, match="one-role module"):
         _gather_module(family, [stack, stack], 130).gather(ids)
 
@@ -1772,32 +1772,11 @@ def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
     with pytest.raises(ValueError, match="expert_offsets"):
         fn(valid_ids, *alias_planes, 130, 12)
 
-    # Owners built and gathered under torch.inference_mode() must work and stay torch.save-pickleable,
-    # and single-role A4 owners must pre-validate their final owned index planes so reconstructing
-    # A4Fragment for the first apply() performs zero .tolist() host syncs while remaining pickleable.
+    # Owners built and gathered under torch.inference_mode() must work and stay torch.save-pickleable.
     with torch.inference_mode():
         inf_stack, inf_want, _ = _gather_case(family)
         inf_owner = _gather_module(family, [inf_stack], 130)
         assert _same_bits(inf_owner.gather(valid_ids), inf_want[valid_ids])
-    if family == "e2m1":
-        from tessera import rdna_regdirect_a4 as a4
-        from tessera.rdna_fragment_wire_a4 import A4Fragment
-
-        owned_planes = [t for _, t in inf_owner.named_tensors()]
-        rebuilt = A4Fragment(*owned_planes, inf_owner.rows, 12)
-        orig_tolist = torch.Tensor.tolist
-        tolist_calls = []
-
-        def _counting_tolist(self):
-            tolist_calls.append(tuple(self.shape))
-            return orig_tolist(self)
-
-        torch.Tensor.tolist = _counting_tolist
-        try:
-            assert a4._wire(rebuilt) == (1, 1, 8)
-        finally:
-            torch.Tensor.tolist = orig_tolist
-        assert tolist_calls == [], f"rebuilt A4Fragment triggered host .tolist() syncs: {tolist_calls}"
     buf = io.BytesIO()
     torch.save(inf_owner, buf)
     buf.seek(0)

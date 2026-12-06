@@ -14,7 +14,7 @@ from ..rdna_regdirect_launch import (
 )
 from . import rdna_target as _target
 from .residency import resident_storage_bytes
-from .rdna_routing import ResidentRdnaMoE, modular_dtypes, routed_fake, run_routed
+from .rdna_routing import ResidentRdnaMoE, declare_plane, modular_dtypes, routed_fake, run_routed
 
 __all__ = [
     "PreparedRdnaA4DenseModule",
@@ -172,17 +172,23 @@ def _project_e2m1(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
     return rdna_regdirect_a4.routed_down_sum(w2, hc, hsc, rt, input_global=float(gs2), shared=shared)
 
 
-def _own(frag):
-    """Copy the index planes into tensors only this owner holds, and check the copies once."""
+def _copy_indices(frag):
+    """The fragment with copies of its index planes: changing the copies cannot change the original."""
     from dataclasses import replace
     from ..rdna_fragment_wire_a4 import A4Fragment
 
     if not isinstance(frag, A4Fragment):
         return frag
     with torch.inference_mode(False), torch.no_grad():
-        owned = replace(frag, kperm=frag.kperm.clone(), rate_offsets=frag.rate_offsets.clone(),
-                        expert_offsets=frag.expert_offsets.clone())
-    rdna_regdirect_a4._wire(owned, own=True)
+        return replace(frag, kperm=frag.kperm.clone(), rate_offsets=frag.rate_offsets.clone(),
+                       expert_offsets=frag.expert_offsets.clone())
+
+
+def _own(frag):
+    """Copy the index planes into tensors only this owner holds, and check the copies once."""
+    owned = _copy_indices(frag)
+    if owned is not frag:
+        rdna_regdirect_a4._wire(owned, own=True)
     return owned
 
 
@@ -280,13 +286,14 @@ class PreparedRdnaA4DenseModule:
     def named_tensors(self):
         for index, stack in enumerate(self.__stacks):
             for name, tensor in zip(_A4_PLANE_NAMES, stack.planes()):
-                yield f"roles.{index}.{name}", tensor
+                yield f"roles.{index}.{name}", declare_plane(name, tensor)
 
     def packed_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())
 
     def fingerprints(self):
-        return tuple((t.data_ptr(), t._version, tuple(t.shape), t.dtype) for _, t in self.named_tensors())
+        return tuple((t.data_ptr(), t._version, tuple(t.shape), t.dtype)
+                     for stack in self.__stacks for t in stack.planes())
 
 
 def prepare_rdna_a4_dense(
@@ -344,8 +351,8 @@ class ResidentRdnaA4MoE(ResidentRdnaMoE):
         gs13: float,
         gs2: float,
     ):
-        self.w13 = _own(w13)
-        self.w2 = _own(w2)
+        self._w13 = _own(w13)
+        self._w2 = _own(w2)
         self.family = "e2m1"
         self.device = torch.device(device)
         self.experts = int(experts)
@@ -359,10 +366,20 @@ class ResidentRdnaA4MoE(ResidentRdnaMoE):
         self.launch_pair = _target.rdna_launch_pair("e2m1", structure="routed_moe")
         self.PROFILER_LABEL = self.launch_pair[0]
 
+    @property
+    def w13(self):
+        """The gate/up fragment with copies of its index planes."""
+        return _copy_indices(self._w13)
+
+    @property
+    def w2(self):
+        """The down fragment with copies of its index planes."""
+        return _copy_indices(self._w2)
+
     def named_tensors(self):
-        for prefix, frag in (("w13", self.w13), ("w2", self.w2)):
+        for prefix, frag in (("w13", self._w13), ("w2", self._w2)):
             for name, tensor in zip(_A4_PLANE_NAMES, frag.planes()):
-                yield f"{prefix}.{name}", tensor
+                yield f"{prefix}.{name}", declare_plane(name, tensor)
 
     def resident_bytes(self) -> int:
         return resident_storage_bytes(self.named_tensors())
@@ -372,7 +389,7 @@ class ResidentRdnaA4MoE(ResidentRdnaMoE):
         return (self.gs13, self.gs2)
 
     def _planes(self):
-        return list(self.w13.planes()), list(self.w2.planes())
+        return list(self._w13.planes()), list(self._w2.planes())
 
 
 def prepare_rdna_a4_moe_from_units(
