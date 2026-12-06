@@ -143,6 +143,13 @@ def declare_plane(name, tensor):
     return tensor.view(-1)[:0] if name in INDEX_PLANES else tensor
 
 
+def check_dense_roles(op, role_rows, *per_role):
+    """Refuse per-role lists whose lengths differ from role_rows; zip would drop roles silently."""
+    if not role_rows or any(len(values) != len(role_rows) for values in per_role):
+        raise ValueError(f"{op} needs every per-role list to hold one entry for each of its {len(role_rows)} roles, "
+                         f"got lengths {[len(values) for values in per_role]}")
+
+
 def modular_dtypes(family: str, two_term: bool = False):
     if family == "value":
         return (torch.bfloat16,)
@@ -165,8 +172,11 @@ def _check_modular_inputs(x, expert_ids, routing_weights, hidden, device, input_
         raise input_weight_error("apply_router_weight_on_input requires top_k == 1")
 
 
-def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
-                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes):
+def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, w2_planes, hidden, input_weight,
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes, planes):
+    if len(w13_planes) != planes or len(w2_planes) != planes:
+        raise ValueError(f"RDNA routed MoE needs {planes} planes in w13_planes and in w2_planes, "
+                         f"got {len(w13_planes)} and {len(w2_planes)}")
     if router_logits is None:
         if expert_ids is None or routing_weights is None:
             raise ValueError("expert_ids and routing_weights are required without router_logits")
@@ -187,9 +197,9 @@ def _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_pla
 def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                inter, hidden, w13_window_bits, w2_window_bits, input_globals, input_weight, swiglu_limit,
                router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
-               dtypes=(torch.bfloat16,)):
-    _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
-                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes)
+               dtypes=(torch.bfloat16,), planes=7):
+    _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, w2_planes, hidden, input_weight,
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes, planes)
     if x.shape[0] == 0:
         rt = None  # project checks the planes and launches nothing
     elif router_logits is None:
@@ -209,9 +219,9 @@ def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_pla
 def routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
                 w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits=None,
                 top_k=0, scoring_func="sigmoid", renormalize=True, routed_scaling_factor=1.0, bias=None,
-                expert_inverse=None, *, dtypes=(torch.bfloat16,)):
-    _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
-                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes)
+                expert_inverse=None, *, dtypes=(torch.bfloat16,), planes=7):
+    _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, w2_planes, hidden, input_weight,
+                          top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes, planes)
     return x.new_empty((x.shape[0], hidden), dtype=torch.bfloat16)
 
 

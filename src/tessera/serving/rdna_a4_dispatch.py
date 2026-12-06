@@ -14,7 +14,9 @@ from ..rdna_regdirect_launch import (
 )
 from . import rdna_target as _target
 from .residency import resident_storage_bytes
-from .rdna_routing import ResidentRdnaMoE, declare_plane, modular_dtypes, routed_fake, run_routed
+from .rdna_routing import (
+    ResidentRdnaMoE, check_dense_roles, declare_plane, modular_dtypes, routed_fake, run_routed,
+)
 
 __all__ = [
     "PreparedRdnaA4DenseModule",
@@ -60,6 +62,8 @@ def _rdna_dense_e2m1(
     from .. import rdna_quant
     from ..rdna_fragment_wire_a4 import A4Fragment
 
+    check_dense_roles("RDNA W4A4 dense", role_rows, words, seeds, kperm, rate_offsets, expert_offsets, tables,
+                      scale_plane, scale_lut, weight_global, window_bits)
     total = int(sum(role_rows))
     cols = 16 * int(seeds[0].shape[3])
     if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != words[0].device:
@@ -69,7 +73,7 @@ def _rdna_dense_e2m1(
         )
     frags = [A4Fragment(*planes, int(rows), int(bits)) for *planes, rows, bits in zip(
         words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut, weight_global,
-        role_rows, window_bits)]
+        role_rows, window_bits, strict=True)]
     if int(x.shape[0]) == 0:  # nothing launches, but malformed planes still fail closed
         for frag in frags:
             rdna_regdirect_a4._wire(frag)
@@ -84,6 +88,8 @@ def _rdna_dense_e2m1_fake(
     x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut, weight_global,
     role_rows, window_bits, input_global,
 ):
+    check_dense_roles("RDNA W4A4 dense", role_rows, words, seeds, kperm, rate_offsets, expert_offsets, tables,
+                      scale_plane, scale_lut, weight_global, window_bits)
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 
@@ -139,7 +145,7 @@ def _rdna_routed_e2m1(
     return run_routed(rdna_regdirect_a4, _project_e2m1, x, expert_ids, routing_weights, shared, w13_planes, w2_planes,
                       inter, hidden, w13_window_bits, w2_window_bits, (gs13, gs2), input_weight, swiglu_limit,
                       router_logits, top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
-                      modular_dtypes("e2m1"))
+                      modular_dtypes("e2m1"), planes=len(_A4_PLANE_NAMES))
 
 
 @_rdna_routed_e2m1.register_fake
@@ -150,7 +156,7 @@ def _rdna_routed_e2m1_fake(x, expert_ids, routing_weights, shared, w13_planes, w
     return routed_fake(x, expert_ids, routing_weights, shared, w13_planes, w2_planes, inter, hidden,
                        w13_window_bits, w2_window_bits, input_weight, swiglu_limit, router_logits,
                        top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse,
-                       dtypes=modular_dtypes("e2m1"))
+                       dtypes=modular_dtypes("e2m1"), planes=len(_A4_PLANE_NAMES))
 
 
 def _project_e2m1(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,

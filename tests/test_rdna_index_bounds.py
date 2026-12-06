@@ -99,15 +99,26 @@ def _dense_owner(family, planes):
         ["role"], [_stack(family, planes)], family="value" if family == "W4A16" else "e4m3", **common)
 
 
-def _apply(family, owner, monkeypatch, m=1):
-    """owner.apply() on m rows, with the kernels and the W4A4 quantizer replaced by stand-ins."""
+def _stand_in_kernels(monkeypatch):
+    """Shape-only stand-ins for the native kernels and activation quantizers, so a CPU run can forward."""
     from tessera import rdna_quant, rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
 
-    module = {"W4A16": rdna_regdirect_bf16, "W4A8": rdna_regdirect, "W4A4": rdna_regdirect_a4}[family]
-    monkeypatch.setattr(module, "_extension", lambda _: SimpleNamespace(run=lambda *args: None))
+    for module in (rdna_regdirect_bf16, rdna_regdirect, rdna_regdirect_a4):
+        monkeypatch.setattr(module, "_extension", lambda _: SimpleNamespace(run=lambda *args: None))
+
+    def e4m3(x):
+        return x.to(torch.float8_e4m3fn), torch.ones(x.shape[0])
+
+    monkeypatch.setattr(rdna_quant, "fp8_per_token_dynamic", e4m3)
+    monkeypatch.setattr(rdna_quant, "e4m3_per_row_unfloored_t2", lambda x: (*e4m3(x), *e4m3(x)))
     monkeypatch.setattr(rdna_quant, "e2m1_group16_ue4m3_static", lambda x, _: (
-        x.new_zeros((x.shape[0], 8 * len(RATES)), dtype=torch.uint8),
-        x.new_zeros((x.shape[0], len(RATES)), dtype=torch.uint8)))
+        x.new_zeros((x.shape[0], x.shape[1] // 2), dtype=torch.uint8),
+        x.new_zeros((x.shape[0], x.shape[1] // 16), dtype=torch.uint8)))
+
+
+def _apply(family, owner, monkeypatch, m=1):
+    """owner.apply() on m rows, with the kernels and quantizers replaced by stand-ins."""
+    _stand_in_kernels(monkeypatch)
     x = torch.zeros(m, 16 * len(RATES), dtype=torch.bfloat16)
     if family == "W4A8":
         return owner.apply(x.to(torch.float8_e4m3fn), torch.ones(m))
@@ -193,11 +204,12 @@ def test_moe_w13_and_w2_hand_out_copies(family, monkeypatch):
 OPS = ("W4A16", "W4A8", "W4A8 two-term", "W4A4")
 
 
-def _dense_call(op, planes, x, roles=1):
+def _dense_call(op, planes, x, roles=1, kperm_roles=None):
     """The published dense op for ``op`` with one-role planes repeated for ``roles`` roles."""
     from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch as w
 
     lists = [[plane] * roles for plane in planes]
+    lists[KPERM] = [planes[KPERM]] * (roles if kperm_roles is None else kperm_roles)
     rows, bits = [ROWS] * roles, [BITS] * roles
     if op == "W4A16":
         return w._rdna_dense_bf16(x, *lists, rows, bits)
@@ -235,3 +247,34 @@ def test_zero_token_routed_ops_check_the_planes(op, side):
     planes[side][KPERM].data[0, 1] = 0
     with pytest.raises(GrammarError, match="kperm"):
         fn(*args)
+
+
+@pytest.mark.parametrize("mode", ["zero tokens", "one token", "fake"])
+@pytest.mark.parametrize("op", OPS)
+def test_dense_ops_refuse_per_role_lists_of_other_lengths(op, mode, monkeypatch):
+    """Two 64-row roles but one kperm: zip() dropped the second role and its columns."""
+    from contextlib import nullcontext
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    _stand_in_kernels(monkeypatch)
+    with FakeTensorMode() if mode == "fake" else nullcontext():
+        planes = _planes(op.split()[0])
+        x = torch.zeros(0 if mode == "zero tokens" else 1, 16 * len(RATES), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="per-role list"):
+            _dense_call(op, planes, x, roles=2, kperm_roles=1)
+
+
+@pytest.mark.parametrize("extra", [-1, 1])
+@pytest.mark.parametrize("op", OPS)
+def test_routed_ops_refuse_plane_lists_of_other_lengths(op, extra):
+    from math import inf
+    from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch as w
+
+    family = op.split()[0]
+    w13, w2 = _planes(family, projections=2), _planes(family, rows=HIDDEN, rates=(1, 1, 2, 2))
+    w13 = w13[:extra] if extra < 0 else w13 + w13[:extra]
+    fn = {"W4A16": w._rdna_routed_bf16, "W4A8": w._rdna_routed_e4m3, "W4A8 two-term": w._rdna_routed_e4m3_t2,
+          "W4A4": rdna_a4_dispatch._rdna_routed_e2m1}[op]
+    with pytest.raises(ValueError, match="planes in w13_planes"):
+        fn(torch.empty(0, HIDDEN, dtype=torch.bfloat16), torch.empty(0, 2, dtype=torch.int32), torch.empty(0, 2),
+           None, w13, w2, ROWS, HIDDEN, BITS, BITS, *((1., 1.) if family == "W4A4" else ()), False, inf)
