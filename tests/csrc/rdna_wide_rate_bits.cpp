@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace bf16 = tessera::rdna::regdirect_bf16;
@@ -15,7 +16,9 @@ void print_codes(const std::vector<uint32_t>& words) {
     for (int lane = 0; lane < 32; ++lane)
         for (int wave = 0; wave < 4; ++wave) {
             auto bits = bf16::wide_wire_bits<R>(words.data() + (wave * (8 * R) / 32) * 32 + lane, wave);
-            for (int j = 0; j < 8; ++j) std::printf("%u ", bf16::wide_field<R>(bits, j));
+            bf16::for_each_field([&](auto tag) {
+                std::printf("%u ", bf16::wide_field<R, decltype(tag)::value>(bits));
+            }, std::make_integer_sequence<int, 8>{});
         }
     std::printf("\n");
 }

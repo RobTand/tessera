@@ -1126,8 +1126,11 @@ expert's columns then sort stably by rate, `kperm` is `int32 [E, 16*G]`, the ori
 column, and every rate must cover a whole number of 16-column slots (a rate count that is not a multiple
 of 16 is refused by name at write, at load and in the price). E2M1x2 scales belong to the original groups,
 so W4A4 keeps group-aligned schedules. The kernels select a `ColPerm` instantiation from `kperm.numel()`:
-each lane reads the eight (gfx1151 E4M3: sixteen) original activation columns of its slot one element at a
-time, and DUMP scatters to them. The group-permuted instantiations keep their source. The vocabulary gather
+each lane reads the eight original activation columns of its half-wave one element at a time, and DUMP
+scatters to them. On gfx1151 an E4M3 activation operand holds all sixteen columns, so the partner lane
+(`lane ^ 16`, the same row) supplies the other eight by `__shfl_xor`, as `weight_operand` does: a lane keeps
+eight column indices, which keeps the `MT = 4` kernels below the VGPR limit. The group-permuted
+instantiations keep their source. The vocabulary gather
 writes whole original groups and refuses a column-permuted stack by name; the tied-vocabulary export
 refuses such a schedule on RDNA at write.
 Each projection stores 32R dwords per 64×16 tile. Lane `u + 16h` stores row `16b + u` and column `8h + j` in field `8b + j`.
@@ -1404,10 +1407,12 @@ The dense one-projection launch, its DUMP and the vocabulary gather also read ra
 (`rdna_layout.RDNA_DENSE_BF16_RATE_MAX`, q256 2304..3584): the LDS holds only the `2**L` table, so a
 wider code costs registers and no LDS. `repack_bf16_unit` packs at that bound and records the highest slot
 rate in `BF16Stack.rate_max`; `repack_bf16_stack` (routed and gate/up) keeps `1..8`. The binding takes
-`rate_max` and selects a `Wide` instantiation above 8, which reads a lane's `8R` bits of one wave from at
-most four dwords (`wide_wire_bits`, `wide_field` in `rdna_regdirect_bf16.cuh`, checked on the host by
-`tests/csrc/rdna_wide_rate_bits.cpp`) and needs at most the previous row's code (`2R > 14 >= L`). The
-rate-1..8 instantiations keep `wire_bits` and `decode8`. The routed launch refuses `rate_max > 8` by name.
+`rate_max` and selects a `Wide` instantiation above 8. It reads a lane's `8R` bits of one wave from at most
+four dwords into four named words (`wide_wire_bits`, funnel shifts), and takes code `J` at a constant word
+and shift (`wide_field<R, J>`, expanded by `for_each_field`), so the value stays in registers: no private
+memory and no static LDS. `tests/csrc/rdna_wide_rate_bits.cpp` checks the reader on the host. A code needs
+at most the previous row's code (`2R > 14 >= L`). The rate-1..8 instantiations keep `wire_bits` and
+`decode8`. A rate the instantiation does not read traps (`__builtin_trap`) instead of skipping its slots. The routed launch refuses `rate_max > 8` by name.
 `runtime_contract.json` still publishes RDNA `column_rates` `1..8`; the contract that admits 9..14 and the
 fractional rungs on the RDNA cells is separate work.
 Packing and pricing default to E × P physical tables. `physical_table_counts` finds the

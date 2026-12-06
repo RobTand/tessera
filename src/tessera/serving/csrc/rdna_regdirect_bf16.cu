@@ -133,15 +133,15 @@ __device__ __forceinline__ Half decode8_wide(const WideBits& bits, Half history,
     unsigned u = lane & 15;
     Half values;
     unsigned mask = (1u << window) - 1, shift = ((u + 1) * R) & 31;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        unsigned state = wide_field<R>(bits, j);
+    for_each_field([&](auto tag) {
+        constexpr int j = decltype(tag)::value;
+        unsigned state = wide_field<R, j>(bits);
         if constexpr (R < 14) {
             unsigned prev = halfwave16_shfl_up(state, 1);
             if (u >= 1u) state |= prev << R;
         }
         values[j] = table[(state | (unsigned(history[j]) << shift)) & mask];
-    }
+    }, std::make_integer_sequence<int, 8>{});
     return values;
 }
 
@@ -345,14 +345,19 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                 }
             };
             #define RDNA_RATE(R) case R: run(std::integral_constant<int, R>{}); break
+            // A rate this instantiation does not read stops the launch rather than skipping its slots.
             switch (r) {
                 RDNA_RATE(1); RDNA_RATE(2); RDNA_RATE(3); RDNA_RATE(4);
                 RDNA_RATE(5); RDNA_RATE(6); RDNA_RATE(7); RDNA_RATE(8);
-            }
-            if constexpr (Wide) {
-                switch (r) {
-                    RDNA_RATE(9); RDNA_RATE(10); RDNA_RATE(11); RDNA_RATE(12); RDNA_RATE(13); RDNA_RATE(14);
-                }
+                default:
+                    if constexpr (Wide) {
+                        switch (r) {
+                            RDNA_RATE(9); RDNA_RATE(10); RDNA_RATE(11); RDNA_RATE(12); RDNA_RATE(13); RDNA_RATE(14);
+                            default: __builtin_trap();
+                        }
+                    } else {
+                        __builtin_trap();
+                    }
             }
             #undef RDNA_RATE
             s = stop;

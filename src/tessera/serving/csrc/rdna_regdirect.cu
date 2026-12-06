@@ -346,15 +346,28 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
         __builtin_memcpy(&a, __builtin_assume_aligned(x[m] + col, sizeof(a)), sizeof(a));
         return a;
     };
-    // A column-sorted slot reads each original column of its activation operand. The weight
-    // operand of a dump lane is eight columns; an activation operand is sizeof(Activation).
+    // A column-sorted slot reads the eight original columns of its lane's half-wave. On gfx1151 an
+    // activation operand holds all sixteen: the partner lane (lane ^ 16, the same row) supplies the
+    // other half, as weight_operand does, so each lane keeps eight column indices, not sixteen.
     // Generic, so a DUMP instantiation, which reads no activation, never instantiates it.
-    constexpr int slot_columns = Dump ? 8 : int(sizeof(Activation));
     auto gather_activation = [&](int m, const auto& cols) {
-        Vec<uint8_t, int(sizeof(Activation))> bytes;
+        Vec<uint8_t, 8> own;
         #pragma unroll
-        for (int i = 0; i < int(sizeof(Activation)); ++i) bytes[i] = x[m][cols[i]];
-        return __builtin_bit_cast(Activation, bytes);
+        for (int i = 0; i < 8; ++i) own[i] = x[m][cols[i]];
+#if defined(TESSERA_RDNA_GFX11)
+        auto mine = __builtin_bit_cast(Vec<uint32_t, 2>, own);
+        Vec<uint32_t, 4> words;
+        const bool hi = lane >= 16;
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            uint32_t peer = __shfl_xor(mine[i], 16, 32);
+            words[i] = hi ? peer : mine[i];
+            words[i + 2] = hi ? mine[i] : peer;
+        }
+        return __builtin_bit_cast(Activation, words);
+#else
+        return __builtin_bit_cast(Activation, own);
+#endif
     };
     const int* prefix = p.rate_offsets + int64_t(e) * (p.groups + 1);
     const int64_t stride = int64_t(prefix[p.groups]) * 32;
@@ -379,7 +392,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
             auto run = [&](auto tag) {
                 constexpr int R = decltype(tag)::value;
                 const uint32_t* first = plane + (int64_t(prefix[s]) + wave * (8 * R) / 32) * 32 + lane;
-                using Col = std::conditional_t<ColPerm, Vec<int32_t, slot_columns>, int64_t>;
+                using Col = std::conditional_t<ColPerm, Vec<int32_t, 8>, int64_t>;
                 struct Group {
                     uint64_t bits[P];
                     Activation a[prefetched];
@@ -394,8 +407,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                     Group g{};
                     if constexpr (ColPerm)
                         __builtin_memcpy(&g.col, __builtin_assume_aligned(
-                            p.kperm + (int64_t(e) * p.groups + step) * 16 + (slot_columns == 8 ? wmma_k_fp8(lane, 0) : 0),
-                            16), sizeof(g.col));
+                            p.kperm + (int64_t(e) * p.groups + step) * 16 + wmma_k_fp8(lane, 0), 16), sizeof(g.col));
                     else
                         g.col = int64_t(p.kperm[int64_t(e) * p.groups + step]) * 16;
                     #pragma unroll

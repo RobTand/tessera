@@ -2,6 +2,9 @@
 
 #include "rdna_regdirect_common.cuh"
 
+#include <type_traits>
+#include <utility>
+
 namespace tessera::rdna::regdirect_bf16 {
 
 using tessera::rdna::GatherArgs;
@@ -31,7 +34,8 @@ using tessera::rdna::valid_producer_grid;
 // Rates 9..14 (the dense launch only). A lane's 8 * R bits of one wave start at bit
 // (8 * R * wave) & 31 of its first dword and end within 128 bits, so four dwords hold them;
 // they are re-aligned so that code j starts at bit j * R. Rates 1..8 keep wire_bits.
-struct WideBits { uint32_t w[4]; };
+// Four named dwords, read only at constant positions, so the value stays in registers.
+struct WideBits { uint32_t w0, w1, w2, w3; };
 
 TESSERA_RDNA_HD constexpr bool wide_span_fits(int r) {
     for (int wave = 0; wave < 4; ++wave)
@@ -41,22 +45,49 @@ TESSERA_RDNA_HD constexpr bool wide_span_fits(int r) {
 static_assert(wide_span_fits(9) && wide_span_fits(10) && wide_span_fits(11) && wide_span_fits(12) &&
               wide_span_fits(13) && wide_span_fits(14));
 
-template<int R>
-TESSERA_RDNA_HD TESSERA_RDNA_INLINE WideBits wide_wire_bits(const uint32_t* words, int wave) {
-    static_assert(R > 8 && R <= 14, "the wide reader serves rates 9..14");
-    // Constant indices keep every dword in registers; a lane reads only the dwords its span touches.
-    const unsigned offset = unsigned(wave * (8 * R)) & 31u, end = offset + 8 * R;
-    const uint32_t w0 = words[0], w1 = end > 32u ? words[32] : 0u, w2 = end > 64u ? words[64] : 0u,
-                   w3 = end > 96u ? words[96] : 0u;
-    auto shifted = [offset](uint32_t hi, uint32_t lo) { return uint32_t(((uint64_t(hi) << 32) | lo) >> offset); };
-    return WideBits{{shifted(w1, w0), shifted(w2, w1), shifted(w3, w2), shifted(0u, w3)}};
+// The low 32 bits of (hi:lo) >> s, s in 0..31.
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE uint32_t funnel_right(uint32_t hi, uint32_t lo, unsigned s) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_alignbit(hi, lo, s);
+#else
+    return s ? (lo >> s) | (hi << (32u - s)) : lo;
+#endif
 }
 
 template<int R>
-TESSERA_RDNA_HD constexpr unsigned wide_field(const WideBits& bits, int j) {
-    const int bit = j * R, d = bit >> 5;
-    const uint64_t pair = (uint64_t(d < 3 ? bits.w[d + 1] : 0u) << 32) | bits.w[d];
-    return unsigned(pair >> (bit & 31)) & ((1u << R) - 1u);
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE WideBits wide_wire_bits(const uint32_t* words, int wave) {
+    static_assert(R > 8 && R <= 14, "the wide reader serves rates 9..14");
+    // A lane reads only the dwords its span touches.
+    const unsigned offset = unsigned(wave * (8 * R)) & 31u, end = offset + 8 * R;
+    const uint32_t w0 = words[0], w1 = end > 32u ? words[32] : 0u, w2 = end > 64u ? words[64] : 0u,
+                   w3 = end > 96u ? words[96] : 0u;
+    return WideBits{funnel_right(w1, w0, offset), funnel_right(w2, w1, offset), funnel_right(w3, w2, offset),
+                    funnel_right(0u, w3, offset)};
+}
+
+template<int D>
+TESSERA_RDNA_HD constexpr uint32_t wide_word(const WideBits& b) {
+    static_assert(D >= 0 && D < 4);
+    if constexpr (D == 0) return b.w0;
+    else if constexpr (D == 1) return b.w1;
+    else if constexpr (D == 2) return b.w2;
+    else return b.w3;
+}
+
+// Code J of rate R lies at bits [J * R, J * R + R): its dword and shift are constants.
+template<int R, int J>
+TESSERA_RDNA_HD constexpr unsigned wide_field(const WideBits& b) {
+    static_assert(J >= 0 && J < 8);
+    constexpr int bit = J * R, d = bit >> 5, s = bit & 31;
+    uint32_t field = wide_word<d>(b) >> s;
+    if constexpr (s + R > 32) field |= wide_word<d + 1>(b) << (32 - s);
+    return field & ((1u << R) - 1u);
+}
+
+// Call f(std::integral_constant<int, J>{}) for J = 0..N-1, each with a constant field index.
+template<class F, int... J>
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE void for_each_field(F&& f, std::integer_sequence<int, J...>) {
+    (f(std::integral_constant<int, J>{}), ...);
 }
 
 TESSERA_RDNA_HD constexpr int table_bytes(int window, int tables) {
