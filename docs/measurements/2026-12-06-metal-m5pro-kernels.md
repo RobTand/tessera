@@ -34,6 +34,9 @@ The device is the M5 Pro GPU through MLX. Torch reports no CUDA device, so the C
   - every widened BF16 rate ceiling 9–14 of the contract's run tables, on each dense path and gather (float16)
 
   Each family's other rate ceilings (1–8) differ only in how many switch cases are compiled, and they were not each built.
+- **Post-review rerun on final code** (commit `a730a5b37`, applying all Opus 5.5 review fixes: `P1_M_MIN = 64`, `MT_MAX` cap on non-KT routed decode, fail-closed `threadgroup_bytes` parser, derived rate/chunk constants, `mx.metal.is_available()` skip guard, expanded routed `bfloat16`/`float32`/NAX-`tm32`/non-KT parity, and `tools/metal_bench.py` live-bytes/stream fixes; timed JSON receipt remains bound to `e9cbcd463` above):
+  - `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer PYTHONPATH=src:tests python -m pytest tests/test_metal_kernels.py -v -s` from a `git archive` of `a730a5b37` on AC power gave **259 passed in 33.60 s** (`metal audit: 143 kernels, 0 with an error or warning`, `BENCH_SANITY_OK`).
+  - Population block: `tessera surface: NO CUDA -- torch 2.15.0 reports no CUDA device`, `0 test(s) skipped, 0 module(s) not collected`, `0 test(s) allocated on the device` (Apple M5 Pro Metal GPU via MLX; CUDA-gated surface not exercised).
 - **Rule 8 RED:** with the prototype's `canonical_e4m3` (E4M3 NaN codes saturated to ±448) put back into `_kernel_table`, 3 tests failed and 13 passed:
   - `tests/test_metal_kernels.py:114 AssertionError: assert (np.False_)`
   - `tests/test_metal_kernels.py:127 AssertionError: assert False` (float16 and float32 cases)
@@ -52,7 +55,7 @@ The device is the M5 Pro GPU through MLX. Torch reports no CUDA device, so the C
 - GPU power is the median `powermetrics gpu_power` sample at 200 ms over a loop of about 3 s. GB/J = GB/s / W.
 - **Spread:** the tables give medians.
   - Every dense M = 1, gather, P1 and MoE Tessera arm has its minimum within 5 % of its median. A few have one slow rep, which gives (max − min) / median up to 1.43 (`dense o_proj` E2M1).
-  - The prefill arms that the dispatch does not pick vary more. P2 at M ≥ 8 and the GEMV at M ≥ 64 have medians up to 41 % above their minimum (P2, BF16, M = 64).
+  - The prefill arms that the dispatch does not pick vary more. P2 at M ≥ 8 and the GEMV at M ≥ 64 have medians up to 70 % above their minimum (`median / min = 1.696`, `(median − min) / median = 41 %`, P2 BF16 M = 64).
 
 ## Dense, M = 1 (float16 x, float16 out)
 
@@ -107,7 +110,7 @@ At B = 1 the gather costs the same as a no-op kernel that binds the same arrays.
 
 Qwen4 shape: E 256, top 8, H 2048, I 512. LFM2.5 shape: E 32, top 4, H 2048, I 1792. Each call draws a new routing, and the layers alternate.
 
-Two defects of `tools/metal_bench.py` at the measured sha256 change how this table reads. The tool was not changed, so that the receipt still binds it.
+Two defects in `tools/metal_bench.py` at receipt commit `e9cbcd463` (sha256 `fdcbae4df…`) change how this table reads; both are fixed on this branch in commit `518bffb4d` without re-running the timed receipt (which remains bound to `e9cbcd463`).
 - **Live GB/s counts tile padding.** `live_bytes` takes each expert's prepared words (`words.nbytes / E`), padding rows of the last 512-code tile included, but the kernels skip those rows.
   So the live GB/s (and GB/J) are too high: ×1.67 for Qwen4 E2M1 (256 code rows of gate and up in a 512-row tile), ×1.09 for every LFM2.5 family (1792 rows in 2048), ×1.00 for Qwen4 BF16 and E4M3. For example, Qwen4 E2M1 T = 1 is about 93 GB/s, not 154.8.
 - **The stream control is truncated.** It reads `gate.words[:bytes // 4]`, so it covers at most one projection's words. In the rows where a call's bytes exceed that (Qwen4 T ≥ 64, LFM2.5 T ≥ 8), the stream µs covers fewer bytes than the call, and the receipt's `stream.GBps` is not valid.
@@ -166,23 +169,24 @@ Between sessions this Mac varied by 10–15 % here (LFM2.5 BF16: 168–171 µs i
    - A 256-entry product table removed the penalty but ran 74–81 µs with one rate (probably bank conflicts).
    - Two 16-entry threadgroup tables (the E2M1 values and the block scales, 16 banks, no conflict) give 68.5 / 70.6 / 69.8 µs for R7 / R7-R8 / R8, and they keep the oracle's weight bit for bit. The code keeps them.
    - A second cause of the prototype's slow M = 1: 64 accumulators per lane for E2M1 (rb32). They cost 90–100 µs against 70 µs at 32.
-2. **Dense dispatch thresholds** come from the prototype receipt (`GEMV_M_MAX = 4`, `P1_M_MIN = 192`) and do not fit this code's P2.
-   - At M = 64, P1 is 3.6–4.3× faster than P2, the dispatched path, in all three families. It is still 2.5–3.2× faster than P2's best rep.
+2. **Dense dispatch thresholds (`#2647`).** At receipt commit `e9cbcd463`, `GEMV_M_MAX = 4` and `P1_M_MIN = 192` came from the prototype receipt and did not fit this code's P2.
+   - At M = 64, P1 is 3.6–4.3× faster than P2 in all three families (still 2.5–3.2× faster than P2's best rep).
    - At M = 8, the GEMV beats P2 for BF16 (211 against 242 µs) and E2M1 (204 against 283 µs), but not for E4M3.
-   - The crossovers between M = 8 and M = 64 were not measured. Moving the defaults is a decision for the lead or Rob, so this change does not move them.
-3. **Launch floor with large buffers.** A no-op kernel that binds a unit's arrays costs 2.9–5.4 µs when they are small. It costs 45–46 µs when they hold the 128000-row `lm_head` (about 125 MiB of words). At T = 1 it costs 15–25 µs per routed call: two launches, each binding one routed projection's words (up to 128 MiB for Qwen4).
+   - Commit `58c24dbd0` sets `P1_M_MIN = 64`; the full M = 5..64 sweep (and whether to delete dense P2) plus routed `ME_STAR` crossovers are tracked in `#2647`.
+3. **Launch floor with large buffers (`#2648`).** A no-op kernel that binds a unit's arrays costs 2.9–5.4 µs when they are small. It costs 45–46 µs when they hold the 128000-row `lm_head` (about 125 MiB of words). At T = 1 it costs 15–25 µs per routed call: two launches, each binding one routed projection's words (up to 128 MiB for Qwen4).
    - This matches Sprint 5's single data point (a 288 MiB binding cost about 10 µs more per launch). It also matches its probable cause: MLX commits a command buffer when the bound inputs pass `max_mb_per_buffer` (50 MB on `applegpu_g17s`).
    - At B = 1, `gather_rows` is all floor (42 µs). For routed T = 1 the floor is 19 % of Qwen4's 0.118 ms.
-   - Untested levers: `MLX_MAX_MB_PER_BUFFER`, or binding a view per expert below 50 MB.
-4. **Tessera against stock MLX at 4 bits.** Stock `quantized_matmul` reads about the same bytes and is 1.7–1.9× faster on dense M = 1 (in_proj_qkv: 39.5 against 65.8 µs). `gather_qmm` is 1.8–2.2× faster on routed T = 1.
+   - Untested levers tracked in `#2648`: `MLX_MAX_MB_PER_BUFFER`, or binding a 16-byte-aligned view per expert below 50 MB.
+4. **LFM2.5 E4M3 / E2M1 routed T = 1 schedule A/B (`#2649`).** `GATE_UP_ROWS` sets 16 weight rows/lane for E4M3 (chosen on Qwen4 I = 512); an in-hold AC A/B of 16 vs 32 on LFM2.5 (I = 1792) is tracked in `#2649`.
+5. **Tessera against stock MLX at 4 bits.** Stock `quantized_matmul` reads about the same bytes and is 1.7–1.9× faster on dense M = 1 (in_proj_qkv: 39.5 against 65.8 µs). `gather_qmm` is 1.8–2.2× faster on routed T = 1.
    Tessera reaches 107–134 GB/s on dense units against a 216–273 GB/s stream read of the same words. This agrees with Sprint 5: the window decode body binds, not DRAM.
-5. **Routed grouped NAX** at T = 512 runs at 14–67 live GB/s, and at T = 64 the Qwen4 decode path (M_e = 2, mt 2) reaches 66–87 GB/s. Both ranges are as the receipt counts them, padding included (see the MoE section).
+6. **Routed grouped NAX** at T = 512 runs at 14–67 live GB/s, and at T = 64 the Qwen4 decode path (M_e = 2, mt 2) reaches 66–87 GB/s. Both ranges are as the `e9cbcd463` receipt counts them, padding included (see the MoE section).
 
 ## Not measured
 
 - Served KL, and any real encoded unit at bench size. All timed planes are synthetic (random words, real layout).
-- Timing with bfloat16 or float32 activations (parity covers them), dependent-chain (latency) timing, and `mx.compile`.
-- An in-hold A/B against the prototype or the Sprint 1 kernels. Their numbers above come from their own receipts.
+- Timing with bfloat16 or float32 activations (dense parity and post-review routed parity cover them), dependent-chain (latency) timing, and `mx.compile`.
+- An in-hold A/B against the prototype or the Sprint 1 kernels (`#2649`). Their numbers above come from their own receipts.
 - Register use and spills: `mx.fast.metal_kernel` gives no pipeline statistics, and `xcrun metal` reports no spill count.
-- The P2/P1 and GEMV/P2 crossovers between M = 8 and M = 64. Routed NAX at M_e < 3, and decode at M_e ≥ 3.
+- The P2/P1 and GEMV/P2 crossovers between M = 8 and M = 64, routed NAX at M_e < 3, and decode at M_e ≥ 3 (`#2647`).
 - Cross-threadgroup K split for small N (checklist A4), and the CPS kernel of Sprint 5.
