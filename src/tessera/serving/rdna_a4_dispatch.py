@@ -33,6 +33,7 @@ _A4_PLANE_NAMES = (
     "words", "seeds", "kperm", "rate_offsets", "expert_offsets",
     "tables", "scale_plane", "scale_lut", "weight_global",
 )
+_A4_ROLE_LISTS = (*_A4_PLANE_NAMES, "window_bits")
 
 
 def _warm_a4_extensions(device: torch.device) -> None:
@@ -62,8 +63,9 @@ def _rdna_dense_e2m1(
     from .. import rdna_quant
     from ..rdna_fragment_wire_a4 import A4Fragment
 
-    check_dense_roles("RDNA W4A4 dense", role_rows, words, seeds, kperm, rate_offsets, expert_offsets, tables,
-                      scale_plane, scale_lut, weight_global, window_bits)
+    check_dense_roles("RDNA W4A4 dense", role_rows, _A4_ROLE_LISTS,
+                      words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut,
+                      weight_global, window_bits)
     total = int(sum(role_rows))
     cols = 16 * int(seeds[0].shape[3])
     if x.ndim != 2 or int(x.shape[1]) != cols or x.dtype != torch.bfloat16 or x.device != words[0].device:
@@ -88,8 +90,9 @@ def _rdna_dense_e2m1_fake(
     x, words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut, weight_global,
     role_rows, window_bits, input_global,
 ):
-    check_dense_roles("RDNA W4A4 dense", role_rows, words, seeds, kperm, rate_offsets, expert_offsets, tables,
-                      scale_plane, scale_lut, weight_global, window_bits)
+    check_dense_roles("RDNA W4A4 dense", role_rows, _A4_ROLE_LISTS,
+                      words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut,
+                      weight_global, window_bits)
     return torch.empty((x.shape[0], int(sum(role_rows))), dtype=torch.bfloat16, device=x.device)
 
 

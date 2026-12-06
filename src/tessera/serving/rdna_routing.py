@@ -143,11 +143,13 @@ def declare_plane(name, tensor):
     return tensor.view(-1)[:0] if name in INDEX_PLANES else tensor
 
 
-def check_dense_roles(op, role_rows, *per_role):
-    """Refuse per-role lists whose lengths differ from role_rows; zip would drop roles silently."""
-    if not role_rows or any(len(values) != len(role_rows) for values in per_role):
-        raise ValueError(f"{op} needs every per-role list to hold one entry for each of its {len(role_rows)} roles, "
-                         f"got lengths {[len(values) for values in per_role]}")
+def check_dense_roles(op, role_rows, names, *per_role):
+    """Refuse, by name, per-role lists whose lengths differ from role_rows; zip would drop roles silently."""
+    wrong = "".join(f", {name} has {len(values)}" for name, values in zip(names, per_role, strict=True)
+                    if len(values) != len(role_rows))
+    if not role_rows or wrong:
+        raise ValueError(f"{op} needs one entry per role in every per-role list: role_rows has {len(role_rows)}"
+                         f"{wrong}")
 
 
 def modular_dtypes(family: str, two_term: bool = False):

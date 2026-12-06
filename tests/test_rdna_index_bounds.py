@@ -291,7 +291,7 @@ def test_dense_ops_refuse_per_role_lists_of_other_lengths(op, mode, monkeypatch)
     with FakeTensorMode() if mode == "fake" else nullcontext():
         planes = _planes(op.split()[0])
         x = torch.zeros(0 if mode == "zero tokens" else 1, 16 * len(RATES), dtype=torch.bfloat16)
-        with pytest.raises(ValueError, match="per-role list"):
+        with pytest.raises(ValueError, match="role_rows has 2, kperm has 1$"):
             _dense_call(op, planes, x, roles=2, kperm_roles=1)
 
 
