@@ -3268,6 +3268,7 @@ ts_py_library(
         "test_metal_planes.py",
         "test_metal_pull.py",
         "test_metal_reference.py",
+        "test_metal_widened.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
         "test_mla_build_reuse.py",
@@ -12372,6 +12373,7 @@ ts_py_library(
         "test_metal_planes.py",
         "test_metal_pull.py",
         "test_metal_reference.py",
+        "test_metal_widened.py",
         "test_mhc_fusion.py",
         "test_mhc_fusion_cuda.py",
         "test_mla_build_reuse.py",
@@ -15174,6 +15176,44 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:metal_planes",
         "//src/tessera:metal_reference",
+        ":_metal_fixtures",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_widened",
+    path = "tests/test_metal_widened.py",
+    library = ":test_metal_widened_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_widened.bytes",
+    path = "tests/test_metal_widened.py",
+    library = ":test_metal_widened_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_widened_lib",
+    srcs = [
+        "test_metal_widened.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:grammar",
+        "//src/tessera:metal_planes",
+        "//src/tessera:metal_reference",
+        "//src/tessera:window_layout",
         ":_metal_fixtures",
     ],
 )
