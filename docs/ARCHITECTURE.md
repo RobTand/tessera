@@ -5180,10 +5180,24 @@ canonical capture manifest and census, full-census counts, per-unit tensor
 commitments and each priced row's existing v1 capture seal. The aggregate seal
 uses the unchanged `tessera.hessian_capture.v1` grammar. Metadata intake verifies
 commitments; it does not claim unconsumed H payloads have been verified.
-Unbound, every H lookup, including cached-wire input identity, verifies the
-bounded original file and actual H bytes through a held descriptor before
-returning a detached H. The reader retains metadata and descriptors, never H/X
-tensors.
+Each unbound tensor lookup verifies the bounded source file and the Hessian
+bytes through a held descriptor, then returns a detached H. In the default
+`committed` mode for cached-wire input identity, the reader reads and digests
+one witness unit and checks its identity against the commitment. It then uses
+the stored commitments for the remaining units. An unbound reader retains
+metadata and descriptors.
+
+The reference and the census record non-negative integer counts. At zero count,
+the census and source file must record a finite `max_abs` equal to zero. The
+source file must hold contiguous float32 tensors of shapes `[0, columns]` for
+inputs and `[columns, columns]` for the Hessian. Each Hessian element must be
+`+0.0` exactly. The reader checks each zero-count commitment against the
+digest of that tensor before it supplies the commitment to the capture seal
+or cached-wire intake. When the reader opens the reference, it checks that the
+number of bytes to hash fits in the canonical regular file. LDLQ regularizes the
+all-zero Hessian to `(1 + sigma_reg) * I`. The diagonal-power refit uses uniform
+weights for an all-zero Hessian.
+
 Re-stamped 2026-09-26 for disjoint reference composition (tessera#625).
 `ReferenceHessianCollection` opens and holds each existing reference owner,
 verifies the exact child document SHA-256 and common calibration context,
@@ -5214,7 +5228,9 @@ owner, and nothing is copied.
 A bound lookup checks the current owner and the cheap facts a commitment
 describes -- a device in `RESIDENT_DEVICES` (`cpu` or `cuda`), float32,
 committed shape, contiguous, exact storage ownership -- plus finiteness on a
-unit's first lookup, and returns the caller's exact object. The population this
+positive-count unit's first lookup. The first lookup of a zero-count unit
+verifies its canonical file, and each lookup checks for exact `+0.0` in the
+resident Hessian. The owner returns the caller's exact object. The population this
 serves is captured on CUDA on GB10 and is bound and served there, unstaged;
 what binding removes is the whole population's seal, not the per-unit host copy
 the consumption digest still takes. It does not re-digest. The authenticating comparison against the
@@ -5231,9 +5247,8 @@ re-read on the device (`activation_source.device_fingerprint`, one pass and one 
 trip) and the memo is accepted only when signature and fingerprint both
 match; otherwise the unit is digested inline as before. Either way the
 comparison against the commitment is the same comparison. Sealing a bound
-source reads `committed_units()` and digests nothing on the sealing thread,
-which is the point: a producer that computed those commitments from tensors
-it still holds would otherwise pay the whole population twice.
+source reads `committed_units()`. On a cache miss for a zero-count shape,
+the sealing thread hashes synthetic zero bytes for that shape.
 `receipt()` reports `resident_bound` and `resident_units_observed` separately
 from `verified_units`, because observed-after-checks and read-and-compared are
 two claims. `close()` drops the owner's references to the population as well as
@@ -5258,9 +5273,10 @@ one LDL factor (retaining `2 * 4 * n^2` bytes for an `n x n` float32 Hessian
 with LDLQ on, or `4 * n^2` bytes with LDLQ off, until the next unit/miss or the
 source's lifetime ends). On a miss, `H_reg` is freed immediately after
 `block_ldl`; `for_unit` clones `ldl` when held and clones `H` only when an
-objective exposes `"hessian"` (`h^alpha` and `"plain"` read `H.diagonal()`
-without cloning `H`), so transient miss peak is `3 * 4 * n^2` without a
-`"hessian"` objective or `4 * 4 * n^2` with one (versus `3 * 4 * n^2` on base),
+objective exposes `"hessian"`. On a miss, the slot also records whether the
+captured Hessian is all zero. It checks the full matrix only if every diagonal
+entry has zero magnitude bits. For a nonzero diagonal, transient miss peak is
+`3 * 4 * n^2` without a `"hessian"` objective or `4 * 4 * n^2` with one,
 and an encode that writes into returned kwargs cannot mutate the held slot. On
 CUDA hits, the current stream waits on the producer event and records itself on
 the held tensors before reading or cloning. The body refusals of `for_unit` run
