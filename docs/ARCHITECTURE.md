@@ -8349,6 +8349,37 @@ The one-role launch, reduced by `dense_reduce_kernel`, takes only the
 closes the short-item window the bandwidth model used to reach for roles of at
 most 128 rows at small M.
 
+**Superblock width (tessera#2586).** `routed_fused.superblock_rows` sets the
+width of an unsplit E4M3 dense launch. On the E4M3 instruction's library
+(`e4m3mma`), `auto` takes 128-row superblocks (`BM_WIDE`) wherever they cut
+the superblock count: `ceil(R / 64) > ceil(R / 128)`, where `R` is the packed
+rows of `x` (`M`, or `2M` with two terms). That starts at M = 65 with one
+term and at M = 33 with two. The producers then decode each weight tile once
+per 128 packed rows, not once per 64. A split launch keeps 64 rows, because
+`dense_k_split` prices 64-row items. The f16 instruction's library (`e4m3`)
+keeps 64 rows under `auto`. `TESSERA_ROUTED_FUSED_WIDE=0|1` forces one width,
+and both widths give the same bits.
+- Receipt: GB10 `sparklina`, Flux job `ƒ6cpJAnUhNw`, source `41a1ee44b`
+  (master `1223fc248` and one commit that changes only the routed
+  `route_worklist` kernel),
+  `/mnt/shared/flux-jobs/tessera-sm121-lbopt/gb10/jobs/densewide-41a1ee44b-Eg2GR7/densewide.json`,
+  sha256 `43d660041e6a5b0e24ca0110c9ec6c5fd2b07c0759ef694c460f67a8e3f29b3f`.
+  It times one role of 2048 columns at rate 4 and 4096 or 32768 rows, with
+  one and two terms, at M = 1, 16, 32, 33, 48, 64, 65, 128, 512 and 2048,
+  under `TESSERA_ROUTED_FUSED_WIDE=0` and `=1`, and compares the two outputs.
+  All 80 pairs are bitwise equal. In 70 of them, the two runs used 64 and 128
+  rows. In the other 10 (M = 1, and M = 16 with one term and 4096 rows), K
+  was split (S = 2 or 3), so both runs used 64 rows.
+- `e4m3mma`: on all 22 rows where the wide tile cuts the superblock count, the
+  wide tile is faster than the narrow tile by more than the spread of seven
+  trials, 1.04x to 1.89x.
+- `e4m3`: the wide tile is 0.87x with two terms at M = 65 and 4096 rows
+  (3 against 2 superblocks, 96 against 64 items, two waves of 48 SMs at each
+  width). `e4m3` is the default library only on Ampere, which the receipt
+  does not cover.
+- Not measured: other devices, K other than 2048, other role row counts and
+  launches of more than one role.
+
 Prefill shapes, whose items fill whole waves or whose partials outweigh the
 idle tail, run the unsplit kernel under either model. Two runs are bitwise equal in both regimes and a captured
 forward replays (the work counter is zeroed inside the region; the partial is
