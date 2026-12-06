@@ -22,11 +22,13 @@
  * nothing is contracted.
  */
 
+#include <algorithm>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <limits>
 #include <math.h>
 #include <stdint.h>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -44,8 +46,6 @@ constexpr double kAccept = 0.99999988079071044921875;
 struct UnitDesc {
     const float* s;
     const float* w;
-    float* suf;
-    float* pre;
     float* dist;
     float* tab;
     int32_t* cand;
@@ -58,6 +58,7 @@ struct UnitDesc {
     double* base;
     int32_t* flags;
     float* first_cost;
+    const float* running;
     int64_t n;
     int64_t q;
     int64_t step;
@@ -75,17 +76,6 @@ struct Named {
     const torch::Tensor* tensor;
 };
 
-bool ranges_overlap(const torch::Tensor& a, const torch::Tensor& b) {
-    const size_t na = static_cast<size_t>(a.numel()) * a.element_size();
-    const size_t nb = static_cast<size_t>(b.numel()) * b.element_size();
-    if (na == 0 || nb == 0) {
-        return false;
-    }
-    const uintptr_t pa = reinterpret_cast<uintptr_t>(a.data_ptr());
-    const uintptr_t pb = reinterpret_cast<uintptr_t>(b.data_ptr());
-    return (pa < pb + nb) && (pb < pa + na);
-}
-
 void check_tensor(const char* name, const torch::Tensor& x, const c10::Device& dev,
                   c10::ScalarType dtype, int ndim, int64_t numel) {
     TORCH_CHECK(x.device() == dev, name, " must be on ", dev, ", got ", x.device());
@@ -96,16 +86,27 @@ void check_tensor(const char* name, const torch::Tensor& x, const c10::Device& d
     TORCH_CHECK(x.numel() == numel, name, " must hold ", numel, " elements, got ", x.numel());
 }
 
+// Every output's bytes are disjoint from every other output's and every input's
+// (inputs may share).  Sorted by start, a span overlaps an earlier one exactly when
+// it starts below the furthest earlier end: an output is held to every earlier
+// span, an input to the earlier outputs.  One sort, not a check per pair.
 void require_disjoint(const std::vector<Named>& outs, const std::vector<Named>& ins) {
-    for (size_t i = 0; i < outs.size(); ++i) {
-        for (size_t j = i + 1; j < outs.size(); ++j) {
-            TORCH_CHECK(!ranges_overlap(*outs[i].tensor, *outs[j].tensor),
-                        outs[i].name, " overlaps ", outs[j].name);
+    std::vector<std::tuple<uintptr_t, uintptr_t, bool, const char*>> spans;
+    for (const bool is_out : {true, false}) {
+        for (const Named& t : is_out ? outs : ins) {
+            const auto lo = reinterpret_cast<uintptr_t>(t.tensor->data_ptr());
+            const size_t bytes = static_cast<size_t>(t.tensor->numel()) * t.tensor->element_size();
+            if (bytes != 0) spans.emplace_back(lo, lo + bytes, is_out, t.name);
         }
-        for (const Named& in : ins) {
-            TORCH_CHECK(!ranges_overlap(*outs[i].tensor, *in.tensor),
-                        outs[i].name, " overlaps ", in.name);
-        }
+    }
+    std::sort(spans.begin(), spans.end(),
+              [](const auto& a, const auto& b) { return std::get<0>(a) < std::get<0>(b); });
+    std::pair<uintptr_t, const char*> any{0, nullptr}, out{0, nullptr};
+    for (const auto& [lo, hi, is_out, name] : spans) {
+        const auto& hit = is_out ? any : out;
+        TORCH_CHECK(lo >= hit.first, hit.second, " overlaps ", name);
+        if (hi > any.first) any = {hi, name};
+        if (is_out && hi > out.first) out = {hi, name};
     }
 }
 
@@ -136,23 +137,33 @@ __device__ __forceinline__ float term(float s, float w, float m, float v) {
     return __fmul_rn(__fmul_rn(w, g), g);
 }
 
-// Single-position distance ``dist[e] = min_{j != pos} |s[e] - tab[j]|`` for ``position_costs``.
-__global__ void dist_one_pos_kernel(const float* __restrict__ s, const float* __restrict__ tab,
-                                    float* __restrict__ dist, int64_t n, int entries, int pos) {
-    const int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (e >= n) {
+// ``dist[e] = min_{j != pos} |s[e] - tab[j]|`` over the table as it stands.  In a pass,
+// the entries before ``pos`` are the ones it has settled and those after it are untouched,
+// so this is the distance every trial at ``pos`` keeps.  A minimum's value does not depend
+// on its order, and no ``|s - t|`` is ``-0``, so this is the float ``amin`` returns.
+__global__ void dist_batched_kernel(const UnitDesc* __restrict__ meta, int B, int pos) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= B) {
         return;
     }
-    const float sv = __ldg(s + e);
+    const UnitDesc u = meta[b];
+    if ((u.flags != nullptr && u.flags[1] != 0) || pos >= u.entries) {
+        return;
+    }
+    const int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (e >= u.n) {
+        return;
+    }
+    const float sv = __ldg(u.s + e);
     float m = INFINITY;
-    for (int j = 0; j < entries; ++j) {
+    for (int j = 0; j < u.entries; ++j) {
         if (j == pos) {
             continue;
         }
-        const float d = fabsf(__fsub_rn(sv, __ldg(tab + j)));
+        const float d = fabsf(__fsub_rn(sv, __ldg(u.tab + j)));
         m = (d < m) ? d : m;
     }
-    dist[e] = m;
+    u.dist[e] = m;
 }
 
 __global__ void init_unused_batched_kernel(const UnitDesc* __restrict__ meta, int B) {
@@ -184,12 +195,22 @@ __global__ void init_unused_batched_kernel(const UnitDesc* __restrict__ meta, in
     }
 }
 
-__global__ void validate_pass_batched_kernel(const UnitDesc* __restrict__ meta, int B) {
+// A pass starts from torch's own ``_lut_cost`` of the table (``running``).  After an
+// improving pass the replica's last accepted cost is a sum of exactly that table, so
+// ``check_base`` holds the two equal (the tripwire); either way ``running`` is the new base.
+__global__ void validate_pass_batched_kernel(const UnitDesc* __restrict__ meta, int B,
+                                             int check_base) {
     const int b = static_cast<int>(blockIdx.x);
     if (b >= B) {
         return;
     }
     const UnitDesc u = meta[b];
+    const double running = static_cast<double>(*u.running);
+    if (check_base && *u.base != running) {
+        u.flags[1] += 1;
+    }
+    *u.base = running;
+    u.flags[0] = 0;
     if (u.flags[1] != 0) {
         return;
     }
@@ -231,53 +252,6 @@ __global__ void validate_pass_batched_kernel(const UnitDesc* __restrict__ meta, 
             return;
         }
     }
-}
-
-__global__ void suffix_batched_kernel(const UnitDesc* __restrict__ meta, int B) {
-    const int b = static_cast<int>(blockIdx.y);
-    if (b >= B) {
-        return;
-    }
-    const UnitDesc u = meta[b];
-    if (u.flags[1] != 0) {
-        return;
-    }
-    const int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (e >= u.n) {
-        return;
-    }
-    const float sv = __ldg(u.s + e);
-    float cur = INFINITY;
-    for (int j = u.entries - 1; j >= 0; --j) {
-        u.suf[static_cast<int64_t>(j) * u.n + e] = cur;
-        const float d = fabsf(__fsub_rn(sv, __ldg(u.tab + j)));
-        cur = (d < cur) ? d : cur;
-    }
-    u.pre[e] = INFINITY;
-}
-
-__global__ void prefix_batched_kernel(const UnitDesc* __restrict__ meta, int B, int pos) {
-    const int b = static_cast<int>(blockIdx.y);
-    if (b >= B) {
-        return;
-    }
-    const UnitDesc u = meta[b];
-    if (u.flags[1] != 0 || pos >= u.entries) {
-        return;
-    }
-    const int64_t e = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (e >= u.n) {
-        return;
-    }
-    const float sv = __ldg(u.s + e);
-    float p = (pos == 0) ? INFINITY : __ldg(u.pre + e);
-    if (pos > 0) {
-        const float d = fabsf(__fsub_rn(sv, __ldg(u.tab + pos - 1)));
-        p = (d < p) ? d : p;
-        u.pre[e] = p;
-    }
-    const float r = __ldg(u.suf + static_cast<int64_t>(pos) * u.n + e);
-    u.dist[e] = (r < p) ? r : p;
 }
 
 template <int LANES, int TRIALS>
@@ -607,14 +581,11 @@ void position_costs_cuda(torch::Tensor s, torch::Tensor w, torch::Tensor tab, to
         torch::NoGradGuard no_grad;
         dist = torch::empty({n}, s.options());
     }
-    dist_one_pos_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
-        s.data_ptr<float>(), tab.data_ptr<float>(), dist.data_ptr<float>(), n,
-        static_cast<int>(entries), static_cast<int>(pos));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
     UnitDesc d{};
     d.s = s.data_ptr<float>();
     d.w = w.data_ptr<float>();
     d.dist = dist.data_ptr<float>();
+    d.tab = tab.data_ptr<float>();
     d.vals = vals.data_ptr<float>();
     d.cost = out.data_ptr<float>();
     d.blk = (blocks > 1) ? blk.data_ptr<float>() : nullptr;
@@ -629,8 +600,11 @@ void position_costs_cuda(torch::Tensor s, torch::Tensor w, torch::Tensor tab, to
     d.vec4 = (aligned16(s) && aligned16(w) && aligned16(dist)) ? 1 : 0;
     std::vector<UnitDesc> host{d};
     auto dev_buf = upload_descs(host, dev, stream);
-    dispatch_blocks_and_stage(lanes, reinterpret_cast<const UnitDesc*>(dev_buf.data_ptr()),
-                              1, static_cast<int>(pos), static_cast<int>(blocks),
+    const UnitDesc* meta = reinterpret_cast<const UnitDesc*>(dev_buf.data_ptr());
+    dist_batched_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
+        meta, 1, static_cast<int>(pos));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    dispatch_blocks_and_stage(lanes, meta, 1, static_cast<int>(pos), static_cast<int>(blocks),
                               static_cast<int>(ntrial), stream);
 }
 
@@ -687,24 +661,25 @@ void init_unused_batched_cuda(std::vector<torch::Tensor> inuse_l,
 
 void swap_pass_batched_cuda(
     std::vector<torch::Tensor> s_l, std::vector<torch::Tensor> w_l,
-    std::vector<torch::Tensor> suf_l, std::vector<torch::Tensor> pre_l,
     std::vector<torch::Tensor> dist_l, std::vector<torch::Tensor> tab_l,
     std::vector<torch::Tensor> cand_l, std::vector<torch::Tensor> inuse_l,
     std::vector<torch::Tensor> unused_l, std::vector<torch::Tensor> vals_l,
     std::vector<torch::Tensor> grid_l, std::vector<torch::Tensor> cost_l,
     std::vector<torch::Tensor> blk_l, std::vector<torch::Tensor> base_l,
     std::vector<torch::Tensor> flags_l, std::vector<c10::optional<torch::Tensor>> first_cost_l,
+    std::vector<torch::Tensor> running_l, bool check_base,
     int64_t lanes, std::vector<int64_t> blocks_l, std::vector<int64_t> step_l,
     std::vector<int64_t> vectors_l
 ) {
     check_lanes(lanes);
     const size_t B = s_l.size();
     TORCH_CHECK(B >= 1 && B <= 65535, "batch size must be in [1, 65535], got ", B);
-    TORCH_CHECK(w_l.size() == B && suf_l.size() == B && pre_l.size() == B && dist_l.size() == B
+    TORCH_CHECK(w_l.size() == B && dist_l.size() == B
                     && tab_l.size() == B && cand_l.size() == B && inuse_l.size() == B
                     && unused_l.size() == B && vals_l.size() == B && grid_l.size() == B
                     && cost_l.size() == B && blk_l.size() == B && base_l.size() == B
-                    && flags_l.size() == B && first_cost_l.size() == B && blocks_l.size() == B
+                    && flags_l.size() == B && first_cost_l.size() == B && running_l.size() == B
+                    && blocks_l.size() == B
                     && step_l.size() == B && vectors_l.size() == B,
                 "swap_pass_batched_cuda input list lengths must match");
     const c10::Device dev = s_l[0].device();
@@ -713,8 +688,8 @@ void swap_pass_batched_cuda(
     std::vector<UnitDesc> host(B);
     std::vector<Named> outs;
     std::vector<Named> ins;
-    outs.reserve(B * 13);
-    ins.reserve(B * 3);
+    outs.reserve(B * 11);
+    ins.reserve(B * 4);
 
     int64_t max_n = 0;
     int max_blocks = 1;
@@ -737,8 +712,6 @@ void swap_pass_batched_cuda(
         const int64_t bracket = grid_l[b].numel();
         TORCH_CHECK(bracket == entries + ntrial,
                     "grid must hold entries + trials = ", entries + ntrial, ", got ", bracket);
-        check_tensor("suf", suf_l[b], dev, torch::kFloat32, 1, entries * n);
-        check_tensor("pre", pre_l[b], dev, torch::kFloat32, 1, n);
         check_tensor("dist", dist_l[b], dev, torch::kFloat32, 1, n);
         check_tensor("cand", cand_l[b], dev, torch::kInt32, 1, entries);
         check_tensor("inuse", inuse_l[b], dev, torch::kInt8, 1, bracket);
@@ -748,12 +721,12 @@ void swap_pass_batched_cuda(
         check_tensor("cost", cost_l[b], dev, torch::kFloat32, 1, ntrial);
         check_tensor("base", base_l[b], dev, torch::kFloat64, 0, 1);
         check_tensor("flags", flags_l[b], dev, torch::kInt32, 1, 3);
+        check_tensor("running", running_l[b], dev, torch::kFloat32, 0, 1);
 
         ins.push_back({"s", &s_l[b]});
         ins.push_back({"w", &w_l[b]});
         ins.push_back({"grid", &grid_l[b]});
-        outs.push_back({"suf", &suf_l[b]});
-        outs.push_back({"pre", &pre_l[b]});
+        ins.push_back({"running", &running_l[b]});
         outs.push_back({"dist", &dist_l[b]});
         outs.push_back({"tab", &tab_l[b]});
         outs.push_back({"cand", &cand_l[b]});
@@ -781,8 +754,6 @@ void swap_pass_batched_cuda(
         UnitDesc d{};
         d.s = s_l[b].data_ptr<float>();
         d.w = w_l[b].data_ptr<float>();
-        d.suf = suf_l[b].data_ptr<float>();
-        d.pre = pre_l[b].data_ptr<float>();
         d.dist = dist_l[b].data_ptr<float>();
         d.tab = tab_l[b].data_ptr<float>();
         d.cand = cand_l[b].data_ptr<int32_t>();
@@ -795,6 +766,7 @@ void swap_pass_batched_cuda(
         d.base = base_l[b].data_ptr<double>();
         d.flags = flags_l[b].data_ptr<int32_t>();
         d.first_cost = fcp;
+        d.running = running_l[b].data_ptr<float>();
         d.n = n;
         d.q = n / 4;
         d.step = step_l[b];
@@ -821,12 +793,10 @@ void swap_pass_batched_cuda(
     const dim3 egrid(static_cast<unsigned>((max_n + 255) / 256), static_cast<unsigned>(B));
 
     validate_pass_batched_kernel<<<static_cast<unsigned>(B), 1, 0, stream>>>(
-        meta, static_cast<int>(B));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    suffix_batched_kernel<<<egrid, 256, 0, stream>>>(meta, static_cast<int>(B));
+        meta, static_cast<int>(B), check_base ? 1 : 0);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     for (int i = 0; i < max_entries; ++i) {
-        prefix_batched_kernel<<<egrid, 256, 0, stream>>>(meta, static_cast<int>(B), i);
+        dist_batched_kernel<<<egrid, 256, 0, stream>>>(meta, static_cast<int>(B), i);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         dispatch_blocks_and_stage(lanes, meta, static_cast<int>(B), i, max_blocks, max_ntrial,
                                   stream);
