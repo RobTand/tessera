@@ -7381,6 +7381,7 @@ and MX scale words. The reader checks LUT indices against short tables.
 Verification replays the checked words without another host read.
 Standalone reconstruction checks tensors supplied by its caller.
 Parsed units returned to callers own their tables.
+
 A window span's rate calls reach
 `_run_group` together (tessera#668). At completion level 0 -- every rung at
 its body cap -- each anchor reaches one code, which the pass reads without a

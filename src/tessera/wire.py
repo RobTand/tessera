@@ -405,8 +405,8 @@ def pack_bodies(bodies, rates: tuple[int, ...], span: int = 1) -> list[bytes]:
     if bits % 8 == 0:
         size = bits // 8
         return [packed[i * size:(i + 1) * size] for i in range(count)]
-    stream = np.unpackbits(np.frombuffer(packed, dtype=np.uint8), count=bits * count)
-    return [row.tobytes() for row in np.packbits(stream.reshape(count, bits), axis=1)]
+    stream = np.unpackbits(np.frombuffer(packed, dtype=np.uint8), count=bits * count, bitorder="big")
+    return [row.tobytes() for row in np.packbits(stream.reshape(count, bits), axis=1, bitorder="big")]
 
 
 def _bit_cube(plane: torch.Tensor, width: int) -> torch.Tensor:
