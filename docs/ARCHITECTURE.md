@@ -5980,9 +5980,12 @@ outside decoder layers (such as vision units or `lm_head`) refuse
 The direct exporter and stock-twin writer apply the same read-permission policy
 as serving-part assembly (#366): each newly written safetensors shard gains
 owner/group/other read bits, with no new write or execute bits. A temporary file
-beside the destination receives the complete payload and final permissions before
-an atomic rename publishes it. A failed write or permission finalization leaves
-any previous shard intact and removes the temporary file. This policy touches
+beside the destination receives the complete payload and final permissions. The
+direct exporter renames its staged shards into place only after its last
+refusal (the plan verification, the passthrough check and the routed stacks'
+pricing), just before it writes the index and `config.json`. A failed write, a
+permission finalization or any refusal before then leaves every previous shard,
+config and manifest intact and removes the temporary files. This policy touches
 only the new output shard; source checkpoints and historical artifacts retain
 their original bytes and modes.
 

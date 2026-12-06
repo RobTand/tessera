@@ -4029,6 +4029,12 @@ def _main(resources):
     # requested knob alone.
     encode_batch_observed: list[int] = []
     pending_modules = dict(modules)
+    # Every shard is saved under a hidden staged name and renamed into place
+    # only after the last refusal below, so a refused export leaves an existing
+    # output's shards, config and manifest as they were; a refusal removes the
+    # staged files.
+    staged_shards: list[tuple[Path, Path]] = []
+    resources.callback(lambda: [staging.unlink(missing_ok=True) for staging, _ in staged_shards])
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
@@ -4379,10 +4385,12 @@ def _main(resources):
             if folder is not None and not payload and (folder / shard).exists():
                 raise SystemExit(f"existing checkpoint shard {folder / shard} has no output tensors")
             if folder is not None and payload:
-                save_serving_shard(payload, folder / shard)
+                staged = folder / f".{shard}.staged"
+                save_serving_shard(payload, staged)
+                staged_shards.append((staged, folder / shard))
                 weight_map.update(dict.fromkeys(payload, shard))
                 prefix = "twin " if folder == twin else ""
-                print(f"wrote {prefix}{shard}: {len(payload)} tensors", flush=True)
+                print(f"staged {prefix}{shard}: {len(payload)} tensors", flush=True)
         if verified is not None:
             verified.discard(shard)
     if intake is not None:
@@ -4507,6 +4515,8 @@ def _main(resources):
     tessera_fp4_predicate = vllm_fp4_predicate(
         written_quantization.get("quant_method"), written_quantization.get("format", ""))
     config_name = "tessera_part_config.json" if args.partition else "config.json"
+    for staging, destination in staged_shards:
+        staging.replace(destination)
     output_shards = sorted(set(new_weight_map.values()))
     size = sum((args.out / s).stat().st_size for s in output_shards)
     if sharded_source or args.partition:

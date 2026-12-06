@@ -895,7 +895,7 @@ def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender)
     monkeypatch.setattr(export, "save_serving_shard", contend)
     monkeypatch.setattr(sys, "argv", owner)
     export.main()
-    assert attempted == [wire / "model.safetensors"]
+    assert attempted == [wire / ".model.safetensors.staged"]
     assert note.read_text() == "keep"
     for dest in (wire, twin, other):
         assert not (dest / ".tessera-export.lock").exists()

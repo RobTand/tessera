@@ -940,8 +940,15 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
     plan[STACK] = {"grid": grid, "q256": q256}
     extra = ["--device", "cpu", "--fit-tp-size", "1", "--allow-unserveable", "--target-platform", target]
     if q256 > 2048 and tables == "distinct":
+        # an existing output keeps every byte: the refusal comes before any shard is published
+        previous = {name: f"previous {name}".encode() for name in
+                    ("model.safetensors", "config.json", "tessera_serving_manifest.json")}
+        (tmp_path / "out").mkdir()
+        for name, data in previous.items():
+            (tmp_path / "out" / name).write_bytes(data)
         with pytest.raises(SystemExit, match="gate and up must read one table"):
             moe_write._export(tmp_path, monkeypatch, tensors, plan, *extra, config=config)
+        assert {name: (tmp_path / "out" / name).read_bytes() for name in previous} == previous
         return
     if grid == "E2M1x2":
         scales_path = tmp_path / "scales.safetensors"
