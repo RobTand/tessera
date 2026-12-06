@@ -8214,9 +8214,10 @@ passes the stack's tensors), the stack's price
 (`resident_pricing.lut_stack_resident_bytes` runs the injected
 `stack_tables_refusal` over the `table_sha256` plan, so a refused stack has no
 price; the exporter prices before it publishes any shard), and the kernel's host
-entry, which compares the two tables' `data_ptr`. Every library publishes `GATE_UP_RATE_MAX` (8, two
-tables) and `GATE_UP_SHARED_RATE_MAX` (14 on the value library, 8 on the
-others); the loader checks them against `routed_lane_rates(library)` and
+entry, which compares the two tables' `data_ptr`. The value, E4M3 and E4M3-MMA libraries publish
+`GATE_UP_RATE_MAX` (8, two tables) and `GATE_UP_SHARED_RATE_MAX` (14 on the
+value library, 8 on the E4M3 ones; the E2M1 library publishes neither); the
+loader checks them against `routed_lane_rates(library)` and
 `routed_lane_rates(library, shared=True)`. The routed loader
 (`moe_route._compact_expert_units`), the mixed-stack sizes and the exporter's
 mixed-rung check (`require_plannable_unit_layout`), the class schedule

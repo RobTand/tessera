@@ -424,7 +424,7 @@ def test_support_predicate_admits_the_gate_up_slots_the_device_holds(monkeypatch
 @cuda
 @pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
 def test_the_value_gate_up_launch_reads_rates_above_8_from_one_shared_table(family, monkeypatch):
-    """Every library publishes its routed launches' ceiling (``ROUTED_RATE_MAX``:
+    """Each LUT library publishes its routed launches' ceiling (``ROUTED_RATE_MAX``:
     its dense launch's, 14 on the value library and 8 on the E4M3 ones) and
     its gate/up maxima with two tables (8) and with one shared table.  A value
     stack at rate 9, on the 8/9 pair or at 14 whose gate and up tables differ
@@ -482,12 +482,15 @@ def test_value_rates_9_to_14_decode_exactly_from_one_shared_table(q256, tables):
 
 
 @cuda
-@pytest.mark.parametrize("q256", [2176, 2304, 3072, 3584])
-def test_value_rates_9_to_14_are_within_the_derived_bounds_and_replay(q256):
-    """Random tokens through the one-table launches: both stages within the
-    derived fp64 bounds and the forward their composition, bitwise
+@pytest.mark.parametrize("q256", SHARED_Q256)
+@pytest.mark.parametrize("tables", ["per_expert", "uniform"])
+def test_value_rates_9_to_14_are_within_the_derived_bounds_and_replay(q256, tables):
+    """Random tokens through the one-table launches at every rate 9..14 and
+    pair, per-expert tables and one ``[1, 2^L]`` table: both stages within the
+    derived fp64 bounds and the forward -- mode 0, gate/up with the SwiGLU
+    epilogue, the served launch -- their composition, bitwise
     (``_rate_bound``), and a captured graph replays the eager forward."""
-    stacks = _share_tables(_stacks("value", q256=q256, cap=14))
+    stacks = _share_tables(_stacks("value", q256=q256, cap=14), uniform=tables == "uniform")
     _rate_bound("value", q256, stacks=stacks, compact=False)
     _replays_twice(_fused(_bundles("value", stacks)))
 
@@ -502,8 +505,10 @@ def test_the_published_lane_predicate_is_the_kernels_shape():
 
     assert ext.ROUTED_FUSED_LANE_REQUIRES["column_rates"] == list(rf.RATES) == list(range(1, 9))
     # the value library's dense launch reads every rate its 14-bit window holds
-    # (tessera#750 item 4); its routed launches keep 1..8, and nothing else in
-    # its predicate differs from the E4M3 library's
+    # (tessera#750 item 4); its published routed set stays the two-table 1..8
+    # (its routed launches read 9..14 only from one shared gate/up table, which
+    # no contract attests yet), and nothing else in its predicate differs from
+    # the E4M3 library's
     assert ext.ROUTED_FUSED_VALUE_LANE_REQUIRES["column_rates"] == list(rf.dense_rates("value")) \
         == list(range(1, 15))
     assert ext.ROUTED_FUSED_VALUE_LANE_REQUIRES["column_rates_routed_moe"] == list(rf.ROUTED_LANE_RATES)

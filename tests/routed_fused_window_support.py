@@ -65,9 +65,10 @@ def _init(cols, seed):
 
 def _sched(cols, q256, cap=8):
     """The grammar's Bresenham schedule for ``q256`` over ``cols`` columns
-    (cap 8 by default: the routed launches' whole range, so the value family's
-    rungs are read too; 14 for a value rung above 8, which only the dense
-    launch reads)."""
+    (cap 8 by default: every library's two-table routed range, so the value
+    family's rungs are read too; 14 for a value rung above 8, which the dense
+    launch reads and the routed launches read from one shared gate/up
+    table)."""
     from fractions import Fraction
 
     from tessera.grammar import bresenham_rate_schedule
