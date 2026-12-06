@@ -102,7 +102,12 @@ def _cpu_check(args):
 
 
 def install_tl3b_outcomes(config, snapshot):
-    """Record the native reports that pytest publishes for this file and shard."""
+    """Record the native reports that pytest publishes for this file and shard.
+
+    Under xdist the controller is the only writer (#2513). The workers relay
+    each test report and each failed or skipped collection report to it.
+    Only the workers collect, so each worker also sends its collection.
+    """
     from collections import defaultdict
     from heapq import nlargest
     from weakref import WeakSet
@@ -110,16 +115,20 @@ def install_tl3b_outcomes(config, snapshot):
     import pytest
 
     cpu_check = _cpu_check(config.invocation_params.args)
+    worker = hasattr(config, 'workerinput')
     device_skips = WeakSet()
     phase_names = ('setup_s', 'call_s', 'teardown_s')
+    # From latest to earliest import; a merge keeps the earliest, as TL3b merges partitions.
+    torch_phases = ('none', 'call', 'collect', 'startup')
     cases = defaultdict(lambda: dict.fromkeys(phase_names, 0.0))
     collect_times = defaultdict(float)
-    outcomes, reasons, terminal = {}, [], set()
+    outcomes, reasons, terminal, shares = {}, [], set(), {}
 
     class Recorder:
         selected = None
         deselected = 0
         collection_error = False
+        worker_lost = False
         timed_out = False
         torch_import_phase = 'none'
 
@@ -185,6 +194,10 @@ def install_tl3b_outcomes(config, snapshot):
 
         def pytest_runtest_logreport(self, report):
             node, phase = report.nodeid, report.when
+            if phase == '???':
+                # xdist's report for a node whose worker died: no phase, and no worker made it.
+                outcomes[node] = 'error'
+                return self.reason(report, node, phase)
             cases[node][phase + '_s'] += report.duration
             # gate_collect charges the first attempt to a rerun report. Only the final attempt sets the verdict.
             if report.outcome == 'rerun':
@@ -216,9 +229,35 @@ def install_tl3b_outcomes(config, snapshot):
                 kind = 'skipped' if xfail is None else 'xfailed'
             else:
                 kind = 'xpassed'
-            reasons.append([node, phase, kind, text])
+            # xdist relays a failed collection from each worker; an equal row adds nothing.
+            if (row := [node, phase, kind, text]) not in reasons:
+                reasons.append(row)
+
+        @pytest.hookimpl(optionalhook=True)
+        def pytest_testnodedown(self, node, error):
+            # A lost worker sent no collection, and it can die after the last report of a node.
+            share = getattr(node, 'workeroutput', {}).get('tl3b')
+            if error is None and share is not None:
+                shares[node.gateway.id] = share
+            else:
+                self.worker_lost = True
 
         def pytest_sessionfinish(self, session):
+            if worker:
+                config.workeroutput['tl3b'] = {
+                    'selected': self.selected, 'deselected': self.deselected,
+                    'collect_s': dict(collect_times), 'torch_import_phase': self.torch_import_phase}
+                return
+            for share in shares.values():
+                collection = share['selected'], share['deselected']
+                if self.selected is None:
+                    self.selected, self.deselected = collection
+                elif (self.selected, self.deselected) != collection:
+                    self.collection_error = True
+                for path, seconds in share['collect_s'].items():
+                    collect_times[path] += seconds
+                self.torch_import_phase = max(self.torch_import_phase, share['torch_import_phase'],
+                                              key=torch_phases.index)
             files = defaultdict(lambda: {'collect_s': 0.0, **dict.fromkeys(phase_names, 0.0), 'cases': 0})
             for path, seconds in collect_times.items():
                 files[path]['collect_s'] = seconds
@@ -230,7 +269,8 @@ def install_tl3b_outcomes(config, snapshot):
             for row in files.values():
                 row['total_s'] = row['collect_s'] + sum(row[key] for key in phase_names)
             slowest = nlargest(20, cases, key=lambda node: sum(cases[node].values()))
-            complete = (self.selected is not None and not (session.shouldstop or session.shouldfail or self.collection_error)
+            complete = (self.selected is not None and not (session.shouldstop or session.shouldfail or self.collection_error
+                                                         or self.worker_lost)
                         and len(self.selected) == len(outcomes) and set(self.selected) == terminal == outcomes.keys())
             payload = {
                 'outcomes': outcomes, 'reasons': reasons, 'deselected': self.deselected,

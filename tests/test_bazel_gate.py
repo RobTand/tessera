@@ -1037,6 +1037,8 @@ def tl3b_run(tmp_path, monkeypatch):
             parser.addoption('--surface-json')
 
         def pytest_sessionfinish(session):
+            if hasattr(session.config, 'workerinput'):
+                return
             reporter = session.config.pluginmanager.get_plugin('terminalreporter')
             Path(session.config.getoption('--surface-json')).write_text(json.dumps({
                 'schema': 'tessera.test_surface.v3', 'role': 'population', 'not_collected': [],
@@ -1170,6 +1172,80 @@ def test_shards_balance_whole_components_in_collection_order(tl3b_run, monkeypat
         assert json.loads(receipt.read_text())['outcomes'] == {path + '::' + n: 'pass' for n in expected[index]}
 
 
+def test_tl3b_xdist_controller_publishes_one_complete_record(tl3b_run, capfd):
+    path, receipt, run = tl3b_run
+    assert run("""
+        import sys, types
+        import pytest
+        def test_pass(): pass
+        def test_fail(): assert False, 'broken assertion'
+        def test_skip(): pytest.skip('skip detail')
+        def test_torch(): sys.modules.setdefault('torch', types.ModuleType('torch'))
+        def test_deselected(): pass
+    """, '-pxdist.plugin', '-n2', '--dist=worksteal', f'--deselect={path}::test_deselected') == 1
+    assert 'cannot write TL3b outcomes' not in capfd.readouterr().err
+    doc = json.loads(receipt.read_text())
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['exit_code'] == 1
+    assert doc['session_complete'] is True and doc['deselected'] == 1
+    assert doc['outcomes'] == {f'{path}::test_{name}': outcome for name, outcome in (
+        ('pass', 'pass'), ('fail', 'fail'), ('skip', 'skip'), ('torch', 'pass'))}
+    assert sorted(row[:3] for row in doc['reasons']) == [
+        [f'{path}::test_fail', 'call', 'failed'], [f'{path}::test_skip', 'call', 'skipped']]
+    assert doc['torch_import_phase'] == 'call'
+    file = doc['durations']['files'][path]
+    assert file['cases'] == 4 and file['collect_s'] > 0
+
+
+DIE = "open('died', 'w').close(); os._exit(17)"
+WORKER_DEATHS = {
+    # xdist reports the node that ran when its worker died.
+    'in_call': ('', DIE),
+    # The worker dies after the teardown report and before xdist marks the node complete.
+    # workerinput, not PYTEST_XDIST_WORKER: the runner passes this test's own environment on.
+    'after_teardown_report': (f"""
+        def pytest_configure(config):
+            global WORKER
+            WORKER = hasattr(config, 'workerinput')
+
+        def pytest_runtest_logfinish(nodeid):
+            if WORKER and nodeid.endswith('::test_last'):
+                {DIE}
+    """, 'pass'),
+    # The worker dies after its tests and before it sends its collection.
+    # pytest registers a conftest hook only when its name starts with pytest_.
+    'before_collection_share': (f"""
+        @pytest.hookimpl(specname='pytest_sessionfinish')
+        def pytest_sessionfinish_dies(session):
+            if getattr(session.config, 'workerinput', {{}}).get('workerid') == 'gw1':
+                {DIE}
+    """, 'pass'),
+}
+
+
+@pytest.mark.parametrize('death', WORKER_DEATHS)
+def test_tl3b_xdist_worker_loss_makes_the_session_incomplete(tl3b_run, tmp_path, death):
+    from textwrap import dedent
+
+    path, receipt, run = tl3b_run
+    hook, body = WORKER_DEATHS[death]
+    with (tmp_path / 'project/conftest.py').open('a') as conftest:
+        conftest.write('import os\nimport pytest\n' + dedent(hook))
+    crashed = death != 'before_collection_share'
+    status = run(f"""
+        import os
+        def test_pass(): pass
+        def test_last(): {body}
+    """, '-pxdist.plugin', '-n2', '--dist=worksteal')
+    assert (tmp_path / 'project/died').is_file()
+    doc = json.loads(receipt.read_text())
+    assert status == doc['exit_code'] == int(crashed)
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['session_complete'] is False
+    last = path + '::test_last'
+    assert doc['outcomes'] == {path + '::test_pass': 'pass', last: 'error' if crashed else 'pass'}
+    assert [row[:3] for row in doc['reasons']] == ([[last, '???', 'error']] if crashed else [])
+    assert all('crashed while running' in row[3] for row in doc['reasons'])
+
+
 def test_tl3b_collection_failure(tl3b_run):
     path, receipt, run = tl3b_run
     run("raise RuntimeError('broken import')")
@@ -1177,6 +1253,19 @@ def test_tl3b_collection_failure(tl3b_run):
     assert doc['exit_code'] == 2 and doc['session_complete'] is False
     assert doc['outcomes'] == {path + '::<collection>': 'error'}
     assert doc['reasons'][0][:3] == [path + '::<collection>', 'collect', 'error']
+
+
+@pytest.mark.parametrize('detail,workers', [('', ['']), (" + os.environ['PYTEST_XDIST_WORKER']", ['gw0', 'gw1'])],
+                         ids=['equal', 'distinct'])
+def test_tl3b_xdist_records_each_distinct_collection_error_once(tl3b_run, detail, workers):
+    path, receipt, run = tl3b_run
+    run(f"import os\nraise RuntimeError('broken import '{detail})", '-pxdist.plugin', '-n2', '--dist=worksteal')
+    doc = json.loads(receipt.read_text())
+    assert doc['assertion_fidelity'] == 'tl3b_native' and doc['session_complete'] is False
+    node = path + '::<collection>'
+    assert doc['outcomes'] == {node: 'error'}
+    assert sorted(row[:3] + [row[3].rpartition('broken import')[2].strip()] for row in doc['reasons']) == [
+        [node, 'collect', 'error', worker] for worker in workers]
 
 
 def test_tl3b_uses_the_report_published_after_a_gate_retry(tl3b_run, tmp_path):
