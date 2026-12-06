@@ -1,6 +1,25 @@
 """Content identities for producer tensors and Hessian captures."""
+from functools import lru_cache
 import hashlib
 import json
+
+
+def _contiguous_tensor_hasher(dtype, shape):
+    header = json.dumps({"dtype": dtype, "shape": shape}, sort_keys=True).encode()
+    return hashlib.sha256(header + b"\0")
+
+
+@lru_cache
+def zero_float32_square_digest(columns):
+    """Hash a square float32 tensor of positive zeroes in bounded chunks."""
+    digest = _contiguous_tensor_hasher("torch.float32", [columns, columns])
+    remaining = 4 * columns**2
+    zeroes = memoryview(bytes(min(remaining, 64 * 1024)))
+    while remaining:
+        chunk = zeroes[:remaining]
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest.hexdigest()
 
 
 def digest_host_tensor(value) -> str:
@@ -18,10 +37,7 @@ def digest_host_tensor(value) -> str:
 
     if value.device.type != "cpu" or not value.is_contiguous():
         raise ValueError("digest_host_tensor needs a contiguous CPU tensor")
-    digest = hashlib.sha256()
-    digest.update(json.dumps({"dtype": str(value.dtype), "shape": list(value.shape)},
-                             sort_keys=True).encode())
-    digest.update(b"\0")
+    digest = _contiguous_tensor_hasher(str(value.dtype), list(value.shape))
     digest.update(memoryview(value.view(torch.uint8).numpy()))
     return digest.hexdigest()
 
