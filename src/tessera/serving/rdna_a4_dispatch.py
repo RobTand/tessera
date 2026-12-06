@@ -67,17 +67,15 @@ def _rdna_dense_e2m1(
             f"RDNA W4A4 dense expects BF16 [M, {cols}] on {words[0].device}, "
             f"got {x.dtype} {tuple(x.shape)} on {x.device}"
         )
-    if int(x.shape[0]) == 0:
+    frags = [A4Fragment(*planes, int(rows), int(bits)) for *planes, rows, bits in zip(
+        words, seeds, kperm, rate_offsets, expert_offsets, tables, scale_plane, scale_lut, weight_global,
+        role_rows, window_bits)]
+    if int(x.shape[0]) == 0:  # nothing launches, but malformed planes still fail closed
+        for frag in frags:
+            rdna_regdirect_a4._wire(frag)
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x.contiguous(), float(input_global))
-    parts = []
-    for i, rows in enumerate(role_rows):
-        frag = A4Fragment(
-            words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
-            tables[i], scale_plane[i], scale_lut[i], weight_global[i],
-            int(rows), int(window_bits[i]),
-        )
-        parts.append(rdna_regdirect_a4.dense(frag, ac, asc, input_global=float(input_global)))
+    parts = [rdna_regdirect_a4.dense(frag, ac, asc, input_global=float(input_global)) for frag in frags]
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
@@ -162,6 +160,10 @@ def _project_e2m1(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
 
     w13 = A4Fragment(*w13_planes, int(inter), int(w13_window_bits))
     w2 = A4Fragment(*w2_planes, int(hidden), int(w2_window_bits))
+    if rt is None:  # zero tokens: nothing launches, but malformed planes still fail closed
+        for frag in (w13, w2):
+            rdna_regdirect_a4._wire(frag)
+        return x_in.new_empty((0, int(hidden)), dtype=torch.bfloat16)
     ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x_in, float(gs13))
     lim = None if float(swiglu_limit) == inf else float(swiglu_limit)
     hc, hsc = rdna_regdirect_a4.routed_gate_up_quant(

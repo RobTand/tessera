@@ -88,6 +88,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_planes",
+    srcs = [
+        "_rdna_planes.py",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_quant_build",
     srcs = [
         "_rdna_quant_build.py",
@@ -2883,6 +2890,7 @@ ts_py_library(
         "_nvfp4_stock.py",
         "_rdna_gate_up_sweep.py",
         "_rdna_gather_isa.py",
+        "_rdna_planes.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
         "_rdna_route_checks.py",
@@ -11940,6 +11948,7 @@ ts_py_library(
         "_nvfp4_stock.py",
         "_rdna_gate_up_sweep.py",
         "_rdna_gather_isa.py",
+        "_rdna_planes.py",
         "_rdna_quant_build.py",
         "_rdna_quant_sources.py",
         "_rdna_route_checks.py",
@@ -19506,6 +19515,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/rdna_a4_dispatch",
         "//src/tessera:serving/rdna_window_dispatch",
+        ":_rdna_planes",
     ],
 )
 
@@ -19921,6 +19931,7 @@ ts_py_library(
         "//src/tessera:window_gemm_grouped",
         "//src/tessera:wire",
         ":_rdna_gather_isa",
+        ":_rdna_planes",
         ":window_pack_reference",
     ],
 )

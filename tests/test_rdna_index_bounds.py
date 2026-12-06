@@ -7,30 +7,11 @@ from tessera.errors import GrammarError
 
 torch = pytest.importorskip("torch")
 
+from _rdna_planes import rdna_planes as _planes  # noqa: E402
+
 ROWS, BITS, RATES = 64, 10, (1, 2)  # one tile, two sorted K groups
 FAMILIES = ("W4A16", "W4A8", "W4A4")
 KPERM, RATE_OFFSETS, EXPERT_OFFSETS = 2, 3, 4  # positions in the custom-op plane order
-
-
-def _planes(family, *, projections=1, rows=ROWS, rates=RATES, inference=False):
-    """Valid one-expert planes, in the order the custom ops take them."""
-    g, tiles = len(rates), (rows + 63) // 64
-    prefix = [0]
-    for rate in rates:
-        prefix.append(prefix[-1] + rate)
-    span = (16 if family == "W4A4" else 32) * tiles * projections * prefix[-1]
-    with torch.inference_mode(inference):
-        index = (torch.arange(g, dtype=torch.int32)[None], torch.tensor([prefix], dtype=torch.int32),
-                 torch.tensor([0, span], dtype=torch.int64))
-    words = torch.zeros(span, dtype=torch.int32)
-    if family == "W4A4":
-        return [words, torch.zeros(1, tiles, projections, g, 16, dtype=torch.int16), *index,
-                torch.zeros(1, projections, 1 << BITS, dtype=torch.uint8),
-                torch.zeros(1, tiles, projections, g, 32, dtype=torch.uint8),
-                torch.zeros(1, projections, 16, dtype=torch.uint8), torch.ones(1, projections)]
-    table = torch.zeros(1, projections, 1 << BITS, dtype=torch.bfloat16 if family == "W4A16" else torch.uint8)
-    return [words, torch.zeros(1, tiles, projections, g, 4, 16, dtype=torch.int16), *index,
-            table, torch.ones(1, projections, rows)]
 
 
 def _stack(family, planes, rows=ROWS):
@@ -151,3 +132,44 @@ def test_moe_owner_checks_its_copies_at_construction(family, monkeypatch):
     _no_host_reads(monkeypatch)
     _validate(family, owner.w13)
     _validate(family, owner.w2)
+
+
+OPS = ("W4A16", "W4A8", "W4A8 two-term", "W4A4")
+
+
+@pytest.mark.parametrize("op", OPS)
+def test_zero_token_dense_ops_check_the_planes(op):
+    from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch as w
+
+    planes = _planes(op.split()[0])
+    lists = [[plane] for plane in planes]
+    x = torch.empty(0, 16 * len(RATES), dtype=torch.bfloat16)
+    call = {
+        "W4A16": lambda: w._rdna_dense_bf16(x, *lists, [ROWS], [BITS]),
+        "W4A8": lambda: w._rdna_dense_e4m3(x, None, *lists, [ROWS], [BITS]),
+        "W4A8 two-term": lambda: w._rdna_dense_e4m3_t2(x, *lists, [ROWS], [BITS]),
+        "W4A4": lambda: rdna_a4_dispatch._rdna_dense_e2m1(x, *lists, [ROWS], [BITS], 1.),
+    }[op]
+    assert call().shape == (0, ROWS)
+    planes[KPERM].data[0, 1] = 0
+    with pytest.raises(GrammarError, match="kperm"):
+        call()
+
+
+@pytest.mark.parametrize("side", ["w13", "w2"])
+@pytest.mark.parametrize("op", OPS)
+def test_zero_token_routed_ops_check_the_planes(op, side):
+    from math import inf
+    from tessera.serving import rdna_a4_dispatch, rdna_window_dispatch as w
+
+    family, hidden = op.split()[0], 16 * len(RATES)
+    planes = {"w13": _planes(family, projections=2), "w2": _planes(family, rows=hidden, rates=(1, 1, 2, 2))}
+    fn = {"W4A16": w._rdna_routed_bf16, "W4A8": w._rdna_routed_e4m3, "W4A8 two-term": w._rdna_routed_e4m3_t2,
+          "W4A4": rdna_a4_dispatch._rdna_routed_e2m1}[op]
+    args = (torch.empty(0, hidden, dtype=torch.bfloat16), torch.empty(0, 2, dtype=torch.int32), torch.empty(0, 2),
+            None, planes["w13"], planes["w2"], ROWS, hidden, BITS, BITS, *((1., 1.) if family == "W4A4" else ()),
+            False, inf)
+    assert fn(*args).shape == (0, hidden)
+    planes[side][KPERM].data[0, 1] = 0
+    with pytest.raises(GrammarError, match="kperm"):
+        fn(*args)

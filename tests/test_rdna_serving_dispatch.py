@@ -1271,6 +1271,7 @@ def test_prepare_unindexed_cuda_uses_current_device(monkeypatch, family):
 def test_published_rdna_op_accepts_one_routing_input(family, two_term, fake):
     from contextlib import nullcontext
     from torch._subclasses.fake_tensor import FakeTensorMode
+    from _rdna_planes import rdna_planes
     from tessera.serving import rdna_dispatch as rd
 
     symbol, _ = rd.rdna_launch_pair(family, structure="routed_moe", two_term=two_term)
@@ -1281,9 +1282,12 @@ def test_published_rdna_op_accepts_one_routing_input(family, two_term, fake):
     with FakeTensorMode() if fake else nullcontext():
         x = torch.empty(0, 64, dtype=torch.bfloat16)
         ids, weights, logits = torch.empty(0, 1, dtype=torch.int32), torch.empty(0, 1), torch.empty(0, 2)
-        planes = [torch.empty(2)] * 2
+        # Zero tokens launch nothing, but the op still checks the planes, so they must be valid.
+        wire = {"value": "W4A16", "e4m3": "W4A8", "e2m1": "W4A4"}[family]
+        w13 = rdna_planes(wire, experts=2, projections=2, rates=(1, 1, 2, 2), bits=12)
+        w2 = rdna_planes(wire, experts=2, rates=(1, 1, 2, 2), bits=12)
         extra = (1., 1.) if family == "e2m1" else ()
-        args = (None, planes, planes, 64, 64, 12, 12, *extra, False, float("inf"))
+        args = (None, w13, w2, 64, 64, 12, 12, *extra, False, float("inf"))
         assert op(x, ids, weights, *args).shape == op(x, None, None, *args, router_logits=logits, top_k=1).shape == x.shape
         for bad_ids, bad_weights, raw in ((ids, weights, logits), (None, None, None), (ids, None, None), (None, weights, None)):
             with pytest.raises(ValueError, match="expert_ids.*routing_weights"):

@@ -50,6 +50,13 @@ def _warm_window_extensions(device: torch.device, family: str) -> None:
         raise ValueError(f"unsupported RDNA window family {family!r}")
 
 
+def _wires(words, seeds, kperm, rate_offsets, expert_offsets, role_rows, window_bits):
+    from ..rdna_fragment_wire import RDNAFragmentWire
+
+    return [RDNAFragmentWire(*planes, int(rows), int(bits))
+            for *planes, rows, bits in zip(words, seeds, kperm, rate_offsets, expert_offsets, role_rows, window_bits)]
+
+
 @torch.library.custom_op(RDNA_DENSE_BF16_PAIR[0], mutates_args=())
 def _rdna_dense_bf16(
     x: torch.Tensor,
@@ -63,8 +70,7 @@ def _rdna_dense_bf16(
     role_rows: List[int],
     window_bits: List[int],
 ) -> torch.Tensor:
-    from ..rdna_fragment_wire import RDNAFragmentWire
-    from ..rdna_regdirect_bf16 import BF16Stack, dense
+    from ..rdna_regdirect_bf16 import BF16Stack, _weight_shape, dense
 
     total = int(sum(role_rows))
     cols = 16 * int(seeds[0].shape[3])
@@ -73,16 +79,14 @@ def _rdna_dense_bf16(
             f"RDNA BF16 dense expects BF16 [M, {cols}] on {words[0].device}, "
             f"got {x.dtype} {tuple(x.shape)} on {x.device}"
         )
-    if int(x.shape[0]) == 0:
+    stacks = [BF16Stack(wire, table, scale) for wire, table, scale in zip(
+        _wires(words, seeds, kperm, rate_offsets, expert_offsets, role_rows, window_bits), tables, scales)]
+    if int(x.shape[0]) == 0:  # nothing launches, but malformed planes still fail closed
+        for stack in stacks:
+            _weight_shape(stack)
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     xc = x.contiguous()
-    parts = []
-    for i, rows in enumerate(role_rows):
-        wire = RDNAFragmentWire(
-            words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
-            int(rows), int(window_bits[i]),
-        )
-        parts.append(dense(xc, BF16Stack(wire, tables[i], scales[i])))
+    parts = [dense(xc, stack) for stack in stacks]
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
@@ -108,7 +112,6 @@ def _rdna_dense_e4m3(
     window_bits: List[int],
 ) -> torch.Tensor:
     from .. import rdna_quant
-    from ..rdna_fragment_wire import RDNAFragmentWire
 
     total = int(sum(role_rows))
     cols = 16 * int(seeds[0].shape[3])
@@ -125,19 +128,16 @@ def _rdna_dense_e4m3(
             raise ValueError(
                 f"RDNA FP8 dense with a_scale expects E4M3FN x and FP32 [M] or [M, 1] a_scale on {x.device}"
             )
-    if int(x.shape[0]) == 0:
+    wires = _wires(words, seeds, kperm, rate_offsets, expert_offsets, role_rows, window_bits)
+    if int(x.shape[0]) == 0:  # nothing launches, but malformed planes still fail closed
+        for wire, table in zip(wires, tables):
+            rdna_regdirect._weights(wire, table)
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     if a_scale is None:
         xq, a_s = rdna_quant.fp8_per_token_dynamic(x.contiguous())
     else:
         xq, a_s = x.contiguous(), a_scale.contiguous()
-    parts = []
-    for i, rows in enumerate(role_rows):
-        wire = RDNAFragmentWire(
-            words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
-            int(rows), int(window_bits[i]),
-        )
-        parts.append(rdna_regdirect.forward(wire, tables[i], scales[i], xq, a_s))
+    parts = [rdna_regdirect.forward(wire, table, scale, xq, a_s) for wire, table, scale in zip(wires, tables, scales)]
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
@@ -162,7 +162,6 @@ def _rdna_dense_e4m3_t2(
     window_bits: List[int],
 ) -> torch.Tensor:
     from .. import rdna_quant
-    from ..rdna_fragment_wire import RDNAFragmentWire
 
     total = int(sum(role_rows))
     cols = 16 * int(seeds[0].shape[3])
@@ -171,18 +170,14 @@ def _rdna_dense_e4m3_t2(
             f"RDNA two-term FP8 dense expects BF16 [M, {cols}] on {words[0].device}, "
             f"got {x.dtype} {tuple(x.shape)} on {x.device}"
         )
-    if int(x.shape[0]) == 0:
+    wires = _wires(words, seeds, kperm, rate_offsets, expert_offsets, role_rows, window_bits)
+    if int(x.shape[0]) == 0:  # nothing launches, but malformed planes still fail closed
+        for wire, table in zip(wires, tables):
+            rdna_regdirect._weights(wire, table)
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     xh, sh, xl, sl = rdna_quant.e4m3_per_row_unfloored_t2(x.contiguous())
-    parts = []
-    for i, rows in enumerate(role_rows):
-        wire = RDNAFragmentWire(
-            words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
-            int(rows), int(window_bits[i]),
-        )
-        parts.append(rdna_regdirect.forward(
-            wire, tables[i], scales[i], xh, sh, x_lo=xl, a_scale_lo=sl,
-        ))
+    parts = [rdna_regdirect.forward(wire, table, scale, xh, sh, x_lo=xl, a_scale_lo=sl)
+             for wire, table, scale in zip(wires, tables, scales)]
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
 
 
@@ -265,6 +260,10 @@ def _project_bf16(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
     w2 = rdna_regdirect_bf16.BF16Stack(
         RDNAFragmentWire(*w2_planes[:5], int(hidden), int(w2_window_bits)), w2_planes[5], w2_planes[6],
     )
+    if rt is None:  # zero tokens: nothing launches, but malformed planes still fail closed
+        for stack in (w13, w2):
+            rdna_regdirect_bf16._weight_shape(stack)
+        return x_in.new_empty((0, int(hidden)), dtype=torch.bfloat16)
     h = rdna_regdirect_bf16.routed_gate_up(x_in, w13, rt, limit=float(swiglu_limit))
     r = rdna_regdirect_bf16.routed_down(h, w2, rt, sorted_input=True, mul_weight=not input_weight)
     return rdna_regdirect_bf16.token_sum(r, rt.top_k, shared=shared)
@@ -279,6 +278,10 @@ def _project_e4m3(x_in, rt, shared, w13_planes, w2_planes, inter, hidden,
     w13_tables, w13_scales = w13_planes[5], w13_planes[6]
     w2_wire = RDNAFragmentWire(*w2_planes[:5], int(hidden), int(w2_window_bits))
     w2_tables, w2_scales = w2_planes[5], w2_planes[6]
+    if rt is None:  # zero tokens: nothing launches, but malformed planes still fail closed
+        rdna_regdirect._weights(w13_wire, w13_tables)
+        rdna_regdirect._weights(w2_wire, w2_tables)
+        return x_in.new_empty((0, int(hidden)), dtype=torch.bfloat16)
     if two_term:
         xh, s1h, xl, s1l = rdna_quant.e4m3_per_row_unfloored_t2(x_in)
         h = rdna_regdirect.forward(

@@ -177,8 +177,8 @@ def run_routed(backend, project, x, expert_ids, routing_weights, shared, w13_pla
     _check_routing_inputs(x, expert_ids, routing_weights, router_logits, w13_planes, hidden, input_weight,
                           top_k, scoring_func, renormalize, routed_scaling_factor, bias, expert_inverse, dtypes)
     if x.shape[0] == 0:
-        return x.new_empty((0, hidden), dtype=torch.bfloat16)
-    if router_logits is None:
+        rt = None  # project checks the planes and launches nothing
+    elif router_logits is None:
         if input_weight:
             x = x * routing_weights.float().reshape(-1, 1).to(x.dtype)
             if input_globals:  # The A4 down projection always applies the route weights.
