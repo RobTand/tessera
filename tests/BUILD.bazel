@@ -3065,6 +3065,7 @@ ts_py_library(
         "test_contract_is_portable.py",
         "test_contract_platform_axis.py",
         "test_contract_versions_block.py",
+        "test_cuda_ext_cache_key.py",
         "test_cuda_surface.py",
         "test_d41_e2m1_geometry.py",
         "test_d41_e2m1_quality_scope.py",
@@ -5462,6 +5463,47 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/runtime_image",
+    ],
+)
+
+ts_py_test(
+    name = "test_cuda_ext_cache_key",
+    path = "tests/test_cuda_ext_cache_key.py",
+    library = ":test_cuda_ext_cache_key_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_cuda_ext_cache_key.bytes",
+    path = "tests/test_cuda_ext_cache_key.py",
+    library = ":test_cuda_ext_cache_key_lib",
+    data = [
+        "//src/tessera:fused.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_cuda_ext_cache_key_lib",
+    srcs = [
+        "test_cuda_ext_cache_key.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:lut_fused",
+        "//src/tessera:tcq_fused",
+        "//src/tessera:window_viterbi",
     ],
 )
 
@@ -12124,6 +12166,7 @@ ts_py_library(
         "test_contract_is_portable.py",
         "test_contract_platform_axis.py",
         "test_contract_versions_block.py",
+        "test_cuda_ext_cache_key.py",
         "test_cuda_surface.py",
         "test_d41_e2m1_geometry.py",
         "test_d41_e2m1_quality_scope.py",
