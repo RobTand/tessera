@@ -9,6 +9,7 @@ to it.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -203,7 +204,7 @@ def test_composed_tables_are_held_once_and_fall_back_per_expert(monkeypatch, fam
 
 def _layouts(keys):
     return [{"group": "w2" if p == "down_proj" else "w13", "projection": p, "expert": e, "rows": 128,
-             "cols": 128, "rates": (4,) * 128, "window_bits": 14, "table_sha256": key}
+             "cols": 128, "rates": (4,) * 128, "window_bits": 14, "table_sha256": hashlib.sha256(key.encode()).hexdigest()}
             for p, row in zip(("gate_proj", "up_proj", "down_proj"), keys) for e, key in enumerate(row)]
 
 

@@ -3,6 +3,7 @@
 Runs in both the torch lane and the no-torch ``.bytes`` lane (which installs no
 torch or numpy, proving the leaf's pure-stdlib import closure at import time).
 """
+import itertools
 import operator
 
 import pytest
@@ -49,3 +50,32 @@ def test_physical_table_counts_asks_the_given_comparator():
 def test_physical_table_counts_refuses_a_bad_rectangle(tables):
     with pytest.raises(GrammarError, match="one table or a gate/up table pair"):
         physical_table_counts(tables, equal=operator.eq)
+
+
+def _literal_rdna_plan(gate, up, down):
+    """The RDNA plan as stated in words: a w13 bank holds the smallest (Et, Pt) rectangle of
+    (gate, up) pairs, w2 holds one row or one per expert, and w2 reads the w13 bank only when
+    that bank is exactly the down rows."""
+    experts = len(gate)
+    et13 = 1 if all((g, u) == (gate[0], up[0]) for g, u in zip(gate, up)) else experts
+    pt13 = 1 if all(gate[e] == up[e] for e in range(et13)) else 2
+    et2 = 1 if len(set(down)) == 1 else experts
+    return et13, pt13, et2, pt13 == 1 and et2 == et13 and down[:et2] == gate[:et13]
+
+
+def test_rdna_routed_table_plan_is_the_stated_rule_over_every_small_stack():
+    from tessera.table_plan import rdna_routed_table_plan
+
+    for experts in (1, 2, 3):
+        rows = list(itertools.product("abc", repeat=experts))
+        for keys in itertools.product(rows, repeat=3):
+            assert rdna_routed_table_plan(keys) == _literal_rdna_plan(*keys), keys
+
+
+@pytest.mark.parametrize("keys", [[], [SAME, SAME], [SAME, SAME, SAME, SAME], [SAME, SAME, ("t",) * 3],
+                                  [(), (), ()]])
+def test_rdna_routed_table_plan_refuses_anything_but_gate_up_and_down_of_one_expert_count(keys):
+    from tessera.table_plan import rdna_routed_table_plan
+
+    with pytest.raises(GrammarError, match="gate, up and down"):
+        rdna_routed_table_plan(keys)

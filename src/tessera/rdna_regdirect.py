@@ -61,9 +61,11 @@ def _table_axes(e, p, table_experts, tables_per_expert):
     return et, pt
 
 
-def _unit_e4m3_table(unit, size):
+def served_table(unit):
+    """The E4M3 bytes ``native[codes_of_state]`` a unit's launch reads, one per window state."""
     import torch
 
+    size = _window(unit.window_bits)
     codes = getattr(unit, "codes_of_state", None)
     native = getattr(unit, "native", None)
     if (not isinstance(codes, torch.Tensor) or codes.shape != (size,) or codes.dtype != torch.uint8
@@ -139,7 +141,7 @@ def repack_e4m3_stack(experts, *, device=None, tables=None, table_experts=None, 
                 raise GrammarError("scale must be contiguous FP32 [rows] on the BODY device")
             if u.row_offset and u.initial_state is None:
                 raise GrammarError("a row cut requires initial_state")
-            row_tables.append(_unit_e4m3_table(u, size))
+            row_tables.append(served_table(u))
         byte_tables.append(row_tables)
     codes = torch.stack([torch.stack([unpack_tile_words(u.rep, device="cpu", dtype=torch.uint8)
                                       for u in pair]) for pair in pairs])
