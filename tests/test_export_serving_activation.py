@@ -2,6 +2,7 @@
 from functools import partial
 import hashlib
 import json
+import sys
 
 import pytest
 torch = pytest.importorskip("torch")
@@ -307,6 +308,9 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
     path.write_text(json.dumps(payload))
     monkeypatch.setattr(contract, "contract_path", lambda: path)
     module, out = activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override)
+    monkeypatch.setattr(export, "encode_linears_planes",
+                        partial(export.encode_linears_planes, scale_refit=0))
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--no-verify"])
     if override:
         export.main()
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())

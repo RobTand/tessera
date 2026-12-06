@@ -595,6 +595,8 @@
       "tests/test_export_moe_layouts.py": 0.2910000000000001,
       "tests/test_export_plan_cache.py": 83.183,
       "tests/test_export_serving.py": 324.53700000000003,
+      "tests/test_export_serving_activation.py": 186.0,
+      "tests/test_export_serving_glm_head.py": 200.5,
       "tests/test_forest_grid_roster.py": 3.776,
       "tests/test_fp8.py": 0.002,
       "tests/test_full_engine_artifact.py": 0.03900000000000001,
