@@ -961,12 +961,12 @@ def test_the_superblock_width_is_a_host_choice_of_the_launch(monkeypatch):
             has = mode in modes
             assert rf.has_width(library, mode, rf.BM) and rf.has_width(library, mode, rf.BM_WIDE) == has
             assert not rf.has_width(library, mode, 96)
-            take = has and rf.library_mma8(library)
+            take = has and library == "e4m3mma"                # auto widens on the E4M3 instruction only
             assert rf.superblock_rows(library, mode, rf.WIDE_MIN_ROWS) == (rf.BM_WIDE if take else rf.BM)
             assert rf.superblock_rows(library, mode, rf.WIDE_MIN_ROWS - 1) == rf.BM
     for terms, logical in (({}, rf.BM), ({"two_term": True}, rf.BM_T2)):
         for library, modes in wide_modes.items():
-            take = 2 in modes and rf.library_mma8(library)
+            take = library == "e4m3mma"
             for m in range(3 * rf.BM):
                 assert rf.superblock_rows(library, 2, m, dense=True, **terms) \
                     == (rf.BM_WIDE if take and m > logical else rf.BM), (library, terms, m)
