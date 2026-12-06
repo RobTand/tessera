@@ -394,19 +394,25 @@ ENV_WIDE = "TESSERA_ROUTED_FUSED_WIDE"
 #: kernel at 2048 tokens on every rung and was within 2.5% of 64 at 512, so
 #: 2048 is the smallest measured step where it wins.
 WIDE_MIN_ROWS = 2048
-#: The threshold where no A/B has measured the width -- a dense role's rows of
-#: ``x`` on either library, and the f16 instruction's routed down launch -- so
-#: ``auto`` never takes it there.
-WIDE_UNMEASURED = 1 << 30
 
 
-def superblock_rows(library: str, mode: int, rows: int, *, dense: bool = False) -> int:
+def superblock_rows(library: str, mode: int, rows: int, *, dense: bool = False, two_term: bool = False) -> int:
     """The routes per superblock of one launch: ``BM`` or ``BM_WIDE``.
 
     ``mode`` is the kernel mode (0/1 gate/up, 2 routed down or dense) and
-    ``rows`` the step's tokens (routed) or, with ``dense``, rows of ``x``.  A
+    ``rows`` the step's tokens (routed) or, with ``dense``, rows of ``x``; with
+    ``two_term`` each row of ``x`` is two packed term rows of the tile.  A
     pure function of host-visible integers and the environment -- no device
     read -- so a captured forward records the width with its shapes.
+
+    ``auto`` takes the wide superblock on the E4M3 instruction's library only:
+    a routed step from :data:`WIDE_MIN_ROWS` tokens, and a dense launch
+    wherever it cuts the superblock count, so the producers decode each
+    weight tile fewer times (tessera#2586).  On GB10 (densewide, job
+    ``ƒ6cpJAnUhNw``) it was 1.04-1.89x faster on all 22 such rows.  The f16
+    instruction's library was 0.87x on one of them (two terms, M = 65, 4096
+    rows), and it is the default only on Ampere, which no receipt covers, so
+    it keeps 64.
     """
     if not has_width(library, mode, BM_WIDE):
         return BM
@@ -417,8 +423,12 @@ def superblock_rows(library: str, mode: int, rows: int, *, dense: bool = False) 
         return BM_WIDE
     if want != "auto":
         raise GrammarError(f"{ENV_WIDE}={want!r}: expected auto, 0 or 1")
-    floor = WIDE_MIN_ROWS if library_mma8(library) and not dense else WIDE_UNMEASURED
-    return BM_WIDE if int(rows) >= floor else BM
+    if not library_mma8(library):
+        return BM
+    if not dense:
+        return BM_WIDE if int(rows) >= WIDE_MIN_ROWS else BM
+    packed = int(rows) * (2 if two_term else 1)
+    return BM_WIDE if -(-packed // BM) > -(-packed // BM_WIDE) else BM
 
 
 #: The rates a ROUTED-EXPERT stack (the two-table gate/up launch, MODE 0/1)
@@ -1935,7 +1945,7 @@ def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, 
             raise ValueError("a split reduced after the launch takes one role per call")
         if s > 1 and not fixup and out.stride(0) % 4 != 0:
             s = 1                     # the reduce kernel stores uint2 at 4-aligned columns
-        bm = superblock_rows(first.library, 2, m, dense=True) if s == 1 else BM
+        bm = superblock_rows(first.library, 2, m, dense=True, two_term=two_term) if s == 1 else BM
         nsb = -(-m // (bm // 2 if two_term else bm))
         count = 1 + (blocks * nsb if s > 1 and fixup else 0)
         counter = counter_slot
