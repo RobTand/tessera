@@ -71,11 +71,8 @@ kernels: the strict scans do not propagate NaN the way torch's reductions do.
 """
 from __future__ import annotations
 
-import fcntl
 import functools
-import hashlib
 import os
-import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,7 +81,7 @@ import torch
 
 from .alphabet import SUBSET_COUNT
 from ._encode_tables import _descendant_values, _subset_table, _transition_tables
-from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul, _cuda_tool_dirs,
+from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul, _load_cuda_extension,
                              fused_available)
 
 __all__ = ["fused_available", "tcq_fused_refusal", "viterbi_columns_fused"]
@@ -486,41 +483,6 @@ def _cuda_source_path() -> Path:
     return Path(__file__).resolve().parent / _CUDA_SOURCE_REL
 
 
-def _cuda_build(cap) -> tuple:
-    """Build ``_CUDA_SOURCE_REL`` for compute capability ``cap``, as ``window_viterbi`` builds its own."""
-    nvcc, ninja, extra = _cuda_tool_dirs()
-    if nvcc is None or ninja is None:
-        missing = [n for n, p in (("nvcc", nvcc), ("ninja", ninja)) if p is None]
-        return "no_toolchain", f"missing {', '.join(missing)}"
-    old_path = os.environ.get("PATH")
-    try:
-        src = _cuda_source_path()
-        key = hashlib.sha256(src.read_bytes())
-        key.update(f"\0{torch.__version__}\0py{sys.version_info[0]}{sys.version_info[1]}".encode())
-        name = f"tessera_tcq_viterbi_sm{cap[0]}{cap[1]}_{key.hexdigest()[:12]}"
-        build = Path(os.environ.get("TORCH_EXTENSIONS_DIR")
-                     or os.path.expanduser("~/tmp/torch-ext-viterbi")) / name
-        build.mkdir(parents=True, exist_ok=True)
-        if extra:
-            os.environ["PATH"] = os.pathsep.join(
-                [*extra, *(old_path.split(os.pathsep) if old_path else [])])
-        from torch.utils.cpp_extension import load
-
-        with open(build / ".build.lock", "w", encoding="utf-8") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            return "loaded", load(name=name, sources=[str(src)], build_directory=str(build),
-                                  extra_cflags=["-O3", "-std=c++20"],
-                                  extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
-                                  verbose=False)
-    except Exception as exc:
-        return "build_failed", exc
-    finally:
-        if old_path is None:
-            os.environ.pop("PATH", None)
-        else:
-            os.environ["PATH"] = old_path
-
-
 def _cuda_ext_status(device) -> tuple:
     """``('loaded', module)``, ``('no_toolchain', reason)`` or ``('build_failed', exc)``."""
     if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
@@ -529,7 +491,11 @@ def _cuda_ext_status(device) -> tuple:
     if cap not in _CUDA_EXT_CACHE:
         with _CUDA_EXT_LOCK:
             if cap not in _CUDA_EXT_CACHE:
-                _CUDA_EXT_CACHE[cap] = _cuda_build(cap)
+                _CUDA_EXT_CACHE[cap] = _load_cuda_extension(
+                    _cuda_source_path(), "tessera_tcq_viterbi", cap,
+                    default_ext_dir="~/tmp/torch-ext-viterbi",
+                    extra_cflags=["-O3", "-std=c++20"],
+                    extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"])
     return _CUDA_EXT_CACHE[cap]
 
 
