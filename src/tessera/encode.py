@@ -70,7 +70,7 @@ from .diagonals import (
 )
 from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
-from .window_cost import WindowCost
+from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
@@ -967,7 +967,7 @@ def _viterbi_window_cpu(tuples, wrows, table, window_bits, rate, cols, chunk, wa
     term = (torch.empty(size * width, device=device, dtype=torch.float32)
             if arity == 2 else None)
     best_flat = torch.empty(low * width, device=device, dtype=torch.float32)
-    back_dtype = torch.uint8 if fan <= 256 else torch.int32
+    back_dtype = traceback_dtype(fan)
     back_flat = torch.empty(steps * low * width, dtype=back_dtype, device=device)
     columns = [table[:, a].contiguous().unsqueeze(1) for a in range(arity)]
     if tournament:
@@ -1065,7 +1065,7 @@ def viterbi_window(
     window_bits: int,
     rate: int,
     weights: "torch.Tensor | None" = None,
-    chunk: int = 512,
+    chunk: "int | None" = None,
     impl: str = "auto",
     want_sse: bool = True,
     nonfinite: torch.Tensor | None = None,
@@ -1092,7 +1092,10 @@ def viterbi_window(
     ``weights`` is the same per-POSITION branch-metric weight as
     ``viterbi_columns`` takes; ``chunk`` bounds the column batch, since the
     cost front is ``2^L`` floats per column and the traceback ``2^(L-R)``
-    bytes per position per column.
+    bytes per position per column.  ``chunk=None`` is
+    ``window_cost.window_chunk``: 512 columns, or fewer when their scratch on
+    the path that runs exceeds ``WINDOW_CHUNK_BYTES`` (tessera#2566).  The code
+    uses an explicit ``chunk`` as given.
 
     ``chunk`` is exact in the states and approximate in the float.  Columns
     are independent, so the returned states are bit-identical at every chunk
@@ -1108,7 +1111,7 @@ def viterbi_window(
     ``impl`` picks the machine, never the answer.  ``"reference"`` is the
     torch chain below -- the definition, and the only path on CPU;
     ``"fused"`` is the Triton step kernel in ``window_viterbi``, which
-    matches the reference states and SSE for valid costs. ``"auto"`` takes the fused path
+    matches the reference states, and the SSE at one chunk, for valid costs. ``"auto"`` takes the fused path
     on CUDA inputs when Triton is present **and the rate is at or below
     ``WINDOW_FUSED_MAX_RATE``**, and the reference otherwise.  ``"fused"``
     asked for explicitly is still honoured above the crossover: the crossover
@@ -1129,6 +1132,8 @@ def viterbi_window(
     """
     if impl not in ("auto", "reference", "fused"):
         raise GrammarError(f"unknown viterbi_window impl {impl!r}")
+    if chunk is not None:
+        chunk = require_window_chunk(chunk)
     device = targets.device
     rows, cols = targets.shape
     size, arity = vectors.shape
@@ -1160,6 +1165,8 @@ def viterbi_window(
                 f"targets are on {device} and triton is "
                 f"{'present' if fused_available() else 'absent'}"
             )
+    if chunk is None:
+        chunk = window_chunk(steps, size, traceback_row_bytes(fan, low))
     tuples = targets.float().reshape(steps, arity, cols)
     wrows = None if weights is None else weights.float().reshape(steps, arity, cols)
     if isinstance(vectors, torch.Tensor):
@@ -1187,8 +1194,7 @@ def viterbi_window(
         bad_branch = torch.zeros(n, dtype=torch.bool, device=device)
         # The traceback stores the winning predecessor's top R bits per
         # (step, low class, column).  A byte holds it up to rate 8.
-        back = torch.empty(steps, low, n, dtype=torch.uint8 if fan <= 256 else torch.int32,
-                           device=device)
+        back = torch.empty(steps, low, n, dtype=traceback_dtype(fan), device=device)
         for step in range(steps):
             best, pred = cost.view(fan, low, n).min(dim=0)      # [low, n]
             back[step] = pred.to(back.dtype)
