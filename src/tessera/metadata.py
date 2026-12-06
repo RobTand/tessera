@@ -488,8 +488,9 @@ def decide_lane_requirements(lane: str, requires: Mapping[str, object],
                 refusals.append(
                     f"{name} {offending} are outside the rates this lane's routed-expert "
                     f"launches reach ({supported}); the lane reads the wire at these rates "
-                    "but its routed launches are not attested at them on the target, so the "
-                    "native class route refuses the stack (no compact adapter serves it)")
+                    "but its routed launches do not reach them on the target (the gate/up "
+                    "launch's two tables and word stages exceed the target's shared memory "
+                    "above that set), so the stack keeps the compact adapter")
             elif offending:
                 refusals.append(
                     f"{name} {offending} are outside the rates this lane reads "

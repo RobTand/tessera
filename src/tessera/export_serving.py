@@ -1607,21 +1607,17 @@ def routed_unit_rank_cut(layout: dict, tp_size: int, tp_rank: int) -> dict:
     return cut
 
 
-def require_plannable_unit_layout(layout, q256, target, *, family, manifest=None):
+def require_plannable_unit_layout(layout, q256, target, *, manifest=None):
     """Refuse a mixed unit whose TP sizes cannot be declared from its rung.
 
     Full/quota-aligned cuts have exact grammar counts for every legal
     placement. Other cuts are accepted only when the actual verified
-    manifest has the canonical count/stride the loader can preallocate:
-    the schedule capped at the ``family``'s routed rate bound, as the
-    loader's sizes are (``moe_route._mixed_axis_word_runs``).
+    manifest has the canonical count/stride the loader can preallocate.
     This runs before the shard is written, never as a late load surprise.
     """
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
-    from tessera.routed_fused import ROUTED_RATE_MAX
 
-    cap = ROUTED_RATE_MAX["value" if family == BF16 else "e4m3"]
-    canonical = bresenham_rate_schedule(root_from_q256(q256), int(layout["cols"]), cap=cap)
+    canonical = bresenham_rate_schedule(root_from_q256(q256), int(layout["cols"]), cap=8)
     for size in (1, 2):
         if manifest is not None and size > 1:
             from tessera.slicing import can_shard, shard_granularity
@@ -1727,16 +1723,19 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
         return 0, 0
     if native_library is None:
         raise ValueError("native WINDOW residency requires its selected library")
-    from tessera.resident_pricing import lut_stack_resident_bytes
+    from tessera.resident_pricing import lut_stack_resident_bytes, routed_table_keys
     from tessera.routed_fused import library_mma8, stack_tables_refusal
     from tessera.table_plan import routed_table_plan
     from tessera.window_geometry import TILE_ROWS
 
+    # A gate/up launch with room for one table serves only a stack whose gate and up share it.
+    why = stack_tables_refusal(layouts, routed_table_plan(routed_table_keys(layouts, experts)), native_library)
+    if why is not None:
+        raise ValueError(why)
     cuts = (routed_unit_rank_cut(layout, tp_size, tp_rank) for layout in layouts)
     return lut_stack_resident_bytes(family, experts, cuts, class_count=len(classes), tile_rows=TILE_ROWS,
                                     table_element_bytes=1 if library_mma8(native_library) else 2,
-                                    table_plan=routed_table_plan, backend=backend,
-                                    tables_refusal=functools.partial(stack_tables_refusal, library=native_library))
+                                    table_plan=routed_table_plan, backend=backend)
 
 
 def reprice_routed_tables(manifest: dict, read_wire) -> dict:
@@ -4030,12 +4029,6 @@ def _main(resources):
     # requested knob alone.
     encode_batch_observed: list[int] = []
     pending_modules = dict(modules)
-    # Every shard is saved under a hidden staged name and renamed into place
-    # only after the last refusal below, so a refused export leaves an existing
-    # output's shards, config and manifest as they were; a refusal removes the
-    # staged files.
-    staged_shards: list[tuple[Path, Path]] = []
-    resources.callback(lambda: [staging.unlink(missing_ok=True) for staging, _ in staged_shards])
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
@@ -4153,7 +4146,7 @@ def _main(resources):
                                     f"{exported.rows}x{exported.columns}")
                             if "unit_q256" in stack_spec:
                                 require_plannable_unit_layout(layout, unit_q256, unit["tensor"],
-                                                             family=stack_spec["family"], manifest=unit_manifest)
+                                                             manifest=unit_manifest)
                         if not is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
                             try:
                                 stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(
@@ -4386,12 +4379,10 @@ def _main(resources):
             if folder is not None and not payload and (folder / shard).exists():
                 raise SystemExit(f"existing checkpoint shard {folder / shard} has no output tensors")
             if folder is not None and payload:
-                staged = folder / f".{shard}.staged"
-                save_serving_shard(payload, staged)
-                staged_shards.append((staged, folder / shard))
+                save_serving_shard(payload, folder / shard)
                 weight_map.update(dict.fromkeys(payload, shard))
                 prefix = "twin " if folder == twin else ""
-                print(f"staged {prefix}{shard}: {len(payload)} tensors", flush=True)
+                print(f"wrote {prefix}{shard}: {len(payload)} tensors", flush=True)
         if verified is not None:
             verified.discard(shard)
     if intake is not None:
@@ -4516,8 +4507,6 @@ def _main(resources):
     tessera_fp4_predicate = vllm_fp4_predicate(
         written_quantization.get("quant_method"), written_quantization.get("format", ""))
     config_name = "tessera_part_config.json" if args.partition else "config.json"
-    for staging, destination in staged_shards:
-        staging.replace(destination)
     output_shards = sorted(set(new_weight_map.values()))
     size = sum((args.out / s).stat().st_size for s in output_shards)
     if sharded_source or args.partition:
