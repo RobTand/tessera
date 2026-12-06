@@ -16,7 +16,7 @@ import torch
 from .alphabet import (
     GAUSSIAN_SOURCE, SERIALISABLE_GRIDS, PayloadGrid, build_forest,
 )
-from .decode import reconstruct_unit
+from .decode import _reconstruct_framed_unit
 from .encode import EncodedUnit, encode_units
 from .errors import GrammarError
 from .grammar import Q256_UNIT, bresenham_rate_schedule
@@ -550,7 +550,7 @@ def encode_linears_planes(
             name, weight, unit = names[i], weights[i], units[i]
             if verify:
                 recovered = _read_container_artifact(parsed, device=weight.device, memo=verify_memo)
-                reference = reconstruct_unit(unit, forests, code)
+                reference = _reconstruct_framed_unit(unit, forests, code)
                 if (count > 1 and recovered.is_cuda and reference.is_cuda
                         and recovered.device == reference.device
                         and recovered.dtype == reference.dtype

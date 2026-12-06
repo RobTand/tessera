@@ -30,7 +30,7 @@ from .grammar import (
     validate_rate_schedule,
 )
 from .container import ParsedArtifact, parse, serialize
-from .decode import reconstruct_unit
+from .decode import _reconstruct_framed_unit, reconstruct_unit
 from .diagonals import Diagonals, require_invertible_diagonals, rotation_block_for
 from ._encode_tables import EncodedUnit, grid_vector_table
 from .errors import GrammarError
@@ -795,7 +795,8 @@ def _read_container_artifact(
     already verified container, terminal and plane digests)."""
     metadata = _metadata_from_container(art, device, memo=memo)
     parsed = _expand_unit(metadata, device, decode_memo=memo)
-    return reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
+    reconstruct = reconstruct_unit if memo is None else _reconstruct_framed_unit
+    return reconstruct(parsed.unit, parsed.forests, parsed.code)
 
 
 @dataclass

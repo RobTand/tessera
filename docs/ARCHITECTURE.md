@@ -7376,7 +7376,11 @@ padding. CUDA staging copies the scale fields, window tables and completion chec
 to the host on the producer stream. Framing and verification retain unit order.
 Verification decodes the actual bytes on the weight's device. Consecutive
 units with identical WINDOW alphabet bytes reuse one checked device table on
-the same stream. Parsed units returned to callers own their tables.
+the same stream. The writer and metadata reader check their own WINDOW table
+and MX scale words. The reader checks LUT indices against short tables.
+Verification replays the checked words without another host read.
+Standalone reconstruction checks tensors supplied by its caller.
+Parsed units returned to callers own their tables.
 A window span's rate calls reach
 `_run_group` together (tessera#668). At completion level 0 -- every rung at
 its body cap -- each anchor reaches one code, which the pass reads without a
