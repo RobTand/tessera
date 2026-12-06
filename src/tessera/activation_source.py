@@ -233,6 +233,24 @@ def _check_refit_objective(obj: str) -> None:
             raise GrammarError(f"{obj!r} is not a diagonal power h^ALPHA") from None
 
 
+def _is_zero_ieee(value, word_dtype):
+    words = value.contiguous().view(word_dtype)
+    return not bool((words & torch.iinfo(word_dtype).max).any())
+
+
+def _is_zero_hessian(H, captured):
+    # Inspect the captured magnitude bits so casts and denormal modes cannot hide them.
+    word_dtype = {
+        torch.float32: torch.int32,
+        torch.float64: torch.int64,
+        torch.float16: torch.int16,
+        torch.bfloat16: torch.int16,
+    }.get(captured.dtype)
+    if word_dtype is None:
+        captured, word_dtype = H, torch.int32
+    return _is_zero_ieee(captured.diagonal(), word_dtype) and _is_zero_ieee(captured, word_dtype)
+
+
 def _coerce_refit_objective(obj, field: str):
     """One refit-objective attribute, checked where every path can reach it.
 
@@ -633,7 +651,7 @@ class ActivationSource:
                 f"weights-only would raise nothing and quietly price a different "
                 f"artifact, so the export refuses instead"
             )
-        H, ldl, block, held = self._unit_metric(
+        H, ldl, block, held, zero_hessian, captured = self._unit_metric(
             key, in_features, device, rotation, with_diagonals, weight
         )
         objective = self.objective_for(scale_plane)
@@ -658,6 +676,7 @@ class ActivationSource:
                 f"{objective!r} on every pass while the config recorded "
                 "'plain'. Set the base leg to 'plain' too, or name the "
                 "trailing weight you want.")
+        objectives = (("refit_metric", objective), ("refit_metric_trailing", trailing))
         kwargs: dict = {"refit_reach_floor": bool(self.refit_reach_floor)}
         if ldl is not None:
             kwargs["ldl"] = ldl.clone() if held else ldl
@@ -667,25 +686,27 @@ class ActivationSource:
             if (held and (objective == "hessian" or trailing == "hessian"))
             else H
         )
-        if objective == "hessian":
-            kwargs["refit_metric"] = H_out
-        elif objective != "plain":
-            alpha = float(objective.removeprefix("h^"))
-            h = H.diagonal()
-            kwargs["refit_metric"] = (h / h.mean()).pow(alpha)
-        if trailing == "hessian":
-            kwargs["refit_metric_trailing"] = H_out
-        elif trailing is not None and trailing != "plain":
-            alpha = float(trailing.removeprefix("h^"))
-            h = H.diagonal()
-            kwargs["refit_metric_trailing"] = (h / h.mean()).pow(alpha)
+        diagonal = None
+        for field, choice in objectives:
+            if choice == "hessian":
+                kwargs[field] = H_out
+            elif choice not in (None, "plain"):
+                if diagonal is None:
+                    h = H.diagonal()
+                    if not held:
+                        zero_hessian = _is_zero_hessian(H, captured)
+                    diagonal = torch.ones_like(h) if zero_hessian else h / h.mean()
+                kwargs[field] = diagonal.pow(float(choice.removeprefix("h^")))
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
                      weight) -> tuple:
-        """``(H, ldl, block, held)`` for ``key`` in the encoder's working basis.
+        """Return ``(H, ldl, block, held, zero_hessian, captured)`` for one unit.
 
+        The metric uses the encoder's working basis. A held unit returns its
+        cached ``zero_hessian`` result. Other units return ``captured`` so a
+        diagonal-power objective can check the original bits.
         ``ldl`` and ``block`` are ``None`` with LDLQ off.  When a caller asks
         for one unit repeatedly across multiple planes, rates or row slices
         (for example PrismaQuant's multi-format ``wire-shard`` loop, or
@@ -718,14 +739,14 @@ class ActivationSource:
                         rotation)
                 held = getattr(self, "_held_unit", None)
                 if held is not None and held[0] == slot:
-                    H, ldl, block, ready = held[1]
+                    H, ldl, block, ready, zero_hessian = held[1]
                     if ready is not None:
                         stream = torch.cuda.current_stream(H.device)
                         stream.wait_event(ready)
                         H.record_stream(stream)
                         if ldl is not None:
                             ldl.record_stream(stream)
-                    return H, ldl, block, True
+                    return H, ldl, block, True, zero_hessian, None
             object.__setattr__(self, "_held_unit", None)
             # ``_read_and_verify`` returns a fresh private clone and the sha256
             # it just verified from disk; when seal prefetch is enabled the
@@ -740,6 +761,7 @@ class ActivationSource:
             else None
         )
         self._require_sealed_unit(seal, key, H, _verified_sha256=use_verified)
+        captured = H
         H = H.to(device=device, dtype=torch.float32)
         if H.ndim != 2 or H.shape[0] != H.shape[1] or H.shape[0] != in_features:
             raise GrammarError(
@@ -780,13 +802,14 @@ class ActivationSource:
             ldl = block_ldl(H_reg, block)
             del H_reg
         if slot is None or verified_sha256 is None:
-            return H, ldl, block, False
+            return H, ldl, block, False, None, captured
+        zero_hessian = _is_zero_hessian(H, captured)
         ready = None
         if H.is_cuda:
             ready = torch.cuda.Event()
             ready.record(torch.cuda.current_stream(H.device))
-        object.__setattr__(self, "_held_unit", (slot, (H, ldl, block, ready)))
-        return H, ldl, block, True
+        object.__setattr__(self, "_held_unit", (slot, (H, ldl, block, ready, zero_hessian)))
+        return H, ldl, block, True, zero_hessian, None
 
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,
