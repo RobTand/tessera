@@ -318,6 +318,9 @@ def test_fused_graph_parity(rd):
         return ((gc, rc), (gs, rs), *((down(dn, x, s, r, shared=h), rd.token_sum(flat, 2, shared=h))
                                      for h in (None, shared)))
 
+    # A capture cannot read index planes on the host, so the test owns its stacks and checks them first.
+    rd._wire(gu, own=True)
+    rd._wire(dn, own=True)
     project()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -436,6 +439,8 @@ def test_routed_projections_replay_new_experts(rd):
         ac, sc = e2m1_group16_ue4m3_static(gate, 1.)
         return routes.superblocks(16), gate, rd.routed_down(down, ac, sc, routes)
 
+    rd._wire(gu, own=True)  # the test owns these stacks; the capture below reads no index on the host
+    rd._wire(down, own=True)
     skew = project()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

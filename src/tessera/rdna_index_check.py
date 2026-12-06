@@ -17,7 +17,8 @@ def check_rdna_indices(wire, *, tiles, projections, groups, words_per_slot_rate,
     The kernels use these values as raw offsets, so the host reads caller planes on every call:
     a write through ``tensor.data`` leaves the version counter unchanged. A serving owner passes
     ``own=True`` for the copies it made and holds. The check reads them once and then trusts those
-    tensors at this geometry, so the owner's forwards and HIP graph captures read nothing.
+    tensors at this geometry, so the owner's forwards and HIP graph captures read nothing. During a
+    capture, planes that no owner checked are refused by name, because the host read cannot run.
     """
     planes = (wire.expert_offsets, wire.rate_offsets, wire.kperm)
     experts = planes[0].numel() - 1
@@ -28,6 +29,11 @@ def check_rdna_indices(wire, *, tiles, projections, groups, words_per_slot_rate,
     entry = _OWNED.get(key)
     if entry and entry[3] == state and all(ref() is t for ref, t in zip(entry, planes)):
         return
+    import torch
+
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise GrammarError("a graph capture cannot read index planes on the host: check them with own=True "
+                           "before the capture")
     ends, prefixes, permutations = (t.tolist() for t in planes)
     if ends[0] != 0 or ends[-1] != wire.words.numel():
         raise GrammarError("expert_offsets must cover the complete words plane")

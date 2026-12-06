@@ -153,6 +153,16 @@ def _plane_list(family, stack):
 
 
 @pytest.mark.parametrize("family", FAMILIES)
+def test_capture_refuses_planes_that_no_owner_checked(family, monkeypatch):
+    owner, caller = _dense_owner(family, _planes(family)), _stack(family, _planes(family))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    _apply(family, owner, monkeypatch)  # the owner's checked copies need no host read
+    with pytest.raises(GrammarError, match="graph capture"):
+        _validate(family, caller)
+
+
+@pytest.mark.parametrize("family", FAMILIES)
 def test_moe_owner_checks_its_copies_at_construction(family, monkeypatch):
     owner = _moe_owner(family)
     _no_host_reads(monkeypatch)

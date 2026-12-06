@@ -360,7 +360,10 @@ def test_live_routes(rd):
     check_bounds(torch, unweighted, *projection_bounds(torch, arch, dots[:1], mass[:1], negzero[:1], k, scales[:1]))
     rw = weights.reshape(-1, 1)
     check_bounds(torch, vals, *projection_bounds(torch, arch, dots[:1], mass[:1], negzero[:1], k, scales[:1], weights=rw))
-    # Capture rejects a synchronous device-to-host transfer. Prepare all inputs before capture.
+    # Capture rejects a synchronous device-to-host transfer. Prepare all inputs before capture, and
+    # check the stacks the test owns, so the capture reads no index plane on the host.
+    rd._weight_shape(gates, own=True)
+    rd._weight_shape(down, own=True)
     acts = xs.cuda()
     flat_acts = acts.repeat_interleave(top, dim=0)
     with torch.inference_mode(), torch.cuda.device(acts.device):
