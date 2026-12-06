@@ -273,6 +273,25 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "bench_rdna4_qwen4_roofline",
+    srcs = [
+        "bench_rdna4_qwen4_roofline.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_regdirect.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect",
+    ],
+)
+
+ts_py_library(
     name = "bench_rdna_suite",
     srcs = [
         "bench_rdna_suite.py",

@@ -867,6 +867,9 @@ __device__ __forceinline__ float route_score(const TopkRoute& r, RouteSoftmax s,
 
 struct RoutePick { int id; float weight; };
 
+// Eight 32-expert chunks hold every expert of an E <= 256 router (Qwen4-35B-A3B has E = 256).
+constexpr int route_held_chunks = 8;
+
 // One wave routes token t: top_k successive maxima of the selection order, their unbiased scores
 // summed in rank order, then renormalized and scaled. Lane r < top_k returns rank r.
 // Every lane runs every cross-lane step.
@@ -878,15 +881,27 @@ __device__ __forceinline__ RoutePick route_topk(const TopkRoute& r, int64_t t) {
         score = route_score(r, softmax, row, e);
         return route_order(r.bias ? score + r.bias[e] : score, e);
     };
-    float first_score = 0.f;  // experts 0..31 stay in registers across ranks
-    const uint64_t first = lane < experts ? order(lane, first_score) : 0;
+    // Experts below 32 * route_held_chunks are scored once and keep key and score in registers
+    // across ranks (three VGPRs each). Later experts are scored again at every rank.
+    uint64_t held[route_held_chunks];
+    float held_score[route_held_chunks] = {};
+    #pragma unroll
+    for (int c = 0; c < route_held_chunks; ++c)
+        held[c] = lane + 32 * c < experts ? order(lane + 32 * c, held_score[c]) : 0;
     uint64_t last = ~uint64_t(0);
     float sum = 0.f;
     RoutePick pick{0, 0.f};
     for (int k = 0; k < r.top_k; ++k) {
-        uint64_t best = first < last ? first : 0;
-        float best_score = first_score;
-        for (int e = lane + 32; e < experts; e += 32) {
+        uint64_t best = 0;
+        float best_score = held_score[0];
+        #pragma unroll
+        for (int c = 0; c < route_held_chunks; ++c) {
+            if (held[c] < last && held[c] > best) {
+                best = held[c];
+                best_score = held_score[c];
+            }
+        }
+        for (int e = lane + 32 * route_held_chunks; e < experts; e += 32) {
             float score;
             const uint64_t key = order(e, score);
             if (key < last && key > best) {

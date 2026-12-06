@@ -3381,6 +3381,7 @@ ts_py_library(
         "test_qwen4_v83_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna4_qwen4_roofline.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
@@ -12492,6 +12493,7 @@ ts_py_library(
         "test_qwen4_v83_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna4_qwen4_roofline.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
@@ -19754,6 +19756,46 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_rdna4_qwen4_roofline",
+    path = "tests/test_rdna4_qwen4_roofline.py",
+    library = ":test_rdna4_qwen4_roofline_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna4_qwen4_roofline.bytes",
+    path = "tests/test_rdna4_qwen4_roofline.py",
+    library = ":test_rdna4_qwen4_roofline_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna4_qwen4_roofline_lib",
+    srcs = [
+        "test_rdna4_qwen4_roofline.py",
+    ],
+    data = [
+        "csrc/test_rdna4_qwen4_roofline.cpp",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:routed_class_dispatch",
+        ":_rdna_route_checks",
+    ],
+)
+
+ts_py_test(
     name = "test_rdna_quant_contract",
     path = "tests/test_rdna_quant_contract.py",
     library = ":test_rdna_quant_contract_lib",
@@ -21276,6 +21318,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -24597,6 +24640,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -25230,6 +25274,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -31111,6 +31156,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -31892,6 +31938,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
