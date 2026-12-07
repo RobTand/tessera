@@ -234,9 +234,6 @@ __device__ __forceinline__ F32Fragment wmma_f32_fp8(uint64_t a, uint64_t b, F32F
 template<class T> __device__ __forceinline__ T wave32_shfl_up(T x, unsigned delta) {
     return __shfl_up(x, delta, 32);
 }
-template<class T> __device__ __forceinline__ T halfwave16_shfl_up(T x, unsigned delta) {
-    return __shfl_up(x, delta, 16);
-}
 __device__ __forceinline__ float nan_propagating_max(float x, float y) {
     return isnan(x) ? x : (isnan(y) ? y : fmaxf(x, y));
 }
