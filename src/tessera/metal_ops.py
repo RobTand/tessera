@@ -33,11 +33,12 @@ from .window_layout import TILE_ROWS
 ALIGN = 16
 FP32_TINY = float(np.finfo(np.float32).tiny)
 FP16_MAX = float(np.finfo(np.float16).max)
-#: dense dispatch thresholds (8192 x 2048 AC receipt in docs/measurements/2026-12-06-metal-m5pro-kernels.md):
-#: the GEMV serves M <= MT_MAX (and K off the NAX grain), P2 serves 4 < M < 64, and P1 serves M >= 64
-#: where P1 beats P2 by 3.6-4.3x in all three families; the M = 5..64 sweep is tracked in #2647
+#: dense dispatch (in-hold AC A/B, docs/measurements/2026-12-07-metal-m5pro-perf.md): the GEMV serves M <= MT_MAX
+#: (and K off the NAX grain), P2 the M below P1_M_MIN, P1 the rest.  P1_M_MIN is the least measured M from which P1
+#: is no slower than P2 on the six units timed (512, 2048, 7168, 8192 and 128000 x 2048; 2048 x 7168), including
+#: the one-eval-per-pass checks on the first four units and 2048 x 7168 E4M3; E2M1 at 24 lost 3.6 % on 512 x 2048
 LANE_ACC, MT_MAX, RB_MAX = 64, 4, 32
-GEMV_M_MAX, P1_M_MIN = MT_MAX, 64
+GEMV_M_MAX, P1_M_MIN = MT_MAX, {mk.FAM_BF16: 24, mk.FAM_E4M3: 24, mk.FAM_E2M1: 32}
 #: routed crossover (uncommitted Sprint 1 measurement, 3 families x 2 shapes; crossover sweep in #2647):
 #: the routed decode path serves M_e <= 2, grouped NAX from M_e = 3; tm 16 up to M_e 16, tm 32 above
 ME_STAR, NAX_TM_SMALL_MAX = 3, 16
@@ -340,10 +341,10 @@ def gemv_cfg(arity: int, m: int) -> mk.DecodeCfg:
 
 
 def dense_path(arrs: MetalArrays, m: int) -> str:
-    """``gemv`` for M <= GEMV_M_MAX (or K off the NAX grain), ``p2`` below P1_M_MIN, else ``p1``."""
+    """``gemv`` for M <= GEMV_M_MAX (or K off the NAX grain), ``p2`` below the family's P1_M_MIN, else ``p1``."""
     if m <= GEMV_M_MAX or arrs.cols % mk.KT:
         return "gemv"
-    return "p2" if m < P1_M_MIN else "p1"
+    return "p2" if m < P1_M_MIN[arrs.fam] else "p1"
 
 
 def _decode(kind: str, item: str, projs, cfg: mk.DecodeCfg, x2: mx.array, routing: dict, n_items: int,

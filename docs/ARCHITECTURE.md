@@ -13553,8 +13553,9 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
 - Dense dispatch (`dense_path`):
   - The GEMV serves `M <= 4`, and every `M` when `K % 32 != 0`.
-  - P2 serves `4 < M < 64`: each K step decodes B into threadgroup memory, then a `matmul2d` runs.
-  - P1 serves `M >= 64`: whole tiles are decoded into a device chunk, then a `matmul2d` runs (`#2647` tracks the `M = 5..64` crossover sweep).
+  - P2 serves `4 < M < P1_M_MIN` (BF16 and E4M3 24, E2M1 32): each K step decodes B into threadgroup memory, then a `matmul2d` runs.
+  - P1 serves the rest: whole tiles are decoded into a device chunk, then a `matmul2d` runs.
+  - `P1_M_MIN` is, per family, the least measured `M` from which P1 is no slower than P2 on the six units timed (512, 2048, 7168, 8192 and 128000 rows at `K = 2048`, and 2048 rows at `K = 7168`). Below it, P2 wins on some of them: by up to 1.6x on the 2048-row unit (E4M3, M = 8), by 7 % at `K = 7168` (BF16, M = 12), and by 3.6 % on the 512-row unit (E2M1, M = 24). The in-hold A/B is in `docs/measurements/2026-12-07-metal-m5pro-perf.md`.
 - Routed dispatch (`routed_plan`):
   - The GEMV path serves the call while `M_e = ceil(T k / E) < 3` (or when `K % 32 != 0`, capped at `MT_MAX`). At `T == 1` it keeps router order.
   - Grouped NAX serves `M_e >= 3`, after a one-threadgroup GPU route kernel puts the pairs into buckets by expert.
