@@ -125,7 +125,14 @@ def host_oracle(tmp_path_factory):
     lib.rdna_launch_checks.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     lib.rdna_lds_bytes.restype = ctypes.c_int
     lib.rdna_lds_bytes.argtypes = [ctypes.c_int] * 4
+    lib.rdna_window_checks.restype = ctypes.c_int
+    lib.rdna_window_checks.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
     return lib
+
+
+def test_packed_windows_match_the_closed_form(host_oracle):
+    report = ctypes.create_string_buffer(4096)
+    assert host_oracle.rdna_window_checks(report, len(report)) == 0, report.value.decode()
 
 
 def test_lds_budget(host_oracle):
