@@ -8568,10 +8568,9 @@ rows of the module, so a 4096 x 2048 down projection at M = 1 is 32 items on
 each write an fp32 partial of their K range and `dense_reduce_kernel` sums the
 S partials in a fixed order before the one epilogue (`(acc * a_scale) *
 w_scale` for E4M3, `acc * w_scale` for BF16) and the
-one bf16 rounding; `dense_k_split(m, rows, cols, sms)` is the integer minimiser
-of `ceil(S * items / sms) * sms * (wire / (S * items) + c) + 2 S M N 4` over
-`1 .. K/64` (the per-role model below, tessera#2660), so prefill, where every
-wave is full, is the unsplit kernel. `K/64` is `dense_split_max`, the launch's legality bound,
+one bf16 rounding; `dense_k_split(m, rows, cols, sms)` is the per-role
+model below (tessera#2660) over `1 .. K/64`. Its partial-traffic term keeps a
+large M, prefill included, on the unsplit kernel. `K/64` is `dense_split_max`, the launch's legality bound,
 not a tuning choice: the producers write an item's descriptor slot when they
 claim it, two items ahead of the consumers at most, and the consumers read the
 slot once, at item start. So every split item keeps two K chunks
@@ -8586,11 +8585,12 @@ every launch asks for. The launch shape selects the model, because each
 model's range is its own launch's legality bound (#2412):
 - **A split the reduce kernel sums (`fixup=False`: every one-role launch, both
   families).** `dense_k_split_bandwidth`: the integer minimiser of
-  `ceil(S * items / sms) * sms * (wire / (S * items) + c) + 2 S M N 4` over
+  `ceil(items(S) / sms) * sms * (wire / (S * blocks) + c) + 2 S M N 4` over
   `1 .. dense_split_max(K)`, with `dense_split_max = K/64` (tessera#805) and
-  `c = DENSE_ITEM_FIXED_BYTES`. The persistent grid runs `S * items` items in
-  whole waves, so a partial last wave costs a whole wave (tessera#2660): on
-  GB10, Qwen4-35B-A3B's 8192 x 2048 `q_proj` role (64 items) splits in three.
+  `c = DENSE_ITEM_FIXED_BYTES` (a one-shape smoke fit). `items(S)` counts the
+  launch's own superblocks (128 routes for the wide unsplit E4M3 launch, else
+  64); each decodes its block's wire share once, in whole waves (tessera#2660).
+  On GB10 Qwen4-35B-A3B's 8192 x 2048 `q_proj` role splits in three at M = 1.
 - **A split the kernel sums itself (`fixup=True`: the E4M3 module launch).**
   `dense_k_split_makespan`: the integer minimiser of the launch's
   makespan, `ceil(S * items / sms) * sms * (item * ceil(nk / S) / nk + c) +

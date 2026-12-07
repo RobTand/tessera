@@ -110,7 +110,8 @@ def _split(role, m):
     """The K split the one-role launch runs at ``m`` rows (``dense_k_split``:
     the reduce launch's bandwidth model)."""
     sms = rf._sm_count(torch.cuda.current_device())
-    return rf.dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words)
+    return rf.dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words,
+                            library=role.library)
 
 
 def _fused(role, xq, a, out=None, counter=None):
@@ -339,7 +340,7 @@ def test_dense_forward_on_the_glm_role_shapes(role_name, rows, cols, row_cut, fa
     w64 = _fp64_weight(expert, family)
     failures = []
     for m in GLM_M_CASES:
-        s = rf.dense_k_split(m, rows, cols, sms, fixup=False)
+        s = rf.dense_k_split(m, rows, cols, sms, fixup=False, library=role.library)
         _x, xq, a = _inputs(family, m, cols, 1300 + m)
         a64 = xq.double() * a.double()[:, None] if family == "e4m3" else xq.double()
         r, bound = _glm_bound(family, a64, w64, cols, s)
@@ -606,32 +607,33 @@ def test_the_reduce_launch_split_prices_whole_waves():
     assert rf.dense_k_split(1, 8192, 2048, 48, fixup=False, tile_words=tile_words, two_term=True) == 3
 
 
-def _per_role_split(m, rows, cols, sms, words=None, cap=None):
-    """The per-role model restated: whole waves of the persistent grid, each
-    paying ``DENSE_ITEM_FIXED_BYTES``, plus ``2 S M N 4`` of fp32 partials,
-    minimised over ``1 .. cap`` (``dense_split_max``, ``K / 64``, by default)."""
-    if m <= 0:
-        return 1
-    items0 = -(-m // rf.BM) * -(-rows // rf.BN)
-    wire = rows * cols // 2 if words is None else rows * words * 4 // 512
-
-    def cost(s):
-        items = s * items0
-        return -(-items // sms) * sms * (wire / items + rf.DENSE_ITEM_FIXED_BYTES) + 2.0 * s * m * rows * 4
-    return min(range(1, (cap or cols // rf.BK // 2) + 1), key=lambda s: (cost(s), s))
+def test_the_unsplit_launch_is_priced_at_its_wide_superblock(monkeypatch):
+    """tessera#2660: from M = 65 the unsplit one-term E4M3 launch decodes each block once at 128 routes, a
+    split one once per 64.  GB10 (Flux f6sAm4X8xby), 4096 x 6144, M = 65: 167.9 us unsplit, 244.8 us at S = 2."""
+    n, k, m, launched = 4096, 6144, 65, []
+    monkeypatch.setattr(rf, "_ext", lambda library: types.SimpleNamespace(
+        dense_forward=lambda *a: launched.append(a[13])))
+    monkeypatch.setattr(rf, "_sm_count", lambda index: 48)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    role = rf.FusedDenseWindowRole(
+        family="e4m3", rows=n, cols=k, words=None, table16=torch.zeros(1, dtype=torch.uint8), init=None,
+        has_init=None, wscale=None, runs=None, bdesc=None, tile_words=16 * k * 1088 // 256, slot_words=12)
+    rf.dense_forward(role, torch.zeros(m, k), torch.ones(m), torch.empty(m, n), torch.zeros(1))
+    assert launched == [1]
 
 
 def test_the_reduce_launch_k_split_is_the_bandwidth_model():
-    """Pure arithmetic: for a launch whose split the reduce kernel sums,
-    ``dense_k_split`` is the bandwidth model, restated by ``_per_role_split``
-    (tessera#2660 counts whole waves; tessera#805 cuts it at ``dense_split_max``)."""
+    """Pure arithmetic: for a launch whose split the reduce kernel sums, ``dense_k_split`` is the bandwidth
+    model inside ``dense_split_max`` (tessera#805).  Whatever the fixed and partial costs, it splits only where
+    each SM streams less in whole waves (tessera#2660): ``ceil(items(S) / sms) / S < ceil(items(1) / sms)``,
+    the unsplit items at the library's own superblock."""
     sms = 48
 
     def split(*args, **kw):
         return rf.dense_k_split(*args, fixup=False, **kw)
 
-    def restated(m, rows, cols):
-        return _per_role_split(m, rows, cols, sms)
+    def waves(m, rows, s, bm):
+        return -(-(s * -(-rows // rf.BN) * -(-m // bm)) // sms)
 
     for model in (split, rf.dense_k_split_bandwidth):
         assert model(0, 256, 4096, sms) == 1
@@ -644,14 +646,18 @@ def test_the_reduce_launch_k_split_is_the_bandwidth_model():
     for rows, cols in shapes:
         for m in (*range(1, 257), 512, 2048, 2049, 8192):
             got = split(m, rows, cols, sms)
-            assert got == rf.dense_k_split_bandwidth(m, rows, cols, sms) == restated(m, rows, cols), (m, rows, cols)
+            assert got == rf.dense_k_split_bandwidth(m, rows, cols, sms)
             assert 1 <= got <= rf.dense_split_max(cols)
+            assert got == 1 or waves(m, rows, got, rf.BM) / got < waves(m, rows, 1, rf.BM), (m, rows, cols, got)
+            wide = split(m, rows, cols, sms, library="e4m3mma")
+            bm1 = rf.superblock_rows("e4m3mma", 2, m, dense=True)
+            assert wide == 1 or waves(m, rows, wide, rf.BM) / wide < waves(m, rows, 1, bm1), (m, rows, cols, wide)
             # the wire is the role's own words per tile: rate 4 restates the default
             assert split(m, rows, cols, sms, tile_words=64 * cols) == got
     # The reduce launch's model is cut at dense_split_max (tessera#805), not
     # at the in-kernel fixup's tighter dense_fixup_split_max.
-    assert split(1, 32, 4096, sms) == restated(1, 32, 4096) <= rf.dense_split_max(4096)
-    assert split(1, 4096, 128, sms) == restated(1, 4096, 128) <= rf.dense_split_max(128)
+    assert split(1, 32, 4096, sms) <= rf.dense_split_max(4096)
+    assert split(1, 4096, 128, sms) <= rf.dense_split_max(128)
     assert split(1, 256, 4096, sms) > 1
     light = split(32, 256, 4096, sms, tile_words=16 * 4096)
     heavy = split(32, 256, 4096, sms, tile_words=128 * 4096)
@@ -809,19 +815,6 @@ def test_every_split_the_model_picks_keeps_two_chunks_per_item():
     assert rf.dense_k_split(1, 128, 256, 48, fixup=False) == 4
 
 
-def test_the_per_role_split_on_the_glm_roles():
-    """Every GLM-5.3 role on GB10 (48 SMs) takes the restated per-role model
-    within ``dense_split_max`` at every rate 1..16, M up to 128 and four
-    prefill sizes."""
-    for name, (rows, cols) in GLM_DENSE_ROLES.items():
-        for rate in range(1, 17):
-            tile_words = 16 * cols * rate
-            for m in (*range(1, 129), 256, 512, 2048, 2049, 8192):
-                want = _per_role_split(m, rows, cols, 48, tile_words)
-                assert rf.dense_k_split(m, rows, cols, 48, fixup=False, tile_words=tile_words) == want, \
-                    (name, rate, m, want)
-
-
 @cuda
 @pytest.mark.parametrize("family", LIBRARY_IDS, indirect=True)
 def test_a_split_that_leaves_an_item_one_chunk_is_refused_by_name(family):
@@ -932,7 +925,7 @@ def _within_bound(family, q256, cols, cap=8):
     sms = rf._sm_count(torch.cuda.current_device())
     w64 = fb.fp64_weight(expert, family)
     for m in (1, 64, 200):
-        s = rf.dense_k_split(m, ROWS, cols, sms, fixup=False, tile_words=role.tile_words)
+        s = _split(role, m)
         _x, xq, a = _inputs(family, m, cols, 7400 + m + q256)
         a64 = xq.double() * a.double()[:, None] if family == "e4m3" else xq.double()
         r, bound = fb.dense_bound(family, a64, w64, cols, s)
@@ -1266,7 +1259,7 @@ def test_dense_random_mixes_inside_every_pair_decode_exactly(family, r):
         w64 = fb.fp64_weight(expert, family)
         one_pass_m = rf.BM * -(-sms // (ROWS // rf.BN))
         for m in (1, one_pass_m):
-            s = rf.dense_k_split(m, ROWS, COLS, sms, fixup=False, tile_words=role.tile_words)
+            s = _split(role, m)
             _x, xq, a = _inputs(family, m, COLS, 8200 + m + q256)
             r64, bound = fb.dense_bound(family, _a64(family, xq, a), w64, COLS, s)
             fb.check_within(_fused(role, xq, a), r64, bound,
