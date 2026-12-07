@@ -880,9 +880,8 @@ def window_table_reach(
     )
 
 
-# The retired front-form _step with unroll 32 beat torch through R=11 on
-# GB10 at L=14 and 1024x1024. Best-form inherits that dispatch limit.
-# All wire rates (1..8) fit. TESSERA_WINDOW_FUSED_MAX_RATE overrides it.
+# Triton fallback crossover from the GB10 L=14, 1024x1024 front-form scan.
+# Native CUDA kernels also qualify above it unless the caller sets a rate cap.
 # See docs/measurements/tessera-window-viterbi-scan-2026-09-02.md.
 WINDOW_FUSED_MAX_RATE = 11
 
@@ -1093,8 +1092,8 @@ def viterbi_window(
 
     ``weights`` is the same per-POSITION branch-metric weight as
     ``viterbi_columns`` takes; ``chunk`` bounds the column batch, since the
-    cost front is ``2^L`` floats per column and the traceback ``2^(L-R)``
-    bytes per position per column.  ``chunk=None`` is
+    cost front holds ``2^L`` floats per column and the traceback holds
+    ``2^(L-R)`` predecessors per position per column.  ``chunk=None`` is
     ``window_cost.window_chunk``: 512 columns, or fewer when their scratch on
     the path that runs exceeds ``WINDOW_CHUNK_BYTES`` (tessera#2566).  The code
     uses an explicit ``chunk`` as given.
@@ -1110,14 +1109,11 @@ def viterbi_window(
     fixed, which is also the sense in which the fused path below returns "the
     identical sse float".
 
-    ``impl`` picks the machine, never the answer.  ``"reference"`` is the
-    torch chain below -- the definition, and the only path on CPU;
-    ``"fused"`` is the Triton step kernel in ``window_viterbi``, which
-    matches the reference states, and the SSE at one chunk, for valid costs. ``"auto"`` takes the fused path
-    on CUDA inputs when Triton is present **and the rate is at or below
-    ``WINDOW_FUSED_MAX_RATE``**, and the reference otherwise.  ``"fused"``
-    asked for explicitly is still honoured above the crossover: the crossover
-    governs the choice ``auto`` makes, not what the caller may demand.
+    ``"reference"`` uses torch. On eligible CUDA inputs, ``"auto"`` uses a
+    native CUDA kernel when available, or Triton through ``WINDOW_FUSED_MAX_RATE``.
+    All other inputs use the reference. An explicit ``TESSERA_WINDOW_FUSED_MAX_RATE``
+    sets the maximum rate for both fused backends in ``"auto"`` mode.
+    ``"fused"`` requests the fused path at any rate and ignores the cap.
 
     On CPU with the float32 default dtype, the reference runs as
     :func:`_viterbi_window_cpu`, the same chain without its per-step copies,
@@ -1154,9 +1150,15 @@ def viterbi_window(
     fan = 1 << rate                                  # predecessors per state
     low = size >> rate                               # low classes
     if impl != "reference":
-        from .window_viterbi import fused_available, viterbi_window_fused
+        from .window_viterbi import fused_available, has_native_cuda_kernel, viterbi_window_fused
 
-        wanted = impl == "fused" or rate <= _fused_max_rate()
+        wanted = impl == "fused"
+        if impl == "auto":
+            max_rate = _fused_max_rate()
+            wanted = rate <= max_rate or (
+                os.environ.get("TESSERA_WINDOW_FUSED_MAX_RATE") is None
+                and targets.is_cuda and has_native_cuda_kernel(device, window_bits, rate, vectors)
+            )
         if targets.is_cuda and fused_available() and wanted:
             return viterbi_window_fused(targets, vectors, window_bits, rate,
                                         weights=weights, chunk=chunk,

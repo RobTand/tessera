@@ -58,6 +58,7 @@ from .window_cost import WINDOW_CHUNK_BYTES, WindowCost, require_window_chunk, t
 __all__ = [
     "IndexedWindowTable",
     "fused_available",
+    "has_native_cuda_kernel",
     "viterbi_window_fused",
     "window_plan_cache_clear",
 ]
@@ -854,6 +855,13 @@ def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
             or _triton_override_active()):
         return None
     return kind if _cuda_ext(device) is not None else None
+
+
+def has_native_cuda_kernel(device, window_bits: int, rate: int,
+                           vectors: torch.Tensor | IndexedWindowTable) -> bool:
+    """Return whether the fused path selects CUDA C++ for this table and rate."""
+    return _select_cuda_kind(device, window_bits, rate, int(vectors.shape[1]),
+                             isinstance(vectors, IndexedWindowTable)) is not None
 
 
 #: Zero selects a flat scan. Positive values unroll the runtime loop.

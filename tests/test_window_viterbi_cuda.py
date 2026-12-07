@@ -131,6 +131,41 @@ def test_cuda_kernels_cover_the_whole_l14_ladder(monkeypatch):
     assert not missing, f"ladder rates left on Triton: {missing}"
 
 
+@pytest.mark.parametrize("impl,window_bits,native,cap,unroll,expected", [
+    ("auto", 14, True, None, None, "fused"),
+    ("auto", 14, False, None, None, "reference"),
+    ("auto", 12, True, None, None, "reference"),
+    ("auto", 14, True, None, "2", "reference"),
+    ("auto", 14, True, "11", None, "reference"),
+    ("auto", 14, True, "eight", None, "error"),
+    ("fused", 14, True, "eight", None, "fused"),
+])
+def test_high_rate_public_dispatch(monkeypatch, impl, window_bits, native, cap, unroll, expected):
+    class CudaTarget(torch.Tensor):
+        is_cuda = True  # Exercise CUDA dispatch with CPU storage for the reference.
+
+    targets = torch.zeros(1, 1).as_subclass(CudaTarget)
+    vectors = torch.zeros(1 << window_bits, 1)
+    fused = object()
+    monkeypatch.setattr(wv, "fused_available", lambda: True)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: fused if native else None)
+    monkeypatch.setattr(wv, "viterbi_window_fused", lambda *args, **kwargs: fused)
+    for key, value in (("TESSERA_WINDOW_FUSED_MAX_RATE", cap), (wv._SCAN_UNROLL_ENV, unroll)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    for rate in range(12, window_bits + 1):
+        if expected == "error":
+            with pytest.raises(GrammarError, match="TESSERA_WINDOW_FUSED_MAX_RATE='eight'"):
+                viterbi_window(targets, vectors, window_bits, rate, impl=impl)
+        else:
+            result = viterbi_window(targets, vectors, window_bits, rate, impl=impl)
+            route = "fused" if result is fused else "reference"
+            assert route == expected, f"L={window_bits} R={rate}: expected {expected}, got {route}"
+
+
 def test_cuda_routing_agrees_with_the_compiled_launch_shapes(monkeypatch):
     """Python routes exactly the (kind, rate) arms the bindings compile, and ``_cuda_bc``
     reaches exactly their ``bc`` arms at every width: a shape routed to a missing arm is
