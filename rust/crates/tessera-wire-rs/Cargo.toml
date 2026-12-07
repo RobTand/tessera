@@ -13,6 +13,9 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[lints.rust]
+unsafe_code = "deny"
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
