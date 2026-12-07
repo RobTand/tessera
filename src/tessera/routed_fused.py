@@ -1770,7 +1770,9 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
     with ``wire = rows * tile_words * 4 / 512`` -- the wire bytes, from the
     words per 512-row tile (``rows * cols / 2`` at rate 4, the default when
     ``tile_words`` is not given) -- and ``c =`` :data:`DENSE_ITEM_FIXED_BYTES`.
-    The partial term keeps a large ``m`` unsplit.  The minimiser over ``1 ..
+    Once ``m`` is large enough for the partial-traffic term to dominate (or
+    wide unsplit superblocks win), it returns ``1``; small-row non-wide roles
+    can still split past ``m = 128`` (tessera#2672).  The minimiser over ``1 ..
     dense_split_max(K)`` (the legality bound, tessera#805) is returned, the
     smaller ``S`` on a tie.
     """

@@ -8569,8 +8569,10 @@ each write an fp32 partial of their K range and `dense_reduce_kernel` sums the
 S partials in a fixed order before the one epilogue (`(acc * a_scale) *
 w_scale` for E4M3, `acc * w_scale` for BF16) and the
 one bf16 rounding; `dense_k_split(m, rows, cols, sms)` is the per-role
-model below (tessera#2660) over `1 .. K/64`. Its partial-traffic term keeps a
-large M, prefill included, on the unsplit kernel. `K/64` is `dense_split_max`, the launch's legality bound,
+model below (tessera#2660) over `1 .. K/64`. Once `m` is large enough for the
+partial-traffic term to dominate (or wide unsplit superblocks win), it returns
+the unsplit kernel; small-row non-wide roles can still split past `m = 128`
+(tessera#2672). `K/64` is `dense_split_max`, the launch's legality bound,
 not a tuning choice: the producers write an item's descriptor slot when they
 claim it, two items ahead of the consumers at most, and the consumers read the
 slot once, at item start. So every split item keeps two K chunks
