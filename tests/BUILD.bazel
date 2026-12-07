@@ -34091,6 +34091,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:_wire_rs",
         "//src/tessera:alphabet",
         "//src/tessera:container",
         "//src/tessera:decode",

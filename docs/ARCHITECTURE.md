@@ -832,7 +832,10 @@ glibc cannot match a later `dlopen` of a reused `/proc/self/fd/N` name to it. A 
 `int32`; a tensor off the CPU or of another dtype; a rate that is not an exact `int`), the bridge returns `None` and
 the Python reference runs and raises with its own message. The engine itself returns DECLINED for a value it cannot
 reproduce exactly, with the same effect. Every other status but OK (bad argument, caught panic) raises
-`WireEngineError`. The bridge allocates every output itself, and the engine refuses an output that overlaps an input. The `extern "C"` function runs inside `catch_unwind`. Before it
+`WireEngineError`. The bridge marshals its own snapshot of every argument: rates only from a `tuple` or `list` of
+exact `int`s, bounded before any narrowing; window tables and start states only in the 1-D shapes the reference reads
+the same way; and every array C-contiguous and aligned, copied when it is not. It allocates every output itself. The
+engine proves each output disjoint from every input, from the raw addresses, before it makes any slice. The `extern "C"` function runs inside `catch_unwind`. Before it
 writes, it checks that the pointer is not null and is aligned, and that the extent is at most `isize::MAX` bytes and
 does not wrap the address space. All of this arithmetic is checked, not saturating. The parity tests run in every pytest session. They count what the engine served: 0 when no
 library is set, and every in-domain call when one is.

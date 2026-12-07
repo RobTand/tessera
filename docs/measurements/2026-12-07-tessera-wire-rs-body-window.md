@@ -103,6 +103,40 @@ executor has no library, so they ran with the engines off.
 **Cargo** (Flux `f6xhDrPJcwq`): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and
 `cargo test --release --locked` (13 passed), offline.
 
+## Review R1 fixes (library `681581c9`)
+
+Codex R1 found two P0 and four P1 defects. The library is now
+`681581c93d2f01036e44a1607b614234bc3e9f49a0b185e6e772910df62e7120` (Flux `f6yMr4GyRfu`, crate tree
+`ae83cf83`; 18 cargo tests).
+
+- **Slices before the overlap check (P0).** The C ABI made `&[T]` and `&mut [T]` and only then checked for overlap.
+  It now turns every pointer into a checked byte range and proves the output disjoint from each input first.
+- **The marshalled rates were not checked against the plane (P0).** The bridge now marshals its own snapshot of a
+  `tuple` or `list` of exact `int`s, bounded as Python ints, and checks it is `(cols,)`.
+- **Unaligned CPU tensors raised `WireEngineError` (P1).** Every array is now C-contiguous and aligned, copied when it
+  is not.
+- **Shapes the reference reads differently were served (P1).** 2-D tables and start states now decline, and a rate
+  beyond `int64` declines instead of raising `OverflowError`.
+- **Rayon's global pool (P1).** A forked child waited forever on its parent's workers. The engines now use their own
+  pool (`pool.rs`): bounded by the usable CPUs, rebuilt in a forked child, sequential when it cannot be built.
+- **Empty geometry and unchecked strides (P1).** Zero rows return at once, and the band strides and pack bit totals
+  are checked.
+
+**Pre-fix RED** (Flux `f6yNHVTcoLb`: source and library at `235af9ffb`, tests from `98fd9f46b`): 7 failed, 130
+passed. `test_a_rate_list_that_does_not_match_the_plane_declines` and `test_unaligned_cpu_tensors_are_served`:
+`WireEngineError: ... returned status 3`. `[rate_huge]`: `OverflowError` where the reference raises `GrammarError`.
+`[table_2d]`: a tensor where the reference raises `RuntimeError`. `[start_2d]`: the engine served a call the reference
+reads differently. `test_a_declined_census_runs_the_reference`: zeros returned for a declined census.
+`test_a_forked_child_runs_the_engines`: `subprocess.TimeoutExpired` after 120 s, the child waiting on its parent's
+pool.
+
+**After** (Flux `f6yP5uwWUX1`, 20 files, `-n 8`): both arms 1052 passed / 102 skipped; the engine arm served 1,025
+calls and declined 8. **Mutants** (Flux `f6yP69yRgEK`): control 41/41; all eight mutants RED, the new one a pool that
+ignores its owner's process ID (the fork test times out). **A/B** (Flux `f6yP6L24oyq`, 20 CPUs): every output
+identical; on the 117 MB plane unpack 4230 -> 245 ms, pack 6050 -> 293 ms, window 6877 -> 56 ms; `read_unit_artifact`
+1.44-3.67x. With one Rayon thread, unpack of that plane took 2629 ms (1567 ms in the first A/B); this shared host also
+moved the Python baseline between jobs, and the cause was not isolated.
+
 ## Found on the way
 
 `trellis.body_bits` and `pack_body` give a zero-rate BODY column `span - 1` label bits per super-symbol at

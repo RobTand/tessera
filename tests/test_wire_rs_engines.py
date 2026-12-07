@@ -7,11 +7,15 @@ with Python and proves nothing.
 """
 
 import contextlib
+import os
+import signal
+import subprocess
+import sys
 
 import pytest
 import torch
 
-from _wire_rs_fixtures import LIB, enabled, served  # noqa: F401
+from _wire_rs_fixtures import LIB, calls, enabled, served  # noqa: F401
 from tessera import native_hooks
 
 
@@ -64,7 +68,7 @@ def test_body_pack_and_unpack_match_the_reference(enabled, served, rates, span, 
     assert pack_body(body.long(), rates, span) == plane
     got = unpack_body(plane, rates, rows, "cpu", span)
     assert got.dtype == want.dtype and got.is_contiguous() and torch.equal(got, want)
-    assert served["ok"] == (3 if LIB else 0)
+    assert served == calls(twr_pack_body_u8=1, twr_pack_body_i64=1, twr_unpack_body=1)
 
 
 @pytest.mark.parametrize("rates, span, rows", [((9, 12, 3, 20, 31), 1, 21), ((9, 4, 15, 30), 2, 18)])
@@ -79,7 +83,7 @@ def test_wide_fields_pack_like_the_reference(enabled, served, rates, span, rows)
         plane = pack_body(body, rates, span)
         assert torch.equal(unpack_body(plane, rates, rows, "cpu", span).long(), body)
     assert pack_body(body, rates, span) == plane
-    assert served["ok"] == (1 if LIB else 0)
+    assert served == calls(twr_pack_body_i64=1)
 
 
 def test_a_zero_rate_above_span_one_declines_to_the_reference(enabled, served):
@@ -95,7 +99,7 @@ def test_a_zero_rate_above_span_one_declines_to_the_reference(enabled, served):
         want = unpack_body(plane, rates, rows, "cpu", span)
     assert pack_body(body, rates, span) == plane
     assert torch.equal(unpack_body(plane, rates, rows, "cpu", span), want)
-    assert served["ok"] == 0
+    assert served == calls()
 
 
 @pytest.mark.parametrize("value, message", [(16, "value out of range for a 4-bit field"),
@@ -108,7 +112,7 @@ def test_a_body_value_that_does_not_fit_raises_the_reference_message(enabled, se
     body[5, 1] = value
     with pytest.raises(GrammarError, match=message):
         pack_body(body, (4, 4, 4))
-    assert served["ok"] == 0
+    assert served == calls()
 
 
 def _window_unit(rng, rates, window_bits, rows, start):
@@ -134,7 +138,8 @@ def test_window_codes_match_the_reference(enabled, served, rates, window_bits, r
         want = _replay_window_codes(unit, table, code_dtype)
     got = _replay_window_codes(unit, table, code_dtype)
     assert got.dtype == want.dtype == code_dtype and torch.equal(got, want)
-    assert served["ok"] == (1 if LIB else 0)
+    symbol = "twr_window_codes_u8" if code_dtype is torch.uint8 else "twr_window_codes_i32"
+    assert served == calls(**{symbol: 1})
 
 
 def test_a_window_rate_outside_the_window_raises_the_reference_message(enabled, served):
@@ -144,7 +149,7 @@ def test_a_window_rate_outside_the_window_raises_the_reference_message(enabled, 
     unit = _window_unit(torch.Generator().manual_seed(5), (4, 0, 4), 8, 16, None)
     with pytest.raises(GrammarError, match="rate 0 does not fit a 8-bit window"):
         _replay_window_codes(unit, torch.arange(256), torch.uint8)
-    assert served["ok"] == 0
+    assert served == calls()
 
 
 def _families():
@@ -206,4 +211,128 @@ def test_encode_read_and_shard_are_identical_with_the_engines(enabled, served, g
         if isinstance(a, torch.Tensor):
             assert a.dtype == b.dtype and torch.equal(a, b)
     assert torch.equal(got[2], got[4])
-    assert (served["ok"] > 0) is bool(LIB)
+    window = served["twr_window_codes_u8"] + served["twr_window_codes_i32"]
+    packed = served["twr_pack_body_u8"] + served["twr_pack_body_i64"]
+    if LIB:
+        assert served["twr_unpack_body"] > 0 and packed > 0
+        assert (window > 0) is (manifest.body is BodyKind.WINDOW)
+    else:
+        assert served == calls()
+
+
+# -- the bridge marshals only what the reference would read the same way ------
+
+
+def test_a_rate_list_that_does_not_match_the_plane_declines(enabled, served):
+    """The bridge marshals its own snapshot of the rates and checks it against the plane."""
+    from tessera import _wire_rs
+
+    body = torch.zeros(8, 3, dtype=torch.uint8)
+    for rates in ([4, 4], [4, 4, 4, 4], (4, 4, 2**70), iter((4, 4, 4))):
+        assert _wire_rs.pack_body(body, rates, 1) is None
+    assert served == calls()
+
+
+def _unaligned(values: torch.Tensor) -> torch.Tensor:
+    """``values`` copied into CPU storage that starts one byte past an aligned address."""
+    raw = bytearray(values.numel() * values.element_size() + 1)
+    view = torch.frombuffer(raw, dtype=values.dtype, offset=1, count=values.numel()).view(values.shape)
+    view.copy_(values)
+    assert view.data_ptr() % values.element_size() != 0
+    return view
+
+
+def test_unaligned_cpu_tensors_are_served(enabled, served):
+    """A valid CPU tensor at an unaligned address is copied, never refused as a bad argument."""
+    from tessera.decode import _replay_window_codes
+    from tessera.wire import pack_body
+
+    rates, span, rows = (3, 4, 5) * 7, 1, 40
+    body = _random_body(torch.Generator().manual_seed(3), rates, span, rows).long()
+    with _reference():
+        plane = pack_body(body, rates, span)
+    assert pack_body(_unaligned(body), rates, span) == plane
+    rng = torch.Generator().manual_seed(4)
+    start = torch.randint(0, 1 << 8, (len(rates),), generator=rng)
+    unit = _window_unit(rng, rates, 8, rows, _unaligned(start))
+    table = _unaligned(torch.randint(0, 200, (256,), generator=rng, dtype=torch.int32))
+    with _reference():
+        want = _replay_window_codes(unit, table, torch.int32)
+    assert torch.equal(_replay_window_codes(unit, table, torch.int32), want)
+    assert served == calls(twr_pack_body_i64=1, twr_window_codes_i32=1)
+
+
+def _outcome(call):
+    """``call()``'s value, or the type and message of what it raised."""
+    try:
+        return call()
+    except Exception as exc:  # the reference's own refusal is the outcome compared
+        return type(exc), str(exc)
+
+
+@pytest.mark.parametrize("case", ["table_2d", "table_long", "start_2d", "start_scalar", "rate_huge"])
+def test_shapes_and_ints_the_reference_reads_differently_decline(enabled, served, case):
+    """Tables and start states of other shapes, and rates beyond int64, go to the reference."""
+    from tessera.decode import _replay_window_codes
+
+    rng = torch.Generator().manual_seed(21)
+    rates, l_bits, rows = (4, 3, 4), 8, 12
+    unit = _window_unit(rng, rates, l_bits, rows, None)
+    table = torch.randint(0, 200, (256,), generator=rng)
+    if case == "table_2d":
+        table = table.reshape(256, 1)
+    elif case == "table_long":
+        table = torch.cat([table, table])
+    elif case == "start_2d":
+        unit.initial_state = torch.randint(0, 256, (3, 1), generator=rng)
+    elif case == "start_scalar":
+        unit.initial_state = torch.tensor([7])
+    else:
+        unit.rates = (4, 2**70, 4)
+    with _reference():
+        want = _outcome(lambda: _replay_window_codes(unit, table, torch.uint8))
+    got = _outcome(lambda: _replay_window_codes(unit, table, torch.uint8))
+    if isinstance(want, torch.Tensor):
+        assert isinstance(got, torch.Tensor) and got.shape == want.shape and torch.equal(got, want)
+    else:
+        assert got == want
+    assert served == calls()
+
+
+_FORK = """
+import os, sys, warnings
+import torch
+from tessera import _wire_rs
+from tessera.wire import pack_body, unpack_body
+
+served = []
+real = _wire_rs._call
+_wire_rs._call = lambda lib, name, *args: served.append(real(lib, name, *args)) or served[-1]
+enabled = _wire_rs.enable()
+rates, rows = (4,) * 300, 512
+body = torch.randint(0, 16, (rows, 300), generator=torch.Generator().manual_seed(8), dtype=torch.uint8)
+plane = pack_body(body, rates, 1)  # the parent's pool exists, with live workers, from here on
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)  # fork() of a multi-threaded process
+    pid = os.fork()
+if pid == 0:
+    before = sum(served)
+    ok = torch.equal(unpack_body(plane, rates, rows, "cpu", 1), body) and pack_body(body, rates, 1) == plane
+    os._exit(0 if ok and sum(served) - before == 2 * enabled else 1)
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status) or (sum(served) != enabled))
+"""
+
+
+def test_a_forked_child_runs_the_engines(enabled):
+    """A child forked while the parent's pool has live workers builds its own pool instead of
+    waiting on workers that do not exist in the child, and both are served by the engines."""
+    env = dict(os.environ, RAYON_NUM_THREADS="2", PYTHONPATH=os.pathsep.join(sys.path))
+    proc = subprocess.Popen([sys.executable, "-c", _FORK], env=env, start_new_session=True)
+    try:
+        code = proc.wait(timeout=120)  # a bound on failure, not the expected time
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        pytest.fail("the forked child never finished: an engine waited on its parent's pool")
+    assert code == 0

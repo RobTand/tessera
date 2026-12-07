@@ -281,21 +281,32 @@ def _call(lib, name: str, *args) -> bool:
     return status == _OK
 
 
-def _exact_ints(values, low: int, high: int) -> "np.ndarray | None":
-    """``values`` as a uint8 array when each is exactly an ``int`` in ``low..high``."""
-    if not all(type(value) is int for value in values):
+def _exact_ints(values, cols: int, low: int, high: int) -> "np.ndarray | None":
+    """``values`` as a ``(cols,)`` uint8 array when it is a ``tuple`` or ``list`` of
+    exactly ``cols`` exact ``int``s in ``low..high``, or ``None``.
+
+    The bounds are checked on the Python ints, before any narrowing, and the
+    snapshot taken here is the one marshalled: a list that changes later, or a
+    lazy iterable the reference would still need, never reaches the engine.
+    """
+    if type(values) is not tuple and type(values) is not list:
         return None
-    row = np.array(values, dtype=np.int64).reshape(-1)
-    if row.size and (row.min() < low or row.max() > high):
+    snapshot = tuple(values)
+    if len(snapshot) != cols or not all(type(v) is int and low <= v <= high for v in snapshot):
         return None
-    return row.astype(np.uint8)
+    return np.array(snapshot, dtype=np.uint8)
+
+
+def _aligned(array, dtype=None) -> np.ndarray:
+    """``array`` as a C-contiguous, aligned array of ``dtype``: a copy only when it is not."""
+    return np.require(array, dtype, ("C_CONTIGUOUS", "ALIGNED"))
 
 
 def _host(tensor: torch.Tensor, dtypes) -> "np.ndarray | None":
-    """A C-contiguous host array over ``tensor``'s values, or ``None`` off the domain."""
+    """An aligned, C-contiguous host array over ``tensor``'s values, or ``None`` off the domain."""
     if tensor.device.type != "cpu" or tensor.dtype not in dtypes:
         return None
-    return np.ascontiguousarray(tensor.detach().resolve_neg().numpy())
+    return _aligned(tensor.detach().resolve_neg().numpy())
 
 
 def scale_classes(clip_exponent) -> "bytes | None":
@@ -304,8 +315,7 @@ def scale_classes(clip_exponent) -> "bytes | None":
     if lib is None or type(clip_exponent) is not int or clip_exponent not in _INT32:
         return None
     out = ctypes.create_string_buffer(SCALE_WORDS)
-    _call(lib, "twr_scale_classes", clip_exponent, out, SCALE_WORDS)
-    return out.raw
+    return out.raw if _call(lib, "twr_scale_classes", clip_exponent, out, SCALE_WORDS) else None
 
 
 def unpack_body(packed: np.ndarray, rate_row: np.ndarray, first: np.ndarray, span: int, rows: int):
@@ -318,11 +328,12 @@ def unpack_body(packed: np.ndarray, rate_row: np.ndarray, first: np.ndarray, spa
     """
     lib = engine()
     cols = rate_row.size
-    if lib is None or not rows * cols or rate_row.min() < (span > 1) or rate_row.max() > 8:
+    if (lib is None or not rows * cols or rate_row.shape != (cols,) or first.shape != (cols,)
+            or rate_row.min() < (span > 1) or rate_row.max() > 8):
         return None
-    rates = rate_row.astype(np.uint8)
-    plane = np.ascontiguousarray(packed, dtype=np.uint8)
-    cursors = np.ascontiguousarray(first, dtype=np.uint64)
+    rates = _aligned(rate_row, np.uint8)
+    plane = _aligned(packed, np.uint8)
+    cursors = _aligned(first, np.uint64)
     out = np.zeros((rows, cols), dtype=np.uint8)
     served = _call(lib, "twr_unpack_body", plane.ctypes.data, plane.size, rates.ctypes.data,
                    cursors.ctypes.data, cols, span, rows, out.ctypes.data, out.size)
@@ -338,8 +349,8 @@ def pack_body(body_bits: torch.Tensor, rates, span: int) -> "bytes | None":
     if lib is None or type(span) is not int or not rows * cols:
         return None
     values = _host(body_bits, (torch.uint8, torch.int64))
-    row = None if values is None else _exact_ints(rates, int(span > 1), 32 - (span > 1))
-    if row is None:
+    row = None if values is None else _exact_ints(rates, cols, int(span > 1), 32 - (span > 1))
+    if row is None or values.shape != (rows, cols):
         return None
     bits = int(((span * row.astype(np.int64) + span - 1) * (rows // span) * (row > 0)).sum())
     out = np.zeros(-(-bits // 8), dtype=np.uint8)
@@ -355,15 +366,19 @@ def window_codes(body_bits: torch.Tensor, rates, window_bits, start, table: torc
     if lib is None or body_bits.dim() != 2 or type(window_bits) is not int:
         return None
     rows, cols = body_bits.shape
+    # The reference indexes ``table`` and ``start`` by their first axis: only the exact
+    # 1-D shapes it reads as one code per state and one state per column are served.
+    if (not rows * cols or not 1 <= window_bits <= _MAX_WINDOW_BITS
+            or table.dim() != 1 or table.shape[0] != 1 << window_bits
+            or (start is not None and (start.dim() != 1 or start.shape[0] != cols))):
+        return None
     bits = _host(body_bits, (torch.uint8,))
     codes = None if bits is None else _host(table, (torch.uint8, torch.int32))
-    row = None if codes is None else _exact_ints(rates, 0, 255)
+    row = None if codes is None else _exact_ints(rates, cols, 0, 255)
     starts = None if start is None else _host(start, (torch.int64, torch.int32, torch.int16, torch.uint8))
-    if (row is None or bits is None or codes is None or not rows * cols or row.size != cols
-            or not 1 <= window_bits <= _MAX_WINDOW_BITS or codes.size != 1 << window_bits
-            or (start is not None and (starts is None or starts.size != cols))):
+    if row is None or (start is not None and starts is None):
         return None
-    starts = None if starts is None else np.ascontiguousarray(starts.reshape(-1), dtype=np.int64)
+    starts = None if starts is None else _aligned(starts, np.int64)
     out = np.zeros((rows, cols), dtype=codes.dtype)
     name = "twr_window_codes_u8" if codes.dtype == np.uint8 else "twr_window_codes_i32"
     served = _call(lib, name, bits.ctypes.data, bits.size, row.ctypes.data, cols,

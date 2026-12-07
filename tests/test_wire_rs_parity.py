@@ -21,7 +21,7 @@ import types
 
 import pytest
 
-from _wire_rs_fixtures import LIB, enabled, served  # noqa: F401
+from _wire_rs_fixtures import LIB, calls, enabled, served  # noqa: F401
 from tessera import _wire_rs, native_hooks, scale_codec
 
 _F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
@@ -553,6 +553,16 @@ def test_an_engine_defect_status_raises(fresh, tmp_path, monkeypatch, status):
         scale_codec.legal_set_digest(0)
 
 
+def test_a_declined_census_runs_the_reference(fresh, tmp_path, monkeypatch):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    stub = _library(twr_scale_classes=4)
+    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: stub)
+    fresh("rust", str(lib), _pin_of(lib))
+    assert _wire_rs.enable() is True
+    assert _wire_rs.scale_classes(0) is None
+
+
 def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
@@ -610,7 +620,7 @@ def test_scale_census_matches_the_reference(enabled, served, clip):
         census[key] = census.get(key, 0) + 1
     served_census = scale_codec.classification_census(clip)
     assert list(served_census.items()) == list(census.items())
-    assert served["ok"] == (3 if LIB else 0)
+    assert served == calls(twr_scale_classes=3)
 
 
 def test_scale_census_out_of_domain_falls_back_to_the_reference(enabled, served):
@@ -620,5 +630,4 @@ def test_scale_census_out_of_domain_falls_back_to_the_reference(enabled, served)
         with pytest.raises(TypeError, match="clip exponent must be an exact integer"):
             scale_codec.classification_census(clip)
     assert scale_codec.legal_set_digest(True) == scale_codec.legal_set_digest(1)
-    assert served["ok"] == (1 if LIB else 0)
-
+    assert served == calls(twr_scale_classes=1)
