@@ -297,6 +297,7 @@ ts_py_library(
         "bench_rdna4_shortconv_lmhead.py",
     ],
     data = [
+        "//src/tessera:serving/csrc/rdna_quant.cu",
         "//src/tessera:serving/csrc/rdna_quant.cuh",
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
         "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",

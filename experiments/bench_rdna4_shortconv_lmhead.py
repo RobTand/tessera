@@ -107,17 +107,18 @@ def isa(args):
             report += [dict(harness=family, target=args.target, **row) for row in audit(asm.read_text())]
     bad = [r["kernel"] for r in report if r["wavefront"] != 32 or r["scratch_bytes"] or r["vgpr_spills"]
            or r["sgpr_spills"]]
+    empty = [family for family in args.harness if not any(r["harness"] == family for r in report)]
     out = dict(schema="tessera.rdna4-shortconv-lmhead-isa.v1", target=args.target, root=str(root),
                sources=digests(root / "src/tessera/serving/csrc"),
                hipcc=subprocess.run([args.hipcc, "--version"], capture_output=True, text=True).stdout,
-               spilling_or_scratch=bad, kernels=report)
+               spilling_or_scratch=bad, unparsed_harnesses=empty, kernels=report)
     args.json_out.write_text(json.dumps(out, indent=1) + "\n")
     for r in report:
         print(r["harness"], r["target"], json.dumps(r["variant"], separators=(",", ":")), "vgprs", r["vgprs"],
               "sgprs", r["sgprs"], "scratch", r["scratch_bytes"], "spills", r["vgpr_spills"], r["sgpr_spills"],
               "bpermute", r["body"]["ds_bpermute"], "row_shr", r["body"]["dpp_row_shr"], "nt", r["body"]["nt_load"])
-    if bad:
-        raise SystemExit(f"kernels with scratch or spills: {bad}")
+    if bad or empty:
+        raise SystemExit(f"kernels with scratch or spills: {bad}; harnesses with no parsed kernel: {empty}")
 
 
 def digests(csrc):
@@ -126,7 +127,7 @@ def digests(csrc):
 
 
 SOURCES = ("rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh", "rdna_regdirect_a4.cu", "rdna_regdirect_a4.cuh",
-           "rdna_regdirect_common.cuh", "rdna_quant.cuh", "rdna_wmma.cuh")
+           "rdna_regdirect_common.cuh", "rdna_quant.cu", "rdna_quant.cuh", "rdna_wmma.cuh")
 
 
 def codes(torch, rows, cols, rate, seed):
@@ -248,14 +249,16 @@ def bench(args):
         raise SystemExit(f"unsupported RDNA target {arch}")
     x = torch.randn(max(args.m), K, generator=torch.Generator().manual_seed(2482)).bfloat16().cuda()
     rows = []
-    with torch.inference_mode():
-        for family in args.family:
-            build = bf16_role if family == "bf16" else a4_role
-            for shape in args.shape:
-                for rate in args.rates:
-                    roles = [build(torch, n, rate, 17 * rate + i) for i, n in enumerate(SHAPES[shape])]
-                    call, planes = served(torch, family, roles)
-                    weight_bytes = sum(t.nbytes for group in planes for t in group)
+    for family in args.family:
+        build = bf16_role if family == "bf16" else a4_role
+        for shape in args.shape:
+            for rate in args.rates:
+                # Weights load outside inference mode, as a served module's do. Their index planes keep the
+                # version counters that let a W4A4 call skip its host index check, so a capture reads no host data.
+                roles = [build(torch, n, rate, 17 * rate + i) for i, n in enumerate(SHAPES[shape])]
+                call, planes = served(torch, family, roles)
+                weight_bytes = sum(t.nbytes for group in planes for t in group)
+                with torch.inference_mode():
                     for m in args.m:
                         xm = x[:m].contiguous()
                         out = call(xm)
