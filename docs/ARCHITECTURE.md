@@ -1417,10 +1417,18 @@ The coordinator schedules live checks on both targets with `tests/csrc/check_rdn
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
 At rate four, three DPP shifts collect earlier row codes for eight columns.
+At the other rates, each column doubles its prefix with DPP row shifts of 1, 2, 4 and 8 lanes while the shift times the rate is below 14; no rate decodes history through `ds_bpermute`.
 Byte permutes select each column's codes. The decoder combines these with the incoming wave seed to form the table index.
 The compute loop loads the next rate-four group before it consumes the current group.
 The 64-row tile prefetches its first activation fragment and loads the other three at use.
 Only the 16-row compute tile on `gfx1201` uses non-temporal rate-four word loads.
+A dense module with several roles allocates one BF16 `[M, total]` output. The W4A16 and W4A4 launch of each role
+writes its own columns through `Params::out_stride` (0 means packed rows), so no role output is concatenated.
+LFM2.5 `short_conv.in_proj` serves three 2048-row roles this way.
+A module with one role, such as `short_conv.out_proj` or an LM head, calls `dense` with no output.
+`dense(out=)` and the native `run()` of both families refuse an output that holds a byte of an activation, scale, route
+or weight plane, before a plane is cloned or the kernel runs. The native check walks the output's rows, so a plane in the
+gap between two rows of a wider output is not a hit.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.

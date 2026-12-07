@@ -21,6 +21,7 @@ struct Params {
     const int32_t *offsets, *sorted, *prefix;
     uint16_t* dump;
     uint16_t* out;
+    int64_t out_stride;  // elements between output rows (0: rows); a role writes its columns of a wider output
     int experts, table_experts, rows, groups, window, routes, top_k, a_row_mode;
     float limit;
     int split_capacity, wgps, lds_bytes, parts;
@@ -93,6 +94,13 @@ __device__ __forceinline__ unsigned previous(unsigned x) {
     return __builtin_amdgcn_mov_dpp(x, 0x110 + Past, 15, 15, true);
 }
 
+// Prefix doubling: lane u ORs in the rate-R codes of lanes u - 1, u - 2, ... of its 16-lane row.
+template<int R, int T = 1>
+__device__ __forceinline__ unsigned with_history(unsigned state) {
+    if constexpr (T * R >= 14) return state;
+    else return with_history<R, 2 * T>(state | previous<T>(state) << (T * R));
+}
+
 template<int R>
 __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint16_t* table, int lane, int window) {
     unsigned u = lane & 15;
@@ -114,12 +122,7 @@ __device__ __forceinline__ Half decode8(uint64_t bits, Half history, const uint1
             unsigned byte = j / 2;
             state = __builtin_amdgcn_perm(older[j % 2], pairs[j % 2], 0x0400 + 0x0101 * byte);
         } else {
-            state = (bits >> (j * R)) & ((1u << R) - 1);
-            #pragma unroll
-            for (int t = 1; t * R < 14; t *= 2) {
-                unsigned prev = halfwave16_shfl_up(state, t);
-                if (u >= unsigned(t)) state |= prev << (t * R);
-            }
+            state = with_history<R>((bits >> (j * R)) & ((1u << R) - 1));
         }
         values[j] = table[(state | (unsigned(history[j]) << shift)) & mask];
     }
@@ -369,7 +372,7 @@ __global__ __launch_bounds__(128) void kernel(Params p, unsigned items) {
                                 p.partials[((int64_t(slice * P + proj) * p.routes + pos) * p.rows) + n] = acc[proj][m][i];
                         } else {
                             int row = Routed && P == 1 ? p.sorted[pos] : pos;
-                            p.out[int64_t(row) * p.rows + n] = output<P>(p, acc[0][m][i], acc[P-1][m][i], e, pos, n);
+                            p.out[row * p.out_stride + n] = output<P>(p, acc[0][m][i], acc[P-1][m][i], e, pos, n);
                         }
                     }
                 }
@@ -443,7 +446,7 @@ __global__ void reduce_splits(Params p, int splits, unsigned chunks) {
         #pragma unroll
         for (int j = 0; j < V; ++j)
             result[j] = output<P>(p, acc[0][j], acc[P-1][j], e, pos, n + j);
-        auto dest = p.out + int64_t(P == 2 ? pos : flat) * p.rows + n;
+        auto dest = p.out + (P == 2 ? pos : flat) * p.out_stride + n;
         __builtin_memcpy(__builtin_assume_aligned(dest, sizeof(result)), &result, sizeof(result));
     }
 #endif
@@ -484,7 +487,7 @@ inline hipError_t launch_reducer(Params p, LaunchShape shape, hipStream_t stream
                            dim3(threads), 0, stream, p, shape.splits, chunks);
         return hipGetLastError();
     };
-    if (reducer_vec_width(p.rows, uintptr_t(p.out), uintptr_t(p.partials)) == 4)
+    if (p.out_stride % 4 == 0 && reducer_vec_width(p.rows, uintptr_t(p.out), uintptr_t(p.partials)) == 4)
         return reduce(std::integral_constant<int, 4>{});
     return reduce(std::integral_constant<int, 1>{});
 }
@@ -502,6 +505,7 @@ inline hipError_t launch(Params p, int projections, int tables, bool dump, hipSt
     const int carry_planes = dump ? 0 : carry_planes_folded(shape.parts, shape.splits, p.prefix != nullptr);
     if (carry_planes > 0 && (!p.carry || uintptr_t(p.carry) % alignof(float4) != 0))
         return hipErrorInvalidValue;
+    if (!p.out_stride) p.out_stride = p.rows;
     int bytes = table_bytes(p.window, tables);
     p.split_capacity = shape.split_capacity;
     p.wgps = shape.wgps;
@@ -574,10 +578,13 @@ LaunchShape plan(const Params& p, int device, int projections, int tables, int b
 
 void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at::Tensor out,
          int rows, int window, int top_k, int a_mode, float limit, int routed_bm) {
-    TORCH_CHECK(out.is_cuda() && out.is_contiguous(), "RDNA requires contiguous ROCm output");
+    TORCH_CHECK(out.is_cuda() && (out.is_contiguous() || (!inputs.empty() && out.dim() == 2 && out.stride(1) == 1 &&
+                                                          out.stride(0) >= out.size(1))),
+                "RDNA requires ROCm output with contiguous rows");
     TORCH_CHECK(!out.is_neg(), "RDNA output must not be a lazy negative view");
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
+    tessera::rdna::require_disjoint_output(out, {&wire, &inputs, &routing});
     TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6 && wire[5].dim() == 3, "invalid RDNA wire or tables");
     const auto seeds = aligned(wire[1], 16);
     const auto tables = aligned(wire[5], 16);
@@ -611,6 +618,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
         p.x = reinterpret_cast<const uint16_t*>(x.mutable_data_ptr<at::BFloat16>());
         p.w_scale = inputs[1].mutable_data_ptr<float>();
         p.out = reinterpret_cast<uint16_t*>(out.mutable_data_ptr<at::BFloat16>());
+        p.out_stride = out.stride(0);
         if (routing.empty()) {
             TORCH_CHECK(e == 1 && top_k == 1, "dense RDNA needs one expert and one route per token");
         } else {

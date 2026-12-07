@@ -292,6 +292,37 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "bench_rdna4_shortconv_lmhead",
+    srcs = [
+        "bench_rdna4_shortconv_lmhead.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cu",
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:manifest",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_fragment_wire_a4",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/rdna_a4_dispatch",
+        "//src/tessera:serving/rdna_window_dispatch",
+        "//src/tessera:window_geometry",
+        "//src/tessera:wire",
+    ],
+)
+
+ts_py_library(
     name = "bench_rdna_suite",
     srcs = [
         "bench_rdna_suite.py",

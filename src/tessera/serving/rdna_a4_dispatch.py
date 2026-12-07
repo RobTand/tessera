@@ -71,15 +71,19 @@ def _rdna_dense_e2m1(
     if int(x.shape[0]) == 0:
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     ac, asc = rdna_quant.e2m1_group16_ue4m3_static(x.contiguous(), float(input_global))
-    parts = []
+    # One role returns its own output. Several roles write their columns of one output: no concatenation.
+    out = None if len(role_rows) == 1 else torch.empty((x.shape[0], total), dtype=torch.bfloat16, device=x.device)
+    col = 0
     for i, rows in enumerate(role_rows):
         frag = A4Fragment(
             words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
             tables[i], scale_plane[i], scale_lut[i], weight_global[i],
             int(rows), int(window_bits[i]),
         )
-        parts.append(rdna_regdirect_a4.dense(frag, ac, asc, input_global=float(input_global)))
-    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        part = rdna_regdirect_a4.dense(frag, ac, asc, input_global=float(input_global),
+                                       out=None if out is None else out[:, col:col + int(rows)])
+        col += int(rows)
+    return part if out is None else out
 
 
 @_rdna_dense_e2m1.register_fake

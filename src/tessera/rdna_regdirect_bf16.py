@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from .errors import GrammarError
 from .table_plan import physical_table_counts as _physical_table_counts
 from .lazy_neg import resolve_neg_float as _resolve_neg
+from .tensor_storage import views_overlap
 
 if TYPE_CHECKING:
     import torch
@@ -196,6 +197,13 @@ def repack_bf16_unit(unit, *, device=None, tables=None, table_experts=None, tabl
                              table_experts=table_experts, tables_per_expert=tables_per_expert)
 
 
+def _overlaps(out, t):
+    """Walk the views only when the backing allocations meet: disjoint storage is an O(1) answer."""
+    a, b = out.untyped_storage(), t.untyped_storage()
+    return (a.data_ptr() < b.data_ptr() + b.nbytes() and b.data_ptr() < a.data_ptr() + a.nbytes()
+            and views_overlap(out, t))
+
+
 def _extension(x):
     from . import rdna_quant
 
@@ -290,7 +298,7 @@ def topk_route(router_logits, **options):
     return rdna_topk_route(router_logits, (16, 32, 64), load=_extension, **options)
 
 
-def _project(x, weight, p, routing, mode, limit, mul_weight):
+def _project(x, weight, p, routing, mode, limit, mul_weight, out=None):
     import torch
     from .moe_activation import checked_swiglu_limit
 
@@ -325,15 +333,21 @@ def _project(x, weight, p, routing, mode, limit, mul_weight):
                 raise GrammarError(f"{name} requires contiguous {dtype} [{length}] on the activation device")
     if count > 2**31-1 or x.dtype != torch.bfloat16 or not x.is_contiguous() or x.shape != (m, 16*g):
         raise GrammarError("activations must be contiguous BF16 [M,K] with matching rows and columns")
+    if out is None:
+        out = x.new_empty((count, w.rows))
+    elif out.shape != (count, w.rows) or out.dtype != torch.bfloat16 or out.device != x.device or out.stride(-1) != 1:
+        raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
+    elif any(_overlaps(out, t) for t in (x, scales, tables, *w.planes())):
+        raise GrammarError("out overlaps the activations or a weight plane")
     ext = _extension(x)
-    out = x.new_empty((count, w.rows))
     ext.run((*w.planes(), _resolve_neg(tables)), (_resolve_neg(x), _resolve_neg(scales)),
             routes, out, w.rows, w.window_bits, top, mode, limit, bm)
     return out
 
 
-def dense(x, weight):
-    return _project(x, weight, 1, None, 0, inf, False)
+def dense(x, weight, *, out=None):
+    """Write into out when given: a [M, rows] view whose rows may sit in a wider output."""
+    return _project(x, weight, 1, None, 0, inf, False, out)
 
 
 def dense_gate_up(x, weight, *, limit=inf):
