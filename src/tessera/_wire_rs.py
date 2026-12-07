@@ -337,9 +337,9 @@ def pack_body(body_bits: torch.Tensor, rates, span: int) -> "bytes | None":
     rows, cols = body_bits.shape
     if lib is None or type(span) is not int or not rows * cols:
         return None
-    row = _exact_ints(rates, int(span > 1), 32 - (span > 1))
     values = _host(body_bits, (torch.uint8, torch.int64))
-    if row is None or values is None:
+    row = None if values is None else _exact_ints(rates, int(span > 1), 32 - (span > 1))
+    if row is None:
         return None
     bits = int(((span * row.astype(np.int64) + span - 1) * (rows // span) * (row > 0)).sum())
     out = np.zeros(-(-bits // 8), dtype=np.uint8)
@@ -355,9 +355,9 @@ def window_codes(body_bits: torch.Tensor, rates, window_bits, start, table: torc
     if lib is None or body_bits.dim() != 2 or type(window_bits) is not int:
         return None
     rows, cols = body_bits.shape
-    row = _exact_ints(rates, 0, 255)
     bits = _host(body_bits, (torch.uint8,))
-    codes = _host(table, (torch.uint8, torch.int32))
+    codes = None if bits is None else _host(table, (torch.uint8, torch.int32))
+    row = None if codes is None else _exact_ints(rates, 0, 255)
     starts = None if start is None else _host(start, (torch.int64, torch.int32, torch.int16, torch.uint8))
     if (row is None or bits is None or codes is None or not rows * cols or row.size != cols
             or not 1 <= window_bits <= _MAX_WINDOW_BITS or codes.size != 1 << window_bits

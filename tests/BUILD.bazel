@@ -33957,6 +33957,7 @@ ts_py_library(
         "//src/tessera:grammar",
         "//src/tessera:layout",
         "//src/tessera:manifest",
+        "//src/tessera:native_hooks",
         "//src/tessera:planes",
         "//src/tessera:wire",
     ],
@@ -34091,6 +34092,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
+        "//src/tessera:container",
         "//src/tessera:decode",
         "//src/tessera:errors",
         "//src/tessera:export",

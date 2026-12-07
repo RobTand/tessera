@@ -38,7 +38,8 @@ UNLOADED: "list[int]" = []
 @pytest.fixture
 def fresh(monkeypatch):
     """A process that has made no wire call yet, with no engine configured or registered."""
-    monkeypatch.setitem(native_hooks._ENGINES, "scale_census", None)
+    for name in native_hooks._ENGINES:
+        monkeypatch.setitem(native_hooks._ENGINES, name, None)
     monkeypatch.setattr(_wire_rs, "_dlclose", UNLOADED.append, raising=False)
     monkeypatch.setattr(_wire_rs, "_SEEN", None)
     monkeypatch.setattr(_wire_rs, "_LOADED", {})

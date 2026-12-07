@@ -770,7 +770,8 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 `rust/crates/tessera-wire-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`). Its one dependency
 is `rayon`. It builds a cdylib with a C ABI (ABI 3). `tessera._wire_rs` loads it with `ctypes`. The Python modules
 stay the default, the fallback and the differential oracle (`tests/test_wire_rs_parity.py`,
-`tests/test_wire_rs_engines.py`). No wire byte, plane layout or digest changes, and no public API changes. Only
+`tests/test_wire_rs_engines.py`). No wire byte, plane layout or digest changes. The one API change: `scale_codec.register_census_engine` became
+`native_hooks.register("scale_census", ...)`. Only
 `ffi.rs` may use `unsafe`; the crate denies it, and every engine module forbids it.
 
 **Opt-in is a call, not an import.** `tessera.serving` reaches `scale_codec`, and nothing that serving reaches may
@@ -796,7 +797,7 @@ These run on Rayon, whose pool is the CPUs in the process's affinity mask unless
 images set `RAYON_NUM_THREADS=1` (`tl3/tessera` does), which serializes them. In the A/B of Flux job `f6xmAMeaK6X`
 (`eae50a743`, library `76fce694`, 20 CPUs), on a 117 MB BODY plane `unpack_body` took 4.19 s in Python and 0.21 s
 native, `pack_body` 5.86 s and 0.28 s, and the window replay and gather 6.46 s and 0.050 s. `read_unit_artifact` on
-0.3-0.8 MB units took 1.53-2.86x less time; dequantization and SHA-256 stay in Python
+0.3-0.8 MB units took 1.35-2.86x less time; dequantization and SHA-256 stay in Python
 (`docs/measurements/2026-12-07-tessera-wire-rs-body-window.md`). `slicing.slice_unit` (0.10-0.21 ms) and container
 framing stay in Python: neither is a cost.
 Everything else in `container`, `canonical`, `scale_codec`, `trellis` and `layout` stays in Python, because nothing

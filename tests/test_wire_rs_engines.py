@@ -67,6 +67,21 @@ def test_body_pack_and_unpack_match_the_reference(enabled, served, rates, span, 
     assert served["ok"] == (3 if LIB else 0)
 
 
+@pytest.mark.parametrize("rates, span, rows", [((9, 12, 3, 20, 31), 1, 21), ((9, 4, 15, 30), 2, 18)])
+def test_wide_fields_pack_like_the_reference(enabled, served, rates, span, rows):
+    """Fields wider than a byte: the engine packs them from int64; the unpack stays Python."""
+    from tessera.wire import pack_body, unpack_body
+
+    rng = torch.Generator().manual_seed(rows + span)
+    width = torch.tensor([[r + (p > 0) for p in range(span)] for r in rates]).T[torch.arange(rows) % span]
+    body = torch.randint(0, 1 << 62, (rows, len(rates)), generator=rng) & ((1 << width) - 1)
+    with _reference():
+        plane = pack_body(body, rates, span)
+        assert torch.equal(unpack_body(plane, rates, rows, "cpu", span).long(), body)
+    assert pack_body(body, rates, span) == plane
+    assert served["ok"] == (1 if LIB else 0)
+
+
 def test_a_zero_rate_above_span_one_declines_to_the_reference(enabled, served):
     """``trellis.body_bits`` prices a zero-rate column's labels at ``span > 1`` and
     ``pack_body`` writes them, but ``unpack_body`` reads none: the engines leave
@@ -180,6 +195,12 @@ def test_encode_read_and_shard_are_identical_with_the_engines(enabled, served, g
     with _reference():
         want = run()
     got = run()
+    from tessera.container import parse
+    from tessera.manifest import BodyKind
+
+    manifest = parse(got[0]).manifest
+    if recipe.get("body") is BodyKind.TCQ:
+        assert manifest.body is BodyKind.TCQ and manifest.span == 2
     assert got[0] == want[0] and got[3] == want[3]
     for a, b in zip(got[1:], want[1:]):
         if isinstance(a, torch.Tensor):

@@ -81,7 +81,7 @@ row short (12); window start state ignored (11). The warm-up mutant in the first
 equivalent: the engine warmed one row more than the closed form needs. The engine now warms `ceil(L / R) - 1` rows,
 and the shorter warm-up is a real defect that the tests catch.
 
-On master the new test file fails to import (`tessera.native_hooks` does not exist).
+The new test file imports `tessera.native_hooks`, which master does not have, so it cannot run there; that was not run.
 
 **Targeted suites** (Flux `f6xmA6u9TVZ`, `eae50a743`, x86, `-n 8`, `RAYON_NUM_THREADS=1`): 21 files, both arms
 1072 passed / 16 failed / 128 skipped. Arm "rust" registered the engines for the whole session; it served 1,699 engine
