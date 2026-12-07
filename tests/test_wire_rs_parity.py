@@ -665,7 +665,14 @@ def test_the_published_glob_matches_the_mapping_a_load_makes(fresh, libm, monkey
     with pytest.raises(native_wire.WireEngineError, match="lacks a tessera-wire-rs symbol"):
         native_wire.load(*libm)
     glob = f"memfd:{native_wire.MEMFD_NAME}*"
-    assert any(fnmatch.fnmatch(p.rsplit("/", 1)[-1], glob) for p in seen), seen[-5:]
+
+    def kept(mapping: str) -> "str | None":
+        """The basename a residency reader keeps: it strips " (deleted)" and keeps only an
+        absolute path that names a shared object (".so"), as PrismaQuant's serve fingerprint does."""
+        path = mapping.strip().removesuffix(" (deleted)")
+        return path.rsplit("/", 1)[-1] if path.startswith("/") and ".so" in path else None
+
+    assert any(fnmatch.fnmatch(name, glob) for name in map(kept, seen) if name), seen[-5:]
 
 
 # -- parity: the engine the environment selects against the reference --------
