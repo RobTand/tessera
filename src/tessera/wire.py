@@ -273,12 +273,18 @@ def _columns_from_packed(packed: np.ndarray, rates, span: int, out: np.ndarray) 
     blocks = -(-(rows // span) // 8)
     groups = [(rate, field_widths(rate, span)) for rate in np.unique(rate_row[rate_row != 0]).tolist()]
     padded = np.concatenate((packed, np.zeros(blocks * max((sum(w) for _, w in groups), default=0) + 1, np.uint8)))
-    pairs = (padded[:-1].astype(np.uint16) << 8) | padded[1:]
     for rate, widths in groups:
         columns = np.flatnonzero(rate_row == rate)
         per, start = sum(widths), first[columns]
-        index = (start >> 3)[:, None] + np.arange(blocks * per)
-        block = (pairs[index] >> (8 - (start & 7))[:, None]).astype(np.uint8).reshape(-1, per)
+        if not (start & 7).any() and (np.diff(start) == 8 * blocks * per).all():
+            # Byte-aligned columns that abut, each exactly ``blocks`` blocks
+            # long: the group is one slab of the plane, read in place.
+            block = padded[start[0] >> 3:][:columns.size * blocks * per]
+        else:
+            pairs = (padded[:-1].astype(np.uint16) << 8) | padded[1:]
+            index = (start >> 3)[:, None] + np.arange(blocks * per)
+            block = (pairs[index] >> (8 - (start & 7))[:, None]).astype(np.uint8)
+        block = block.reshape(-1, per)
         fields = np.empty((block.shape[0], 8 * span), out.dtype)
         bit = 0
         for slot in range(8 * span):
