@@ -336,3 +336,39 @@ def test_a_forked_child_runs_the_engines(enabled):
         proc.wait()
         pytest.fail("the forked child never finished: an engine waited on its parent's pool")
     assert code == 0
+
+
+# -- both paths against the test-only bit-by-bit oracles -----------------------
+
+
+@pytest.mark.parametrize("rates, span, rows", [c for c in _BODY_CASES if len(c[0]) <= 40])
+def test_both_body_paths_match_the_bit_by_bit_oracle(enabled, rates, span, rows):
+    import _wire_oracles as oracle
+
+    from tessera.wire import pack_body, unpack_body
+
+    body = _random_body(torch.Generator().manual_seed(rows + 7 * span), rates, span, rows)
+    want_plane = oracle.pack(body.tolist(), rates, span)
+    assert oracle.unpack(want_plane, rates, rows, span) == body.tolist()
+    for arm in (contextlib.nullcontext, _reference):
+        with arm():
+            assert pack_body(body, rates, span) == want_plane
+            assert unpack_body(want_plane, rates, rows, "cpu", span).tolist() == body.tolist()
+
+
+@pytest.mark.parametrize("with_start", [False, True])
+def test_both_window_paths_match_the_bit_by_bit_oracle(enabled, with_start):
+    import _wire_oracles as oracle
+
+    from tessera.decode import _replay_window_codes
+
+    rng = torch.Generator().manual_seed(31)
+    rates, l_bits, rows = (3, 4, 5, 8, 1), 8, 300
+    start = torch.randint(0, 256, (len(rates),), generator=rng) if with_start else None
+    unit = _window_unit(rng, rates, l_bits, rows, start)
+    table = torch.randint(0, 200, (256,), generator=rng)
+    want = oracle.window_codes(unit.body_bits.tolist(), rates, l_bits,
+                               None if start is None else start.tolist(), table.tolist())
+    for arm in (contextlib.nullcontext, _reference):
+        with arm():
+            assert _replay_window_codes(unit, table, torch.int32).tolist() == want
