@@ -2,10 +2,10 @@
 
 Nothing loads it by import.  A caller that wants it calls :func:`enable`, which
 reads the configuration, loads and verifies the library, and registers the
-engine with :mod:`tessera.scale_codec` (``register_census_engine``).  The
-registration is a hook, not an import, because ``tessera.serving`` reaches
-``scale_codec``, and nothing it reaches may load a library its runtime
-contract does not declare (``tests/test_serving_native_extensions.py``).
+engines with :mod:`tessera.native_hooks`.  The registration is a hook, not an
+import, because ``tessera.serving`` reaches the modules that read the hooks,
+and nothing it reaches may load a library its runtime contract does not
+declare (``tests/test_serving_native_extensions.py``).
 
 Three variables configure it, and they are read on every call:
 
@@ -35,9 +35,10 @@ OK -- a bad argument, a caught panic -- raises :class:`WireEngineError`.  That
 error is deliberately not a ``TesseraError``, so no loader that catches domain
 refusals can absorb it.
 
-Only paths that beat the best CPython across ``ctypes`` live here; today that
-is the S6b word census
-(``docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md``).
+Only paths that beat the best CPython across ``ctypes`` live here: the S6b
+word census (``docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md``),
+and the BODY unpack and pack and the window replay
+(``docs/measurements/2026-12-07-tessera-wire-rs-body-window.md``).
 """
 
 from __future__ import annotations
@@ -56,17 +57,30 @@ from contextlib import ExitStack
 from itertools import compress
 from operator import itemgetter
 
-from . import scale_codec
+import numpy as np
+import torch
 
-ABI_VERSION = 2
+from . import native_hooks
+
+ABI_VERSION = 3
 _OK = 0
+_DECLINED = 4
 _ENV = ("TESSERA_WIRE_ENGINE", "TESSERA_WIRE_RS_LIB", "TESSERA_WIRE_RS_SHA256")
 _MODES = frozenset({"auto", "python", "rust"})
 _PIN = re.compile(r"[0-9a-f]{64}")
 _INT32 = range(-(1 << 31), 1 << 31)
+_P, _N = ctypes.c_void_p, ctypes.c_size_t
+_WINDOW = (_P, _N, _P, _N, _P, ctypes.c_uint32, _P, _N, _P)
 _SIGNATURES = {
-    "twr_scale_classes": (ctypes.c_int32, ctypes.c_void_p, ctypes.c_size_t),
+    "twr_scale_classes": (ctypes.c_int32, _P, _N),
+    "twr_unpack_body": (_P, _N, _P, _P, _N, _N, _N, _P, _N),
+    "twr_pack_body_u8": (_P, _P, _N, _N, _N, _P, _N),
+    "twr_pack_body_i64": (_P, _P, _N, _N, _N, _P, _N),
+    "twr_window_codes_u8": _WINDOW,
+    "twr_window_codes_i32": _WINDOW,
 }
+#: The widest window table the engine replays (``window::MAX_WINDOW_BITS``).
+_MAX_WINDOW_BITS = 24
 #: Words in the S6b census: 256 base bytes times 256 refinement bytes.
 SCALE_WORDS = 1 << 16
 
@@ -246,21 +260,53 @@ def engine() -> "ctypes.CDLL | None":
 
 
 def enable() -> bool:
-    """Register the configured engine with ``scale_codec``; whether one was configured.
+    """Register the configured engines with ``native_hooks``; whether one was configured.
 
     The configuration is read and the library loaded and verified here, so a
     fault raises at the opt-in, not at the first census.
     """
     if engine() is None:
         return False
-    scale_codec.register_census_engine(scale_classes)
+    for name, function in (("scale_census", scale_classes), ("unpack_body", unpack_body),
+                           ("pack_body", pack_body), ("window_codes", window_codes)):
+        native_hooks.register(name, function)
     return True
 
 
-def _call(lib, name: str, *args) -> None:
+def _call(lib, name: str, *args) -> bool:
+    """Whether the engine served the call; ``False`` when it declined the input."""
     status = getattr(lib, name)(*args)
-    if status != _OK:
+    if status not in (_OK, _DECLINED):
         raise WireEngineError(f"tessera-wire-rs {name} returned status {status}: an engine defect")
+    return status == _OK
+
+
+def _exact_ints(values, cols: int, low: int, high: int) -> "np.ndarray | None":
+    """``values`` as a ``(cols,)`` uint8 array when it is a ``tuple`` or ``list`` of
+    exactly ``cols`` exact ``int``s in ``low..high``, or ``None``.
+
+    The bounds are checked on the Python ints, before any narrowing, and the
+    snapshot taken here is the one marshalled: a list that changes later, or a
+    lazy iterable the reference would still need, never reaches the engine.
+    """
+    if type(values) is not tuple and type(values) is not list:
+        return None
+    snapshot = tuple(values)
+    if len(snapshot) != cols or not all(type(v) is int and low <= v <= high for v in snapshot):
+        return None
+    return np.array(snapshot, dtype=np.uint8)
+
+
+def _aligned(array, dtype=None) -> np.ndarray:
+    """``array`` as a C-contiguous, aligned array of ``dtype``: a copy only when it is not."""
+    return np.require(array, dtype, ("C_CONTIGUOUS", "ALIGNED"))
+
+
+def _host(tensor: torch.Tensor, dtypes) -> "np.ndarray | None":
+    """An aligned, C-contiguous host array over ``tensor``'s values, or ``None`` off the domain."""
+    if tensor.device.type != "cpu" or tensor.dtype not in dtypes:
+        return None
+    return _aligned(tensor.detach().resolve_neg().numpy())
 
 
 def scale_classes(clip_exponent) -> "bytes | None":
@@ -269,5 +315,73 @@ def scale_classes(clip_exponent) -> "bytes | None":
     if lib is None or type(clip_exponent) is not int or clip_exponent not in _INT32:
         return None
     out = ctypes.create_string_buffer(SCALE_WORDS)
-    _call(lib, "twr_scale_classes", clip_exponent, out, SCALE_WORDS)
-    return out.raw
+    return out.raw if _call(lib, "twr_scale_classes", clip_exponent, out, SCALE_WORDS) else None
+
+
+def unpack_body(packed: np.ndarray, rate_row: np.ndarray, first: np.ndarray, span: int, rows: int):
+    """``wire.unpack_body``'s CPU expansion as a ``(rows, cols)`` uint8 array, or ``None``.
+
+    The caller has refused the plane's size and slack, and passes each column's
+    rate and starting bit (``wire._column_cursors``); every field is at most 8 bits.
+    A zero rate at ``span > 1`` declines: ``trellis.body_bits`` prices that column's
+    labels and ``_column_cursors`` does not, so no engine may pick one of the two (#2679).
+    """
+    lib = engine()
+    cols = rate_row.size
+    if (lib is None or not rows * cols or rate_row.shape != (cols,) or first.shape != (cols,)
+            or rate_row.min() < (span > 1) or rate_row.max() > 8):
+        return None
+    rates = _aligned(rate_row, np.uint8)
+    plane = _aligned(packed, np.uint8)
+    cursors = _aligned(first, np.uint64)
+    out = np.zeros((rows, cols), dtype=np.uint8)
+    served = _call(lib, "twr_unpack_body", plane.ctypes.data, plane.size, rates.ctypes.data,
+                   cursors.ctypes.data, cols, span, rows, out.ctypes.data, out.size)
+    return out if served else None
+
+
+def pack_body(body_bits: torch.Tensor, rates, span: int) -> "bytes | None":
+    """``wire.pack_body``'s CPU packing, or ``None``: a value that does not fit its
+    field declines, and the reference raises its own message.  A zero rate at
+    ``span > 1`` declines too (``unpack_body``)."""
+    lib = engine()
+    rows, cols = body_bits.shape
+    if lib is None or type(span) is not int or not rows * cols:
+        return None
+    values = _host(body_bits, (torch.uint8, torch.int64))
+    row = None if values is None else _exact_ints(rates, cols, int(span > 1), 32 - (span > 1))
+    if row is None or values.shape != (rows, cols):
+        return None
+    bits = int(((span * row.astype(np.int64) + span - 1) * (rows // span) * (row > 0)).sum())
+    out = np.zeros(-(-bits // 8), dtype=np.uint8)
+    name = "twr_pack_body_u8" if values.dtype == np.uint8 else "twr_pack_body_i64"
+    served = _call(lib, name, values.ctypes.data, row.ctypes.data, cols, span, rows,
+                   out.ctypes.data, out.size)
+    return out.tobytes() if served else None
+
+
+def window_codes(body_bits: torch.Tensor, rates, window_bits, start, table: torch.Tensor):
+    """``decode._replay_window_codes``: ``table[state]`` of every position, or ``None``."""
+    lib = engine()
+    if lib is None or body_bits.dim() != 2 or type(window_bits) is not int:
+        return None
+    rows, cols = body_bits.shape
+    # The reference indexes ``table`` and ``start`` by their first axis: only the exact
+    # 1-D shapes it reads as one code per state and one state per column are served.
+    if (not rows * cols or not 1 <= window_bits <= _MAX_WINDOW_BITS
+            or table.dim() != 1 or table.shape[0] != 1 << window_bits
+            or (start is not None and (start.dim() != 1 or start.shape[0] != cols))):
+        return None
+    bits = _host(body_bits, (torch.uint8,))
+    codes = None if bits is None else _host(table, (torch.uint8, torch.int32))
+    row = None if codes is None else _exact_ints(rates, cols, 0, 255)
+    starts = None if start is None else _host(start, (torch.int64, torch.int32, torch.int16, torch.uint8))
+    if row is None or (start is not None and starts is None):
+        return None
+    starts = None if starts is None else _aligned(starts, np.int64)
+    out = np.zeros((rows, cols), dtype=codes.dtype)
+    name = "twr_window_codes_u8" if codes.dtype == np.uint8 else "twr_window_codes_i32"
+    served = _call(lib, name, bits.ctypes.data, bits.size, row.ctypes.data, cols,
+                   None if starts is None else starts.ctypes.data, window_bits,
+                   codes.ctypes.data, codes.size, out.ctypes.data)
+    return torch.from_numpy(out) if served else None

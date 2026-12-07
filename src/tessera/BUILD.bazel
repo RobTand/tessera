@@ -104,7 +104,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":scale_codec",
+        ":native_hooks",
     ],
 )
 
@@ -330,6 +330,7 @@ ts_py_library(
         ":errors",
         ":grammar",
         ":manifest",
+        ":native_hooks",
         ":scale_channel",
         ":shared_candidate",
         ":trellis",
@@ -1201,6 +1202,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "native_hooks",
+    srcs = [
+        "native_hooks.py",
+    ],
+)
+
+ts_py_library(
     name = "native_identity",
     srcs = [
         "native_identity.py",
@@ -1774,6 +1782,7 @@ ts_py_library(
         ":errors",
         ":exact",
         ":fp8",
+        ":native_hooks",
     ],
 )
 
@@ -3336,6 +3345,7 @@ ts_py_library(
         ":errors",
         ":fp8",
         ":kernel_wire",
+        ":native_hooks",
         ":trellis",
     ],
 )
