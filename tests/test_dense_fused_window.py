@@ -595,6 +595,17 @@ def test_the_opt_out_is_read_before_any_role_fact(monkeypatch):
     assert rf.fused_dense_window_enabled() is True
 
 
+def test_the_reduce_launch_split_prices_whole_waves():
+    """tessera#2660: a persistent grid of ``sms`` CTAs runs ``S * items0`` items in
+    ``ceil(S * items0 / sms)`` waves, and a partial last wave costs a whole wave.
+    Qwen4-35B-A3B's ``q_proj`` role (8192 x 2048, q256 1088, two terms) is 64
+    items at decode: one pass is two waves on GB10's 48 SMs, the second one
+    third full; three splits are four full waves of a third of an item. GB10 job
+    f6rpouxXR5R measured 90.1 us at S = 3 and 112.6 us at S = 1 for M = 1."""
+    tile_words = 16 * 2048 * 1088 // 256
+    assert rf.dense_k_split(1, 8192, 2048, 48, fixup=False, tile_words=tile_words, two_term=True) == 3
+
+
 def test_the_reduce_launch_k_split_is_the_bandwidth_model():
     """Pure arithmetic: for a launch whose split the reduce kernel sums,
     ``dense_k_split`` is the bandwidth model the dense identity ran before
