@@ -7,7 +7,9 @@
 //! unwinds across this boundary.
 //!
 //! Every input is read-only and every output is an initialized, writable buffer that
-//! overlaps no input; [`disjoint`] checks the overlap, [`require_extent`] the rest.
+//! overlaps no input. Each entry point turns every pointer into a checked byte range
+//! ([`extent`]) and proves the output disjoint from every input ([`disjoint`]) before any
+//! slice exists, so no `&[T]` ever aliases a `&mut [T]`.
 //!
 //! This is the only module that may use `unsafe`: each block turns a checked pointer and
 //! extent into a slice, and every engine module forbids `unsafe` outright.
@@ -15,6 +17,7 @@
 
 use crate::{body, engine, window};
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Bumped whenever a signature below changes.
@@ -32,49 +35,50 @@ fn guard(body: impl FnOnce() -> Result<(), i32>) -> i32 {
     }
 }
 
-/// `BAD_ARGUMENT` unless `len` `T`s at `ptr` are a valid extent: non-null, aligned, at most
-/// `isize::MAX` bytes, and not past the end of the address space. Every product and sum is
-/// checked, never saturated.
-fn require_extent<T>(ptr: *const T, len: usize) -> Result<(), i32> {
-    let bytes = len
+/// The byte range of `len` `T`s at `ptr`, or `BAD_ARGUMENT` unless they are a valid extent:
+/// non-null, aligned, at most `isize::MAX` bytes, and not past the end of the address space.
+/// Every product and sum is checked, never saturated. Only addresses are read: no slice yet.
+fn extent<T>(ptr: *const T, len: usize) -> Result<Range<usize>, i32> {
+    let start = ptr.addr();
+    let end = len
         .checked_mul(size_of::<T>())
-        .filter(|&bytes| bytes <= isize::MAX.unsigned_abs());
-    let fits = bytes.is_some_and(|bytes| ptr.addr().checked_add(bytes).is_some());
-    if ptr.is_null() || ptr.align_offset(align_of::<T>()) != 0 || !fits {
-        return Err(BAD_ARGUMENT);
+        .filter(|&bytes| bytes <= isize::MAX.unsigned_abs())
+        .and_then(|bytes| start.checked_add(bytes));
+    match end {
+        Some(end) if !ptr.is_null() && ptr.align_offset(align_of::<T>()) == 0 => Ok(start..end),
+        _ => Err(BAD_ARGUMENT),
     }
-    Ok(())
 }
 
-/// `len` `T`s at `ptr`, read-only, once [`require_extent`] holds.
+/// `BAD_ARGUMENT` when the output range `out` shares a byte with any of `inputs`.
+fn disjoint(out: &Range<usize>, inputs: &[Range<usize>]) -> Result<(), i32> {
+    // Two ranges share a byte exactly when the later start is before the earlier end; an
+    // empty range shares none.
+    let overlaps = inputs
+        .iter()
+        .any(|input| out.start.max(input.start) < out.end.min(input.end));
+    if overlaps { Err(BAD_ARGUMENT) } else { Ok(()) }
+}
+
+/// `len` `T`s at `ptr`, read-only, once [`extent`] holds.
 ///
 /// # Safety
 /// The extent is readable and nothing writes it for `'a`.
 unsafe fn view<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], i32> {
-    require_extent(ptr, len)?;
+    extent(ptr, len)?;
     // SAFETY: the extent is checked above and readable by the caller's contract.
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
-/// `len` initialized `T`s at `ptr`, writable, once [`require_extent`] holds.
+/// `len` initialized `T`s at `ptr`, writable, once [`extent`] holds.
 ///
 /// # Safety
-/// The extent is initialized, writable and exclusive to the call for `'a`.
+/// The extent is initialized, writable and exclusive to the call for `'a`: [`disjoint`] has
+/// shown that no input of the call overlaps it.
 unsafe fn view_mut<'a, T>(ptr: *mut T, len: usize) -> Result<&'a mut [T], i32> {
-    require_extent(ptr.cast_const(), len)?;
+    extent(ptr.cast_const(), len)?;
     // SAFETY: the extent is checked above; the caller's contract makes it writable and exclusive.
     Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
-}
-
-/// `BAD_ARGUMENT` when `out` shares a byte with any of `inputs`.
-fn disjoint<T, U>(out: &[T], inputs: &[&[U]]) -> Result<(), i32> {
-    let span = |p: *const u8, bytes: usize| p.addr()..p.addr() + bytes;
-    let o = span(out.as_ptr().cast(), size_of_val(out));
-    let overlaps = inputs.iter().any(|input| {
-        let i = span(input.as_ptr().cast(), size_of_val(*input));
-        o.start < i.end && i.start < o.end
-    });
-    if overlaps { Err(BAD_ARGUMENT) } else { Ok(()) }
 }
 
 fn body_status(refusal: body::Refusal) -> i32 {
@@ -105,11 +109,11 @@ pub extern "C" fn twr_abi_version() -> u32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn twr_scale_classes(clip: i32, out: *mut u8, out_len: usize) -> i32 {
     guard(|| {
-        require_extent(out.cast_const(), out_len)?;
+        extent(out.cast_const(), out_len)?;
         if out_len != engine::WORDS {
             return Err(BAD_ARGUMENT);
         }
-        // SAFETY: `require_extent` checked the pointer and extent; the caller's contract makes
+        // SAFETY: `extent` checked the pointer and extent; the caller's contract makes
         // the `out_len` bytes writable and exclusive to this call. They may be uninitialized,
         // so they are viewed as `MaybeUninit<u8>` and only ever written.
         let out = unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<u8>>(), out_len) };
@@ -138,7 +142,14 @@ pub unsafe extern "C" fn twr_unpack_body(
     out_len: usize,
 ) -> i32 {
     guard(|| {
-        // SAFETY: each extent is the caller's, per this function's contract.
+        let inputs = [
+            extent(plane, plane_len)?,
+            extent(rates, cols)?,
+            extent(cursors, cols)?,
+        ];
+        disjoint(&extent(out.cast_const(), out_len)?, &inputs)?;
+        // SAFETY: each extent is the caller's, per this function's contract, and the output
+        // overlaps no input.
         let (plane, rates, cursors, out) = unsafe {
             (
                 view(plane, plane_len)?,
@@ -147,8 +158,6 @@ pub unsafe extern "C" fn twr_unpack_body(
                 view_mut(out, out_len)?,
             )
         };
-        disjoint(out, &[plane, rates])?;
-        disjoint(out, &[cursors])?;
         body::unpack(plane, rates, cursors, span, rows, out).map_err(body_status)
     })
 }
@@ -168,7 +177,10 @@ unsafe fn pack_body<T: body::Element>(
 ) -> i32 {
     guard(|| {
         let count = rows.checked_mul(cols).ok_or(BAD_ARGUMENT)?;
-        // SAFETY: each extent is the caller's, per this function's contract.
+        let inputs = [extent(values, count)?, extent(rates, cols)?];
+        disjoint(&extent(out.cast_const(), out_len)?, &inputs)?;
+        // SAFETY: each extent is the caller's, per this function's contract, and the output
+        // overlaps no input.
         let (values, rates, out) = unsafe {
             (
                 view(values, count)?,
@@ -176,8 +188,6 @@ unsafe fn pack_body<T: body::Element>(
                 view_mut(out, out_len)?,
             )
         };
-        disjoint(out, &[values])?;
-        disjoint(out, &[rates])?;
         body::pack(values, rates, span, rows, out).map_err(body_status)
     })
 }
@@ -238,7 +248,20 @@ unsafe fn window_codes<T: Copy + Send + Sync>(
     out: *mut T,
 ) -> i32 {
     guard(|| {
-        // SAFETY: each extent is the caller's, per this function's contract.
+        let starts = if start.is_null() {
+            0..0
+        } else {
+            extent(start, cols)?
+        };
+        let inputs = [
+            extent(bits, count)?,
+            extent(rates, cols)?,
+            extent(table, table_len)?,
+            starts,
+        ];
+        disjoint(&extent(out.cast_const(), count)?, &inputs)?;
+        // SAFETY: each extent is the caller's, per this function's contract, and the output
+        // overlaps no input.
         let (bits, rates, table, out) = unsafe {
             (
                 view(bits, count)?,
@@ -253,9 +276,6 @@ unsafe fn window_codes<T: Copy + Send + Sync>(
             // SAFETY: a non-null start addresses `cols` elements, per the contract.
             Some(unsafe { view(start, cols)? })
         };
-        disjoint(out, &[bits, rates])?;
-        disjoint(out, &[table])?;
-        disjoint(out, &[start.unwrap_or_default()])?;
         window::window_codes(bits, rates, start, window_bits, table, out).map_err(window_status)
     })
 }
@@ -377,15 +397,15 @@ mod tests {
     #[test]
     fn extents_are_checked_without_saturating() {
         let end = std::ptr::without_provenance::<u8>(usize::MAX - 10);
-        assert_eq!(require_extent(end, engine::WORDS), Err(BAD_ARGUMENT));
-        assert_eq!(require_extent(end, 10), Ok(()));
+        assert_eq!(extent(end, engine::WORDS).map(drop), Err(BAD_ARGUMENT));
+        assert_eq!(extent(end, 10).map(drop), Ok(()));
         let word = std::ptr::without_provenance::<u32>(4);
-        assert_eq!(require_extent(word, usize::MAX / 2), Err(BAD_ARGUMENT));
+        assert_eq!(extent(word, usize::MAX / 2).map(drop), Err(BAD_ARGUMENT));
         let misaligned = std::ptr::without_provenance::<u32>(6);
-        assert_eq!(require_extent(misaligned, 1), Err(BAD_ARGUMENT));
+        assert_eq!(extent(misaligned, 1).map(drop), Err(BAD_ARGUMENT));
         let over = isize::MAX.unsigned_abs() / 4 + 1;
-        assert_eq!(require_extent(word, over), Err(BAD_ARGUMENT));
-        assert_eq!(require_extent(word, 1), Ok(()));
+        assert_eq!(extent(word, over).map(drop), Err(BAD_ARGUMENT));
+        assert_eq!(extent(word, 1).map(drop), Ok(()));
     }
 
     #[test]
@@ -471,5 +491,96 @@ mod tests {
             )
         };
         assert_eq!((status, codes), (OK, [7]));
+    }
+
+    #[test]
+    fn an_output_overlapping_any_input_is_refused_before_a_slice_exists() {
+        assert_eq!(disjoint(&(4..8), &[0..4, 8..9, 5..5]), Ok(()));
+        assert_eq!(disjoint(&(6..6), &[0..9, 6..6]), Ok(()));
+        assert_eq!(disjoint(&(4..8), &[0..5, 9..9]), Err(BAD_ARGUMENT));
+        assert_eq!(disjoint(&(4..8), &[0..1, 7..20]), Err(BAD_ARGUMENT));
+        // Pack: the output is the values' own bytes.
+        let mut values = [1u8, 2, 3, 0];
+        let rates = [4u8, 4];
+        let base = values.as_mut_ptr();
+        let status = unsafe { twr_pack_body_u8(base, rates.as_ptr(), 2, 1, 2, base, 2) };
+        assert_eq!(status, BAD_ARGUMENT);
+        assert_eq!(values, [1, 2, 3, 0]);
+        // Window: the output overlaps the table, then the start states.
+        let mut table = [5u8; 18];
+        let bits = [1u8, 0];
+        let rates = [1u8, 1];
+        let t = table.as_mut_ptr();
+        let status = unsafe {
+            twr_window_codes_u8(
+                bits.as_ptr(),
+                2,
+                rates.as_ptr(),
+                2,
+                std::ptr::null(),
+                4,
+                t,
+                16,
+                t.wrapping_add(15),
+            )
+        };
+        assert_eq!(status, BAD_ARGUMENT);
+        let mut starts = [0i64, 0, 0];
+        let st = starts.as_mut_ptr();
+        let status = unsafe {
+            twr_window_codes_i32(
+                bits.as_ptr(),
+                2,
+                rates.as_ptr(),
+                2,
+                st.cast_const(),
+                4,
+                [9i32; 16].as_ptr(),
+                16,
+                st.wrapping_add(1).cast::<i32>(),
+            )
+        };
+        assert_eq!(status, BAD_ARGUMENT);
+        assert_eq!(starts, [0, 0, 0]);
+    }
+
+    #[test]
+    fn empty_geometry_is_served_without_dispatch() {
+        let rates = [4u8, 4];
+        let cursors = [0u64, 0];
+        let mut out = [0u8; 1];
+        let status = unsafe {
+            twr_unpack_body(
+                [0u8].as_ptr(),
+                0,
+                rates.as_ptr(),
+                cursors.as_ptr(),
+                2,
+                1,
+                0,
+                out.as_mut_ptr(),
+                0,
+            )
+        };
+        assert_eq!(status, OK);
+        let status = unsafe {
+            twr_pack_body_u8([0u8].as_ptr(), rates.as_ptr(), 2, 1, 0, out.as_mut_ptr(), 0)
+        };
+        assert_eq!(status, OK);
+        let table = [0u8; 16];
+        let status = unsafe {
+            twr_window_codes_u8(
+                [0u8].as_ptr(),
+                0,
+                rates.as_ptr(),
+                2,
+                std::ptr::null(),
+                4,
+                table.as_ptr(),
+                16,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, OK);
     }
 }
