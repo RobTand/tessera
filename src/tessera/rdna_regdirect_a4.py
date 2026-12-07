@@ -16,6 +16,13 @@ __all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant"
            "routed_down_sum", "routed_gate_up", "routed_gate_up_quant", "token_sum", "token_sum_shared"]
 
 
+def _overlaps(out, t):
+    """Walk the views only when the backing allocations meet: disjoint storage is an O(1) answer."""
+    a, b = out.untyped_storage(), t.untyped_storage()
+    return (a.data_ptr() < b.data_ptr() + b.nbytes() and b.data_ptr() < a.data_ptr() + a.nbytes()
+            and views_overlap(out, t))
+
+
 def _extension(x):
     from .rdna_quant import _extension as load_rdna_extension
     return load_rdna_extension(
@@ -209,7 +216,7 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
             out = a_codes.new_empty(shape, dtype=torch.bfloat16)
         elif out.shape != shape or out.dtype != torch.bfloat16 or out.device != device or out.stride(-1) != 1:
             raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
-        elif any(views_overlap(out, t) for t in (a_codes, a_scales, *wire.planes())):
+        elif any(_overlaps(out, t) for t in (a_codes, a_scales, *wire.planes())):
             raise GrammarError("out overlaps the activations or a weight plane")
     if a_scales.dtype == torch.float8_e4m3fn:  # only after the overlap check, which reads the caller's own view
         a_scales = _resolve_neg(a_scales).view(torch.uint8)

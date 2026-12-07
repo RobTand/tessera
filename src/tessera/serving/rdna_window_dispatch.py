@@ -76,17 +76,18 @@ def _rdna_dense_bf16(
     if int(x.shape[0]) == 0:
         return torch.empty((0, total), dtype=torch.bfloat16, device=x.device)
     xc = x.contiguous()
-    out = torch.empty((x.shape[0], total), dtype=torch.bfloat16, device=x.device)
+    # One role returns its own output. Several roles write their columns of one output: no concatenation.
+    out = None if len(role_rows) == 1 else torch.empty((x.shape[0], total), dtype=torch.bfloat16, device=x.device)
     col = 0
     for i, rows in enumerate(role_rows):
         wire = RDNAFragmentWire(
             words[i], seeds[i], kperm[i], rate_offsets[i], expert_offsets[i],
             int(rows), int(window_bits[i]),
         )
-        # Each role writes its columns in place: no per-role output and no concatenation.
-        dense(xc, BF16Stack(wire, tables[i], scales[i]), out=out[:, col:col + int(rows)])
+        part = dense(xc, BF16Stack(wire, tables[i], scales[i]),
+                     out=None if out is None else out[:, col:col + int(rows)])
         col += int(rows)
-    return out
+    return part if out is None else out
 
 
 @_rdna_dense_bf16.register_fake

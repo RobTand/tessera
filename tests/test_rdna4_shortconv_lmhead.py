@@ -248,3 +248,31 @@ def test_roles_write_their_own_columns_of_one_output():
                 project(wide[:, n:2 * n])
                 assert torch.equal(wide[:, n:2 * n], alone), (n, m)
                 assert wide[:, :n].isnan().all() and wide[:, 2 * n:].isnan().all(), (n, m)
+
+
+def test_one_role_returns_its_own_output_and_roles_share_one(monkeypatch):
+    """out_proj and an LM head call dense with no output view. Only several roles slice one output."""
+    torch = pytest.importorskip("torch")
+    from tessera import rdna_quant, rdna_regdirect_a4, rdna_regdirect_bf16
+    from tessera.serving.rdna_a4_dispatch import _rdna_dense_e2m1
+    from tessera.serving.rdna_window_dispatch import _rdna_dense_bf16
+
+    g, rows, x, seen = torch.Generator().manual_seed(2482), 64, torch.zeros(2, K).bfloat16(), []
+
+    def dense(*args, out=None, **kwargs):
+        seen.append(out)
+        return torch.ones(2, rows).bfloat16() if out is None else out.fill_(1)
+
+    monkeypatch.setattr(rdna_regdirect_bf16, "dense", dense)
+    monkeypatch.setattr(rdna_regdirect_a4, "dense", dense)
+    monkeypatch.setattr(rdna_quant, "e2m1_group16_ue4m3_static", lambda x, input_global: (None, None))
+    bf16 = [bf16_role(torch, g, rows, 4, "cpu") for _ in range(3)]
+    e2m1_roles = [a4_role(torch, g, rows, 4, "cpu") for _ in range(3)]
+    for n in (1, 3):
+        seen.clear()
+        bf16_planes = [list(planes) for planes in zip(*((*s.wire.planes(), s.tables, s.scales) for s in bf16[:n]))]
+        a4_planes = [list(planes) for planes in zip(*(w.planes() for w in e2m1_roles[:n]))]
+        for got in (_rdna_dense_bf16(x, *bf16_planes, [rows] * n, [WINDOW] * n),
+                    _rdna_dense_e2m1(x, *a4_planes, [rows] * n, [WINDOW] * n, 1.)):
+            assert got.shape == (2, n * rows) and got.eq(1).all(), n
+        assert [None if out is None else out.stride(0) for out in seen] == [None if n == 1 else n * rows] * 2 * n

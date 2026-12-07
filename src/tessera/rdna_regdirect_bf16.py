@@ -197,6 +197,13 @@ def repack_bf16_unit(unit, *, device=None, tables=None, table_experts=None, tabl
                              table_experts=table_experts, tables_per_expert=tables_per_expert)
 
 
+def _overlaps(out, t):
+    """Walk the views only when the backing allocations meet: disjoint storage is an O(1) answer."""
+    a, b = out.untyped_storage(), t.untyped_storage()
+    return (a.data_ptr() < b.data_ptr() + b.nbytes() and b.data_ptr() < a.data_ptr() + a.nbytes()
+            and views_overlap(out, t))
+
+
 def _extension(x):
     from . import rdna_quant
 
@@ -330,7 +337,7 @@ def _project(x, weight, p, routing, mode, limit, mul_weight, out=None):
         out = x.new_empty((count, w.rows))
     elif out.shape != (count, w.rows) or out.dtype != torch.bfloat16 or out.device != x.device or out.stride(-1) != 1:
         raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
-    elif any(views_overlap(out, t) for t in (x, scales, tables, *w.planes())):
+    elif any(_overlaps(out, t) for t in (x, scales, tables, *w.planes())):
         raise GrammarError("out overlaps the activations or a weight plane")
     ext = _extension(x)
     ext.run((*w.planes(), _resolve_neg(tables)), (_resolve_neg(x), _resolve_neg(scales)),
