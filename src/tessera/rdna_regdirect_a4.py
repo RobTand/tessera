@@ -9,10 +9,18 @@ from .rdna_fragment_wire_a4 import (
     repack_a4_unit, resident_bytes,
 )
 from .lazy_neg import resolve_neg_float as _resolve_neg
+from .tensor_storage import views_overlap
 
 __all__ = ["decode_a4_fragment", "dense", "dense_gate_up", "dense_gate_up_quant", "dump", "gather", "physical_table_counts",
            "prepared_bytes", "repack_a4_stack", "repack_a4_unit", "resident_bytes", "route", "routed_down",
            "routed_down_sum", "routed_gate_up", "routed_gate_up_quant", "token_sum", "token_sum_shared"]
+
+
+def _overlaps(out, t):
+    """Walk the views only when the backing allocations meet: disjoint storage is an O(1) answer."""
+    a, b = out.untyped_storage(), t.untyped_storage()
+    return (a.data_ptr() < b.data_ptr() + b.nbytes() and b.data_ptr() < a.data_ptr() + a.nbytes()
+            and views_overlap(out, t))
 
 
 def _extension(x):
@@ -158,7 +166,7 @@ def gather(ids, wire):
 
 
 def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit, *,
-             output_global=None, sum_tokens=False, shared=None):
+             output_global=None, sum_tokens=False, shared=None, out=None):
     import torch
 
     gs = _positive_fp32(input_global, "input_global")
@@ -173,10 +181,8 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
         raise GrammarError("activations need [rows, K/2] packed E2M1 bytes")
     rows, device = a_codes.size(0), wire.words.device
     _tensor(a_codes, (rows, 8*g), torch.uint8, device, "activation codes")
-    if a_scales.dtype == torch.float8_e4m3fn:
-        _tensor(a_scales, (rows, g), torch.float8_e4m3fn, device, "activation scales")
-        a_scales = _resolve_neg(a_scales).view(torch.uint8)
-    _tensor(a_scales, (rows, g), torch.uint8, device, "activation scales")
+    _tensor(a_scales, (rows, g), torch.float8_e4m3fn if a_scales.dtype == torch.float8_e4m3fn else torch.uint8,
+            device, "activation scales")
     top, routes, bm, args = 1, rows, 0, []
     if routing is not None:
         top, routes = routing.top_k, routing.routes
@@ -206,15 +212,23 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
         if shared is not None:
             _tensor(shared, shape, torch.bfloat16, device, "shared")
             shared = _resolve_neg(shared)
-        out = a_codes.new_empty(shape, dtype=torch.bfloat16)
+        if out is None:
+            out = a_codes.new_empty(shape, dtype=torch.bfloat16)
+        elif out.shape != shape or out.dtype != torch.bfloat16 or out.device != device or out.stride(-1) != 1:
+            raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
+        elif any(_overlaps(out, t) for t in (a_codes, a_scales, *wire.planes())):
+            raise GrammarError("out overlaps the activations or a weight plane")
+    if a_scales.dtype == torch.float8_e4m3fn:  # only after the overlap check, which reads the caller's own view
+        a_scales = _resolve_neg(a_scales).view(torch.uint8)
     _extension(a_codes).run(_resolve_all(wire.planes()), _resolve_all((a_codes, a_scales)), _resolve_all(args),
                             out, wire.rows, wire.window_bits, top, inf if limit is None else limit, gs, bm, scales,
                             1. if output_global is None else output_global, sum_tokens, shared)
     return out if scales is None else (out, scales)
 
 
-def dense(wire, a_codes, a_scales, *, input_global=1.):
-    return _forward(wire, a_codes, a_scales, 1, None, input_global, None)
+def dense(wire, a_codes, a_scales, *, input_global=1., out=None):
+    """Write into out when given: a [M, rows] view whose rows may sit in a wider output."""
+    return _forward(wire, a_codes, a_scales, 1, None, input_global, None, out=out)
 
 
 def dense_gate_up(wire, a_codes, a_scales, *, input_global=1., limit=None):

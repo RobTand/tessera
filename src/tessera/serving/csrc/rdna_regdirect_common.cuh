@@ -104,6 +104,17 @@ inline bool is_gfx1151(const char* gcn_arch_name) {
     return __builtin_strncmp(gcn_arch_name, "gfx1151", 7) == 0;
 }
 
+// Does [start, end) hold a byte of an output of `rows` rows of `width` bytes, `stride` bytes apart from `first`?
+// A role's columns of a wider output leave the bytes between its rows to the other roles.
+constexpr bool rows_overlap(uintptr_t first, int64_t rows, uintptr_t stride, uintptr_t width,
+                            uintptr_t start, uintptr_t end) {
+    if (rows <= 0 || !width || end <= start || end <= first || first + (rows - 1) * stride + width <= start)
+        return false;
+    if (start <= first) return true;
+    const uintptr_t offset = start - first;  // inside a row, or in the gap before the next row
+    return offset % stride < width || end - first > (offset / stride + 1) * stride;
+}
+
 struct SplitCostSpec {
     int groups;
     int projections;
@@ -1100,6 +1111,21 @@ inline void def_route_pack(pybind11::module_& m) {
           arg("renormalize"), arg("routed_scaling_factor"), arg("bias") = pybind11::none(),
           arg("expert_inverse") = pybind11::none());
     m.attr("route_pack_max_experts") = route_max_experts;
+}
+
+// Refuse an output that holds a byte of a contiguous plane the launch reads, before a plane is cloned or the
+// kernel runs. A non-contiguous output is a [M, rows] view with unit column stride in a wider output.
+inline void require_disjoint_output(const at::Tensor& out, std::initializer_list<const std::vector<at::Tensor>*> reads) {
+    const bool strided = !out.is_contiguous();
+    const uintptr_t first = reinterpret_cast<uintptr_t>(out.const_data_ptr());
+    const uintptr_t width = strided ? out.size(1) * out.element_size() : out.nbytes();
+    const uintptr_t stride = strided ? out.stride(0) * out.element_size() : width;
+    for (const auto* planes : reads)
+        for (const auto& t : *planes) {
+            const auto start = reinterpret_cast<uintptr_t>(t.const_data_ptr());
+            TORCH_CHECK(!rows_overlap(first, strided ? out.size(0) : 1, stride, width, start, start + t.nbytes()),
+                        "RDNA output overlaps an input or weight plane");
+        }
 }
 
 // Refuse every ID, output and plane that the gather kernel cannot read or write by raw pointer.
