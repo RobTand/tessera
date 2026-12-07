@@ -1177,6 +1177,7 @@ Across dense batches (`M = 1..512`) and routed batches, the Wave 6 planner avoid
 The Wave 6 measurements used the earlier W4A8 grid rule.
 Routed launches (`choose_splits<true>`) return `1` whenever `tiles >= capacity` both because heterogeneous routed experts already fill every WGP and because `tiles < capacity` bounds `waves <= s <= 64`, enabling an exact division-free doubling recurrence so `choose_splits<true>` (called via `routed_live_splits`) emits no integer division instructions (the no-division guarantee is scoped to `choose_splits<true>` / `routed_live_splits`, not `tile_range` or the split reducers).
 When all routes fit one M tile (`routes <= bm`), the host reserves slices using the single-expert minimum tile count and both the projection (`kernel`, `kernel_paired`) and reduction (`reduce_splits`, `reduce_splits_paired`) kernels invoke `routed_live_splits` (guarded by `splits > 1` so single-slice routed launches skip the collapse path) on the live expert prefix bounded by the planned reservation; for `routes > bm`, the host plans on the upper tile bound and device kernels still collapse from the live prefix.
+W4A8 does not fold idle Y-slice blocks back into the X walk, as W4A16 and W4A4 do through `slice_block`. Its routed `launch_shape` gives each host tile its own X block up to the LLC carry cap, and the host item bound (`active + (routes - active) / bm`) covers the live M tiles. So after a live collapse, no live block owns a second tile, and a folded block would find no work. `tests/test_rdna4_qwen4_roofline.py` checks this for every Qwen4-35B-A3B routed shape (E=256, top_k=8, decode and prefill), eager and capture width, window, device and ALU residency. The LLC cap can break it for other shapes, for example 64-row tiles with 64 distinct experts on 32 output tiles.
 In W4A8, each producer block accumulates every canonical K-part `[floor(G * part / parts), floor(G * (part + 1) / parts))` from zero and combines its `per_slice` parts in a balanced binary FP32 pairwise tree (`__fadd_rn`) using thread-coalesced 1-D per-block carry scratch (`carry_planes_for(parts, splits, routed)` planes; for dense launches, zero carry bytes and zero extra work when `splits == parts`, while routed launches with planned `splits > 1` still reserve carry scratch for potential live split collapse).
 A single live slice writes the output directly. With multiple slices, `reduce_splits` and `reduce_splits_paired` combine the `splits` slice partials with the exact same balanced binary FP32 pairwise tree (`__fadd_rn`, via fixed-width pairwise blocks and unroll-disabled chunk loops at high slice counts for zero spills) before scales, SwiGLU and BF16 rounding.
 Because the K-partition boundaries and balanced binary FP32 reduction tree depend only on `(rows, groups)`, W4A8 produces bitwise-identical BF16 outputs across all dense batch sizes, routed expert distributions, live split collapses, and device capacities on a given target architecture (`#1864`; baseline drift reproduction, ISA/VGPR/spill tables, and `gfx1201` ABBA latency/power receipts in [RDNA W4A8 Deterministic Split-K Measurements](measurements/2026-12-03-rdna-w4a8-deterministic-splitk.md)).
@@ -1207,6 +1208,15 @@ The reducer sums each term in the same balanced binary FP32 pairwise tree (`#186
 It skips the low-term addition if both operands are finite and either operand is zero.
 
 `tessera.serving.rdna_target`, `tessera.serving.rdna_window_dispatch`, and `tessera.serving.rdna_a4_dispatch` (with `tessera.serving.rdna_dispatch` as a convenience facade for direct callers) wire the RDNA register-direct kernels (`rdna_regdirect_bf16`, `rdna_regdirect`, `rdna_regdirect_a4`) and `rdna_quant` activation paths into the dense and routed serving routes (`native_window`, `bf16_route`, `fp8_route`, `moe_route`, `nvfp4_route`, `nvfp4_moe_route`) for probed `gfx1151` and `gfx1201` devices (ignoring `TESSERA_PLATFORM_TOKEN`) via eight functional custom ops with fake implementations (`tessera.rdna_regdirect_launch`) and three vocabulary gather ops. Contract `v79` publishes the four disjoint RDNA HIP libraries (`tessera_rdna_quant_`, `tessera_rdna_regdirect_e4m3_`, `tessera_rdna_regdirect_bf16_`, `tessera_rdna_regdirect_a4_`) in `ext.NATIVE_EXTENSIONS` and `runtime_contract.json["native_extensions"]`. Contract `v82` (#2422) attests all eight launch pairs on `gfx1201`: they leave `dispatch_spec.EXPERIMENTAL_LAUNCHES`, `platforms.gfx1201` backs `TESSERA_E4M3_K1` (T1 and T2) and `TESSERA_E2M1_K2` and names its serve image, and sixteen eager TP1 resident cells name the pairs (see "Contract v82" below). Leaving the set has no platform axis, so the default launch query lists the pairs on `gfx1151` too; `gfx1151` stays unbacked for the quantized families, has no cells, and a cell there naming a pair is refused because the scoped receipts match on platform; `e4m3_operands.decoder_matches_platform` restricts RDNA decoders to `RDNA_REGDIRECT_PLATFORMS`. Dense one-term RDNA modules whose wire fails `rdna_unit_refusal` fall back to `LANE_TRITON` with `lane_reason`; dense two-term, routed stacks, unsupported targets, two-term W4A4, and `TESSERA_E4M3_DECODE_ONCE=1` / `TESSERA_ROUTED_PIECE_MAJOR=1` fail closed. Checkpoint wires remain architecture-portable across CUDA and RDNA: `metadata.routed_native_library` is not vendor-locked to RDNA tokens, RDNA intake (`moe_route._RankLocalPackedIntake`) re-packs cleanly from portable wires without rejecting NVIDIA `native_library` values, and per-platform RDNA resident pricing lives in pure-stdlib `tessera.resident_pricing` (`rdna_regdirect_stack_bytes`, `rdna_dense_resident_bytes`, `rdna_routed_stack_resident_bytes`), wired through `serving_parts.dense_resident_bytes_resident_mode`, `export_serving.routed_stack_resident_bytes`, `export_serving --target-platform gfx1151|gfx1201`, and `residency_plan` so `priced(platform) == served(platform)` holds for both CUDA and RDNA. An export reads activation operators and lane cells only on the platforms it is priced for (`export_serving.priced_platforms`: the RDNA target itself, or the CUDA platforms; `scheme.attested_cells` defaults to the CUDA platforms), so another platform's cells never admit its rungs or appear in its `attested_by`; an RDNA target with no routed cells (`gfx1151`) therefore refuses a routed export at write. Flux submits the CPU tests to BuildBuddy.
+**Shared routed tables on RDNA (tessera#2560).** `rdna_target.pack_routed_stacks` packs the `w13` and `w2` stacks of both RDNA routed owners.
+It keys each unit by the SHA-256 of the bytes its launch reads: BF16 values, the E4M3 bytes `native[codes_of_state]` (`rdna_regdirect.served_table`), or the E2M1 codes. This is the `unit_codec.served_table_sha256` key.
+It applies `table_plan.rdna_routed_table_plan` to the keys. The `w13` bank is `[1 or E, 1 or 2, 2^L]`, the smallest rectangle of (gate, up) pairs. The `w2` bank is `[1 or E, 1, 2^L]`.
+`w2` reads the `w13` tensor itself only when that tensor is exactly the down rows: one table per row and the same held rows. A gate/up pair bank is never sliced, because the packers refuse a view into a larger allocation.
+The kernels read `table_experts == 1` as row 0 for every expert, and one table per expert as `NT = 1`.
+A shared gate/up bank halves the table LDS of the gate/up launch at `L = 14`: BF16 64 KiB to 32 KiB, E4M3 32 KiB to 16 KiB on `gfx1201` and 64 KiB to 32 KiB on `gfx1151`, E2M1 32 KiB to 16 KiB (16.5 KiB at four M tiles).
+`resident_pricing.rdna_routed_stack_resident_bytes` takes the rule as its `table_plan` argument and reads the `table_sha256` of each layout. It refuses a stack that does not key every gate, up and down projection of every expert.
+`export_serving.reprice_routed_tables` reprices an RDNA manifest by its declared platform, as it does a CUDA one.
+When all tables of a layer are equal, a 256-expert layer holds one table instead of 768: 958.75 MiB (BF16) or 479.375 MiB (E4M3, E2M1) over 40 layers.
 `tests/csrc/check_rdna_regdirect.py` checks 50 single-term and DUMP kernels, 35 paired kernels, eight Split-K reducers and the five gather kernels.
 `check_rdna_regdirect.py`, `check_rdna_regdirect_bf16.py` and `check_rdna_regdirect_a4.py` also audit the three route kernels (`route_pack_kernel`, `topk_route_pack_kernel`, `topk_select_kernel`) through `tests/csrc/rdna_route_isa.py`: each is present once, Wave32, with no static LDS, private bytes or spills.
 Its device mode checks the output on the selected GPU.
@@ -1429,6 +1439,7 @@ Eager routing above 16 routes validates all IDs and reads the largest expert cou
 Stream capture and eager routes of at most 16 use the average count and check the IDs on the device.
 `routed_class_dispatch.rdna_topk_route` (`topk_route` on each binding) starts from router logits [T, E] (FP32, BF16 or FP16): sigmoid or softmax FP32 scores, an optional FP32 selection-only bias, `top_k <= 16` successive maxima (a number beats NaN, a larger score wins, then the lower expert; +0 equals -0), the chosen scores summed in rank order for renormalization, then `routed_scaling_factor`.
 On ROCm, `topk_route_pack_kernel` does the selection and the same `route_pack_waves` sort in one launch while the tables fit the 64 KiB workgroup LDS (`topk_route_waves`: `4 * W * (E + 1) + 6 * routes` bytes, one wave per token up to 32; E=32 top_k=4 fits up to 2,725 tokens). Larger tables run `topk_select_kernel` and `route_pack_kernel` with the same picks, so both paths write the same bytes, and `_rdna_topk_route_planes` is the torch reference in the same FP32 order.
+In both kernels, one wave scores each of the first 256 experts once per token and keeps the selection key and score in registers (`route_held_chunks = 8`, three VGPRs per lane per chunk) for all `top_k` ranks. Experts past 256 are scored again at each rank. Scores are deterministic, so the picks do not change.
 Its IDs lie in `[0, E)` by construction; any supplied storage permutation triggers a device bounds check, while identity order passes no permutation.
 Pinned vLLM Inductor kernel `triton_poi_fused_add_sigmoid_unsqueeze_0` widens BF16 logits to FP32 before sigmoid and bias addition.
 The RDNA kernel uses the same FP32 score precision in both eager and compiled modes (preserving eager/HIP-graph bit parity); eager PyTorch `grouped_topk` rounds sigmoid to BF16 before adding the bias, which can change the selected expert.
@@ -1946,6 +1957,7 @@ A routing serves one launch per mode. A second claim of a slot is refused by nam
 The launch writes the offsets, the stable expert sort of the routes, their fp32 weights, every declared width's item prefix and two zeroed claim counters.
 It replaces the per-layer chain of fills, `scatter_add_`, CUB scans, the stable sort, gathers and copies, and the two seed copies of the uniform launch.
 One CTA counts each expert, scans the offsets and each width's prefix with one warp each, then places the routes chunk by chunk with `__match_any_sync` ranks.
+Each thread loads its route of the next chunk before it places the current one, so a chunk takes two barriers and no global load waits between them (tessera#2550).
 The torch body of `_routing_tables` is the bitwise reference: `tests/test_route_worklist.py` compares every plane, `rw_sorted` through its int32 view, in eager and in graph replay.
 CPU routes, HIP and bindings without the entry (register-direct, RDNA) take the torch body. `tessera::routed_window_classes` (the mixed-class custom op) also keeps it.
 The worklist serves up to `WORKLIST_EXPERTS_MAX` = 1228 experts: the shared memory a block takes without an opt-in, at 40 bytes per expert. A layer with more experts takes the torch body.
@@ -5427,8 +5439,75 @@ The claim here is a count of reads and factorizations; wall time, peak memory
 and GPU execution are not measured here (while a disk-backed encode runs, the
 held slot plus returned clones retain up to `4 * 4 * n^2` bytes with a
 `"hessian"` objective versus `2 * 4 * n^2` on base). The cached-input identity
-path (`cached_unit.encoding_input_identity`) still reads
-`activation.hessians[name]` once per format (tessera#2576).
+path holds its own verified unit; see the next paragraph.
+
+The cached-input identity holds one verified unit (2026-12-05, tessera#2576).
+PrismaQuant's `wire-shard` loop asks `export_serving.cached_input_identity` for
+one unit at each of its 12 to 16 formats. Before this change, each call read the
+unit's canonical `.pt` (file SHA-256, `torch.load`, clone, `tensor_identity`)
+and then digested the returned H again in `encoding_input_identity`. Now, with
+no historical producer (`producer=None`), `encoding_input_identity` gets a
+reference owner's H identity from `ReferenceHessians.verified_identity(name)`;
+a `ReferenceHessianCollection` sends the call to the child that owns the unit.
+On an unbound owner, the first call for a unit reads and verifies it through
+`__getitem__` and returns the document's commitment, which that read proved
+equal to the `tensor_identity` of the bytes. The owner then holds the unit's
+name, not a tensor (and clears it under lock on `bind_resident()` or any miss). A later call
+for the same unit runs `require_current()`, so a closed owner or a replaced
+metadata file is refused, and returns the commitment with no read and no
+digest. The shape refusal in `encoding_input_identity` runs on every call. A
+call for another unit drops the hold before its read, so a refused read leaves
+nothing held. The check and the read run under the owner lock, so concurrent
+callers of one unit share one read. A resident binding holds nothing and a
+plain mapping has no owner: each call digests the caller's tensor, as before.
+The receipt names the unit under `verified_units`, `committed_units_served`
+does not move, and `loaded_entries` counts physical reads, so N formats of one
+unit add one read, not N. One contract changes, the same one as the `for_unit`
+hold: a held unit's file is not read again, and an edit to it is refused at the
+next real read of that unit. The identity bytes do not change:
+`tests/test_cached_unit_identity_reuse.py` compares each dense and routed
+identity with a plain-mapping oracle by its JSON bytes, and checks the
+refusals on a hit, the collection, the resident and plain cases and concurrent
+callers. The identity hold and the `for_unit` hold are separate, so a unit that
+a campaign both encodes and identifies costs two physical reads, one in each.
+The claim is a count of reads and digests; wall time is not measured.
+BuildBuddy receipts (amd64 CPU, `torch 2.11.0+cpu`, no CUDA device,
+`--nocache_test_results --noremote_accept_cached`, `artifact scan: PASS`):
+pre-fix RED `ecb494fa` (outer `cb707844`) on `346b244b7`, which is master
+`47e10913b` with only the test file and BUILD entries of the fix, fails 10/10
+cases on read counts (for example `assert 6 == 1` for 3 formats, dense and
+routed, and `assert 12 == 1` for 4 concurrent callers). At fix `d759786c2`,
+`35218b70` (outer `749bc587`) passes 10/10 with 0 skipped, 0 modules not
+collected and 0 GPU allocations; the no-torch `.bytes` target collects
+nothing. `3135bba3` (outer `c9afbdb9`) passes 33 of 34 uncached targets: the
+new test and its `.bytes` target, `test_cached_producer`,
+`test_hessian_reference_capture`, `test_hessian_reference_collection`,
+`test_hessian_reference_fifo`, `test_hessian_resident_binding`,
+`test_hessian_digest_once`, `test_activation_source_multirate_cache`,
+`test_seal_prefetch`, `test_export_serving`, `test_export_serving_glm_head`,
+`test_export_serving_phases`, `test_served_recipe_receipt`,
+`test_cached_unit_reader_gamut`, `test_cached_cohort_composition`,
+`test_rooted_cached_bundle`, `test_reuse_authority_boundary`,
+`test_producer_authority_drivers`, `test_priced_inputs_snapshot`,
+`test_merge_guard`, `test_source_profiles`, `test_glm_routed_owner_inputs`,
+`test_glm_cpu_export_progress`, `test_glm_routed_owner_publication`,
+`test_tessera_producer_plan`, `test_standalone_boundary`,
+`test_full_engine_worker`, `test_t8_partition_launcher`, `test_bazel_gate`,
+`test_directory_read_census`, `test_graph_impact` and
+`test_audit_byte_baseline.bytes`. Their `test.log` population blocks (read
+through the BuildBuddy API) show 0 device allocations, 0 modules not collected
+on the torch lane, and these skips, verbatim: `encoder is a GPU job` (43,
+`test_merge_guard`), `the production scanner uses Python 3.14` (2),
+`TESSERA_SRCDEPS_RS names no tessera-srcdeps-rs binary` (2), `needs CUDA` (2),
+`needs a device` (1) and `the installed-source control requires a noneditable
+Git package` (1). Both no-torch `.bytes` targets collect no test, so the byte
+baseline audit did not run; this change moves no rendering, plane or layout.
+The 34th, `test_export_serving_activation`, timed out at 300 s in that run. It
+uses a legacy `.pt` capture, which this change does not hold. As the only
+target in its invocation (executor load not measured), it passes 19/19 in 243
+s at the fix (`c4abc94f`, outer `3c2d572b`) and times out at 300 s on master
+`47e10913b` (`cffd8208`, outer `2c19fa12`); tessera#2585 owns that timeout.
+CUDA tests did not run here.
 
 A reference-backed source records `hessian_role` and `path` in the
 `activation_aware.hessian` block a plain-mapping source does not, and its
@@ -7273,12 +7352,36 @@ the stacked tensor once with `repeat_interleave(sr, dim=2)` when
 `base` across passes keyed by `(id(p.base), p.base._version)` with strong refs
 so in-place mutations invalidate immediately, bypassing the versioned cache
 whenever any `p.base` is an inference tensor (`is_inference()`) so
-`torch.inference_mode()` and pre-built inference weights stay safe;
-`encode_units` deduplicates identical `ldl` objects in its diagonal check, and
-matching-dtype LDL updates write via
+`torch.inference_mode()` and pre-built inference weights stay safe.
+`ActivationSource` checks each new LDL factor for identity diagonal blocks before caching it.
+Single and batched encodes skip this check for a registered factor while its block size, tensor metadata and version still match.
+`encode_units` checks each distinct untrusted factor in the batch. Matching-dtype LDL updates write via
 `torch.sub(..., out=residual[:, :, start:stop])`
 (`tests/test_pass_memory_perf.py`; `experiments/audit_byte_baseline.py` adds
 the joined `batch-e2m1x2-896-64c-b2-ldlq` LUT+TCQ+LDLQ multi-refit matrix row).
+
+CHANNEL initialization reads all positive row-scale medians together. The initial
+landing and each refit with a reach floor check one combined failure flag.
+Units with the same power-of-two global share the elementwise fp16 landing.
+Each unit keeps its own matrix multiply and row reductions for the refit quadratic.
+The LDLQ feedback also keeps its single-unit matrix dimensions, strides and alignment.
+Changing the BLAS entry point or stacking rows can change the fp32 summation order.
+
+LUT initialization and table refits share the exponent and bracket reads on CPU
+and CUDA. MX checks the weights for finiteness once per batch and shares its
+body alphabet and reach across units. MX and S6b refits need no host scalar.
+
+The batch writer packs BODY columns together and restores each unit's trailing
+padding. CUDA staging copies the scale fields, window tables and completion checks
+to the host on the producer stream. Framing and verification retain unit order.
+Verification decodes the actual bytes on the weight's device. Consecutive
+units with identical WINDOW alphabet bytes reuse one checked device table on
+the same stream. The writer and metadata reader check their own WINDOW table
+and MX scale words. The reader checks LUT indices against short tables.
+Verification replays the checked words without another host read.
+Standalone reconstruction checks tensors supplied by its caller.
+Parsed units returned to callers own their tables.
+
 A window span's rate calls reach
 `_run_group` together (tessera#668). At completion level 0 -- every rung at
 its body cap -- each anchor reaches one code, which the pass reads without a
@@ -7378,14 +7481,13 @@ All states and SSE matched. Each timing block had power samples at both ends.
 Flux `f5zmKfDB8wy` recorded these sparky default-path runs (kernel/encoder code identical to `420532479`), confirmed on sparklina by `f5ztcYBVUxX` at `420532479` (LDLQ 1.97×/1.71×/1.86× speed and 1.74×/1.81×/2.74× Work/J; wide R7 6.34× speed and 5.49× Work/J).
 [Tile screen and method](measurements/tessera-window-viterbi-tiles-2026-12-02.md)
 
-The batch made two changes necessary. The encoder computes the per-(block, rate) column index once
-from the schedule instead of a `torch.nonzero` sync per block per pass, and a
-wide window call now keeps a persistent plan like a narrow one -- under the
-old six-batch rule every batched LDLQ block would have captured a fresh graph
-(device sync, allocator flush) hundreds of times a pass. `_plan_for_call`
-has two rules now: eager under `TESSERA_WINDOW_GRAPH=0`, otherwise a
-persistent plan on the second call of a shape (`_WINDOW_GRAPH_MIN_CALLS`),
-bounded at `_WINDOW_PLAN_CACHE` plans per thread.
+The encoder computes the column index once per block and rate from the schedule.
+This avoids a `torch.nonzero` sync per block per pass.
+The former six-batch rule forced wide LDLQ calls to capture hundreds of graphs per pass.
+By default, `_plan_for_call` keeps a persistent plan on the second call for a shape, including wide shapes.
+`TESSERA_WINDOW_GRAPH=0` keeps every call eager. A value of `1` requests a persistent plan on the first call.
+Each thread keeps up to 64 plans. Before allocation, it drains the least recently used plans to fit the 4 GiB window scratch budget.
+If a single plan exceeds that budget, the cache holds it alone.
 
 The pass never waits on the device between chunks (2026-09-11). On the GLM
 census the joined call ended every chunk in `float(final.sum())` and every
@@ -7434,20 +7536,19 @@ columns whose scratch fits `WINDOW_CHUNK_BYTES` (4 GiB), and at least one. One
 column's scratch model is `steps * (row_bytes + 8) + 4 * 2^L` bytes: the
 traceback as the path that runs stores it, the int64 state column and one fp32
 cost front (`_viterbi_window_cpu` also holds working fronts and tournament
-buffers, under 2% of the traceback at `lm_head`). `window_cost.traceback_dtype`
-and `window_cost.traceback_row_bytes` own the single Python traceback-width rule
-for allocation and chunk sizing across every path, with
-`window_viterbi._back_row_bytes` enabling nibble packing for the `a1` CUDA
-kernel up to R = 4 (`uint8` up to R = 8, `int32` above) and the native CUDA
-entry validating the packed row width with `TORCH_CHECK`. An explicit `chunk` is
-validated by `window_cost.require_window_chunk` (refusing non-positive or
+buffers, under 2% of the traceback at `lm_head`). The reference and Triton use
+`uint8` through R = 8 and `int32` above it. In the fused plan, `_back_row` supplies the element count
+and dtype for both allocation and chunk sizing. Native CUDA stores two
+predecessors per byte through R = 4, one per byte through R = 8, then one
+per `int16` at R = 9..14. The native binding checks the row shape and dtype.
+An explicit `chunk` is validated by `window_cost.require_window_chunk` (refusing non-positive or
 non-int values with `GrammarError`) and otherwise used as given. States do not
 change at any chunk. A call whose 512 columns fit the budget keeps chunk 512,
 and its `sse` float does not change either: at L = 14 and arity 1 that is up to
 4048 steps at R = 3, 8064 at R = 4 and 16005 at R = 5 on the reference, and 8064
-at R = 3 and 16005 at R = 4 on the a1 kernel. When the budget caps an a1 call at
-R <= 4, the reference and the fused path cut it into different chunks, and their
-`sse` floats can differ in the rounding of the chunk sums; the states are equal.
+at R = 3 and 16005 at R = 4 on the a1 kernel. At R <= 4 or R >= 9, the
+reference and native traceback sizes can give different chunk boundaries.
+The boundaries affect rounding of the SSE sum. Each column keeps its states.
 At `lm_head`, the reference and Triton take 8, 16, 33, 65, 126 and 239 columns
 at arity 1 and R = 3 to 8, and 33, 66, 130, 253 and 476 columns at arity 2 and
 R = 4 to 8; the a1 kernel takes 16, 33 and 33 at R = 3, 4 and 5. Each chunk
@@ -7484,7 +7585,7 @@ VRAM and finite SSE, and `[248320, 256]` at `R = 5` (`default_chunk = 33`) in
 `encode_linear` whole-pass peak memory on a 24 GB board remains unmeasured.
 
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
-shipping `L = 14` window rungs (`R in {3, 4, 5}` at arity 1 and `R = 7` at
+shipping `L = 14` window rungs (`R in 2..14` at arity 1 and `R in 3..8` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
 holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
 which both the CUDA kernel and any reference/Triton fallback derive their
@@ -7497,8 +7598,8 @@ first-minimal argmin reduction, winning cost writeout, and in-CTA traceback
 inside one CTA per column group while reading and bounds-checking
 `(goff, loff, m)` from `plan.ctl` (trapping fail-closed on out-of-range
 descriptors) so persistent CUDA graph capture and replay stay identical.
-`R in {3, 4}` nibble-pack 4-bit backpointers (halving traceback VRAM and DRAM
-writes). Arity 1 selects one launch specialization per `(R, BC)` (`A1Spec` in
+Every rate with `2^R <= 16` nibble-packs 4-bit backpointers at both arities
+(halving traceback VRAM and DRAM writes). Arity 1 at `R in 2..5` selects one launch specialization per `(R, BC)` (`A1Spec` in
 `window_viterbi.cu`), overlays the final-step reduction scratch on the class
 minima so static shared memory is exactly `BUFS * BC * LOW * 4` bytes, and
 hoists the uniform per-CTA exact-BF16 check outside the unrolled fan loop
@@ -7525,18 +7626,188 @@ tessera#2472), `E4M3_896` B=16 drops `1416 → 1312 ms` (`1.079×`),
 `1216 → 1155 ms` (`1.053×`), and `BF16_1024` B=16 drops `1558 → 1499 ms`
 (`1.039×`), with a `+1.9%` (`2427 → 2474 ms`) side-stream SMEM co-residency
 trade only on `E4M3_896` B=32 (`width = 512` mixed `R = 3 + R = 4`).
-`R = 7` stages the
+Arity 2 stages the
 16 KiB `uint8` code table and 2 KiB `float2` 256-entry grid vectors in shared
 memory. Joined passes (`encode._Pass.same_pass_as`) require identical
 `window_table_key` provenance before sharing a batch. Because `tessera.serving`
 was decoupled from `tessera.encode` via `tessera._encode_tables`, this
 extension is unreachable from `tessera.serving` and carries no
-`runtime_contract.json` entry. In production, `_cuda_ext` falls back
-transparently to the persistent Triton `_run_best` kernel with bit-identical
-states and SSE when `nvcc`/`ninja` is absent, if JIT compilation fails, or for
-any other `(L, R, arity)` shape or explicit Triton measurement knob
-(`TESSERA_WINDOW_BEST_TILE`, `TESSERA_WINDOW_SCAN_UNROLL`); the CUDA test suite
-inspects `_cuda_ext_status` directly and fails loudly on `build_failed`.
+`runtime_contract.json` entry. The fused path uses Triton when the native shape
+or toolchain is unavailable, the JIT build fails, or a caller sets a Triton
+measurement override (`TESSERA_WINDOW_BEST_TILE` or `TESSERA_WINDOW_SCAN_UNROLL`).
+The CUDA test suite checks `_cuda_ext_status` and fails on `build_failed`.
+
+**Dense L = 14 at R = 9..14 (tessera#2651).** In the fused path,
+`viterbi_wide_kernel` assigns 256 threads to one, two, or four columns.
+A group of `256 / LOW` threads finds each class minimum. Each lane adds the
+previous FP32 cost before it compares states, including at `R = 14`, where
+all states share one class. Equal costs select the lowest state index.
+Groups reduce within a warp, then combine warp winners when the group spans
+warps. The final step reduces across the block. Each block stages a 32 KiB
+table if every FP32 entry has an exact BF16 representation and reads the
+original FP32 values otherwise. The indexed E2M1 pair has eight payload bits.
+On eligible CUDA inputs, `impl="auto"` selects native C++ at L = 14 for
+`a1` at R = 2..14 and indexed `a2_u8` at R = 3..8. If the native kernel is
+unavailable, auto selects Triton through `WINDOW_FUSED_MAX_RATE = 11` and
+the torch reference above it. An explicit `TESSERA_WINDOW_FUSED_MAX_RATE`
+sets the auto cap for both backends. Explicit `impl="fused"` ignores the cap.
+
+**GB10 measurements (2026-12-07, tessera#2651).** Both Flux jobs ran on `sparky`
+(NVIDIA GB10, 48 SMs, `sm_121a`, torch `2.14.0+cu130`, nvcc `13.0.r13.0`).
+Both jobs used tree `51a66d828`, and `e229badbd` kept `window_viterbi.cu` and
+`test_window_graph.py` identical while changing only Python `impl="auto"` routing behavior.
+They used serving image `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
+The receipts are under `/mnt/shared/flux-jobs/lead8-gb10-20261207/`.
+
+Flux `ƒ6qFGWouy6X` measured `viterbi_window(impl="fused")` on 4096 × 2048
+inputs with the BF16 shipping table. At every rate below, states and SSE
+matched the weighted 4096 × 256 reference probe at 0 ULP. The first 256
+columns of each full-width native result also matched the probe states.
+The speedup estimate scales the reference probe time by eight.
+
+| R | BF16 q256 | Weighted (s) | Unweighted (s) | Mean W | J | Mparams/J | Reference probe (s) | Estimated speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 1024 | 0.1260 | 0.1445 | 12.75 | 1.61 | 5.220 | 4.433 | 281.4× |
+| 9 | 2304 | 0.2269 | 0.2696 | 51.4 | 11.66 | 0.719 | 4.476 | 157.9× |
+| 10 | 2560 | 0.2206 | 0.2749 | 51.1 | 11.27 | 0.745 | 4.512 | 163.6× |
+| 11 | 2816 | 0.2106 | 0.2554 | 50.4 | 10.62 | 0.790 | 4.557 | 173.1× |
+| 12 | 3072 | 0.2099 | 0.2536 | 51.0 | 10.70 | 0.784 | 4.566 | 174.0× |
+| 13 | 3328 | 0.2122 | 0.2478 | 51.5 | 10.93 | 0.767 | 4.689 | 176.8× |
+| 14 | 3584 | 0.1771 | 0.1949 | 47.3 | 8.38 | 1.001 | 4.661 | 210.6× |
+
+The JIT build took 36.435 s. `cuobjdump --dump-sass` found 108 functions
+and 142,832 instructions with zero FFMA, LDL or STL instructions.
+At R = 14 the reference and native paths (graph off and on) selected
+`[1023, 0, 0]` with SSE `0x1.fffc000000000p+31`. The branch-only control selected `[1023, 1023, 1023]`.
+With four refits and `verify=True`, auto caps 14 and 0 produced identical
+256 × 256 BF16 artifacts at q256 2560 (115,842 B), 3072 (132,226 B) and 3584 (148,610 B).
+`p1_pr2655_results.json` records these results. The job then exited 1 because its image lacked pytest.
+
+Flux `ƒ6qGbRzWpwH` measured full `encode_linear` calls on 4096 × 2048 BF16
+weights with four refits, `verify=True` and auto cap 14. The last column uses
+the end-to-end timings from tessera#2651. Cancellation gives a lower bound at R = 12.
+
+| R | BF16 q256 | Encode (s) | Mean W | J | Mparams/J | tessera#2651 encode (s) |
+|---:|---:|---:|---:|---:|---:|---|
+| 4 | 1024 | 0.5565 | 31.5 | 17.51 | 0.479 | 0.68 |
+| 9 | 2304 | 1.0822 | 46.0 | 49.76 | 0.169 | — |
+| 10 | 2560 | 1.0652 | 48.2 | 51.33 | 0.163 | 2.74–5.89 (2.6–5.5×) |
+| 11 | 2816 | 1.0389 | 48.2 | 50.02 | 0.168 | — |
+| 12 | 3072 | 1.0415 | 48.9 | 50.91 | 0.165 | >330 (≈317× at cancellation) |
+| 13 | 3328 | 1.0646 | 46.6 | 49.63 | 0.169 | — |
+| 14 | 3584 | 0.9344 | 43.1 | 40.26 | 0.208 | 184.28 (197×) |
+
+The same job ran `test_window_viterbi_cuda.py` and `test_window_graph.py`
+serially with `--strict-cuda`. All 1,667 tests passed in 28.54 s on one NVIDIA GB10.
+The suite reported zero failures, skips and uncollected modules. CUDA allocations occurred in 1,660 tests.
+`p1b_pr2655_results.json` and `job-p1b-pr2655-pytest/receipt.json` record exit 0,
+an empty `evidence_errors` list and 3.41 GB peak memory.
+`p1_pytest_surface.json` has SHA-256 `45380ef33558c53416ec8e8b085a1d66a3e6e2eba2a2d669bb0e0a6a82ea9bf7`.
+The GPU suite reported unknown source identity because the mounted source had no Git metadata.
+
+**The whole L = 14 ladder in CUDA C++ (2026-12-05, PR 4B, tessera#2472).** Qwen4
+Stage 1 (`wire-shard`) encodes `E2M1_K2` at `R in {4, 5, 6, 8}` and `E4M3_K1` /
+`BF16_K1` at `R in {2, 6, 7, 8}`. Those rates used the Triton `_run_best` kernel.
+On GB10 the `R = 4` `E2M1x2_512` MoE down shape spent `740.30 ms` of its
+`892.23 ms` instrumented encode in `_run_pass` (83.0%, the whole trellis pass
+including LDL feedback -- an upper bound on the Viterbi time;
+`/mnt/shared/flux-jobs/tessera-2472-w5-profile-20261205`). `viterbi_fan_kernel`
+(`FanSpec`, `FanOf`) covers arity 2 at `R in {3, 4, 5, 6, 8}` and arity 1 at
+`R in 6..8`, while arity 2 `R = 7` keeps base `1223fc248`'s `viterbi_r7_a2_u8_kernel`
+verbatim inside `viterbi_a2_u8_fused` (live GB10 ABBA on `ƒ6c85a8dr9V` showed
+generic `FanSpec<2, 7>` regressed `E2M1x2_896` to `0.907x` B16 / `0.951x` B1;
+keeping `viterbi_r7_a2_u8_kernel` restored `0.998x` B16 / `0.996x` B1 on
+`ƒ6cNTW7gqao`). In `viterbi_fan_kernel`, a thread owns `K` classes of `BC`
+columns and one of `BF` fan partitions. `THREADS` (256 at `BC = 4`, else 512)
+sets the split: `K = LOW / THREADS` when `LOW >= THREADS`, else
+`BF = THREADS / LOW` and `K = 1`. Partition minima combine in ascending order
+with a strict `<`, so the first minimal predecessor wins. Class minima are
+double-buffered only when `BF = 1` and both buffers fit. A `static_assert` holds
+static shared memory at or below 48 KiB per spec, with no dynamic shared memory.
+Arity 1 at `R = 2` is a new `A1Spec` of the unchanged `viterbi_a1_kernel` (1024
+threads, `K = 4`, FP32 `__ldg`, 32 KiB). `_select_cuda_kind` routes `a1` at
+`R in 2..14` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`), and `_cuda_bc` caps `BC`
+at 2 for `R <= 3`. On CPU, `tests/test_window_viterbi_cuda.py` reads the
+`(kind, rate, bc)` arms from `window_viterbi.cu` and requires routing and
+`_cuda_bc` to reach exactly those arms; `tests/test_window_viterbi_fast.py`
+forces the original 2 GiB traceback guard onto Triton and adds a 2.15 GiB CUDA
+`R = 2` (`2056` rows) traceback guard.
+Receipts:
+- x86 dual-arch compile gate (`9b2c32f7a`, pre-R=7 restore, `.cu` sha256
+  `58f1f553…`, identical `.cu` to `a493a4f6a`, Flux `ƒ6baAQbz8ym` on `dl380g10`,
+  `/mnt/shared/flux-jobs/tessera-w5-pr4b-kernels/final-9b2c32f7a/`, nvcc
+  13.0.88, `-Wall -Wextra`, `sm_121a` + `sm_121`, vs base `1223fc248`
+  `ƒ6bPs3NUNfh` which exited 1 intentionally with 114 pre-existing torch-header
+  warnings and no baseline): 72/72 kernels with `0` stack, `0` spill bytes, `0`
+  LDL, `0` STL, `0` FFMA, `0` new warnings; 16/16 `a1 R in 3..5` kernels
+  SASS-identical to base (`136 s` / `137 s` per arch vs `61 s` base).
+- BuildBuddy CPU (amd64, `torch 2.11.0+cpu`, `--nocache_test_results
+  --noremote_accept_cached`, `artifact scan: PASS`; logs for the RED and the
+  prior GREEN under `/mnt/shared/flux-jobs/tessera-w5-pr4b-kernels/bb/`
+  (`red.*`, `final.*`); the final GREEN reads from the BuildBuddy API
+  (`GetInvocation`/`GetTarget`/`GetLog`)): pre-fix RED `590a492b`
+  (outer `5ac1cbc3`) on `f52b558` failed 3/3 new CPU contract tests; prior
+  GREEN `73075e90` (outer `c3b7904f`) on `4e7dd48a2` passed 10/10 targets
+  (`test_window_viterbi_cuda` 5 passed / 1073 CUDA skips); final GREEN
+  `f16a108d` (outer `c6446a27`) on `e2263bd59` (the final code/test tree with
+  restored `R = 7` and F1/F8) passed `12/12` uncached targets
+  (`test_window_viterbi_cuda`, `test_window_viterbi_fast`, `test_window_graph`,
+  `test_window_viterbi_best_form`, `test_window_rate_group`,
+  `test_window_best_tile`, `test_encode_host_sync_contract`, `test_window_body`,
+  `test_audit_byte_baseline.bytes`, `test_graph_impact`,
+  `test_directory_read_census`, `test_bazel_gate`; CUDA-gated cases skip on CPU).
+- Live GB10 full ladder (`NVIDIA GB10`, `torch 2.14.0+cu130`, `triton 3.8.0`,
+  Flux `ƒ6c85a8dr9V`, `a0afba964`, `.cu` sha256 `58f1f553…`,
+  `/mnt/shared/flux-jobs/tessera-w5-pr4b-ready/r1-ladder-2135/`): `36/36` launch
+  shapes eager + CUDA graph bit-exact; live `cuobjdump --dump-sass` PASS (`0`
+  FFMA, `0` LDL, `0` STL); `ABBA_MODE=ladder` 20/20 rows `100%` SHA-256
+  bit-identical (`E2M1x2_512` `2.908x` B16 [`3.189x` Mp/J] / `2.343x` B1
+  [`2.220x` Mp/J], `E2M1x2_640` `1.743x` / `1.383x`, `E2M1x2_768` `2.068x` /
+  `1.687x`, `E2M1x2_1024` `2.422x` / `2.061x`, `E4M3_512` `1.131x` / `1.516x`,
+  `E4M3_1536` `1.941x` / `2.200x`, `E4M3_2048` `1.613x` / `1.651x`,
+  `BF16_1792` `1.633x` / `1.650x`, `E4M3_1024` control `0.998x` / `1.006x`);
+  `bc_probe` (`a2_u8`, `512x512`) `BC = 4` beats `BC = 2` by `1.244x`–`1.382x`
+  across `R = 4..8`; `--strict-cuda` 8-file matrix `1364` passed (`0` skips,
+  `1305` GPU allocations). Flux job `ƒ6c85a8dr9V` exited 1 overall due to
+  `phase-build.rc=1` (parallel `TMPDIR` nvcc race; fixed to serial build for
+  `ƒ6cNTW7gqao`), `phase-matrix.rc=1` (the new F1 test's `device="meta"` mock
+  `ValueError`), and `phase-bonus.rc=1` (unrelated PR 4A/4C bonus scripts, not
+  PR 4B).
+- Live GB10 `r7-restored` confirmation (Flux `ƒ6cNTW7gqao`, `10734f443` --
+  byte-identical `src/` and `tests/` to `e2263bd59`, `.cu` sha256 `ba941ca2…`,
+  `/mnt/shared/flux-jobs/tessera-w5-pr4b-ready/r7-confirm-2206/`): GB10 JIT
+  build `27.2 s` base / `32.7 s` head (`phase-build.rc=0`); `36/36` launch
+  shapes eager + CUDA graph bit-exact; live GB10
+  `test_cuda_ext_sass_has_zero_ffma_and_zero_spills` PASS in `1.70 s` (`0` FFMA,
+  `0` LDL, `0` STL); `E2M1x2_896` ABBA `0.998x` B16 (`59.55 ms` vs `59.67 ms`,
+  `1.003x` Mp/J) / `0.996x` B1 (`184.22 ms` vs `184.94 ms`, `0.983x` Mp/J over
+  25–44 W arm power, bit-identical); `bc_probe` `R = 7` `2.759 ms` BC=4
+  (`1.273x` vs BC=2); F1 2 GiB Triton + CUDA tests `2/2` passed in `9.57 s`
+  (`surface-f1.json`, `0` skips, `2` GPU allocations). Flux job `ƒ6cNTW7gqao`
+  exited 1 overall only on `phase-bonus.rc=1` (the unrelated PR 4C `pr4c_cuda`
+  bonus script); `phase-build`, `-smoke`, `-abba` and `-f1` returned `0`, and
+  the `bc_probe` row ran in that bonus phase and completed. Both GB10 jobs ran
+  from git-archive tar extracts without `.git`, so `surface-head.json` and
+  `surface-f1.json` record `source_identity.verification: "unknown"`; these
+  receipts bind by `head.sha` and by the JIT module each run loaded, named by
+  `sha256(.cu, torch, python)[:12]`: `tessera_window_viterbi_sm121_49a6307894e9`
+  (`a0afba964`, `.cu` `58f1f553…`) on `ƒ6c85a8dr9V`,
+  `tessera_window_viterbi_sm121_2d7618957796` (`10734f443`, `.cu` `ba941ca2…`)
+  on `ƒ6cNTW7gqao`, and base `tessera_window_viterbi_sm121_64abe3771a98` in
+  both.
+- **Not measured / not re-run:** no pre-fix GPU mutation failure line exists
+  for the new 2 GiB CUDA test
+  `test_the_cuda_traceback_offset_survives_a_two_gigabyte_predecessor_buffer`
+  (the test did not exist at CPU RED commit `f52b558`, and its only GPU failure,
+  on `r1-ladder-2135`, was the `device="meta"` mock rather than an int32 wrap
+  mutation). After restoring verbatim base `viterbi_r7_a2_u8_kernel`, the x86
+  dual-arch `sm_121` compile gate (base `viterbi_r7_a2_u8_kernel` passed
+  `sm_121` on `ƒ6bPs3NUNfh` and live GB10 `sm_121a` JIT + SASS passed on
+  `ƒ6cNTW7gqao`) and the remaining 1362 cases of the 8-file `--strict-cuda`
+  matrix (36/36 launch shapes + SASS + F1 2/2 re-ran on `ƒ6cNTW7gqao`) were not
+  re-run. The `--strict-cuda` byte-baseline audit did not run on CUDA in either
+  cited GB10 job; only the CPU `test_audit_byte_baseline.bytes` target ran
+  (`f16a108d`).
 
 **Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
 `tcq_fused.viterbi_columns_fused` now JIT-builds
@@ -8339,6 +8610,37 @@ The one-role launch, reduced by `dense_reduce_kernel`, takes only the
 `dense_split_max` bound (`K / 64`, tessera#805): two K chunks per item, which
 closes the short-item window the bandwidth model used to reach for roles of at
 most 128 rows at small M.
+
+**Superblock width (tessera#2586).** `routed_fused.superblock_rows` sets the
+width of an unsplit E4M3 dense launch. On the E4M3 instruction's library
+(`e4m3mma`), `auto` takes 128-row superblocks (`BM_WIDE`) wherever they cut
+the superblock count: `ceil(R / 64) > ceil(R / 128)`, where `R` is the packed
+rows of `x` (`M`, or `2M` with two terms). That starts at M = 65 with one
+term and at M = 33 with two. The producers then decode each weight tile once
+per 128 packed rows, not once per 64. A split launch keeps 64 rows, because
+`dense_k_split` prices 64-row items. The f16 instruction's library (`e4m3`)
+keeps 64 rows under `auto`. `TESSERA_ROUTED_FUSED_WIDE=0|1` forces one width,
+and both widths give the same bits.
+- Receipt: GB10 `sparklina`, Flux job `ƒ6cpJAnUhNw`, source `41a1ee44b`
+  (master `1223fc248` and one commit that changes only the routed
+  `route_worklist` kernel),
+  `/mnt/shared/flux-jobs/tessera-sm121-lbopt/gb10/jobs/densewide-41a1ee44b-Eg2GR7/densewide.json`,
+  sha256 `43d660041e6a5b0e24ca0110c9ec6c5fd2b07c0759ef694c460f67a8e3f29b3f`.
+  It times one role of 2048 columns at rate 4 and 4096 or 32768 rows, with
+  one and two terms, at M = 1, 16, 32, 33, 48, 64, 65, 128, 512 and 2048,
+  under `TESSERA_ROUTED_FUSED_WIDE=0` and `=1`, and compares the two outputs.
+  All 80 pairs are bitwise equal. In 70 of them, the two runs used 64 and 128
+  rows. In the other 10 (M = 1, and M = 16 with one term and 4096 rows), K
+  was split (S = 2 or 3), so both runs used 64 rows.
+- `e4m3mma`: on all 22 rows where the wide tile cuts the superblock count, the
+  wide tile is faster than the narrow tile by more than the spread of seven
+  trials, 1.04x to 1.89x.
+- `e4m3`: the wide tile is 0.87x with two terms at M = 65 and 4096 rows
+  (3 against 2 superblocks, 96 against 64 items, two waves of 48 SMs at each
+  width). `e4m3` is the default library only on Ampere, which the receipt
+  does not cover.
+- Not measured: other devices, K other than 2048, other role row counts and
+  launches of more than one role.
 
 Prefill shapes, whose items fill whole waves or whose partials outweigh the
 idle tail, run the unsplit kernel under either model. Two runs are bitwise equal in both regimes and a captured
@@ -13144,6 +13446,12 @@ The qualification uses the exact image in the [census scope](measurements/census
 It covers resident weights, eager execution, expert parallelism off, and graph mode `none`.
 Seven censuses loaded the checkpoints and observed 191 dense owners and 40 routed stacks in both prefill and decode.
 The cells record the measured activation contracts, launch pairs, and run tables with evidence grade `route_only`.
+
+Contract v83 widens the Qwen4-35B-A3B TP1 GB10 cells across their measured multi-rung ladders on the same exact image, flips `fused_module.mixed_rung_receipt` to `true`, records live quantized untied `ParallelLMHead` serves (`M1` decode and `M4` batch with zero post-forward CUDA residency drift) across all three payload families, and promotes the eight `gfx1201` `batch` cells to `kl_full_vocab` (#2426 Part 2).
+Three multi-rung container censuses in [v83 census scope](measurements/census/qwen4-35b-a3b-v83/scope.json) observed verdict `served`, zero fallbacks, and zero lane refusals in both prefill and decode: `TESSERA_BF16_K1` (`bf16_unquantized`) dense across all 27 run tables `[1]..[14]` (`q256` 256..3584, 1.0–14.0 bpp) and routed MoE across all 15 routed run tables `[1]..[8]` (`q256` 256..2048, 1.0–8.0 bpp); `TESSERA_E4M3_K1` (`e4m3_per_row_unfloored_t2`) dense across all 15 run tables `[1]..[8]` plus `q256` 1088 (`q256` 256..2048, 1.0–8.0 bpp) and routed MoE across the four measured single-rate integer fragment tables `[[2], [3], [4], [5]]` (`q256` 512, 768, 1024, 1280); and `TESSERA_E2M1_K2` (`e2m1_group16_ue4m3_dynamic_t2`) dense and routed MoE across all 15 run tables `[1]..[8]` (`q256` 128..1024, 0.5–4.0 bpp).
+Each of the three censuses also served live mixed-rung fused dense modules (`layers.0.mlp.shared_expert.gate_up_proj` and `layers.3.self_attn.qkv_proj` in per-role `q256` list form) and mixed-rung `w13 != w2` routed MoE stacks on their native decoders in both prefill and decode.
+Four repository-scorer FP64 full-vocabulary served-KL receipts on `gfx1201` LFM2.5-8B-A1B ([v83 #2426 Part 2 summary](measurements/served_kl/gfx1201-lfm25-2426-part2/SUMMARY.md)) promote all eight `gfx1201` `batch` cells from `route_only` to `kl_full_vocab`, while the eight `gfx1201` `decode` cells remain `route_only`.
+`tests/test_qwen4_v83_replay.py` replays the multi-rung ladders, mixed-rung fused dispatches, live `ParallelLMHead` serves, and `#2426` Part 2 full-vocabulary KL receipts against `runtime_contract.json`.
 
 The serving image initializes the standard CUDA GDN attention output with `torch.zeros` before the core call (#2503).
 The output buffer starts at zero for warmup and padding rows.

@@ -156,6 +156,23 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_rdna_units",
+    srcs = [
+        "_rdna_units.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        ":window_pack_reference",
+    ],
+)
+
+ts_py_library(
     name = "_rdna_wmma_bounds",
     srcs = [
         "_rdna_wmma_bounds.py",
@@ -1590,9 +1607,11 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:activation_source",
+        "//src/tessera:alphabet",
         "//src/tessera:compensate",
         "//src/tessera:errors",
         "//src/tessera:hessian_capture",
+        "//src/tessera:linear_encoding",
         "//src/tessera:manifest",
         ":hessian_reference_support",
         ":reuse_authority_fixture",
@@ -2212,6 +2231,7 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:manifest",
+        "//src/tessera:scale_channel",
     ],
 )
 
@@ -2940,6 +2960,7 @@ ts_py_library(
         "_rdna_route_checks.py",
         "_rdna_staging_check.py",
         "_rdna_sum_routes_isa.py",
+        "_rdna_units.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "_short_conv.py",
@@ -3045,6 +3066,7 @@ ts_py_library(
         "test_box_power_window.py",
         "test_cached_cohort_composition.py",
         "test_cached_producer.py",
+        "test_cached_unit_identity_reuse.py",
         "test_cached_unit_reader_gamut.py",
         "test_calculator.py",
         "test_capture_role.py",
@@ -3375,8 +3397,10 @@ ts_py_library(
         "test_projection_smoke.py",
         "test_provenance.py",
         "test_qwen4_v81_replay.py",
+        "test_qwen4_v83_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna4_qwen4_roofline.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
@@ -3385,6 +3409,7 @@ ts_py_library(
         "test_rdna_regdirect_two_term.py",
         "test_rdna_resident_pricing.py",
         "test_rdna_serving_dispatch.py",
+        "test_rdna_shared_tables.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
         "test_rdna_wmma_arith_probe.py",
@@ -3770,6 +3795,55 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:unit_codec",
         ":cached_producer_support",
+        ":hessian_reference_support",
+        ":reuse_authority_fixture",
+    ],
+)
+
+ts_py_test(
+    name = "test_cached_unit_identity_reuse",
+    path = "tests/test_cached_unit_identity_reuse.py",
+    library = ":test_cached_unit_identity_reuse_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_cached_unit_identity_reuse.bytes",
+    path = "tests/test_cached_unit_identity_reuse.py",
+    library = ":test_cached_unit_identity_reuse_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_cached_unit_identity_reuse_lib",
+    srcs = [
+        "test_cached_unit_identity_reuse.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:activation_source",
+        "//src/tessera:alphabet",
+        "//src/tessera:cached_unit",
+        "//src/tessera:errors",
+        "//src/tessera:hessian_capture",
+        "//src/tessera:tensor_digest",
+        "//src/tessera:wire_recipes",
         ":hessian_reference_support",
         ":reuse_authority_fixture",
     ],
@@ -7947,6 +8021,9 @@ ts_py_library(
         "//src/tessera:routed_fused_e2m1",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/rdna_a4_dispatch",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/rdna_window_dispatch",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
         "//src/tessera:shared_candidate",
@@ -8016,6 +8093,7 @@ ts_py_test(
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
+    shard_count = 5,
     timeout = "moderate",
 )
 
@@ -8084,6 +8162,7 @@ ts_py_test(
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
+    shard_count = 6,
     timeout = "moderate",
 )
 
@@ -12051,6 +12130,7 @@ ts_py_library(
         "_rdna_route_checks.py",
         "_rdna_staging_check.py",
         "_rdna_sum_routes_isa.py",
+        "_rdna_units.py",
         "_rdna_wmma_bounds.py",
         "_routed_classes_plugin_fixture.py",
         "_short_conv.py",
@@ -12156,6 +12236,7 @@ ts_py_library(
         "test_box_power_window.py",
         "test_cached_cohort_composition.py",
         "test_cached_producer.py",
+        "test_cached_unit_identity_reuse.py",
         "test_cached_unit_reader_gamut.py",
         "test_calculator.py",
         "test_capture_role.py",
@@ -12485,8 +12566,10 @@ ts_py_library(
         "test_projection_smoke.py",
         "test_provenance.py",
         "test_qwen4_v81_replay.py",
+        "test_qwen4_v83_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdna4_qwen4_roofline.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
@@ -12495,6 +12578,7 @@ ts_py_library(
         "test_rdna_regdirect_two_term.py",
         "test_rdna_resident_pricing.py",
         "test_rdna_serving_dispatch.py",
+        "test_rdna_shared_tables.py",
         "test_rdna_window.py",
         "test_rdna_wmma_arith.py",
         "test_rdna_wmma_arith_probe.py",
@@ -19646,6 +19730,63 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_qwen4_v83_replay",
+    path = "tests/test_qwen4_v83_replay.py",
+    library = ":test_qwen4_v83_replay_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_qwen4_v83_replay.bytes",
+    path = "tests/test_qwen4_v83_replay.py",
+    library = ":test_qwen4_v83_replay_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_qwen4_v83_replay_lib",
+    srcs = [
+        "test_qwen4_v83_replay.py",
+    ],
+    data = [
+        "//:docs/measurements/census/qwen4-35b-a3b-v83/scope.json",
+        "//:docs/measurements/served_kl/gfx1201-lfm25-2426-part2/bf16_r1024_kl_16f481d2b.json",
+        "//:docs/measurements/served_kl/gfx1201-lfm25-2426-part2/fp8_t1_r1024_kl_16f481d2b.json",
+        "//:docs/measurements/served_kl/gfx1201-lfm25-2426-part2/fp8_t2_r1024_kl_16f481d2b.json",
+        "//:docs/measurements/served_kl/gfx1201-lfm25-2426-part2/nvfp4_t1_r896_kl_16f481d2b.json",
+        "//experiments:results/lfm25_gfx1201_bf16_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_bf16_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t1_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t1_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t2_r1024_config.json",
+        "//experiments:results/lfm25_gfx1201_fp8_t2_r1024_eager_census.json",
+        "//experiments:results/lfm25_gfx1201_nvfp4_t1_r896_config.json",
+        "//experiments:results/lfm25_gfx1201_nvfp4_t1_r896_eager_census.json",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/census",
+        "//src/tessera:serving/contract",
+        "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
     name = "test_r768_tp2_census",
     path = "tests/test_r768_tp2_census.py",
     library = ":test_r768_tp2_census_lib",
@@ -19727,6 +19868,46 @@ ts_py_library(
         "//src/tessera:export",
         "//src/tessera:grammar",
         "//src/tessera:manifest",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna4_qwen4_roofline",
+    path = "tests/test_rdna4_qwen4_roofline.py",
+    library = ":test_rdna4_qwen4_roofline_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna4_qwen4_roofline.bytes",
+    path = "tests/test_rdna4_qwen4_roofline.py",
+    library = ":test_rdna4_qwen4_roofline_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna4_qwen4_roofline_lib",
+    srcs = [
+        "test_rdna4_qwen4_roofline.py",
+    ],
+    data = [
+        "csrc/test_rdna4_qwen4_roofline.cpp",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:routed_class_dispatch",
+        ":_rdna_route_checks",
     ],
 )
 
@@ -20040,8 +20221,6 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:compact_prep",
-        "//src/tessera:kernel_window_gemv",
         "//src/tessera:metadata",
         "//src/tessera:rdna_quant",
         "//src/tessera:rdna_regdirect",
@@ -20051,11 +20230,11 @@ ts_py_library(
         "//src/tessera:rdna_window",
         "//src/tessera:resident_pricing",
         "//src/tessera:serving/__init__",
-        "//src/tessera:serving/backend",
         "//src/tessera:serving/rdna_a4_dispatch",
         "//src/tessera:serving/rdna_target",
         "//src/tessera:serving/rdna_window_dispatch",
-        ":window_pack_reference",
+        "//src/tessera:table_plan",
+        ":_rdna_units",
     ],
 )
 
@@ -20119,6 +20298,7 @@ ts_py_library(
         "//src/tessera:rdna_regdirect_a4",
         "//src/tessera:rdna_regdirect_bf16",
         "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:resident_pricing",
         "//src/tessera:routed_class_dispatch",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
@@ -20143,6 +20323,60 @@ ts_py_library(
         "//src/tessera:wire",
         ":_rdna_gather_isa",
         ":window_pack_reference",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_shared_tables",
+    path = "tests/test_rdna_shared_tables.py",
+    library = ":test_rdna_shared_tables_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_shared_tables.bytes",
+    path = "tests/test_rdna_shared_tables.py",
+    library = ":test_rdna_shared_tables_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_shared_tables_lib",
+    srcs = [
+        "test_rdna_shared_tables.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:export_serving",
+        "//src/tessera:metadata",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_fragment_wire_a4",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:rdna_regdirect_a4",
+        "//src/tessera:rdna_regdirect_bf16",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/rdna_a4_dispatch",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/rdna_window_dispatch",
+        "//src/tessera:table_plan",
+        ":_rdna_units",
     ],
 )
 
@@ -21200,6 +21434,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -21971,6 +22206,7 @@ ts_py_library(
     ],
     data = [
         "//:docs/measurements/census/qwen4-35b-a3b-v81/scope.json",
+        "//:docs/measurements/census/qwen4-35b-a3b-v83/scope.json",
         "//experiments:results/glm53_img_n_v70_config.json",
         "//experiments:results/glm53_img_n_v70_tp2_census.json",
         "//experiments:results/glm53_r768_stub_base_config.json",
@@ -24520,6 +24756,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -25153,6 +25390,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -31034,6 +31272,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",
@@ -31815,6 +32054,7 @@ ts_py_library(
         "//experiments:bench_kernel_window_gemv.py",
         "//experiments:bench_native_moe_operator.py",
         "//experiments:bench_native_operator.py",
+        "//experiments:bench_rdna4_qwen4_roofline.py",
         "//experiments:bench_rdna_suite.py",
         "//experiments:bench_routed_load.py",
         "//experiments:bf16_export_qwen.sh",

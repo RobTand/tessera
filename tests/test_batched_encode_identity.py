@@ -631,3 +631,89 @@ def test_batched_pass_edge_cases_grad_zero_rows_transposed_and_mixed_s6b_ldlq():
         _Pass(s_diff_vec, base, base, None, None, ()))
     assert not _Pass(s_a, base, base, None, None, ()).same_pass_as(
         _Pass(s_diff_wc, base, base, None, None, ()))
+
+
+@pytest.mark.parametrize("grid,plane", [
+    (E4M3_GRID, "CHANNEL"), (BF16_GRID, "CHANNEL"), (K2, "LUT"), (E4M3_GRID, "MX"),
+], ids=["e4m3-channel", "bf16-channel", "lut16", "mx"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+def test_four_refits_share_host_reads_and_write_each_blob(monkeypatch, grid, plane, device):
+    """Count scale decisions at B=1 and B=8. Verify every unit against its own wire."""
+    import sys
+    from collections import Counter
+
+    from tessera.manifest import ScalePlaneKind
+
+    n = 8
+    cols = 32
+    weights = [(_cpu_weights(i, rows=cols, cols=10).T * (2 ** (i % 3))).to(device) for i in range(n)]
+    ldls = [_cpu_ldl(i, cols, 8).to(device) for i in range(n)]
+    ldls[::2] = [ldls[0]] * (n // 2)
+    metrics = [l @ l.T for l in ldls]
+    opts = dict(grid=grid, q256=512, body=BodyKind.WINDOW, window_bits=6,
+                scale_plane=ScalePlaneKind[plane], verify=True, scale_refit=4, ldl_block=8,
+                refit_reach_floor=plane == "CHANNEL", refit_gauss_seidel=plane == "LUT")
+    names = [f"u{i}" for i in range(n)]
+    per_unit = [dict(ldl=l, refit_metric=h if plane == "CHANNEL" else h.diag(),
+                     refit_metric_trailing=h if plane == "LUT" else None)
+                for l, h in zip(ldls, metrics)]
+    alone = [encode_linear_planes(w, name=name, **kw, **opts)[0].blob
+             for w, name, kw in zip(weights, names, per_unit)]
+    counts = Counter()
+    for op in ("__bool__", "__float__", "__int__", "tolist", "item"):
+        original = getattr(torch.Tensor, op)
+
+        def counted(t, *args, call=original, **kwargs):
+            frame = sys._getframe(1)
+            if frame.f_globals.get("__name__") == "tessera.scale_channel":
+                counts["CHANNEL"] += 1
+            elif frame.f_code.co_name == "_run_lut_fits":
+                counts["LUT"] += 1
+            elif frame.f_code.co_name in ("_pack_scales_mx", "_mx_alphabet", "_run_mx_checks",
+                                           "_encode_unit_steps") and plane == "MX":
+                counts["MX"] += 1
+            return call(t, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, op, counted)
+    observed = {}
+    for size in (1, n):
+        counts.clear()
+        batch = encode_linears_planes(weights[:size], names=names[:size],
+                                     per_unit=per_unit[:size], **opts)
+        assert [exported.blob for exported, _, _ in batch] == alone[:size]
+        observed[size] = counts[plane]
+    # CHANNEL: median + initial floor + four refit floors. LUT: exponent +
+    # five fit brackets. MX: finite check + shared reach (+ final SSE at B=1).
+    limits = {"CHANNEL": (6, 6), "LUT": (6, 6), "MX": (3, 2)}[plane]
+    print(plane, observed)
+    assert all(0 < x <= limit for x, limit in zip(observed.values(), limits)), observed
+
+
+def test_channel_refit_batches_metric_ranks_and_preserves_the_first_floor_error():
+    from tessera import scale_channel as sc
+
+    scales = torch.tensor([[0, float("nan"), 4, 64], [float("inf"), 0, -1, 0],
+                           [0.25, 0.125, 0.0625, 0.5]])
+    assert sc._channel_globals(scales) == [4., 1., 0.125]
+    assert sc._channel_globals(scales[:, :0]) == [1.] * 3
+    w = _cpu_weights(5, rows=7, cols=32)
+    u = _cpu_weights(6, rows=7, cols=32)
+    stored = torch.ones(7, dtype=torch.float16)
+    metrics = [None, torch.arange(1, 33), torch.eye(32), None]
+    globals_ = [1., 2., 1., 4.]
+    for floors in ([None] * 4, [w.abs().amax(1)] * 4):
+        requests = [sc._ChannelRefit(w, u, stored, g, m, f)
+                    for g, m, f in zip(globals_, metrics, floors)]
+        expected = [sc.refit_channel_scale(*r) for r in requests]
+        for pair, want in zip(sc._run_channel_refits(requests), expected):
+            assert all(torch.equal(a, b) for a, b in zip(pair, want))
+    # Unit 2 belongs to unit 0's global group. Unit 1 must fail first.
+    for i in (1, 2):
+        requests[i] = requests[i]._replace(floor=torch.full((7,), 65505. * globals_[i]))
+    with pytest.raises(GrammarError) as single:
+        sc.refit_channel_scale(*requests[1])
+    with pytest.raises(GrammarError) as batch:
+        sc._run_channel_refits(requests)
+    assert str(single.value) == str(batch.value) == (
+        "7 of 7 row scale floors are above fp16's range over a global of 2.0; "
+        "the largest is 131010.0 and the largest word is 131008.0")

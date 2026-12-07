@@ -25,6 +25,7 @@ import pytest
 import torch
 
 pytest.importorskip("triton")
+from tessera import window_viterbi as wv                      # noqa: E402
 from tessera.window_viterbi import fused_available            # noqa: E402
 
 # ``torch.cuda.is_available()`` is not the question: a ROCm build answers yes
@@ -195,24 +196,57 @@ def test_the_fused_path_is_chunk_invariant_and_starts_pinned():
     assert int(a[0].max()) < (1 << 4)
 
 
-def test_the_traceback_offset_survives_a_two_gigabyte_predecessor_buffer():
-    """The per-column traceback stride is ``steps * 2^(L-R)`` bytes, and a
+def test_the_traceback_offset_survives_a_two_gigabyte_predecessor_buffer(monkeypatch):
+    """The Triton per-column traceback stride is ``steps * 2^(L-R)`` bytes, and a
     chunk of 512 columns multiplies it by 511.
 
     At the encoder's own working shape -- L=16, R=4, 2048 rows, chunk 512 --
     that product is 4.3e9, so an int32 offset wraps negative somewhere around
     column 256 and the kernel writes before its own allocation.  This case is
-    the cheapest shape that crosses 2^31 (511 * 1032 * 4096 = 2.16e9): it
-    costs a 2.2 GB buffer and a few seconds, and it fails loudly on an int32
-    offset while every other case here passes.
+    the cheapest shape that crosses 2^31 on Triton (511 * 1032 * 4096 = 2.16e9):
+    it costs a 2.2 GB buffer and a few seconds, and it fails loudly on an int32
+    offset while every other case here passes.  Force Triton explicitly because
+    L=14 R=2 now routes to the nibble-packed CUDA C++ kernel when loaded.
     """
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: None)
     L, R, arity, rows, cols, chunk = 14, 2, 1, 1032, 512, 512
+    assert wv._select_cuda_kind(torch.device("cuda"), L, R, arity, False) is None
     assert (chunk - 1) * (rows // arity) * ((1 << L) >> R) > 2 ** 31
     targets, vectors, weights = _case(L, R, arity, rows, cols, False, chunk, seed=17)
     ref, sse_ref = viterbi_window(targets, vectors, L, R, chunk=chunk,
                                   impl="reference")
     got, sse = viterbi_window(targets, vectors, L, R, chunk=chunk, impl="fused")
     assert torch.equal(got, ref) and sse == sse_ref
+
+
+def test_the_cuda_traceback_offset_survives_a_two_gigabyte_predecessor_buffer(monkeypatch):
+    """The CUDA C++ L=14 R=2 kernel nibble-packs backpointers (2048 B/row instead
+    of Triton's 4096), so crossing 2^31 bytes on the CUDA C++ path requires
+    ``steps >= 2053`` at chunk 512 (``511 * 2056 * 2048 = 2.15e9``)."""
+    dev = torch.device("cuda")
+    status, payload = wv._cuda_ext_status(dev)
+    if status == "no_toolchain":
+        pytest.skip(f"CUDA C++ window_viterbi toolchain unavailable: {payload}")
+    assert status == "loaded", f"CUDA C++ window_viterbi extension failed to build: {payload!r}"
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    L, R, arity, rows, cols, chunk = 14, 2, 1, 2056, 512, 512
+    kind = wv._select_cuda_kind(dev, L, R, arity, False)
+    assert kind == "a1"
+    with monkeypatch.context() as mp:
+        mp.setattr(wv, "_cuda_ext", lambda device: payload)
+        mp.setattr(wv, "_L2_BUDGET", 1 << 30)
+        props = torch.cuda.get_device_properties(dev)
+        mp.setattr(torch.cuda, "get_device_properties", lambda device: props)
+        plan = wv._WindowPlan(device=torch.device("meta"), rows=rows, cols=cols, arity=arity,
+                              size=1 << L, rate=R, chunk=chunk, has_weights=False,
+                              owns_input=False, cuda_kind=kind)
+    assert (plan.nmax - 1) * plan.steps * plan.back.shape[-1] > 2 ** 31
+    targets, vectors, _ = _case(L, R, arity, rows, cols, False, chunk, seed=19)
+    ref, sse_ref = viterbi_window(targets, vectors, L, R, chunk=chunk,
+                                  impl="reference")
+    got, sse = viterbi_window(targets, vectors, L, R, chunk=chunk, impl="fused")
+    assert torch.equal(got, ref) and sse.hex() == sse_ref.hex()
 
 
 # ------------------------------------------------- through the real encoder

@@ -5,6 +5,7 @@ Pure-stdlib module (no torch or numpy imports) shared by ``serving_parts``,
 """
 from __future__ import annotations
 
+import re
 from operator import index as _index
 
 
@@ -248,6 +249,7 @@ def rdna_routed_stack_resident_bytes(
     layouts,
     *,
     backend: str,
+    table_plan,
     activation_contract: str | None = None,
 ) -> tuple[int, int]:
     """Price a rank-local routed RDNA MoE stack as ``(units_bytes, stack_bytes)``.
@@ -256,6 +258,11 @@ def rdna_routed_stack_resident_bytes(
     ``ResidentRdnaA4MoE.resident_bytes()``) across the packed ``w13`` and ``w2``
     stacks. ``stack_bytes`` counts ``moe_route._expert_inverse`` (``4 * experts``)
     for ``TESSERA_BF16``/``TESSERA_FP8`` and ``0`` for ``TESSERA_NVFP4``.
+    ``table_plan`` is the runtime's rule (``table_plan.rdna_routed_table_plan``,
+    passed down so this module stays a leaf) over each layout's ``table_sha256``:
+    the banks ``rdna_target.pack_routed_stacks`` holds (tessera#2560).  A stack
+    prices every gate, up and down projection of every expert, or nothing.
+    Each group is priced at its own window width, as the owner packs it.
     """
     require_rdna_pricing_backend(backend)
     if family not in _WINDOW_FAMILIES:
@@ -268,79 +275,38 @@ def rdna_routed_stack_resident_bytes(
     layouts = list(layouts)
     if not layouts:
         return 0, 0
-
-    w13_parts: dict[tuple[int, str], dict] = {}
-    w2_parts: dict[int, dict] = {}
+    experts13, tables13, experts2, shared = table_plan(routed_table_keys(layouts, experts))
+    parts = {}
     for part in layouts:
-        group = part.get("group")
-        proj = part.get("projection")
-        expert = _exact_int(part["expert"], "expert")
-        if not 0 <= expert < experts:
-            raise ValueError(f"expert index {expert} outside 0..{experts - 1}")
-        bits = _require_native_window_bits(part["window_bits"], "invalid RDNA routed window layout")
-        rows = _exact_int(part["rows"], "rows")
-        cols = _exact_int(part["cols"], "cols")
+        projection, group = part["projection"], "w2" if part["projection"] == "down_proj" else "w13"
+        if part.get("group") != group:
+            raise ValueError(f"RDNA routed {projection} belongs to group {group!r}, not {part.get('group')!r}")
+        rows, cols = _exact_int(part["rows"], "rows"), _exact_int(part["cols"], "cols")
         rates = tuple(_exact_int(r, "rate") for r in part["rates"])
         if len(rates) != cols:
-            raise ValueError(f"RDNA routed expert {expert} {proj}: rates length {len(rates)} != cols {cols}")
-        entry = {"rows": rows, "cols": cols, "rates": rates, "window_bits": bits}
-        if group == "w13":
-            if proj not in ("gate_proj", "up_proj"):
-                raise ValueError(f"invalid w13 projection {proj!r}")
-            if (expert, proj) in w13_parts:
-                raise ValueError(f"duplicate w13 layout for expert {expert} {proj}")
-            w13_parts[(expert, proj)] = entry
-        elif group == "w2":
-            if proj != "down_proj":
-                raise ValueError(f"invalid w2 projection {proj!r}")
-            if expert in w2_parts:
-                raise ValueError(f"duplicate w2 layout for expert {expert}")
-            w2_parts[expert] = entry
-        else:
-            raise ValueError(f"unknown routed MoE group {group!r}")
+            raise ValueError(f"RDNA routed expert {part['expert']} {projection}: rates length {len(rates)} != cols {cols}")
+        parts[projection, _exact_int(part["expert"], "expert")] = (rows, cols, _exact_int(part["window_bits"],
+                                                                                          "window_bits")), rates
 
-    units_bytes = 0
-    if w13_parts:
-        first = w13_parts.get((0, "gate_proj"))
-        if first is None:
-            raise ValueError("RDNA routed w13 stack is missing expert 0 gate_proj")
-        inter, hidden = first["rows"], first["cols"]
-        w13_schedules = []
-        for e in range(experts):
-            gate = w13_parts.get((e, "gate_proj"))
-            up = w13_parts.get((e, "up_proj"))
-            if gate is None or up is None:
-                raise ValueError(f"RDNA routed w13 stack is missing gate_proj/up_proj for expert {e}")
-            if (gate["rows"], gate["cols"]) != (inter, hidden) or (up["rows"], up["cols"]) != (inter, hidden):
-                raise ValueError(f"RDNA routed w13 expert {e}: inconsistent shape")
-            if gate["rates"] != up["rates"]:
-                raise ValueError(f"RDNA routed w13 expert {e}: gate_proj and up_proj must share one rate schedule")
-            w13_schedules.append(gate["rates"])
-        units_bytes += rdna_regdirect_stack_bytes(
-            family, inter, w13_schedules, projection_group="gate_up",
-            window_bits=NATIVE_WINDOW_BITS, experts=experts, backend=backend,
-        )
+    def stack(projection):
+        shape = parts[projection, 0][0]
+        if any(parts[projection, e][0] != shape for e in range(experts)):
+            raise ValueError(f"RDNA routed {projection}: experts disagree on shape or window_bits")
+        return shape, [parts[projection, e][1] for e in range(experts)]
 
-    if w2_parts:
-        first = w2_parts.get(0)
-        if first is None:
-            raise ValueError("RDNA routed w2 stack is missing expert 0 down_proj")
-        hidden, inter = first["rows"], first["cols"]
-        w2_schedules = []
-        for e in range(experts):
-            down = w2_parts.get(e)
-            if down is None:
-                raise ValueError(f"RDNA routed w2 stack is missing down_proj for expert {e}")
-            if (down["rows"], down["cols"]) != (hidden, inter):
-                raise ValueError(f"RDNA routed w2 expert {e}: inconsistent shape")
-            w2_schedules.append(down["rates"])
-        units_bytes += rdna_regdirect_stack_bytes(
-            family, hidden, w2_schedules, projection_group="down",
-            window_bits=NATIVE_WINDOW_BITS, experts=experts, backend=backend,
-        )
-
-    stack_bytes = 0 if family == "TESSERA_NVFP4" else 4 * experts
-    return units_bytes, stack_bytes
+    (inter, _, bits13), gate = stack("gate_proj")
+    if stack("up_proj") != stack("gate_proj"):
+        raise ValueError("RDNA routed gate_proj and up_proj must share one shape, window_bits and rate schedule "
+                         "per expert")
+    (hidden, _, bits2), down = stack("down_proj")
+    if shared and bits13 != bits2:
+        raise ValueError(f"RDNA routed w2 cannot read the w13 tables: their windows are {bits13} and {bits2} bits")
+    units_bytes = (
+        rdna_regdirect_stack_bytes(family, inter, gate, projection_group="gate_up", window_bits=bits13,
+                                   experts=experts, table_experts=experts13, tables_per_expert=tables13, backend=backend)
+        + rdna_regdirect_stack_bytes(family, hidden, down, projection_group="down", window_bits=bits2,
+                                     experts=experts, table_experts=0 if shared else experts2, backend=backend))
+    return units_bytes, 0 if family == "TESSERA_NVFP4" else 4 * experts
 
 
 #: The column rates the fused routed and tied-vocabulary window launches read.
@@ -402,18 +368,23 @@ def lut_launch_bytes(window_bits, cols, table_element_bytes, backend):
 
 
 ROUTED_LUT_PROJECTIONS = ("gate_proj", "up_proj", "down_proj")
+_SHA256_HEX = re.compile("[0-9a-f]{64}")
 
 
 def routed_table_keys(layouts, experts: int) -> list[tuple]:
     """``keys[p][e]``: the ``table_sha256`` of projection ``p`` (gate, up,
     down) of expert ``e``.  Every projection and every expert ``0 ..
-    experts - 1`` appears exactly once; anything else is refused by name."""
+    experts - 1`` appears exactly once, keyed by a SHA-256 hex digest; anything
+    else is refused by name."""
     keys: dict = {projection: {} for projection in ROUTED_LUT_PROJECTIONS}
     for part in layouts:
         try:
             projection, expert, key = part["projection"], _exact_int(part["expert"], "expert"), part["table_sha256"]
         except KeyError as exc:
             raise ValueError(f"a routed LUT layout needs its projection, expert and table_sha256 ({exc})") from None
+        if type(key) is not str or not _SHA256_HEX.fullmatch(key):
+            raise ValueError(f"{projection} expert {expert}: table_sha256 {key!r} is not a lowercase SHA-256 "
+                             "hex digest (unit_codec.served_table_sha256)")
         if projection not in keys:
             raise ValueError(f"routed LUT projection {projection!r} is not one of {ROUTED_LUT_PROJECTIONS}")
         if not 0 <= expert < experts:

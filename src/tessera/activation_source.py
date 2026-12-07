@@ -10,6 +10,7 @@ from typing import Mapping, NamedTuple
 
 import torch
 
+from .diagonals import checked_ldl_for_encode
 from .errors import GrammarError
 from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY
 from .manifest import RotationState, ScalePlaneKind
@@ -679,7 +680,7 @@ class ActivationSource:
         objectives = (("refit_metric", objective), ("refit_metric_trailing", trailing))
         kwargs: dict = {"refit_reach_floor": bool(self.refit_reach_floor)}
         if ldl is not None:
-            kwargs["ldl"] = ldl.clone() if held else ldl
+            kwargs["ldl"] = checked_ldl_for_encode(ldl, block, clone=True) if held else ldl
             kwargs["ldl_block"] = block
         H_out = (
             H.clone()
@@ -800,6 +801,13 @@ class ActivationSource:
             H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma))
             block = self.block_for(H_reg)
             ldl = block_ldl(H_reg, block)
+            if (not isinstance(ldl, torch.Tensor) or ldl.shape != H_reg.shape
+                    or ldl.device != H_reg.device or ldl.dtype != H_reg.dtype
+                    or ldl.layout != torch.strided
+                    or not ldl.is_contiguous()):
+                raise GrammarError(f"{key}: block_ldl must return a contiguous {H_reg.dtype} "
+                                   f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
+            ldl = checked_ldl_for_encode(ldl, block)
             del H_reg
         if slot is None or verified_sha256 is None:
             return H, ldl, block, False, None, captured

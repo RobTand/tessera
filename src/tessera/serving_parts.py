@@ -41,7 +41,7 @@ else:
     import ast
     import sys
     from importlib import import_module
-    from importlib.util import spec_from_file_location
+    from importlib.util import module_from_spec, spec_from_file_location
     from types import ModuleType
 
     _directory = Path(__file__).parent
@@ -55,11 +55,29 @@ else:
     DISTRIBUTION = _constants.get("DISTRIBUTION")
     if not isinstance(DISTRIBUTION, str) or not DISTRIBUTION:
         raise ImportError(f"{_init} must declare DISTRIBUTION as a nonempty string literal")
-    _namespace = f"{__name__}_siblings_{hashlib.sha256(bytes(_directory.resolve())).hexdigest()}"
-    _siblings = ModuleType(_namespace)
-    _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
-    _siblings.__path__ = [str(_directory)]
-    sys.modules[_namespace] = _siblings
+    _resolved = _directory.resolve()
+    _namespace = f"{__name__}_siblings_{hashlib.sha256(bytes(_resolved)).hexdigest()}"
+
+    def _sibling_attribute(name):
+        # The serving package reads __version__ on import. Resolve it on that first
+        # read, so a caller that never imports the serving package needs no version (#2512).
+        if name != "__version__":
+            raise AttributeError(f"module {_namespace!r} has no attribute {name!r}")
+        # A private module, not run_path: run_path changes sys.argv[0] and sys.modules while it runs.
+        spec = spec_from_file_location(_namespace, _init)
+        initializer = module_from_spec(spec)
+        spec.loader.exec_module(initializer)
+        _siblings.__version__ = initializer.__version__
+        return _siblings.__version__
+
+    # A repeat load of this directory under this name, through any symlink, keeps the
+    # package its cached children are bound to.
+    _siblings = sys.modules.get(_namespace)
+    if [Path(entry).resolve() for entry in getattr(_siblings, "__path__", ())] != [_resolved]:
+        _siblings = sys.modules[_namespace] = ModuleType(_namespace)
+        _siblings.SUPPORTED_QUANT_METHODS = _constants["SUPPORTED_QUANT_METHODS"]
+        _siblings.__path__ = [str(_directory)]
+        _siblings.__getattr__ = _sibling_attribute
     __spec__ = spec_from_file_location(f"{_namespace}.serving_parts", __file__)
     __package__ = _namespace
     _identity = import_module(".checkpoint_identity", _namespace)
@@ -79,9 +97,6 @@ else:
     vocab_parallel_rows = import_module(".vocab_geometry", _namespace).vocab_parallel_rows
 
     def require_part_runtime_names(config, output_keys, **kwargs):
-        from runpy import run_path
-
-        _siblings.__version__ = run_path(str(_init))["__version__"]
         contract = import_module(".serving.contract", _namespace)
         return contract.require_part_runtime_names(config, output_keys, **kwargs)
 
@@ -587,6 +602,26 @@ def _expected_outputs(owned: set[str], modules: dict) -> set[str]:
     return (owned - consumed) | outputs
 
 
+def routed_role_wire(stack: str, role, declared: str | None = None) -> str:
+    """The wire a routed role reads: its storage expert's slot of the projection its tensor
+    names.  The writer names each wire by it; the plan check and the repricer hold each role
+    to it, so no role reads another expert's or another projection's wire."""
+    from .serving.dispatch_spec import MOE_SHARD_PROJECTIONS
+
+    prefix = f"{stack}.{role['expert']}."
+    tensor = role.get("tensor", "")
+    if not tensor.startswith(prefix) or not tensor.endswith(".weight"):
+        raise ValueError(f"{stack}: tensor {tensor!r} must retain its original expert id {role['expert']}")
+    source_name = tensor.removeprefix(prefix).removesuffix(".weight")
+    want = role.get("role") if declared is None else declared
+    canonical = MOE_SHARD_PROJECTIONS.get(source_name, source_name)
+    if want not in MOE_SHARD_PROJECTIONS.values() or canonical != want:
+        raise ValueError(
+            f"{stack}: tensor {tensor!r} names projection {source_name!r} "
+            f"(canonical {canonical!r}), not declared role {want!r}")
+    return f"{stack}.{role['storage_expert']}.{source_name}.wire"
+
+
 def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_tensors=None,
                            partition: tuple[int, int] | None = None) -> None:
     """An explicit rung is an obligation, including a whole expert population.
@@ -719,12 +754,7 @@ def validate_explicit_plan(plan, modules: dict, config_groups: dict, *, source_t
                 storage = role.get("storage_expert")
                 if type(storage) is not int or storage != inverse[original]:
                     raise ValueError(f"explicit plan {name}: storage_expert disagrees with expert_ids")
-                prefix = f"{name}.{original}."
-                tensor = role.get("tensor", "")
-                if not tensor.startswith(prefix) or not tensor.endswith(".weight"):
-                    raise ValueError(f"explicit plan {name}: tensor must retain its original expert id")
-                wire = f"{name}.{storage}.{tensor.removeprefix(prefix).removesuffix('.weight')}.wire"
-                if role.get("wire") != wire:
+                if role.get("wire") != routed_role_wire(name, role):
                     raise ValueError(f"explicit plan {name}: wire must name its storage expert id")
                 if not _same_json(role.get("source_slice", {}).get("expert", original), original):
                     raise ValueError(f"explicit plan {name}: source_slice must retain its original expert id")
@@ -1097,7 +1127,6 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
     field = "research_selected_moe"
     execution = None
     if field in options or field in qconfig or field in manifest:
-        # The runtime-name check above loads the serving package for file-path callers.
         from .moe_execution import ResearchSelectedMoeInput
 
         execution = ResearchSelectedMoeInput.from_record(options[field]) if field in options else None

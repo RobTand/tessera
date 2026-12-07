@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gc
+import multiprocessing
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -17,6 +20,37 @@ from tessera.diagonals import (  # noqa: E402
 )
 from tessera.errors import GrammarError  # noqa: E402
 from tessera.manifest import RotationState  # noqa: E402
+
+
+def _collect_ldl_with_lock_held(locked):
+    from tessera.diagonals import _ldl_lock, _validated_ldls, checked_ldl_for_encode
+
+    factor = checked_ldl_for_encode(torch.eye(2), 2)
+    key = id(factor)
+    owners = [factor]
+    owners.append(owners)
+    with _ldl_lock:
+        assert key in _validated_ldls
+        locked.set()
+        del factor, owners
+        gc.collect()
+        assert key not in _validated_ldls
+
+
+def test_ldl_registry_removes_collected_factor_while_locked():
+    context = multiprocessing.get_context("spawn")
+    locked = context.Event()
+    worker = context.Process(target=_collect_ldl_with_lock_held, args=(locked,))
+    worker.start()
+    try:
+        assert locked.wait(60), "worker did not enter the LDL registry lock"
+        worker.join(timeout=30)
+        assert not worker.is_alive(), "LDL weakref cleanup deadlocked while the registry lock was held"
+        assert worker.exitcode == 0
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
 
 
 def _weights(rows=64, cols=256, seed=0):

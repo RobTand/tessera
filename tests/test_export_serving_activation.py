@@ -2,13 +2,14 @@
 from functools import partial
 import hashlib
 import json
+import sys
 
 import pytest
 torch = pytest.importorskip("torch")
 from safetensors.torch import load_file, save_file
 
 from tessera import cached_unit, export_serving as export
-from tessera.metadata import ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_T2, NVFP4_T2
+from tessera.metadata import ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_T2, NVFP4_T2, REGDIRECT_LIBRARY
 from tessera.serving import contract, telemetry
 from tessera.serving.dispatch_spec import FUSED_MODULE_FIELDS
 from tessera.serving_parts import dense_resident_bytes_resident_mode, merge_serving_parts, source_identity
@@ -58,7 +59,7 @@ def test_routed_fp8_t2_pricing_backend(scope):
         expected = (1 << 14) + 4 * 128
     else:
         price = partial(export.routed_stack_resident_bytes, "TESSERA_FP8", 1, [],
-                        expert_classes=[], native_library=None, activation_contract=FP8_T2)
+                        expert_classes=[], native_library=REGDIRECT_LIBRARY, activation_contract=FP8_T2)
         expected = (0, 0)
     assert price() == expected
     with pytest.raises(ValueError, match="backend 'rocm'.*cuda"):
@@ -131,9 +132,10 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
     rates = (4,) * 64
     layouts = [
         {"expert": e, "group": "w13" if role != "down_proj" else "w2", "projection": role,
-         "rows": 64, "cols": 64, "rates": rates, "window_bits": 14}
+         "rows": 64, "cols": 64, "rates": rates, "window_bits": 14,
+         "table_sha256": hashlib.sha256(f"{e}.{role}".encode()).hexdigest()}
         for e in range(2) for role in export.EXPERT_PROJECTIONS
-    ]
+    ]   # one table per expert and projection: the stack holds each, as rdna_regdirect_stack_bytes prices
     classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
 
     for platform in sorted(RDNA_PRICING_PLATFORMS):
@@ -167,7 +169,7 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
         for family, contract, libs, exp_stack in (
             ("TESSERA_BF16", BF16_ACTIVATION_CONTRACT, ("value", None), 4 * 2),
             ("TESSERA_FP8", "fp8_per_token_dynamic", ("e4m3mma", "e4m3", None), 4 * 2),
-            ("TESSERA_FP8", FP8_T2, ("tessera_regdirect_routed", "e4m3mma", None), 4 * 2),
+            ("TESSERA_FP8", FP8_T2, (REGDIRECT_LIBRARY,), 4 * 2),
             ("TESSERA_NVFP4", "e2m1_group16_ue4m3_static", (None,), 0),
         ):
             want_units = (
@@ -232,6 +234,27 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
     assert refused, "no RDNA platform leaves a family unbacked, so the refusal went undriven"
 
 
+@pytest.mark.parametrize("backend", ["cuda", "gfx1201"])
+def test_routed_pricing_refuses_a_library_or_contract_the_family_cannot_serve(backend):
+    """The price checks ``native_library`` and ``activation_contract`` with the planner's own
+    rules (``metadata.routed_native_library``, ``metadata.module_activation_contract``)."""
+    layouts = [{"expert": e, "group": "w2" if role == "down_proj" else "w13", "projection": role, "rows": 128,
+                "cols": 128, "rates": (4,) * 128, "window_bits": 14,
+                "table_sha256": hashlib.sha256(b"one table").hexdigest()}
+               for e in range(2) for role in export.EXPERT_PROJECTIONS]
+    classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
+    price = partial(export.routed_stack_resident_bytes, "TESSERA_FP8", 2, layouts, expert_classes=classes,
+                    backend=backend)
+    assert price(native_library="e4m3mma", activation_contract="fp8_per_token_dynamic")
+    for library, contract, field in (("invalid", "fp8_per_token_dynamic", "native_library"),
+                                     ("value", "fp8_per_token_dynamic", "native_library"),
+                                     ("e4m3mma", FP8_T2, "native_library"),
+                                     ("e4m3mma", "invalid", "activation_contract"),
+                                     ("e4m3mma", BF16_ACTIVATION_CONTRACT, "activation_contract")):
+        with pytest.raises(ValueError, match=field):
+            price(native_library=library, activation_contract=contract)
+
+
 def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():
     """RDNA routed geometry checks E2M1x2 per-code rates (q256 * grid.arity), not per-weight q256."""
     from tessera.resident_pricing import RDNA_PRICING_PLATFORMS
@@ -285,6 +308,9 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
     path.write_text(json.dumps(payload))
     monkeypatch.setattr(contract, "contract_path", lambda: path)
     module, out = activation_checkpoint(tmp_path, monkeypatch, grid, rung, operator, routed, override)
+    monkeypatch.setattr(export, "encode_linears_planes",
+                        partial(export.encode_linears_planes, scale_refit=0))
+    monkeypatch.setattr(sys, "argv", [*sys.argv, "--no-verify"])
     if override:
         export.main()
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())

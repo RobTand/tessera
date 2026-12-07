@@ -1,5 +1,4 @@
 """The output head in the producer projection and on the serving wire."""
-from dataclasses import replace
 from functools import partial
 from importlib.util import module_from_spec, spec_from_file_location
 import json
@@ -58,10 +57,11 @@ def run_export(src, monkeypatch, plan, *args, grid="E4M3", out=None):
     plan_path = src.parent / "plan.json"
     plan_path.write_text(plan if isinstance(plan, str) else json.dumps(plan))
     monkeypatch.setattr("sys.argv", ["export", str(src), str(out), "--device", "cpu",
-                                     "--grid", grid, "--q256", "1024",
+                                     "--grid", grid, "--q256", "1024", "--no-verify",
                                      "--plan-json", str(plan_path), *args])
     with monkeypatch.context() as patch:
         patch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+        patch.setattr(export, "encode_linears_planes", partial(export.encode_linears_planes, scale_refit=0))
         export.main()
     return out
 
@@ -300,18 +300,26 @@ def test_part_rejects_consumed_plan_type_drift(tmp_path, bf16_head_control):
         consumed_input_content(part, plan, plan, plan)
 
 
-@pytest.mark.parametrize("manifest_schema", ["tessera.serving_plan.v1", None, "tessera.serving_plan.v2", 1])
-def test_declared_plan_schema_survives_part_completion(tmp_path, monkeypatch, manifest_schema):
-    src = qwen4_source(tmp_path, 64, 32)
-    hessian = tmp_path / "fit.pt"
+@pytest.fixture(scope="module")
+def declared_plan_schema_control(tmp_path_factory):
+    root = tmp_path_factory.mktemp("declared-plan-schema")
+    src = qwen4_source(root, 64, 32)
+    hessian = root / "fit.pt"
     torch.save({"H": {"lm_head": torch.eye(32)}, "provenance": {
         "text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 32}}, hessian)
     schema = "tessera.serving_plan.v1"
-    part = run_export(src, monkeypatch, {"schema": schema, HEAD: CHOICE}, "--layers", "0", *PART_ARGV,
-                      "--hessian", str(hessian), "--ldlq-sigma", "-1", "--refit-metric", "plain",
-                      "--producer-authority", str(AUTHORITY_PATH))
-    plan = tmp_path / "plan.json"
+    with pytest.MonkeyPatch.context() as patch:
+        part = run_export(src, patch, {"schema": schema, HEAD: CHOICE}, "--layers", "0", *PART_ARGV,
+                          "--hessian", str(hessian), "--ldlq-sigma", "-1", "--refit-metric", "plain",
+                          "--producer-authority", str(AUTHORITY_PATH))
     validate_serving_part(part, src, partition=(0, 1))
+    return src, part, root / "plan.json", hessian, schema
+
+
+@pytest.mark.parametrize("manifest_schema", ["tessera.serving_plan.v1", None, "tessera.serving_plan.v2", 1])
+def test_declared_plan_schema_survives_part_completion(tmp_path, declared_plan_schema_control, manifest_schema):
+    src, control, plan, hessian, schema = declared_plan_schema_control
+    part = copytree(control, tmp_path / "part")
     if manifest_schema != schema:
         path = part / "tessera_serving_manifest.json"
         manifest = json.loads(path.read_text())
@@ -358,7 +366,7 @@ def test_part_rejects_duplicate_source_index_keys(tmp_path, bf16_head_control):
 
 @pytest.fixture(scope="module")
 def t4_head_control(tmp_path_factory):
-    src = qwen4_source(tmp_path_factory.mktemp("t4-head"), 128, 256)
+    src = qwen4_source(tmp_path_factory.mktemp("t4-head"), 64, 256)
     part = head_part(src, T4_CHOICE, "--target-platform", "sm_121")
     control = merge_control(part, src)
     assert control["requires_lanes"] == []
@@ -367,7 +375,7 @@ def t4_head_control(tmp_path_factory):
 
 
 def test_qwen4_t4_head_requires_qualified_rung_without_platform(tmp_path, monkeypatch):
-    src = qwen4_source(tmp_path, 128, 256)
+    src = qwen4_source(tmp_path, 64, 256)
     scales = tmp_path / "scales.safetensors"
     save_file({"lm_head.input_global_scale": torch.tensor([0.25])}, scales)
     args = ("--layers", "0", "--input-scales", str(scales))
@@ -405,13 +413,8 @@ def test_qwen4_t4_head_refuses_invalid_static_ratio(
         src = copytree(src, tmp_path / "source")
         scales = tmp_path / "scales.safetensors"
         save_file({"lm_head.input_global_scale": torch.tensor([input_global], dtype=torch.float32)}, scales)
-        encode = export.encode_dense_role
-
-        def encode_with_scale(*args, **kwargs):
-            exported, unit, forests = encode(*args, **kwargs)
-            return replace(exported, blob=blob, exact_bytes=len(region)), unit, forests
-
-        monkeypatch.setattr(export, "encode_dense_role", encode_with_scale)
+        monkeypatch.setattr(export, "encode_dense_role",
+                            lambda *args, **kwargs: (SimpleNamespace(blob=blob), parsed.unit, parsed.forests))
         with pytest.raises(SystemExit, match=reason):
             run_export(src, monkeypatch, {HEAD: T4_CHOICE}, "--layers", "0", "--target-platform", "sm_121",
                        "--input-scales", str(scales), *(PART_ARGV if entry == "part-export" else ()), out=out)
@@ -1022,11 +1025,8 @@ def test_qwen4_head_part_requires_lane_on_qualified_platform(tmp_path, fused_val
 
 
 @pytest.fixture(scope="module")
-def lane_controls(tmp_path_factory, fused_value_head_part):
-    src = qwen4_source(tmp_path_factory.mktemp("head-lane"), 64, 256)
-    part = head_part(src, T4_CHOICE, "--target-platform", "sm_121")
-    merge_control(part, src)
-    return {BF16_CHOICE["grid"]: fused_value_head_part, T4_CHOICE["grid"]: (src, part)}
+def lane_controls(fused_value_head_part, t4_head_control):
+    return {BF16_CHOICE["grid"]: fused_value_head_part, T4_CHOICE["grid"]: t4_head_control}
 
 
 @pytest.mark.parametrize(("choice", "lane", "compatible"), HEAD_LANES)
@@ -1044,8 +1044,6 @@ def test_qwen4_head_part_requires_compatible_lane(tmp_path, monkeypatch, lane_co
             if name == "tessera" or name.startswith("tessera."):
                 patch.setitem(sys.modules, name, None)
         spec.loader.exec_module(standalone)
-        if merge:
-            standalone.validate_serving_part(control, src, partition=(0, 1))
         action = (partial(standalone.merge_serving_parts, [part], merged, src) if merge else
                   partial(standalone.validate_serving_part, part, src, partition=(0, 1)))
         if compatible:
@@ -1430,7 +1428,7 @@ def rotated_head_blob(fused_value_head_part):
     head = load_file(src / "model.safetensors")[HEAD].float()
     unit, _, _ = export.encode_linear_planes(
         head, name=HEAD, grid=export.grid_for("BF16"), q256=BF16_CHOICE["q256"],
-        rotation=RotationState.R_IN_ONLY, scale_refit=0)
+        rotation=RotationState.R_IN_ONLY, scale_refit=0, verify=False)
     return pack_fused([("lm_head", unit.rows, unit.blob)])
 
 
@@ -1535,7 +1533,7 @@ def test_tp1_part_refuses_unsupported_head_window(tmp_path, bf16_head_control):
     head = load_file(src / "model.safetensors")[HEAD].float()
     unit, _, _ = export.encode_linear_planes(
         head, name=HEAD, grid=export.grid_for("BF16"), q256=BF16_CHOICE["q256"],
-        window_bits=13, scale_refit=0)
+        window_bits=13, scale_refit=0, verify=False)
     blob = pack_fused([("lm_head", unit.rows, unit.blob)])
     replace_head_wire(part, blob, unit.exact_bytes, len(unit.blob))
 

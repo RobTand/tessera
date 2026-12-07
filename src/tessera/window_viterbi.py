@@ -44,6 +44,7 @@ import collections
 import fcntl
 import functools
 import hashlib
+import math
 import os
 from pathlib import Path
 import shutil
@@ -52,11 +53,12 @@ import threading
 
 import torch
 
-from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
+from .window_cost import WINDOW_CHUNK_BYTES, WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 
 __all__ = [
     "IndexedWindowTable",
     "fused_available",
+    "has_native_cuda_kernel",
     "viterbi_window_fused",
     "window_plan_cache_clear",
 ]
@@ -70,7 +72,7 @@ class IndexedWindowTable:
 
     Instances are constructed exclusively via :meth:`from_codes`, which clones
     the ``uint8`` codes and 256-entry float32 grid vectors into private storage.
-    Neither backing tensor is exposed directly: the CUDA ``R = 7`` kernel reads
+    Neither backing tensor is exposed directly: the CUDA arity-2 kernel reads
     the private pair directly, while reference and Triton paths derive their
     dense ``[2^L, arity]`` view via :meth:`materialize` from the same copies.
     Disagreement between paths is therefore unrepresentable, and no tensor
@@ -249,13 +251,14 @@ def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int) -> int:
     """Columns per CTA for the CUDA C++ kernel, derived from ``sm_count``.
 
     Keeps at least one CTA per SM on narrow widths and scales up to four
-    columns per CTA on wide batches (two columns at ``R=3``, whose per-column
-    class buffer is 2048 floats; at ``R=4``, ``BC=4`` begins at
-    ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns, i.e. at least
-    ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column groups).
+    columns per CTA on wide batches (two columns at ``R <= 3``, whose
+    per-column class buffer is at least 2048 floats; at arity-1 ``R=4``,
+    ``BC=4`` begins at ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns,
+    i.e. at least ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column
+    groups).
     """
     sm = max(1, int(sm_count))
-    if cuda_kind == "a1" and rate == 3:
+    if rate <= 3:
         return 2 if width >= 2 * sm else 1
     if cuda_kind == "a1" and rate == 4:
         # BC=4 uses 256-thread double-buffered CTAs (32 KiB static SMEM,
@@ -341,28 +344,12 @@ _CAPTURE_LOCK = threading.Lock()
 #: wide shape that recurs earns a persistent plan exactly as a narrow one
 #: does, and the rule is now one rule.
 _WINDOW_GRAPH_MIN_CALLS = 2
-#: How many shapes hold buffers at once, per thread.  What one holds is its
-#: front (``nmax * 2^L`` floats) and its traceback (``nmax * steps * low``
-#: bytes, the larger of the two at every shipping rung); ``nmax`` is the
-#: call's width capped at ``chunk`` (512, or fewer for a tall call:
-#: ``window_cost.window_chunk``), so a batched call of 512 columns
-#: over 1792 rows at L=14, R=7 holds ~117 MiB and one over 7168 rows ~470
-#: MiB. A persistent plan also owns full-call input buffers, including the
-#: optional metric weights, which grow with ``cols`` beyond ``chunk``. Eight
-#: is a bound on plan count, not bytes; callers size their batch for the
-#: scratch and input buffers of the shapes they retain.
-#:
-#: The shipping schedule asks for few shapes.  Bresenham spreads a fractional
-#: rate over the columns, so at the served rung (E4M3, q256=1042) every one of
-#: the 96 LDLQ blocks of ``model.layers.0.mlp.down_proj`` carries the same two
-#: rates ({4: 2856, 5: 216} columns) and therefore the same two widths -- four
-#: keys for the whole unit, each recurring in every block, so each earns the
-#: capture it is given.  Eight leaves margin for a mixed unit without letting
-#: residency run.  A plan's traceback is ``nmax * steps * low`` bytes and
-#: dominates it, so at that wire the two rate-4 plans are ~36 MiB each and the
-#: two rate-5 plans ~1 MiB -- ~74 MiB for the unit, and a bound of eight of
-#: the larger kind rather than an unbounded map.
-_WINDOW_PLAN_CACHE = 8
+#: Keep up to one plan per key in the repeat history. The 18 Qwen4 MoE rungs
+#: share 30 native plans across both row counts. Their owned tensors total
+#: 627,929,168 bytes at LDLQ width 32 and 10,025,843,552 bytes at width 512.
+#: Evict LRU plans until the buffers fit one window scratch budget. A plan
+#: larger than that budget can still replay, but occupies the cache alone.
+_WINDOW_PLAN_CACHE = 64
 #: Plans are **per thread**, and that is a correctness requirement rather than
 #: a tuning choice: a plan owns the fronts and the traceback its Viterbi
 #: writes, so two threads sharing one would overwrite each other's states, and
@@ -855,16 +842,26 @@ def _triton_override_active() -> bool:
     return "k" in _CACHE and _CACHE["k"] is not _BUILT_KERNELS
 
 
+#: The L=14 rates ``window_viterbi.cu`` compiles, per CUDA C++ kernel kind:
+#: arity 1 over a dense FP32 table, arity 2 over an ``IndexedWindowTable``.
+_CUDA_RATES = {"a1": range(2, 15), "a2_u8": range(3, 9)}
+
+
 def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
                       has_u8_table: bool) -> "str | None":
     """Return the CUDA C++ kernel variant for this shape, or ``None`` for Triton."""
-    if _triton_override_active() or window_bits != 14:
+    kind = "a1" if arity == 1 else "a2_u8" if arity == 2 and has_u8_table else None
+    if (kind is None or window_bits != 14 or rate not in _CUDA_RATES[kind]
+            or _triton_override_active()):
         return None
-    if arity == 1 and rate in (3, 4, 5):
-        return "a1" if _cuda_ext(device) is not None else None
-    if arity == 2 and rate == 7 and has_u8_table:
-        return "r7_u8" if _cuda_ext(device) is not None else None
-    return None
+    return kind if _cuda_ext(device) is not None else None
+
+
+def has_native_cuda_kernel(device, window_bits: int, rate: int,
+                           vectors: torch.Tensor | IndexedWindowTable) -> bool:
+    """Return whether the fused path selects CUDA C++ for this table and rate."""
+    return _select_cuda_kind(device, window_bits, rate, int(vectors.shape[1]),
+                             isinstance(vectors, IndexedWindowTable)) is not None
 
 
 #: Zero selects a flat scan. Positive values unroll the runtime loop.
@@ -967,13 +964,18 @@ def _fan_tile(fan: int, low: int, bl: int, bc: int, warps: int, props,
     return 1, warps
 
 
-def _back_row_bytes(cuda_kind, fan: int, low: int) -> int:
-    """Traceback bytes per step and column: the a1 kernel packs ``fan <= 16`` in nibbles.
+def _back_row(cuda_kind, fan: int, low: int):
+    """Return the number of elements and their dtype for one traceback row."""
+    if cuda_kind is not None:
+        if fan > 256:
+            return low, torch.int16
+        return traceback_row_bytes(fan, low, nibble=fan <= 16), torch.uint8
+    return low, traceback_dtype(fan)
 
-    Delegates non-nibble sizing to ``window_cost.traceback_row_bytes`` so the
-    CUDA, Triton and reference paths share one width rule.
-    """
-    return traceback_row_bytes(fan, low, nibble=(cuda_kind == "a1" and fan <= 16))
+
+def _back_row_bytes(cuda_kind, fan: int, low: int) -> int:
+    elements, dtype = _back_row(cuda_kind, fan, low)
+    return elements * dtype.itemsize
 
 
 def _layout(device, low: int, cols: int, chunk: int):
@@ -1021,10 +1023,10 @@ class _WindowPlan:
                  "bl", "bc", "warps", "scan_unroll", "grid", "owns_input", "tuples", "wrows", "table", "front_all",
                  "back", "cur", "nxt", "ctl", "desc", "batches", "graph",
                  "done", "bbl", "bbc", "bbf", "bwarps", "bgrid",
-                 "cuda_kind", "cuda_ext", "states_buf", "final_cost", "wcodes", "gvecs")
+                 "buffer_bytes", "cuda_kind", "cuda_ext", "states_buf", "final_cost", "wcodes", "gvecs")
 
     def __init__(self, *, device, rows, cols, arity, size, rate, chunk,
-                 has_weights, owns_input, cuda_kind=None, gvec_rows: int = 0):
+                 has_weights, owns_input, cuda_kind=None, gvec_rows: int = 0, reserve=None):
         self.device, self.rows, self.cols = device, rows, cols
         self.arity, self.size, self.rate, self.chunk = arity, size, rate, chunk
         self.owns_input = owns_input
@@ -1033,7 +1035,7 @@ class _WindowPlan:
         self.steps = steps = rows // arity
         self.fan = fan = 1 << rate
         self.low = low = size >> rate
-        back_dtype = traceback_dtype(fan)
+        back_width, back_dtype = _back_row(cuda_kind, fan, low)
         self.back_u8 = back_dtype == torch.uint8
 
         nmax, width, descs = _layout(device, low, cols, chunk)
@@ -1041,10 +1043,10 @@ class _WindowPlan:
 
         if cuda_kind is not None:
             props = torch.cuda.get_device_properties(device)
-            self.back = torch.empty(nmax, steps, _back_row_bytes(cuda_kind, fan, low),
-                                    dtype=torch.uint8, device=device)
-            self.states_buf = torch.empty(steps, nmax, dtype=torch.long, device=device)
-            self.final_cost = torch.empty(nmax, dtype=torch.float32, device=device)
+            buffers = {
+                "states_buf": ((steps, nmax), torch.long),
+                "final_cost": ((nmax,), torch.float32),
+            }
             self.front_all = self.cur = self.nxt = None
             self.bl = self.bc = self.warps = self.scan_unroll = 0
             self.bbc = _cuda_bc(cuda_kind, rate, width, props.multi_processor_count)
@@ -1055,10 +1057,11 @@ class _WindowPlan:
         else:
             import triton
 
-            self.front_all = torch.empty(nmax, size, dtype=torch.float32, device=device)
-            self.back = torch.empty(nmax, steps, low, dtype=back_dtype, device=device)
-            self.cur = torch.empty(width, low, dtype=torch.float32, device=device)
-            self.nxt = torch.empty(width, low, dtype=torch.float32, device=device)
+            buffers = {
+                "front_all": ((nmax, size), torch.float32),
+                "cur": ((width, low), torch.float32),
+                "nxt": ((width, low), torch.float32),
+            }
             self.states_buf = self.final_cost = None
 
             self.bl, self.bc, self.warps = _tile(fan, low, width)
@@ -1070,32 +1073,30 @@ class _WindowPlan:
             self.grid = (triton.cdiv(low, self.bl), triton.cdiv(width, self.bc))
             self.bgrid = (triton.cdiv(width, self.bbc),)
 
-        # A persistent plan ships the descriptors to the device once instead
-        # of once per call: ``torch.tensor(descs, device=...)`` is a host
-        # allocation, a walk over a Python list and a copy over the bus, and
-        # under LDLQ it was one of those per column block per refit pass.
         self.batches = len(descs)
-        self.ctl = torch.empty(3, dtype=torch.int32, device=device)
-        self.desc = torch.tensor(descs, dtype=torch.int32, device=device)
-
-        # A captured graph reads its inputs from fixed addresses, so a
-        # persistent plan owns them and ``bind`` copies in; a per-call plan
-        # points at the caller's tensors and copies nothing beyond the
-        # ``.float().contiguous()`` the kernels need anyway.
+        buffers["back"] = ((nmax, steps, back_width), back_dtype)
+        buffers["ctl"] = ((3,), torch.int32)
+        self.tuples = self.wrows = self.table = self.wcodes = self.gvecs = None
         if owns_input:
-            self.tuples = torch.empty(steps, arity, cols, dtype=torch.float32,
-                                      device=device)
-            self.wrows = (torch.empty(steps, arity, cols, dtype=torch.float32,
-                                      device=device) if has_weights else None)
-            if cuda_kind == "r7_u8":
-                self.table = None
-                self.wcodes = torch.empty(size, dtype=torch.uint8, device=device)
-                self.gvecs = torch.empty(gvec_rows, arity, dtype=torch.float32, device=device)
+            buffers["tuples"] = ((steps, arity, cols), torch.float32)
+            if has_weights:
+                buffers["wrows"] = buffers["tuples"]
+            if cuda_kind == "a2_u8":
+                buffers["wcodes"] = ((size,), torch.uint8)
+                buffers["gvecs"] = ((gvec_rows, arity), torch.float32)
             else:
-                self.table = torch.empty(size, arity, dtype=torch.float32, device=device)
-                self.wcodes = self.gvecs = None
-        else:
-            self.tuples = self.wrows = self.table = self.wcodes = self.gvecs = None
+                buffers["table"] = ((size, arity), torch.float32)
+
+        # Reserve space before allocating on the device. Each batch has one
+        # descriptor with the same three int32 fields as the control buffer.
+        self.buffer_bytes = (3 * torch.int32.itemsize * self.batches
+                             + sum(math.prod(shape) * dtype.itemsize
+                                   for shape, dtype in buffers.values()))
+        if reserve is not None:
+            reserve(self.buffer_bytes)
+        for name, (shape, dtype) in buffers.items():
+            setattr(self, name, torch.empty(shape, dtype=dtype, device=device))
+        self.desc = torch.tensor(descs, dtype=torch.int32, device=device)
         self.graph = None
         # The fence a cache hit waits on before touching this plan's scratch:
         # recorded after the LAST reader of ``back`` (the traceback launch).
@@ -1153,7 +1154,7 @@ class _WindowPlan:
                 self.tuples.copy_(t.reshape(steps, arity, cols))
                 if self.wrows is not None:
                     self.wrows.copy_(w.reshape(steps, arity, cols))
-                if self.cuda_kind == "r7_u8":
+                if self.cuda_kind == "a2_u8":
                     self.wcodes.copy_(wc)
                     self.gvecs.copy_(gv)
                 else:
@@ -1162,7 +1163,7 @@ class _WindowPlan:
                 self.tuples = t.float().reshape(steps, arity, cols).contiguous().resolve_neg()
                 self.wrows = (None if w is None else
                               w.float().reshape(steps, arity, cols).contiguous().resolve_neg())
-                if self.cuda_kind == "r7_u8":
+                if self.cuda_kind == "a2_u8":
                     wcodes = wc.to(device=self.device, dtype=torch.uint8).contiguous()
                     if wcodes.data_ptr() % 4 != 0:
                         wcodes = wcodes.clone()
@@ -1188,11 +1189,11 @@ class _WindowPlan:
                 self.rate, self.width, self.bbc,
             )
             return
-        if self.cuda_kind == "r7_u8":
-            self.cuda_ext.viterbi_r7_a2_u8_fused(
+        if self.cuda_kind == "a2_u8":
+            self.cuda_ext.viterbi_a2_u8_fused(
                 self.tuples, self.wrows, self.wcodes, self.gvecs, self.ctl,
                 self.back, self.states_buf, self.final_cost,
-                self.width, self.bbc,
+                self.rate, self.width, self.bbc,
             )
             return
         kernels = _kernels()
@@ -1286,11 +1287,11 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
            _L2_BUDGET, os.environ.get(_SCAN_UNROLL_ENV, ""),
            os.environ.get(_BEST_TILE_ENV, ""))
 
-    def fresh(owns):
+    def fresh(owns, reserve=None):
         return _WindowPlan(device=device, rows=rows, cols=cols, arity=arity,
                            size=size, rate=rate, chunk=chunk,
                            has_weights=has_weights, owns_input=owns,
-                           cuda_kind=cuda_kind, gvec_rows=gvec_rows)
+                           cuda_kind=cuda_kind, gvec_rows=gvec_rows, reserve=reserve)
 
     if forced is False:
         # Ahead of the lookup on purpose: ``0`` is the eager control, and a
@@ -1305,19 +1306,23 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
     count = seen.get(key, 0) + 1
     seen[key] = count
     seen.move_to_end(key)
-    while len(seen) > 64:
+    while len(seen) > _WINDOW_PLAN_CACHE:
         seen.popitem(last=False)
 
     if forced is None and count < _WINDOW_GRAPH_MIN_CALLS:
         return fresh(False), False
-    # Persistent buffers outlive the call that allocates them and are updated
-    # in place via ``copy_`` on cache hits; keep them normal tensors even when
-    # first allocated inside ``torch.inference_mode()`` (#2509).
+
+    def reserve(incoming):
+        retained = sum(p.buffer_bytes for p in plans.values()) + incoming
+        while plans and (len(plans) >= _WINDOW_PLAN_CACHE or retained > WINDOW_CHUNK_BYTES):
+            _, oldest = plans.popitem(last=False)
+            retained -= oldest.buffer_bytes
+            oldest.drain()
+
+    # Replay can update the buffers outside the inference mode that created them.
     with torch.inference_mode(False), torch.no_grad():
-        plan = fresh(True)
+        plan = fresh(True, reserve)
     plans[key] = plan
-    while len(plans) > _WINDOW_PLAN_CACHE:
-        plans.popitem(last=False)[1].drain()
     return plan, True
 
 
@@ -1368,9 +1373,9 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     cuda_kind = _select_cuda_kind(device, window_bits, rate, arity, has_u8_table)
     if chunk is None:
         chunk = window_chunk(steps, size, _back_row_bytes(cuda_kind, 1 << rate, low))
-    gvec_rows = 256 if cuda_kind == "r7_u8" else 0
+    gvec_rows = 256 if cuda_kind == "a2_u8" else 0
     dense_vectors = (
-        None if cuda_kind == "r7_u8"
+        None if cuda_kind == "a2_u8"
         else (vectors.materialize(device) if has_u8_table else vectors)
     )
 
@@ -1380,8 +1385,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
         cuda_kind=cuda_kind, gvec_rows=gvec_rows)
     plan.wait_previous()      # a cache hit on another stream must not overwrite
     plan.bind(targets, dense_vectors, weights,
-              window_codes=vectors._window_codes if cuda_kind == "r7_u8" else None,
-              grid_vectors=vectors._grid_vectors if cuda_kind == "r7_u8" else None)
+              window_codes=vectors._window_codes if cuda_kind == "a2_u8" else None,
+              grid_vectors=vectors._grid_vectors if cuda_kind == "a2_u8" else None)
     if wants_graph and plan.graph is None:
         plan.capture()
 

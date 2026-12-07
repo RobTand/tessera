@@ -27,7 +27,7 @@ import os
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 import torch
 
@@ -66,12 +66,15 @@ from .diagonals import (
     apply_diagonals,
     apply_rotation,
     fit_diagonals,
+    ldl_diagonals_match,
+    require_ldl_diagonal,
     undo_diagonals,
 )
 from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
+from .scale_channel import _ChannelInit, _ChannelRefit, _run_channel_inits, _run_channel_refits
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
 
@@ -878,9 +881,8 @@ def window_table_reach(
     )
 
 
-# The retired front-form _step with unroll 32 beat torch through R=11 on
-# GB10 at L=14 and 1024x1024. Best-form inherits that dispatch limit.
-# All wire rates (1..8) fit. TESSERA_WINDOW_FUSED_MAX_RATE overrides it.
+# Triton fallback crossover from the GB10 L=14, 1024x1024 front-form scan.
+# Native CUDA kernels also qualify above it unless the caller sets a rate cap.
 # See docs/measurements/tessera-window-viterbi-scan-2026-09-02.md.
 WINDOW_FUSED_MAX_RATE = 11
 
@@ -1091,8 +1093,8 @@ def viterbi_window(
 
     ``weights`` is the same per-POSITION branch-metric weight as
     ``viterbi_columns`` takes; ``chunk`` bounds the column batch, since the
-    cost front is ``2^L`` floats per column and the traceback ``2^(L-R)``
-    bytes per position per column.  ``chunk=None`` is
+    cost front holds ``2^L`` floats per column and the traceback holds
+    ``2^(L-R)`` predecessors per position per column.  ``chunk=None`` is
     ``window_cost.window_chunk``: 512 columns, or fewer when their scratch on
     the path that runs exceeds ``WINDOW_CHUNK_BYTES`` (tessera#2566).  The code
     uses an explicit ``chunk`` as given.
@@ -1108,14 +1110,11 @@ def viterbi_window(
     fixed, which is also the sense in which the fused path below returns "the
     identical sse float".
 
-    ``impl`` picks the machine, never the answer.  ``"reference"`` is the
-    torch chain below -- the definition, and the only path on CPU;
-    ``"fused"`` is the Triton step kernel in ``window_viterbi``, which
-    matches the reference states, and the SSE at one chunk, for valid costs. ``"auto"`` takes the fused path
-    on CUDA inputs when Triton is present **and the rate is at or below
-    ``WINDOW_FUSED_MAX_RATE``**, and the reference otherwise.  ``"fused"``
-    asked for explicitly is still honoured above the crossover: the crossover
-    governs the choice ``auto`` makes, not what the caller may demand.
+    ``"reference"`` uses torch. On eligible CUDA inputs, ``"auto"`` uses a
+    native CUDA kernel when available, or Triton through ``WINDOW_FUSED_MAX_RATE``.
+    All other inputs use the reference. An explicit ``TESSERA_WINDOW_FUSED_MAX_RATE``
+    sets the maximum rate for both fused backends in ``"auto"`` mode.
+    ``"fused"`` requests the fused path at any rate and ignores the cap.
 
     On CPU with the float32 default dtype, the reference runs as
     :func:`_viterbi_window_cpu`, the same chain without its per-step copies,
@@ -1152,9 +1151,15 @@ def viterbi_window(
     fan = 1 << rate                                  # predecessors per state
     low = size >> rate                               # low classes
     if impl != "reference":
-        from .window_viterbi import fused_available, viterbi_window_fused
+        from .window_viterbi import fused_available, has_native_cuda_kernel, viterbi_window_fused
 
-        wanted = impl == "fused" or rate <= _fused_max_rate()
+        wanted = impl == "fused"
+        if impl == "auto":
+            max_rate = _fused_max_rate()
+            wanted = rate <= max_rate or (
+                os.environ.get("TESSERA_WINDOW_FUSED_MAX_RATE") is None
+                and targets.is_cuda and has_native_cuda_kernel(device, window_bits, rate, vectors)
+            )
         if targets.is_cuda and fused_available() and wanted:
             return viterbi_window_fused(targets, vectors, window_bits, rate,
                                         weights=weights, chunk=chunk,
@@ -1756,8 +1761,45 @@ def _rtn_sse(groups: torch.Tensor, scale: torch.Tensor, emit: torch.Tensor) -> t
     return ((groups - nearest * scale[:, None]) ** 2).sum(dim=1)
 
 
+class _MxCheck(NamedTuple):
+    finite: torch.Tensor
+
+
+def _run_mx_checks(reqs):
+    return torch.stack([r.finite for r in reqs]).tolist()
+
+
+def _mx_alphabet(grid, forests, body, window_bits, window_sigma, window_seed, group, device):
+    vectors = grid_vector_table(grid, "cpu")
+    if body is BodyKind.WINDOW:
+        # The table is built at the plane's own block: ``sigma=None``
+        # models a Gaussian normalised by its block's amax, and under
+        # this plane the block is 32 weights, not the S6b half.  A
+        # power-of-two scale lands the block's amax somewhere in
+        # [reach/2, reach] rather than on it, which no stored source
+        # models; the trellis fits what the table gives it, and the
+        # better model is a measurement #443's bullet 5 owes.
+        mx_codes = window_table(
+            grid, window_bits, sigma=window_sigma, seed=window_seed,
+            half=group, device="cpu",
+        )
+        emit = vectors[mx_codes.long()].reshape(-1)
+        table_reach = window_table_reach(
+            grid, window_bits, sigma=window_sigma, seed=window_seed, half=group,
+        )
+    else:
+        table_reach = None
+        emit = torch.cat([
+            vectors[torch.as_tensor(f.blocks, device="cpu", dtype=torch.long)].reshape(-1)
+            for f in forests.values()
+        ])
+    emit = emit.float().unique()
+    body_reach = float(emit.abs().max())
+    return emit.to(device, non_blocking=True), body_reach, table_reach
+
+
 def _pack_scales_mx(
-    weights: torch.Tensor, group: int, emit: torch.Tensor,
+    weights: torch.Tensor, group: int, emit: torch.Tensor, reach: float | None = None,
 ) -> "tuple[torch.Tensor, torch.Tensor]":
     """The MX plane's initial words: one E8M0 per 32-weight block (tessera#443).
 
@@ -1798,7 +1840,8 @@ def _pack_scales_mx(
     require_scale_groups(cols, group)
     groups = weights.float().reshape(rows, -1, group).reshape(-1, group)
     amax = groups.abs().amax(dim=1)
-    reach = float(emit.abs().max())
+    if reach is None:
+        reach = float(emit.abs().max())
     nonzero = amax > 0
     # ``clamp_min`` keeps log2 finite on an all-zero block; its exponent is
     # overwritten below, so the value never reaches the wire.
@@ -1900,7 +1943,7 @@ def _run_lut_fits(reqs: "list[_LutFit]") -> "list[tuple[torch.Tensor, torch.Tens
     """Solve one or more ``_LutFit`` requests through one shared implementation.
 
     ``_fit_lut`` calls this with ``count == 1``.  When ``count > 1`` units
-    share one CUDA device and ``entries`` (non-exact, non-empty), any deferred
+    share one device and ``entries`` (non-exact, non-empty), any deferred
     initial ``global_scale`` exponents are read in one batched sync, per-unit
     bracket stats are read in one batched sync, admitted same-``n``
     eliminations run in one batched Triton launch, and admitted swap passes
@@ -1912,7 +1955,7 @@ def _run_lut_fits(reqs: "list[_LutFit]") -> "list[tuple[torch.Tensor, torch.Tens
     # Split heterogeneous batches before stacking any per-unit device scalars
     # (including deferred global scales on mixed devices).
     if count > 1 and (
-        any(r.exact or not r.targets.is_cuda or r.targets.numel() == 0 for r in reqs)
+        any(r.exact or r.targets.numel() == 0 for r in reqs)
         or len({r.entries for r in reqs}) != 1
         or len({r.targets.device for r in reqs}) != 1
     ):
@@ -3166,18 +3209,8 @@ def encode_units(
                 for l in ldl_
             )
         ):
-            _m = cols // ldl_block
-            _unique_ldls = list({id(l): l for l in ldl_}.values())
-            _diags = torch.stack([
-                torch.diagonal(
-                    l.reshape(_m, ldl_block, _m, ldl_block), dim1=0, dim2=2
-                )
-                for l in _unique_ldls
-            ])
-            _eye = torch.eye(
-                ldl_block, dtype=first_ldl.dtype, device=first_ldl.device
-            ).view(1, ldl_block, ldl_block, 1)
-            ldl_checked = bool(torch.allclose(_diags, _eye.expand_as(_diags), atol=1e-5))
+            unique_ldls = {id(l): l for l in ldl_}
+            ldl_checked = ldl_diagonals_match(unique_ldls.values(), ldl_block)
 
     nonfinite = (torch.zeros((), dtype=torch.bool, device=weights[0].device)
                  if BodyKind(body) is BodyKind.WINDOW else None)
@@ -3218,7 +3251,7 @@ def encode_units(
             _ldl_checked=ldl_checked,
             _deferred_sse=deferred_sse,
             _shared_tables=shared_tables,
-            _batch_lut=(count > 1 and _LUT_LANDING == "table"),
+            _batched=count > 1,
         )
         for i in range(count)
     ]
@@ -3273,7 +3306,7 @@ def _encode_unit_steps(
     _ldl_checked: bool = False,
     _deferred_sse: "list[torch.Tensor] | None" = None,
     _shared_tables: "dict | None" = None,
-    _batch_lut: bool = False,
+    _batched: bool = False,
 ):
     """``encode_unit``'s body as a generator: every trellis pass is yielded.
 
@@ -3418,21 +3451,25 @@ def _encode_unit_steps(
                     peak,
                 )
             reach = table_reach.realised
+        elif _shared_tables is not None and "forest_reach" in _shared_tables:
+            reach = _shared_tables["forest_reach"]
         else:
-            reach = max(
-                float(grid_vector_table(grid, device)[
-                    torch.as_tensor(f.blocks, device=device, dtype=torch.long)].abs().max())
-                for f in forests.values()
-            )
+            vectors = grid_vector_table(grid, device)
+            peaks = [vectors[torch.as_tensor(f.blocks, device=device, dtype=torch.long)].abs().max()
+                     for f in forests.values()]
+            reach = max(torch.stack(peaks).tolist())
+            if _shared_tables is not None:
+                _shared_tables["forest_reach"] = reach
         body_reach = reach
-        channel_rows, effective_rows, global_scale = initial_channel_scale(
-            work, channel_sigma, reach=reach,
-        )
+        if _batched:
+            channel_rows, effective_rows, global_scale = yield _ChannelInit(work, channel_sigma, reach)
+        else:
+            channel_rows, effective_rows, global_scale = initial_channel_scale(work, channel_sigma, reach)
         base_byte = torch.zeros(0, dtype=torch.uint8, device=device)
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
         effective = None
     elif scale_plane is ScalePlaneKind.LUT:
-        if _batch_lut:
+        if _batched and _LUT_LANDING == "table":
             table_bytes, refine, effective, global_scale = yield from _pack_scales_lut_steps(
                 work, half, peak=peak, headroom=scale_headroom,
             )
@@ -3458,7 +3495,9 @@ def _encode_unit_steps(
                 "tile is codes times block scales and nothing after, so "
                 "segment 2a diagonals cannot be fitted under it"
             )
-        if not bool(torch.isfinite(work).all()):
+        finite = work.isfinite().all()
+        weights_finite = (yield _MxCheck(finite)) if _batched else bool(finite)
+        if not weights_finite:
             raise GrammarError(
                 "the MX scale plane refuses nonfinite weights: an E8M0 word has "
                 "no way to say a block held NaN or inf, and an E4M3 tile has no "
@@ -3467,32 +3506,14 @@ def _encode_unit_steps(
         require_scale_groups(cols, group)
         # What the body can reconstruct, in grid units: the plane is fit
         # against these values, never against the grid's nominal peak.
-        if body is BodyKind.WINDOW:
-            # The table is built at the plane's own block: ``sigma=None``
-            # models a Gaussian normalised by its block's amax, and under
-            # this plane the block is 32 weights, not the S6b half.  A
-            # power-of-two scale lands the block's amax somewhere in
-            # [reach/2, reach] rather than on it, which no stored source
-            # models; the trellis fits what the table gives it, and the
-            # better model is a measurement #443's bullet 5 owes.
-            mx_codes = window_table(
-                grid, window_bits, sigma=window_sigma, seed=window_seed,
-                half=group, device=device,
-            )
-            emit = grid_vector_table(grid, device)[mx_codes.long()].reshape(-1)
-            table_reach = window_table_reach(
-                grid, window_bits, sigma=window_sigma, seed=window_seed, half=group,
-            )
+        if _shared_tables is None or "mx_alphabet" not in _shared_tables:
+            alphabet = _mx_alphabet(grid, forests, body, window_bits, window_sigma, window_seed, group, device)
+            if _shared_tables is not None:
+                _shared_tables["mx_alphabet"] = alphabet
         else:
-            emit = torch.cat([
-                grid_vector_table(grid, device)[
-                    torch.as_tensor(f.blocks, device=device, dtype=torch.long)
-                ].reshape(-1)
-                for f in forests.values()
-            ])
-        emit = emit.float().unique()
-        body_reach = float(emit.abs().max())
-        base_byte, effective = _pack_scales_mx(work, group, emit)
+            alphabet = _shared_tables["mx_alphabet"]
+        emit, body_reach, table_reach = alphabet
+        base_byte, effective = _pack_scales_mx(work, group, emit, body_reach)
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
     else:
         base_byte, refine, effective = _pack_scales(
@@ -3791,28 +3812,8 @@ def _encode_unit_steps(
                 "block_ldl refuses the same shape, so the factor and the schedule "
                 "cannot both be right"
             )
-        # The factor and the schedule must agree on the block size.  block_ldl
-        # leaves the identity on its own diagonal blocks, so this catches the
-        # dangerous direction: a factor built FINER than the schedule has spent
-        # compensation on columns the schedule then quantises together, and the
-        # arithmetic stays well-formed while pricing an arm that is neither
-        # block size.  (The reverse -- a coarser factor read at a finer block --
-        # keeps the identity here and merely compensates less, so it passes.)
         if not _ldl_checked:
-            _m = cols // ldl_block
-            _diag = torch.diagonal(
-                ldl.reshape(_m, ldl_block, _m, ldl_block), dim1=0, dim2=2
-            ).permute(2, 0, 1)
-            if not torch.allclose(
-                _diag,
-                torch.eye(ldl_block, dtype=ldl.dtype, device=ldl.device).expand(_m, -1, -1),
-                atol=1e-5,
-            ):
-                raise GrammarError(
-                    f"the LDL factor's {ldl_block}-column diagonal blocks are not the "
-                    f"identity: it was not produced by block_ldl at block {ldl_block}. "
-                    "Pass the ldl_block the factor was built with."
-                )
+            require_ldl_diagonal(ldl, ldl_block)
         # LDLQ used to refuse every plane but CHANNEL, on the reasoning that a
         # block plane's within-row column spans "would have to be scheduled
         # with the blocks".  They do not: the plane is read ONCE per pass,
@@ -3885,10 +3886,12 @@ def _encode_unit_steps(
                 # can walk out past the table's last entry.
                 seen = work.float() if ldlq_target is None else ldlq_target
                 floor = seen.abs().amax(dim=1) / float(body_reach)
-            channel_rows, effective_rows = refit_channel_scale(
-                work, units, channel_rows, global_scale,
-                metric=metric_now, floor=floor,
-            )
+            if _batched:
+                channel_rows, effective_rows = yield _ChannelRefit(
+                    work, units, channel_rows, global_scale, metric_now, floor)
+            else:
+                channel_rows, effective_rows = refit_channel_scale(
+                    work, units, channel_rows, global_scale, metric=metric_now, floor=floor)
         elif scale_plane is ScalePlaneKind.LUT:
             refit_kwargs = dict(
                 metric=metric_now, gauss_seidel=refit_gauss_seidel,
@@ -3906,7 +3909,7 @@ def _encode_unit_steps(
                     or (refit_coupled_landing == "trailing" and last)
                 ),
             )
-            if _batch_lut:
+            if _batched and _LUT_LANDING == "table":
                 table_bytes, refine, effective = yield from _refit_scales_lut_steps(
                     work, units, half, table_bytes, refine, effective, global_scale,
                     **refit_kwargs,
@@ -4515,6 +4518,8 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
             residual = (_pitched(count, rows, cols, device) if contiguous_base
                         else [torch.empty_like(b) for b in bases])
             feedback = None if autocast_active else _pitched(count, rows, block, device)
+            residual_rows = residual.unbind() if contiguous_base else residual
+            feedback_rows = () if feedback is None else feedback.unbind()
             if s.reach_floor:
                 ldlq_target = (_pitched(count, rows, cols, device) if contiguous_base
                                else [torch.empty_like(b) for b in bases])
@@ -4525,15 +4530,13 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                 if stop < cols:
                     if autocast_active:
                         fb = [
-                            (residual[i, :, stop:] if contiguous_base else residual[i][:, stop:])
-                            @ ldl_i[stop:, start:stop]
-                            for i, ldl_i in enumerate(ldls)
+                            r[:, stop:] @ ldl_i[stop:, start:stop]
+                            for r, ldl_i in zip(residual_rows, ldls)
                         ]
                         block_target = block_target + torch.stack(fb)
                     else:
-                        for i, ldl_i in enumerate(ldls):
-                            r_slice = residual[i, :, stop:] if contiguous_base else residual[i][:, stop:]
-                            torch.mm(r_slice, ldl_i[stop:, start:stop], out=feedback[i])
+                        for r, ldl_i, out in zip(residual_rows, ldls, feedback_rows):
+                            torch.mm(r[:, stop:], ldl_i[stop:, start:stop], out=out)
                         block_target = block_target + feedback
                 if ldlq_target is not None:
                     if contiguous_base:
@@ -4694,6 +4697,8 @@ def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
     for i in range(count):
         advance(i, None)
     pass_cache: dict = {}
+    batch_operations = {_LutFit: _run_lut_fits, _ChannelInit: _run_channel_inits,
+                        _ChannelRefit: _run_channel_refits, _MxCheck: _run_mx_checks}
     while True:
         live = [i for i in range(count) if pending[i] is not None]
         if not live:
@@ -4703,15 +4708,14 @@ def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
                 f"batch fell out of step: {count - len(live)} of {count} units "
                 "finished while the rest still had trellis passes to make"
             )
-        if all(isinstance(pending[i], _LutFit) for i in live):
-            for i, answer in zip(live, _run_lut_fits([pending[i] for i in live])):
+        request_type = type(pending[0])
+        if any(type(request) is not request_type for request in pending):
+            raise GrammarError("batch fell out of step: units requested different encoder operations")
+        if request_type is not _Pass:
+            answers = batch_operations[request_type](pending)
+            for i, answer in enumerate(answers):
                 advance(i, answer)
             continue
-        if any(isinstance(pending[i], _LutFit) for i in live):
-            raise GrammarError(
-                "batch fell out of step: some units asked for a LUT table fit "
-                "while others asked for a trellis pass"
-            )
         for i in live[1:]:
             if not pending[i].same_pass_as(pending[0]):
                 raise GrammarError(

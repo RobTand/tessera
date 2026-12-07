@@ -8,9 +8,9 @@ columns, or the most columns whose scratch on the path that runs fits
 
 The CPU tests read the chunk where each entry point gives it to its trellis,
 and run the real chunk policy. A column's scratch, counted from the allocation
-sites, is its traceback (``steps * low`` predecessors: a nibble in the CUDA a1
-kernel to R = 4, else ``uint8`` to R = 8 and ``int32`` above), its int64 state
-column and one fp32 cost front of ``2^L``. The CUDA tests run only on a GPU box.
+sites, is its traceback (``steps * low`` predecessors: a nibble in the CUDA C++
+kernels to R = 4, one byte to R = 8, then two bytes in CUDA C++ or four in
+torch and Triton), its int64 state column and one fp32 cost front of ``2^L``. The CUDA tests run only on a GPU box.
 """
 from __future__ import annotations
 
@@ -30,9 +30,12 @@ class _Stop(Exception):
     pass
 
 
-def _column_bytes(steps, window_bits, rate, nibble=False):
+def _column_bytes(steps, window_bits, rate, native=False):
     low = 1 << (window_bits - rate)
-    back = low // 2 if nibble else low * (1 if rate <= 8 else 4)
+    if rate <= 8:
+        back = low // 2 if native and rate <= 4 else low
+    else:
+        back = low * (2 if native else 4)
     return steps * back + steps * 8 + 4 * (1 << window_bits)
 
 
@@ -65,12 +68,15 @@ LM_HEAD_CHUNKS = [
     (2, 4, 33), (2, 5, 66), (2, 6, 130), (2, 7, 253), (2, 8, 476),
 ]
 # (entry, fused kernel, arity, rate, chunk): the reference and Triton store a
-# byte; the a1 kernel packs R <= 4 in nibbles, so at R = 4 a column is
-# 248320 * (512 + 8) + 4 * 16384 bytes and the chunk is 33.
+# byte; the CUDA C++ kernels pack R <= 4 in nibbles, so at a1 R = 4 a column is
+# 248320 * (512 + 8) + 4 * 16384 bytes (chunk 33) and at a2_u8 R = 4 a column is
+# 124160 * (512 + 8) + 4 * 16384 bytes (chunk 66).
 PATHS = ([("encode", None, *case) for case in LM_HEAD_CHUNKS]
          + [("fused", None, *case) for case in LM_HEAD_CHUNKS]
          + [("fused", "a1", 1, 3, 16), ("fused", "a1", 1, 4, 33),
-            ("fused", "a1", 1, 5, 33), ("fused", "r7_u8", 2, 7, 253)])
+            ("fused", "a1", 1, 5, 33), ("fused", "a2_u8", 2, 4, 66),
+            ("fused", "a2_u8", 2, 7, 253),
+            ("fused", "a1", 1, 9, 239), ("fused", "a1", 1, 10, 429)])
 
 
 @pytest.mark.parametrize("entry,kind,arity,rate,expected", PATHS)
@@ -79,7 +85,7 @@ def test_a_default_lm_head_call_keeps_its_scratch_in_the_budget(monkeypatch, ent
     targets = torch.zeros(LM_HEAD_ROWS, 2)
     vectors = torch.zeros(1 << L, arity)
     chunk = _chunk_of(entry, monkeypatch, targets, vectors, rate, kind, want_sse=False)
-    column = _column_bytes(LM_HEAD_ROWS // arity, L, rate, kind == "a1" and rate <= 4)
+    column = _column_bytes(LM_HEAD_ROWS // arity, L, rate, kind is not None)
     assert chunk * column <= BUDGET < (chunk + 1) * column
     assert chunk == expected
 
@@ -114,7 +120,7 @@ def test_every_fused_plan_layout_of_lm_head_fits_the_budget(monkeypatch, entry, 
     if kind is None:                                  # Triton: back + front_all
         assert nmax * steps * low + nmax * 4 * (1 << L) <= BUDGET
     else:                                             # CUDA: back + states_buf
-        row = low // 2 if kind == "a1" and rate <= 4 else low
+        row = low // 2 if rate <= 4 else low * (2 if rate > 8 else 1)
         assert nmax * steps * row + nmax * steps * 8 <= BUDGET
 
 
@@ -219,14 +225,18 @@ def _record_chunks(monkeypatch):
 
 
 #: (arity, rate, bytes of a reference column at L = 14 over 64 rows, the fused
-#: chunk under a budget of three reference columns, CUDA kind). The a1 kernel
-#: stores a nibble at R = 4: its column is 64 * (512 + 8) + 65536 = 98,816
-#: bytes, and (4 * 131,584 - 1) // 98,816 = 5.
+#: chunk under a budget of three reference columns, CUDA kind). The CUDA C++
+#: kernels pack R <= 4 in nibbles: at a1 R = 4 a column is 64 * (512 + 8) +
+#: 65536 = 98,816 bytes and (4 * 131,584 - 1) // 98,816 = 5; at a2_u8 R = 4 a
+#: column is 32 * (512 + 8) + 65536 = 82,176 bytes and (4 * 98,560 - 1) //
+#: 82,176 = 4.
 CUDA = [
     (1, 4, 64 * (1024 + 8) + 65536, 5, "a1"),
     (1, 5, 64 * (512 + 8) + 65536, 3, "a1"),
-    (1, 6, 64 * (256 + 8) + 65536, 3, None),          # Triton
-    (2, 7, 32 * (128 + 8) + 65536, 3, "r7_u8"),
+    (1, 6, 64 * (256 + 8) + 65536, 3, "a1"),
+    (2, 4, 32 * (1024 + 8) + 65536, 4, "a2_u8"),
+    (2, 6, 32 * (256 + 8) + 65536, 3, None),          # Triton (dense arity-2 table)
+    (2, 7, 32 * (128 + 8) + 65536, 3, "a2_u8"),
 ]
 
 
@@ -243,13 +253,13 @@ def test_cuda_capped_default_chunk_is_the_reference_bit_for_bit(monkeypatch, gra
     g = torch.Generator().manual_seed(2566 + rate)
     targets = torch.randn(64, 11, generator=g).cuda()
     weights = (torch.rand(64, 11, generator=g) + 0.5).cuda()
-    if kind == "r7_u8":
+    if kind == "a2_u8":
         vectors = wv.IndexedWindowTable.from_codes(
             torch.randint(0, 256, (1 << L,), generator=g, dtype=torch.uint8).cuda(),
             torch.randn(256, 2, generator=g).cuda())
     else:
         vectors = torch.randn(1 << L, arity, generator=g).cuda()
-    assert wv._select_cuda_kind(targets.device, L, rate, arity, kind == "r7_u8") == kind
+    assert wv._select_cuda_kind(targets.device, L, rate, arity, kind == "a2_u8") == kind
     ref, _ = encode.viterbi_window(targets, vectors, L, rate, weights, impl="reference")
     _, ref_sse = encode.viterbi_window(targets, vectors, L, rate, weights, chunk=fused_chunk,
                                        impl="reference")
@@ -287,5 +297,76 @@ def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate,
         assert seen == [chunk]                          # the a1 kernel's nibble or byte traceback
         whole, _ = encode.viterbi_window(targets, vectors, L, rate, chunk=40, want_sse=False)
         assert torch.equal(states, whole) and (states >= 0).all()
+    finally:
+        wv.window_plan_cache_clear()
+
+
+@pytest.mark.parametrize("columns", [32, 512])
+def test_moe_plan_residency_and_lru(monkeypatch, columns):
+    """Allocate the native plans on meta. Drive reuse, capacity eviction and clear."""
+    from types import SimpleNamespace
+
+    wv.window_plan_cache_clear()
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    drained = []
+    monkeypatch.setattr(wv._WindowPlan, "drain", lambda p: drained.append(p))
+
+    def plan(rows, arity, rate, cols):
+        kind = "a1" if arity == 1 else "a2_u8"
+        chunk = window_cost.window_chunk(rows // arity, 1 << L,
+                                         wv._back_row_bytes(kind, 1 << rate, 1 << (L - rate)))
+        return wv._plan_for_call(device=torch.device("meta"), rows=rows, cols=cols,
+                                 arity=arity, size=1 << L, rate=rate, chunk=chunk,
+                                 has_weights=True, cuda_kind=kind,
+                                 gvec_rows=256 if arity == 2 else 0)[0]
+
+    keys = [(rows, arity, rate, cols)
+            for rows in (512, 2048)
+            for arity, rates, cols in ((1, range(2, 9), columns),
+                                       (1, range(2, 6), columns // 2),
+                                       (2, range(3, 9), columns))
+            for rate in rates]
+    try:
+        made = [plan(*key) for key in keys]
+        plans, seen = wv._window_maps()
+        sizes = {p: sum(t.nbytes for field in p.__slots__
+                        if isinstance(t := getattr(p, field), torch.Tensor)) for p in made}
+        if columns == 32:
+            assert len(drained) == 0
+            assert [plan(*key) for key in keys] == made
+            assert len(plans) == len(made) == 34
+            for rows in range(1, 65 - len(keys)):
+                plan(rows, 1, 8, 1)
+            assert plan(*keys[0]) is made[0]
+            plan(65, 1, 8, 1)
+            assert drained == [made[1]]
+        else:
+            # Retain the longest LRU suffix whose real tensors fit the budget.
+            remaining = list(made)
+            while sum(sizes[p] for p in remaining) > window_cost.WINDOW_CHUNK_BYTES:
+                remaining.pop(0)
+            assert len(plans) == len(remaining)
+            assert list(plans.values()) == remaining
+            assert drained == made[:len(made) - len(remaining)]
+            # Its two input copies alone exceed the budget.
+            empty = torch.empty
+            with monkeypatch.context() as patch:
+                def allocate(*args, **kwargs):
+                    assert not plans, "drain old plans before allocating an oversized plan"
+                    return empty(*args, **kwargs)
+
+                patch.setattr(torch, "empty", allocate)
+                large = plan(2048, 1, 2, 1 << 19)
+            assert list(plans.values()) == [large]
+        assert all(p.buffer_bytes == size for p, size in sizes.items())
+        retained = list(plans.values())
+        before = len(drained)
+        wv.window_plan_cache_clear()
+        assert drained[before:] == retained
+        assert not plans and not seen
     finally:
         wv.window_plan_cache_clear()

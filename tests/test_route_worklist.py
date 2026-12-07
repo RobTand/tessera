@@ -101,6 +101,24 @@ def test_native_worklist_equals_the_reference(tokens, top_k, experts, shape):
 
 
 @cuda
+@pytest.mark.parametrize("tokens,top_k,experts", [
+    (129, 8, 256), (1000, 8, 288),             # a partial chunk after full ones
+    (8192, 8, 256), (16384, 8, 288),           # tessera#2550: 65,536 and 131,072 routes
+])
+@pytest.mark.parametrize("shape", ["uniform", "hot", "sparse", "descending"])
+def test_native_worklist_equals_the_reference_past_one_chunk(tokens, top_k, experts, shape):
+    gen = torch.Generator().manual_seed(tokens * 1009 + top_k * 31 + experts)
+    widths = (64, 128, 8, 1, 7)
+    for id_dtype, w_dtype in ((torch.int32, torch.bfloat16), (torch.int64, torch.float32),
+                              (torch.int32, torch.float16)):
+        ids = _population(tokens, top_k, experts, shape, gen).to(id_dtype).cuda()
+        rw = _weights(ids.shape, w_dtype, gen).cuda()
+        ref = rcd._routing_tables(ids, rw, experts, ids.device, widths)
+        native = rcd._routing_tables(ids, rw, experts, ids.device, widths, _native)
+        _assert_same(native, ref, widths)
+
+
+@cuda
 def test_native_worklist_replays_in_a_graph_with_new_routes():
     gen = torch.Generator().manual_seed(2412)
     widths = (64, 128)
