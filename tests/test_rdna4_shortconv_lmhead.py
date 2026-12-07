@@ -156,6 +156,38 @@ def test_dense_refuses_an_output_over_its_activations_or_weights():
             a4.dense(wire, codes, scales, out=out)
 
 
+def test_native_run_refuses_an_output_over_what_it_reads():
+    """run() refuses before it clones a plane or launches. A row gap of the output that holds the input is no hit."""
+    torch, _ = live()
+    from math import inf
+    from tessera import rdna_regdirect_a4 as a4
+    from tessera import rdna_regdirect_bf16 as bf16
+
+    g, rows = torch.Generator().manual_seed(2482), 64
+    stack, wire = bf16_role(torch, g, rows, 4), a4_role(torch, g, rows, 4)
+    codes = torch.randint(256, (4, K // 2), generator=g, dtype=torch.uint8).cuda()
+    scales = torch.full((4, K // 16), 0x38, dtype=torch.uint8).cuda()
+    buf = torch.randn(4 * (rows + 4 * K), generator=g).bfloat16().cuda()
+    x, gapped = buf[rows:rows + 4 * K].view(4, K), buf.view(4, -1)[:, :rows]
+
+    def bf16_run(out):
+        bf16._extension(x).run((*stack.wire.planes(), stack.tables), (x, stack.scales), [], out, rows, WINDOW, 1, 0,
+                               inf, 16)
+
+    def a4_run(out):
+        a4._extension(codes).run(wire.planes(), (codes, scales), [], out, rows, WINDOW, 1, inf, 1., 0, None, 1.,
+                                 False, None)
+
+    bf16_run(gapped)
+    assert torch.equal(gapped, bf16.dense(x.clone(), stack))
+    for run, read in ((bf16_run, x), (bf16_run, stack.wire.words), (bf16_run, stack.tables), (a4_run, codes),
+                      (a4_run, scales), (a4_run, wire.words), (a4_run, wire.scale_plane)):
+        before, flat = read.clone(), read.view(torch.bfloat16).flatten()
+        with pytest.raises(RuntimeError, match="overlaps an input or weight plane"):
+            run(flat[:min(flat.numel(), 8 * rows)].view(4, -1)[:, :rows])
+        assert torch.equal(read, before)
+
+
 def test_roles_write_their_own_columns_of_one_output():
     """short_conv.in_proj serves three 2048-row roles. Each writes its columns; the result equals the roles side by side."""
     torch, _ = live()

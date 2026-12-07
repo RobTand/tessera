@@ -584,6 +584,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     TORCH_CHECK(!out.is_neg(), "RDNA output must not be a lazy negative view");
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
+    tessera::rdna::require_disjoint_output(out, {&wire, &inputs, &routing});
     TORCH_CHECK(wire.size() == 6 && wire[1].dim() == 6 && wire[5].dim() == 3, "invalid RDNA wire or tables");
     const auto seeds = aligned(wire[1], 16);
     const auto tables = aligned(wire[5], 16);

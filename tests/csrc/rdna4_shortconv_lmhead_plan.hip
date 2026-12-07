@@ -141,6 +141,13 @@ int main() {
                     a4_plan(a, alu, s, m, a4_parts);
                 }
             }
+    // A role's output: 4 rows of 8 bytes, 24 bytes apart, at [100, 108) [124, 132) [148, 156) [172, 180).
+    using tessera::rdna::rows_overlap;
+    CHECK(!rows_overlap(100, 4, 24, 8, 0, 100) && !rows_overlap(100, 4, 24, 8, 180, 300), "disjoint storage");
+    CHECK(!rows_overlap(100, 4, 24, 8, 108, 124) && !rows_overlap(100, 4, 24, 8, 156, 172), "a plane in a row gap");
+    CHECK(rows_overlap(100, 4, 24, 8, 0, 101) && rows_overlap(100, 4, 24, 8, 107, 108) &&
+          rows_overlap(100, 4, 24, 8, 108, 125) && rows_overlap(100, 4, 24, 8, 179, 180), "a plane over a row byte");
+    CHECK(rows_overlap(100, 1, 64, 64, 163, 200) && !rows_overlap(100, 1, 64, 64, 164, 200), "a contiguous output");
     if (failures) std::fprintf(stderr, "%d failures\n", failures);
     return failures ? 1 : 0;
 }

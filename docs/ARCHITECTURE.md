@@ -1425,6 +1425,9 @@ Only the 16-row compute tile on `gfx1201` uses non-temporal rate-four word loads
 A dense module with several roles allocates one BF16 `[M, total]` output. The W4A16 and W4A4 launch of each role
 writes its own columns through `Params::out_stride` (0 means packed rows), so no role output is concatenated.
 LFM2.5 `short_conv.in_proj` serves three 2048-row roles this way.
+`dense(out=)` and the native `run()` of both families refuse an output that holds a byte of an activation, scale, route
+or weight plane, before a plane is cloned or the kernel runs. The native check walks the output's rows, so a plane in the
+gap between two rows of a wider output is not a hit.
 The K loop has no workgroup barrier or LDS weight panel.
 LDS holds only the physical tables. At L=14, one table needs 32,768 bytes and two need 65,536 bytes.
 At L=12, one table needs 8,192 bytes.
