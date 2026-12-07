@@ -606,25 +606,32 @@ def test_the_reduce_launch_split_prices_whole_waves():
     assert rf.dense_k_split(1, 8192, 2048, 48, fixup=False, tile_words=tile_words, two_term=True) == 3
 
 
+def _per_role_split(m, rows, cols, sms, words=None, cap=None):
+    """The per-role model restated: whole waves of the persistent grid, each
+    paying ``DENSE_ITEM_FIXED_BYTES``, plus ``2 S M N 4`` of fp32 partials,
+    minimised over ``1 .. cap`` (``dense_split_max``, ``K / 64``, by default)."""
+    if m <= 0:
+        return 1
+    items0 = -(-m // rf.BM) * -(-rows // rf.BN)
+    wire = rows * cols // 2 if words is None else rows * words * 4 // 512
+
+    def cost(s):
+        items = s * items0
+        return -(-items // sms) * sms * (wire / items + rf.DENSE_ITEM_FIXED_BYTES) + 2.0 * s * m * rows * 4
+    return min(range(1, (cap or cols // rf.BK // 2) + 1), key=lambda s: (cost(s), s))
+
+
 def test_the_reduce_launch_k_split_is_the_bandwidth_model():
     """Pure arithmetic: for a launch whose split the reduce kernel sums,
-    ``dense_k_split`` is the bandwidth model the dense identity ran before
-    tessera#778 -- one pass once every SM has an item; otherwise the integer
-    minimiser of ``wire * sms / min(S * items0, sms) + 2 S M N 4`` over ``1
-    .. min(K / 64, ceil(sms / items0))``, restated here (the
-    ``dense_split_max`` cut of tessera#805)."""
+    ``dense_k_split`` is the bandwidth model, restated by ``_per_role_split``
+    (tessera#2660 counts whole waves; tessera#805 cuts it at ``dense_split_max``)."""
     sms = 48
 
     def split(*args, **kw):
         return rf.dense_k_split(*args, fixup=False, **kw)
 
-    def restated(m, rows, cols, words=None):
-        items0 = -(-m // rf.BM) * -(-rows // rf.BN)
-        if m <= 0 or items0 >= sms:
-            return 1
-        wire = rows * cols // 2 if words is None else rows * words * 4 // 512
-        return min(range(1, min(cols // rf.BK // 2, -(-sms // items0)) + 1),
-                   key=lambda s: (wire * sms / min(s * items0, sms) + 2.0 * s * m * rows * 4, s))
+    def restated(m, rows, cols):
+        return _per_role_split(m, rows, cols, sms)
 
     for model in (split, rf.dense_k_split_bandwidth):
         assert model(0, 256, 4096, sms) == 1
@@ -659,10 +666,10 @@ def test_the_launch_shape_selects_the_split_model_and_the_setting_only_the_e4m3_
     takes the bandwidth model and a module launch (the fixup sums it) the
     makespan model, whatever ``TESSERA_DENSE_MODULE_LAUNCH`` says, so the
     setting moves the E4M3 launch shape and nothing on the value family.  The
-    real entries launch into a recording library at a 4096-row decode shape,
-    where the two models pick 2 and 3.  The setting is refused unless 0 or 1."""
+    real entries launch into a recording library at a 512-row decode shape,
+    where the two models pick 8 and 4.  The setting is refused unless 0 or 1."""
     monkeypatch.setenv(rf.ENV_DENSE_MODULE, module_launch)
-    n, launched = 4096, []
+    n, launched = 512, []
     monkeypatch.setattr(rf, "_ext", lambda library: types.SimpleNamespace(
         dense_forward=lambda *a: launched.append(a[13]), dense_forward_roles_t2=lambda *a: launched.append(a[12])))
     monkeypatch.setattr(rf, "_sm_count", lambda index: 48)
@@ -675,7 +682,7 @@ def test_the_launch_shape_selects_the_split_model_and_the_setting_only_the_e4m3_
     rf.dense_forward(value, torch.zeros(1, n), None, out, counter)
     rf.dense_forward_t2(e4m3, codes, scales, out, counter)
     rf.dense_forward_roles_t2([e4m3], codes, scales, out)
-    assert launched == [2, 2, 3] == [rf.dense_k_split_bandwidth(1, n, n, 48),
+    assert launched == [8, 8, 4] == [rf.dense_k_split_bandwidth(1, n, n, 48),
                                      rf.dense_k_split_bandwidth(1, n, n, 48, two_term=True),
                                      rf.dense_k_split_makespan(1, n, n, 48, two_term=True)]
     assert rf.dense_module_launch_enabled() is (module_launch == "1")
@@ -802,36 +809,16 @@ def test_every_split_the_model_picks_keeps_two_chunks_per_item():
     assert rf.dense_k_split(1, 128, 256, 48, fixup=False) == 4
 
 
-def test_the_split_bound_moves_no_glm_role_on_gb10():
-    """The bound changes no launch on GLM-5.3 on GB10 (48 SMs).  The model's
-    search ceiling before the bound was ``min(nk, ceil(sms / ceil(rows /
-    128)))`` for every M and every rate (``items0 >= ceil(rows / 128)``), and
-    no GLM role's ceiling passes ``nk / 2``, so the bound never binds there.
-    Cross-checked by the unbounded model restated, at every rate 1..16 up to
-    M = 128 and at rates 4 and 16 up to M = 8192."""
-    sms = 48
-
-    def unbounded(m, rows, cols, tile_words):
-        items0 = -(-m // rf.BM) * -(-rows // rf.BN)
-        if m <= 0 or items0 >= sms:
-            return 1
-        wire = rows * tile_words * 4 // 512
-        best_s, best_t = 1, None
-        for s in range(1, min(cols // rf.BK, -(-sms // items0)) + 1):
-            t = wire * sms / min(s * items0, sms) + 2.0 * s * m * rows * 4
-            if best_t is None or t < best_t:
-                best_s, best_t = s, t
-        return best_s
-
+def test_the_per_role_split_on_the_glm_roles():
+    """Every GLM-5.3 role on GB10 (48 SMs) takes the restated per-role model
+    within ``dense_split_max`` at every rate 1..16, M up to 128 and four
+    prefill sizes."""
     for name, (rows, cols) in GLM_DENSE_ROLES.items():
-        nk = cols // rf.BK
-        ceiling = min(nk, -(-sms // -(-rows // rf.BN)))
-        assert ceiling <= rf.dense_split_max(cols), (name, rows, cols, ceiling)
         for rate in range(1, 17):
             tile_words = 16 * cols * rate
-            for m in range(1, 8193 if rate in (4, 16) else 129):
-                want = unbounded(m, rows, cols, tile_words)
-                assert rf.dense_k_split(m, rows, cols, sms, fixup=False, tile_words=tile_words) == want, \
+            for m in (*range(1, 129), 256, 512, 2048, 2049, 8192):
+                want = _per_role_split(m, rows, cols, 48, tile_words)
+                assert rf.dense_k_split(m, rows, cols, 48, fixup=False, tile_words=tile_words) == want, \
                     (name, rate, m, want)
 
 

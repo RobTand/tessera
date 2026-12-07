@@ -1751,36 +1751,34 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
     An item is 64 rows of ``x`` by 128 rows of a role, so ``items0 =
     ceil(m / 64) * blocks`` with ``blocks = ceil(rows / 128)`` for one role
     (the last block partial on an N-tail; a launch of several roles passes
-    their summed rows and blocks).  When ``items0 >= sms`` every SM has work
-    and the answer is 1 (prefill is untouched).  Below that, each split adds
-    items and costs an fp32 partial written and read back; the time model is
-    the wire bytes served by ``min(S * items0, sms)`` SMs at the per-SM share
-    of the bandwidth, plus the partial traffic at full bandwidth:
+    their summed rows and blocks).  Each split adds items and costs an fp32
+    partial written and read back.  The persistent grid runs ``S * items0``
+    items on ``sms`` SMs in ``ceil(S * items0 / sms)`` waves.  In each wave an
+    SM streams one item's share of the wire at its share of the bandwidth and
+    pays :data:`DENSE_ITEM_FIXED_BYTES`, so a partial last wave costs a whole
+    wave (tessera#2660).  The time model is those waves plus the partial
+    traffic at full bandwidth:
 
-        t(S) = wire * sms / min(S * items0, sms) + 2 * S * m * rows * 4
+        t(S) = ceil(S * items0 / sms) * sms * (wire / (S * items0) + c) + 2 * S * m * rows * 4
 
     with ``wire = rows * tile_words * 4 / 512`` -- the wire bytes, from the
     words per 512-row tile (``rows * cols / 2`` at rate 4, the default when
-    ``tile_words`` is not given).  The minimiser over the integers ``1 ..
-    min(dense_split_max(K), ceil(sms / items0))`` is returned, the smaller ``S``
-    on a tie; the constants are the SM count and the byte counts, nothing else.
-    The upper end is the launch's legality bound (:func:`dense_split_max`,
-    tessera#805), not a tuning choice: the library refuses a larger split.
-
-    This is the model and the range of the per-role launch, unchanged by
-    tessera#778.
+    ``tile_words`` is not given) -- and ``c =`` :data:`DENSE_ITEM_FIXED_BYTES`.
+    The minimiser over the integers ``1 .. dense_split_max(K)`` is returned,
+    the smaller ``S`` on a tie.  The upper end is the
+    launch's legality bound (:func:`dense_split_max`, tessera#805), not a
+    tuning choice: the library refuses a larger split.
     """
     if m <= 0:
         return 1
     logical_bm = BM_T2 if two_term else BM
     items0 = -(-m // logical_bm) * (-(-rows // BN) if blocks is None else int(blocks))
-    nk = cols // BK
-    if items0 >= sms:
-        return 1
     wire = rows * cols // 2 if tile_words is None else rows * int(tile_words) * 4 // 512
     best_s, best_t = 1, None
-    for s in range(1, min(dense_split_max(cols), -(-sms // items0)) + 1):
-        t = wire * sms / min(s * items0, sms) + 2.0 * s * m * rows * (8 if two_term else 4)
+    for s in range(1, dense_split_max(cols) + 1):
+        items = s * items0
+        t = (-(-items // sms) * sms * (wire / items + DENSE_ITEM_FIXED_BYTES)
+             + 2.0 * s * m * rows * (8 if two_term else 4))
         if best_t is None or t < best_t:
             best_s, best_t = s, t
     return best_s
