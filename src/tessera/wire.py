@@ -265,6 +265,8 @@ def _columns_from_packed(packed: np.ndarray, rates, span: int, out: np.ndarray) 
     nothing, keeps its zeros and does not move the cursor.
     """
     rows = out.shape[1]
+    if bool in map(type, rates):
+        raise TypeError("a BODY rate is an integer, not a bool")
     rate_row = np.array(rates, dtype=np.int64).reshape(-1)
     size = np.where(rate_row == 0, 0, (span * rate_row + span - 1) * (rows // span))
     first = np.cumsum(size) - size

@@ -108,3 +108,8 @@ def test_cpu_body_reads_the_packed_plane_without_bit_expansion(monkeypatch):
 
     monkeypatch.setattr(np, "unpackbits", forbidden)
     assert torch.equal(unpack_body(blob, rates, rows).long(), torch.from_numpy(values))
+
+
+def test_cpu_body_refuses_a_bool_rate():
+    with pytest.raises(TypeError):
+        unpack_body(bytes(3), (True, 2), 8)
