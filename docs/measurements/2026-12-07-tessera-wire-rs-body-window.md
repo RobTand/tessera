@@ -91,6 +91,15 @@ master `0cdef1aa0` fails the same 16 tests the same way (Flux `f6xmABtF3So`). De
 CUDA device"; `cuda_surface.executed` 0. The skip reasons are CUDA or GPU paths (124), two
 `TESSERA_SRCDEPS_RS` skips and two absent box artifacts. This is a CPU population; it covers no CUDA-gated test.
 
+**Every test the diff selects, with the engines on** (Flux `f6y5FoQS1Zh`, `7c446fc5c`, `-n 8`): the graph tool's
+selectors for the changed files name 465 of 611 test files. One arm ran all of them with the engines registered for
+the whole session: 10,595 passed, 212 failed, 104 errors, 4,898 skipped, and 9,348 engine calls served (7 declined).
+Every failure and error is `No module named 'triton'` or `'jsonschema'`, which `pq-cpu312` lacks, or a kernel
+attribute that exists only with triton. The engine-off arm of that set is the merge gate's run. The directly touched
+Bazel targets (`test_wire_rs_engines`, `test_wire_rs_parity`, `test_wire_framing_fastpaths` and their `.bytes`
+lanes) executed and passed, 6 of 6, uncached, on BuildBuddy (parent `2af98193`, child `98e6f073`, `7c446fc5c`); that
+executor has no library, so they ran with the engines off.
+
 **Cargo** (Flux `f6xhDrPJcwq`): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and
 `cargo test --release --locked` (13 passed), offline.
 
