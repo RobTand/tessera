@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
 
+from . import native_hooks
 from .errors import ScaleCodecError
 from .exact import require_index
 from .fp8 import (
@@ -262,29 +263,13 @@ def classify_group(base: int, refinement: int, clip_exponent: int = 0) -> GroupC
     )
 
 
-#: The native census ``tessera._wire_rs.enable()`` registered, or ``None``:
-#: ``clip_exponent -> bytes | None``, where ``None`` defers to the loop below.
-#: Registered, never imported: ``tessera.serving`` reaches this module, and
-#: nothing it reaches may load a library its runtime contract does not declare
-#: (``tests/test_serving_native_extensions.py``).
-_census_engine = None
-
-
-def register_census_engine(engine) -> None:
-    """Route the census through ``engine``; ``None`` restores the Python loop."""
-    global _census_engine
-    if engine is not None and not callable(engine):
-        raise TypeError(f"a census engine is a callable or None, not {type(engine).__name__}: {engine!r}")
-    _census_engine = engine
-
-
 def _group_ordinals(clip_exponent: int) -> bytes:
     """Each of the 65,536 words' class ordinal, in ascending ``(base, refinement)`` order.
 
     A registered engine answers first; this loop is the reference and the
     differential oracle.
     """
-    engine = _census_engine  # read once: a concurrent register cannot split the test from the call
+    engine = native_hooks.engine("scale_census")  # read once: a concurrent register cannot split the test from the call
     native = None if engine is None else engine(clip_exponent)
     if native is not None:
         return native

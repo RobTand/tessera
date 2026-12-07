@@ -3,7 +3,7 @@ name = "tessera-wire-rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Native S6b scale-word census for tessera.scale_codec"
+description = "Native S6b census, BODY pack and unpack, and window replay for tessera, bit for bit"
 license-file = "../../../LICENSE"
 publish = false
 
@@ -12,6 +12,12 @@ publish = false
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+rayon = "1.12"
+
+[lints.rust]
+unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "deny"
