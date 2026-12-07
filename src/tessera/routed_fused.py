@@ -195,10 +195,10 @@ BN = 128
 #: The dense launch's fixed cost per item, as the wire bytes one SM streams in
 #: that time at its share of the read rate (:func:`dense_k_split`): the
 #: item's claim (one atomic), its first K chunk's latency and its epilogue.
-#: Measured on GB10: at 32 items of a 4096 x 4096 role, forced splits of equal
-#: share (S = 3, 6, 12: two, four and eight waves) cost c = 1.5 us more per
-#: wave, which at 232.2 GB/s / 48 SMs is 7.3 KB (PENDING the sparklina
-#: receipt).
+#: A smoke fit on one GB10 shape, uncalibrated elsewhere: at 32 items of a
+#: 4096 x 4096 role, forced splits of equal share (S = 3, 6, 12: two, four and
+#: eight waves) cost c = 1.5 us more per wave, which at 232.2 GB/s / 48 SMs is
+#: 7.3 KB.  No receipt covers other shapes or SM counts.
 DENSE_ITEM_FIXED_BYTES = 7300
 #: The kernel's A/B stages (``STAGES`` in the source; the library publishes it).
 #: The producers run at most this many K chunks ahead of the consumers, so an
@@ -1731,56 +1731,61 @@ def dense_fixup_split_max(cols: int) -> int:
 
 
 def dense_k_split(m: int, rows: int, cols: int, sms: int, *, fixup: bool, tile_words: "int | None" = None,
-                  blocks: "int | None" = None, two_term: bool = False) -> int:
+                  blocks: "int | None" = None, two_term: bool = False, library: "str | None" = None) -> int:
     """The K split a dense launch runs at ``m`` rows.  The launch shape owns
     the model, because each model's range is its own launch's legality bound:
     a launch that reduces the split in the kernel (``fixup``) takes
     :func:`dense_k_split_makespan`, inside :func:`dense_fixup_split_max`; a
     launch reduced by the reduce kernel takes :func:`dense_k_split_bandwidth`,
-    inside :func:`dense_split_max`.  Every launch asks this name, so a test or
-    bench that forces a split replaces it here."""
-    model = dense_k_split_makespan if fixup else dense_k_split_bandwidth
-    return model(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term)
+    inside :func:`dense_split_max`, at the superblock ``library`` runs unsplit
+    (:func:`superblock_rows`; ``BM`` when no library is given).  Every launch
+    asks this name, so a test or bench that forces a split replaces it here."""
+    if fixup:
+        return dense_k_split_makespan(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term)
+    bm1 = BM if library is None else superblock_rows(library, 2, m, dense=True, two_term=two_term)
+    return dense_k_split_bandwidth(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term,
+                                   bm1=bm1)
 
 
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
-                            blocks: "int | None" = None, two_term: bool = False) -> int:
+                            blocks: "int | None" = None, two_term: bool = False, bm1: int = BM) -> int:
     """How many ways to split K for one launch at ``m`` rows: the bandwidth
     model, the model of a launch whose split the reduce kernel sums.
 
-    An item is 64 rows of ``x`` by 128 rows of a role, so ``items0 =
-    ceil(m / 64) * blocks`` with ``blocks = ceil(rows / 128)`` for one role
-    (the last block partial on an N-tail; a launch of several roles passes
-    their summed rows and blocks).  When ``items0 >= sms`` every SM has work
-    and the answer is 1 (prefill is untouched).  Below that, each split adds
-    items and costs an fp32 partial written and read back; the time model is
-    the wire bytes served by ``min(S * items0, sms)`` SMs at the per-SM share
-    of the bandwidth, plus the partial traffic at full bandwidth:
+    An item is one superblock of ``x`` by 128 rows of a role.  The unsplit
+    launch runs ``bm1``-route superblocks (:func:`superblock_rows`: 128 where
+    the E4M3 library's wide superblock cuts their count) and a split launch
+    64-route ones (32 rows of ``x`` per 64 routes with two terms), so ``S``
+    splits make ``S * blocks * ceil(m / rows per superblock)`` items, with
+    ``blocks = ceil(rows / 128)`` for one role (the last block partial on an
+    N-tail; a launch of several roles passes their summed rows and blocks).
+    The persistent grid runs them on ``sms`` SMs in whole waves, so a partial
+    last wave costs a whole wave (tessera#2660).  An item decodes its block's
+    share of the wire once, whatever rows its superblock holds, and pays
+    :data:`DENSE_ITEM_FIXED_BYTES`; each split also costs an fp32 partial
+    written and read back at full bandwidth:
 
-        t(S) = wire * sms / min(S * items0, sms) + 2 * S * m * rows * 4
+        t(S) = ceil(items(S) / sms) * sms * (wire / (S * blocks) + c) + 2 * S * m * rows * 4
 
     with ``wire = rows * tile_words * 4 / 512`` -- the wire bytes, from the
     words per 512-row tile (``rows * cols / 2`` at rate 4, the default when
-    ``tile_words`` is not given).  The minimiser over the integers ``1 ..
-    min(dense_split_max(K), ceil(sms / items0))`` is returned, the smaller ``S``
-    on a tie; the constants are the SM count and the byte counts, nothing else.
-    The upper end is the launch's legality bound (:func:`dense_split_max`,
-    tessera#805), not a tuning choice: the library refuses a larger split.
-
-    This is the model and the range of the per-role launch, unchanged by
-    tessera#778.
+    ``tile_words`` is not given) -- and ``c =`` :data:`DENSE_ITEM_FIXED_BYTES`.
+    Once ``m`` is large enough for the partial-traffic term to dominate (or
+    wide unsplit superblocks win), it returns ``1``; small-row non-wide roles
+    can still split past ``m = 128`` (tessera#2672).  The minimiser over ``1 ..
+    dense_split_max(K)`` (the legality bound, tessera#805) is returned, the
+    smaller ``S`` on a tie.
     """
     if m <= 0:
         return 1
-    logical_bm = BM_T2 if two_term else BM
-    items0 = -(-m // logical_bm) * (-(-rows // BN) if blocks is None else int(blocks))
-    nk = cols // BK
-    if items0 >= sms:
-        return 1
+    blocks = -(-rows // BN) if blocks is None else int(blocks)
     wire = rows * cols // 2 if tile_words is None else rows * int(tile_words) * 4 // 512
     best_s, best_t = 1, None
-    for s in range(1, min(dense_split_max(cols), -(-sms // items0)) + 1):
-        t = wire * sms / min(s * items0, sms) + 2.0 * s * m * rows * (8 if two_term else 4)
+    for s in range(1, dense_split_max(cols) + 1):
+        bm = bm1 if s == 1 else BM
+        items = s * blocks * -(-m // (bm // 2 if two_term else bm))
+        t = (-(-items // sms) * sms * (wire / (s * blocks) + DENSE_ITEM_FIXED_BYTES)
+             + 2.0 * s * m * rows * (8 if two_term else 4))
         if best_t is None or t < best_t:
             best_s, best_t = s, t
     return best_s
@@ -1853,7 +1858,7 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
         return
     index = x.device.index if x.device.index is not None else torch.cuda.current_device()
     sms = _sm_count(index)
-    s = dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words)
+    s = dense_k_split(m, role.rows, role.cols, sms, fixup=False, tile_words=role.tile_words, library=role.library)
     if s > 1 and out.stride(0) % 4 != 0:
         # The split path's reduce stores four bf16 (uint2) per thread at
         # 4-aligned columns; a row stride that is only even would misalign
@@ -1867,8 +1872,8 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     slot = counter if counter.numel() == 1 else counter[:1]
     if not zeroed:
         slot.zero_()
-    # The wide superblock only where K is not split (``dense_k_split`` is the
-    # 64-route model, and a split launch has idle SMs to fill, not rows).
+    # The wide superblock only where K is not split: the library takes a split
+    # at 64-route superblocks only.
     bm = superblock_rows(role.library, 2, m, dense=True) if s == 1 else BM
     lib.dense_forward(
         bool(role.fp8), x, a_scale if a_scale is not None else empty,
@@ -1940,7 +1945,7 @@ def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, 
         rows = sum(r.rows for r in group)
         blocks = sum(-(-r.rows // BN) for r in group)
         s = dense_k_split(m, rows, first.cols, sms, fixup=fixup, tile_words=first.tile_words,
-                          blocks=blocks, two_term=two_term)
+                          blocks=blocks, two_term=two_term, library=first.library)
         if not fixup and len(group) > 1:
             raise ValueError("a split reduced after the launch takes one role per call")
         if s > 1 and not fixup and out.stride(0) % 4 != 0:

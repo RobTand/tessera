@@ -3146,9 +3146,9 @@ ENV_DENSE_MODULE`) selects the E4M3 dense launch shape, read per call. Since
 2026-12-04 (#2412) the launch shape, not the setting, selects the K split
 model, so the value family does not move with the setting:
 - **Unset or `0` (the default).** One launch per role, with
-  `dense_k_split_bandwidth`. This is the model and range from before
-  tessera#778, with the split reduced by `dense_reduce_kernel` and bounded by
-  `dense_split_max` (`K / 64`, tessera#805).
+  `dense_k_split_bandwidth` (whole waves since tessera#2660), with the split
+  reduced by `dense_reduce_kernel` and bounded by `dense_split_max`
+  (`K / 64`, tessera#805).
   It is the per-role path that ran before, on both families.
 - **`1`.** On the E4M3 libraries, one `dense_forward_roles` launch per
   module, with the split reduced in the kernel and priced with
@@ -8612,27 +8612,31 @@ rows of the module, so a 4096 x 2048 down projection at M = 1 is 32 items on
 each write an fp32 partial of their K range and `dense_reduce_kernel` sums the
 S partials in a fixed order before the one epilogue (`(acc * a_scale) *
 w_scale` for E4M3, `acc * w_scale` for BF16) and the
-one bf16 rounding; `dense_k_split(m, rows, cols, sms)` is the integer minimiser
-of `wire * sms / min(S * items, sms) + 2 S M N 4` over `1 .. min(K/64,
-ceil(sms/items))` and returns 1 as soon as every SM has an item, so prefill is
-the unsplit kernel. `K/64` is `dense_split_max`, the launch's legality bound,
+one bf16 rounding; `dense_k_split(m, rows, cols, sms)` is the per-role
+model below (tessera#2660) over `1 .. K/64`. Once `m` is large enough for the
+partial-traffic term to dominate (or wide unsplit superblocks win), it returns
+the unsplit kernel; small-row non-wide roles can still split past `m = 128`
+(tessera#2672). `K/64` is `dense_split_max`, the launch's legality bound,
 not a tuning choice: the producers write an item's descriptor slot when they
 claim it, two items ahead of the consumers at most, and the consumers read the
 slot once, at item start. So every split item keeps two K chunks
 (`floor(nk / S) >= 2`), and the library refuses a larger split by name. This
 is the E2M1 launch's bound on the same protocol (tessera#805). It binds on
-few-row, small-K roles only, and on no GLM-5.3 role on GB10. Two runs are
+few-row, small-K roles only; on GB10 under the wave-counting model (tessera#2660)
+it binds on GLM-5.3's `f_b_proj` (4096 x 128) at some rates. Two runs are
 bitwise equal in both regimes and a captured
 
 one bf16 rounding. `dense_k_split(m, rows, cols, sms, fixup=)` is the split
 every launch asks for. The launch shape selects the model, because each
 model's range is its own launch's legality bound (#2412):
 - **A split the reduce kernel sums (`fixup=False`: every one-role launch, both
-  families).** `dense_k_split_bandwidth`: the integer
-  minimiser of `wire * sms / min(S * items, sms) + 2 S M N 4` over `1 ..
-  min(dense_split_max(K), ceil(sms/items))`, with `dense_split_max = K/64`
-  (tessera#805), which returns 1 as soon as every SM has an item. This is the
-  model from before tessera#778.
+  families).** `dense_k_split_bandwidth`: the integer minimiser of
+  `ceil(items(S) / sms) * sms * (wire / (S * blocks) + c) + 2 S M N 4` over
+  `1 .. dense_split_max(K)`, with `dense_split_max = K/64` (tessera#805) and
+  `c = DENSE_ITEM_FIXED_BYTES` (a one-shape smoke fit). `items(S)` counts the
+  launch's own superblocks (128 routes for the wide unsplit E4M3 launch, else
+  64); each decodes its block's wire share once, in whole waves (tessera#2660).
+  On GB10 Qwen4-35B-A3B's 8192 x 2048 `q_proj` role splits in three at M = 1.
 - **A split the kernel sums itself (`fixup=True`: the E4M3 module launch).**
   `dense_k_split_makespan`: the integer minimiser of the launch's
   makespan, `ceil(S * items / sms) * sms * (item * ceil(nk / S) / nk + c) +
