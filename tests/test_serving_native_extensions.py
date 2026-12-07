@@ -97,26 +97,69 @@ _VARIES = "0123456789abcdef"
 _PROC_FD = "/proc/self/fd/"
 
 
-def _memfd_name(tree: ast.AST) -> str | None:
-    """``memfd:<name>`` for the one legible ``memfd_create`` name in ``tree``, else ``None``.
+def _is_memfd_create(node: ast.AST) -> bool:
+    func = node.func if isinstance(node, ast.Call) else None
+    called = getattr(func, "id", None) or getattr(func, "attr", None)
+    return bool(called and called.endswith("memfd_create") and node.args)
 
-    The name may be a literal, or a module constant, with or without ``.encode()``.
-    """
+
+def _memfd_create_name(call: ast.Call, tree: ast.AST) -> str | None:
+    """The name a ``memfd_create`` call gives: a literal, or a module constant, maybe ``.encode()``d."""
+    argument = call.args[0]
+    if (isinstance(argument, ast.Call) and isinstance(argument.func, ast.Attribute)
+            and argument.func.attr == "encode"):
+        argument = argument.func.value
+    if isinstance(argument, ast.Constant) and isinstance(argument.value, bytes):
+        return argument.value.decode()
+    return _producible_name(argument, tree, call.lineno)
+
+
+def _enclosing_function(tree: ast.AST, node: ast.AST):
+    """The innermost function whose body holds ``node``, or ``None``."""
+    found = None
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(n is node for n in ast.walk(fn)):
+            if found is None or any(n is fn for n in ast.walk(found)):
+                found = fn
+    return found
+
+
+def _fd_made_in(fn, fd: ast.expr, tree: ast.AST) -> str | None:
+    """The memfd name ``fd`` holds, when ``fn`` itself creates it: ``fd = memfd_create(...)``,
+    or ``fd`` is ``held[i]`` and ``fn`` runs ``held.append(memfd_create(...))``."""
+    if fn is None:
+        return None
     names = set()
-    for node in ast.walk(tree):
-        func = node.func if isinstance(node, ast.Call) else None
-        called = getattr(func, "id", None) or getattr(func, "attr", None)
-        if not (called and called.endswith("memfd_create") and node.args):
-            continue
-        argument = node.args[0]
-        if (isinstance(argument, ast.Call) and isinstance(argument.func, ast.Attribute)
-                and argument.func.attr == "encode"):
-            argument = argument.func.value
-        if isinstance(argument, ast.Constant) and isinstance(argument.value, bytes):
-            names.add(argument.value.decode())
-            continue
-        names.add(_producible_name(argument, tree, node.lineno))
-    return f"memfd:{names.pop()}" if len(names) == 1 and None not in names else None
+    for node in ast.walk(fn):
+        if (isinstance(fd, ast.Name) and isinstance(node, ast.Assign) and _is_memfd_create(node.value)
+                and any(isinstance(t, ast.Name) and t.id == fd.id for t in node.targets)):
+            names.add(_memfd_create_name(node.value, tree))
+        if (isinstance(fd, ast.Subscript) and isinstance(fd.value, ast.Name) and isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute) and node.func.attr == "append"
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == fd.value.id
+                and node.args and _is_memfd_create(node.args[0])):
+            names.add(_memfd_create_name(node.args[0], tree))
+    return names.pop() if len(names) == 1 else None
+
+
+def _memfd_name(tree: ast.AST, site: ast.Call, fd: ast.expr) -> str | None:
+    """``memfd:<name>`` for the memfd whose descriptor ``fd`` is, traced from the load
+    ``site``: created in the same function, or passed in as a parameter by every caller
+    in the module from a memfd that caller created.  ``None`` when it cannot be traced."""
+    fn = _enclosing_function(tree, site)
+    name = _fd_made_in(fn, fd, tree)
+    if name is None and fn is not None and isinstance(fd, ast.Name):
+        params = [a.arg for a in fn.args.posonlyargs + fn.args.args]
+        if fd.id in params:
+            index = params.index(fd.id)
+            traced = set()
+            for node in ast.walk(tree):
+                func = node.func if isinstance(node, ast.Call) else None
+                if getattr(func, "id", None) == fn.name or getattr(func, "attr", None) == fn.name:
+                    traced.add(_fd_made_in(_enclosing_function(tree, node), node.args[index], tree)
+                               if len(node.args) > index else None)
+            name = traced.pop() if len(traced) == 1 else None
+    return None if name is None else f"memfd:{name}"
 
 
 def _name_argument(call: ast.Call) -> ast.expr | None:
@@ -328,14 +371,15 @@ def scan_jit_extension_loads(src: Path, roots: list[str]) -> list[dict[str, obje
             if loader and isinstance(argument, ast.Constant) and argument.value is None:
                 # ``CDLL(None)`` opens the process's own namespace: it maps nothing new.
                 continue
-            reads_fd = (isinstance(argument, ast.JoinedStr) and argument.values
+            reads_fd = (isinstance(argument, ast.JoinedStr) and len(argument.values) == 2
                         and isinstance(argument.values[0], ast.Constant)
-                        and argument.values[0].value == _PROC_FD)
+                        and argument.values[0].value == _PROC_FD
+                        and isinstance(argument.values[1], ast.FormattedValue))
             if loader and reads_fd:
                 # A library loaded from ``/proc/self/fd/<n>`` is the memfd this
                 # module created, and ``/proc/self/maps`` names it by the name
                 # given to ``memfd_create``; unreadable unless exactly one is legible.
-                name = _memfd_name(tree)
+                name = _memfd_name(tree, node, argument.values[1].value)
             else:
                 name = _producible_name(argument, tree, node.lineno)
             if name is not None and loader and not reads_fd:
@@ -568,15 +612,50 @@ def test_a_memfd_load_is_named_by_its_memfd_and_libc_maps_nothing(tmp_path):
     sites = _memfd_loader(tmp_path, """
         import ctypes, os
 
-        NAME = "tessera-wire-rs"
+        NAME = "tessera-wire-rs.so"
         libc = ctypes.CDLL(None, use_errno=True)
 
         def load():
             fd = os.memfd_create(NAME.encode(), 0)
             return ctypes.CDLL(f"/proc/self/fd/{fd}")
     """)
-    assert [(s["module"], s["name"]) for s in sites] == [("tessera.loader", "memfd:tessera-wire-rs")]
+    assert [(s["module"], s["name"]) for s in sites] == [("tessera.loader", "memfd:tessera-wire-rs.so")]
     assert _undeclared(sites, _declared_libraries()) == []
+
+
+def test_a_memfd_passed_to_a_loader_helper_is_traced_through_the_call(tmp_path):
+    sites = _memfd_loader(tmp_path, """
+        import ctypes, os
+
+        NAME = "tessera-wire-rs.so"
+
+        def load():
+            held = []
+            held.append(os.memfd_create(NAME.encode(), 0))
+            return _open(held[0])
+
+        def _open(sealed):
+            return ctypes.CDLL(f"/proc/self/fd/{sealed}")
+    """)
+    assert [s["name"] for s in sites] == ["memfd:tessera-wire-rs.so"]
+
+
+def test_a_load_of_an_unrelated_fd_is_not_credited_to_a_memfd_elsewhere(tmp_path):
+    """The declared memfd name must come from the fd actually loaded, not from any
+    ``memfd_create`` the module happens to contain."""
+    sites = _memfd_loader(tmp_path, """
+        import ctypes, os
+
+        NAME = "tessera-wire-rs.so"
+
+        def decoy():
+            return os.memfd_create(NAME.encode(), 0)
+
+        def load(path):
+            fd = os.open(path, os.O_RDONLY)
+            return ctypes.CDLL(f"/proc/self/fd/{fd}")
+    """)
+    assert [s["name"] for s in sites] == [None]
 
 
 def test_a_memfd_load_with_no_legible_memfd_name_is_unreadable(tmp_path):
@@ -592,10 +671,10 @@ def test_a_memfd_load_with_no_legible_memfd_name_is_unreadable(tmp_path):
         import ctypes, os
 
         def load():
-            fd = os.memfd_create(b"smuggled", 0)
+            fd = os.memfd_create(b"smuggled.so", 0)
             return ctypes.CDLL(f"/proc/self/fd/{fd}")
     """)
-    assert [s["name"] for s in other] == ["memfd:smuggled"]
+    assert [s["name"] for s in other] == ["memfd:smuggled.so"]
     assert _undeclared(other, _declared_libraries()) == other
 
 
@@ -751,6 +830,8 @@ def test_the_contract_publishes_exactly_the_pinned_libraries_this_build_loads():
     (lambda c: c["native_libraries"][0]["sha256"].update(x86_64="0" * 64), "not what this build loads"),
     (lambda c: c["native_libraries"].clear(), "not what this build loads"),
     (lambda c: c.update(contract_version=83), "first appears in contract v84"),
+    (lambda c: c.update(contract_version=83, native_libraries=None), "first appears in contract v84"),
+    (lambda c: c.update(native_libraries=None), "not what this build loads"),
 ])
 def test_a_wrong_native_libraries_block_is_refused(change, message):
     import copy

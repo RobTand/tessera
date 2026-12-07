@@ -1242,6 +1242,10 @@ def _validate_serving_loader(loaded_by: Any, at: str) -> None:
         raise ValueError(f"{at}.loaded_by names no module in this build: {loaded_by!r}")
 
 
+#: A key the document does not carry, told apart from one it carries as ``null``.
+_ABSENT = object()
+
+
 def _validate_native_libraries(entries: Any, where: str, version: int) -> None:
     """``native_libraries`` (v84+) must BE ``ext.NATIVE_LIBRARIES``, and be legible.
 
@@ -1263,7 +1267,7 @@ def _validate_native_libraries(entries: Any, where: str, version: int) -> None:
 
     expected = native_libraries_for_version(version)
     if expected is None:
-        if entries is not None:
+        if entries is not _ABSENT:
             raise ValueError(f"{where} first appears in contract v84; v{version} publishes none")
         return
     if entries != expected:
@@ -1680,7 +1684,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
 
     _validate_native_extensions(contract["native_extensions"],
                                 "runtime_contract.native_extensions", contract["contract_version"])
-    _validate_native_libraries(contract.get("native_libraries"), "runtime_contract.native_libraries",
+    _validate_native_libraries(contract.get("native_libraries", _ABSENT), "runtime_contract.native_libraries",
                                contract["contract_version"])
     _validate_stock_overrides(contract)
     _validate_construction(contract["construction"], "runtime_contract.construction")
