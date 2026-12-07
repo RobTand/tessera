@@ -833,6 +833,11 @@ def _decode_window(unit: "EncodedUnit", grid: PayloadGrid, code_dtype) -> torch.
 
 
 def _replay_window_codes(unit, table, code_dtype):
+    # Gather from the table in the code dtype, not int64 then narrowed: the
+    # caller (``_decode_window``) or metadata reader (``_window_table`` on the
+    # framed path) range-checked every entry below the grid size, which
+    # ``code_dtype`` holds.
+    table = table.to(code_dtype)
     device = unit.body_bits.device
     rows, cols = unit.body_bits.shape
     groups = _rate_columns(tuple(unit.rates), device)
@@ -845,7 +850,7 @@ def _replay_window_codes(unit, table, code_dtype):
             present,
             None if start is None else start.to(device),
         )
-        return table[states].to(code_dtype).contiguous()
+        return table[states]
     codes = torch.zeros(rows, cols, dtype=code_dtype, device=device)
     start_dev = None if start is None else start.to(device)
     for present, which in groups:
@@ -855,7 +860,7 @@ def _replay_window_codes(unit, table, code_dtype):
             present,
             None if start_dev is None else start_dev[which],
         )
-        codes[:, which] = table[states].to(code_dtype)
+        codes[:, which] = table[states]
     return codes
 
 
@@ -908,11 +913,15 @@ def dequantize(codes: torch.Tensor, scale: torch.Tensor, grid=None) -> torch.Ten
 
     grid = grid or E2M1_GRID
     # ``.int()``: codes are uint8, and a uint8 index tensor is a boolean mask.
-    out = grid_vector_table(grid, codes.device)[codes.int()]   # [steps, cols, k]
-    if grid.arity == 1:
-        return out.squeeze(-1) * scale
-    steps, cols, arity = out.shape
-    return out.permute(0, 2, 1).reshape(steps * arity, cols) * scale
+    # One gather per tuple component, each into its own rows: the weights
+    # come out row-major, with no strided ``[steps, cols, k]`` copy.
+    table = grid_vector_table(grid, codes.device)
+    index = codes.reshape(-1).int()
+    steps, cols = codes.shape
+    out = torch.empty((steps, grid.arity, cols), dtype=table.dtype, device=codes.device)
+    for component, values in enumerate(table.T):
+        out[:, component] = values.index_select(0, index).view(steps, cols)
+    return out.view(steps * grid.arity, cols) * scale
 
 
 def materialize_nvfp4(

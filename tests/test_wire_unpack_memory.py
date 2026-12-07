@@ -6,7 +6,7 @@ import pytest
 import torch
 
 from tessera.errors import GrammarError
-from tessera.wire import _from_bits, unpack_body, unpack_uniform
+from tessera.wire import _from_bits, field_widths, unpack_body, unpack_uniform
 
 
 @pytest.mark.parametrize('width', [1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 31, 32, 63, 64])
@@ -66,3 +66,50 @@ def test_mixed_body_fields_keep_column_order_and_padding_refusals():
         unpack_body(b'\xff', (1, 2), 3)
     with pytest.raises(GrammarError, match='non-zero pad bits'):
         unpack_uniform(b'\x81', 1, 1)
+
+
+def _written(values, rates, span):
+    """A BODY plane written one bit string at a time: each nonzero-rate column's
+    super-symbols in order, each field ``field_widths`` bits MSB-first."""
+    stream = "".join(
+        format(int(values[step, column]), f"0{field_widths(rate, span)[step % span]}b")
+        for column, rate in enumerate(rates) if rate for step in range(values.shape[0]))
+    stream += "0" * (-len(stream) % 8)
+    return bytes(int(stream[i:i + 8], 2) for i in range(0, len(stream), 8))
+
+
+@pytest.mark.parametrize("span", [1, 2, 3, 8])
+@pytest.mark.parametrize("supers", [0, 1, 7, 8, 9, 33])
+@pytest.mark.parametrize("rates", [(4,) * 9, (0, 3, 0, 5, 2, 8, 1), (12, 3, 9, 1), (7, 6) * 5])
+def test_body_fields_match_an_independent_bit_string_writer(span, supers, rates):
+    if span > 1:
+        rates = tuple(rate for rate in rates if rate)
+    rng = np.random.default_rng(span * 1000 + supers)
+    rows = span * supers
+    values = np.zeros((rows, len(rates)), dtype=np.int64)
+    for column, rate in enumerate(rates):
+        if rate:
+            widths = np.array(field_widths(rate, span))[np.arange(rows) % span]
+            values[:, column] = rng.integers(0, 1 << widths)
+    widest = max(max(field_widths(rate, span)) for rate in rates)
+    result = unpack_body(_written(values, rates, span), rates, rows, span=span)
+    assert result.dtype == (torch.uint8 if widest <= 8 else torch.int32)
+    assert result.is_contiguous()
+    assert torch.equal(result.long(), torch.from_numpy(values))
+
+
+def test_cpu_body_reads_the_packed_plane_without_bit_expansion(monkeypatch):
+    rates, rows = (4, 0, 3) * 4, 16
+    values = np.random.default_rng(5).integers(0, 1 << np.array(rates), (rows, len(rates)))
+    blob = _written(values, rates, 1)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("CPU BODY expanded the packed plane to one byte per bit")
+
+    monkeypatch.setattr(np, "unpackbits", forbidden)
+    assert torch.equal(unpack_body(blob, rates, rows).long(), torch.from_numpy(values))
+
+
+def test_cpu_body_refuses_a_bool_rate():
+    with pytest.raises(TypeError):
+        unpack_body(bytes(3), (True, 2), 8)

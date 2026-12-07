@@ -5539,6 +5539,42 @@ requests retain the NumPy path. `kernel_bits` owns the existing
 MSB-first packed-word readers shared with `kernel_window`. This changes reader
 execution and source identity, without changing wire bytes or serving gates.
 
+Host BODY decode by rate group (2026-12-07, tessera#2661). The CPU path of
+`wire.unpack_body` does not expand the packed plane to one byte per bit, and
+it does not decode one column per Python step. `wire._columns_from_packed`
+decodes all columns of one rate together. When every column in a rate group
+starts on a byte at a constant stride of `blocks * per` bytes, the group reads
+in place as one contiguous slab of the plane; otherwise one
+gather realigns each column's bytes to its bit cursor. One vector shift then
+reads each of the `8 * span` fields of an 8-super-symbol block at its fixed
+bit offset. A zero-rate column keeps its zeros and does not move the cursor,
+and a `bool` rate is refused with `TypeError`, as before (the span > 1
+zero-rate disagreement with `pack_body` is tessera#2663). The size and slack
+refusals and the CUDA branch do not change. `decode.dequantize` gathers each
+tuple component into its own rows, and the window replay gathers codes in the
+code dtype. `read_unit_artifact` reconstructs through the framed path
+(`decode._reconstruct_framed_unit`): the metadata reader refuses the window
+table, short-LUT indices and MX scale words on the bytes, once, so the reader
+no longer re-checks them on the device (two device syncs per CUDA read).
+`reconstruct_unit` keeps its checks for direct callers. Wire bytes,
+`runtime_contract.json`, the import graph and the decoded weights do not
+change: sha256 is equal at base (`58e2a0ae6`) and `5cd6b7e8b`, on CPU and on
+CUDA, for ten Qwen4-shaped `[512, 2048]` and `[2048, 512]` artifacts (nine
+window and one S6b TCQ), and at `71f5f158a` (prior to the framed-reader and
+slab commits) for five additional TCQ units (span 1 and 2, LUT and S6b, LADDER
+and LEGACY, with diagonals). Measured with base and candidate run alternately,
+best of the runs:
+
+| Host, device (measured commit) | base ms/file | after ms/file | Flux |
+|---|---|---|---|
+| dl380g10, CPU, one core (`9ab0658bf`, per artifact range) | 37.8-80.1 | 18.5-40.3 | `f6ropHP4fh1` |
+| GB10, CPU, one thread (`5cd6b7e8b`, steady, mean of 10 artifacts) | 16.5 | 6.4 | `f6s3p2scsm9` |
+| GB10, CUDA (`5cd6b7e8b`, steady, decode and bf16 cast) | 1.46 | 1.38 | `f6s3p2scsm9` |
+
+On GB10 a CUDA read makes 3.6 device syncs on average instead of 6. These
+are decoder measurements. No producer loop that calls the decoder was
+measured.
+
 Producer-side packing, unpacking, and batch verification fast paths (2026-12-05,
 tessera#2472): `kernel_wire.unpack_body_cuda` caches `(rates, rows, span,
 device)` schedules with cross-stream event ordering and `record_stream`
