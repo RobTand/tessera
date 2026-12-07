@@ -7536,20 +7536,19 @@ columns whose scratch fits `WINDOW_CHUNK_BYTES` (4 GiB), and at least one. One
 column's scratch model is `steps * (row_bytes + 8) + 4 * 2^L` bytes: the
 traceback as the path that runs stores it, the int64 state column and one fp32
 cost front (`_viterbi_window_cpu` also holds working fronts and tournament
-buffers, under 2% of the traceback at `lm_head`). `window_cost.traceback_dtype`
-and `window_cost.traceback_row_bytes` own the single Python traceback-width rule
-for allocation and chunk sizing across every path, with
-`window_viterbi._back_row_bytes` enabling nibble packing for the `a1` CUDA
-kernel up to R = 4 (`uint8` up to R = 8, `int32` above) and the native CUDA
-entry validating the packed row width with `TORCH_CHECK`. An explicit `chunk` is
-validated by `window_cost.require_window_chunk` (refusing non-positive or
+buffers, under 2% of the traceback at `lm_head`). The reference and Triton use
+`uint8` through R = 8 and `int32` above it. In the fused plan, `_back_row` supplies the element count
+and dtype for both allocation and chunk sizing. Native CUDA stores two
+predecessors per byte through R = 4, one per byte through R = 8, then one
+per `int16` at R = 9..14. The native binding checks the row shape and dtype.
+An explicit `chunk` is validated by `window_cost.require_window_chunk` (refusing non-positive or
 non-int values with `GrammarError`) and otherwise used as given. States do not
 change at any chunk. A call whose 512 columns fit the budget keeps chunk 512,
 and its `sse` float does not change either: at L = 14 and arity 1 that is up to
 4048 steps at R = 3, 8064 at R = 4 and 16005 at R = 5 on the reference, and 8064
-at R = 3 and 16005 at R = 4 on the a1 kernel. When the budget caps an a1 call at
-R <= 4, the reference and the fused path cut it into different chunks, and their
-`sse` floats can differ in the rounding of the chunk sums; the states are equal.
+at R = 3 and 16005 at R = 4 on the a1 kernel. At R <= 4 or R >= 9, the
+reference and native traceback sizes can give different chunk boundaries.
+The boundaries affect rounding of the SSE sum. Each column keeps its states.
 At `lm_head`, the reference and Triton take 8, 16, 33, 65, 126 and 239 columns
 at arity 1 and R = 3 to 8, and 33, 66, 130, 253 and 476 columns at arity 2 and
 R = 4 to 8; the a1 kernel takes 16, 33 and 33 at R = 3, 4 and 5. Each chunk
@@ -7586,7 +7585,7 @@ VRAM and finite SSE, and `[248320, 256]` at `R = 5` (`default_chunk = 33`) in
 `encode_linear` whole-pass peak memory on a 24 GB board remains unmeasured.
 
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
-shipping `L = 14` window rungs (`R in 2..8` at arity 1 and `R in 3..8` at
+shipping `L = 14` window rungs (`R in 2..14` at arity 1 and `R in 3..8` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
 holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
 which both the CUDA kernel and any reference/Triton fallback derive their
@@ -7633,12 +7632,78 @@ memory. Joined passes (`encode._Pass.same_pass_as`) require identical
 `window_table_key` provenance before sharing a batch. Because `tessera.serving`
 was decoupled from `tessera.encode` via `tessera._encode_tables`, this
 extension is unreachable from `tessera.serving` and carries no
-`runtime_contract.json` entry. In production, `_cuda_ext` falls back
-transparently to the persistent Triton `_run_best` kernel with bit-identical
-states and SSE when `nvcc`/`ninja` is absent, if JIT compilation fails, or for
-any other `(L, R, arity)` shape or explicit Triton measurement knob
-(`TESSERA_WINDOW_BEST_TILE`, `TESSERA_WINDOW_SCAN_UNROLL`); the CUDA test suite
-inspects `_cuda_ext_status` directly and fails loudly on `build_failed`.
+`runtime_contract.json` entry. The fused path uses Triton when the native shape
+or toolchain is unavailable, the JIT build fails, or a caller sets a Triton
+measurement override (`TESSERA_WINDOW_BEST_TILE` or `TESSERA_WINDOW_SCAN_UNROLL`).
+The CUDA test suite checks `_cuda_ext_status` and fails on `build_failed`.
+
+**Dense L = 14 at R = 9..14 (tessera#2651).** In the fused path,
+`viterbi_wide_kernel` assigns 256 threads to one, two, or four columns.
+A group of `256 / LOW` threads finds each class minimum. Each lane adds the
+previous FP32 cost before it compares states, including at `R = 14`, where
+all states share one class. Equal costs select the lowest state index.
+Groups reduce within a warp, then combine warp winners when the group spans
+warps. The final step reduces across the block. Each block stages a 32 KiB
+table if every FP32 entry has an exact BF16 representation and reads the
+original FP32 values otherwise. The indexed E2M1 pair has eight payload bits.
+On eligible CUDA inputs, `impl="auto"` selects native C++ at L = 14 for
+`a1` at R = 2..14 and indexed `a2_u8` at R = 3..8. If the native kernel is
+unavailable, auto selects Triton through `WINDOW_FUSED_MAX_RATE = 11` and
+the torch reference above it. An explicit `TESSERA_WINDOW_FUSED_MAX_RATE`
+sets the auto cap for both backends. Explicit `impl="fused"` ignores the cap.
+
+**GB10 measurements (2026-12-07, tessera#2651).** Both Flux jobs ran on `sparky`
+(NVIDIA GB10, 48 SMs, `sm_121a`, torch `2.14.0+cu130`, nvcc `13.0.r13.0`).
+Both jobs used tree `51a66d828`, and `e229badbd` kept `window_viterbi.cu` and
+`test_window_graph.py` identical while changing only Python `impl="auto"` routing behavior.
+They used serving image `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
+The receipts are under `/mnt/shared/flux-jobs/lead8-gb10-20261207/`.
+
+Flux `ƒ6qFGWouy6X` measured `viterbi_window(impl="fused")` on 4096 × 2048
+inputs with the BF16 shipping table. At every rate below, states and SSE
+matched the weighted 4096 × 256 reference probe at 0 ULP. The first 256
+columns of each full-width native result also matched the probe states.
+The speedup estimate scales the reference probe time by eight.
+
+| R | BF16 q256 | Weighted (s) | Unweighted (s) | Mean W | J | Mparams/J | Reference probe (s) | Estimated speedup |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 1024 | 0.1260 | 0.1445 | 12.75 | 1.61 | 5.220 | 4.433 | 281.4× |
+| 9 | 2304 | 0.2269 | 0.2696 | 51.4 | 11.66 | 0.719 | 4.476 | 157.9× |
+| 10 | 2560 | 0.2206 | 0.2749 | 51.1 | 11.27 | 0.745 | 4.512 | 163.6× |
+| 11 | 2816 | 0.2106 | 0.2554 | 50.4 | 10.62 | 0.790 | 4.557 | 173.1× |
+| 12 | 3072 | 0.2099 | 0.2536 | 51.0 | 10.70 | 0.784 | 4.566 | 174.0× |
+| 13 | 3328 | 0.2122 | 0.2478 | 51.5 | 10.93 | 0.767 | 4.689 | 176.8× |
+| 14 | 3584 | 0.1771 | 0.1949 | 47.3 | 8.38 | 1.001 | 4.661 | 210.6× |
+
+The JIT build took 36.435 s. `cuobjdump --dump-sass` found 108 functions
+and 142,832 instructions with zero FFMA, LDL or STL instructions.
+At R = 14 the reference and native paths (graph off and on) selected
+`[1023, 0, 0]` with SSE `0x1.fffc000000000p+31`. The branch-only control selected `[1023, 1023, 1023]`.
+With four refits and `verify=True`, auto caps 14 and 0 produced identical
+256 × 256 BF16 artifacts at q256 2560 (115,842 B), 3072 (132,226 B) and 3584 (148,610 B).
+`p1_pr2655_results.json` records these results. The job then exited 1 because its image lacked pytest.
+
+Flux `ƒ6qGbRzWpwH` measured full `encode_linear` calls on 4096 × 2048 BF16
+weights with four refits, `verify=True` and auto cap 14. The last column uses
+the end-to-end timings from tessera#2651. Cancellation gives a lower bound at R = 12.
+
+| R | BF16 q256 | Encode (s) | Mean W | J | Mparams/J | tessera#2651 encode (s) |
+|---:|---:|---:|---:|---:|---:|---|
+| 4 | 1024 | 0.5565 | 31.5 | 17.51 | 0.479 | 0.68 |
+| 9 | 2304 | 1.0822 | 46.0 | 49.76 | 0.169 | — |
+| 10 | 2560 | 1.0652 | 48.2 | 51.33 | 0.163 | 2.74–5.89 (2.6–5.5×) |
+| 11 | 2816 | 1.0389 | 48.2 | 50.02 | 0.168 | — |
+| 12 | 3072 | 1.0415 | 48.9 | 50.91 | 0.165 | >330 (≈317× at cancellation) |
+| 13 | 3328 | 1.0646 | 46.6 | 49.63 | 0.169 | — |
+| 14 | 3584 | 0.9344 | 43.1 | 40.26 | 0.208 | 184.28 (197×) |
+
+The same job ran `test_window_viterbi_cuda.py` and `test_window_graph.py`
+serially with `--strict-cuda`. All 1,667 tests passed in 28.54 s on one NVIDIA GB10.
+The suite reported zero failures, skips and uncollected modules. CUDA allocations occurred in 1,660 tests.
+`p1b_pr2655_results.json` and `job-p1b-pr2655-pytest/receipt.json` record exit 0,
+an empty `evidence_errors` list and 3.41 GB peak memory.
+`p1_pytest_surface.json` has SHA-256 `45380ef33558c53416ec8e8b085a1d66a3e6e2eba2a2d669bb0e0a6a82ea9bf7`.
+The GPU suite reported unknown source identity because the mounted source had no Git metadata.
 
 **The whole L = 14 ladder in CUDA C++ (2026-12-05, PR 4B, tessera#2472).** Qwen4
 Stage 1 (`wire-shard`) encodes `E2M1_K2` at `R in {4, 5, 6, 8}` and `E4M3_K1` /
@@ -7661,7 +7726,7 @@ double-buffered only when `BF = 1` and both buffers fit. A `static_assert` holds
 static shared memory at or below 48 KiB per spec, with no dynamic shared memory.
 Arity 1 at `R = 2` is a new `A1Spec` of the unchanged `viterbi_a1_kernel` (1024
 threads, `K = 4`, FP32 `__ldg`, 32 KiB). `_select_cuda_kind` routes `a1` at
-`R in 2..8` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`), and `_cuda_bc` caps `BC`
+`R in 2..14` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`), and `_cuda_bc` caps `BC`
 at 2 for `R <= 3`. On CPU, `tests/test_window_viterbi_cuda.py` reads the
 `(kind, rate, bc)` arms from `window_viterbi.cu` and requires routing and
 `_cuda_bc` to reach exactly those arms; `tests/test_window_viterbi_fast.py`

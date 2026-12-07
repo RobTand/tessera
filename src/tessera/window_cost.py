@@ -19,7 +19,7 @@ WINDOW_CHUNK_BYTES = 1 << 32
 
 
 def traceback_dtype(fan: int) -> torch.dtype:
-    """Element dtype for non-nibble traceback storage: ``uint8`` up to R = 8, else ``int32``."""
+    """Reference and Triton traceback dtype: ``uint8`` through R = 8, then ``int32``."""
     return torch.uint8 if fan <= 256 else torch.int32
 
 
@@ -46,10 +46,9 @@ def window_chunk(steps: int, size: int, back_row_bytes: int) -> int:
     path that runs stores it), its int64 state column and one fp32 cost front
     of ``size`` states. The chunk is at least one column.
 
-    The reference and the fused path cut a call into the same chunks, except
-    when the budget caps a call at arity 1 and R <= 4 on the CUDA kernel, which
-    stores a nibble where the reference stores a byte. The states are equal at
-    every chunk; the ``sse`` floats can then differ in the chunk sums' rounding.
+    Native CUDA stores a nibble per predecessor at R <= 4 and int16 (2 bytes)
+    at R >= 9. The reference uses one byte and int32 (4 bytes), respectively.
+    Different chunk limits preserve states but can change how the SSE sum rounds.
     """
     column = steps * (back_row_bytes + 8) + 4 * size
     return max(1, min(WINDOW_CHUNK, WINDOW_CHUNK_BYTES // column))

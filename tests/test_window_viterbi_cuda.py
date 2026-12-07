@@ -35,12 +35,9 @@ _ARITY = {"a1": 1, "a2_u8": 2}
 #: Every compiled launch shape, as ``(kind, rate, bc)``.
 _LAUNCHES = sorted((kind, rate, bc) for kind, rates in _TABLE.items()
                    for rate, bcs in rates.items() for bc in bcs)
-#: The L=14 uint8-backpointer ladder rates the CUDA C++ kernels must carry,
-#: derived from the shipping grids' ``payload_bits`` (E4M3_K1 / BF16_K1 at arity 1
-#: from q256 512..2048; E2M1_K2 at arity 2 from q256 384..1024; kept free of
-#: ``wire_recipes`` so this test does not widen hub fanout).
+#: Dense BF16 reaches the window width. The indexed E2M1 pair has eight payload bits.
 _LADDER = {
-    "a1": range(2, min(E4M3_GRID.payload_bits, BF16_GRID.payload_bits) + 1),
+    "a1": range(2, min(14, BF16_GRID.payload_bits) + 1),
     "a2_u8": range(3, tuple_grid(E2M1_GRID, 2).payload_bits + 1),
 }
 
@@ -60,7 +57,7 @@ def _a1_inputs(rate: int, rows: int, cols: int, seed: int, *, exact_bf16: bool):
     targets = torch.randn(rows, cols, generator=g).cuda()
     weights = (torch.rand(rows, cols, generator=g) + 0.5).cuda()
     if exact_bf16:
-        if rate == 4:
+        if rate == 4 or rate > E4M3_GRID.payload_bits:
             # BF16 shipping recipe uses a Gaussian channel sigma (default_channel_sigma ~ 1.0);
             # sigma=None on BF16_GRID stretches to the ~3.39e38 grid ceiling.
             wcodes = window_table(BF16_GRID, 14, sigma=1.0, seed=0, half=16, device="cuda")
@@ -88,7 +85,7 @@ def _a2_inputs(rows: int, cols: int, seed: int):
 
 
 def _inputs(kind: str, rate: int, steps: int, cols: int, seed: int):
-    """Shipping-grid inputs: E4M3 windows at arity 1, E2M1x2 codes at arity 2."""
+    """Use the scalar shipping tables or indexed E2M1 pairs."""
     if kind == "a1":
         return _a1_inputs(rate, steps, cols, seed, exact_bf16=True)
     return _a2_inputs(2 * steps, cols, seed)
@@ -118,6 +115,7 @@ def test_cuda_ext_sass_has_zero_ffma_and_zero_spills():
             counts[fn][kind] += op.startswith(kind)
     assert any("viterbi_a1_kernel" in name for name in counts), "missing viterbi_a1_kernel in SASS dump"
     assert any("viterbi_fan_kernel" in name for name in counts), "missing viterbi_fan_kernel"
+    assert any("viterbi_wide_kernel" in name for name in counts), "missing viterbi_wide_kernel"
     assert sum(c["parsed"] for c in counts.values()) > 1000, "unexpectedly small SASS dump"
     offenders = {name: c for name, c in counts.items() if c["FFMA"] or c["LDL"] or c["STL"]}
     assert not offenders, f"SASS regression (FFMA/LDL/STL per function): {offenders}"
@@ -133,6 +131,41 @@ def test_cuda_kernels_cover_the_whole_l14_ladder(monkeypatch):
     assert not missing, f"ladder rates left on Triton: {missing}"
 
 
+@pytest.mark.parametrize("impl,window_bits,native,cap,unroll,expected", [
+    ("auto", 14, True, None, None, "fused"),
+    ("auto", 14, False, None, None, "reference"),
+    ("auto", 12, True, None, None, "reference"),
+    ("auto", 14, True, None, "2", "reference"),
+    ("auto", 14, True, "11", None, "reference"),
+    ("auto", 14, True, "eight", None, "error"),
+    ("fused", 14, True, "eight", None, "fused"),
+])
+def test_high_rate_public_dispatch(monkeypatch, impl, window_bits, native, cap, unroll, expected):
+    class CudaTarget(torch.Tensor):
+        is_cuda = True  # Exercise CUDA dispatch with CPU storage for the reference.
+
+    targets = torch.zeros(1, 1).as_subclass(CudaTarget)
+    vectors = torch.zeros(1 << window_bits, 1)
+    fused = object()
+    monkeypatch.setattr(wv, "fused_available", lambda: True)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: fused if native else None)
+    monkeypatch.setattr(wv, "viterbi_window_fused", lambda *args, **kwargs: fused)
+    for key, value in (("TESSERA_WINDOW_FUSED_MAX_RATE", cap), (wv._SCAN_UNROLL_ENV, unroll)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    for rate in range(12, window_bits + 1):
+        if expected == "error":
+            with pytest.raises(GrammarError, match="TESSERA_WINDOW_FUSED_MAX_RATE='eight'"):
+                viterbi_window(targets, vectors, window_bits, rate, impl=impl)
+        else:
+            result = viterbi_window(targets, vectors, window_bits, rate, impl=impl)
+            route = "fused" if result is fused else "reference"
+            assert route == expected, f"L={window_bits} R={rate}: expected {expected}, got {route}"
+
+
 def test_cuda_routing_agrees_with_the_compiled_launch_shapes(monkeypatch):
     """Python routes exactly the (kind, rate) arms the bindings compile, and ``_cuda_bc``
     reaches exactly their ``bc`` arms at every width: a shape routed to a missing arm is
@@ -142,11 +175,11 @@ def test_cuda_routing_agrees_with_the_compiled_launch_shapes(monkeypatch):
     monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
     cpu = torch.device("cpu")
     for kind, arity in _ARITY.items():
-        for rate in range(1, 9):
+        for rate in range(1, 16):
             routed = wv._select_cuda_kind(cpu, 14, rate, arity, True)
             assert routed == (kind if rate in _TABLE.get(kind, {}) else None), (kind, rate, routed)
             assert wv._select_cuda_kind(cpu, 12, rate, arity, True) is None
-    assert all(wv._select_cuda_kind(cpu, 14, rate, 2, False) is None for rate in range(1, 9)), \
+    assert all(wv._select_cuda_kind(cpu, 14, rate, 2, False) is None for rate in range(1, 16)), \
         "a dense arity-2 table has no CUDA C++ kernel"
     for kind, rate in {(kind, rate) for kind, rate, _ in _LAUNCHES}:
         reached = {sm: {wv._cuda_bc(kind, rate, width, sm) for width in range(1, 32 * sm + 2)}
@@ -156,8 +189,7 @@ def test_cuda_routing_agrees_with_the_compiled_launch_shapes(monkeypatch):
 
 
 def test_cuda_plan_packs_backpointers_as_the_kernels_read_them(monkeypatch):
-    """A plan's traceback rows are 4-bit nibbles while ``2^R <= 16``, bytes above, at
-    both arities: the row width each binding refuses any other ``back`` shape against."""
+    """Check the native ABI and the pre-allocation charge against actual meta tensors."""
     monkeypatch.setattr(wv, "_cuda_ext", lambda device: object())
     monkeypatch.setattr(wv, "_L2_BUDGET", 1 << 30)
     monkeypatch.setattr(torch.cuda, "get_device_properties",
@@ -165,11 +197,19 @@ def test_cuda_plan_packs_backpointers_as_the_kernels_read_them(monkeypatch):
     for kind, rates in _LADDER.items():
         arity = _ARITY[kind]
         for rate in rates:
+            charges = []
             plan = wv._WindowPlan(device=torch.device("meta"), rows=4 * arity, cols=8, arity=arity,
-                                  size=1 << 14, rate=rate, chunk=512, has_weights=False,
-                                  owns_input=False, cuda_kind=kind)
+                                  size=1 << 14, rate=rate, chunk=512, has_weights=True,
+                                  owns_input=True, cuda_kind=kind, gvec_rows=256, reserve=charges.append)
             low = (1 << 14) >> rate
+            expected_dtype = torch.int16 if rate > 8 else torch.uint8
+            assert plan.back.dtype == expected_dtype, (kind, rate)
             assert tuple(plan.back.shape) == (8, 4, low // 2 if (1 << rate) <= 16 else low), (kind, rate)
+            row_bytes = plan.back.nbytes // (8 * 4)
+            assert wv._back_row_bytes(kind, 1 << rate, low) == row_bytes
+            allocated = sum(t.nbytes for slot in plan.__slots__
+                            if isinstance(t := getattr(plan, slot), torch.Tensor))
+            assert charges == [allocated] and plan.buffer_bytes == allocated
 
 
 def test_cuda_bc_r4_moves_to_bc4_only_when_each_sm_gets_two_ctas():
@@ -235,7 +275,7 @@ def _shape(monkeypatch, kind: str, rate: int, bc: int, tail: bool) -> tuple[int,
     (5, 4, 33, True, False),    # double buffer, even transition count
     (5, 4, 32, False, False),   # non-BF16 FP32 table fallback
     (5, 4, 33, False, True),    # partial chunk tail
-])
+] + [(rate, bc, 3, False, True) for kind, rate, bc in _LAUNCHES if kind == "a1" and rate > 8])
 @pytest.mark.parametrize("weighted", [False, True])
 @pytest.mark.parametrize("graph", [False, True])
 def test_cuda_a1_matches_reference_bit_for_bit(
@@ -305,7 +345,7 @@ def test_cuda_slow_path_matches_reference_at_every_launch_shape(monkeypatch, kin
     if kind == "a1":
         targets, table, weights = _a1_inputs(rate, steps, cols, seed=900 + rate * 10 + bc, exact_bf16=True)
         if case == "inf-table":
-            table[2, 0] = float("inf")
+            table[-1, 0] = float("inf")  # unreachable at the first step when R < L
     else:
         targets, _, weights = _a2_inputs(arity * steps, cols, seed=900 + rate * 10 + bc)
         wcodes, gvecs = _a2_codes()
@@ -392,6 +432,62 @@ def test_cuda_non_finite_matches_reference(monkeypatch, rate, arity, case, want_
         assert flag.item() is True
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_r14_first_state_at_rounded_cost_tie(monkeypatch, device):
+    # Step 0 has two nearest states above 255. At steps 1 and 2 the smaller
+    # branch cost at those states ties state 0 after FP32 path addition.
+    if device == "cuda":
+        _require_cuda_ext()
+    table = torch.zeros(1 << 14, 1, device=device)
+    table[1023:1025] = 1
+    targets = torch.tensor([[65536.], [1.], [1.]], device=device)
+    ref, sse = viterbi_window(targets, table, 14, 14, impl="reference")
+    assert ref[:, 0].tolist() == [1023, 0, 0]
+    assert sse == 4_294_836_224.0  # 65535 squared, rounded to FP32
+    if device == "cuda":
+        monkeypatch.setenv(wv._GRAPH_ENV, "1")
+        assert wv._select_cuda_kind(targets.device, 14, 14, 1, False) == "a1"
+        states, cost = viterbi_window(targets, table, 14, 14, impl="fused")
+        assert torch.equal(states, ref) and cost.hex() == sse.hex()
+
+
+@pytest.mark.parametrize("rate", range(9, 15))
+@pytest.mark.parametrize("bc", [1, 2, 4])
+def test_high_rate_graph_replays_each_column_cost_and_tail(rate, bc):
+    ext = _require_cuda_ext()
+    steps, cols, nmax = 3, 7, 5
+    targets, table, weights = _a1_inputs(rate, steps, cols, seed=rate, exact_bf16=False)
+    ctl = torch.tensor([0, 0, nmax], device="cuda", dtype=torch.int32)
+    back = torch.empty(nmax, steps, 1 << (14 - rate), device="cuda", dtype=torch.int16)
+    states = torch.empty(steps, nmax, device="cuda", dtype=torch.int64)
+    costs = torch.empty(nmax, device="cuda")
+
+    def launch():
+        ext.viterbi_a1_fused(targets[:, None], weights[:, None], table, ctl,
+                            back, states, costs, rate, nmax, bc)
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    for goff, loff, count in ((0, 0, nmax), (4, 1, 3)):
+        states.fill_(-2)
+        costs.fill_(-2)
+        back.fill_(-2)
+        ctl.copy_(torch.tensor([goff, loff, count], dtype=torch.int32))
+        graph.replay()
+        for c in range(nmax):
+            if loff <= c < loff + count:
+                j = goff + c - loff
+                ref, sse = viterbi_window(targets[:, j:j + 1], table, 14, rate,
+                                          weights=weights[:, j:j + 1], impl="reference")
+                assert torch.equal(states[:, c], ref[:, 0])
+                assert costs[c].item().hex() == sse.hex()
+            else:
+                assert (states[:, c] == -2).all() and costs[c].item() == -2
+                assert (back[c] == -2).all()
+
+
 def test_cuda_eager_path_handles_misaligned_table_view(monkeypatch):
     """A storage-offset-1 FP32 table view must stay aligned and bit-exact on eager dispatch."""
     _require_cuda_ext()
@@ -435,6 +531,8 @@ def test_native_bindings_refuse_invalid_alignment_shape_and_overlap():
         ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost, 1, 4, 1)
     with pytest.raises(RuntimeError, match="back shape mismatch"):
         ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost, 6, 4, 1)
+    with pytest.raises(RuntimeError, match="int16"):
+        ext.viterbi_a1_fused(tuples, None, table, ctl, back[:, :, :1].contiguous(), states, fcost, 14, 4, 1)
     tuples2 = torch.zeros((4, 2, 4), device=dev, dtype=torch.float32)
     codes = torch.zeros(1 << 14, device=dev, dtype=torch.uint8)
     vec2 = torch.zeros((256, 2), device=dev, dtype=torch.float32)

@@ -9,8 +9,8 @@ columns, or the most columns whose scratch on the path that runs fits
 The CPU tests read the chunk where each entry point gives it to its trellis,
 and run the real chunk policy. A column's scratch, counted from the allocation
 sites, is its traceback (``steps * low`` predecessors: a nibble in the CUDA C++
-kernels to R = 4, else ``uint8`` to R = 8 and ``int32`` above), its int64 state
-column and one fp32 cost front of ``2^L``. The CUDA tests run only on a GPU box.
+kernels to R = 4, one byte to R = 8, then two bytes in CUDA C++ or four in
+torch and Triton), its int64 state column and one fp32 cost front of ``2^L``. The CUDA tests run only on a GPU box.
 """
 from __future__ import annotations
 
@@ -30,9 +30,12 @@ class _Stop(Exception):
     pass
 
 
-def _column_bytes(steps, window_bits, rate, nibble=False):
+def _column_bytes(steps, window_bits, rate, native=False):
     low = 1 << (window_bits - rate)
-    back = low // 2 if nibble else low * (1 if rate <= 8 else 4)
+    if rate <= 8:
+        back = low // 2 if native and rate <= 4 else low
+    else:
+        back = low * (2 if native else 4)
     return steps * back + steps * 8 + 4 * (1 << window_bits)
 
 
@@ -72,7 +75,8 @@ PATHS = ([("encode", None, *case) for case in LM_HEAD_CHUNKS]
          + [("fused", None, *case) for case in LM_HEAD_CHUNKS]
          + [("fused", "a1", 1, 3, 16), ("fused", "a1", 1, 4, 33),
             ("fused", "a1", 1, 5, 33), ("fused", "a2_u8", 2, 4, 66),
-            ("fused", "a2_u8", 2, 7, 253)])
+            ("fused", "a2_u8", 2, 7, 253),
+            ("fused", "a1", 1, 9, 239), ("fused", "a1", 1, 10, 429)])
 
 
 @pytest.mark.parametrize("entry,kind,arity,rate,expected", PATHS)
@@ -81,7 +85,7 @@ def test_a_default_lm_head_call_keeps_its_scratch_in_the_budget(monkeypatch, ent
     targets = torch.zeros(LM_HEAD_ROWS, 2)
     vectors = torch.zeros(1 << L, arity)
     chunk = _chunk_of(entry, monkeypatch, targets, vectors, rate, kind, want_sse=False)
-    column = _column_bytes(LM_HEAD_ROWS // arity, L, rate, kind is not None and rate <= 4)
+    column = _column_bytes(LM_HEAD_ROWS // arity, L, rate, kind is not None)
     assert chunk * column <= BUDGET < (chunk + 1) * column
     assert chunk == expected
 
@@ -116,7 +120,7 @@ def test_every_fused_plan_layout_of_lm_head_fits_the_budget(monkeypatch, entry, 
     if kind is None:                                  # Triton: back + front_all
         assert nmax * steps * low + nmax * 4 * (1 << L) <= BUDGET
     else:                                             # CUDA: back + states_buf
-        row = low // 2 if rate <= 4 else low
+        row = low // 2 if rate <= 4 else low * (2 if rate > 8 else 1)
         assert nmax * steps * row + nmax * steps * 8 <= BUDGET
 
 
