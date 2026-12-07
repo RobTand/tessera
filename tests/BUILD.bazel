@@ -34182,9 +34182,7 @@ ts_py_library(
         "test_wire_rs_pins.py",
     ],
     data = [
-        "//:rust/crates/tessera-wire-rs/Cargo.lock",
-        "//:rust/crates/tessera-wire-rs/Cargo.toml",
-        "//:rust/crates/tessera-wire-rs/src/lib.rs",
+        "//:files/rust/crates/tessera-wire-rs",
     ],
     deps = [
         "//src/tessera:__init__",

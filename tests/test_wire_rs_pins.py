@@ -14,24 +14,27 @@ from pathlib import Path
 from tessera import native_wire
 
 CRATE = Path(__file__).resolve().parents[1] / "rust" / "crates" / "tessera-wire-rs"
-#: Every file the library is built from, in digest order.
-SOURCES = ("Cargo.toml", "Cargo.lock", "src/lib.rs", "src/body.rs", "src/engine.rs", "src/ffi.rs",
-           "src/pool.rs", "src/window.rs")
+#: Every file the library is built from, in digest order (path expressions, so the
+#: Bazel data inference sees each one).
+SOURCES = (CRATE / "Cargo.toml", CRATE / "Cargo.lock", CRATE / "src" / "lib.rs", CRATE / "src" / "body.rs",
+           CRATE / "src" / "engine.rs", CRATE / "src" / "ffi.rs", CRATE / "src" / "pool.rs",
+           CRATE / "src" / "window.rs")
 
 
-def crate_source_sha256(crate: Path = CRATE) -> str:
-    """SHA-256 over each source's relative path and bytes, in :data:`SOURCES` order."""
+def crate_source_sha256() -> str:
+    """SHA-256 over each source's path relative to the crate, and its bytes, in :data:`SOURCES` order."""
     digest = hashlib.sha256()
-    for name in SOURCES:
-        data = (crate / name).read_bytes()
-        digest.update(f"{name}\0{len(data)}\0".encode())
+    for source in SOURCES:
+        data = source.read_bytes()
+        digest.update(f"{source.relative_to(CRATE).as_posix()}\0{len(data)}\0".encode())
         digest.update(data)
     return digest.hexdigest()
 
 
 def test_the_source_list_is_every_module_the_crate_declares():
     modules = re.findall(r"^pub mod (\w+);$", (CRATE / "src" / "lib.rs").read_text(), re.M)
-    assert sorted(f"src/{m}.rs" for m in modules) == sorted(s for s in SOURCES if s.startswith("src/")
+    listed = {s.relative_to(CRATE).as_posix() for s in SOURCES}
+    assert sorted(f"src/{m}.rs" for m in modules) == sorted(s for s in listed if s.startswith("src/")
                                                               and s != "src/lib.rs")
 
 

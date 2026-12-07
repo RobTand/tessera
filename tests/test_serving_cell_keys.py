@@ -250,6 +250,7 @@ def test_activation_fields_name_bad_values_when_present(version, block):
     payload["contract_version"] = version
     from tessera.serving.ext import native_extensions_for_version
     payload["native_extensions"] = native_extensions_for_version(payload["contract_version"])
+    payload.pop("native_libraries")  # first published in v84
     if version == 71:
         defaults = {row["family"]: row["activation_contract"] for row in payload["formats"]}
         lane = payload["lane_eligibility"]
