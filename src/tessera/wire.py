@@ -27,7 +27,7 @@ from operator import is_
 import numpy as np
 import torch
 
-from . import native_hooks
+from . import native_wire
 from .errors import GrammarError, ScaleCodecError
 from .fp8 import E8M0_NAN_BYTE
 from .trellis import (
@@ -348,8 +348,7 @@ def pack_body(
     # are one byte per bit (the stream was four, with a second four-byte
     # product); a plane whose every position has one width needs no mask,
     # and its width is one number, not a ``(rows, cols)`` table uploaded.
-    engine = native_hooks.engine("pack_body")
-    native = None if engine is None else engine(body_bits, rates, span)
+    native = native_wire.pack_body(body_bits, rates, span)
     if native is not None:
         return native
     table = _field_table(rates, span)  # (cols, span) numpy
@@ -536,8 +535,7 @@ def unpack_body(
     # case, not an edge case.
     rate_row, first = _column_cursors(rates, rows, span)
     narrow = widest <= 8
-    engine = native_hooks.engine("unpack_body")
-    native = engine(packed, rate_row, first, span, rows) if engine is not None and narrow else None
+    native = native_wire.unpack_body(packed, rate_row, first, span, rows) if narrow else None
     if native is not None:
         return torch.from_numpy(native).to(device or "cpu")
     out = np.zeros((len(rates), rows), dtype=np.uint8 if narrow else np.int32)

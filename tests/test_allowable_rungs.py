@@ -115,6 +115,7 @@ def test_v71_requires_the_window_rule_without_cell_tables(contract):
     table["contract_version"] = 70
     from tessera.serving.ext import native_extensions_for_version
     table["native_extensions"] = native_extensions_for_version(table["contract_version"])
+    table.pop("native_libraries")  # first published in v84
     validate_serving_contract(table)
     table["contract_version"] = 71
     with pytest.raises(ValueError, match="contract v71 requires allowable_rungs on a WINDOW reader"):

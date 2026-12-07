@@ -1,40 +1,39 @@
-"""Fixtures the tessera-wire-rs test files share: the configured library, and
-the engine registered and counted for one test."""
+"""Fixtures the tessera-wire-rs test files share: whether an engine is loaded, and the
+engine calls one test served."""
 
 import collections
-import os
 
 import pytest
 
-from tessera import _wire_rs, native_hooks
+from tessera import native_wire
 
-LIB = os.environ.get("TESSERA_WIRE_RS_LIB")
+
+def loaded() -> bool:
+    """Whether the configuration (or this machine's pin) loads an engine."""
+    return native_wire.engine() is not None
 
 
 @pytest.fixture
-def enabled(monkeypatch):
-    """The engine the environment selects, registered for this test only."""
-    for name in native_hooks._ENGINES:
-        monkeypatch.setitem(native_hooks._ENGINES, name, None)
-    assert _wire_rs.enable() is bool(LIB)
-    assert (native_hooks.engine("scale_census") is _wire_rs.scale_classes) is bool(LIB)
+def enabled() -> bool:
+    """Whether this test runs against a loaded engine."""
+    return loaded()
 
 
 def calls(**names: int) -> "collections.Counter":
-    """The engine calls a test expects served, by C symbol: none when no library is set."""
-    return collections.Counter({"ok": sum(names.values()), **names} if LIB else {})
+    """The engine calls a test expects served, by C symbol: none when no engine is loaded."""
+    return collections.Counter({"ok": sum(names.values()), **names} if loaded() else {})
 
 
 @pytest.fixture
 def served(monkeypatch):
     """The engine calls that returned OK: ``"ok"`` in all, and each C symbol's own count."""
     count = collections.Counter()
-    real = _wire_rs._call
+    real = native_wire._call
 
     def counting(lib, name, *args):
         served = real(lib, name, *args)
         count.update({"ok": served, name: served})
         return served
 
-    monkeypatch.setattr(_wire_rs, "_call", counting)
+    monkeypatch.setattr(native_wire, "_call", counting)
     return count

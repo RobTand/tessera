@@ -137,6 +137,35 @@ identical; on the 117 MB plane unpack 4230 -> 245 ms, pack 6050 -> 293 ms, windo
 1.44-3.67x. With one Rayon thread, unpack of that plane took 2629 ms (1567 ms in the first A/B); this shared host also
 moved the Python baseline between jobs, and the cause was not isolated.
 
+## Default-on, both architectures (libraries `02d61b7a` x86_64, `03aa4984` aarch64)
+
+Both libraries are built from `68fede12a` (crate source SHA-256 `c9a1e88d`), published read-only under
+`/mnt/shared/rust-bins/<machine>/tessera-wire-rs-68fede12a/`, and pinned in `tessera.native_wire.PINNED`. With no
+engine variable set, each machine loads its own pin.
+
+**Builds.** x86_64: Flux `f6yhgURC6sZ` (dl380g10). aarch64: Flux `f6yrUARFKJF` (sparklina, CPU only, 4 cores, 8 GiB,
+crates vendored from the dl380g10 cache). Both: `cargo fmt --check`, `clippy -D warnings`, 19 tests, release build.
+
+**Tests, two arms each** (arm "default": nothing set; arm "python": `TESSERA_WIRE_ENGINE=python`):
+- x86_64, Flux `f6z45A7t8j9`: 389 passed in each arm. Every default worker loaded the pin (98 calls served); no
+  python worker loaded one.
+- aarch64, Flux `f6zEhfSr8ej` (sparky, Python 3.12.3, torch 2.11.0+cu130, no GPU): 488 passed, 97 skipped in each
+  arm, every skip a CUDA path. Every default worker loaded the pin (741 calls served); no python worker loaded one.
+- Mutants, Flux `f6z11EZHGB1` (x86_64): control 48/48; all eight RED.
+
+**A/B, default pin against Python, every output identical:**
+
+| | x86_64, 20 CPUs (`f6z1194Xvas`) | aarch64, 4 CPUs (`f6z113LShTd`, sparky) |
+|---|---:|---:|
+| unpack, 117 MB plane | 8225 -> 207 ms | 1657 -> 86 ms |
+| pack, same plane | 6506 -> 398 ms | 2626 -> 176 ms |
+| window replay, same bits | 7125 -> 67 ms | 1141 -> 39 ms |
+| `read_unit_artifact`, 10 units | 1.27-2.95x | 1.23-3.59x |
+| `read_unit_artifact`, 1 Rayon thread | 1.29-2.44x | 1.25-3.17x |
+
+The aarch64 job declared 8 GiB and peaked at 8.7 GB RSS (`/usr/bin/time -v`), in the Python arm of the 117 MB plane:
+the declaration was short by about 0.7 GB.
+
 ## Found on the way
 
 `trellis.body_bits` and `pack_body` give a zero-rate BODY column `span - 1` label bits per super-symbol at

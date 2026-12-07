@@ -176,7 +176,7 @@ def test_v83_ladder_arm_replays_uniform_rungs_and_mixed_rung_modules(arm_spec):
 
 def test_v83_qwen4_image_cells_match_exact_measured_rungs_and_continuous_coverage():
     contract = load_serving_contract()
-    assert contract["contract_version"] == 83
+    assert contract["contract_version"] >= 83
     expected = {
         ("TESSERA_BF16_K1", "bf16_unquantized", "dense"): list(range(256, 3585, 128)),
         ("TESSERA_BF16_K1", "bf16_unquantized", "routed_moe"): list(range(256, 2049, 128)),

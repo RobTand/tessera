@@ -1242,6 +1242,59 @@ def _validate_serving_loader(loaded_by: Any, at: str) -> None:
         raise ValueError(f"{at}.loaded_by names no module in this build: {loaded_by!r}")
 
 
+#: A key the document does not carry, told apart from one it carries as ``null``.
+_ABSENT = object()
+
+
+def _validate_native_libraries(entries: Any, where: str, version: int) -> None:
+    """``native_libraries`` (v84+) must BE ``ext.NATIVE_LIBRARIES``, and be legible.
+
+    A pinned native library is not a JIT extension: it has no lane and no
+    route, so it is not a ``native_extensions`` row.  It is published because a
+    serving process can map it, and a consumer that keys reproducibility on
+    native residency must be able to see it.  AUTHORITY: the block equals
+    :data:`ext.NATIVE_LIBRARIES`, built from the loader's own constants.
+    LEGIBILITY: every field is present and typed, the glob matches the mapping
+    the loader makes, and the SHA-256s are lowercase hex.  Before v84 the block
+    is absent: an older document makes no claim about a library it never
+    loaded.
+    """
+    import fnmatch
+    import re
+
+    from .ext import FALLBACK_STATUSES, MATCH_BASENAME_FNMATCH, NATIVE_LIBRARY_FIELDS, \
+        native_libraries_for_version
+
+    expected = native_libraries_for_version(version)
+    if expected is None:
+        if entries is not _ABSENT:
+            raise ValueError(f"{where} first appears in contract v84; v{version} publishes none")
+        return
+    if entries != expected:
+        raise ValueError(
+            f"{where} is not what this build loads. It must equal "
+            "tessera.serving.ext.NATIVE_LIBRARIES, built from the loader's own constants. "
+            f"Published {entries!r}, expected {expected!r}.")
+    for i, entry in enumerate(entries):
+        at = f"{where}[{i}]"
+        _require_keys(entry, at, required=set(NATIVE_LIBRARY_FIELDS))
+        if entry["match"] != MATCH_BASENAME_FNMATCH:
+            raise ValueError(f"{at}.match must be {MATCH_BASENAME_FNMATCH!r}, got {entry['match']!r}")
+        mapped = f"memfd:{entry['name']} (deleted)"
+        if not fnmatch.fnmatch(mapped, entry["filename_glob"]):
+            raise ValueError(
+                f"{at}.filename_glob {entry['filename_glob']!r} does not match the mapping the "
+                f"loader makes ({mapped!r})")
+        if not isinstance(entry["abi_version"], int) or isinstance(entry["abi_version"], bool):
+            raise ValueError(f"{at}.abi_version must be an integer")
+        pins = entry["sha256"]
+        if not pins or not all(isinstance(p, str) and re.fullmatch(r"[0-9a-f]{64}", p)
+                                for p in pins.values()):
+            raise ValueError(f"{at}.sha256 must map each machine to 64 lowercase hex digits")
+        if entry["when_unavailable"].get("status") not in FALLBACK_STATUSES:
+            raise ValueError(f"{at}.when_unavailable.status must be one of {sorted(FALLBACK_STATUSES)}")
+
+
 def _validate_native_extensions(entries: Any, where: str, version: int) -> None:
     """``native_extensions`` must BE ``ext.NATIVE_EXTENSIONS``, and be legible.
 
@@ -1593,6 +1646,7 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
 
     v72 = contract.get("contract_version", 0) >= 72
     v78 = contract.get("contract_version", 0) >= 78
+    v84 = contract.get("contract_version", 0) >= 84
     activation_fields = {"supported_quant_methods", "activation_operators", "stock_activation_overrides"}
     _require_keys(contract, "runtime_contract",
                   required={"schema", "contract_version", "quant_method", "versions",
@@ -1600,10 +1654,11 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
                             "lane_eligibility",
                             "tensor_parallel", "expert_parallel", "fused_module",
                             "construction", "activation_quantizers",
-                            "producer_interface"} | (activation_fields if v72 else set()),
+                            "producer_interface"} | (activation_fields if v72 else set())
+                           | ({"native_libraries"} if v84 else set()),
                   # History, not a gate input: a consumer reads the version, and
                   # the changelog says what the version changed for a person.
-                  optional={"changelog"} | activation_fields)
+                  optional={"changelog", "native_libraries"} | activation_fields)
     if contract["schema"] != CONTRACT_SCHEMA:
         raise ValueError(
             f"runtime_contract.schema must be {CONTRACT_SCHEMA!r}, got {contract['schema']!r}")
@@ -1629,6 +1684,8 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
 
     _validate_native_extensions(contract["native_extensions"],
                                 "runtime_contract.native_extensions", contract["contract_version"])
+    _validate_native_libraries(contract.get("native_libraries", _ABSENT), "runtime_contract.native_libraries",
+                               contract["contract_version"])
     _validate_stock_overrides(contract)
     _validate_construction(contract["construction"], "runtime_contract.construction")
     validate_producer_interface(contract["producer_interface"],
