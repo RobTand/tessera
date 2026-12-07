@@ -202,11 +202,24 @@ __device__ __forceinline__ unsigned window(unsigned x) {
     return x;
 }
 
+struct Dpp {
+    template<int Past> __device__ static unsigned previous(unsigned x) { return regdirect::previous<Past>(x); }
+    __device__ static unsigned perm(unsigned hi, unsigned lo, unsigned sel) { return __builtin_amdgcn_perm(hi, lo, sel); }
+};
+
 using History = Vec<uint16_t, 8>;
 template<int L, int R, class Entry>
 __device__ __forceinline__ auto decode8(uint64_t bits, History history, const Entry* table, int lane) {
     unsigned shift = min((1 + (lane & 15)) * R, 16);
-    uint32_t pairs[2], older[2];
+    // Rates seven and eight share DPPs on both targets. Below rate four, the 16-bit pairs cost four gfx1151 kernels
+    // a wave (141 -> 150 VGPRs at L 13 and 14, one projection, two M tiles). At rates five and six they removed DPPs
+    // but added instructions on gfx1201 (clang 23).
+#if defined(TESSERA_RDNA_GFX12)
+    constexpr bool packed = R >= 7 || R < 4;
+#else
+    constexpr bool packed = R >= 7;
+#endif
+    uint32_t pairs[2], older[2], windows[8];
     if constexpr (R == 4) {
         // Each byte holds two rows of one column. Three DPPs serve all eight columns.
         uint32_t cur = bits, prev = previous<1>(cur), mask = 0x0f0f0f0f;
@@ -214,7 +227,7 @@ __device__ __forceinline__ auto decode8(uint64_t bits, History history, const En
         pairs[1] = ((cur >> 4) & mask) | (prev & ~mask);
         older[0] = previous<2>(pairs[0]);
         older[1] = previous<2>(pairs[1]);
-    }
+    } else if constexpr (packed) windows8<Dpp, L, R>(bits, windows);
     uint32_t bytes[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -222,6 +235,8 @@ __device__ __forceinline__ auto decode8(uint64_t bits, History history, const En
         if constexpr (R == 4) {
             unsigned byte = j / 2;
             state = __builtin_amdgcn_perm(older[j % 2], pairs[j % 2], 0x0400 + 0x0101 * byte);
+        } else if constexpr (packed) {
+            state = windows[j];
         } else {
             state = window<L, R>((bits >> (j * R)) & ((1u << R) - 1));
         }

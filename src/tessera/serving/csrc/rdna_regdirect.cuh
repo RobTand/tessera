@@ -116,4 +116,39 @@ static_assert([] {
     return true;
 }());
 
+// Each 16-bit half of x holds the window of one column. A step drops the bits at or above L before
+// its shift when the shift could carry the low half into the high half; those bits never index a table.
+template<class Lane, int L, int R, int Past = 1>
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE uint32_t pair_window(uint32_t x) {
+    if constexpr (Past * R < L) {
+        uint32_t y = Lane::template previous<Past>(x);
+        if constexpr (2 * Past * R > 16) y &= 0x10001u * ((1u << (L - Past * R)) - 1);
+        return pair_window<Lane, L, R, 2 * Past>(x | y << (Past * R));
+    }
+    return x;
+}
+
+// The windows of the eight columns in one lane's wire bits at a rate other than four. Only bits below L
+// are defined. Lane::previous<Past> is the word from Past lanes earlier in the 16-lane row, zero for the
+// first Past lanes. Lane::perm is v_perm_b32.
+template<class Lane, int L, int R>
+TESSERA_RDNA_HD TESSERA_RDNA_INLINE void windows8(uint64_t bits, uint32_t (&state)[8]) {
+    static_assert(R != 4 && L <= 16);
+    #pragma unroll
+    for (int i = 0; i < (R == 8 ? 2 : 4); ++i) {
+        if constexpr (R == 8) {
+            // Each byte holds one column, so one DPP serves four columns.
+            uint32_t cur = uint32_t(bits >> (32 * i)), prev = Lane::template previous<1>(cur);
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) state[4 * i + b] = Lane::perm(prev, cur, 0x0400 + 0x0101 * b);
+        } else {
+            constexpr uint64_t mask = (1u << R) - 1;
+            uint32_t pair = pair_window<Lane, L, R>(uint32_t((bits >> (2 * i * R)) & mask) |
+                                                    uint32_t((bits >> ((2 * i + 1) * R)) & mask) << 16);
+            state[2 * i] = pair;
+            state[2 * i + 1] = pair >> 16;
+        }
+    }
+}
+
 }  // namespace tessera::rdna::regdirect
