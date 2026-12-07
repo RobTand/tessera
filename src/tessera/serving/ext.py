@@ -541,7 +541,9 @@ NATIVE_LIBRARIES = [
         "filename_glob": f"memfd:{native_wire.MEMFD_NAME}*",
         "match": MATCH_BASENAME_FNMATCH,
         "source": "rust/crates/tessera-wire-rs",
-        "loaded_by": native_wire.__name__,
+        # The module path, spelled out like every other row: a vendored copy of the package
+        # (the standalone serving-parts tool) has another ``__name__`` and loads the same thing.
+        "loaded_by": "tessera.native_wire",
         "abi_version": native_wire.ABI_VERSION,
         "sha256": {machine: pin for machine, (_path, pin) in sorted(native_wire.PINNED.items())},
         "when_unavailable": {"status": FALLBACK_SUBSTITUTED, "decoder": "python_reference"},
