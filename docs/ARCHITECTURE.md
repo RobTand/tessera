@@ -7629,8 +7629,10 @@ unavailable, auto selects Triton through `WINDOW_FUSED_MAX_RATE = 11` and
 the torch reference above it. An explicit `TESSERA_WINDOW_FUSED_MAX_RATE`
 sets the auto cap for both backends. Explicit `impl="fused"` ignores the cap.
 
-**GB10 measurements (2026-12-07, #2651).** Both Flux jobs ran on `sparky`
+**GB10 measurements (2026-12-07, tessera#2651).** Both Flux jobs ran on `sparky`
 (NVIDIA GB10, 48 SMs, `sm_121a`, torch `2.14.0+cu130`, nvcc `13.0.r13.0`).
+Both jobs used tree `51a66d828`, and `e229badbd` kept `window_viterbi.cu` and
+`test_window_graph.py` identical while changing only Python `impl="auto"` routing behavior.
 They used serving image `192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799`.
 The receipts are under `/mnt/shared/flux-jobs/lead8-gb10-20261207/`.
 
@@ -7660,9 +7662,9 @@ With four refits and `verify=True`, auto caps 14 and 0 produced identical
 
 Flux `ƒ6qGbRzWpwH` measured full `encode_linear` calls on 4096 × 2048 BF16
 weights with four refits, `verify=True` and auto cap 14. The last column uses
-the end-to-end timings from #2651. Cancellation gives a lower bound at R = 12.
+the end-to-end timings from tessera#2651. Cancellation gives a lower bound at R = 12.
 
-| R | BF16 q256 | Encode (s) | Mean W | J | Mparams/J | #2651 encode (s) |
+| R | BF16 q256 | Encode (s) | Mean W | J | Mparams/J | tessera#2651 encode (s) |
 |---:|---:|---:|---:|---:|---:|---|
 | 4 | 1024 | 0.5565 | 31.5 | 17.51 | 0.479 | 0.68 |
 | 9 | 2304 | 1.0822 | 46.0 | 49.76 | 0.169 | — |
