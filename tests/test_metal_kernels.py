@@ -535,8 +535,9 @@ def test_switch_glu_and_embedding_hold_no_weights_and_count_calls():
 def _dispatch_roster(family):
     """One call per kernel variant the dispatch can emit for ``family`` at its units' rate ceiling, at each
     activation dtype: dense (GEMV mt 1 / 2 / 4, P2 tm 16 / 32 / 64, P1), gather, and routed (direct;
-    sorted mt 1 / 2; NAX tm 16 / 32; lockstep and not) with int32 and uint32 ids.  For BF16, also every
-    widened rate ceiling 9..14 of the contract's run tables on each dense path and gather (float16)."""
+    sorted mt 1 / 2 / 4, which a K % 32 != 0 stack reaches; NAX tm 16 / 32; lockstep and not) with int32
+    and uint32 ids.  For BF16, also every widened rate ceiling 9..14 of the contract's run tables on each dense
+    path and gather (float16)."""
     planes, bank = _dense_unit(family)
     arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
     calls = [lambda d=d, i=i: mo.metal_gather_rows(arrs, i, out_dtype=d)
@@ -545,15 +546,23 @@ def _dispatch_roster(family):
     dense_ms = sorted({1, 2, mo.GEMV_M_MAX, mo.GEMV_M_MAX + 1, 20, p1_m, max(p1_m, 192)})
     routed_ts = (1, E // K_SLOTS, (mo.ME_STAR - 1) * E // K_SLOTS, mo.ME_STAR * E // K_SLOTS,
                  (mo.NAX_TM_SMALL_MAX + 2) * E // K_SLOTS)
+    routed = []
+    for kind in ("lockstep", "not_lockstep"):
+        stack, sbank = _stack(family, kind)
+        nkt_stack, nkt_bank = sy.synth_routed(
+            family, E, HIDDEN, 48, fx.rung(family, "mixed"), seed=19, lockstep=(kind == "lockstep"))
+        routed.append((mo.upload_metal_routed_stack(stack, mo.upload_metal_table_bank(sbank)),
+                       mo.upload_metal_routed_stack(nkt_stack, mo.upload_metal_table_bank(nkt_bank))))
     for dtype in DTYPES.values():
         calls += [lambda m=m, d=dtype: mo.metal_dense(arrs, mx.zeros((m, planes.cols), d)) for m in dense_ms]
         calls.append(lambda d=dtype: mo.metal_dense_fused(arrs, mx.zeros((64, planes.cols), d), d))
-        for kind in ("lockstep", "not_lockstep"):
-            stack, sbank = _stack(family, kind)
-            ra = mo.upload_metal_routed_stack(stack, mo.upload_metal_table_bank(sbank))
+        for ra, nkt in routed:
             calls += [lambda t=t, d=dtype, ra=ra, ids=ids: mo.metal_routed_swiglu(
                 ra, mx.zeros((t, HIDDEN), d), mx.array(np.tile(np.arange(K_SLOTS, dtype=ids), (t, 1))))
                 for t in routed_ts for ids in (np.int32, np.uint32)]
+            calls.append(lambda d=dtype, nkt=nkt: mo.metal_routed_swiglu(
+                nkt, mx.zeros((4 * E // K_SLOTS, HIDDEN), d),
+                mx.array(np.tile(np.arange(K_SLOTS, dtype=np.int32), (4 * E // K_SLOTS, 1)))))
     if family == "TESSERA_BF16_K1":
         widest = {max(t): t for t in _widened_run_tables()}
         for run_table in widest.values():
