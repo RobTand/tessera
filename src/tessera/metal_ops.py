@@ -33,17 +33,22 @@ from .window_layout import TILE_ROWS
 ALIGN = 16
 FP32_TINY = float(np.finfo(np.float32).tiny)
 FP16_MAX = float(np.finfo(np.float16).max)
-#: dense dispatch thresholds (8192 x 2048 AC receipt in docs/measurements/2026-12-06-metal-m5pro-kernels.md):
-#: the GEMV serves M <= MT_MAX (and K off the NAX grain), P2 serves 4 < M < 64, and P1 serves M >= 64
-#: where P1 beats P2 by 3.6-4.3x in all three families; the M = 5..64 sweep is tracked in #2647
+#: dense dispatch (in-hold AC A/B, docs/measurements/2026-12-07-metal-m5pro-perf.md): the GEMV serves M <= MT_MAX
+#: (and K off the NAX grain), P2 the M below P1_M_MIN, P1 the rest.  P1_M_MIN is the least measured M from which P1
+#: is no slower than P2 on the six units timed (512, 2048, 7168, 8192 and 128000 x 2048; 2048 x 7168), including
+#: the one-eval-per-pass checks on the first four units and 2048 x 7168 E4M3; E2M1 at 24 lost 3.6 % on 512 x 2048
 LANE_ACC, MT_MAX, RB_MAX = 64, 4, 32
-GEMV_M_MAX, P1_M_MIN = MT_MAX, 64
-#: routed crossover (uncommitted Sprint 1 measurement, 3 families x 2 shapes; crossover sweep in #2647):
-#: the routed decode path serves M_e <= 2, grouped NAX from M_e = 3; tm 16 up to M_e 16, tm 32 above
+GEMV_M_MAX, P1_M_MIN = MT_MAX, {mk.FAM_BF16: 24, mk.FAM_E4M3: 24, mk.FAM_E2M1: 32}
+#: routed crossover (same receipt, M_e 1..8 on Qwen4 and LFM2.5): the decode path serves M_e < ME_STAR, grouped
+#: NAX the rest (tm 16 up to M_e 16, tm 32 above).  All three families keep 3: at M_e = 2, E4M3's s 2, g 4 decode
+#: beats NAX at both band bottoms (6.9-17.7 %) while NAX wins the tops (12.2-15.2 %); E2M1 splits by model at
+#: M_e 2, and BF16 splits by calls per eval at M_e 3 (#2647 tracks a fractional T k / E crossover)
 ME_STAR, NAX_TM_SMALL_MAX = 3, 16
-#: weight rows a lane holds in the routed gate/up GEMV (two accumulator sets).  Chosen from uncommitted
-#: dev A/B probes on Qwen4 (E 256, I 512) and LFM2.5 (E 32, I 1792); LFM2.5 E4M3/E2M1 A/B tracked in #2649
-GATE_UP_ROWS = {mk.FAM_BF16: 32, mk.FAM_E4M3: 16, mk.FAM_E2M1: 16}
+#: the routed gate/up GEMV: (weight rows a lane holds over two accumulator sets, s, g).  Same receipt, T = 1 and
+#: M_e = 2 on Qwen4 and LFM2.5: E4M3 s 2, g 4 cuts LFM2.5 T = 1 by 13.7 % (sweep -12.7 %), T = 8 by 6.5 %, Qwen4
+#: T = 32 by 6.1 % (T = 1 -0.6 %, sweep +0.5 %), and M_e = 2 by 10.4-15.0 %; E2M1's gains 8.7 % on LFM2.5 T = 1
+#: but loses 4.9 % on Qwen4, so E2M1 keeps s 4, g 2
+GATE_UP = {mk.FAM_BF16: (32, 4, 2), mk.FAM_E4M3: (16, 2, 4), mk.FAM_E2M1: (16, 4, 2)}
 #: P1 chunk bytes by B element size (uncommitted prototype ``ab_prefill``: one bfloat chunk per
 #: 8192 x 2048 unit, 4 MiB of fp8 bytes)
 CHUNK_BYTES = {1: 4 << 20, 2: 64 << 20}
@@ -340,10 +345,10 @@ def gemv_cfg(arity: int, m: int) -> mk.DecodeCfg:
 
 
 def dense_path(arrs: MetalArrays, m: int) -> str:
-    """``gemv`` for M <= GEMV_M_MAX (or K off the NAX grain), ``p2`` below P1_M_MIN, else ``p1``."""
+    """``gemv`` for M <= GEMV_M_MAX (or K off the NAX grain), ``p2`` below the family's P1_M_MIN, else ``p1``."""
     if m <= GEMV_M_MAX or arrs.cols % mk.KT:
         return "gemv"
-    return "p2" if m < P1_M_MIN else "p1"
+    return "p2" if m < P1_M_MIN[arrs.fam] else "p1"
 
 
 def _decode(kind: str, item: str, projs, cfg: mk.DecodeCfg, x2: mx.array, routing: dict, n_items: int,
@@ -467,13 +472,14 @@ class RoutedPlan:
 def routed_plan(ra: MetalRoutedArrays, t: int, k: int) -> RoutedPlan:
     """Decode while the expected pairs per expert ``M_e = ceil(T k / E)`` stay below ``ME_STAR``, else NAX.
 
-    Decode: gate/up ``s 4, g 2`` holding ``GATE_UP_ROWS`` weight rows per lane, down ``s 1, g 4`` holding 32.
+    Decode: gate/up by ``GATE_UP`` (weight rows per lane, s, g), down ``s 1, g 4`` holding 32.
     """
     m_e = 1 if t == 1 else -(-t * k // ra.n_experts)
     if m_e >= ME_STAR and not (ra.gate.cols % mk.KT or ra.down.cols % mk.KT):
         return RoutedPlan("nax", tm=16 if m_e <= NAX_TM_SMALL_MAX else 32)
     mt, ar = min(_pow2(m_e), MT_MAX), ra.gate.arity
-    return RoutedPlan("decode", gate_up=mk.DecodeCfg(max(4, GATE_UP_ROWS[ra.gate.fam] // (ar * mt)), mt, s=4, g=2),
+    rows, s, g = GATE_UP[ra.gate.fam]
+    return RoutedPlan("decode", gate_up=mk.DecodeCfg(max(4, rows // (ar * mt)), mt, s, g),
                       down=mk.DecodeCfg(max(4, RB_MAX // (ra.down.arity * mt)), mt, s=1, g=4))
 
 
