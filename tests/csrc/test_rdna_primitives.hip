@@ -278,7 +278,8 @@ __global__ void inspect_bf16_swiglu(const uint32_t* edge_bits, uint16_t* edge_ou
 
 __global__ void shifts(unsigned* out) {
     unsigned lane = threadIdx.x, delta = blockIdx.x;
-    out[32 * delta + lane] = wave32_shfl_up(lane, delta);
+    out[64 * delta + lane] = wave32_shfl_up(lane, delta);
+    out[64 * delta + 32 + lane] = halfwave16_shfl_up(lane, delta % 16);
 }
 
 enum class Kind { bf16, fp16, fp8 };
@@ -497,12 +498,15 @@ static void run_gpu(const std::vector<float>& xs) {
     hipDeviceProp_t props{};
     hip_ok(hipGetDeviceProperties(&props, 0));
     equal("wave size", 0, props.warpSize, 32);
-    Buffer<unsigned> exchanged(32 * 32);
+    Buffer<unsigned> exchanged(32 * 64);
     shifts<<<32, 32>>>(exchanged.device);
     hip_ok(hipGetLastError());
     exchanged.get();
-    for (int d = 0; d < 32; ++d) for (int l = 0; l < 32; ++l)
-        equal("wave shift", d * 32 + l, exchanged.host[32 * d + l], l < d ? l : l - d);
+    for (int d = 0; d < 32; ++d) for (int l = 0; l < 32; ++l) {
+        equal("wave shift", d * 32 + l, exchanged.host[64 * d + l], l < d ? l : l - d);
+        equal("half-wave shift", d * 32 + l, exchanged.host[64 * d + 32 + l],
+              l % 16 < d % 16 ? l : l - d % 16);
+    }
     Buffer<float> input(xs.size());
     input.host = xs;
     input.put();
