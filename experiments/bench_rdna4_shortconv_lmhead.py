@@ -145,14 +145,32 @@ def bf16_role(torch, rows, rate, seed):
                 expert_offsets=wire.expert_offsets, tables=tables, scales=scales, rows=rows, window_bits=window)
 
 
+def uniform_rep(torch, pairs, rate):
+    """Tile words of one-rate codes from the wire's BODY packer, one zero-padded 512-row tile at a time.
+
+    A tile column is 512 codes, MSB first, so a tile's packed BODY is its tile words in big-endian order.
+    kernel_window_gemv.repack_window_body admits only the rates that divide 8.
+    """
+    import numpy as np
+    from tessera.kernel_window_gemv import Repacked
+    from tessera.wire import pack_body
+    from tessera.window_geometry import TILE_ROWS
+
+    rows, cols = pairs.shape
+    tiles = pairs.split(TILE_ROWS)
+    body = b"".join(pack_body(torch.nn.functional.pad(t, (0, 0, 0, TILE_ROWS - len(t))), (rate,) * cols) for t in tiles)
+    return Repacked(torch.from_numpy(np.frombuffer(body, ">i4").astype(np.int32)), TILE_ROWS // 32 * rate * cols,
+                    len(tiles), rows, cols, TILE_ROWS * len(tiles), torch.arange(cols, dtype=torch.int32),
+                    torch.tensor([[rate, 0, cols, 0]], dtype=torch.int32), (rate,) * cols)
+
+
 def a4_role(torch, rows, rate, seed):
     from tessera.compact_prep import WindowLutUnit
-    from tessera.kernel_window_gemv import repack_window_body
     from tessera.manifest import E2M1X2_SERVED_WINDOW_BITS as window
     from tessera.rdna_fragment_wire_a4 import repack_a4_unit
 
     rng = torch.Generator().manual_seed(seed + 1)
-    rep = repack_window_body(codes(torch, rows // 2, K, rate, seed), (rate,) * K)
+    rep = uniform_rep(torch, codes(torch, rows // 2, K, rate, seed), rate)
     unit = WindowLutUnit(rep, torch.randint(256, (1 << window,), generator=rng, dtype=torch.uint8),
                          torch.randint(256, (rows // 2 * (K // 16),), generator=rng, dtype=torch.uint8),
                          torch.arange(0x30, 0x40, dtype=torch.uint8), .5, window, rows, K, 2, 16,

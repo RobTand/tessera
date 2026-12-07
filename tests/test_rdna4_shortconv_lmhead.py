@@ -1,5 +1,6 @@
 """Plan and check the RDNA dense short_conv and LM-head projections at decode batch sizes (#2482)."""
 from dataclasses import replace
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,10 @@ ROOT = Path(__file__).resolve().parents[1]
 ROWS = (2048, 6144, 128000)  # short_conv roles and out_proj, the fused in_proj, the LFM2.5 LM head
 BATCHES = (1, 4, 8, 16, 32)
 K, WINDOW = 2048, 14
+SPEC = importlib.util.spec_from_file_location("bench_rdna4_shortconv_lmhead",
+                                              ROOT / "experiments/bench_rdna4_shortconv_lmhead.py")
+BENCH = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(BENCH)
 
 
 def test_launch_plan_runs_every_tile_once_with_batch_invariant_parts(tmp_path):
@@ -45,12 +50,11 @@ def matmul(torch, a, w, value=lambda part: part.float()):
 def a4_wire(torch, g, pairs, rate, table, device="cuda"):
     """One W4A4 role whose scale table reads 1.0 for every nibble."""
     from tessera.compact_prep import WindowLutUnit
-    from tessera.kernel_window_gemv import repack_window_body
     from tessera.rdna_regdirect_a4 import repack_a4_unit
 
     n = 2 * pairs.shape[0]
     return repack_a4_unit(WindowLutUnit(
-        repack_window_body(pairs, (rate,) * K), table,
+        BENCH.uniform_rep(torch, pairs, rate), table,
         torch.randint(256, (n // 2 * (K // 16),), generator=g, dtype=torch.uint8),
         torch.full((16,), 0x38, dtype=torch.uint8), 1., WINDOW, n, K, 2, 16, torch.zeros(K, dtype=torch.int32), 0)).to(device)
 
@@ -77,9 +81,25 @@ def e2m1(nib):
     return torch.where(nib < 8, mag, -mag)
 
 
+@pytest.mark.parametrize("rate", range(1, 9))
+def test_a4_fixture_packs_every_rate(rate):
+    """The live W4A4 checks run at every rate, so their fixture packs every rate that the kernel reads."""
+    torch = pytest.importorskip("torch")
+    from tessera.kernel_window_gemv import unpack_tile_words
+    from tessera.rdna_regdirect_a4 import decode_a4_fragment
+
+    g = torch.Generator().manual_seed(rate)
+    pairs = torch.randint(1 << rate, (539, K), generator=g, dtype=torch.uint8)  # the last tile is partial
+    table = torch.randint(256, (1 << WINDOW,), generator=g, dtype=torch.uint8)
+    assert torch.equal(unpack_tile_words(BENCH.uniform_rep(torch, pairs, rate), dtype=torch.uint8), pairs)
+    nibbles = replay(torch, pairs, rate, table)
+    expected = torch.stack((nibbles >> 4, nibbles & 15), 1).reshape(2 * len(pairs), K)
+    assert torch.equal(decode_a4_fragment(a4_wire(torch, g, pairs, rate, table, "cpu"))[0, 0], expected)
+
+
 # Quarter-unit weights and small integer inputs keep every FP32 partial sum exact, so every reduction
 # order gives the same bits. gfx1151 WMMA cancels signed products in one's complement: it reads same-sign data.
-@pytest.mark.parametrize("rate", range(2, 9))
+@pytest.mark.parametrize("rate", range(1, 9))
 def test_bf16_dense_is_exact_and_batch_invariant(rate):
     torch, arch = live()
     from tessera.rdna_fragment_wire import repack_codes
@@ -110,7 +130,7 @@ def test_bf16_dense_is_exact_and_batch_invariant(rate):
             assert torch.equal(dense(xr[:m], rough), full[:m]), (n, m)
 
 
-@pytest.mark.parametrize("rate", range(2, 9))
+@pytest.mark.parametrize("rate", range(1, 9))
 def test_a4_dense_is_exact_and_batch_invariant(rate):
     torch, arch = live()
     from tessera import rdna_regdirect_a4 as rd

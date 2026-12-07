@@ -316,6 +316,8 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/rdna_a4_dispatch",
         "//src/tessera:serving/rdna_window_dispatch",
+        "//src/tessera:window_geometry",
+        "//src/tessera:wire",
     ],
 )
 
