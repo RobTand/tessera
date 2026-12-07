@@ -241,6 +241,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_wire_rs_fixtures",
+    srcs = [
+        "_wire_rs_fixtures.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_wire_rs",
+        "//src/tessera:native_hooks",
+    ],
+)
+
+ts_py_library(
     name = "accounting_source_support",
     srcs = [
         "accounting_source_support.py",
@@ -2966,6 +2978,7 @@ ts_py_library(
         "_short_conv.py",
         "_tautology.py",
         "_tied_vocab.py",
+        "_wire_rs_fixtures.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
         "box_artifacts.py",
@@ -3637,6 +3650,7 @@ ts_py_library(
         "test_wire_framing_fastpaths.py",
         "test_wire_pack_cost.py",
         "test_wire_packed_uniform.py",
+        "test_wire_rs_engines.py",
         "test_wire_rs_parity.py",
         "test_wire_unpack_memory.py",
         "ts5_census_check_support.py",
@@ -11991,6 +12005,7 @@ ts_py_library(
         "//src/tessera:moe_execution.py",
         "//src/tessera:moe_layout.py",
         "//src/tessera:multi_term_nvfp4.py",
+        "//src/tessera:native_hooks.py",
         "//src/tessera:native_identity.py",
         "//src/tessera:native_window_moe.py",
         "//src/tessera:planes.py",
@@ -12137,6 +12152,7 @@ ts_py_library(
         "_short_conv.py",
         "_tautology.py",
         "_tied_vocab.py",
+        "_wire_rs_fixtures.py",
         "accounting_source_support.py",
         "artifact_fixtures.py",
         "box_artifacts.py",
@@ -12805,6 +12821,7 @@ ts_py_library(
         "test_wire_framing_fastpaths.py",
         "test_wire_pack_cost.py",
         "test_wire_packed_uniform.py",
+        "test_wire_rs_engines.py",
         "test_wire_rs_parity.py",
         "test_wire_unpack_memory.py",
         "ts5_census_check_support.py",
@@ -33940,6 +33957,7 @@ ts_py_library(
         "//src/tessera:grammar",
         "//src/tessera:layout",
         "//src/tessera:manifest",
+        "//src/tessera:native_hooks",
         "//src/tessera:planes",
         "//src/tessera:wire",
     ],
@@ -34039,6 +34057,59 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_wire_rs_engines",
+    path = "tests/test_wire_rs_engines.py",
+    library = ":test_wire_rs_engines_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_wire_rs_engines.bytes",
+    path = "tests/test_wire_rs_engines.py",
+    library = ":test_wire_rs_engines_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_wire_rs_engines_lib",
+    srcs = [
+        "test_wire_rs_engines.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:_wire_rs",
+        "//src/tessera:alphabet",
+        "//src/tessera:container",
+        "//src/tessera:decode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:manifest",
+        "//src/tessera:native_hooks",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/contract",
+        "//src/tessera:slicing",
+        "//src/tessera:trellis",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:wire",
+        ":_wire_rs_fixtures",
+    ],
+)
+
+ts_py_test(
     name = "test_wire_rs_parity",
     path = "tests/test_wire_rs_parity.py",
     library = ":test_wire_rs_parity_lib",
@@ -34068,7 +34139,9 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:_wire_rs",
+        "//src/tessera:native_hooks",
         "//src/tessera:scale_codec",
+        ":_wire_rs_fixtures",
     ],
 )
 

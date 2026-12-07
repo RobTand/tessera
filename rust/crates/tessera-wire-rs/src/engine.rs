@@ -1,4 +1,5 @@
 //! The pure S6b census engine.
+#![forbid(unsafe_code)]
 
 /// `scale_codec.legal_set_digest`'s ordinals for `GroupClass`.
 pub const ILLEGAL: u8 = 0;

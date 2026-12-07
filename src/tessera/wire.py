@@ -27,6 +27,7 @@ from operator import is_
 import numpy as np
 import torch
 
+from . import native_hooks
 from .errors import GrammarError, ScaleCodecError
 from .fp8 import E8M0_NAN_BYTE
 from .trellis import (
@@ -251,7 +252,18 @@ def _column_to_bits(column: np.ndarray, rate: int, span: int) -> np.ndarray:
     ).ravel()
 
 
-def _columns_from_packed(packed: np.ndarray, rates, span: int, out: np.ndarray) -> None:
+def _column_cursors(rates, rows: int, span: int) -> "tuple[np.ndarray, np.ndarray]":
+    """``(rate_row, first)``: each BODY column's rate and the bit its stream
+    starts at.  A column holds ``(span * rate + span - 1) * (rows / span)``
+    bits, and a zero-rate column none."""
+    if bool in map(type, rates):
+        raise TypeError("a BODY rate is an integer, not a bool")
+    rate_row = np.array(rates, dtype=np.int64).reshape(-1)
+    size = np.where(rate_row == 0, 0, (span * rate_row + span - 1) * (rows // span))
+    return rate_row, np.cumsum(size) - size
+
+
+def _columns_from_packed(packed: np.ndarray, rate_row, first, span: int, out: np.ndarray) -> None:
     """Every BODY column's fields into ``out`` (``cols x rows``), all columns
     of one rate at once.
 
@@ -265,11 +277,6 @@ def _columns_from_packed(packed: np.ndarray, rates, span: int, out: np.ndarray) 
     nothing, keeps its zeros and does not move the cursor.
     """
     rows = out.shape[1]
-    if bool in map(type, rates):
-        raise TypeError("a BODY rate is an integer, not a bool")
-    rate_row = np.array(rates, dtype=np.int64).reshape(-1)
-    size = np.where(rate_row == 0, 0, (span * rate_row + span - 1) * (rows // span))
-    first = np.cumsum(size) - size
     blocks = -(-(rows // span) // 8)
     groups = [(rate, field_widths(rate, span)) for rate in np.unique(rate_row[rate_row != 0]).tolist()]
     padded = np.concatenate((packed, np.zeros(blocks * max((sum(w) for _, w in groups), default=0) + 1, np.uint8)))
@@ -341,6 +348,10 @@ def pack_body(
     # are one byte per bit (the stream was four, with a second four-byte
     # product); a plane whose every position has one width needs no mask,
     # and its width is one number, not a ``(rows, cols)`` table uploaded.
+    engine = native_hooks.engine("pack_body")
+    native = None if engine is None else engine(body_bits, rates, span)
+    if native is not None:
+        return native
     table = _field_table(rates, span)  # (cols, span) numpy
     values = body_bits.detach()
     if values.dtype != torch.int64:
@@ -523,8 +534,14 @@ def unpack_body(
     # A zero-rate column decodes to zero.  At R=3, c = 3 - R = 0, so a
     # full-rate COMPLETION plane is *entirely* zero-width -- the commonest
     # case, not an edge case.
-    out = np.zeros((len(rates), rows), dtype=np.uint8 if widest <= 8 else np.int32)
-    _columns_from_packed(packed, rates, span, out)
+    rate_row, first = _column_cursors(rates, rows, span)
+    narrow = widest <= 8
+    engine = native_hooks.engine("unpack_body")
+    native = engine(packed, rate_row, first, span, rows) if engine is not None and narrow else None
+    if native is not None:
+        return torch.from_numpy(native).to(device or "cpu")
+    out = np.zeros((len(rates), rows), dtype=np.uint8 if narrow else np.int32)
+    _columns_from_packed(packed, rate_row, first, span, out)
     return torch.from_numpy(out.T.copy()).to(device or "cpu")
 
 
