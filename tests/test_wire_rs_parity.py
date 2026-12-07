@@ -21,7 +21,7 @@ import types
 
 import pytest
 
-from tessera import _wire_rs, scale_codec
+from tessera import _wire_rs, native_hooks, scale_codec
 
 LIB = os.environ.get("TESSERA_WIRE_RS_LIB")
 _F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
@@ -38,7 +38,7 @@ UNLOADED: "list[int]" = []
 @pytest.fixture
 def fresh(monkeypatch):
     """A process that has made no wire call yet, with no engine configured or registered."""
-    monkeypatch.setattr(scale_codec, "_census_engine", None)
+    monkeypatch.setitem(native_hooks._ENGINES, "scale_census", None)
     monkeypatch.setattr(_wire_rs, "_dlclose", UNLOADED.append, raising=False)
     monkeypatch.setattr(_wire_rs, "_SEEN", None)
     monkeypatch.setattr(_wire_rs, "_LOADED", {})
@@ -58,9 +58,9 @@ def fresh(monkeypatch):
 @pytest.fixture
 def enabled(monkeypatch):
     """The engine the environment selects, registered for this test only."""
-    monkeypatch.setattr(scale_codec, "_census_engine", None)
+    monkeypatch.setitem(native_hooks._ENGINES, "scale_census", None)
     assert _wire_rs.enable() is bool(LIB)
-    assert (scale_codec._census_engine is _wire_rs.scale_classes) is bool(LIB)
+    assert (native_hooks.engine("scale_census") is _wire_rs.scale_classes) is bool(LIB)
 
 
 @pytest.fixture
@@ -587,15 +587,20 @@ def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("engine", [False, 0, "scale_classes", b""])
 def test_only_a_callable_or_none_registers(fresh, engine):
-    with pytest.raises(TypeError, match="a census engine is a callable or None"):
-        scale_codec.register_census_engine(engine)
-    assert scale_codec._census_engine is None
+    with pytest.raises(TypeError, match="a native engine is a callable or None"):
+        native_hooks.register("scale_census", engine)
+    assert native_hooks.engine("scale_census") is None
+
+
+def test_an_unknown_hook_is_refused_by_name(fresh):
+    with pytest.raises(KeyError, match="no native hook is named 'scale_censsu'"):
+        native_hooks.register("scale_censsu", lambda clip: None)
 
 
 def test_nothing_reaches_the_engine_until_enable(fresh, monkeypatch):
     """``scale_codec`` holds a hook, not an import: a configured library is inert until registered."""
     monkeypatch.setattr(_wire_rs, "scale_classes", lambda clip: pytest.fail("engine reached without enable()"))
-    assert scale_codec._census_engine is None
+    assert native_hooks.engine("scale_census") is None
     assert "_wire_rs" not in scale_codec.__dict__
     assert scale_codec._group_ordinals(True)[127 * 256] == 1
 

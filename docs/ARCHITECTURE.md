@@ -773,10 +773,10 @@ fallback and the differential oracle (`tests/test_wire_rs_parity.py`). No wire b
 and no public API changes.
 
 **Opt-in is a call, not an import.** `tessera.serving` reaches `scale_codec`, and nothing that serving reaches may
-load a library its runtime contract does not declare (`tests/test_serving_native_extensions.py`). So `scale_codec`
-does not import `_wire_rs`. It holds a hook, `register_census_engine`, which is `None` by default. A caller opts in
-with `tessera._wire_rs.enable()`. That call reads the configuration, loads and verifies the library, and registers
-the engine. It returns `False` when no library is configured. Without that call, the environment variables below have
+load a library its runtime contract does not declare (`tests/test_serving_native_extensions.py`). So no module that
+an engine serves imports `_wire_rs`. Each reads its hook from the leaf `tessera.native_hooks`, which is `None` by
+default and is the one home of the registration rule. A caller opts in with `tessera._wire_rs.enable()`. That call
+reads the configuration, loads and verifies the library, and registers the engines. It returns `False` when no library is configured. Without that call, the environment variables below have
 no effect.
 
 The engine serves one path: the class of all 65,536 S6b words behind `scale_codec.classification_census` and

@@ -11991,6 +11991,7 @@ ts_py_library(
         "//src/tessera:moe_execution.py",
         "//src/tessera:moe_layout.py",
         "//src/tessera:multi_term_nvfp4.py",
+        "//src/tessera:native_hooks.py",
         "//src/tessera:native_identity.py",
         "//src/tessera:native_window_moe.py",
         "//src/tessera:planes.py",
@@ -34068,6 +34069,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:_wire_rs",
+        "//src/tessera:native_hooks",
         "//src/tessera:scale_codec",
     ],
 )

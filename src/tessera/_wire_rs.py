@@ -2,10 +2,10 @@
 
 Nothing loads it by import.  A caller that wants it calls :func:`enable`, which
 reads the configuration, loads and verifies the library, and registers the
-engine with :mod:`tessera.scale_codec` (``register_census_engine``).  The
-registration is a hook, not an import, because ``tessera.serving`` reaches
-``scale_codec``, and nothing it reaches may load a library its runtime
-contract does not declare (``tests/test_serving_native_extensions.py``).
+engines with :mod:`tessera.native_hooks`.  The registration is a hook, not an
+import, because ``tessera.serving`` reaches the modules that read the hooks,
+and nothing it reaches may load a library its runtime contract does not
+declare (``tests/test_serving_native_extensions.py``).
 
 Three variables configure it, and they are read on every call:
 
@@ -56,7 +56,7 @@ from contextlib import ExitStack
 from itertools import compress
 from operator import itemgetter
 
-from . import scale_codec
+from . import native_hooks
 
 ABI_VERSION = 2
 _OK = 0
@@ -246,14 +246,14 @@ def engine() -> "ctypes.CDLL | None":
 
 
 def enable() -> bool:
-    """Register the configured engine with ``scale_codec``; whether one was configured.
+    """Register the configured engines with ``native_hooks``; whether one was configured.
 
     The configuration is read and the library loaded and verified here, so a
     fault raises at the opt-in, not at the first census.
     """
     if engine() is None:
         return False
-    scale_codec.register_census_engine(scale_classes)
+    native_hooks.register("scale_census", scale_classes)
     return True
 
 
