@@ -129,6 +129,11 @@ def _fd_made_in(fn, fd: ast.expr, tree: ast.AST) -> str | None:
     or ``fd`` is ``held[i]`` and ``fn`` runs ``held.append(memfd_create(...))``."""
     if fn is None:
         return None
+    # Single-assignment provenance: every binding of the name the load reads must be the
+    # memfd_create it is traced to, or the descriptor is unreadable (fail closed).
+    held = fd.value if isinstance(fd, ast.Subscript) and isinstance(fd.value, ast.Name) else fd
+    if not isinstance(held, ast.Name) or not _bound_only_by_memfd(fn, held.id, fd is held):
+        return None
     names = set()
     for node in ast.walk(fn):
         if (isinstance(fd, ast.Name) and isinstance(node, ast.Assign) and _is_memfd_create(node.value)
@@ -142,6 +147,29 @@ def _fd_made_in(fn, fd: ast.expr, tree: ast.AST) -> str | None:
     return names.pop() if len(names) == 1 else None
 
 
+def _bound_only_by_memfd(fn, name: str, direct: bool) -> bool:
+    """Whether every binding of ``name`` in ``fn`` is a memfd: ``name = memfd_create(...)``
+    when ``direct``, else ``name = []`` with every ``name.append(...)`` a ``memfd_create``."""
+    stores = [n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name
+              and isinstance(n.ctx, ast.Store)]
+    def target(n):
+        if isinstance(n, ast.Assign) and len(n.targets) == 1:
+            return n.targets[0], n.value
+        if isinstance(n, ast.AnnAssign) and n.value is not None:
+            return n.target, n.value
+        return None, None
+
+    good = [n for n in ast.walk(fn) if isinstance(target(n)[0], ast.Name) and target(n)[0].id == name
+            and (_is_memfd_create(target(n)[1]) if direct
+                 else isinstance(target(n)[1], ast.List) and not target(n)[1].elts)]
+    if direct:
+        return len(stores) == len(good)
+    appends = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+               and isinstance(n.func.value, ast.Name) and n.func.value.id == name]
+    return (len(stores) == len(good) and bool(appends)
+            and all(n.func.attr == "append" and n.args and _is_memfd_create(n.args[0]) for n in appends))
+
+
 def _memfd_name(tree: ast.AST, site: ast.Call, fd: ast.expr) -> str | None:
     """``memfd:<name>`` for the memfd whose descriptor ``fd`` is, traced from the load
     ``site``: created in the same function, or passed in as a parameter by every caller
@@ -150,7 +178,9 @@ def _memfd_name(tree: ast.AST, site: ast.Call, fd: ast.expr) -> str | None:
     name = _fd_made_in(fn, fd, tree)
     if name is None and fn is not None and isinstance(fd, ast.Name):
         params = [a.arg for a in fn.args.posonlyargs + fn.args.args]
-        if fd.id in params:
+        rebound = any(isinstance(n, ast.Name) and n.id == fd.id and isinstance(n.ctx, ast.Store)
+                      for n in ast.walk(fn))
+        if fd.id in params and not rebound:
             index = params.index(fd.id)
             traced = set()
             for node in ast.walk(tree):
@@ -638,6 +668,50 @@ def test_a_memfd_passed_to_a_loader_helper_is_traced_through_the_call(tmp_path):
             return ctypes.CDLL(f"/proc/self/fd/{sealed}")
     """)
     assert [s["name"] for s in sites] == ["memfd:tessera-wire-rs.so"]
+
+
+@pytest.mark.parametrize("rebinding", [
+    "fd = os.open(path, os.O_RDONLY)",
+    "fd, _ = os.open(path, os.O_RDONLY), 0",
+    "fd += 0",
+    "for fd in (os.open(path, os.O_RDONLY),): pass",
+])
+def test_a_memfd_descriptor_rebound_before_the_load_is_unreadable(tmp_path, rebinding):
+    """Provenance needs ONE binding: a descriptor name that is also bound to anything
+    else in the function may hold that instead, so the load site fails closed."""
+    sites = _memfd_loader(tmp_path, f"""
+        import ctypes, os
+
+        def load(path):
+            fd = os.memfd_create(b"tessera-wire-rs.so", 0)
+            {rebinding}
+            return ctypes.CDLL(f"/proc/self/fd/{{fd}}")
+    """)
+    assert [s["name"] for s in sites] == [None]
+
+
+def test_a_rebound_parameter_or_an_odd_list_is_unreadable(tmp_path):
+    sites = _memfd_loader(tmp_path, """
+        import ctypes, os
+
+        def load(path):
+            held = []
+            held.append(os.memfd_create(b"tessera-wire-rs.so", 0))
+            held.append(os.open(path, os.O_RDONLY))
+            return _open(held[1])
+
+        def _open(sealed):
+            return ctypes.CDLL(f"/proc/self/fd/{sealed}")
+
+        def go():
+            fd = os.memfd_create(b"tessera-wire-rs.so", 0)
+            return reload(fd)
+
+        def reload(sealed):
+            sealed = os.open("/etc/hostname", os.O_RDONLY)
+            return ctypes.CDLL(f"/proc/self/fd/{sealed}")
+    """)
+    assert [s["name"] for s in sites] == [None, None]
 
 
 def test_a_load_of_an_unrelated_fd_is_not_credited_to_a_memfd_elsewhere(tmp_path):

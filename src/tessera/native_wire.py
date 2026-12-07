@@ -137,8 +137,9 @@ class WireEngineError(RuntimeError):
     """The configured engine cannot be trusted to serve this call."""
 
 
-def _configured() -> "tuple[str, str] | None":
-    """``(path, pin)`` of this machine's pinned library, ``None`` for Python, or a raise."""
+def _configured() -> "tuple[tuple, tuple[str, str] | None]":
+    """``(configuration, selection)``, from ONE read of the environment: the selection is
+    ``(path, pin)`` of this machine's pinned library or ``None`` for Python; or a raise."""
     global _SEEN
     config = tuple(os.environ.get(name) for name in _ENV)
     if _SEEN is None:
@@ -159,13 +160,13 @@ def _configured() -> "tuple[str, str] | None":
         if not isinstance(pin, str) or not _PIN.fullmatch(pin):
             raise WireEngineError(f"the pin for {path} is not 64 lowercase hex digits: {pin!r}")
     if mode == "python":
-        return None
+        return config, None
     if pinned is None or not os.path.lexists(pinned[0]):
         if mode == "rust":
             raise WireEngineError(
                 f"TESSERA_WIRE_ENGINE=rust but no pinned library is present for {platform.machine()!r}")
-        return None
-    return pinned
+        return config, None
+    return config, pinned
 
 
 def _normalized_parts(path: str) -> "list[str]":
@@ -289,11 +290,12 @@ def engine() -> "ctypes.CDLL | None":
     if cached is not None and cached[0] == config:
         return cached[1]
     with _LOCK:
-        selected = _configured()
+        # Cached under the configuration _configured() validated, never the read above.
+        validated, selected = _configured()
         if selected is not None and selected not in _LOADED:
             _LOADED[selected] = load(*selected)
         library = None if selected is None else _LOADED[selected]
-        _CACHE = (config, library)
+        _CACHE = (validated, library)
         return library
 
 
