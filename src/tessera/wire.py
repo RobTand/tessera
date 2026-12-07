@@ -277,8 +277,8 @@ def _columns_from_packed(packed: np.ndarray, rates, span: int, out: np.ndarray) 
         columns = np.flatnonzero(rate_row == rate)
         per, start = sum(widths), first[columns]
         if not (start & 7).any() and (np.diff(start) == 8 * blocks * per).all():
-            # Byte-aligned columns that abut, each exactly ``blocks`` blocks
-            # long: the group is one slab of the plane, read in place.
+            # Byte-aligned columns spaced exactly ``blocks * per`` bytes apart:
+            # the group reads in place as one contiguous slab of the plane.
             block = padded[start[0] >> 3:][:columns.size * blocks * per]
         else:
             pairs = (padded[:-1].astype(np.uint16) << 8) | padded[1:]

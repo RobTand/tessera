@@ -834,7 +834,8 @@ def _decode_window(unit: "EncodedUnit", grid: PayloadGrid, code_dtype) -> torch.
 
 def _replay_window_codes(unit, table, code_dtype):
     # Gather from the table in the code dtype, not int64 then narrowed: the
-    # callers range-checked every entry below the grid size, which
+    # caller (``_decode_window``) or metadata reader (``_window_table`` on the
+    # framed path) range-checked every entry below the grid size, which
     # ``code_dtype`` holds.
     table = table.to(code_dtype)
     device = unit.body_bits.device
