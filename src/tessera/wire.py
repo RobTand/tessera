@@ -30,7 +30,6 @@ import torch
 from .errors import GrammarError, ScaleCodecError
 from .fp8 import E8M0_NAN_BYTE
 from .trellis import (
-    body_bits as _body_bits,
     body_bits_total as _body_bits_total,
     require_body_super_symbols,
 )
@@ -252,18 +251,43 @@ def _column_to_bits(column: np.ndarray, rate: int, span: int) -> np.ndarray:
     ).ravel()
 
 
-def _column_from_bits(bits: np.ndarray, rate: int, span: int, rows: int) -> np.ndarray:
-    if span == 1:
-        return _from_bits(bits, rate)
-    widths = field_widths(rate, span)
-    per = sum(widths)
-    stream = bits.reshape(rows // span, per)
-    out = np.zeros((rows // span, span), dtype=np.int64)
-    cursor = 0
-    for i, width in enumerate(widths):
-        out[:, i] = _from_bits(stream[:, cursor : cursor + width].ravel(), width)
-        cursor += width
-    return out.ravel()
+def _columns_from_packed(packed: np.ndarray, rates, span: int, out: np.ndarray) -> None:
+    """Every BODY column's fields into ``out`` (``cols x rows``), all columns
+    of one rate at once.
+
+    A column is ``rows / span`` super-symbols of ``field_widths`` bits from
+    its own cursor, and eight super-symbols fill ``per`` whole bytes.  Read
+    from the byte its cursor falls in, shifted by the cursor's bit, a column
+    is a ``(blocks, per)`` byte matrix in which each of a block's ``8 * span``
+    fields sits at one fixed bit offset: a vector shift per field position,
+    not a pass per column over one byte per bit.  The bytes past a column's
+    last field decode to rows that are cut off.  A zero-rate column stores
+    nothing, keeps its zeros and does not move the cursor.
+    """
+    rows = out.shape[1]
+    rate_row = np.array(rates, dtype=np.int64).reshape(-1)
+    size = np.where(rate_row == 0, 0, (span * rate_row + span - 1) * (rows // span))
+    first = np.cumsum(size) - size
+    blocks = -(-(rows // span) // 8)
+    groups = [(rate, field_widths(rate, span)) for rate in np.unique(rate_row[rate_row != 0]).tolist()]
+    padded = np.concatenate((packed, np.zeros(blocks * max((sum(w) for _, w in groups), default=0) + 1, np.uint8)))
+    pairs = (padded[:-1].astype(np.uint16) << 8) | padded[1:]
+    for rate, widths in groups:
+        columns = np.flatnonzero(rate_row == rate)
+        per, start = sum(widths), first[columns]
+        index = (start >> 3)[:, None] + np.arange(blocks * per)
+        block = (pairs[index] >> (8 - (start & 7))[:, None]).astype(np.uint8).reshape(-1, per)
+        fields = np.empty((block.shape[0], 8 * span), out.dtype)
+        bit = 0
+        for slot in range(8 * span):
+            width = widths[slot % span]
+            end = -(-(bit + width) // 8)
+            word = block[:, bit >> 3].astype(np.int64)
+            for byte in range((bit >> 3) + 1, end):
+                word = (word << 8) | block[:, byte]
+            fields[:, slot] = (word >> (8 * end - bit - width)) & ((1 << width) - 1)
+            bit += width
+        out[columns] = fields.reshape(columns.size, -1)[:, :rows]
 
 
 def pack_body(
@@ -488,20 +512,12 @@ def unpack_body(
                 raise
         else:
             return unpack_body_cuda(data, rates, rows, target, span)
-    raw = np.unpackbits(packed, bitorder="big")
-    bits = raw[:total]
-    out = np.zeros((rows, len(rates)), dtype=np.uint8 if widest <= 8 else np.int32)
-    cursor = 0
-    for column, rate in enumerate(rates):
-        if rate == 0:
-            # A zero-width column stores nothing and decodes to zero.  At R=3,
-            # c = 3 - R = 0, so a full-rate COMPLETION plane is *entirely*
-            # zero-width -- the commonest case, not an edge case.
-            continue
-        take = _body_bits(rate, rows, span)
-        out[:, column] = _column_from_bits(bits[cursor : cursor + take], rate, span, rows)
-        cursor += take
-    return torch.from_numpy(out).to(device or "cpu")
+    # A zero-rate column decodes to zero.  At R=3, c = 3 - R = 0, so a
+    # full-rate COMPLETION plane is *entirely* zero-width -- the commonest
+    # case, not an edge case.
+    out = np.zeros((len(rates), rows), dtype=np.uint8 if widest <= 8 else np.int32)
+    _columns_from_packed(packed, rates, span, out)
+    return torch.from_numpy(out.T.copy()).to(device or "cpu")
 
 
 def _level_columns(widths: np.ndarray, level: int) -> np.ndarray:
