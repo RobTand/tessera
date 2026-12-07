@@ -237,17 +237,18 @@ def test_roles_write_their_own_columns_of_one_output():
         assert torch.equal(got, torch.cat([a4.dense(w, codes, scales, input_global=.75) for w in e2m1_roles], 1)), m
     # 2048 rows store through the Split-K reducer at M = 1. 16384 rows hold one canonical part, so the
     # producer stores every row itself. Either way a role writes only its third of the wider output.
+    # An odd row stride breaks the 8-byte row alignment, so the reducer stores one value at a time.
     codes, scales = rdna_quant.e2m1_group16_ue4m3_static(x, .75)
     for n in (rows, 16384):
         b, w = bf16_role(torch, g, n, rate), a4_role(torch, g, n, rate)
-        for m in (1, max(BATCHES)):
+        for m, pad in ((1, 0), (1, 1), (max(BATCHES), 0), (max(BATCHES), 1)):
             for project, alone in ((lambda out: dense(x[:m], b, out=out), dense(x[:m], b)),
                                    (lambda out: a4.dense(w, codes[:m], scales[:m], input_global=.75, out=out),
                                     a4.dense(w, codes[:m], scales[:m], input_global=.75))):
-                wide = torch.full((m, 3 * n), float("nan"), dtype=torch.bfloat16, device="cuda")
+                wide = torch.full((m, 3 * n + pad), float("nan"), dtype=torch.bfloat16, device="cuda")
                 project(wide[:, n:2 * n])
-                assert torch.equal(wide[:, n:2 * n], alone), (n, m)
-                assert wide[:, :n].isnan().all() and wide[:, 2 * n:].isnan().all(), (n, m)
+                assert torch.equal(wide[:, n:2 * n], alone), (n, m, pad)
+                assert wide[:, :n].isnan().all() and wide[:, 2 * n:].isnan().all(), (n, m, pad)
 
 
 def test_one_role_returns_its_own_output_and_roles_share_one(monkeypatch):
