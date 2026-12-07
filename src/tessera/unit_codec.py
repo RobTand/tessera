@@ -783,8 +783,9 @@ def _reach_attrs(manifest: Manifest) -> "tuple[int, float | None, float | None]"
 
 def read_unit_artifact(blob: bytes, device="cpu") -> torch.Tensor:
     """Decode an artifact to weights from **bytes alone**: ``reconstruct_unit``
-    over ``parse_unit_artifact``."""
-    return _read_container_artifact(parse(blob), device)
+    over ``parse_unit_artifact``, without the device re-checks of words the
+    metadata reader already refused on the bytes (each one a device sync)."""
+    return _read_container_artifact(parse(blob), device, {})
 
 
 def _read_container_artifact(

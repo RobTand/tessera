@@ -157,20 +157,15 @@ def test_unpack_body_bounds_field_widths_calls_and_preserves_parity(monkeypatch)
         fw_calls = 0
         unpacked = wire.unpack_body(blob, rates, rows, device="cpu", span=span)
         assert torch.equal(unpacked, body)
-        # CPU path calls field_widths once per distinct rate in the header check,
-        # plus once per column inside _column_from_bits when unpacking on CPU;
-        # verify the header check itself didn't add O(cols) calls by checking
-        # total <= len(set(rates)) + len(rates).
-        assert fw_calls <= len(set(rates)) + len(rates)
+        # Once per distinct rate in the framing check and once per distinct
+        # rate in the CPU decode: never once per column.
+        assert fw_calls <= 2 * len(set(rates))
 
-    # With `_column_from_bits` stubbed out, only `unpack_body`'s framing
-    # validation calls `field_widths` (once per distinct rate, not per column).
     rates_wide = (7,) * 2048
     blob_wide = wire.pack_body(torch.zeros((8, 2048), dtype=torch.uint8), rates_wide, 2)
-    monkeypatch.setattr(wire, "_column_from_bits", lambda bits, r, s, n: torch.zeros(n, dtype=torch.uint8).numpy())
     fw_calls = 0
     wire.unpack_body(blob_wide, rates_wide, 8, device="cpu", span=2)
-    assert fw_calls == 1, f"expected 1 field_widths call for uniform 2048-col schedule, got {fw_calls}"
+    assert fw_calls == 2, f"expected 2 field_widths calls for uniform 2048-col schedule, got {fw_calls}"
 
 
 def test_unpack_body_fallback_preserves_width_device_and_sign_order():
