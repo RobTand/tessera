@@ -5,7 +5,7 @@
 //! unpacked plane is `rows x cols`, row-major.
 #![forbid(unsafe_code)]
 
-use rayon::prelude::*;
+use crate::pool;
 
 /// Rows each parallel unpacking task expands.
 const BAND: usize = 64;
@@ -95,48 +95,49 @@ pub fn unpack(
             return Err(Refusal::Overrun);
         }
     }
-    if cols == 0 {
+    if rows == 0 || cols == 0 {
         return Ok(());
     }
     // A band holds a whole number of super-symbols, so each starts at position 0.
     let band_rows = BAND.div_ceil(span) * span;
+    let band_len = band_rows.checked_mul(cols).ok_or(Refusal::Shape)?;
     let per: Vec<u64> = rates
         .iter()
         .map(|&rate| {
             (0..span).map(|p| u64::from(width(rate, p))).sum::<u64>() * u64::from(rate > 0)
         })
         .collect();
-    out.par_chunks_mut(band_rows * cols)
-        .enumerate()
-        .for_each(|(band, chunk)| {
-            let symbol = ((band * band_rows) / span) as u64;
-            let mut at: Vec<u64> = cursors
-                .iter()
-                .zip(&per)
-                .map(|(&c, &p)| c + p * symbol)
-                .collect();
-            for tile in (0..cols).step_by(TILE) {
-                let end = (tile + TILE).min(cols);
-                let (rates, at) = (
-                    rates.get(tile..end).unwrap_or_default(),
-                    at.get_mut(tile..end).unwrap_or_default(),
-                );
-                for (r, row) in chunk.chunks_mut(cols).enumerate() {
-                    let label = u32::from(r % span > 0);
-                    let lanes = row
-                        .get_mut(tile..end)
-                        .unwrap_or_default()
-                        .iter_mut()
-                        .zip(rates)
-                        .zip(at.iter_mut());
-                    for ((slot, &rate), at) in lanes {
-                        let w = (u32::from(rate) + label) * u32::from(rate > 0);
-                        *slot = if w == 0 { 0 } else { field(plane, *at, w) };
-                        *at += u64::from(w);
-                    }
+    pool::for_each_chunk(out, band_len, |band, chunk| {
+        // The band's first super-symbol; `per * symbol + cursor` is below the column's
+        // checked end above.
+        let symbol = ((band * band_rows) / span) as u64;
+        let mut at: Vec<u64> = cursors
+            .iter()
+            .zip(&per)
+            .map(|(&c, &p)| c + p * symbol)
+            .collect();
+        for tile in (0..cols).step_by(TILE) {
+            let end = (tile + TILE).min(cols);
+            let (rates, at) = (
+                rates.get(tile..end).unwrap_or_default(),
+                at.get_mut(tile..end).unwrap_or_default(),
+            );
+            for (r, row) in chunk.chunks_mut(cols).enumerate() {
+                let label = u32::from(r % span > 0);
+                let lanes = row
+                    .get_mut(tile..end)
+                    .unwrap_or_default()
+                    .iter_mut()
+                    .zip(rates)
+                    .zip(at.iter_mut());
+                for ((slot, &rate), at) in lanes {
+                    let w = (u32::from(rate) + label) * u32::from(rate > 0);
+                    *slot = if w == 0 { 0 } else { field(plane, *at, w) };
+                    *at += u64::from(w);
                 }
             }
-        });
+        }
+    });
     Ok(())
 }
 
@@ -187,29 +188,32 @@ pub fn pack<T: Element>(
     if rates.iter().any(|&rate| width(rate, span - 1) > 32) {
         return Err(Refusal::Width);
     }
-    // `wire._columns_from_packed`'s size: `(span * rate + span - 1) * (rows / span)`.
-    let column_bits = |rate: u8| -> u64 {
-        let per = (span as u64) * u64::from(rate) + span as u64 - 1;
-        per * (rows / span) as u64 * u64::from(rate > 0)
+    // `wire._columns_from_packed`'s size: `(span * rate + span - 1) * (rows / span)`,
+    // every product and sum checked.
+    let (span64, symbols) = (span as u64, (rows / span) as u64);
+    let column_bits = |rate: u8| -> Option<u64> {
+        let per = span64
+            .checked_mul(u64::from(rate))?
+            .checked_add(span64 - 1)?;
+        per.checked_mul(symbols)
+            .map(|bits| bits * u64::from(rate > 0))
     };
-    let starts: Vec<u64> = rates
-        .iter()
-        .scan(0u64, |cursor, &rate| {
-            let start = *cursor;
-            *cursor += column_bits(rate);
-            Some(start)
-        })
-        .collect();
-    let total = starts
-        .last()
-        .zip(rates.last())
-        .map_or(0, |(&s, &r)| s + column_bits(r));
+    let mut starts = Vec::with_capacity(cols);
+    let mut total = 0u64;
+    for &rate in rates {
+        starts.push(total);
+        total = column_bits(rate)
+            .and_then(|bits| total.checked_add(bits))
+            .ok_or(Refusal::Shape)?;
+    }
     if u64::try_from(plane.len()).ok() != Some(total.div_ceil(8)) {
         return Err(Refusal::Shape);
     }
-    let tasks: Vec<(usize, Vec<u8>)> = (0..cols.div_ceil(COLUMNS_PER_TASK))
-        .into_par_iter()
-        .map(|task| {
+    if rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let tasks: Vec<Result<(usize, Vec<u8>), Refusal>> =
+        pool::map(cols.div_ceil(COLUMNS_PER_TASK), |task| {
             let first = task * COLUMNS_PER_TASK;
             let last = (first + COLUMNS_PER_TASK).min(cols);
             let start = starts.get(first).copied().unwrap_or(0);
@@ -246,8 +250,8 @@ pub fn pack<T: Element>(
             usize::try_from(base >> 3)
                 .map(|byte| (byte, out))
                 .map_err(|_| Refusal::Shape)
-        })
-        .collect::<Result<_, Refusal>>()?;
+        });
+    let tasks = tasks.into_iter().collect::<Result<Vec<_>, Refusal>>()?;
     plane.fill(0);
     for (byte, chunk) in tasks {
         let dest = plane.get_mut(byte..).unwrap_or_default();

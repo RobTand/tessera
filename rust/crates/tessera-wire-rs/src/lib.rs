@@ -4,4 +4,5 @@
 pub mod body;
 pub mod engine;
 pub mod ffi;
+pub mod pool;
 pub mod window;

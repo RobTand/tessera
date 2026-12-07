@@ -6,7 +6,7 @@
 //! rows starts from a warm-up of at most that many rows, and the bands run in parallel.
 #![forbid(unsafe_code)]
 
-use rayon::prelude::*;
+use crate::pool;
 
 /// Rows each parallel task replays.
 const BAND: usize = 256;
@@ -47,50 +47,49 @@ pub fn window_codes<T: Copy + Send + Sync>(
     {
         return Err(Refusal::Shape);
     }
-    if cols == 0 {
+    if cols == 0 || bits.is_empty() {
         return Ok(());
     }
+    let band_len = BAND.checked_mul(cols).ok_or(Refusal::Shape)?;
     let mask = (1u32 << window_bits) - 1;
     let taps: Vec<usize> = rates
         .iter()
         .map(|&rate| window_bits.div_ceil(u32::from(rate)) as usize)
         .collect();
     let at = |r: usize, c: usize| bits.get(r * cols + c).copied().map_or(0, u32::from);
-    out.par_chunks_mut(BAND * cols)
-        .enumerate()
-        .for_each(|(band, chunk)| {
-            let first = band * BAND;
-            let mut state: Vec<u32> = (0..cols)
-                .map(|c| {
-                    let rate = rates.get(c).copied().map_or(0, u32::from);
-                    let reach = taps.get(c).copied().unwrap_or(0);
-                    // A bit from row `first - j` is still in the window at `first` only
-                    // when `j * R < L`, so `reach - 1` rows of warm-up rebuild the state
-                    // from zero. Before row `reach - 1` the start state is still live.
-                    let (from, mut s) = if first < reach {
-                        let init = start.and_then(|s| s.get(c)).copied().unwrap_or(0);
-                        (0, (init as u64 & u64::from(mask)) as u32)
-                    } else {
-                        (first + 1 - reach, 0)
-                    };
-                    for r in from..first {
-                        s = ((s << rate) | at(r, c)) & mask;
-                    }
-                    s
-                })
-                .collect();
-            for (r, row) in chunk.chunks_mut(cols).enumerate() {
-                let base = (first + r) * cols;
-                let lanes = row.iter_mut().zip(state.iter_mut()).zip(rates);
-                for (c, ((slot, s), &rate)) in lanes.enumerate() {
-                    let b = bits.get(base + c).copied().map_or(0, u32::from);
-                    *s = ((*s << rate) | b) & mask;
-                    if let Some(&code) = table.get(*s as usize) {
-                        *slot = code;
-                    }
+    pool::for_each_chunk(out, band_len, |band, chunk| {
+        let first = band * BAND;
+        let mut state: Vec<u32> = (0..cols)
+            .map(|c| {
+                let rate = rates.get(c).copied().map_or(0, u32::from);
+                let reach = taps.get(c).copied().unwrap_or(0);
+                // A bit from row `first - j` is still in the window at `first` only
+                // when `j * R < L`, so `reach - 1` rows of warm-up rebuild the state
+                // from zero. Before row `reach - 1` the start state is still live.
+                let (from, mut s) = if first < reach {
+                    let init = start.and_then(|s| s.get(c)).copied().unwrap_or(0);
+                    (0, (init as u64 & u64::from(mask)) as u32)
+                } else {
+                    (first + 1 - reach, 0)
+                };
+                for r in from..first {
+                    s = ((s << rate) | at(r, c)) & mask;
+                }
+                s
+            })
+            .collect();
+        for (r, row) in chunk.chunks_mut(cols).enumerate() {
+            let base = (first + r) * cols;
+            let lanes = row.iter_mut().zip(state.iter_mut()).zip(rates);
+            for (c, ((slot, s), &rate)) in lanes.enumerate() {
+                let b = bits.get(base + c).copied().map_or(0, u32::from);
+                *s = ((*s << rate) | b) & mask;
+                if let Some(&code) = table.get(*s as usize) {
+                    *slot = code;
                 }
             }
-        });
+        }
+    });
     Ok(())
 }
 

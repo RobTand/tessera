@@ -793,8 +793,11 @@ The engine serves four hooks:
 - `window_codes`: `decode._replay_window_codes`, the window replay and table gather of `read_unit_artifact` and
   `reconstruct_unit` on CPU. A rate outside `1..=L` declines to the reference.
 
-These run on Rayon, whose pool is the CPUs in the process's affinity mask unless `RAYON_NUM_THREADS` is set. Some
-images set `RAYON_NUM_THREADS=1` (`tl3/tessera` does), which serializes them. In the A/B of Flux job `f6xmAMeaK6X`
+These run on the crate's own Rayon pool (`pool.rs`), never Rayon's global one. Its size is `RAYON_NUM_THREADS` when
+that is a positive count, else the CPUs the process may run on (`available_parallelism`: the affinity mask and any
+cgroup quota), and never more than those CPUs. A forked child builds its own pool instead of waiting on its parent's
+workers, and when no pool can be built, or another thread holds it, the work runs on the calling thread. Some images
+set `RAYON_NUM_THREADS=1` (`tl3/tessera` does), which serializes the engines. In the A/B of Flux job `f6xmAMeaK6X`
 (`eae50a743`, library `76fce694`, 20 CPUs), on a 117 MB BODY plane `unpack_body` took 4.19 s in Python and 0.21 s
 native, `pack_body` 5.86 s and 0.28 s, and the window replay and gather 6.46 s and 0.050 s. `read_unit_artifact` on
 0.3-0.8 MB units took 1.35-2.86x less time; dequantization and SHA-256 stay in Python
