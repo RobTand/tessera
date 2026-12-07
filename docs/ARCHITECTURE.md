@@ -1144,7 +1144,8 @@ Graph capture uses the average expert count to keep the launch width fixed acros
 The projection and term count select the width from that table. The kernel skips empty WMMA subtiles.
 It dispatches once per contiguous rate run. Each half-wave reads one 16-byte seed vector at a common address.
 The lane's shift discards seed bits outside the window.
-At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire and activations.
+At R4, three 16-lane shifts build the histories for all eight columns. Within each R4 run, forward prefetches the next group's wire, seeds and activations.
+On `gfx1201`, R2, R5, R6 and R8 runs also prefetch. With the HIP 7.14 compiler, the extra live group raises the VGPRs of 65 of the 70 compute kernels (#2614).
 A four-subtile `gfx1151` tile prefetches the first subtile and loads the other live subtiles at WMMA.
 The one-subtile R4 kernel uses streaming wire loads on `gfx1201` and cached wire loads on `gfx1151`.
 

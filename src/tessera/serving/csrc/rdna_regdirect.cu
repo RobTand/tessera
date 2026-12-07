@@ -168,6 +168,7 @@ __device__ __forceinline__ Operand activation_operand(Activation bytes, const Ta
     return __builtin_bit_cast(Fp16Fragment, halves);
 }
 #define RDNA_WMMA wmma_f32_fp16
+constexpr unsigned pipelined_rates = 1u << 4;
 #else
 using TableEntry = uint8_t;
 using Activation = uint64_t;
@@ -175,6 +176,8 @@ using Operand = uint64_t;
 __device__ __forceinline__ Operand weight_operand(uint64_t bytes, int) { return bytes; }
 template<bool> __device__ __forceinline__ Operand activation_operand(Activation bytes, const TableEntry*) { return bytes; }
 #define RDNA_WMMA wmma_f32_fp8
+// R3 and R7 lost time when they also loaded the next group first (#2614).
+constexpr unsigned pipelined_rates = 1u << 2 | 1u << 4 | 1u << 5 | 1u << 6 | 1u << 8;
 #endif
 
 template<int R, bool Stream>
@@ -418,7 +421,7 @@ __device__ __forceinline__ void kernel_impl(Params p, unsigned items) {
                         }
                     }
                 };
-                if constexpr (R == 4 && !Dump) {
+                if constexpr (((pipelined_rates >> R) & 1) && !Dump) {
                     auto current = load(s);
                     for (int step = s + 1; step < stop; ++step) {
                         auto next = load(step);
