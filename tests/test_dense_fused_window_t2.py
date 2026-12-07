@@ -56,7 +56,7 @@ def test_dense_term_pairing_and_split_order(monkeypatch, library, q256):
     # Two logical tiles already occupy both SMs. A split adds only workspace traffic.
     assert rf.dense_k_split(33, 128, 256, 2, fixup=True, two_term=True) == 1
     require_cuda()
-    k = 256
+    k = 320                      # ten K chunks: S = 3 splits them 3/3/4, inside both launches' bounds
     gen = torch.Generator().manual_seed(274)
     rates = bresenham_rate_schedule(Fraction(q256, 256), k, cap=8)
     pairs = [_role("e4m3", rows=n, cols=k, init=torch.randint(16384, (k,), generator=gen),
@@ -68,7 +68,7 @@ def test_dense_term_pairing_and_split_order(monkeypatch, library, q256):
         x = torch.randn(m, k, generator=gen).bfloat16().cuda()
         q, scales = rf.quantize_e4m3_two_term_packed(x, library=library)
         out = x.new_empty((m, sum(r.rows for r in roles)))
-        for split, wide in ((1, "0"), (1, "1"), (2, "0")):
+        for split, wide in ((1, "0"), (1, "1"), (2, "0"), (3, "0")):
             monkeypatch.setenv(rf.ENV_WIDE, wide)
             monkeypatch.setattr(rf, "dense_k_split", lambda *args, **kw: split)
             executed = torch.zeros(2, dtype=torch.int64, device=x.device)
