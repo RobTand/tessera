@@ -470,6 +470,7 @@ def test_v74_requires_the_fused_activation_field(contract):
     doc["contract_version"] = 73
     from tessera.serving.ext import native_extensions_for_version
     doc["native_extensions"] = native_extensions_for_version(doc["contract_version"])
+    doc.pop("native_libraries")  # first published in v84
     validate_serving_contract(doc)
     doc["contract_version"] = 74
     with pytest.raises(ValueError, match=r"fused_module\.fields.*activation_contract"):
@@ -1998,6 +1999,7 @@ def test_routed_fp8_t2_inventory_and_launch(contract):
         historical = copy.deepcopy(contract)
         historical["contract_version"] = version
         historical["native_extensions"] = native_extensions_for_version(version)
+        historical.pop("native_libraries")  # first published in v84
         if version == 73:
             del historical["fused_module"]["fields"]["activation_contract"]
         validate_serving_contract(historical)
@@ -2035,6 +2037,7 @@ def test_rdna_regdirect_v79_inventory_and_launch(contract):
         historical = copy.deepcopy(contract)
         historical["contract_version"] = version
         historical["native_extensions"] = native_extensions_for_version(version)
+        historical.pop("native_libraries")  # first published in v84
         validate_serving_contract(historical)
 
 

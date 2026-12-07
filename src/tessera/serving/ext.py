@@ -49,6 +49,7 @@ from ..rdna_regdirect_launch import (
     RDNA_ROUTED_BF16_PAIR,
     RDNA_ROUTED_FP8_PAIR,
 )
+from .. import native_wire
 from ..regdirect_launch import REGDIRECT_T2_PAIR
 from ..fragment_rates import FRAGMENT_RATES, FRAGMENT_WINDOW
 from ..kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED
@@ -62,7 +63,7 @@ __all__ = [
     "clear_stale_baton",
     "jit_build_directory",
     "jit_build_lock",
-    "NATIVE_EXTENSIONS", "STOCK_ACTIVATION_OVERRIDES",
+    "NATIVE_EXTENSIONS", "NATIVE_LIBRARIES", "NATIVE_LIBRARY_FIELDS", "STOCK_ACTIVATION_OVERRIDES",
     "RDNA_QUANT_MODULE_PREFIX",
     "RDNA_REGDIRECT_E4M3_MODULE_PREFIX",
     "RDNA_REGDIRECT_BF16_MODULE_PREFIX",
@@ -522,6 +523,37 @@ NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V76 + [
          ["TESSERA_NVFP4"], {"decoder": RDNA_ROUTED_A4_PAIR[1], "requires": RDNA_REGDIRECT_E2M1_LANE_REQUIRES}),
     )
 ]
+
+
+#: The fields of one ``native_libraries`` entry (contract v84+).
+NATIVE_LIBRARY_FIELDS = ("name", "filename_glob", "match", "source", "loaded_by", "abi_version",
+                         "sha256", "when_unavailable")
+#: The pinned native libraries a serving process can map (contract v84+).  They are
+#: not JIT extensions: no lane and no route, one entry per loader, with the ABI it
+#: speaks and the SHA-256 each machine loads by default.  Every value is the
+#: loader's own constant, so the published library is the loaded one by
+#: construction.  A serve that cannot load it runs the Python reference, which is
+#: bit-identical (``tests/test_wire_rs_engines.py``) and slower.
+NATIVE_LIBRARIES = [
+    {
+        "name": native_wire.MEMFD_NAME,
+        # ``/proc/self/maps`` names the mapping ``/memfd:<name> (deleted)``.
+        "filename_glob": f"memfd:{native_wire.MEMFD_NAME}*",
+        "match": MATCH_BASENAME_FNMATCH,
+        "source": "rust/crates/tessera-wire-rs",
+        # The module path, spelled out like every other row: a vendored copy of the package
+        # (the standalone serving-parts tool) has another ``__name__`` and loads the same thing.
+        "loaded_by": "tessera.native_wire",
+        "abi_version": native_wire.ABI_VERSION,
+        "sha256": {machine: pin for machine, (_path, pin) in sorted(native_wire.PINNED.items())},
+        "when_unavailable": {"status": FALLBACK_SUBSTITUTED, "decoder": "python_reference"},
+    },
+]
+
+
+def native_libraries_for_version(version):
+    """The ``native_libraries`` block version ``version`` publishes; ``None`` before v84."""
+    return NATIVE_LIBRARIES if version >= 84 else None
 
 
 def native_extensions_for_version(version):

@@ -565,6 +565,7 @@ def test_non_sm121_cell_requires_arithmetic_identity_and_silicon_receipt(
     historical = copy.deepcopy(payload)
     historical["contract_version"] = 77
     historical["native_extensions"] = native_extensions_for_version(77)
+    historical.pop("native_libraries")  # first published in v84
     del historical["lane_eligibility"]["cells"][-1]["arithmetic_identity"]
     del historical["lane_eligibility"]["cells"][-1]["evidence"]["arithmetic"]["silicon_receipt"]
     contract_module.validate_serving_contract(historical)

@@ -188,6 +188,14 @@ pub fn pack<T: Element>(
     if rates.iter().any(|&rate| width(rate, span - 1) > 32) {
         return Err(Refusal::Width);
     }
+    if rows == 0 || cols == 0 {
+        // No field: the plane is empty, and no per-column offset is allocated.
+        return if plane.is_empty() {
+            Ok(())
+        } else {
+            Err(Refusal::Shape)
+        };
+    }
     // `wire._columns_from_packed`'s size: `(span * rate + span - 1) * (rows / span)`,
     // every product and sum checked.
     let (span64, symbols) = (span as u64, (rows / span) as u64);
@@ -208,9 +216,6 @@ pub fn pack<T: Element>(
     }
     if u64::try_from(plane.len()).ok() != Some(total.div_ceil(8)) {
         return Err(Refusal::Shape);
-    }
-    if rows == 0 || cols == 0 {
-        return Ok(());
     }
     let tasks: Vec<Result<(usize, Vec<u8>), Refusal>> =
         pool::map(cols.div_ceil(COLUMNS_PER_TASK), |task| {
@@ -383,6 +388,16 @@ mod tests {
         assert_eq!(pack(&[0u8; 2], &[4], 1, 2, &mut []), Err(Refusal::Shape));
         // Span 2 at rate 4: widths 4 and 5, nine bits, two bytes.
         assert_eq!(pack(&[0xFu8, 0x1F], &[4], 2, 2, &mut [0; 2]), Ok(()));
+    }
+
+    #[test]
+    fn zero_rows_need_an_empty_plane_and_no_offsets() {
+        assert_eq!(pack::<u8>(&[], &[4; 3], 1, 0, &mut []), Ok(()));
+        assert_eq!(
+            pack::<u8>(&[], &[4; 3], 1, 0, &mut [0]),
+            Err(Refusal::Shape)
+        );
+        assert_eq!(pack::<u8>(&[], &[], 1, 5, &mut []), Ok(()));
     }
 
     #[test]
