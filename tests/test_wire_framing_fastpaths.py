@@ -9,7 +9,7 @@ import torch
 
 import tessera.grammar as grammar
 import tessera.layout as layout
-import tessera.native_hooks as native_hooks
+import tessera.native_wire as native_wire
 import tessera.wire as wire
 from tessera.errors import GrammarError
 from tessera.manifest import Geometry
@@ -167,8 +167,8 @@ def test_unpack_body_bounds_field_widths_calls_and_preserves_parity(monkeypatch)
     fw_calls = 0
     wire.unpack_body(blob_wide, rates_wide, 8, device="cpu", span=2)
     # The framing check's call and the CPU decode's; a native engine that serves
-    # the decode (``tessera.native_hooks``) needs only the first.
-    want = 1 if native_hooks.engine("unpack_body") else 2
+    # the decode (``tessera.native_wire``) needs only the first.
+    want = 1 if native_wire.engine() is not None else 2
     assert fw_calls == want, f"expected {want} field_widths calls for uniform 2048-col schedule, got {fw_calls}"
 
 

@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
 
-from . import native_hooks
+from . import native_wire
 from .errors import ScaleCodecError
 from .exact import require_index
 from .fp8 import (
@@ -266,11 +266,10 @@ def classify_group(base: int, refinement: int, clip_exponent: int = 0) -> GroupC
 def _group_ordinals(clip_exponent: int) -> bytes:
     """Each of the 65,536 words' class ordinal, in ascending ``(base, refinement)`` order.
 
-    A registered engine answers first; this loop is the reference and the
-    differential oracle.
+    The native census answers first (``tessera.native_wire``); this loop is the
+    reference and the differential oracle.
     """
-    engine = native_hooks.engine("scale_census")  # read once: a concurrent register cannot split the test from the call
-    native = None if engine is None else engine(clip_exponent)
+    native = native_wire.scale_classes(clip_exponent)
     if native is not None:
         return native
     return bytes(

@@ -1,9 +1,9 @@
-"""``tessera._wire_rs``: fail-closed configuration, and parity with the Python reference.
+"""``tessera.native_wire``: fail-closed configuration, and parity with the Python reference.
 
-Every test here runs whether or not ``TESSERA_WIRE_RS_LIB`` is set.  The
-configuration tests need no library.  The parity tests opt in with
-``_wire_rs.enable()``, compare the engine the environment selects against the
-Python reference and count what the engine served: with no library that count
+Every test here runs whether or not an engine is loaded.  The configuration
+tests need no library and clear this machine's pin.  The parity tests compare
+the engine the environment (or this machine's pin) selects against the Python
+reference and count what the engine served: with no library that count
 is 0, and with one it equals every case in the engine's domain, so a library
 that quietly stopped serving would fail here rather than compare Python with
 Python.
@@ -14,40 +14,47 @@ import contextlib
 import ctypes
 import errno
 import fcntl
+import fnmatch
 import hashlib
 import os
+import platform
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
-from _wire_rs_fixtures import LIB, calls, enabled, served  # noqa: F401
-from tessera import _wire_rs, native_hooks, scale_codec
+from _wire_rs_fixtures import calls, enabled, served  # noqa: F401
+from tessera import native_wire, scale_codec
 
 _F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
 _PIN = "0" * 64
+#: A real build to load, when this host has one: the configured path, else this machine's pin.
+_REAL = ((os.environ["TESSERA_WIRE_RS_LIB"], os.environ.get("TESSERA_WIRE_RS_SHA256", ""))
+         if os.environ.get("TESSERA_WIRE_RS_LIB")
+         else next(((p, pin) for m, (p, pin) in native_wire.PINNED.items()
+                    if m == platform.machine() and os.path.exists(p)), None))
 
 
 def _kept_since(kept):
     """The memfds kept for the process by loads after ``_sealed_fds()`` had ``kept`` entries."""
-    return list(_wire_rs._sealed_fds()[kept:])
-#: Handles ``_wire_rs`` unloaded while the ``fresh`` fixture stood in for ``dlclose``.
+    return list(native_wire._sealed_fds()[kept:])
+#: Handles ``native_wire`` unloaded while the ``fresh`` fixture stood in for ``dlclose``.
 UNLOADED: "list[int]" = []
 
 
 @pytest.fixture
 def fresh(monkeypatch):
     """A process that has made no wire call yet, with no engine configured or registered."""
-    for name in native_hooks._ENGINES:
-        monkeypatch.setitem(native_hooks._ENGINES, name, None)
-    monkeypatch.setattr(_wire_rs, "_dlclose", UNLOADED.append, raising=False)
-    monkeypatch.setattr(_wire_rs, "_SEEN", None)
-    monkeypatch.setattr(_wire_rs, "_LOADED", {})
-    for name in _wire_rs._ENV:
+    monkeypatch.setattr(native_wire, "PINNED", {})
+    monkeypatch.setattr(native_wire, "_dlclose", UNLOADED.append, raising=False)
+    monkeypatch.setattr(native_wire, "_SEEN", None)
+    monkeypatch.setattr(native_wire, "_LOADED", {})
+    for name in native_wire._ENV:
         monkeypatch.delenv(name, raising=False)
 
     def configure(mode=None, lib=None, pin=None):
-        for name, value in zip(_wire_rs._ENV, (mode, lib, pin)):
+        for name, value in zip(native_wire._ENV, (mode, lib, pin)):
             if value is None:
                 monkeypatch.delenv(name, raising=False)
             else:
@@ -60,9 +67,9 @@ def fresh(monkeypatch):
 
 #: Inputs the engine would never serve: the configuration must still be read first.
 _INELIGIBLE = (
-    lambda: _wire_rs.scale_classes(0.5),
-    lambda: _wire_rs.scale_classes(True),
-    _wire_rs.enable,
+    lambda: native_wire.scale_classes(0.5),
+    lambda: native_wire.scale_classes(True),
+    native_wire.engine,
 )
 
 
@@ -91,23 +98,23 @@ _INELIGIBLE = (
 )
 def test_bad_configuration_raises_before_eligibility(fresh, call, mode, lib, pin, message):
     fresh(mode, lib, pin)
-    with pytest.raises(_wire_rs.WireEngineError, match=message):
+    with pytest.raises(native_wire.WireEngineError, match=message):
         call()
 
 
 def test_unset_and_python_mode_serve_nothing(fresh):
-    assert _wire_rs.engine() is None
-    assert _wire_rs.scale_classes(0) is None
+    assert native_wire.engine() is None
+    assert native_wire.scale_classes(0) is None
     fresh("python", "/nonexistent/lib.so", _PIN)
-    _wire_rs._SEEN = None
-    assert _wire_rs.engine() is None
+    native_wire._SEEN = None
+    assert native_wire.engine() is None
 
 
 def test_configuration_change_between_calls_fails_closed(fresh):
-    assert _wire_rs.engine() is None
+    assert native_wire.engine() is None
     fresh("python")
-    with pytest.raises(_wire_rs.WireEngineError, match="changed after the first wire call"):
-        _wire_rs.scale_classes(0)
+    with pytest.raises(native_wire.WireEngineError, match="changed after the first wire call"):
+        native_wire.scale_classes(0)
 
 
 def _pin_of(path):
@@ -132,16 +139,16 @@ def test_symlink_fifo_directory_and_wrong_pin_are_refused(fresh, tmp_path):
         (str(real), _pin_of(real), "verified bytes do not load"),
     ]
     for path, pin, message in cases:
-        with pytest.raises(_wire_rs.WireEngineError, match=message):
-            _wire_rs.load(path, pin)
+        with pytest.raises(native_wire.WireEngineError, match=message):
+            native_wire.load(path, pin)
 
 
-#: Lines that open a ``with`` block in ``_wire_rs``.  CPython 3.12 runs a block's exit
+#: Lines that open a ``with`` block in ``native_wire``.  CPython 3.12 runs a block's exit
 #: (the ``__exit__`` call) under the ``with`` line, outside the block's own exception
 #: range, so an interrupt raised there lands in the cleanup itself, which no Python
 #: construct can defend.  The sweep covers every other line.
 _WITH_LINES = frozenset(
-    number for number, text in enumerate(open(_wire_rs.__file__, encoding="utf-8").read().splitlines(), 1)
+    number for number, text in enumerate(open(native_wire.__file__, encoding="utf-8").read().splitlines(), 1)
     if text.lstrip().startswith("with ")
 )
 
@@ -161,16 +168,16 @@ class _Descriptors:
 
     ``os.open`` and ``_memfd_create`` are wrapped to log each descriptor they return, and
     ``os.close`` to log each one it really closes, so the log is exact at any number.
-    ``where`` is ``None`` (never), ``("line", k)`` -- at the k-th line any ``_wire_rs``
+    ``where`` is ``None`` (never), ``("line", k)`` -- at the k-th line any ``native_wire``
     frame runs outside a ``with`` line --, or ``("after-close", k)`` -- after the k-th
     close syscall.
     """
 
-    def __init__(self, patch, where=None, traced=(_wire_rs,)):
+    def __init__(self, patch, where=None, traced=(native_wire,)):
         self.events, self.memfds, self.fired, self.at = [], [], False, None
         self.handles, self.unloaded = {}, set()  # memfd -> handle (None: mapped, handle lost)
         kind, index = where or (None, 0)
-        real_open, real_close, real_memfd = os.open, os.close, _wire_rs._memfd_create
+        real_open, real_close, real_memfd = os.open, os.close, native_wire._memfd_create
         counts = {"line": 0, "after-close": 0}
 
         def due(event, at):
@@ -194,13 +201,13 @@ class _Descriptors:
             due("after-close", ("close", fd))
 
         def line(frame, event, arg):
-            if event == "line" and not (frame.f_globals is vars(_wire_rs) and frame.f_lineno in _WITH_LINES):
+            if event == "line" and not (frame.f_globals is vars(native_wire) and frame.f_lineno in _WITH_LINES):
                 due("line", (frame.f_code.co_name, frame.f_lineno))
             return line
 
         scopes = [vars(module) for module in traced]
 
-        inner_dlopen, inner_dlclose = _wire_rs.ctypes.CDLL, _wire_rs._dlclose
+        inner_dlopen, inner_dlclose = native_wire.ctypes.CDLL, native_wire._dlclose
 
         def dlopen(path, *args, **kwargs):
             fd = int(path.removeprefix("/proc/self/fd/"))
@@ -217,11 +224,11 @@ class _Descriptors:
             inner_dlclose(handle)
             self.unloaded.add(handle)
 
-        patch.setattr(_wire_rs.ctypes, "CDLL", dlopen)
-        patch.setattr(_wire_rs, "_dlclose", dlclose)
-        patch.setattr(_wire_rs.os, "open", lambda *args, **kwargs: opened(real_open(*args, **kwargs)))
-        patch.setattr(_wire_rs, "_memfd_create", memfd)
-        patch.setattr(_wire_rs.os, "close", closing)
+        patch.setattr(native_wire.ctypes, "CDLL", dlopen)
+        patch.setattr(native_wire, "_dlclose", dlclose)
+        patch.setattr(native_wire.os, "open", lambda *args, **kwargs: opened(real_open(*args, **kwargs)))
+        patch.setattr(native_wire, "_memfd_create", memfd)
+        patch.setattr(native_wire.os, "close", closing)
         self.tracer = (lambda frame, event, arg: line if any(frame.f_globals is scope for scope in scopes)
                        else None) if kind == "line" else None
 
@@ -229,7 +236,7 @@ class _Descriptors:
         previous = sys.gettrace()
         sys.settrace(self.tracer)
         try:
-            return _wire_rs.load(path, pin)
+            return native_wire.load(path, pin)
         finally:
             sys.settrace(previous)
 
@@ -289,14 +296,14 @@ def libm(tmp_path):
     return str(path), _pin_of(path)
 
 
-def _sweep(monkeypatch, path, pin, kind, traced=(_wire_rs,), strict=True):
+def _sweep(monkeypatch, path, pin, kind, traced=(native_wire,), strict=True):
     """Inject one interrupt at every point of ``kind`` until a load runs to its own end.
 
     Returns the number of points and every broken ownership rule, by injection point.
     """
     points, faults = 0, []
     for index in range(1, 4096):
-        kept = len(_wire_rs._sealed_fds())
+        kept = len(native_wire._sealed_fds())
         with monkeypatch.context() as patch:
             descriptors = _Descriptors(patch, (kind, index), traced)
             try:
@@ -304,7 +311,7 @@ def _sweep(monkeypatch, path, pin, kind, traced=(_wire_rs,), strict=True):
             except KeyboardInterrupt:
                 assert descriptors.fired
                 points += 1
-            except _wire_rs.WireEngineError:
+            except native_wire.WireEngineError:
                 assert not descriptors.fired
         faults += [(descriptors.at, fault) for fault in descriptors.faults(kept, strict)]
         if not descriptors.fired:
@@ -314,10 +321,10 @@ def _sweep(monkeypatch, path, pin, kind, traced=(_wire_rs,), strict=True):
 
 @pytest.mark.parametrize("kind", ["line", "after-close"])
 def test_an_interrupt_anywhere_leaks_and_double_closes_nothing(fresh, tmp_path, monkeypatch, kind):
-    """A load that succeeds: every line ``_wire_rs`` runs, or after every close."""
+    """A load that succeeds: every line ``native_wire`` runs, or after every close."""
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
-    monkeypatch.setattr(_wire_rs.ctypes, "CDLL",
+    monkeypatch.setattr(native_wire.ctypes, "CDLL",
                         lambda path: _library())
     points, faults = _sweep(monkeypatch, str(lib), _pin_of(lib), kind)
     assert faults == []
@@ -331,9 +338,9 @@ def test_an_interrupt_inside_exitstack_never_leaves_a_loaded_library_unkept(fres
     """A load that succeeds, with ``contextlib``'s own lines traced, ``ExitStack.__exit__`` included."""
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
-    monkeypatch.setattr(_wire_rs.ctypes, "CDLL",
+    monkeypatch.setattr(native_wire.ctypes, "CDLL",
                         lambda path: _library())
-    points, faults = _sweep(monkeypatch, str(lib), _pin_of(lib), "line", traced=(_wire_rs, contextlib),
+    points, faults = _sweep(monkeypatch, str(lib), _pin_of(lib), "line", traced=(native_wire, contextlib),
                             strict=False)
     assert faults == []
     assert points > 0
@@ -341,7 +348,7 @@ def test_an_interrupt_inside_exitstack_never_leaves_a_loaded_library_unkept(fres
 
 def test_an_interrupt_anywhere_in_a_real_failed_load_never_closes_a_mapped_memfd(fresh, libm, monkeypatch):
     """A real dlopen and dlclose of a library that fails validation, interrupted at every line."""
-    monkeypatch.setattr(_wire_rs, "_dlclose", _ctypes.dlclose)
+    monkeypatch.setattr(native_wire, "_dlclose", _ctypes.dlclose)
     points, faults = _sweep(monkeypatch, *libm, "line")
     assert faults == []
     assert points > 0
@@ -353,15 +360,15 @@ def test_an_interrupt_inside_exitstack_never_leaves_a_mapped_memfd_unkept(fresh,
     An interrupt inside a cleanup can leave a directory descriptor open, which no Python
     construct prevents; it must never close, or fail to keep, a memfd a library is mapped from.
     """
-    monkeypatch.setattr(_wire_rs, "_dlclose", _ctypes.dlclose)
-    points, faults = _sweep(monkeypatch, *libm, "line", traced=(_wire_rs, contextlib), strict=False)
+    monkeypatch.setattr(native_wire, "_dlclose", _ctypes.dlclose)
+    points, faults = _sweep(monkeypatch, *libm, "line", traced=(native_wire, contextlib), strict=False)
     assert faults == []
     assert points > 0
 
 
 def _load_once(monkeypatch, path, pin, raises, match=None):
     """One logged load that must raise ``raises``; its log, and the kept memfds length before it."""
-    kept = len(_wire_rs._sealed_fds())
+    kept = len(native_wire._sealed_fds())
     with monkeypatch.context() as patch:
         descriptors = _Descriptors(patch)
         with pytest.raises(raises, match=match):
@@ -371,23 +378,23 @@ def _load_once(monkeypatch, path, pin, raises, match=None):
 
 
 def test_a_real_library_that_fails_validation_is_unloaded_then_its_memfd_closed(fresh, libm, monkeypatch):
-    monkeypatch.setattr(_wire_rs, "_dlclose", _ctypes.dlclose)
-    descriptors, kept = _load_once(monkeypatch, *libm, _wire_rs.WireEngineError, "lacks a tessera-wire-rs symbol")
+    monkeypatch.setattr(native_wire, "_dlclose", _ctypes.dlclose)
+    descriptors, kept = _load_once(monkeypatch, *libm, native_wire.WireEngineError, "lacks a tessera-wire-rs symbol")
     [memfd] = descriptors.memfds
     assert not _mapped(memfd)
     assert _kept_since(kept) == []
     with pytest.raises(OSError) as closed:
         os.fstat(memfd)
     assert closed.value.errno == errno.EBADF
-    if LIB:  # the next memfd may reuse the number; the load must map its own bytes, not a stale library
-        lib = _wire_rs.load(LIB, _pin_of(LIB))
-        assert lib.twr_abi_version() == _wire_rs.ABI_VERSION
+    if _REAL is not None:  # the next memfd may reuse the number; the load must map its own bytes
+        lib = native_wire.load(*_REAL)
+        assert lib.twr_abi_version() == native_wire.ABI_VERSION
 
 
 def test_bytes_dlopen_refuses_close_their_memfd_and_keep_nothing(fresh, tmp_path, monkeypatch):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"\x7fELF not really a library")
-    descriptors, kept = _load_once(monkeypatch, str(lib), _pin_of(lib), _wire_rs.WireEngineError,
+    descriptors, kept = _load_once(monkeypatch, str(lib), _pin_of(lib), native_wire.WireEngineError,
                                    "verified bytes do not load")
     [memfd] = descriptors.memfds
     assert _kept_since(kept) == []
@@ -405,13 +412,13 @@ def test_an_interrupt_inside_dlopen_keeps_the_mapped_memfd(fresh, libm, monkeypa
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:
-        patch.setattr(_wire_rs.ctypes, "CDLL", interrupted)
+        patch.setattr(native_wire.ctypes, "CDLL", interrupted)
         descriptors, kept = _load_once(patch, *libm, KeyboardInterrupt)
     [memfd] = descriptors.memfds
     assert _mapped(memfd)
     assert _kept_since(kept) == [memfd]
-    monkeypatch.setattr(_wire_rs, "_dlclose", _ctypes.dlclose)
-    again, _ = _load_once(monkeypatch, *libm, _wire_rs.WireEngineError, "lacks a tessera-wire-rs symbol")
+    monkeypatch.setattr(native_wire, "_dlclose", _ctypes.dlclose)
+    again, _ = _load_once(monkeypatch, *libm, native_wire.WireEngineError, "lacks a tessera-wire-rs symbol")
     assert again.memfds != [memfd]
     assert _mapped(memfd)
 
@@ -425,7 +432,7 @@ def test_an_interrupted_unload_keeps_the_memfd(fresh, libm, monkeypatch, unloade
             _ctypes.dlclose(handle)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(_wire_rs, "_dlclose", interrupted)
+    monkeypatch.setattr(native_wire, "_dlclose", interrupted)
     descriptors, kept = _load_once(monkeypatch, *libm, KeyboardInterrupt)
     [memfd] = descriptors.memfds
     assert _kept_since(kept) == [memfd]
@@ -444,16 +451,16 @@ def test_a_read_fault_is_a_wire_engine_error_and_closes_the_file(fresh, tmp_path
 
     with monkeypatch.context() as patch:
         descriptors = _Descriptors(patch)
-        patch.setattr(_wire_rs.os, call, fault)
-        with pytest.raises(_wire_rs.WireEngineError, match="cannot read: .*injected fault"):
-            _wire_rs.load(str(lib), pin)
-    assert descriptors.events and descriptors.faults(len(_wire_rs._sealed_fds())) == []
+        patch.setattr(native_wire.os, call, fault)
+        with pytest.raises(native_wire.WireEngineError, match="cannot read: .*injected fault"):
+            native_wire.load(str(lib), pin)
+    assert descriptors.events and descriptors.faults(len(native_wire._sealed_fds())) == []
 
 
 def test_an_embedded_nul_is_refused_by_name(tmp_path):
     """Every parent exists, so only the NUL in the leaf can refuse this path."""
-    with pytest.raises(_wire_rs.WireEngineError, match="not a normalized absolute path"):
-        _wire_rs.load(f"{tmp_path}/lib\x00.so", _PIN)
+    with pytest.raises(native_wire.WireEngineError, match="not a normalized absolute path"):
+        native_wire.load(f"{tmp_path}/lib\x00.so", _PIN)
 
 
 def _stub(**symbols):
@@ -466,7 +473,7 @@ def _stub(**symbols):
 def _library(**symbols):
     """A stub with every symbol the bridge binds (``_SIGNATURES``), each returning OK,
     at the bridge's ABI; ``symbols`` overrides or, with ``None``, removes one."""
-    every = {"twr_abi_version": _wire_rs.ABI_VERSION, **dict.fromkeys(_wire_rs._SIGNATURES, 0), **symbols}
+    every = {"twr_abi_version": native_wire.ABI_VERSION, **dict.fromkeys(native_wire._SIGNATURES, 0), **symbols}
     return _stub(**{name: value for name, value in every.items() if value is not None})
 
 
@@ -481,22 +488,22 @@ def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkey
         seen.append((fcntl.fcntl(fd, _F_GET_SEALS), os.pread(fd, 64, 0)))
         return _library()
 
-    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
-    _wire_rs.load(str(lib), _pin_of(lib))
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", cdll)
+    native_wire.load(str(lib), _pin_of(lib))
     assert seen == [(0x1 | 0x2 | 0x4 | 0x8, b"pinned bytes")]  # SEAL, SHRINK, GROW, WRITE
-    assert os.fstat(_wire_rs._sealed_fds()[-1]).st_size == len(b"pinned bytes")
+    assert os.fstat(native_wire._sealed_fds()[-1]).st_size == len(b"pinned bytes")
 
 
 @pytest.mark.parametrize(
     "symbols, message",
-    [(dict(twr_abi_version=1), f"speaks ABI 1, not {_wire_rs.ABI_VERSION}")]
-    + [({name: None}, "lacks a tessera-wire-rs symbol") for name in ("twr_abi_version", *_wire_rs._SIGNATURES)],
+    [(dict(twr_abi_version=1), f"speaks ABI 1, not {native_wire.ABI_VERSION}")]
+    + [({name: None}, "lacks a tessera-wire-rs symbol") for name in ("twr_abi_version", *native_wire._SIGNATURES)],
 )
 def test_a_library_that_fails_validation_is_unloaded_and_its_memfd_closed(fresh, tmp_path, monkeypatch,
                                                                          symbols, message):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
-    events, kept = [], _wire_rs._sealed_fds()
+    events, kept = [], native_wire._sealed_fds()
     stub = _library(**symbols)
 
     def cdll(path):
@@ -509,15 +516,15 @@ def test_a_library_that_fails_validation_is_unloaded_and_its_memfd_closed(fresh,
         events.append(("close", fd))
         real_close(fd)
 
-    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
-    monkeypatch.setattr(_wire_rs, "_dlclose", lambda handle: events.append(("dlclose", handle)), raising=False)
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", cdll)
+    monkeypatch.setattr(native_wire, "_dlclose", lambda handle: events.append(("dlclose", handle)), raising=False)
     with monkeypatch.context() as patch:
-        patch.setattr(_wire_rs.os, "close", closing)
-        with pytest.raises(_wire_rs.WireEngineError, match=message):
-            _wire_rs.load(str(lib), _pin_of(lib))
+        patch.setattr(native_wire.os, "close", closing)
+        with pytest.raises(native_wire.WireEngineError, match=message):
+            native_wire.load(str(lib), _pin_of(lib))
     memfd = next(fd for event, fd in events if event == "dlopen")
     assert events[-2:] == [("dlclose", stub._handle), ("close", memfd)]
-    assert _wire_rs._sealed_fds() == kept
+    assert native_wire._sealed_fds() == kept
     with pytest.raises(OSError) as closed:
         os.fstat(memfd)
     assert closed.value.errno == errno.EBADF
@@ -532,13 +539,13 @@ def test_wrong_abi_and_missing_symbols_are_refused(fresh, tmp_path, monkeypatch)
         _library(twr_abi_version=None),
         _library(),
     ])
-    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: next(stubs))
-    with pytest.raises(_wire_rs.WireEngineError, match=f"speaks ABI 1, not {_wire_rs.ABI_VERSION}"):
-        _wire_rs.load(str(lib), _pin_of(lib))
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: next(stubs))
+    with pytest.raises(native_wire.WireEngineError, match=f"speaks ABI 1, not {native_wire.ABI_VERSION}"):
+        native_wire.load(str(lib), _pin_of(lib))
     for _ in range(2):
-        with pytest.raises(_wire_rs.WireEngineError, match="lacks a tessera-wire-rs symbol"):
-            _wire_rs.load(str(lib), _pin_of(lib))
-    assert _wire_rs.load(str(lib), _pin_of(lib)).twr_scale_classes() == 0
+        with pytest.raises(native_wire.WireEngineError, match="lacks a tessera-wire-rs symbol"):
+            native_wire.load(str(lib), _pin_of(lib))
+    assert native_wire.load(str(lib), _pin_of(lib)).twr_scale_classes() == 0
 
 
 @pytest.mark.parametrize("status", [1, 2, 3, -1, 99])
@@ -546,10 +553,10 @@ def test_an_engine_defect_status_raises(fresh, tmp_path, monkeypatch, status):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     stub = _library(twr_scale_classes=status)
-    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: stub)
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: stub)
     fresh("rust", str(lib), _pin_of(lib))
-    assert _wire_rs.enable() is True
-    with pytest.raises(_wire_rs.WireEngineError, match=f"returned status {status}: an engine defect"):
+    assert native_wire.engine() is stub
+    with pytest.raises(native_wire.WireEngineError, match=f"returned status {status}: an engine defect"):
         scale_codec.legal_set_digest(0)
 
 
@@ -557,10 +564,10 @@ def test_a_declined_census_runs_the_reference(fresh, tmp_path, monkeypatch):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     stub = _library(twr_scale_classes=4)
-    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: stub)
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: stub)
     fresh("rust", str(lib), _pin_of(lib))
-    assert _wire_rs.enable() is True
-    assert _wire_rs.scale_classes(0) is None
+    assert native_wire.engine() is stub
+    assert native_wire.scale_classes(0) is None
 
 
 def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
@@ -569,33 +576,71 @@ def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
     held = []
 
     def cdll(path):
-        held.append(_wire_rs._LOCK.locked())
+        held.append(native_wire._LOCK.locked())
         return _library()
 
-    monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", cdll)
     fresh("rust", str(lib), _pin_of(lib))
-    assert _wire_rs.engine() is _wire_rs.engine()
+    assert native_wire.engine() is native_wire.engine()
     assert held == [True]
 
 
-@pytest.mark.parametrize("engine", [False, 0, "scale_classes", b""])
-def test_only_a_callable_or_none_registers(fresh, engine):
-    with pytest.raises(TypeError, match="a native engine is a callable or None"):
-        native_hooks.register("scale_census", engine)
-    assert native_hooks.engine("scale_census") is None
+@pytest.mark.parametrize("mode", [None, "auto", "rust"])
+def test_with_no_path_the_pinned_library_of_this_machine_loads(fresh, tmp_path, monkeypatch, mode):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    stub = _library()
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: stub)
+    monkeypatch.setattr(native_wire, "PINNED", {platform.machine(): (str(lib), _pin_of(lib))})
+    fresh(mode)
+    assert native_wire.engine() is stub
 
 
-def test_an_unknown_hook_is_refused_by_name(fresh):
-    with pytest.raises(KeyError, match="no native hook is named 'scale_censsu'"):
-        native_hooks.register("scale_censsu", lambda clip: None)
+def test_a_pinned_library_that_is_absent_is_python_or_a_raise(fresh, tmp_path, monkeypatch):
+    monkeypatch.setattr(native_wire, "PINNED", {platform.machine(): (str(tmp_path / "absent.so"), "0" * 64)})
+    fresh()
+    assert native_wire.engine() is None
+    native_wire._SEEN = None
+    fresh("rust")
+    with pytest.raises(native_wire.WireEngineError, match="no pinned library is present"):
+        native_wire.engine()
 
 
-def test_nothing_reaches_the_engine_until_enable(fresh, monkeypatch):
-    """``scale_codec`` holds a hook, not an import: a configured library is inert until registered."""
-    monkeypatch.setattr(_wire_rs, "scale_classes", lambda clip: pytest.fail("engine reached without enable()"))
-    assert native_hooks.engine("scale_census") is None
-    assert "_wire_rs" not in scale_codec.__dict__
-    assert scale_codec._group_ordinals(True)[127 * 256] == 1
+def test_python_mode_never_loads_the_pinned_library(fresh, tmp_path, monkeypatch):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: pytest.fail("python mode loaded a library"))
+    monkeypatch.setattr(native_wire, "PINNED", {platform.machine(): (str(lib), _pin_of(lib))})
+    fresh("python")
+    assert native_wire.engine() is None
+
+
+def test_a_pinned_library_with_the_wrong_bytes_is_refused(fresh, tmp_path, monkeypatch):
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"other bytes")
+    monkeypatch.setattr(native_wire, "PINNED", {platform.machine(): (str(lib), "0" * 64)})
+    fresh()
+    with pytest.raises(native_wire.WireEngineError, match="not the pinned"):
+        native_wire.engine()
+
+
+def test_the_published_glob_matches_the_mapping_a_load_makes(fresh, libm, monkeypatch):
+    """The contract's ``native_libraries`` glob is ``memfd:<MEMFD_NAME>*``, matched against
+    ``/proc/self/maps``; a real memfd load must produce a mapping it matches, while the
+    library is still mapped (``tests/test_serving_native_extensions.py`` holds the glob)."""
+    real_cdll, seen = native_wire.ctypes.CDLL, []
+
+    def cdll(path):
+        lib = real_cdll(path)
+        maps = Path("/proc/self/maps").read_text().splitlines()
+        seen.extend(line.split(None, 5)[-1] for line in maps if len(line.split(None, 5)) == 6)
+        return lib
+
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", cdll)
+    with pytest.raises(native_wire.WireEngineError, match="lacks a tessera-wire-rs symbol"):
+        native_wire.load(*libm)
+    glob = f"memfd:{native_wire.MEMFD_NAME}*"
+    assert any(fnmatch.fnmatch(p.rsplit("/", 1)[-1], glob) for p in seen), seen[-5:]
 
 
 # -- parity: the engine the environment selects against the reference --------
@@ -612,7 +657,7 @@ def _reference_ordinals(clip):
 @pytest.mark.parametrize("clip", [-300, -9, 0, 1, 300])
 def test_scale_census_matches_the_reference(enabled, served, clip):
     reference = _reference_ordinals(clip)
-    assert _wire_rs.scale_classes(clip) == (reference if LIB else None)
+    assert native_wire.scale_classes(clip) == (reference if enabled else None)
     assert scale_codec.legal_set_digest(clip) == hashlib.sha256(reference).hexdigest()
     census = {}
     for ordinal in reference:
@@ -625,7 +670,7 @@ def test_scale_census_matches_the_reference(enabled, served, clip):
 
 def test_scale_census_out_of_domain_falls_back_to_the_reference(enabled, served):
     for clip in (1 << 31, -(1 << 31) - 1, True, 0.5, 10**4300, float("nan"), float("inf"), -0.0):
-        assert _wire_rs.scale_classes(clip) is None
+        assert native_wire.scale_classes(clip) is None
     for clip in (0.5, float("nan"), float("-inf"), -0.0):
         with pytest.raises(TypeError, match="clip exponent must be an exact integer"):
             scale_codec.classification_census(clip)

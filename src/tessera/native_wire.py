@@ -1,18 +1,26 @@
-"""The Rust engine of ``rust/crates/tessera-wire-rs``, opt-in by :func:`enable`.
+"""The Rust engine of ``rust/crates/tessera-wire-rs``, loaded by default.
 
-Nothing loads it by import.  A caller that wants it calls :func:`enable`, which
-reads the configuration, loads and verifies the library, and registers the
-engines with :mod:`tessera.native_hooks`.  The registration is a hook, not an
-import, because ``tessera.serving`` reaches the modules that read the hooks,
-and nothing it reaches may load a library its runtime contract does not
-declare (``tests/test_serving_native_extensions.py``).
+Every op it serves calls it directly: ``scale_codec``'s S6b census, and ``wire``'s
+and ``decode``'s BODY unpack and pack and window replay through the bridges at the
+end of this module.  The first call reads the configuration, loads
+and verifies the library, and keeps it for the process.  ``tessera.serving``
+reaches those ops, so the library is declared in the runtime contract
+(``native_libraries``), and a serve's fingerprint can tell a Rust serve from a
+Python one.
 
 Three variables configure it, and they are read on every call:
 
 * ``TESSERA_WIRE_ENGINE`` -- ``auto`` (the default when unset), ``python`` or
   ``rust``.  ``rust`` requires a library; ``python`` never loads one.
-* ``TESSERA_WIRE_RS_LIB`` -- the absolute path of the cdylib.
+* ``TESSERA_WIRE_RS_LIB`` -- the absolute path of another build of the cdylib.
 * ``TESSERA_WIRE_RS_SHA256`` -- the lowercase hex SHA-256 of that file.
+
+With neither path nor pin set, the library is this machine's entry in
+:data:`PINNED`: a read-only build of this package's crate and its SHA-256,
+recorded here with the digest of the crate source it was built from
+(:data:`SOURCE_SHA256`, which ``tests/test_wire_rs_pins.py`` recomputes, so a
+crate edit without a rebuild and a new pin fails).  When that file is absent,
+``auto`` runs Python and ``rust`` raises.
 
 The configuration is checked before any input is looked at, and any fault in
 it raises :class:`WireEngineError`: an unknown mode, a library without a pin, a
@@ -22,18 +30,16 @@ mismatch, a file ``dlopen`` refuses, a wrong ABI, a missing symbol, or a
 configuration that differs from the one the first call saw.  The path is
 walked one component at a time with ``O_NOFOLLOW``; the file is read once
 through that descriptor and hashed, and ``dlopen`` maps a copy of the verified
-bytes from a ``memfd`` sealed against every write, grow, shrink and further
-seal, so nothing can change the bytes between the check and the load.  The
-first load is serialized by a lock.
+bytes from a ``memfd`` named :data:`MEMFD_NAME` and sealed against every write,
+grow, shrink and further seal, so nothing can change the bytes between the
+check and the load.  The first load is serialized by a lock.
 
-With no library configured every function returns ``None`` and the caller runs
-its Python reference, which is also the differential oracle
-(``tests/test_wire_rs_parity.py``).  With one, a function still returns
-``None`` for an input outside the domain the engine reproduces exactly; the
-reference then runs and raises with its own message.  Any engine status but
-OK -- a bad argument, a caught panic -- raises :class:`WireEngineError`.  That
-error is deliberately not a ``TesseraError``, so no loader that catches domain
-refusals can absorb it.
+With no library every function returns ``None`` and the caller runs its Python
+reference.  With one, a function still returns ``None`` for an input outside the
+domain the engine reproduces exactly; the reference then runs and raises with
+its own message.  Any engine status but OK or DECLINED -- a bad argument, a
+caught panic -- raises :class:`WireEngineError`.  That error is deliberately not
+a ``TesseraError``, so no loader that catches domain refusals can absorb it.
 
 Only paths that beat the best CPython across ``ctypes`` live here: the S6b
 word census (``docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md``),
@@ -48,6 +54,7 @@ import fcntl
 import hashlib
 import hmac
 import os
+import platform
 import re
 import stat
 import threading
@@ -57,12 +64,19 @@ from contextlib import ExitStack
 from itertools import compress
 from operator import itemgetter
 
-import numpy as np
-import torch
-
-from . import native_hooks
-
 ABI_VERSION = 3
+#: The memfd every load maps the verified bytes from; ``/proc/self/maps`` shows it as
+#: ``/memfd:<name> (deleted)``, which the contract's ``native_libraries`` glob matches.
+MEMFD_NAME = "tessera-wire-rs"
+#: ``platform.machine()`` -> ``(path, sha256)`` of the library that machine loads by default.
+PINNED = {
+    "x86_64": ("/mnt/shared/rust-bins/x86_64/tessera-wire-rs-68fede12a/libtessera_wire_rs.so",
+               "02d61b7a2d4083b98b0ca71bf293ecb516f13735ffda3e869c94b473781d2325"),
+    "aarch64": ("/mnt/shared/rust-bins/aarch64/tessera-wire-rs-68fede12a/libtessera_wire_rs.so",
+                "03aa49847d8a7eec56695204d9516e6ef5c8a2792698ee4c0e30396fae8eb870"),
+}
+#: SHA-256 of the crate source every pinned library was built from (``tests/test_wire_rs_pins.py``).
+SOURCE_SHA256 = "c9a1e88d61f43010b53d8e152a0d6f9a3d813cafef9dbec87fd9028f8170c09f"
 _OK = 0
 _DECLINED = 4
 _ENV = ("TESSERA_WIRE_ENGINE", "TESSERA_WIRE_RS_LIB", "TESSERA_WIRE_RS_SHA256")
@@ -79,8 +93,6 @@ _SIGNATURES = {
     "twr_window_codes_u8": _WINDOW,
     "twr_window_codes_i32": _WINDOW,
 }
-#: The widest window table the engine replays (``window::MAX_WINDOW_BITS``).
-_MAX_WINDOW_BITS = 24
 #: Words in the S6b census: 256 base bytes times 256 refinement bytes.
 SCALE_WORDS = 1 << 16
 
@@ -132,8 +144,13 @@ def _configured() -> "tuple[str, str] | None":
     if mode not in _MODES:
         raise WireEngineError(f"TESSERA_WIRE_ENGINE={mode!r} is not one of {sorted(_MODES)}")
     if path is None and pin is None:
+        pinned = PINNED.get(platform.machine())
+        if mode != "python" and pinned is not None and os.path.lexists(pinned[0]):
+            return pinned
         if mode == "rust":
-            raise WireEngineError("TESSERA_WIRE_ENGINE=rust but TESSERA_WIRE_RS_LIB is unset")
+            raise WireEngineError(
+                f"TESSERA_WIRE_ENGINE=rust but TESSERA_WIRE_RS_LIB is unset and no pinned library "
+                f"is present for {platform.machine()!r}")
         return None
     if not path:
         raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path!r} names no library, yet TESSERA_WIRE_RS_SHA256={pin!r}")
@@ -205,7 +222,7 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     try:
         with ExitStack() as owner:
             owner.callback(deque, map(os.close, filter((0).__le__, compress(memfd, state))), 0)
-            memfd.append(_memfd_create(b"tessera-wire-rs", _MFD_FLAGS))
+            memfd.append(_memfd_create(MEMFD_NAME.encode(), _MFD_FLAGS))
             if memfd[0] < 0:
                 error = ctypes.get_errno()
                 raise OSError(error, f"memfd_create: {os.strerror(error)}")
@@ -259,54 +276,12 @@ def engine() -> "ctypes.CDLL | None":
         return _LOADED[selected]
 
 
-def enable() -> bool:
-    """Register the configured engines with ``native_hooks``; whether one was configured.
-
-    The configuration is read and the library loaded and verified here, so a
-    fault raises at the opt-in, not at the first census.
-    """
-    if engine() is None:
-        return False
-    for name, function in (("scale_census", scale_classes), ("unpack_body", unpack_body),
-                           ("pack_body", pack_body), ("window_codes", window_codes)):
-        native_hooks.register(name, function)
-    return True
-
-
 def _call(lib, name: str, *args) -> bool:
     """Whether the engine served the call; ``False`` when it declined the input."""
     status = getattr(lib, name)(*args)
     if status not in (_OK, _DECLINED):
         raise WireEngineError(f"tessera-wire-rs {name} returned status {status}: an engine defect")
     return status == _OK
-
-
-def _exact_ints(values, cols: int, low: int, high: int) -> "np.ndarray | None":
-    """``values`` as a ``(cols,)`` uint8 array when it is a ``tuple`` or ``list`` of
-    exactly ``cols`` exact ``int``s in ``low..high``, or ``None``.
-
-    The bounds are checked on the Python ints, before any narrowing, and the
-    snapshot taken here is the one marshalled: a list that changes later, or a
-    lazy iterable the reference would still need, never reaches the engine.
-    """
-    if type(values) is not tuple and type(values) is not list:
-        return None
-    snapshot = tuple(values)
-    if len(snapshot) != cols or not all(type(v) is int and low <= v <= high for v in snapshot):
-        return None
-    return np.array(snapshot, dtype=np.uint8)
-
-
-def _aligned(array, dtype=None) -> np.ndarray:
-    """``array`` as a C-contiguous, aligned array of ``dtype``: a copy only when it is not."""
-    return np.require(array, dtype, ("C_CONTIGUOUS", "ALIGNED"))
-
-
-def _host(tensor: torch.Tensor, dtypes) -> "np.ndarray | None":
-    """An aligned, C-contiguous host array over ``tensor``'s values, or ``None`` off the domain."""
-    if tensor.device.type != "cpu" or tensor.dtype not in dtypes:
-        return None
-    return _aligned(tensor.detach().resolve_neg().numpy())
 
 
 def scale_classes(clip_exponent) -> "bytes | None":
@@ -318,6 +293,53 @@ def scale_classes(clip_exponent) -> "bytes | None":
     return out.raw if _call(lib, "twr_scale_classes", clip_exponent, out, SCALE_WORDS) else None
 
 
+# -- the tensor and array bridges that ``wire`` and ``decode`` call ------------
+#
+# Each returns ``None`` when no engine is loaded, or for an input outside the domain
+# the engine reproduces exactly; the caller then runs its Python reference.  Each
+# marshals its own snapshot of every argument -- rates only from a ``tuple`` or
+# ``list`` of exact ``int``s, bounded before any narrowing; window tables and start
+# states only in the 1-D shapes the reference reads the same way; every array
+# C-contiguous and aligned, copied when it is not -- and allocates every output.
+# numpy and torch are imported where they are used, so importing this loader stays
+# free of both (``scale_codec`` imports it).
+
+#: The widest window table the engine replays (``window::MAX_WINDOW_BITS``).
+_MAX_WINDOW_BITS = 24
+
+
+def _exact_ints(values, cols: int, low: int, high: int) -> "np.ndarray | None":
+    """``values`` as a ``(cols,)`` uint8 array when it is a ``tuple`` or ``list`` of
+    exactly ``cols`` exact ``int``s in ``low..high``, or ``None``.
+
+    The bounds are checked on the Python ints, before any narrowing, and the
+    snapshot taken here is the one marshalled: a list that changes later, or a
+    lazy iterable the reference would still need, never reaches the engine.
+    """
+    import numpy as np
+
+    if type(values) is not tuple and type(values) is not list:
+        return None
+    snapshot = tuple(values)
+    if len(snapshot) != cols or not all(type(v) is int and low <= v <= high for v in snapshot):
+        return None
+    return np.array(snapshot, dtype=np.uint8)
+
+
+def _aligned(array, dtype=None) -> np.ndarray:
+    """``array`` as a C-contiguous, aligned array of ``dtype``: a copy only when it is not."""
+    import numpy as np
+
+    return np.require(array, dtype, ("C_CONTIGUOUS", "ALIGNED"))
+
+
+def _host(tensor: torch.Tensor, dtypes) -> "np.ndarray | None":
+    """An aligned, C-contiguous host array over ``tensor``'s values, or ``None`` off the domain."""
+    if tensor.device.type != "cpu" or tensor.dtype not in dtypes:
+        return None
+    return _aligned(tensor.detach().resolve_neg().numpy())
+
+
 def unpack_body(packed: np.ndarray, rate_row: np.ndarray, first: np.ndarray, span: int, rows: int):
     """``wire.unpack_body``'s CPU expansion as a ``(rows, cols)`` uint8 array, or ``None``.
 
@@ -326,6 +348,8 @@ def unpack_body(packed: np.ndarray, rate_row: np.ndarray, first: np.ndarray, spa
     A zero rate at ``span > 1`` declines: ``trellis.body_bits`` prices that column's
     labels and ``_column_cursors`` does not, so no engine may pick one of the two (#2679).
     """
+    import numpy as np
+
     lib = engine()
     cols = rate_row.size
     if (lib is None or not rows * cols or rate_row.shape != (cols,) or first.shape != (cols,)
@@ -344,6 +368,9 @@ def pack_body(body_bits: torch.Tensor, rates, span: int) -> "bytes | None":
     """``wire.pack_body``'s CPU packing, or ``None``: a value that does not fit its
     field declines, and the reference raises its own message.  A zero rate at
     ``span > 1`` declines too (``unpack_body``)."""
+    import numpy as np
+    import torch
+
     lib = engine()
     rows, cols = body_bits.shape
     if lib is None or type(span) is not int or not rows * cols:
@@ -362,6 +389,9 @@ def pack_body(body_bits: torch.Tensor, rates, span: int) -> "bytes | None":
 
 def window_codes(body_bits: torch.Tensor, rates, window_bits, start, table: torch.Tensor):
     """``decode._replay_window_codes``: ``table[state]`` of every position, or ``None``."""
+    import numpy as np
+    import torch
+
     lib = engine()
     if lib is None or body_bits.dim() != 2 or type(window_bits) is not int:
         return None

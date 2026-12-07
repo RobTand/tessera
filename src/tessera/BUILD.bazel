@@ -98,17 +98,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "_wire_rs",
-    srcs = [
-        "_wire_rs.py",
-    ],
-    deps = [
-        ":__init__",
-        ":native_hooks",
-    ],
-)
-
-ts_py_library(
     name = "activation_source",
     srcs = [
         "activation_source.py",
@@ -330,7 +319,7 @@ ts_py_library(
         ":errors",
         ":grammar",
         ":manifest",
-        ":native_hooks",
+        ":native_wire",
         ":scale_channel",
         ":shared_candidate",
         ":trellis",
@@ -1202,13 +1191,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "native_hooks",
-    srcs = [
-        "native_hooks.py",
-    ],
-)
-
-ts_py_library(
     name = "native_identity",
     srcs = [
         "native_identity.py",
@@ -1233,6 +1215,13 @@ ts_py_library(
         ":serving/scheme",
         ":serving/telemetry",
         ":window_gemm_grouped",
+    ],
+)
+
+ts_py_library(
+    name = "native_wire",
+    srcs = [
+        "native_wire.py",
     ],
 )
 
@@ -1782,7 +1771,7 @@ ts_py_library(
         ":errors",
         ":exact",
         ":fp8",
-        ":native_hooks",
+        ":native_wire",
     ],
 )
 
@@ -2088,6 +2077,7 @@ ts_py_library(
         ":__init__",
         ":fragment_rates",
         ":kernel_roster",
+        ":native_wire",
         ":rdna_regdirect_launch",
         ":regdirect_launch",
     ],
@@ -3345,7 +3335,7 @@ ts_py_library(
         ":errors",
         ":fp8",
         ":kernel_wire",
-        ":native_hooks",
+        ":native_wire",
         ":trellis",
     ],
 )

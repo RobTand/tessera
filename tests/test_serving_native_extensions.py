@@ -94,6 +94,31 @@ def _imports(tree: ast.AST, module: str) -> set[str]:
 _VARIES = "0123456789abcdef"
 
 
+_PROC_FD = "/proc/self/fd/"
+
+
+def _memfd_name(tree: ast.AST) -> str | None:
+    """``memfd:<name>`` for the one legible ``memfd_create`` name in ``tree``, else ``None``.
+
+    The name may be a literal, or a module constant, with or without ``.encode()``.
+    """
+    names = set()
+    for node in ast.walk(tree):
+        func = node.func if isinstance(node, ast.Call) else None
+        called = getattr(func, "id", None) or getattr(func, "attr", None)
+        if not (called and called.endswith("memfd_create") and node.args):
+            continue
+        argument = node.args[0]
+        if (isinstance(argument, ast.Call) and isinstance(argument.func, ast.Attribute)
+                and argument.func.attr == "encode"):
+            argument = argument.func.value
+        if isinstance(argument, ast.Constant) and isinstance(argument.value, bytes):
+            names.add(argument.value.decode())
+            continue
+        names.add(_producible_name(argument, tree, node.lineno))
+    return f"memfd:{names.pop()}" if len(names) == 1 and None not in names else None
+
+
 def _name_argument(call: ast.Call) -> ast.expr | None:
     for keyword in call.keywords:
         if keyword.arg == "name":
@@ -298,9 +323,22 @@ def scan_jit_extension_loads(src: Path, roots: list[str]) -> list[dict[str, obje
                          and func.value.id.endswith("cpp_extension"))))
             if not hit:
                 continue
-            name = _producible_name(_name_argument(node), tree, node.lineno)
-            if (name is not None and isinstance(func, ast.Attribute)
-                    and func.attr in _LOADER_ATTRS):
+            argument = _name_argument(node)
+            loader = isinstance(func, ast.Attribute) and func.attr in _LOADER_ATTRS
+            if loader and isinstance(argument, ast.Constant) and argument.value is None:
+                # ``CDLL(None)`` opens the process's own namespace: it maps nothing new.
+                continue
+            reads_fd = (isinstance(argument, ast.JoinedStr) and argument.values
+                        and isinstance(argument.values[0], ast.Constant)
+                        and argument.values[0].value == _PROC_FD)
+            if loader and reads_fd:
+                # A library loaded from ``/proc/self/fd/<n>`` is the memfd this
+                # module created, and ``/proc/self/maps`` names it by the name
+                # given to ``memfd_create``; unreadable unless exactly one is legible.
+                name = _memfd_name(tree)
+            else:
+                name = _producible_name(argument, tree, node.lineno)
+            if name is not None and loader and not reads_fd:
                 # A loader attribute takes a PATH, and a glob is matched
                 # against the BASENAME of a mapped library (``match``), so the
                 # name a site declares is the basename without its suffix.
@@ -311,7 +349,7 @@ def scan_jit_extension_loads(src: Path, roots: list[str]) -> list[dict[str, obje
 
 def _declared_libraries() -> list[dict[str, object]]:
     """Return the wire libraries and the libraries for both stock registries."""
-    return [*ext.NATIVE_EXTENSIONS,
+    return [*ext.NATIVE_EXTENSIONS, *ext.NATIVE_LIBRARIES,
             *(entry["library"] for entry in ext.STOCK_KERNEL_OVERRIDES if entry["library"]),
             *(entry["library"] for entry in ext.STOCK_ACTIVATION_OVERRIDES if entry.get("library"))]
 
@@ -515,6 +553,52 @@ def test_an_undeclared_ctypes_loader_reachable_from_serving_is_still_undeclared(
     assert _undeclared(sites, [*_declared_libraries(), published]) == []
 
 
+def _memfd_loader(tmp_path, body: str):
+    root = tmp_path / "src" / "tessera"
+    (root / "serving").mkdir(parents=True)
+    (root / "__init__.py").write_text("")
+    (root / "serving" / "__init__.py").write_text("from tessera import loader\n")
+    (root / "loader.py").write_text(textwrap.dedent(body))
+    return scan_jit_extension_loads(tmp_path / "src", ["tessera.serving"])
+
+
+def test_a_memfd_load_is_named_by_its_memfd_and_libc_maps_nothing(tmp_path):
+    """``CDLL(f"/proc/self/fd/{fd}")`` maps the memfd this module created, which
+    ``/proc/self/maps`` names ``memfd:<name>``; ``CDLL(None)`` maps nothing new."""
+    sites = _memfd_loader(tmp_path, """
+        import ctypes, os
+
+        NAME = "tessera-wire-rs"
+        libc = ctypes.CDLL(None, use_errno=True)
+
+        def load():
+            fd = os.memfd_create(NAME.encode(), 0)
+            return ctypes.CDLL(f"/proc/self/fd/{fd}")
+    """)
+    assert [(s["module"], s["name"]) for s in sites] == [("tessera.loader", "memfd:tessera-wire-rs")]
+    assert _undeclared(sites, _declared_libraries()) == []
+
+
+def test_a_memfd_load_with_no_legible_memfd_name_is_unreadable(tmp_path):
+    sites = _memfd_loader(tmp_path, """
+        import ctypes, os
+
+        def load(name):
+            fd = os.memfd_create(name, 0)
+            return ctypes.CDLL(f"/proc/self/fd/{fd}")
+    """)
+    assert [s["name"] for s in sites] == [None]
+    other = _memfd_loader(tmp_path / "other", """
+        import ctypes, os
+
+        def load():
+            fd = os.memfd_create(b"smuggled", 0)
+            return ctypes.CDLL(f"/proc/self/fd/{fd}")
+    """)
+    assert [s["name"] for s in other] == ["memfd:smuggled"]
+    assert _undeclared(other, _declared_libraries()) == other
+
+
 def test_the_scanner_refuses_a_load_site_it_cannot_read(tmp_path):
     root = tmp_path / "src" / "tessera" / "serving"
     root.mkdir(parents=True)
@@ -644,6 +728,36 @@ def test_a_dropped_entry_is_refused():
     contract = copy.deepcopy(load_serving_contract())
     contract["native_extensions"] = []
     with pytest.raises(ValueError, match="not what this build loads"):
+        validate_serving_contract(contract)
+
+
+def test_the_contract_publishes_exactly_the_pinned_libraries_this_build_loads():
+    from tessera import native_wire
+
+    contract = load_serving_contract()
+    assert contract["contract_version"] >= 84
+    assert contract["native_libraries"] == ext.NATIVE_LIBRARIES
+    (library,) = ext.NATIVE_LIBRARIES
+    assert library["sha256"] == {m: pin for m, (_path, pin) in native_wire.PINNED.items()}
+    assert library["abi_version"] == native_wire.ABI_VERSION
+    assert library["loaded_by"] == native_wire.__name__
+    # The mapping a load makes is ``memfd:<MEMFD_NAME> (deleted)``
+    # (tests/test_wire_rs_parity.py::test_the_published_glob_matches_the_mapping_a_load_makes).
+    assert library["filename_glob"] == f"memfd:{native_wire.MEMFD_NAME}*"
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda c: c.pop("native_libraries"), "missing.*native_libraries"),
+    (lambda c: c["native_libraries"][0]["sha256"].update(x86_64="0" * 64), "not what this build loads"),
+    (lambda c: c["native_libraries"].clear(), "not what this build loads"),
+    (lambda c: c.update(contract_version=83), "first appears in contract v84"),
+])
+def test_a_wrong_native_libraries_block_is_refused(change, message):
+    import copy
+
+    contract = copy.deepcopy(load_serving_contract())
+    change(contract)
+    with pytest.raises(ValueError, match=message):
         validate_serving_contract(contract)
 
 

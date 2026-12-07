@@ -765,32 +765,34 @@ It is not numerical, native or serving qualification; those `*_qualification_inh
 Derived (inherited) timing, and tables without v3 scoped semantics, publish `menu_admitted` false.
 Held, failed, unsupported and pending results keep their refusal status and carry no `menu_admitted` key.
 
-## Opt-in Rust wire engine (tessera-wire-rs, #2255)
+## Default-on Rust wire engine (tessera-wire-rs, #2255)
 
 `rust/crates/tessera-wire-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`). Its one dependency
-is `rayon`. It builds a cdylib with a C ABI (ABI 3). `tessera._wire_rs` loads it with `ctypes`. The Python modules
-stay the default, the fallback and the differential oracle (`tests/test_wire_rs_parity.py`,
-`tests/test_wire_rs_engines.py`). No wire byte, plane layout or digest changes. The one API change: `scale_codec.register_census_engine` became
-`native_hooks.register("scale_census", ...)`. Only
-`ffi.rs` may use `unsafe`; the crate denies it, and every engine module forbids it.
+is `rayon`. It builds a cdylib with a C ABI (ABI 3). `tessera.native_wire` loads it with `ctypes` and holds the numpy/torch
+bridges, which import numpy and torch only when called, so importing the loader stays free of both. The Python modules stay the fallback and the differential
+oracle (`tests/test_wire_rs_parity.py`, `tests/test_wire_rs_engines.py`). No wire byte, plane layout or digest
+changes. Only `ffi.rs` may use `unsafe`; the crate denies it, and every engine module forbids it.
 
-**Opt-in is a call, not an import.** `tessera.serving` reaches `scale_codec`, and nothing that serving reaches may
-load a library its runtime contract does not declare (`tests/test_serving_native_extensions.py`). So no module that
-an engine serves imports `_wire_rs`. Each reads its hook from the leaf `tessera.native_hooks`, which is `None` by
-default and is the one home of the registration rule. A caller opts in with `tessera._wire_rs.enable()`. That call
-reads the configuration, loads and verifies the library, and registers the engines. It returns `False` when no library is configured. Without that call, the environment variables below have
-no effect.
+**Loaded by default, declared in the contract.** `wire`, `decode` and `scale_codec` call the engine directly; there
+is no opt-in call. With no `TESSERA_WIRE_RS_LIB`, the library is this machine's entry in `native_wire.PINNED`: a
+read-only build under `/mnt/shared/rust-bins/<machine>/` and its SHA-256, recorded with the digest of the crate
+source it was built from (`SOURCE_SHA256`; `tests/test_wire_rs_pins.py` recomputes it, so a crate edit without a
+rebuild and a new pin fails). When that file is absent, `auto` runs Python. `tessera.serving` reaches these ops
+(`serving/scheme.py` parses members, `serving/sharding.py` serializes shards), so a serving process can map the
+library, and runtime contract v84 publishes it in `native_libraries`: name, a glob matched against the mapping's
+basename in `/proc/self/maps` (`memfd:tessera-wire-rs (deleted)`, because the loader maps a sealed memfd), the loader
+module, the ABI and each machine's SHA-256, built from the loader's own constants. The native-load scanner names a
+`/proc/self/fd/<n>` load by its module's `memfd_create` name, and skips `CDLL(None)`, which maps nothing new.
 
-The engine serves four hooks:
-- `scale_census`: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
+The engine serves four ops:
+- the census: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
   `legal_set_digest`. In the same-core A/B of Flux job `f65F5SrvgVu` (`19580a821`, library `b04d36a5`), the census
-  took 1.08-1.51 s in Python and 3.6-3.7 ms native, and `legal_set_digest` 1.04-1.17 s and 0.44-0.54 ms. Today only
-  tests call those two functions.
-- `unpack_body` and `pack_body`: the CPU expansion and packing of the BODY plane in `wire.unpack_body` and
+  took 1.08-1.51 s in Python and 3.6-3.7 ms native, and `legal_set_digest` 1.04-1.17 s and 0.44-0.54 ms.
+- BODY unpack and pack: the CPU expansion and packing of the BODY plane in `wire.unpack_body` and
   `wire.pack_body`. Python still computes every column's cursor (`wire._column_cursors`) and runs the size, slack and
   bool-rate refusals before the engine is called. A value that does not fit its field, or a zero rate at `span > 1`
   (#2679), declines to the reference.
-- `window_codes`: `decode._replay_window_codes`, the window replay and table gather of `read_unit_artifact` and
+- window replay: `decode._replay_window_codes`, the window replay and table gather of `read_unit_artifact` and
   `reconstruct_unit` on CPU. A rate outside `1..=L` declines to the reference.
 
 These run on the crate's own Rayon pool (`pool.rs`), never Rayon's global one. Its size is `RAYON_NUM_THREADS` when
@@ -817,9 +819,9 @@ native beat the best Python on the CI executor (`docs/measurements/2026-12-03-te
   layout uses it.
 
 **Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`. `TESSERA_WIRE_RS_LIB` is the absolute
-path of the library, and `TESSERA_WIRE_RS_SHA256` is its pinned digest. `enable()` and each engine call read the
-configuration before they examine any input. A configuration fault raises `_wire_rs.WireEngineError`: an unknown
-mode, `rust` without a library, a library without a well-formed pin, a pin without a library, a path that is not a
+path of another build, and `TESSERA_WIRE_RS_SHA256` is its pinned digest; with neither set the machine's pin is used.
+Each engine call reads the configuration before it examines any input. A configuration fault raises
+`native_wire.WireEngineError`: an unknown mode, `rust` with no library configured or pinned, a library without a well-formed pin, a pin without a library, a path that is not a
 normalized absolute path (relative, a leading `//`, an empty, `.` or `..` component), a symlink at any component, a
 non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, a missing symbol, or a configuration that
 changed after the first call in the process. The loader opens the path one component at a time with `O_NOFOLLOW`,

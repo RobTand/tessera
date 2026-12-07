@@ -1,0 +1,50 @@
+"""``tessera.native_wire.PINNED`` is a build of THIS crate source, and is published as such.
+
+A pin records the SHA-256 of a library and of the crate source it was built
+from (``SOURCE_SHA256``).  Recomputing the source digest here makes a crate edit
+without a rebuild and a new pin fail, instead of serving the old engine under a
+new commit.  The file list is explicit (no directory walk), and it is held to
+the modules ``lib.rs`` declares, so a new module cannot escape the digest.
+"""
+
+import hashlib
+import re
+from pathlib import Path
+
+from tessera import native_wire
+
+CRATE = Path(__file__).resolve().parents[1] / "rust" / "crates" / "tessera-wire-rs"
+#: Every file the library is built from, in digest order.
+SOURCES = ("Cargo.toml", "Cargo.lock", "src/lib.rs", "src/body.rs", "src/engine.rs", "src/ffi.rs",
+           "src/pool.rs", "src/window.rs")
+
+
+def crate_source_sha256(crate: Path = CRATE) -> str:
+    """SHA-256 over each source's relative path and bytes, in :data:`SOURCES` order."""
+    digest = hashlib.sha256()
+    for name in SOURCES:
+        data = (crate / name).read_bytes()
+        digest.update(f"{name}\0{len(data)}\0".encode())
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def test_the_source_list_is_every_module_the_crate_declares():
+    modules = re.findall(r"^pub mod (\w+);$", (CRATE / "src" / "lib.rs").read_text(), re.M)
+    assert sorted(f"src/{m}.rs" for m in modules) == sorted(s for s in SOURCES if s.startswith("src/")
+                                                              and s != "src/lib.rs")
+
+
+def test_the_pinned_libraries_were_built_from_this_source():
+    assert crate_source_sha256() == native_wire.SOURCE_SHA256, (
+        "rust/crates/tessera-wire-rs changed since the pinned libraries were built: rebuild them "
+        "on every machine in PINNED, publish them, and update PINNED and SOURCE_SHA256 together")
+
+
+def test_each_pin_names_a_normalized_library_path_and_a_digest():
+    assert set(native_wire.PINNED) == {"x86_64", "aarch64"}
+    for machine, (path, pin) in native_wire.PINNED.items():
+        parts = path.split("/")[1:]
+        assert path.startswith("/") and all(p not in ("", ".", "..") for p in parts), machine
+        assert parts[-1] == "libtessera_wire_rs.so" and machine in parts, machine
+        assert re.fullmatch(r"[0-9a-f]{64}", pin) and pin != "0" * 64, machine

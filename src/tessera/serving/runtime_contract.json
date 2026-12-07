@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 83,
+ "contract_version": 84,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -660,6 +660,24 @@
      "status": "refused",
      "decoder": null
     }
+   }
+  }
+ ],
+ "native_libraries": [
+  {
+   "name": "tessera-wire-rs",
+   "filename_glob": "memfd:tessera-wire-rs*",
+   "match": "basename_fnmatch",
+   "source": "rust/crates/tessera-wire-rs",
+   "loaded_by": "tessera.native_wire",
+   "abi_version": 3,
+   "sha256": {
+    "aarch64": "03aa49847d8a7eec56695204d9516e6ef5c8a2792698ee4c0e30396fae8eb870",
+    "x86_64": "02d61b7a2d4083b98b0ca71bf293ecb516f13735ffda3e869c94b473781d2325"
+   },
+   "when_unavailable": {
+    "status": "substituted",
+    "decoder": "python_reference"
    }
   }
  ],
@@ -16200,6 +16218,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 84,
+   "date": "2026-12-07",
+   "change": "Pinned native libraries are published (tessera#2255): a new native_libraries block names the tessera-wire-rs cdylib that wire.unpack_body / wire.pack_body (BODY plane) and decode._replay_window_codes (window replay and table gather) now load BY DEFAULT, with no opt-in call. tessera.serving reaches those ops (serving/scheme.py parses members with parse_unit_artifact; serving/sharding.py serializes shards with serialize_unit), so a serving process can map the library, and a fingerprint keyed on native residency must see it. One entry: name, filename_glob matched against the BASENAME the kernel's per-process memory map gives the mapping ('memfd:tessera-wire-rs (deleted)', because the loader maps a sealed memfd copy of the verified bytes), the crate source, the loader module, the C ABI version, the SHA-256 each machine loads by default, and when_unavailable: a serve without it runs the Python reference (status substituted, decoder python_reference), which is bit-identical and slower. It is not a native_extensions row: it has no lane and no route. ADDITIVE -- native_extensions is unchanged, and a reader that ignores the new block sees the v83 document."
+  },
   {
    "contract_version": 83,
    "date": "2026-12-05",

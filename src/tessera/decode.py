@@ -33,7 +33,7 @@ from ._encode_tables import (
     grid_value_table,
     require_memory,
 )
-from . import native_hooks
+from . import native_wire
 from .alphabet import AnchorForest, PayloadGrid, grid_digest, require_hardware_byte_grid
 from .errors import GrammarError
 from .grammar import require_column_groups, require_release_counts
@@ -839,9 +839,8 @@ def _replay_window_codes(unit, table, code_dtype):
     # framed path) range-checked every entry below the grid size, which
     # ``code_dtype`` holds.
     table = table.to(code_dtype)
-    engine = native_hooks.engine("window_codes")
     start = getattr(unit, "initial_state", None)
-    native = None if engine is None else engine(unit.body_bits, unit.rates, unit.window_bits, start, table)
+    native = native_wire.window_codes(unit.body_bits, unit.rates, unit.window_bits, start, table)
     if native is not None:
         return native
     device = unit.body_bits.device

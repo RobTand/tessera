@@ -1,6 +1,6 @@
-"""``tessera._wire_rs``'s BODY and window engines against the Python reference.
+"""``tessera.native_wire``'s BODY and window engines against the Python reference.
 
-Every test here runs whether or not ``TESSERA_WIRE_RS_LIB`` is set, and counts
+Every test here runs whether or not an engine is loaded, and counts
 the engine calls that returned OK: none without a library, every eligible one
 with it.  Without that count a parity test with no library compares Python
 with Python and proves nothing.
@@ -15,8 +15,8 @@ import sys
 import pytest
 import torch
 
-from _wire_rs_fixtures import LIB, calls, enabled, served  # noqa: F401
-from tessera import native_hooks
+from _wire_rs_fixtures import calls, enabled, served  # noqa: F401
+from tessera import native_wire
 
 
 # -- BODY unpack and pack, window replay: the engines against the reference --
@@ -32,12 +32,12 @@ def _random_body(rng, rates, span, rows):
 @contextlib.contextmanager
 def _reference():
     """Run the body with every hook unregistered: the Python reference."""
-    saved = dict(native_hooks._ENGINES)
-    native_hooks._ENGINES.update(dict.fromkeys(saved))
+    real = native_wire.engine
+    native_wire.engine = lambda: None
     try:
         yield
     finally:
-        native_hooks._ENGINES.update(saved)
+        native_wire.engine = real
 
 
 #: Rates, span and rows: mixed and zero rates, a span the TCQ body uses, rows
@@ -213,7 +213,7 @@ def test_encode_read_and_shard_are_identical_with_the_engines(enabled, served, g
     assert torch.equal(got[2], got[4])
     window = served["twr_window_codes_u8"] + served["twr_window_codes_i32"]
     packed = served["twr_pack_body_u8"] + served["twr_pack_body_i64"]
-    if LIB:
+    if enabled:
         assert served["twr_unpack_body"] > 0 and packed > 0
         assert (window > 0) is (manifest.body is BodyKind.WINDOW)
     else:
@@ -225,11 +225,11 @@ def test_encode_read_and_shard_are_identical_with_the_engines(enabled, served, g
 
 def test_a_rate_list_that_does_not_match_the_plane_declines(enabled, served):
     """The bridge marshals its own snapshot of the rates and checks it against the plane."""
-    from tessera import _wire_rs
+    from tessera import native_wire
 
     body = torch.zeros(8, 3, dtype=torch.uint8)
     for rates in ([4, 4], [4, 4, 4, 4], (4, 4, 2**70), iter((4, 4, 4))):
-        assert _wire_rs.pack_body(body, rates, 1) is None
+        assert native_wire.pack_body(body, rates, 1) is None
     assert served == calls()
 
 
@@ -302,13 +302,13 @@ def test_shapes_and_ints_the_reference_reads_differently_decline(enabled, served
 _FORK = """
 import os, sys, warnings
 import torch
-from tessera import _wire_rs
+from tessera import native_wire
 from tessera.wire import pack_body, unpack_body
 
 served = []
-real = _wire_rs._call
-_wire_rs._call = lambda lib, name, *args: served.append(real(lib, name, *args)) or served[-1]
-enabled = _wire_rs.enable()
+real = native_wire._call
+native_wire._call = lambda lib, name, *args: served.append(real(lib, name, *args)) or served[-1]
+enabled = native_wire.engine() is not None
 rates, rows = (4,) * 300, 512
 body = torch.randint(0, 16, (rows, 300), generator=torch.Generator().manual_seed(8), dtype=torch.uint8)
 plane = pack_body(body, rates, 1)  # the parent's pool exists, with live workers, from here on
