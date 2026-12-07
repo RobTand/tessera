@@ -29,11 +29,9 @@ from tessera import native_wire, scale_codec
 
 _F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
 _PIN = "0" * 64
-#: A real build to load, when this host has one: the configured path, else this machine's pin.
-_REAL = ((os.environ["TESSERA_WIRE_RS_LIB"], os.environ.get("TESSERA_WIRE_RS_SHA256", ""))
-         if os.environ.get("TESSERA_WIRE_RS_LIB")
-         else next(((p, pin) for m, (p, pin) in native_wire.PINNED.items()
-                    if m == platform.machine() and os.path.exists(p)), None))
+#: A real build to load, when this host has one: this machine's pin.
+_REAL = next(((p, pin) for m, (p, pin) in native_wire.PINNED.items()
+              if m == platform.machine() and os.path.exists(p)), None)
 
 
 def _kept_since(kept):
@@ -50,15 +48,17 @@ def fresh(monkeypatch):
     monkeypatch.setattr(native_wire, "_dlclose", UNLOADED.append, raising=False)
     monkeypatch.setattr(native_wire, "_SEEN", None)
     monkeypatch.setattr(native_wire, "_LOADED", {})
-    for name in native_wire._ENV:
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(native_wire, "_CACHE", None)
+    monkeypatch.delenv("TESSERA_WIRE_ENGINE", raising=False)
 
     def configure(mode=None, lib=None, pin=None):
-        for name, value in zip(native_wire._ENV, (mode, lib, pin)):
-            if value is None:
-                monkeypatch.delenv(name, raising=False)
-            else:
-                monkeypatch.setenv(name, value)
+        """Select ``mode``, and pin ``(lib, pin)`` for this machine (no pin when ``lib`` is None)."""
+        if mode is None:
+            monkeypatch.delenv("TESSERA_WIRE_ENGINE", raising=False)
+        else:
+            monkeypatch.setenv("TESSERA_WIRE_ENGINE", mode)
+        monkeypatch.setattr(native_wire, "PINNED", {} if lib is None else {platform.machine(): (lib, pin)})
+        monkeypatch.setattr(native_wire, "_CACHE", None)
 
     return configure
 
@@ -79,21 +79,21 @@ _INELIGIBLE = (
     [
         ("fast", None, None, "is not one of"),
         ("", None, None, "is not one of"),
-        ("rust", None, None, "TESSERA_WIRE_RS_LIB is unset"),
+        ("rust", None, None, "no pinned library is present"),
+        ("rust", "/nonexistent/lib.so", _PIN, "no pinned library is present"),
         (None, "/nonexistent/lib.so", None, "64 lowercase hex"),
         (None, "/nonexistent/lib.so", "", "64 lowercase hex"),
         (None, "/nonexistent/lib.so", "A" * 64, "64 lowercase hex"),
         (None, "/nonexistent/lib.so", "0" * 63, "64 lowercase hex"),
-        (None, None, _PIN, "names no library"),
-        (None, "", _PIN, "names no library"),
         ("python", "/nonexistent/lib.so", "zz", "64 lowercase hex"),
+        (None, "", _PIN, "not a normalized absolute path"),
         (None, "libtessera_wire_rs.so", _PIN, "not a normalized absolute path"),
         (None, "//nonexistent/lib.so", _PIN, "not a normalized absolute path"),
         (None, "/nonexistent/../lib.so", _PIN, "not a normalized absolute path"),
         (None, "/nonexistent/./lib.so", _PIN, "not a normalized absolute path"),
         (None, "/nonexistent//lib.so", _PIN, "not a normalized absolute path"),
         (None, "/nonexistent/", _PIN, "not a normalized absolute path"),
-        (None, "/nonexistent/lib.so", _PIN, "cannot open"),
+        ("python", "relative.so", _PIN, "not a normalized absolute path"),
     ],
 )
 def test_bad_configuration_raises_before_eligibility(fresh, call, mode, lib, pin, message):
@@ -586,22 +586,20 @@ def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mode", [None, "auto", "rust"])
-def test_with_no_path_the_pinned_library_of_this_machine_loads(fresh, tmp_path, monkeypatch, mode):
+def test_the_pinned_library_of_this_machine_loads(fresh, tmp_path, monkeypatch, mode):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     stub = _library()
     monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: stub)
-    monkeypatch.setattr(native_wire, "PINNED", {platform.machine(): (str(lib), _pin_of(lib))})
-    fresh(mode)
+    fresh(mode, str(lib), _pin_of(lib))
     assert native_wire.engine() is stub
 
 
-def test_a_pinned_library_that_is_absent_is_python_or_a_raise(fresh, tmp_path, monkeypatch):
-    monkeypatch.setattr(native_wire, "PINNED", {platform.machine(): (str(tmp_path / "absent.so"), "0" * 64)})
-    fresh()
+def test_a_pinned_library_that_is_absent_is_python_or_a_raise(fresh, tmp_path):
+    fresh(None, str(tmp_path / "absent.so"), "0" * 64)
     assert native_wire.engine() is None
     native_wire._SEEN = None
-    fresh("rust")
+    fresh("rust", str(tmp_path / "absent.so"), "0" * 64)
     with pytest.raises(native_wire.WireEngineError, match="no pinned library is present"):
         native_wire.engine()
 
@@ -610,18 +608,45 @@ def test_python_mode_never_loads_the_pinned_library(fresh, tmp_path, monkeypatch
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: pytest.fail("python mode loaded a library"))
-    monkeypatch.setattr(native_wire, "PINNED", {platform.machine(): (str(lib), _pin_of(lib))})
-    fresh("python")
+    fresh("python", str(lib), _pin_of(lib))
     assert native_wire.engine() is None
 
 
-def test_a_pinned_library_with_the_wrong_bytes_is_refused(fresh, tmp_path, monkeypatch):
+def test_a_pinned_library_with_the_wrong_bytes_is_refused(fresh, tmp_path):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"other bytes")
-    monkeypatch.setattr(native_wire, "PINNED", {platform.machine(): (str(lib), "0" * 64)})
-    fresh()
+    fresh(None, str(lib), "0" * 64)
     with pytest.raises(native_wire.WireEngineError, match="not the pinned"):
         native_wire.engine()
+
+
+def test_no_variable_can_select_a_library_outside_the_pin(fresh, tmp_path, monkeypatch):
+    """Only this machine's pinned build loads, so nothing outside the contract can be
+    mapped under its memfd name: the old path and digest variables select nothing."""
+    other = tmp_path / "other.so"
+    other.write_bytes(b"an override build")
+    monkeypatch.setenv("TESSERA_WIRE_RS_LIB", str(other))
+    monkeypatch.setenv("TESSERA_WIRE_RS_SHA256", _pin_of(other))
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: pytest.fail("loaded a non-pinned build"))
+    fresh("auto")
+    assert native_wire.engine() is None
+    native_wire._SEEN = None
+    fresh("rust")
+    with pytest.raises(native_wire.WireEngineError, match="no pinned library is present"):
+        native_wire.engine()
+
+
+def test_a_decided_engine_is_returned_without_the_lock_or_the_path(fresh, tmp_path, monkeypatch):
+    """Once decided, ``engine()`` neither takes the lock nor touches the pinned path."""
+    lib = tmp_path / "lib.so"
+    lib.write_bytes(b"pinned bytes")
+    stub = _library()
+    monkeypatch.setattr(native_wire.ctypes, "CDLL", lambda path: stub)
+    fresh(None, str(lib), _pin_of(lib))
+    assert native_wire.engine() is stub
+    monkeypatch.setattr(native_wire.os.path, "lexists", lambda path: pytest.fail("the path was statted again"))
+    monkeypatch.setattr(native_wire, "_LOCK", object())  # any ``with _LOCK`` now raises at once
+    assert native_wire.engine() is stub
 
 
 def test_the_published_glob_matches_the_mapping_a_load_makes(fresh, libm, monkeypatch):

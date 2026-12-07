@@ -665,8 +665,8 @@
  ],
  "native_libraries": [
   {
-   "name": "tessera-wire-rs",
-   "filename_glob": "memfd:tessera-wire-rs*",
+   "name": "tessera-wire-rs.so",
+   "filename_glob": "memfd:tessera-wire-rs.so*",
    "match": "basename_fnmatch",
    "source": "rust/crates/tessera-wire-rs",
    "loaded_by": "tessera.native_wire",
@@ -16221,7 +16221,7 @@
   {
    "contract_version": 84,
    "date": "2026-12-07",
-   "change": "Pinned native libraries are published (tessera#2255): a new native_libraries block names the tessera-wire-rs cdylib that wire.unpack_body / wire.pack_body (BODY plane) and decode._replay_window_codes (window replay and table gather) now load BY DEFAULT, with no opt-in call. tessera.serving reaches those ops (serving/scheme.py parses members with parse_unit_artifact; serving/sharding.py serializes shards with serialize_unit), so a serving process can map the library, and a fingerprint keyed on native residency must see it. One entry: name, filename_glob matched against the BASENAME the kernel's per-process memory map gives the mapping ('memfd:tessera-wire-rs (deleted)', because the loader maps a sealed memfd copy of the verified bytes), the crate source, the loader module, the C ABI version, the SHA-256 each machine loads by default, and when_unavailable: a serve without it runs the Python reference (status substituted, decoder python_reference), which is bit-identical and slower. It is not a native_extensions row: it has no lane and no route. ADDITIVE -- native_extensions is unchanged, and a reader that ignores the new block sees the v83 document."
+   "change": "Pinned native libraries are published (tessera#2255): a new native_libraries block names the tessera-wire-rs cdylib that wire.unpack_body / wire.pack_body (BODY plane), decode._replay_window_codes (window replay and table gather) and the scale_codec census now load BY DEFAULT, with no opt-in call. tessera.serving reaches those ops (serving/scheme.py parses members with parse_unit_artifact; serving/sharding.py serializes shards with serialize_unit), so a serving process can map the library, and a fingerprint keyed on native residency must see it. One entry: name, filename_glob matched against the BASENAME the kernel's per-process memory map gives the mapping ('memfd:tessera-wire-rs.so (deleted)': the loader maps a sealed memfd copy of the verified bytes, named with a .so suffix so a reader that keeps only shared-object mappings keeps it), the crate source, the loader module, the C ABI version, the SHA-256 each machine loads, and when_unavailable: a serve without it runs the Python reference (status substituted, decoder python_reference), which is bit-identical and slower. Only the pinned build can load: no variable names another library, so no build outside this table can be mapped under this name. It is not a native_extensions row: it has no lane and no route. ADDITIVE -- native_extensions is unchanged, and a reader that ignores the new block sees the v83 document. A consumer that attests native residency (PrismaQuant's runtime pin and serve measurement) must read and attest native_libraries before it pins v84; until then it would fingerprint a Rust serve and a Python serve identically."
   },
   {
    "contract_version": 83,

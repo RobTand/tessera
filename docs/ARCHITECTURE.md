@@ -774,15 +774,17 @@ oracle (`tests/test_wire_rs_parity.py`, `tests/test_wire_rs_engines.py`). No wir
 changes. Only `ffi.rs` may use `unsafe`; the crate denies it, and every engine module forbids it.
 
 **Loaded by default, declared in the contract.** `wire`, `decode` and `scale_codec` call the engine directly; there
-is no opt-in call. With no `TESSERA_WIRE_RS_LIB`, the library is this machine's entry in `native_wire.PINNED`: a
-read-only build under `/mnt/shared/rust-bins/<machine>/` and its SHA-256, recorded with the digest of the crate
+is no opt-in call. The library is this machine's entry in `native_wire.PINNED`, and only that: a read-only build under `/mnt/shared/rust-bins/<machine>/` and its SHA-256, recorded with the digest of the crate
 source it was built from (`SOURCE_SHA256`; `tests/test_wire_rs_pins.py` recomputes it, so a crate edit without a
-rebuild and a new pin fails). When that file is absent, `auto` runs Python. `tessera.serving` reaches these ops
+rebuild and a new pin fails). No variable names another build, so nothing outside the contract can be mapped under
+its name. When that file is absent, `auto` runs Python. `tessera.serving` reaches these ops
 (`serving/scheme.py` parses members, `serving/sharding.py` serializes shards), so a serving process can map the
 library, and runtime contract v84 publishes it in `native_libraries`: name, a glob matched against the mapping's
-basename in `/proc/self/maps` (`memfd:tessera-wire-rs (deleted)`, because the loader maps a sealed memfd), the loader
-module, the ABI and each machine's SHA-256, built from the loader's own constants. The native-load scanner names a
-`/proc/self/fd/<n>` load by its module's `memfd_create` name, and skips `CDLL(None)`, which maps nothing new.
+basename in `/proc/self/maps` (`memfd:tessera-wire-rs.so (deleted)`: the loader maps a sealed memfd, named with a
+`.so` suffix so a reader that keeps only shared-object mappings keeps it), the loader module, the ABI and each
+machine's SHA-256, built from the loader's own constants. A consumer that attests native residency must read this
+block before it pins v84. The native-load scanner names a `/proc/self/fd/<fd>` load by the `memfd_create` that made
+that descriptor, traced in the same function or through one call, and skips `CDLL(None)`, which maps nothing new.
 
 The engine serves four ops:
 - the census: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
@@ -818,16 +820,17 @@ native beat the best Python on the CI executor (`docs/measurements/2026-12-03-te
   against 3.1-4.9 ms for the per-column sum and 1.02-1.04 ms for the native sum this branch measured and removed. The
   layout uses it.
 
-**Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`. `TESSERA_WIRE_RS_LIB` is the absolute
-path of another build, and `TESSERA_WIRE_RS_SHA256` is its pinned digest; with neither set the machine's pin is used.
-Each engine call reads the configuration before it examines any input. A configuration fault raises
-`native_wire.WireEngineError`: an unknown mode, `rust` with no library configured or pinned, a library without a well-formed pin, a pin without a library, a path that is not a
+**Selection.** `TESSERA_WIRE_ENGINE` is `auto` (default), `python` or `rust`; it is the only variable. Each engine call
+reads it before it examines any input. A configuration fault raises `native_wire.WireEngineError`: an unknown mode,
+`rust` with no pinned library present, a pin that is not 64 lowercase hex digits, a pinned path that is not a
 normalized absolute path (relative, a leading `//`, an empty, `.` or `..` component), a symlink at any component, a
 non-regular file, a digest mismatch, bytes that do not load, a wrong ABI, a missing symbol, or a configuration that
 changed after the first call in the process. The loader opens the path one component at a time with `O_NOFOLLOW`,
 reads the file once through that descriptor, hashes it, and `dlopen`s a copy of the verified bytes from a `memfd`
 sealed with `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW` and `F_SEAL_WRITE`. The process keeps that `memfd` open, so
-glibc cannot match a later `dlopen` of a reused `/proc/self/fd/N` name to it. A lock serializes the first load. `WireEngineError` is not a
+glibc cannot match a later `dlopen` of a reused `/proc/self/fd/N` name to it. A lock serializes the first load and
+is never held across an engine call; once decided, `engine()` returns the cached library without the lock or the
+path, and a forked child re-makes the lock (`os.register_at_fork`). `WireEngineError` is not a
 `TesseraError`, so a loader that catches domain refusals cannot absorb it.
 
 **Parity contract.** For an input outside the engine's exact domain (a clip exponent that is not an exact `int` in

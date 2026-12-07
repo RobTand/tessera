@@ -372,3 +372,52 @@ def test_both_window_paths_match_the_bit_by_bit_oracle(enabled, with_start):
     for arm in (contextlib.nullcontext, _reference):
         with arm():
             assert _replay_window_codes(unit, table, torch.int32).tolist() == want
+
+
+_FORK_UNDER_LOCK = """
+import os, sys, threading, warnings
+import torch
+from tessera import native_wire
+from tessera.wire import pack_body
+
+real = native_wire._configured
+entered, release = threading.Event(), threading.Event()
+
+
+def slow():
+    entered.set()
+    release.wait()
+    return real()
+
+
+native_wire._configured = slow
+caller = threading.Thread(target=native_wire.engine)
+caller.start()
+assert entered.wait(60) and native_wire._LOCK.locked()  # another thread is inside engine(), holding the lock
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)  # fork() of a multi-threaded process
+    pid = os.fork()
+if pid == 0:
+    native_wire._configured = real
+    body = torch.randint(0, 16, (64, 40), dtype=torch.uint8, generator=torch.Generator().manual_seed(1))
+    plane = pack_body(body, (4,) * 40, 1)
+    os._exit(0 if isinstance(plane, bytes) and len(plane) == 64 * 40 // 2 else 1)
+release.set()
+caller.join()
+_, status = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(status))
+"""
+
+
+def test_a_child_forked_while_another_thread_holds_the_engine_lock_still_runs():
+    """``engine()``'s lock is re-made in a forked child: the thread holding it in the
+    parent does not exist there, so the child's first engine call must not wait on it."""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    proc = subprocess.Popen([sys.executable, "-c", _FORK_UNDER_LOCK], env=env, start_new_session=True)
+    try:
+        code = proc.wait(timeout=120)  # a bound on failure, not the expected time
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        pytest.fail("the forked child waited on an engine lock held by a thread that is not there")
+    assert code == 0

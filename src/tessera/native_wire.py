@@ -8,24 +8,21 @@ reaches those ops, so the library is declared in the runtime contract
 (``native_libraries``), and a serve's fingerprint can tell a Rust serve from a
 Python one.
 
-Three variables configure it, and they are read on every call:
+The library is this machine's entry in :data:`PINNED`, and only that: a
+read-only build of this package's crate and its SHA-256, which the contract
+publishes, recorded with the digest of the crate source it was built from
+(:data:`SOURCE_SHA256`, which ``tests/test_wire_rs_pins.py`` recomputes, so a
+crate edit without a rebuild and a new pin fails).  No variable names another
+build, so nothing outside the contract can be mapped under its name.  One
+variable selects the engine, read on every call:
 
 * ``TESSERA_WIRE_ENGINE`` -- ``auto`` (the default when unset), ``python`` or
-  ``rust``.  ``rust`` requires a library; ``python`` never loads one.
-* ``TESSERA_WIRE_RS_LIB`` -- the absolute path of another build of the cdylib.
-* ``TESSERA_WIRE_RS_SHA256`` -- the lowercase hex SHA-256 of that file.
-
-With neither path nor pin set, the library is this machine's entry in
-:data:`PINNED`: a read-only build of this package's crate and its SHA-256,
-recorded here with the digest of the crate source it was built from
-(:data:`SOURCE_SHA256`, which ``tests/test_wire_rs_pins.py`` recomputes, so a
-crate edit without a rebuild and a new pin fails).  When that file is absent,
-``auto`` runs Python and ``rust`` raises.
+  ``rust``.  ``auto`` runs Python when the pinned file is absent; ``rust``
+  raises; ``python`` never loads a library.
 
 The configuration is checked before any input is looked at, and any fault in
-it raises :class:`WireEngineError`: an unknown mode, a library without a pin, a
-pin without a library, a malformed pin, a path that is not a normalized
-absolute path, a symlink at any component, a non-regular file, a digest
+it raises :class:`WireEngineError`: an unknown mode, a malformed pin, a path
+that is not a normalized absolute path, a symlink at any component, a non-regular file, a digest
 mismatch, a file ``dlopen`` refuses, a wrong ABI, a missing symbol, or a
 configuration that differs from the one the first call saw.  The path is
 walked one component at a time with ``O_NOFOLLOW``; the file is read once
@@ -67,7 +64,7 @@ from operator import itemgetter
 ABI_VERSION = 3
 #: The memfd every load maps the verified bytes from; ``/proc/self/maps`` shows it as
 #: ``/memfd:<name> (deleted)``, which the contract's ``native_libraries`` glob matches.
-MEMFD_NAME = "tessera-wire-rs"
+MEMFD_NAME = "tessera-wire-rs.so"
 #: ``platform.machine()`` -> ``(path, sha256)`` of the library that machine loads by default.
 PINNED = {
     "x86_64": ("/mnt/shared/rust-bins/x86_64/tessera-wire-rs-68fede12a/libtessera_wire_rs.so",
@@ -79,7 +76,7 @@ PINNED = {
 SOURCE_SHA256 = "c9a1e88d61f43010b53d8e152a0d6f9a3d813cafef9dbec87fd9028f8170c09f"
 _OK = 0
 _DECLINED = 4
-_ENV = ("TESSERA_WIRE_ENGINE", "TESSERA_WIRE_RS_LIB", "TESSERA_WIRE_RS_SHA256")
+_ENV = ("TESSERA_WIRE_ENGINE",)
 _MODES = frozenset({"auto", "python", "rust"})
 _PIN = re.compile(r"[0-9a-f]{64}")
 _INT32 = range(-(1 << 31), 1 << 31)
@@ -99,7 +96,19 @@ SCALE_WORDS = 1 << 16
 #: The configuration the first call in this process saw.
 _SEEN: "tuple | None" = None
 _LOADED: "dict[tuple[str, str], ctypes.CDLL]" = {}
+#: ``(configuration, library or None)`` once :func:`engine` has decided, read without the lock.
+_CACHE: "tuple | None" = None
+#: Held only while :func:`engine` decides and loads, never across an engine call.
 _LOCK = threading.Lock()
+
+
+def _after_fork_in_child() -> None:
+    """A forked child gets a fresh lock: a thread that held it in the parent does not exist here."""
+    global _LOCK
+    _LOCK = threading.Lock()
+
+
+os.register_at_fork(after_in_child=_after_fork_in_child)
 #: One ``(memfd, state)`` slot per load, registered before its memfd exists.  ``state``
 #: reads ``[1, 0]`` (close the memfd at exit) or ``[0, 1]`` (keep it, never closed), and
 #: one C call, ``state.reverse()``, flips it -- so a memfd is recorded as kept in the same
@@ -129,7 +138,7 @@ class WireEngineError(RuntimeError):
 
 
 def _configured() -> "tuple[str, str] | None":
-    """``(path, pin)`` of the library to use, ``None`` for Python, or a raise."""
+    """``(path, pin)`` of this machine's pinned library, ``None`` for Python, or a raise."""
     global _SEEN
     config = tuple(os.environ.get(name) for name in _ENV)
     if _SEEN is None:
@@ -139,27 +148,32 @@ def _configured() -> "tuple[str, str] | None":
             f"{'/'.join(_ENV)} changed after the first wire call in this process: "
             f"{_SEEN!r} then {config!r}"
         )
-    mode, path, pin = config
-    mode = "auto" if mode is None else mode
+    mode = "auto" if config[0] is None else config[0]
     if mode not in _MODES:
         raise WireEngineError(f"TESSERA_WIRE_ENGINE={mode!r} is not one of {sorted(_MODES)}")
-    if path is None and pin is None:
-        pinned = PINNED.get(platform.machine())
-        if mode != "python" and pinned is not None and os.path.lexists(pinned[0]):
-            return pinned
+    pinned = PINNED.get(platform.machine())
+    if pinned is not None:
+        # The table is checked in every mode: a malformed entry is a defect, present or not.
+        path, pin = pinned
+        _normalized_parts(path)
+        if not isinstance(pin, str) or not _PIN.fullmatch(pin):
+            raise WireEngineError(f"the pin for {path} is not 64 lowercase hex digits: {pin!r}")
+    if mode == "python":
+        return None
+    if pinned is None or not os.path.lexists(pinned[0]):
         if mode == "rust":
             raise WireEngineError(
-                f"TESSERA_WIRE_ENGINE=rust but TESSERA_WIRE_RS_LIB is unset and no pinned library "
-                f"is present for {platform.machine()!r}")
+                f"TESSERA_WIRE_ENGINE=rust but no pinned library is present for {platform.machine()!r}")
         return None
-    if not path:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path!r} names no library, yet TESSERA_WIRE_RS_SHA256={pin!r}")
-    if pin is None or not _PIN.fullmatch(pin):
-        raise WireEngineError(
-            f"TESSERA_WIRE_RS_LIB={path} needs TESSERA_WIRE_RS_SHA256 as 64 lowercase hex digits, "
-            f"got {pin!r}"
-        )
-    return None if mode == "python" else (path, pin)
+    return pinned
+
+
+def _normalized_parts(path: str) -> "list[str]":
+    """``path``'s components below ``/``, or a raise unless it is a normalized absolute path."""
+    parts = path.split("/")[1:]  # a leading "//" leaves an empty first part, refused below
+    if "\x00" in path or not path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        raise WireEngineError(f"tessera-wire-rs library {path!r} is not a normalized absolute path")
+    return parts
 
 
 def _open_owned(stack: ExitStack, held: "list[int]", opener, *args, **kwargs) -> int:
@@ -185,9 +199,7 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     leaves nothing open and nothing closed twice.  The memfd is kept
     (``_sealed_fds``) whenever a library may be mapped from it, and closed otherwise.
     """
-    parts = path.split("/")[1:]  # a leading "//" leaves an empty first part, refused below
-    if "\x00" in path or not path.startswith("/") or any(p in ("", ".", "..") for p in parts):
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path!r} is not a normalized absolute path")
+    parts = _normalized_parts(path)
     # No try is nested inside an owning block: CPython 3.12 places the NOP of a nested
     # "try:" line outside the enclosing block's exception table, so an exception raised
     # at that line boundary would skip the cleanup.
@@ -202,13 +214,13 @@ def load(path: str, pin: str) -> ctypes.CDLL:
                                | os.O_CLOEXEC, dir_fd=directory)
             stage = "cannot read"
             if not stat.S_ISREG(os.fstat(leaf).st_mode):
-                raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} is not a regular file")
+                raise WireEngineError(f"tessera-wire-rs library {path} is not a regular file")
             data = b"".join(iter(lambda: os.read(leaf, 1 << 20), b""))
     except OSError as exc:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: {stage}: {exc}") from exc
+        raise WireEngineError(f"tessera-wire-rs library {path}: {stage}: {exc}") from exc
     digest = hashlib.sha256(data).hexdigest()
     if not hmac.compare_digest(digest, pin):
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} hashes to {digest}, not the pinned {pin}")
+        raise WireEngineError(f"tessera-wire-rs library {path} hashes to {digest}, not the pinned {pin}")
     # Who owns the memfd is its slot's state, flipped by one C call (state.reverse()):
     # [1, 0] closes it at exit, [0, 1] keeps it.  It flips to "keep" just before dlopen,
     # because from then on a library may be mapped under "/proc/self/fd/N", and glibc
@@ -232,9 +244,9 @@ def load(path: str, pin: str) -> ctypes.CDLL:
             state.reverse()
             return _dlopen_checked(path, memfd[0], state)
     except OSError as exc:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path}: the verified bytes do not load: {exc}") from exc
+        raise WireEngineError(f"tessera-wire-rs library {path}: the verified bytes do not load: {exc}") from exc
     except AttributeError as exc:
-        raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} lacks a tessera-wire-rs symbol: {exc}") from exc
+        raise WireEngineError(f"tessera-wire-rs library {path} lacks a tessera-wire-rs symbol: {exc}") from exc
 
 
 def _dlopen_checked(path: str, sealed: int, state: "list[int]") -> ctypes.CDLL:
@@ -257,7 +269,7 @@ def _dlopen_checked(path: str, sealed: int, state: "list[int]") -> ctypes.CDLL:
             function = getattr(lib, name)
             function.argtypes, function.restype = argtypes, ctypes.c_int32
         if version != ABI_VERSION:
-            raise WireEngineError(f"TESSERA_WIRE_RS_LIB={path} speaks ABI {version}, not {ABI_VERSION}")
+            raise WireEngineError(f"tessera-wire-rs library {path} speaks ABI {version}, not {ABI_VERSION}")
     except (WireEngineError, AttributeError):
         _dlclose(lib._handle)
         state.reverse()
@@ -266,14 +278,23 @@ def _dlopen_checked(path: str, sealed: int, state: "list[int]") -> ctypes.CDLL:
 
 
 def engine() -> "ctypes.CDLL | None":
-    """The verified library the environment selects, ``None`` for Python, or a raise."""
+    """The verified pinned library, ``None`` for Python, or a raise.
+
+    Once decided, the answer is returned without the lock and without touching the
+    path again, for as long as the configuration is the one it was decided under.
+    """
+    global _CACHE
+    config = tuple(os.environ.get(name) for name in _ENV)
+    cached = _CACHE
+    if cached is not None and cached[0] == config:
+        return cached[1]
     with _LOCK:
         selected = _configured()
-        if selected is None:
-            return None
-        if selected not in _LOADED:
+        if selected is not None and selected not in _LOADED:
             _LOADED[selected] = load(*selected)
-        return _LOADED[selected]
+        library = None if selected is None else _LOADED[selected]
+        _CACHE = (config, library)
+        return library
 
 
 def _call(lib, name: str, *args) -> bool:
