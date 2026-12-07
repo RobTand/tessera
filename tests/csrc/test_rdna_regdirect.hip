@@ -26,9 +26,11 @@ static Bounds wmma_bounds(float dot, float mass, bool negative_zero, int k, int 
 }
 
 #ifndef __HIPCC__
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
+#include <type_traits>
 #include <vector>
 
 // The FP8 pytest fixture loads the LDS and launch checks below.
@@ -467,10 +469,89 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     if (out && cap && used < cap) out[used] = '\0';
     return failures;
 }
+
+// One 16-lane row, run one lane after another. A row shift reads only earlier lanes, so the k-th
+// previous() call of a lane finds the k-th argument of the lane Past places earlier already logged.
+struct Row {
+    static inline int lane, call;
+    static inline uint32_t log[16][16];
+    template<int Past> static uint32_t previous(uint32_t x) {
+        uint32_t r = lane >= Past ? log[lane - Past][call] : 0;
+        log[lane][call++] = x;
+        return r;
+    }
+    static uint32_t perm(uint32_t hi, uint32_t lo, uint32_t sel) {
+        uint64_t bytes = uint64_t(hi) << 32 | lo;
+        uint32_t r = 0;
+        for (int i = 0; i < 4; ++i) {
+            unsigned s = (sel >> (8 * i)) & 0xff;
+            assert(s < 8);
+            r |= uint32_t((bytes >> (8 * s)) & 0xff) << (8 * i);
+        }
+        return r;
+    }
+};
+
+// The decoded table index of every column, lane, rate other than four and window, against its closed form:
+// the codes of this row and every earlier row of the column, newest lowest, then the seed above them.
+template<int L, int R>
+static int window_checks(uint64_t& seed) {
+    int failures = 0;
+    auto next = [&] { return seed = seed * 6364136223846793005ull + 1442695040888963407ull, seed ^ seed >> 29; };
+    for (int trial = 0; trial < 2048; ++trial) {
+        uint64_t bits[16];
+        uint16_t history[8];
+        for (auto& b : bits) b = next();
+        for (auto& h : history) h = uint16_t(next());
+        for (Row::lane = 0; Row::lane < 16; ++Row::lane) {
+            int lane = Row::lane, shift = std::min((1 + lane) * R, 16);
+            uint32_t state[8];
+            Row::call = 0;
+            tessera::rdna::regdirect::windows8<Row, L, R>(bits[lane], state);
+            for (int j = 0; j < 8; ++j) {
+                uint32_t want = uint32_t(history[j]) << shift;
+                for (int t = 0; t <= lane && t * R < L; ++t)
+                    want |= uint32_t((bits[lane - t] >> (j * R)) & ((1u << R) - 1)) << (t * R);
+                uint32_t got = state[j] | uint32_t(history[j]) << shift;
+                failures += ((got ^ want) & ((1u << L) - 1)) != 0;
+            }
+        }
+    }
+    return failures;
+}
+
+extern "C" int rdna_window_checks(char* out, size_t cap) {
+    uint64_t seed = 2482;
+    int failures = 0;
+    size_t used = 0;
+    auto rates = [&](auto window) {
+        constexpr int L = decltype(window)::value;
+        int counts[] = {window_checks<L, 1>(seed), window_checks<L, 2>(seed), window_checks<L, 3>(seed),
+                        window_checks<L, 5>(seed), window_checks<L, 6>(seed), window_checks<L, 7>(seed),
+                        window_checks<L, 8>(seed)};
+        int index = 0;
+        for (int r : {1, 2, 3, 5, 6, 7, 8}) {
+            int n = counts[index++];
+            if (n && out && used + 1 < cap) {
+                int w = std::snprintf(out + used, cap - used, "FAIL window L=%d R=%d: %d column indices differ\n", L, r, n);
+                if (w > 0) used += size_t(w) < cap - used ? size_t(w) : cap - used - 1;
+            }
+            failures += n;
+        }
+    };
+    rates(std::integral_constant<int, 10>{});
+    rates(std::integral_constant<int, 11>{});
+    rates(std::integral_constant<int, 12>{});
+    rates(std::integral_constant<int, 13>{});
+    rates(std::integral_constant<int, 14>{});
+    if (out && cap && used < cap) out[used] = '\0';
+    return failures;
+}
+
 int main() {
-    char msg[4096]{};
-    int failures = rdna_launch_checks(msg, sizeof(msg));
-    if (failures) std::fprintf(stderr, "%s", msg);
+    char msg[4096]{}, windows[4096]{};
+    int failures = rdna_launch_checks(msg, sizeof(msg)) + rdna_window_checks(windows, sizeof(windows));
+    if (failures) std::fprintf(stderr, "%s%s", msg, windows);
     return failures ? 1 : 0;
 }
 #else

@@ -1417,7 +1417,14 @@ The coordinator schedules live checks on both targets with `tests/csrc/check_rdn
 Its `--compile-only` mode checks the ISA and register spills.
 The kernel decodes each weight fragment into registers and reuses it across the activation tiles.
 At rate four, three DPP shifts collect earlier row codes for eight columns.
-At the other rates, each column doubles its prefix with DPP row shifts of 1, 2, 4 and 8 lanes while the shift times the rate is below 14; no rate decodes history through `ds_bpermute`.
+At rate eight, one DPP shift serves the four byte columns of each wire word, so two serve eight columns.
+At the other rates, a window doubles its prefix with DPP row shifts of 1, 2, 4 and 8 lanes while the shift times the
+rate is below L. At rate seven on both targets, and at rates one to three on `gfx1201`, `windows8` in
+`rdna_regdirect.cuh` puts two columns in the 16-bit halves of a word, so each shift serves two columns. A step drops
+the bits at or above L before its shift when the shift could carry the low half into the high half; those bits never
+index a table. The other rates keep one chain per column: on `gfx1151` the pairs below rate four cost four
+kernels a wave, and at rates five and six the pairs removed DPPs but added instructions on `gfx1201`.
+No rate decodes history through `ds_bpermute`.
 Byte permutes select each column's codes. The decoder combines these with the incoming wave seed to form the table index.
 The compute loop loads the next rate-four group before it consumes the current group.
 The 64-row tile prefetches its first activation fragment and loads the other three at use.
