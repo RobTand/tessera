@@ -154,6 +154,12 @@ def test_dense_refuses_an_output_over_its_activations_or_weights():
     for out in (codes.view(torch.bfloat16)[:, :rows], wire.words.view(torch.bfloat16)[:4 * rows].view(4, rows)):
         with pytest.raises(GrammarError, match="overlaps"):
             a4.dense(wire, codes, scales, out=out)
+    # A lazy negative FP8 view of the output's own bytes. The check reads that view, not a resolved copy of it.
+    out = torch.arange(4 * rows).bfloat16().view(4, rows)
+    before = out.clone()
+    with pytest.raises(GrammarError, match="overlaps"):
+        a4.dense(wire, codes, out.view(torch.float8_e4m3fn)._neg_view(), out=out)
+    assert torch.equal(out, before)
 
 
 def test_native_run_refuses_an_output_over_what_it_reads():

@@ -174,10 +174,8 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
         raise GrammarError("activations need [rows, K/2] packed E2M1 bytes")
     rows, device = a_codes.size(0), wire.words.device
     _tensor(a_codes, (rows, 8*g), torch.uint8, device, "activation codes")
-    if a_scales.dtype == torch.float8_e4m3fn:
-        _tensor(a_scales, (rows, g), torch.float8_e4m3fn, device, "activation scales")
-        a_scales = _resolve_neg(a_scales).view(torch.uint8)
-    _tensor(a_scales, (rows, g), torch.uint8, device, "activation scales")
+    _tensor(a_scales, (rows, g), torch.float8_e4m3fn if a_scales.dtype == torch.float8_e4m3fn else torch.uint8,
+            device, "activation scales")
     top, routes, bm, args = 1, rows, 0, []
     if routing is not None:
         top, routes = routing.top_k, routing.routes
@@ -213,6 +211,8 @@ def _forward(wire, a_codes, a_scales, projections, routing, input_global, limit,
             raise GrammarError("out must be BF16 [M, rows] with unit column stride on the activation device")
         elif any(views_overlap(out, t) for t in (a_codes, a_scales, *wire.planes())):
             raise GrammarError("out overlaps the activations or a weight plane")
+    if a_scales.dtype == torch.float8_e4m3fn:  # only after the overlap check, which reads the caller's own view
+        a_scales = _resolve_neg(a_scales).view(torch.uint8)
     _extension(a_codes).run(_resolve_all(wire.planes()), _resolve_all((a_codes, a_scales)), _resolve_all(args),
                             out, wire.rows, wire.window_bits, top, inf if limit is None else limit, gs, bm, scales,
                             1. if output_global is None else output_global, sum_tokens, shared)
