@@ -1,0 +1,3012 @@
+{
+ "schema": "tessera.metal-bench/1",
+ "provenance": {
+  "source_sha256": {
+   "src/tessera/metal_kernels.py": "95f8f018ab2e885778d7a7c0ed1e00a26bb453f555fe6dd6fc791ea4fd4498d1",
+   "src/tessera/metal_ops.py": "11ba736f462b6ba89869a36771fc2bb50bfe77577292d3e40cc281eb826ba934",
+   "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+   "tools/metal_bench.py": "fdcbae4df4b59275b71deab0b2bf75a4e75918b4ed7ec94ddc78282e852bff39",
+   "tests/_metal_synth.py": "a8b1c936934fbe6edf62e1399e6158bac1496f61211ae9b65dda804308b660c7"
+  },
+  "commit": "e9cbcd4630b1298ca60c40acde168ad6567f8484",
+  "mlx": "0.32.5",
+  "numpy": "2.5.5",
+  "python": "3.12.16",
+  "macos": "27.2.1",
+  "machine": "arm64",
+  "device": {
+   "device_name": "Apple M5 Pro",
+   "max_recommended_working_set_size": 55662788608,
+   "memory_size": 68719476736,
+   "architecture": "applegpu_g17s",
+   "max_buffer_length": 41747087360,
+   "resource_limit": 499000
+  },
+  "rules": {
+   "min_rep_s": 0.1,
+   "cycle_bytes": 301989888,
+   "idle_min_pct": 90.0,
+   "reps": 5
+  },
+  "started_utc": "2026-12-06T03:02:32Z",
+  "finished_utc": "2026-12-06T03:10:10Z"
+ },
+ "blocks": {
+  "dense o_proj TESSERA_BF16_K1 q1024 M1": {
+   "gate": {
+    "block": "dense o_proj TESSERA_BF16_K1 q1024 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 94.37,
+    "idle_wait_s": 6.2
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 17.723885050745963,
+     "eval_us_min": 17.683197713583848,
+     "eval_us_max": 20.267443144067258,
+     "build_us_median": 6.390257457239153,
+     "calls_per_rep": 1278,
+     "copies": 142,
+     "bytes_per_call": 2129920,
+     "GBps": 120.17229822365361,
+     "gpu_W_median": 19.9415,
+     "samples": 15,
+     "GB_per_J": 6.026241668061761
+    },
+    "noop": {
+     "eval_us_median": 2.895578963431599,
+     "eval_us_min": 2.8811824052700357,
+     "eval_us_max": 2.937401385564262,
+     "build_us_median": 1.5016069764769011,
+     "calls_per_rep": 18176,
+     "copies": 142,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 8.877197792693952,
+     "eval_us_min": 8.737521780304201,
+     "eval_us_max": 10.165487456036477,
+     "build_us_median": 0.3289375883478209,
+     "calls_per_rep": 7810,
+     "copies": 142,
+     "bytes_per_call": 2129920,
+     "GBps": 239.931569594287
+    },
+    "mlx_bf16": {
+     "eval_us_median": 33.764941404502395,
+     "eval_us_min": 33.425445096233986,
+     "eval_us_max": 34.288044665801685,
+     "build_us_median": 0.3158247308647005,
+     "calls_per_rep": 2772,
+     "copies": 36,
+     "bytes_per_call": 8388608,
+     "GBps": 248.44136110010902
+    },
+    "mlx_q4": {
+     "eval_us_median": 10.049076117866207,
+     "eval_us_min": 10.012612935194435,
+     "eval_us_max": 10.11720480164513,
+     "build_us_median": 0.3257472538583291,
+     "calls_per_rep": 9600,
+     "copies": 128,
+     "bytes_per_call": 2359296,
+     "GBps": 234.7774036466316
+    }
+   },
+   "parity": 9.4026404675323e-05,
+   "rows": 2048,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb32_mt1_s2_g2",
+   "rate_max": 4
+  },
+  "dense o_proj TESSERA_E4M3_K1 q1024 M1": {
+   "gate": {
+    "block": "dense o_proj TESSERA_E4M3_K1 q1024 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 94.23,
+    "idle_wait_s": 6.3
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 17.803926648613313,
+     "eval_us_min": 17.65964543390682,
+     "eval_us_max": 33.8388032559118,
+     "build_us_median": 6.327590618424972,
+     "calls_per_rep": 1988,
+     "copies": 142,
+     "bytes_per_call": 2129920,
+     "GBps": 119.63203635002014,
+     "gpu_W_median": 17.4365,
+     "samples": 15,
+     "GB_per_J": 6.861012035099943
+    },
+    "noop": {
+     "eval_us_median": 3.0049172191771047,
+     "eval_us_min": 2.9790386643687237,
+     "eval_us_max": 3.7030711040571025,
+     "build_us_median": 1.5697272079550357,
+     "calls_per_rep": 8804,
+     "copies": 142,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 8.848612562737333,
+     "eval_us_min": 8.748947110207904,
+     "eval_us_max": 8.88711974126431,
+     "build_us_median": 0.33445990203094617,
+     "calls_per_rep": 7952,
+     "copies": 142,
+     "bytes_per_call": 2129920,
+     "GBps": 240.70666275630285
+    },
+    "mlx_bf16": {
+     "eval_us_median": 33.363085250075684,
+     "eval_us_min": 33.26788110667813,
+     "eval_us_max": 33.53981291238441,
+     "build_us_median": 0.28992991296155246,
+     "calls_per_rep": 2808,
+     "copies": 36,
+     "bytes_per_call": 8388608,
+     "GBps": 251.4338208568697
+    },
+    "mlx_q4": {
+     "eval_us_median": 10.016516245711694,
+     "eval_us_min": 9.983760913305336,
+     "eval_us_max": 10.048934319590936,
+     "build_us_median": 0.327111756930998,
+     "calls_per_rep": 7808,
+     "copies": 128,
+     "bytes_per_call": 2359296,
+     "GBps": 235.54057539816503
+    }
+   },
+   "parity": 5.558256096643351e-05,
+   "rows": 2048,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb32_mt1_s2_g2",
+   "rate_max": 4
+  },
+  "dense o_proj TESSERA_E2M1_K2 q896 M1": {
+   "gate": {
+    "block": "dense o_proj TESSERA_E2M1_K2 q896 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.0,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 18.627741530038524,
+     "eval_us_min": 18.47124285327547,
+     "eval_us_max": 43.4768236209928,
+     "build_us_median": 6.5716220796749925,
+     "calls_per_rep": 1672,
+     "copies": 152,
+     "bytes_per_call": 1990720,
+     "GBps": 106.86856465072947,
+     "gpu_W_median": 23.445999999999998,
+     "samples": 15,
+     "GB_per_J": 4.558072364187046
+    },
+    "noop": {
+     "eval_us_median": 3.2432913643338726,
+     "eval_us_min": 3.214280050826142,
+     "eval_us_max": 4.271339961281088,
+     "build_us_median": 1.7532245734753047,
+     "calls_per_rep": 8968,
+     "copies": 152,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 7.771655472234301,
+     "eval_us_min": 7.703801651442505,
+     "eval_us_max": 8.225971447644925,
+     "build_us_median": 0.33646487004633613,
+     "calls_per_rep": 7144,
+     "copies": 152,
+     "bytes_per_call": 1990720,
+     "GBps": 256.15134473114784
+    },
+    "mlx_bf16": {
+     "eval_us_median": 33.45616180782845,
+     "eval_us_min": 33.03909846872114,
+     "eval_us_max": 33.83447244427418,
+     "build_us_median": 0.29052847810656607,
+     "calls_per_rep": 2628,
+     "copies": 36,
+     "bytes_per_call": 8388608,
+     "GBps": 250.7343205769987
+    },
+    "mlx_q4": {
+     "eval_us_median": 10.031325039632906,
+     "eval_us_min": 10.012559463435677,
+     "eval_us_max": 10.266331236590094,
+     "build_us_median": 0.3268279844912915,
+     "calls_per_rep": 8320,
+     "copies": 128,
+     "bytes_per_call": 2359296,
+     "GBps": 235.19285744192553
+    }
+   },
+   "parity": 0.00011194337037967702,
+   "rows": 2048,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb16_mt1_s2_g2",
+   "rate_max": 7
+  },
+  "dense o_proj TESSERA_E2M1_K2 q960 M1": {
+   "gate": {
+    "block": "dense o_proj TESSERA_E2M1_K2 q960 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 93.03,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 19.493563357060946,
+     "eval_us_min": 19.33725310391252,
+     "eval_us_max": 47.17924723014453,
+     "build_us_median": 6.825413222756835,
+     "calls_per_rep": 1573,
+     "copies": 143,
+     "bytes_per_call": 2121792,
+     "GBps": 108.84577443002209,
+     "gpu_W_median": 23.1,
+     "samples": 15,
+     "GB_per_J": 4.711938287013943
+    },
+    "noop": {
+     "eval_us_median": 3.3718607285861055,
+     "eval_us_min": 3.364743234205444,
+     "eval_us_max": 4.263672919885313,
+     "build_us_median": 1.7971085332386143,
+     "calls_per_rep": 5720,
+     "copies": 143,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 8.413501722642627,
+     "eval_us_min": 8.386315262486411,
+     "eval_us_max": 8.620159474737717,
+     "build_us_median": 0.34871969948050213,
+     "calls_per_rep": 5148,
+     "copies": 143,
+     "bytes_per_call": 2121792,
+     "GBps": 252.1889303581861
+    },
+    "mlx_bf16": {
+     "eval_us_median": 33.53460228717754,
+     "eval_us_min": 33.33336754376146,
+     "eval_us_max": 33.656940407430135,
+     "build_us_median": 0.3095981502785018,
+     "calls_per_rep": 2412,
+     "copies": 36,
+     "bytes_per_call": 8388608,
+     "GBps": 250.14783023705368
+    },
+    "mlx_q4": {
+     "eval_us_median": 10.095750413336859,
+     "eval_us_min": 10.044509669087883,
+     "eval_us_max": 10.197351805211785,
+     "build_us_median": 0.3561386245778789,
+     "calls_per_rep": 4352,
+     "copies": 128,
+     "bytes_per_call": 2359296,
+     "GBps": 233.6919895407956
+    }
+   },
+   "parity": 0.00010240729731068906,
+   "rows": 2048,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb16_mt1_s2_g2",
+   "rate_max": 8
+  },
+  "dense in_proj_qkv TESSERA_BF16_K1 q1024 M1": {
+   "gate": {
+    "block": "dense in_proj_qkv TESSERA_BF16_K1 q1024 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.25,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 65.83981190083756,
+     "eval_us_min": 65.67065849796765,
+     "eval_us_max": 110.05422776280385,
+     "build_us_median": 7.375870740765499,
+     "calls_per_rep": 720,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 128.28031788305515,
+     "gpu_W_median": 26.4075,
+     "samples": 15,
+     "GB_per_J": 4.857722915196636
+    },
+    "noop": {
+     "eval_us_median": 5.419106934704074,
+     "eval_us_min": 5.334206754482831,
+     "eval_us_max": 5.694317826624922,
+     "build_us_median": 1.7089067371515085,
+     "calls_per_rep": 7920,
+     "copies": 36,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 39.04990946509118,
+     "eval_us_min": 38.641937756475215,
+     "eval_us_max": 41.06227782342518,
+     "build_us_median": 0.8231620749070166,
+     "calls_per_rep": 2052,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 216.28608403177714
+    },
+    "mlx_bf16": {
+     "eval_us_median": 133.20333358866196,
+     "eval_us_min": 131.88814589132866,
+     "eval_us_max": 136.64821128326435,
+     "build_us_median": 0.3947495241407995,
+     "calls_per_rep": 675,
+     "copies": 9,
+     "bytes_per_call": 33554432,
+     "GBps": 251.90384576723608
+    },
+    "mlx_q4": {
+     "eval_us_median": 39.52744786196539,
+     "eval_us_min": 39.28429170038136,
+     "eval_us_max": 42.21311792207416,
+     "build_us_median": 1.147154565645709,
+     "calls_per_rep": 2368,
+     "copies": 32,
+     "bytes_per_call": 9437184,
+     "GBps": 238.7501473142355
+    }
+   },
+   "parity": 7.981929974996582e-05,
+   "rows": 8192,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb32_mt1_s2_g2",
+   "rate_max": 4
+  },
+  "dense in_proj_qkv TESSERA_E4M3_K1 q1024 M1": {
+   "gate": {
+    "block": "dense in_proj_qkv TESSERA_E4M3_K1 q1024 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.85,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 66.34662483067639,
+     "eval_us_min": 65.68338446522232,
+     "eval_us_max": 73.07098736725902,
+     "build_us_median": 7.716222276236602,
+     "calls_per_rep": 972,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 127.30040181478655,
+     "gpu_W_median": 23.349,
+     "samples": 15,
+     "GB_per_J": 5.452070830219133
+    },
+    "noop": {
+     "eval_us_median": 5.430991910977067,
+     "eval_us_min": 5.414801619321786,
+     "eval_us_max": 6.290402104027214,
+     "build_us_median": 1.7355297882191378,
+     "calls_per_rep": 6948,
+     "copies": 36,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 38.99271503696523,
+     "eval_us_min": 38.81961577290401,
+     "eval_us_max": 39.39213895458071,
+     "build_us_median": 0.9691955984320515,
+     "calls_per_rep": 2448,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 216.60333198119724
+    },
+    "mlx_bf16": {
+     "eval_us_median": 136.3644861221436,
+     "eval_us_min": 132.22885560831986,
+     "eval_us_max": 140.19159559257562,
+     "build_us_median": 0.4670209032885822,
+     "calls_per_rep": 729,
+     "copies": 9,
+     "bytes_per_call": 33554432,
+     "GBps": 246.06430130162204
+    },
+    "mlx_q4": {
+     "eval_us_median": 39.81544297907744,
+     "eval_us_min": 39.50931289319383,
+     "eval_us_max": 40.391555047204896,
+     "build_us_median": 0.9152027403565813,
+     "calls_per_rep": 2336,
+     "copies": 32,
+     "bytes_per_call": 9437184,
+     "GBps": 237.0232074263027
+    }
+   },
+   "parity": 7.519952653487345e-05,
+   "rows": 8192,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb32_mt1_s2_g2",
+   "rate_max": 4
+  },
+  "dense in_proj_qkv TESSERA_E2M1_K2 q896 M1": {
+   "gate": {
+    "block": "dense in_proj_qkv TESSERA_E2M1_K2 q896 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 90.41,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 70.13490276299734,
+     "eval_us_min": 69.22841685004214,
+     "eval_us_max": 102.09003041506323,
+     "build_us_median": 8.076425785055527,
+     "calls_per_rep": 585,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 112.48265398839558,
+     "gpu_W_median": 31.999499999999998,
+     "samples": 15,
+     "GB_per_J": 3.515137861166443
+    },
+    "noop": {
+     "eval_us_median": 5.016280912461757,
+     "eval_us_min": 4.920206334197532,
+     "eval_us_max": 5.8950697408368775,
+     "build_us_median": 1.945074998394337,
+     "calls_per_rep": 6357,
+     "copies": 39,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 32.79660845006201,
+     "eval_us_min": 32.166666930046794,
+     "eval_us_max": 32.98679956626382,
+     "build_us_median": 1.022744928282248,
+     "calls_per_rep": 2301,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 240.54194542744202
+    },
+    "mlx_bf16": {
+     "eval_us_median": 144.79719639090112,
+     "eval_us_min": 139.31694917016313,
+     "eval_us_max": 152.4373268087705,
+     "build_us_median": 0.435951633832941,
+     "calls_per_rep": 603,
+     "copies": 9,
+     "bytes_per_call": 33554432,
+     "GBps": 231.73398958233224
+    },
+    "mlx_q4": {
+     "eval_us_median": 39.360369716151204,
+     "eval_us_min": 39.15506220116239,
+     "eval_us_max": 42.8783864930772,
+     "build_us_median": 1.2895629076999338,
+     "calls_per_rep": 2176,
+     "copies": 32,
+     "bytes_per_call": 9437184,
+     "GBps": 239.76360151229804
+    }
+   },
+   "parity": 9.539509792511896e-05,
+   "rows": 8192,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb16_mt1_s2_g2",
+   "rate_max": 7
+  },
+  "dense in_proj_qkv TESSERA_E2M1_K2 q960 M1": {
+   "gate": {
+    "block": "dense in_proj_qkv TESSERA_E2M1_K2 q960 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.79,
+    "idle_wait_s": 11.9
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 74.26509303816904,
+     "eval_us_min": 72.2706141288623,
+     "eval_us_max": 79.58618292692475,
+     "build_us_median": 8.330306557651896,
+     "calls_per_rep": 936,
+     "copies": 36,
+     "bytes_per_call": 8413248,
+     "GBps": 113.28670921715475,
+     "gpu_W_median": 30.387500000000003,
+     "samples": 15,
+     "GB_per_J": 3.7280694106838252
+    },
+    "noop": {
+     "eval_us_median": 5.325304373336377,
+     "eval_us_min": 5.264383933777264,
+     "eval_us_max": 5.385420386600531,
+     "build_us_median": 1.9646100677405867,
+     "calls_per_rep": 9108,
+     "copies": 36,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 36.43726564520081,
+     "eval_us_min": 34.32294748186528,
+     "eval_us_max": 36.989678240691624,
+     "build_us_median": 0.4105179188856939,
+     "calls_per_rep": 2664,
+     "copies": 36,
+     "bytes_per_call": 8413248,
+     "GBps": 230.89679895088722
+    },
+    "mlx_bf16": {
+     "eval_us_median": 141.80318150367285,
+     "eval_us_min": 132.23573615824853,
+     "eval_us_max": 143.767758055839,
+     "build_us_median": 0.5365363685777774,
+     "calls_per_rep": 666,
+     "copies": 9,
+     "bytes_per_call": 33554432,
+     "GBps": 236.62679246114735
+    },
+    "mlx_q4": {
+     "eval_us_median": 39.780077839105644,
+     "eval_us_min": 38.91900262809439,
+     "eval_us_max": 40.36190970007989,
+     "build_us_median": 0.4267235610690289,
+     "calls_per_rep": 1856,
+     "copies": 32,
+     "bytes_per_call": 9437184,
+     "GBps": 237.2339249352301
+    }
+   },
+   "parity": 0.0001054985596551354,
+   "rows": 8192,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb16_mt1_s2_g2",
+   "rate_max": 8
+  },
+  "dense lm_head TESSERA_BF16_K1 q1024 M1": {
+   "gate": {
+    "block": "dense lm_head TESSERA_BF16_K1 q1024 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 91.82,
+    "idle_wait_s": 17.5
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 983.4210237992618,
+     "eval_us_min": 977.8594006396208,
+     "eval_us_max": 1099.6128694387153,
+     "build_us_median": 23.052096366882324,
+     "calls_per_rep": 48,
+     "copies": 3,
+     "bytes_per_call": 131608576,
+     "GBps": 133.82729554789776,
+     "gpu_W_median": 29.7825,
+     "samples": 15,
+     "GB_per_J": 4.493487636964585
+    },
+    "noop": {
+     "eval_us_median": 45.911168716935755,
+     "eval_us_min": 45.60395243501513,
+     "eval_us_max": 47.16997180183846,
+     "build_us_median": 2.730967632184426,
+     "calls_per_rep": 1272,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 506.54643309188253,
+     "eval_us_min": 495.0120448739382,
+     "eval_us_max": 544.2200089690456,
+     "build_us_median": 1.7463237766111106,
+     "calls_per_rep": 114,
+     "copies": 3,
+     "bytes_per_call": 131608576,
+     "GBps": 259.8154234285714
+    },
+    "mlx_bf16": {
+     "eval_us_median": 2062.109332958547,
+     "eval_us_min": 1993.486104765907,
+     "eval_us_max": 2241.077287180815,
+     "build_us_median": 3.3160492118137577,
+     "calls_per_rep": 48,
+     "copies": 1,
+     "bytes_per_call": 524288000,
+     "GBps": 254.24840071297004
+    },
+    "mlx_q4": {
+     "eval_us_median": 577.7711949790012,
+     "eval_us_min": 566.9202050457229,
+     "eval_us_max": 619.6678689770442,
+     "build_us_median": 1.9044421960489224,
+     "calls_per_rep": 177,
+     "copies": 3,
+     "bytes_per_call": 147456000,
+     "GBps": 255.21521543724452
+    }
+   },
+   "parity": 9.041315285798406e-05,
+   "rows": 128000,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb32_mt1_s2_g2",
+   "rate_max": 4
+  },
+  "dense lm_head TESSERA_E4M3_K1 q1024 M1": {
+   "gate": {
+    "block": "dense lm_head TESSERA_E4M3_K1 q1024 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.92,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 995.2967062197399,
+     "eval_us_min": 983.3680779786046,
+     "eval_us_max": 1048.706411948484,
+     "build_us_median": 25.902151581690166,
+     "calls_per_rep": 66,
+     "copies": 3,
+     "bytes_per_call": 131608576,
+     "GBps": 132.23049486405483,
+     "gpu_W_median": 26.091,
+     "samples": 15,
+     "GB_per_J": 5.068050088691688
+    },
+    "noop": {
+     "eval_us_median": 46.34230636848212,
+     "eval_us_min": 45.68973813835633,
+     "eval_us_max": 47.445357702426236,
+     "build_us_median": 2.8121970001189522,
+     "calls_per_rep": 1059,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 510.9653057944444,
+     "eval_us_min": 496.2274275991755,
+     "eval_us_max": 544.4137617208374,
+     "build_us_median": 1.5280384104698896,
+     "calls_per_rep": 144,
+     "copies": 3,
+     "bytes_per_call": 131608576,
+     "GBps": 257.5685168983756
+    },
+    "mlx_bf16": {
+     "eval_us_median": 2125.6573346196387,
+     "eval_us_min": 2015.7840454532784,
+     "eval_us_max": 2216.3333380784916,
+     "build_us_median": 4.07905507908792,
+     "calls_per_rep": 49,
+     "copies": 1,
+     "bytes_per_call": 524288000,
+     "GBps": 246.6474682730625
+    },
+    "mlx_q4": {
+     "eval_us_median": 570.0292718496971,
+     "eval_us_min": 569.7152865607114,
+     "eval_us_max": 624.4625249001685,
+     "build_us_median": 2.222205650815297,
+     "calls_per_rep": 168,
+     "copies": 3,
+     "bytes_per_call": 147456000,
+     "GBps": 258.681452483164
+    }
+   },
+   "parity": 8.882615374026327e-05,
+   "rows": 128000,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb32_mt1_s2_g2",
+   "rate_max": 4
+  },
+  "dense lm_head TESSERA_E2M1_K2 q896 M1": {
+   "gate": {
+    "block": "dense lm_head TESSERA_E2M1_K2 q896 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 95.41,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 1084.9521516960253,
+     "eval_us_min": 1040.6991285789343,
+     "eval_us_max": 1113.1882956423967,
+     "build_us_median": 24.999235325527412,
+     "calls_per_rep": 54,
+     "copies": 3,
+     "bytes_per_call": 122904640,
+     "GBps": 113.28116157737674,
+     "gpu_W_median": 35.922,
+     "samples": 15,
+     "GB_per_J": 3.153531584471264
+    },
+    "noop": {
+     "eval_us_median": 45.77382798925497,
+     "eval_us_min": 45.536592839111236,
+     "eval_us_max": 50.68347374918771,
+     "build_us_median": 2.935810662879079,
+     "calls_per_rep": 918,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 450.4150203109591,
+     "eval_us_min": 445.8043384183125,
+     "eval_us_max": 491.55086790229757,
+     "build_us_median": 1.5676276091778396,
+     "calls_per_rep": 204,
+     "copies": 3,
+     "bytes_per_call": 122904640,
+     "GBps": 272.86976334658794
+    },
+    "mlx_bf16": {
+     "eval_us_median": 2189.583405852318,
+     "eval_us_min": 2000.3567775711415,
+     "eval_us_max": 2315.154189709574,
+     "build_us_median": 6.9240969605743885,
+     "calls_per_rep": 50,
+     "copies": 1,
+     "bytes_per_call": 524288000,
+     "GBps": 239.44646209807914
+    },
+    "mlx_q4": {
+     "eval_us_median": 595.9159736093347,
+     "eval_us_min": 580.3082095480513,
+     "eval_us_max": 626.6676187889929,
+     "build_us_median": 2.5744733250774874,
+     "calls_per_rep": 174,
+     "copies": 3,
+     "bytes_per_call": 147456000,
+     "GBps": 247.44428162730853
+    }
+   },
+   "parity": 0.00011333382775419767,
+   "rows": 128000,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb16_mt1_s2_g2",
+   "rate_max": 7
+  },
+  "dense lm_head TESSERA_E2M1_K2 q960 M1": {
+   "gate": {
+    "block": "dense lm_head TESSERA_E2M1_K2 q960 M1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 93.5,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 1118.6673461149137,
+     "eval_us_min": 1079.0158384701326,
+     "eval_us_max": 1147.7797765225646,
+     "build_us_median": 25.531731634622528,
+     "calls_per_rep": 63,
+     "copies": 3,
+     "bytes_per_call": 131096640,
+     "GBps": 117.19001225457534,
+     "gpu_W_median": 35.087,
+     "samples": 15,
+     "GB_per_J": 3.3399838189236846
+    },
+    "noop": {
+     "eval_us_median": 45.211645344414386,
+     "eval_us_min": 44.28136068953568,
+     "eval_us_max": 48.040730381257326,
+     "build_us_median": 2.998732830805472,
+     "calls_per_rep": 1245,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 482.1864241320226,
+     "eval_us_min": 467.96143244676017,
+     "eval_us_max": 513.654297079753,
+     "build_us_median": 1.5398021787405014,
+     "calls_per_rep": 135,
+     "copies": 3,
+     "bytes_per_call": 131096640,
+     "GBps": 271.8795748677191
+    },
+    "mlx_bf16": {
+     "eval_us_median": 2095.2541776932776,
+     "eval_us_min": 1962.3866258189084,
+     "eval_us_max": 2186.541680712253,
+     "build_us_median": 4.502465017139912,
+     "calls_per_rep": 50,
+     "copies": 1,
+     "bytes_per_call": 524288000,
+     "GBps": 250.22644296893992
+    },
+    "mlx_q4": {
+     "eval_us_median": 600.4475410385378,
+     "eval_us_min": 575.8527168554479,
+     "eval_us_max": 627.4659957351355,
+     "build_us_median": 2.8043822117749304,
+     "calls_per_rep": 174,
+     "copies": 3,
+     "bytes_per_call": 147456000,
+     "GBps": 245.5768238220431
+    }
+   },
+   "parity": 0.00012902013523545004,
+   "rows": 128000,
+   "cols": 2048,
+   "path": "gemv",
+   "schedule": "rb16_mt1_s2_g2",
+   "rate_max": 8
+  },
+  "gather lm_head TESSERA_BF16_K1 q1024 B1": {
+   "gate": {
+    "block": "gather lm_head TESSERA_BF16_K1 q1024 B1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 95.8,
+    "idle_wait_s": 6.2
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 42.237795517707916,
+     "eval_us_min": 40.51936532004448,
+     "eval_us_max": 55.556842410612546,
+     "build_us_median": 5.328810382784789,
+     "calls_per_rep": 867,
+     "copies": 3,
+     "bytes_per_call": 1028,
+     "GBps": 0.02433839141933953
+    },
+    "noop": {
+     "eval_us_median": 43.249417064922056,
+     "eval_us_min": 42.15048548796935,
+     "eval_us_max": 44.5788023444973,
+     "build_us_median": 2.79952745293862,
+     "calls_per_rep": 1362,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    }
+   },
+   "bit_exact": true
+  },
+  "gather lm_head TESSERA_BF16_K1 q1024 B64": {
+   "gate": {
+    "block": "gather lm_head TESSERA_BF16_K1 q1024 B64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.71,
+    "idle_wait_s": 6.3
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 82.9455525040476,
+     "eval_us_min": 81.23157301334419,
+     "eval_us_max": 144.79570090770721,
+     "build_us_median": 5.277791154580285,
+     "calls_per_rep": 495,
+     "copies": 3,
+     "bytes_per_call": 65804,
+     "GBps": 0.7933397031358478
+    },
+    "noop": {
+     "eval_us_median": 42.859169140809755,
+     "eval_us_min": 41.711793808612676,
+     "eval_us_max": 44.4232015719412,
+     "build_us_median": 2.7862022380869296,
+     "calls_per_rep": 1695,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    }
+   },
+   "bit_exact": true
+  },
+  "gather lm_head TESSERA_E4M3_K1 q1024 B1": {
+   "gate": {
+    "block": "gather lm_head TESSERA_E4M3_K1 q1024 B1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 99.12,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 42.510246441434745,
+     "eval_us_min": 41.5704474924281,
+     "eval_us_max": 53.26372820733232,
+     "build_us_median": 5.29938525717638,
+     "calls_per_rep": 939,
+     "copies": 3,
+     "bytes_per_call": 1028,
+     "GBps": 0.02418240509182295
+    },
+    "noop": {
+     "eval_us_median": 43.030521421780925,
+     "eval_us_min": 41.69456275168118,
+     "eval_us_max": 43.690309171701315,
+     "build_us_median": 2.7989766310692175,
+     "calls_per_rep": 1413,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    }
+   },
+   "bit_exact": true
+  },
+  "gather lm_head TESSERA_E4M3_K1 q1024 B64": {
+   "gate": {
+    "block": "gather lm_head TESSERA_E4M3_K1 q1024 B64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 90.85,
+    "idle_wait_s": 6.2
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 83.87492450240713,
+     "eval_us_min": 81.6516342808257,
+     "eval_us_max": 144.39476896998482,
+     "build_us_median": 5.805100768040388,
+     "calls_per_rep": 546,
+     "copies": 3,
+     "bytes_per_call": 65804,
+     "GBps": 0.7845491413600199
+    },
+    "noop": {
+     "eval_us_median": 43.28064801585343,
+     "eval_us_min": 42.71003521151013,
+     "eval_us_max": 46.64975899720082,
+     "build_us_median": 2.9073433985036834,
+     "calls_per_rep": 1350,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    }
+   },
+   "bit_exact": true
+  },
+  "gather lm_head TESSERA_E2M1_K2 q896 B1": {
+   "gate": {
+    "block": "gather lm_head TESSERA_E2M1_K2 q896 B1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 92.07,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 43.60613199120659,
+     "eval_us_min": 41.657165487170765,
+     "eval_us_max": 57.21474008169025,
+     "build_us_median": 5.848039715298607,
+     "calls_per_rep": 768,
+     "copies": 3,
+     "bytes_per_call": 960,
+     "GBps": 0.02201525235472821
+    },
+    "noop": {
+     "eval_us_median": 44.166832619036235,
+     "eval_us_min": 43.43370030013224,
+     "eval_us_max": 46.89586286743482,
+     "build_us_median": 3.1912630268683038,
+     "calls_per_rep": 1500,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    }
+   },
+   "bit_exact": true
+  },
+  "gather lm_head TESSERA_E2M1_K2 q896 B64": {
+   "gate": {
+    "block": "gather lm_head TESSERA_E2M1_K2 q896 B64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.64,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 90.30282113284564,
+     "eval_us_min": 86.3414361408837,
+     "eval_us_max": 154.2295261977814,
+     "build_us_median": 5.8036161987464645,
+     "calls_per_rep": 474,
+     "copies": 3,
+     "bytes_per_call": 61452,
+     "GBps": 0.6805103011078377
+    },
+    "noop": {
+     "eval_us_median": 44.075062608802305,
+     "eval_us_min": 43.05973364656287,
+     "eval_us_max": 47.332299345725914,
+     "build_us_median": 3.0200671972124837,
+     "calls_per_rep": 1536,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    }
+   },
+   "bit_exact": true
+  },
+  "prefill in_proj_qkv TESSERA_BF16_K1 q1024 M8": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_BF16_K1 q1024 M8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 94.85,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 210.8599550815092,
+     "eval_us_min": 210.00361448386684,
+     "eval_us_max": 216.1940214541068,
+     "build_us_median": 6.420573400747445,
+     "calls_per_rep": 288,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 40.05479369819255,
+     "TFLOPS": 1.2730509019421665
+    },
+    "p2": {
+     "eval_us_median": 242.0814808121779,
+     "eval_us_min": 216.6362278836055,
+     "eval_us_max": 280.3305552030603,
+     "build_us_median": 5.420716156044768,
+     "calls_per_rep": 360,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 34.88888109765366,
+     "TFLOPS": 1.1088640696488024
+    },
+    "p1": {
+     "eval_us_median": 315.4045711041509,
+     "eval_us_min": 308.13863634614756,
+     "eval_us_max": 315.77225344795966,
+     "build_us_median": 9.75797179925405,
+     "calls_per_rep": 324,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 26.77815343776686,
+     "TFLOPS": 0.8510829600860762
+    }
+   },
+   "parity": 0.0007281194955689553,
+   "dispatched": "p2"
+  },
+  "prefill in_proj_qkv TESSERA_BF16_K1 q1024 M64": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_BF16_K1 q1024 M64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.56,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 2065.3941109129746,
+     "eval_us_min": 1707.5717478292063,
+     "eval_us_max": 2112.099541894471,
+     "build_us_median": 6.8136545855345,
+     "calls_per_rep": 72,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 4.089268946480439,
+     "TFLOPS": 1.0397452169797943
+    },
+    "p2": {
+     "eval_us_median": 1408.3298608764178,
+     "eval_us_min": 830.461791742386,
+     "eval_us_max": 1412.3877222623883,
+     "build_us_median": 6.091430097714894,
+     "calls_per_rep": 72,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 5.997140467322052,
+     "TFLOPS": 1.5248442198503123
+    },
+    "p1": {
+     "eval_us_median": 326.85018240842095,
+     "eval_us_min": 324.48713893335264,
+     "eval_us_max": 370.2494820269446,
+     "build_us_median": 10.179142312457165,
+     "calls_per_rep": 324,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 25.84043838606834,
+     "TFLOPS": 6.5702384871750725
+    }
+   },
+   "parity": 0.0007172912691647359,
+   "dispatched": "p2"
+  },
+  "prefill in_proj_qkv TESSERA_BF16_K1 q1024 M192": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_BF16_K1 q1024 M192",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.85,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 6212.08333177492,
+     "eval_us_min": 4788.701390174942,
+     "eval_us_max": 6339.473391158713,
+     "build_us_median": 6.478027595827977,
+     "calls_per_rep": 36,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 1.35960056375915,
+     "TFLOPS": 1.0370837929759804
+    },
+    "p2": {
+     "eval_us_median": 2601.112263315978,
+     "eval_us_min": 1963.2725695070499,
+     "eval_us_max": 3370.6458327489804,
+     "build_us_median": 6.510986066940758,
+     "calls_per_rep": 72,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 3.2470540080545542,
+     "TFLOPS": 2.4768061858994757
+    },
+    "p1": {
+     "eval_us_median": 442.83630891836117,
+     "eval_us_min": 440.27595579372866,
+     "eval_us_max": 446.7319799698002,
+     "build_us_median": 10.729821432115777,
+     "calls_per_rep": 252,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 19.072401765405033,
+     "TFLOPS": 14.548154282416112
+    }
+   },
+   "parity": 0.0009443345466970012,
+   "dispatched": "p1"
+  },
+  "prefill in_proj_qkv TESSERA_BF16_K1 q1024 M512": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_BF16_K1 q1024 M512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.68,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 15235.660888720304,
+     "eval_us_min": 14111.832165831907,
+     "eval_us_max": 16224.060168800253,
+     "build_us_median": 7.530082560454805,
+     "calls_per_rep": 36,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 0.5543541603930648,
+     "TFLOPS": 1.1276090554574556
+    },
+    "p2": {
+     "eval_us_median": 7059.394666511152,
+     "eval_us_min": 5132.958331766228,
+     "eval_us_max": 9883.371527798266,
+     "build_us_median": 7.383082346576783,
+     "calls_per_rep": 36,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 1.1964130635827028,
+     "TFLOPS": 2.433617894392427
+    },
+    "p1": {
+     "eval_us_median": 826.601846913238,
+     "eval_us_min": 815.7013960751808,
+     "eval_us_max": 871.9320079156508,
+     "build_us_median": 11.947346340295756,
+     "calls_per_rep": 144,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 10.217678597670139,
+     "TFLOPS": 20.78372949220284
+    }
+   },
+   "parity": 0.0008885766002555906,
+   "dispatched": "p1"
+  },
+  "prefill in_proj_qkv TESSERA_E4M3_K1 q1024 M8": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_E4M3_K1 q1024 M8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 90.53,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 181.67173744648952,
+     "eval_us_min": 180.72230905557097,
+     "eval_us_max": 185.47729287559213,
+     "build_us_median": 6.715544951188131,
+     "calls_per_rep": 468,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 46.49018123959822,
+     "TFLOPS": 1.4775851201349706
+    },
+    "p2": {
+     "eval_us_median": 161.6451164510282,
+     "eval_us_min": 159.34692904314338,
+     "eval_us_max": 162.4058184259209,
+     "build_us_median": 5.967591884351957,
+     "calls_per_rep": 576,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 52.24996699828401,
+     "TFLOPS": 1.6606468657611744
+    },
+    "p1": {
+     "eval_us_median": 197.1987202966538,
+     "eval_us_min": 193.15500076040308,
+     "eval_us_max": 199.46323511684236,
+     "build_us_median": 26.244931340886232,
+     "calls_per_rep": 468,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 42.829649134104024,
+     "TFLOPS": 1.3612433975037062
+    }
+   },
+   "parity": 0.000633968291502521,
+   "dispatched": "p2"
+  },
+  "prefill in_proj_qkv TESSERA_E4M3_K1 q1024 M64": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_E4M3_K1 q1024 M64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.63,
+    "idle_wait_s": 6.3
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 1650.6944456422286,
+     "eval_us_min": 1573.3020958982202,
+     "eval_us_max": 1667.249999526474,
+     "build_us_median": 6.465276884328988,
+     "calls_per_rep": 72,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 5.116605330742461,
+     "TFLOPS": 1.3009576991485472
+    },
+    "p2": {
+     "eval_us_median": 1008.5023144104828,
+     "eval_us_min": 787.1176747829412,
+     "eval_us_max": 1121.5165830907172,
+     "build_us_median": 6.21297362226027,
+     "calls_per_rep": 108,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 8.374747265639204,
+     "TFLOPS": 2.129378998257734
+    },
+    "p1": {
+     "eval_us_median": 252.37372546042835,
+     "eval_us_min": 251.1545162027081,
+     "eval_us_max": 257.7771972735516,
+     "build_us_median": 25.43784956085599,
+     "calls_per_rep": 360,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 33.466051129495675,
+     "TFLOPS": 8.509141132192546
+    }
+   },
+   "parity": 0.0009272986413273306,
+   "dispatched": "p2"
+  },
+  "prefill in_proj_qkv TESSERA_E4M3_K1 q1024 M192": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_E4M3_K1 q1024 M192",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.19,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 4807.8078899480815,
+     "eval_us_min": 4243.972222967487,
+     "eval_us_max": 4831.4560262952,
+     "build_us_median": 7.785889061374797,
+     "calls_per_rep": 36,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 1.7567157826040354,
+     "TFLOPS": 1.3399975813238183
+    },
+    "p2": {
+     "eval_us_median": 2051.6655101716797,
+     "eval_us_min": 1285.7388140185287,
+     "eval_us_max": 2184.64236240834,
+     "build_us_median": 7.033953874337452,
+     "calls_per_rep": 108,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 4.116632052411536,
+     "TFLOPS": 3.1401078353463707
+    },
+    "p1": {
+     "eval_us_median": 384.0785403366363,
+     "eval_us_min": 380.9958695441425,
+     "eval_us_max": 397.2627224385857,
+     "build_us_median": 28.610948310603227,
+     "calls_per_rep": 252,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 21.99016897064155,
+     "TFLOPS": 16.773785222036448
+    }
+   },
+   "parity": 0.001094002260529417,
+   "dispatched": "p1"
+  },
+  "prefill in_proj_qkv TESSERA_E4M3_K1 q1024 M512": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_E4M3_K1 q1024 M512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 94.93,
+    "idle_wait_s": 23.2
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 12517.810194468539,
+     "eval_us_min": 12448.03238983473,
+     "eval_us_max": 12858.8182786997,
+     "build_us_median": 6.385415973555711,
+     "calls_per_rep": 36,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 0.674714815833536,
+     "TFLOPS": 1.3724340693064323
+    },
+    "p2": {
+     "eval_us_median": 5754.784722941824,
+     "eval_us_min": 4395.796277094632,
+     "eval_us_max": 6421.047443937924,
+     "build_us_median": 7.174776530721121,
+     "calls_per_rep": 36,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 1.4676399564226377,
+     "TFLOPS": 2.9853191754526165
+    },
+    "p1": {
+     "eval_us_median": 801.3900417912131,
+     "eval_us_min": 798.5081036976125,
+     "eval_us_max": 820.2693813169996,
+     "build_us_median": 28.16522222322722,
+     "calls_per_rep": 144,
+     "copies": 36,
+     "bytes_per_call": 8445952,
+     "GBps": 10.53912771504145,
+     "TFLOPS": 21.437587551750347
+    }
+   },
+   "parity": 0.0010985315561736916,
+   "dispatched": "p1"
+  },
+  "prefill in_proj_qkv TESSERA_E2M1_K2 q896 M8": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_E2M1_K2 q896 M8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.74,
+    "idle_wait_s": 11.9
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 204.37044067642628,
+     "eval_us_min": 203.73202990610284,
+     "eval_us_max": 205.7129926415104,
+     "build_us_median": 6.607713043203443,
+     "calls_per_rep": 429,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 38.6012770432411,
+     "TFLOPS": 1.313474958078727
+    },
+    "p2": {
+     "eval_us_median": 282.6411489986329,
+     "eval_us_min": 250.6404327085385,
+     "eval_us_max": 283.5638647994552,
+     "build_us_median": 5.883190573917495,
+     "calls_per_rep": 351,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 27.911576314877482,
+     "TFLOPS": 0.9497394733606124
+    },
+    "p1": {
+     "eval_us_median": 308.4548917516769,
+     "eval_us_min": 305.22567300959105,
+     "eval_us_max": 311.8764219720691,
+     "build_us_median": 10.158227520472135,
+     "calls_per_rep": 351,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 25.5757331491797,
+     "TFLOPS": 0.8702583851907437
+    }
+   },
+   "parity": 0.0004071907297104434,
+   "dispatched": "p2"
+  },
+  "prefill in_proj_qkv TESSERA_E2M1_K2 q896 M64": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_E2M1_K2 q896 M64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.9,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 1555.7767041266347,
+     "eval_us_min": 1553.6837700682765,
+     "eval_us_max": 1565.0993580213533,
+     "build_us_median": 6.794872789237743,
+     "calls_per_rep": 78,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 5.070753392228366,
+     "TFLOPS": 1.3803289651425468
+    },
+    "p2": {
+     "eval_us_median": 1165.0106837797878,
+     "eval_us_min": 1038.6659578682904,
+     "eval_us_max": 1167.2998547681377,
+     "build_us_median": 5.357556490816622,
+     "calls_per_rep": 117,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 6.771577385372016,
+     "TFLOPS": 1.8433166990646421
+    },
+    "p1": {
+     "eval_us_median": 321.81583922535464,
+     "eval_us_min": 320.01375952043026,
+     "eval_us_max": 325.8511021088522,
+     "build_us_median": 9.898231394636706,
+     "calls_per_rep": 312,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 24.513895956735922,
+     "TFLOPS": 6.673020362109039
+    }
+   },
+   "parity": 0.0007116893036238529,
+   "dispatched": "p2"
+  },
+  "prefill in_proj_qkv TESSERA_E2M1_K2 q896 M192": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_E2M1_K2 q896 M192",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.39,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 4748.658127843952,
+     "eval_us_min": 4694.375000559749,
+     "eval_us_max": 4804.088692300213,
+     "build_us_median": 7.683742576493667,
+     "calls_per_rep": 39,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 1.6613030013137309,
+     "TFLOPS": 1.3566887256474465
+    },
+    "p2": {
+     "eval_us_median": 1675.931089080106,
+     "eval_us_min": 1448.5379230254925,
+     "eval_us_max": 1989.7729612122741,
+     "build_us_median": 7.510153899112573,
+     "calls_per_rep": 78,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 4.707210249515769,
+     "TFLOPS": 3.84410253260244
+    },
+    "p1": {
+     "eval_us_median": 476.6778806503066,
+     "eval_us_min": 460.3358246306451,
+     "eval_us_max": 484.1757562154761,
+     "build_us_median": 12.484683086060816,
+     "calls_per_rep": 234,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 16.549876384525135,
+     "TFLOPS": 13.51531339195119
+    }
+   },
+   "parity": 0.0006323359132358889,
+   "dispatched": "p1"
+  },
+  "prefill in_proj_qkv TESSERA_E2M1_K2 q896 M512": {
+   "gate": {
+    "block": "prefill in_proj_qkv TESSERA_E2M1_K2 q896 M512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 94.56,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "gemv": {
+     "eval_us_median": 12421.693360337462,
+     "eval_us_min": 12127.50746307369,
+     "eval_us_max": 12652.041665158975,
+     "build_us_median": 7.400641408868325,
+     "calls_per_rep": 39,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 0.6350953747730961,
+     "TFLOPS": 1.3830537178494056
+    },
+    "p2": {
+     "eval_us_median": 4961.87284648514,
+     "eval_us_min": 4367.199792072942,
+     "eval_us_max": 6198.753205796656,
+     "build_us_median": 7.591896857588719,
+     "calls_per_rep": 39,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 1.589915792700801,
+     "TFLOPS": 3.4623759446334397
+    },
+    "p1": {
+     "eval_us_median": 841.462339173095,
+     "eval_us_min": 831.9700838257678,
+     "eval_us_max": 844.7721670680226,
+     "build_us_median": 11.458333271245161,
+     "calls_per_rep": 156,
+     "copies": 39,
+     "bytes_per_call": 7888960,
+     "GBps": 9.375297779520924,
+     "TFLOPS": 20.416682225948055
+    }
+   },
+   "parity": 0.0007889759869339459,
+   "dispatched": "p1"
+  },
+  "moe qwen4 TESSERA_BF16_K1 q1024 T1": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_BF16_K1 q1024 T1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.38,
+    "idle_wait_s": 11.9
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 117.7559221533182,
+     "eval_us_min": 116.3682549411212,
+     "eval_us_max": 137.8542676284982,
+     "build_us_median": 16.649814057803038,
+     "calls_per_rep": 408,
+     "copies": 24,
+     "bytes_per_call": 13123584,
+     "GBps": 111.447337509812,
+     "gpu_W_median": 24.731,
+     "samples": 15,
+     "GB_per_J": 4.506382172569325
+    },
+    "noop": {
+     "eval_us_median": 21.83748120573205,
+     "eval_us_min": 21.539416785588042,
+     "eval_us_max": 23.066462591474114,
+     "build_us_median": 4.646750568727058,
+     "calls_per_rep": 3408,
+     "copies": 24,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 39.12072443199577,
+     "eval_us_min": 38.84917496179696,
+     "eval_us_max": 42.18171088723466,
+     "build_us_median": 2.1680166658673743,
+     "calls_per_rep": 1920,
+     "copies": 24,
+     "bytes_per_call": 13123584,
+     "GBps": 335.4637264658264
+    },
+    "mlx_q4": {
+     "eval_us_median": 57.91894777668822,
+     "eval_us_min": 57.440561362621345,
+     "eval_us_max": 59.1751453778676,
+     "build_us_median": 2.842049439303772,
+     "calls_per_rep": 1224,
+     "copies": 24,
+     "bytes_per_call": 14155776,
+     "GBps": 244.40665004100012
+    }
+   },
+   "parity": 5.495411007090853e-06,
+   "plan": "decode",
+   "distinct_experts": 8,
+   "schedule": "gu rb32_mt1_s4_g2 dn rb32_mt1_s1_g4"
+  },
+  "moe qwen4 TESSERA_BF16_K1 q1024 T8": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_BF16_K1 q1024 T8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.23,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 841.9069837635526,
+     "eval_us_min": 832.9054622803457,
+     "eval_us_max": 1013.681843267897,
+     "build_us_median": 33.928714961243365,
+     "calls_per_rep": 52,
+     "copies": 4,
+     "bytes_per_call": 93095424,
+     "GBps": 110.57685206961723
+    },
+    "noop": {
+     "eval_us_median": 37.846749314652534,
+     "eval_us_min": 37.5908847316545,
+     "eval_us_max": 39.35704248863902,
+     "build_us_median": 5.597755682886756,
+     "calls_per_rep": 1236,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 372.9245399195209,
+     "eval_us_min": 364.936741600516,
+     "eval_us_max": 400.6802293313843,
+     "build_us_median": 2.850621350039289,
+     "calls_per_rep": 212,
+     "copies": 4,
+     "bytes_per_call": 93095424,
+     "GBps": 249.63608997168836
+    },
+    "mlx_q4": {
+     "eval_us_median": 435.38259766743676,
+     "eval_us_min": 424.08418509391294,
+     "eval_us_max": 461.79383813675184,
+     "build_us_median": 6.5705250259876875,
+     "calls_per_rep": 192,
+     "copies": 4,
+     "bytes_per_call": 100417536,
+     "GBps": 230.64205261759926
+    }
+   },
+   "parity": 5.5337036165910524e-06,
+   "plan": "decode",
+   "distinct_experts": 56.75,
+   "schedule": "gu rb32_mt1_s4_g2 dn rb32_mt1_s1_g4"
+  },
+  "moe qwen4 TESSERA_BF16_K1 q1024 T64": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_BF16_K1 q1024 T64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 95.94,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 4803.746229630302,
+     "eval_us_min": 4775.687501850453,
+     "eval_us_max": 4858.606013427066,
+     "build_us_median": 42.75958053767681,
+     "calls_per_rep": 22,
+     "copies": 2,
+     "bytes_per_call": 365922432,
+     "GBps": 76.17438859341274
+    },
+    "noop": {
+     "eval_us_median": 81.70266122010256,
+     "eval_us_min": 80.845897269519,
+     "eval_us_max": 82.37265049179317,
+     "build_us_median": 6.474203752876116,
+     "calls_per_rep": 756,
+     "copies": 2,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 606.0726956875865,
+     "eval_us_min": 601.9767816449234,
+     "eval_us_max": 608.1174766688152,
+     "build_us_median": 3.3515287552375432,
+     "calls_per_rep": 172,
+     "copies": 2,
+     "bytes_per_call": 365922432,
+     "GBps": 603.7599690658607
+    },
+    "mlx_q4": {
+     "eval_us_median": 2976.530680076822,
+     "eval_us_min": 2957.5758860172596,
+     "eval_us_max": 3026.939911411747,
+     "build_us_median": 11.873760205857893,
+     "calls_per_rep": 34,
+     "copies": 2,
+     "bytes_per_call": 394702848,
+     "GBps": 132.60499904869553
+    }
+   },
+   "parity": 6.362788554970672e-06,
+   "plan": "decode",
+   "distinct_experts": 223.0625,
+   "schedule": "gu rb16_mt2_s4_g2 dn rb16_mt2_s1_g4"
+  },
+  "moe qwen4 TESSERA_BF16_K1 q1024 T512": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_BF16_K1 q1024 T512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 93.08,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 9694.347255087147,
+     "eval_us_min": 9222.166661250716,
+     "eval_us_max": 9799.968771403655,
+     "build_us_median": 56.87157196613649,
+     "calls_per_rep": 12,
+     "copies": 2,
+     "bytes_per_call": 419954688,
+     "GBps": 43.319542507581126
+    },
+    "noop": {
+     "eval_us_median": 73.15610358812687,
+     "eval_us_min": 71.78081753503146,
+     "eval_us_max": 75.1996262336214,
+     "build_us_median": 6.732039137518611,
+     "calls_per_rep": 580,
+     "copies": 2,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 601.0965752305792,
+     "eval_us_min": 586.4134893807418,
+     "eval_us_max": 613.2644560078487,
+     "build_us_median": 4.019868998404811,
+     "calls_per_rep": 170,
+     "copies": 2,
+     "bytes_per_call": 419954688,
+     "GBps": 698.6476138861821
+    },
+    "mlx_q4": {
+     "eval_us_median": 23176.604183390737,
+     "eval_us_min": 22853.14566688612,
+     "eval_us_max": 24851.770838722587,
+     "build_us_median": 20.999830060948927,
+     "calls_per_rep": 6,
+     "copies": 2,
+     "bytes_per_call": 452984832,
+     "GBps": 19.544918160384633
+    }
+   },
+   "parity": 2.8023588489184845e-05,
+   "plan": "nax",
+   "distinct_experts": 256,
+   "schedule": "tm16 tn128"
+  },
+  "moe qwen4 TESSERA_E4M3_K1 q1024 T1": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_E4M3_K1 q1024 T1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.05,
+    "idle_wait_s": 6.3
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 117.88826530045343,
+     "eval_us_min": 115.92336003169683,
+     "eval_us_max": 169.85838426210518,
+     "build_us_median": 16.384794434998184,
+     "calls_per_rep": 336,
+     "copies": 24,
+     "bytes_per_call": 13123584,
+     "GBps": 111.3222250454942,
+     "gpu_W_median": 22.8575,
+     "samples": 15,
+     "GB_per_J": 4.870271247752125
+    },
+    "noop": {
+     "eval_us_median": 21.943240997144112,
+     "eval_us_min": 21.04638654546922,
+     "eval_us_max": 22.36666680569304,
+     "build_us_median": 4.9494037418352335,
+     "calls_per_rep": 2040,
+     "copies": 24,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 38.91244462768858,
+     "eval_us_min": 38.50998572571288,
+     "eval_us_max": 39.229759942937754,
+     "build_us_median": 2.06889484560992,
+     "calls_per_rep": 1056,
+     "copies": 24,
+     "bytes_per_call": 13123584,
+     "GBps": 337.2593042037192
+    },
+    "mlx_q4": {
+     "eval_us_median": 57.00690308567714,
+     "eval_us_min": 56.84677516417072,
+     "eval_us_max": 59.5854289149288,
+     "build_us_median": 2.7976038977648168,
+     "calls_per_rep": 1032,
+     "copies": 24,
+     "bytes_per_call": 14155776,
+     "GBps": 248.3168745147394
+    }
+   },
+   "parity": 1.1423752155938487e-05,
+   "plan": "decode",
+   "distinct_experts": 8,
+   "schedule": "gu rb16_mt1_s4_g2 dn rb32_mt1_s1_g4"
+  },
+  "moe qwen4 TESSERA_E4M3_K1 q1024 T8": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_E4M3_K1 q1024 T8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 92.74,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 910.5000148445149,
+     "eval_us_min": 909.4332156511134,
+     "eval_us_max": 914.6194994066129,
+     "build_us_median": 31.054540372946683,
+     "calls_per_rep": 68,
+     "copies": 4,
+     "bytes_per_call": 93095424,
+     "GBps": 102.2464826822631
+    },
+    "noop": {
+     "eval_us_median": 37.145806360375694,
+     "eval_us_min": 36.79169426616332,
+     "eval_us_max": 37.61248199944194,
+     "build_us_median": 5.815730811469765,
+     "calls_per_rep": 1468,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 363.8131032778841,
+     "eval_us_min": 360.06734961225396,
+     "eval_us_max": 371.8753173218473,
+     "build_us_median": 2.7650857573726038,
+     "calls_per_rep": 276,
+     "copies": 4,
+     "bytes_per_call": 93095424,
+     "GBps": 255.88804570596452
+    },
+    "mlx_q4": {
+     "eval_us_median": 425.4103721528924,
+     "eval_us_min": 424.5923251989458,
+     "eval_us_max": 438.19681339865105,
+     "build_us_median": 6.891544687497461,
+     "calls_per_rep": 232,
+     "copies": 4,
+     "bytes_per_call": 100417536,
+     "GBps": 236.0486310942836
+    }
+   },
+   "parity": 8.16107498330258e-06,
+   "plan": "decode",
+   "distinct_experts": 56.75,
+   "schedule": "gu rb16_mt1_s4_g2 dn rb32_mt1_s1_g4"
+  },
+  "moe qwen4 TESSERA_E4M3_K1 q1024 T64": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_E4M3_K1 q1024 T64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 91.69,
+    "idle_wait_s": 6.2
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 5570.104229263961,
+     "eval_us_min": 5564.4328240305185,
+     "eval_us_max": 5838.453653268516,
+     "build_us_median": 42.949117616646824,
+     "calls_per_rep": 18,
+     "copies": 2,
+     "bytes_per_call": 365922432,
+     "GBps": 65.69400085505282
+    },
+    "noop": {
+     "eval_us_median": 92.72138085413911,
+     "eval_us_min": 89.0112721017841,
+     "eval_us_max": 99.66515553052925,
+     "build_us_median": 7.10337452432363,
+     "calls_per_rep": 754,
+     "copies": 2,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 610.5776821427486,
+     "eval_us_min": 594.6897004511865,
+     "eval_us_max": 649.9083260731662,
+     "build_us_median": 3.3730647855383507,
+     "calls_per_rep": 170,
+     "copies": 2,
+     "bytes_per_call": 365922432,
+     "GBps": 599.3052853092164
+    },
+    "mlx_q4": {
+     "eval_us_median": 2999.2278774871547,
+     "eval_us_min": 2953.030586735729,
+     "eval_us_max": 3047.5650051170414,
+     "build_us_median": 13.12756006989409,
+     "calls_per_rep": 34,
+     "copies": 2,
+     "bytes_per_call": 394702848,
+     "GBps": 131.6014868235668
+    }
+   },
+   "parity": 7.502237377595321e-06,
+   "plan": "decode",
+   "distinct_experts": 223.0625,
+   "schedule": "gu rb8_mt2_s4_g2 dn rb16_mt2_s1_g4"
+  },
+  "moe qwen4 TESSERA_E4M3_K1 q1024 T512": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_E4M3_K1 q1024 T512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 95.54,
+    "idle_wait_s": 6.2
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 8548.493012009809,
+     "eval_us_min": 8171.3611822730545,
+     "eval_us_max": 8564.517338527367,
+     "build_us_median": 47.906156396493316,
+     "calls_per_rep": 12,
+     "copies": 2,
+     "bytes_per_call": 419954688,
+     "GBps": 49.1261661453082
+    },
+    "noop": {
+     "eval_us_median": 72.45202626412113,
+     "eval_us_min": 69.80988091374395,
+     "eval_us_max": 76.42957177117508,
+     "build_us_median": 7.169407268031304,
+     "calls_per_rep": 714,
+     "copies": 2,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 595.6579053056348,
+     "eval_us_min": 586.0717915256608,
+     "eval_us_max": 615.1860046862479,
+     "build_us_median": 3.6701536176344716,
+     "calls_per_rep": 166,
+     "copies": 2,
+     "bytes_per_call": 419954688,
+     "GBps": 705.0266340115461
+    },
+    "mlx_q4": {
+     "eval_us_median": 24617.72218036155,
+     "eval_us_min": 22780.708328355104,
+     "eval_us_max": 25329.78483941406,
+     "build_us_median": 24.24300570661823,
+     "calls_per_rep": 6,
+     "copies": 2,
+     "bytes_per_call": 452984832,
+     "GBps": 18.400761397874675
+    }
+   },
+   "parity": 4.7349372034524766e-05,
+   "plan": "nax",
+   "distinct_experts": 256,
+   "schedule": "tm16 tn128"
+  },
+  "moe qwen4 TESSERA_E2M1_K2 q896 T1": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_E2M1_K2 q896 T1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.97,
+    "idle_wait_s": 6.3
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 126.46213872358203,
+     "eval_us_min": 124.6544466434548,
+     "eval_us_max": 139.37299585310168,
+     "build_us_median": 18.28124648174987,
+     "calls_per_rep": 208,
+     "copies": 16,
+     "bytes_per_call": 19578880,
+     "GBps": 154.82009238191878,
+     "gpu_W_median": 29.971,
+     "samples": 15,
+     "GB_per_J": 5.165663220510453
+    },
+    "noop": {
+     "eval_us_median": 22.295306649609618,
+     "eval_us_min": 22.140696690770287,
+     "eval_us_max": 22.773120273483496,
+     "build_us_median": 5.668323242313933,
+     "calls_per_rep": 2896,
+     "copies": 16,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 56.20370561869263,
+     "eval_us_min": 55.793854160044624,
+     "eval_us_max": 56.38759880021996,
+     "build_us_median": 2.122524210228872,
+     "calls_per_rep": 1296,
+     "copies": 16,
+     "bytes_per_call": 19578880,
+     "GBps": 348.35567841079
+    },
+    "mlx_q4": {
+     "eval_us_median": 63.95926055568589,
+     "eval_us_min": 63.71832110644764,
+     "eval_us_max": 69.57569991617962,
+     "build_us_median": 3.0335712873325873,
+     "calls_per_rep": 1168,
+     "copies": 16,
+     "bytes_per_call": 14155776,
+     "GBps": 221.3248852005618
+    }
+   },
+   "parity": 7.405715272854514e-06,
+   "plan": "decode",
+   "distinct_experts": 8,
+   "schedule": "gu rb8_mt1_s4_g2 dn rb16_mt1_s1_g4"
+  },
+  "moe qwen4 TESSERA_E2M1_K2 q896 T8": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_E2M1_K2 q896 T8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.65,
+    "idle_wait_s": 6.3
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 1015.0512799811668,
+     "eval_us_min": 1012.1848034218717,
+     "eval_us_max": 1109.2104787866658,
+     "build_us_median": 35.33546203890672,
+     "calls_per_rep": 39,
+     "copies": 3,
+     "bytes_per_call": 138887680,
+     "GBps": 136.82823985264756
+    },
+    "noop": {
+     "eval_us_median": 46.51553365924729,
+     "eval_us_min": 45.93965664726428,
+     "eval_us_max": 48.28844437889554,
+     "build_us_median": 7.200450271698731,
+     "calls_per_rep": 1149,
+     "copies": 3,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 530.828960779074,
+     "eval_us_min": 521.7017268909043,
+     "eval_us_max": 534.859275559715,
+     "build_us_median": 3.436012520340451,
+     "calls_per_rep": 114,
+     "copies": 3,
+     "bytes_per_call": 138887680,
+     "GBps": 261.6429966371103
+    },
+    "mlx_q4": {
+     "eval_us_median": 436.0117336623689,
+     "eval_us_min": 428.32301706712474,
+     "eval_us_max": 459.7877522405141,
+     "build_us_median": 4.763873174595528,
+     "calls_per_rep": 117,
+     "copies": 3,
+     "bytes_per_call": 100417536,
+     "GBps": 230.30925144266774
+    }
+   },
+   "parity": 7.729127104944705e-06,
+   "plan": "decode",
+   "distinct_experts": 56.75,
+   "schedule": "gu rb8_mt1_s4_g2 dn rb16_mt1_s1_g4"
+  },
+  "moe qwen4 TESSERA_E2M1_K2 q896 T64": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_E2M1_K2 q896 T64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.4,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 6257.453067519236,
+     "eval_us_min": 6213.580818439368,
+     "eval_us_max": 6523.640695377253,
+     "build_us_median": 43.690008169505745,
+     "calls_per_rep": 16,
+     "copies": 2,
+     "bytes_per_call": 545914240,
+     "GBps": 87.24224282778798
+    },
+    "noop": {
+     "eval_us_median": 90.26696188952918,
+     "eval_us_min": 89.74101295747651,
+     "eval_us_max": 92.28929411619902,
+     "build_us_median": 8.02846204306574,
+     "calls_per_rep": 774,
+     "copies": 2,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 844.0642106178843,
+     "eval_us_min": 838.0406576239305,
+     "eval_us_max": 879.5126264945405,
+     "build_us_median": 1.9784669437613642,
+     "calls_per_rep": 122,
+     "copies": 2,
+     "bytes_per_call": 545914240,
+     "GBps": 646.7686144403301
+    },
+    "mlx_q4": {
+     "eval_us_median": 2991.9840778936355,
+     "eval_us_min": 2957.7794245115538,
+     "eval_us_max": 3242.500003098565,
+     "build_us_median": 12.795307317419965,
+     "calls_per_rep": 34,
+     "copies": 2,
+     "bytes_per_call": 394702848,
+     "GBps": 131.92010309021157
+    }
+   },
+   "parity": 7.010170655881775e-06,
+   "plan": "decode",
+   "distinct_experts": 223.0625,
+   "schedule": "gu rb4_mt2_s4_g2 dn rb8_mt2_s1_g4"
+  },
+  "moe qwen4 TESSERA_E2M1_K2 q896 T512": {
+   "gate": {
+    "block": "moe qwen4 TESSERA_E2M1_K2 q896 T512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 90.66,
+    "idle_wait_s": 23.2
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 9336.80209952096,
+     "eval_us_min": 9137.302016218504,
+     "eval_us_max": 9755.763981956989,
+     "build_us_median": 62.97574145719409,
+     "calls_per_rep": 12,
+     "copies": 2,
+     "bytes_per_call": 626524160,
+     "GBps": 67.1026496354833
+    },
+    "noop": {
+     "eval_us_median": 71.98727123060189,
+     "eval_us_min": 70.07516218983956,
+     "eval_us_max": 73.45737498954135,
+     "build_us_median": 8.25989836892855,
+     "calls_per_rep": 904,
+     "copies": 2,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 884.789203972382,
+     "eval_us_min": 877.4893822037947,
+     "eval_us_max": 933.3435426292531,
+     "build_us_median": 2.5960616767406464,
+     "calls_per_rep": 118,
+     "copies": 2,
+     "bytes_per_call": 626524160,
+     "GBps": 708.1055659213903
+    },
+    "mlx_q4": {
+     "eval_us_median": 24511.208311499406,
+     "eval_us_min": 23193.923640064895,
+     "eval_us_max": 24781.61114656056,
+     "build_us_median": 21.743180695921183,
+     "calls_per_rep": 6,
+     "copies": 2,
+     "bytes_per_call": 452984832,
+     "GBps": 18.48072221668006
+    }
+   },
+   "parity": 3.3770743680898984e-05,
+   "plan": "nax",
+   "distinct_experts": 256,
+   "schedule": "tm16 tn128"
+  },
+  "moe lfm25 TESSERA_BF16_K1 q1024 T1": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_BF16_K1 q1024 T1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.48,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 192.19807581976056,
+     "eval_us_min": 188.40800845422424,
+     "eval_us_max": 215.09742453837626,
+     "build_us_median": 18.914416432380676,
+     "calls_per_rep": 130,
+     "copies": 13,
+     "bytes_per_call": 24489984,
+     "GBps": 127.42054724297141,
+     "gpu_W_median": 27.313000000000002,
+     "samples": 15,
+     "GB_per_J": 4.66519779017213
+    },
+    "noop": {
+     "eval_us_median": 16.003416604402226,
+     "eval_us_min": 15.052822219510363,
+     "eval_us_max": 16.453833653567692,
+     "build_us_median": 4.881339617328257,
+     "calls_per_rep": 2925,
+     "copies": 13,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 101.81268623385292,
+     "eval_us_min": 99.71365099772811,
+     "eval_us_max": 104.98340169970807,
+     "build_us_median": 2.474361278403264,
+     "calls_per_rep": 650,
+     "copies": 13,
+     "bytes_per_call": 24489984,
+     "GBps": 240.5396115740342
+    },
+    "mlx_q4": {
+     "eval_us_median": 109.48597915997668,
+     "eval_us_min": 107.10891549204281,
+     "eval_us_max": 115.8893677971459,
+     "build_us_median": 3.397149727219245,
+     "calls_per_rep": 728,
+     "copies": 13,
+     "bytes_per_call": 24772608,
+     "GBps": 226.26283465760693
+    }
+   },
+   "parity": 3.585172615993008e-06,
+   "plan": "decode",
+   "distinct_experts": 4,
+   "schedule": "gu rb32_mt1_s4_g2 dn rb32_mt1_s1_g4"
+  },
+  "moe lfm25 TESSERA_BF16_K1 q1024 T8": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_BF16_K1 q1024 T8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.67,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 1336.1284606313955,
+     "eval_us_min": 1333.4699340500972,
+     "eval_us_max": 1352.9548757813043,
+     "build_us_median": 29.665537618307603,
+     "calls_per_rep": 72,
+     "copies": 4,
+     "bytes_per_call": 130103040,
+     "GBps": 97.37315223307124
+    },
+    "noop": {
+     "eval_us_median": 37.92935972967101,
+     "eval_us_min": 37.78640061100477,
+     "eval_us_max": 40.516391080932166,
+     "build_us_median": 5.745852969683954,
+     "calls_per_rep": 844,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 282.5530848765213,
+     "eval_us_min": 279.8402766486452,
+     "eval_us_max": 284.58840790249053,
+     "build_us_median": 2.6403684473951303,
+     "calls_per_rep": 336,
+     "copies": 4,
+     "bytes_per_call": 130103040,
+     "GBps": 460.45520988332646
+    },
+    "mlx_q4": {
+     "eval_us_median": 656.6234831033008,
+     "eval_us_min": 648.2761860492506,
+     "eval_us_max": 670.5469834352178,
+     "build_us_median": 7.7104328998497556,
+     "calls_per_rep": 140,
+     "copies": 4,
+     "bytes_per_call": 131604480,
+     "GBps": 200.42609408061003
+    }
+   },
+   "parity": 4.184639772293074e-06,
+   "plan": "decode",
+   "distinct_experts": 21.25,
+   "schedule": "gu rb32_mt1_s4_g2 dn rb32_mt1_s1_g4"
+  },
+  "moe lfm25 TESSERA_BF16_K1 q1024 T64": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_BF16_K1 q1024 T64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 93.66,
+    "idle_wait_s": 6.2
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 2842.1469970554526,
+     "eval_us_min": 2792.159745392079,
+     "eval_us_max": 3106.87386081554,
+     "build_us_median": 39.80089483472208,
+     "calls_per_rep": 36,
+     "copies": 4,
+     "bytes_per_call": 195919872,
+     "GBps": 68.93375754420116
+    },
+    "noop": {
+     "eval_us_median": 39.03941690088741,
+     "eval_us_min": 36.58050080953194,
+     "eval_us_max": 42.385099649934766,
+     "build_us_median": 6.032985665521879,
+     "calls_per_rep": 796,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 286.2337402425843,
+     "eval_us_min": 282.2022403806175,
+     "eval_us_max": 308.87943888423825,
+     "build_us_median": 2.441832670805658,
+     "calls_per_rep": 328,
+     "copies": 4,
+     "bytes_per_call": 195919872,
+     "GBps": 684.4751140587307
+    },
+    "mlx_q4": {
+     "eval_us_median": 4518.317757174373,
+     "eval_us_min": 4444.2395931885885,
+     "eval_us_max": 4987.092043544787,
+     "build_us_median": 12.394084478728473,
+     "calls_per_rep": 24,
+     "copies": 4,
+     "bytes_per_call": 198180864,
+     "GBps": 43.86164821748541
+    }
+   },
+   "parity": 2.3312026264439913e-05,
+   "plan": "nax",
+   "distinct_experts": 32,
+   "schedule": "tm16 tn128"
+  },
+  "moe lfm25 TESSERA_BF16_K1 q1024 T512": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_BF16_K1 q1024 T512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 97.29,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 13027.182256337255,
+     "eval_us_min": 12805.572871002369,
+     "eval_us_max": 14203.26049264986,
+     "build_us_median": 37.239500670693815,
+     "calls_per_rep": 8,
+     "copies": 4,
+     "bytes_per_call": 195919872,
+     "GBps": 15.03931304136718
+    },
+    "noop": {
+     "eval_us_median": 36.725574969559126,
+     "eval_us_min": 35.79049256299377,
+     "eval_us_max": 37.48228451800778,
+     "build_us_median": 5.659399443845215,
+     "calls_per_rep": 1520,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 277.1358967840891,
+     "eval_us_min": 273.65428292849924,
+     "eval_us_max": 281.185532837887,
+     "build_us_median": 2.6817286304910395,
+     "calls_per_rep": 340,
+     "copies": 4,
+     "bytes_per_call": 195919872,
+     "GBps": 706.9451279082665
+    },
+    "mlx_q4": {
+     "eval_us_median": 35738.69800311513,
+     "eval_us_min": 35136.66649814695,
+     "eval_us_max": 36759.948008693755,
+     "build_us_median": 12.447737390175462,
+     "calls_per_rep": 4,
+     "copies": 4,
+     "bytes_per_call": 198180864,
+     "GBps": 5.5452737529141585
+    }
+   },
+   "parity": 2.2055046351186267e-05,
+   "plan": "nax",
+   "distinct_experts": 32,
+   "schedule": "tm32 tn128"
+  },
+  "moe lfm25 TESSERA_E4M3_K1 q1024 T1": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_E4M3_K1 q1024 T1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 99.13,
+    "idle_wait_s": 11.9
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 231.16630132822596,
+     "eval_us_min": 229.92701992976686,
+     "eval_us_max": 236.83468906275004,
+     "build_us_median": 17.050674705925953,
+     "calls_per_rep": 338,
+     "copies": 13,
+     "bytes_per_call": 24489984,
+     "GBps": 105.94097781245124,
+     "gpu_W_median": 21.286,
+     "samples": 15,
+     "GB_per_J": 4.977026111643862
+    },
+    "noop": {
+     "eval_us_median": 15.40435539497124,
+     "eval_us_min": 15.023588202893734,
+     "eval_us_max": 17.457489783947285,
+     "build_us_median": 5.134855509623066,
+     "calls_per_rep": 2275,
+     "copies": 13,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 99.8510968668434,
+     "eval_us_min": 98.4690634187502,
+     "eval_us_max": 105.25195475799055,
+     "build_us_median": 2.5503937867430286,
+     "calls_per_rep": 936,
+     "copies": 13,
+     "bytes_per_call": 24489984,
+     "GBps": 245.2650473400273
+    },
+    "mlx_q4": {
+     "eval_us_median": 107.26989425387758,
+     "eval_us_min": 106.11101925071695,
+     "eval_us_max": 108.5050280863019,
+     "build_us_median": 3.4077165571760277,
+     "calls_per_rep": 754,
+     "copies": 13,
+     "bytes_per_call": 24772608,
+     "GBps": 230.93719046063592
+    }
+   },
+   "parity": 5.222508046164594e-06,
+   "plan": "decode",
+   "distinct_experts": 4,
+   "schedule": "gu rb16_mt1_s4_g2 dn rb32_mt1_s1_g4"
+  },
+  "moe lfm25 TESSERA_E4M3_K1 q1024 T8": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_E4M3_K1 q1024 T8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 90.41,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 1464.820484055535,
+     "eval_us_min": 1456.5324407372186,
+     "eval_us_max": 1491.166658096892,
+     "build_us_median": 30.43136573122705,
+     "calls_per_rep": 68,
+     "copies": 4,
+     "bytes_per_call": 130103040,
+     "GBps": 88.81841933271836
+    },
+    "noop": {
+     "eval_us_median": 37.104567434270955,
+     "eval_us_min": 36.55116263981671,
+     "eval_us_max": 39.440855271906656,
+     "build_us_median": 6.171711664913803,
+     "calls_per_rep": 1256,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 281.7339486415114,
+     "eval_us_min": 278.6314782604356,
+     "eval_us_max": 283.67757982136135,
+     "build_us_median": 2.736019600621041,
+     "calls_per_rep": 340,
+     "copies": 4,
+     "bytes_per_call": 130103040,
+     "GBps": 461.79397487360626
+    },
+    "mlx_q4": {
+     "eval_us_median": 677.5711719658123,
+     "eval_us_min": 667.1328188127114,
+     "eval_us_max": 686.5034681848354,
+     "build_us_median": 9.91203382404314,
+     "calls_per_rep": 144,
+     "copies": 4,
+     "bytes_per_call": 131604480,
+     "GBps": 194.22975097683212
+    }
+   },
+   "parity": 4.812443324335492e-06,
+   "plan": "decode",
+   "distinct_experts": 21.25,
+   "schedule": "gu rb16_mt1_s4_g2 dn rb32_mt1_s1_g4"
+  },
+  "moe lfm25 TESSERA_E4M3_K1 q1024 T64": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_E4M3_K1 q1024 T64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 93.1,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 2486.102079274133,
+     "eval_us_min": 2471.328104729764,
+     "eval_us_max": 2514.637471176684,
+     "build_us_median": 27.36878232099116,
+     "calls_per_rep": 40,
+     "copies": 4,
+     "bytes_per_call": 195919872,
+     "GBps": 78.80604486570508
+    },
+    "noop": {
+     "eval_us_median": 37.23892347727771,
+     "eval_us_min": 36.31288998669651,
+     "eval_us_max": 37.94336762988702,
+     "build_us_median": 5.882025747903741,
+     "calls_per_rep": 1192,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 282.280396683799,
+     "eval_us_min": 277.22317540525074,
+     "eval_us_max": 286.5925085429541,
+     "build_us_median": 2.863121164195678,
+     "calls_per_rep": 340,
+     "copies": 4,
+     "bytes_per_call": 195919872,
+     "GBps": 694.0612040426699
+    },
+    "mlx_q4": {
+     "eval_us_median": 4501.713546536242,
+     "eval_us_min": 4419.036413310096,
+     "eval_us_max": 4579.612781526521,
+     "build_us_median": 12.152842828072608,
+     "calls_per_rep": 24,
+     "copies": 4,
+     "bytes_per_call": 198180864,
+     "GBps": 44.02342840149981
+    }
+   },
+   "parity": 3.4515717021979426e-05,
+   "plan": "nax",
+   "distinct_experts": 32,
+   "schedule": "tm16 tn128"
+  },
+  "moe lfm25 TESSERA_E4M3_K1 q1024 T512": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_E4M3_K1 q1024 T512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 93.92,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 10814.861006413897,
+     "eval_us_min": 10748.156249367943,
+     "eval_us_max": 11480.805502894023,
+     "build_us_median": 39.51392136514187,
+     "calls_per_rep": 12,
+     "copies": 4,
+     "bytes_per_call": 195919872,
+     "GBps": 18.115801200201012
+    },
+    "noop": {
+     "eval_us_median": 36.567679365454396,
+     "eval_us_min": 35.75977648640759,
+     "eval_us_max": 37.06902350525665,
+     "build_us_median": 6.059264044531367,
+     "calls_per_rep": 1496,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 277.14594770840046,
+     "eval_us_min": 276.8017047965697,
+     "eval_us_max": 289.9231814852276,
+     "build_us_median": 2.7990658032562,
+     "calls_per_rep": 332,
+     "copies": 4,
+     "bytes_per_call": 195919872,
+     "GBps": 706.9194899654005
+    },
+    "mlx_q4": {
+     "eval_us_median": 35922.46875632554,
+     "eval_us_min": 35326.1562413536,
+     "eval_us_max": 37396.145751699805,
+     "build_us_median": 15.270983567461371,
+     "calls_per_rep": 4,
+     "copies": 4,
+     "bytes_per_call": 198180864,
+     "GBps": 5.516905459486344
+    }
+   },
+   "parity": 3.0163229255457892e-05,
+   "plan": "nax",
+   "distinct_experts": 32,
+   "schedule": "tm32 tn128"
+  },
+  "moe lfm25 TESSERA_E2M1_K2 q896 T1": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_E2M1_K2 q896 T1",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.07,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 225.2991169890655,
+     "eval_us_min": 224.67838477626043,
+     "eval_us_max": 244.46074894513004,
+     "build_us_median": 19.317513631124584,
+     "calls_per_rep": 224,
+     "copies": 14,
+     "bytes_per_call": 22761472,
+     "GBps": 101.02779053991893,
+     "gpu_W_median": 31.3985,
+     "samples": 15,
+     "GB_per_J": 3.2175992655674293
+    },
+    "noop": {
+     "eval_us_median": 25.16595650576874,
+     "eval_us_min": 24.499332821406014,
+     "eval_us_max": 29.009318741672967,
+     "build_us_median": 5.83882741681249,
+     "calls_per_rep": 1820,
+     "copies": 14,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 95.83205439635002,
+     "eval_us_min": 94.49819436686455,
+     "eval_us_max": 98.1911645646264,
+     "build_us_median": 1.8152644102252564,
+     "calls_per_rep": 784,
+     "copies": 14,
+     "bytes_per_call": 22761472,
+     "GBps": 237.51418190265701
+    },
+    "mlx_q4": {
+     "eval_us_median": 106.13701200451364,
+     "eval_us_min": 106.11521179920861,
+     "eval_us_max": 111.0568810435762,
+     "build_us_median": 3.4620105470349265,
+     "calls_per_rep": 770,
+     "copies": 14,
+     "bytes_per_call": 24772608,
+     "GBps": 233.4021613397832
+    }
+   },
+   "parity": 4.5567220007413225e-06,
+   "plan": "decode",
+   "distinct_experts": 4,
+   "schedule": "gu rb8_mt1_s4_g2 dn rb16_mt1_s1_g4"
+  },
+  "moe lfm25 TESSERA_E2M1_K2 q896 T8": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_E2M1_K2 q896 T8",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 95.05,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 1576.2750020561118,
+     "eval_us_min": 1572.6187673863024,
+     "eval_us_max": 1591.8285178486258,
+     "build_us_median": 30.23400204256177,
+     "calls_per_rep": 60,
+     "copies": 4,
+     "bytes_per_call": 120920320,
+     "GBps": 76.71270548747528
+    },
+    "noop": {
+     "eval_us_median": 38.09029701154543,
+     "eval_us_min": 37.40202712351343,
+     "eval_us_max": 41.108846387294264,
+     "build_us_median": 6.547051826906711,
+     "calls_per_rep": 988,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 254.86709476497612,
+     "eval_us_min": 251.94013448383072,
+     "eval_us_max": 257.7650363826634,
+     "build_us_median": 2.581386606356031,
+     "calls_per_rep": 380,
+     "copies": 4,
+     "bytes_per_call": 120920320,
+     "GBps": 474.4446124420487
+    },
+    "mlx_q4": {
+     "eval_us_median": 657.7333227531718,
+     "eval_us_min": 653.5532842722855,
+     "eval_us_max": 663.0398565903306,
+     "build_us_median": 8.68185722668256,
+     "calls_per_rep": 140,
+     "copies": 4,
+     "bytes_per_call": 131604480,
+     "GBps": 200.08790104950685
+    }
+   },
+   "parity": 4.65775167853923e-06,
+   "plan": "decode",
+   "distinct_experts": 21.25,
+   "schedule": "gu rb8_mt1_s4_g2 dn rb16_mt1_s1_g4"
+  },
+  "moe lfm25 TESSERA_E2M1_K2 q896 T64": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_E2M1_K2 q896 T64",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.49,
+    "idle_wait_s": 6.2
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 2834.3112171569373,
+     "eval_us_min": 2826.0351537028328,
+     "eval_us_max": 2903.927092120284,
+     "build_us_median": 28.388029022607952,
+     "calls_per_rep": 32,
+     "copies": 4,
+     "bytes_per_call": 182091776,
+     "GBps": 64.24551224217855
+    },
+    "noop": {
+     "eval_us_median": 40.008610947531345,
+     "eval_us_min": 38.49607259788782,
+     "eval_us_max": 46.84447221366441,
+     "build_us_median": 6.7138699532050445,
+     "calls_per_rep": 692,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 257.54594341075665,
+     "eval_us_min": 255.22570164563757,
+     "eval_us_max": 258.62487349917905,
+     "build_us_median": 2.2316105767256684,
+     "calls_per_rep": 360,
+     "copies": 4,
+     "bytes_per_call": 182091776,
+     "GBps": 707.0263797926889
+    },
+    "mlx_q4": {
+     "eval_us_median": 4462.43579305398,
+     "eval_us_min": 4417.06240720426,
+     "eval_us_max": 4478.229166124947,
+     "build_us_median": 10.652831406332552,
+     "calls_per_rep": 24,
+     "copies": 4,
+     "bytes_per_call": 198180864,
+     "GBps": 44.41091663626379
+    }
+   },
+   "parity": 2.2871287171751973e-05,
+   "plan": "nax",
+   "distinct_experts": 32,
+   "schedule": "tm16 tn128"
+  },
+  "moe lfm25 TESSERA_E2M1_K2 q896 T512": {
+   "gate": {
+    "block": "moe lfm25 TESSERA_E2M1_K2 q896 T512",
+    "lock_wait_s": 0.0,
+    "power": "AC Power",
+    "ac_wait_s": 0.0,
+    "idle_pct": 96.46,
+    "idle_wait_s": 0.6
+   },
+   "arms": {
+    "tessera": {
+     "eval_us_median": 12898.937493446283,
+     "eval_us_min": 12797.828123439103,
+     "eval_us_max": 12911.614496260881,
+     "build_us_median": 36.31251456681639,
+     "calls_per_rep": 8,
+     "copies": 4,
+     "bytes_per_call": 182091776,
+     "GBps": 14.116804278842155
+    },
+    "noop": {
+     "eval_us_median": 38.737064729238746,
+     "eval_us_min": 37.226552587838555,
+     "eval_us_max": 38.83243634875729,
+     "build_us_median": 6.537088584892525,
+     "calls_per_rep": 1212,
+     "copies": 4,
+     "bytes_per_call": 0,
+     "GBps": null
+    },
+    "stream": {
+     "eval_us_median": 254.71530883805823,
+     "eval_us_min": 253.72415810124946,
+     "eval_us_max": 256.11229822970927,
+     "build_us_median": 2.623542386572808,
+     "calls_per_rep": 400,
+     "copies": 4,
+     "bytes_per_call": 182091776,
+     "GBps": 714.883517722798
+    },
+    "mlx_q4": {
+     "eval_us_median": 35085.47923411243,
+     "eval_us_min": 34969.051979715005,
+     "eval_us_max": 35437.56250292063,
+     "build_us_median": 19.406259525567293,
+     "calls_per_rep": 4,
+     "copies": 4,
+     "bytes_per_call": 198180864,
+     "GBps": 5.648515235536969
+    }
+   },
+   "parity": 2.7229525696939633e-05,
+   "plan": "nax",
+   "distinct_experts": 32,
+   "schedule": "tm32 tn128"
+  }
+ }
+}

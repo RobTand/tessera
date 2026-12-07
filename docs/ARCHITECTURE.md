@@ -13494,7 +13494,7 @@ bindings.
 
 `metal_planes` and `metal_reference` prepare and check the window wire's planes for a Metal kernel.
 They run on any host with torch and NumPy. Nothing executes on a GPU, and `runtime_contract.json` makes no claim about Metal.
-No module under `src/tessera/` imports either one, and neither imports `mlx`, `triton`, `vllm` or `routed_fused`.
+Outside the Metal lane (`metal_ops` and `metal_modules`, below) no module under `src/tessera/` imports either one, and neither imports `mlx`, `triton`, `vllm` or `routed_fused`.
 Preparing planes loads none of `mlx`, `triton`, `vllm`, `tessera.kernel_wire` or `tessera.routed_fused`; `tests/test_metal_planes.py` blocks each and checks `sys.modules`.
 
 The planes are the bytes of the CPU preparers, not a new quantization.
@@ -13539,3 +13539,35 @@ A non-mapping `modules`, a non-local shard filename (`_leaf`), a wire tensor the
 `metal_ngram` serves Qwen4's n-gram (PLE) table from the checkpoint's own bytes: one read-only `mmap` per file and one `uint16` view per shard, each addressed by its own header byte range, so a mixed file is read the same way as a pure one.
 It is 0 B GPU-resident. `checkpoint_files.tensor_header` is the one safetensors header reader; `table_from_checkpoint` takes `expected_dim` from its caller and refuses by tensor name a non-local shard filename, a missing tensor, a dtype other than BF16, a shape other than `[r, expected_dim]`, unequal shards or bytes outside the file, and `gather` refuses a row outside `0..rows-1` before it reads.
 Both modules are leaves; `metal_serve` (not yet written) will bind them to `mlx`.
+
+### Metal kernels (unattested, tessera#2567)
+
+Three modules execute the planes on an Apple Silicon GPU through MLX. The import graph goes one way: `metal_kernels` <- `metal_ops` <- `metal_modules`.
+
+- `metal_kernels` imports only the standard library and `mlx.core`. It holds every kernel as MSL 4.1 text in Python strings, and `mx.fast.metal_kernel` compiles that text. The repository holds no `.metal` file.
+  Before a source compiles, `_kernel` adds up every `threadgroup` array that the source declares. A source above 32,768 B (the M5 Pro's `maxThreadgroupMemoryLength`) is refused with its kernel name.
+- `metal_ops` uploads planes once. Each buffer is checked for its exact dtype and for 16-byte alignment, and words get `PAD_WORDS` zero words after them.
+  A dense unit is a projection of one expert, so dense and routed units use one upload, one GEMV body and one NAX body.
+  E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
+- The upload refuses values that the GPU would flush to zero (FTZ): a `row_scale` in `(0, 2^-126)` and an E2M1 block scale `fl32(e4m3 * global_scale)` in `(0, 2^-125)`.
+  A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
+- Dense dispatch (`dense_path`):
+  - The GEMV serves `M <= 4`, and every `M` when `K % 32 != 0`.
+  - P2 serves `4 < M < 64`: each K step decodes B into threadgroup memory, then a `matmul2d` runs.
+  - P1 serves `M >= 64`: whole tiles are decoded into a device chunk, then a `matmul2d` runs (`#2647` tracks the `M = 5..64` crossover sweep).
+- Routed dispatch (`routed_plan`):
+  - The GEMV path serves the call while `M_e = ceil(T k / E) < 3` (or when `K % 32 != 0`, capped at `MT_MAX`). At `T == 1` it keeps router order.
+  - Grouped NAX serves `M_e >= 3`, after a one-threadgroup GPU route kernel puts the pairs into buckets by expert.
+  - `h` stays FP32 between gate/up and down.
+- No path reads device ids back to the host. A kernel reads each id at its own integer dtype and compares it as a 64-bit value. An id outside the range gives a NaN row and reads no plane. Out-of-range host ids passed to `gather_rows` are refused by name; routed indices must be an integer `mx.array`.
+- Numerics:
+  - The GEMV accumulates with `fma`, reduces lanes with a xor butterfly (each sum is the xor tree's, bit for bit) and merges K-splits in fixed order.
+  - BF16 and E4M3 multiply by `row_scale` after the dot. E2M1 forms the oracle's weight `e2m1 * fl32(e4m3 * global_scale)`. SwiGLU uses `precise::exp` and `precise::divide`.
+  - The test bound for the GEMV has `n = ceil(K / 32S) + 5 + (S - 1) + 1`, plus 2 when the arm scales after the dot. NAX accumulates in an order the hardware sets, so its bound uses `n = K + 8`, which covers any order. Float32 `gather_rows` is bit-exact for normal and zero weights (GPU FTZ flushes FP32 subnormals to zero).
+- `metal_modules` is the swap contract that `metal_serve` calls: `upload_tables`, `TesseraMetalLinear` (one unit, a `MetalFusedUnit` or a sequence of member planes, whose outputs are concatenated on the last axis), `TesseraMetalSwitchGLU` and `TesseraMetalEmbedding` (`__call__` and `as_linear` read one upload).
+  The planes are held in frozen dataclasses under `_`-prefixed attributes. So `parameters()` and `children()` are empty, and `load_weights(..., strict=True)` expects no tensor. The integer counters `calls` and `linear_calls` record each dispatch.
+
+`tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound (including routed `bfloat16`/`float32` activations, `tm = 32` NAX, `K % 32 != 0` fallback, and dense P2 `tm = 32`/`64`). It also compiles, with `xcrun metal -std=metal4.1 -Wall -Wextra`, each structural variant that the dispatch emits, at the test units' rate ceilings and at every widened BF16 ceiling 9–14.
+It runs only where `mlx.core` imports and `mx.metal.is_available()` is true. On every other host it skips at module load, so a Linux pass is not evidence for it.
+`runtime_contract.json` still makes no claim about Metal. These kernels are not served-KL evidence.
+The M5 Pro receipts for parity, the audit and the AC benchmarks are in `docs/measurements/2026-12-06-metal-m5pro-kernels.md`. Open follow-up measurements: dense/routed crossover sweep (`#2647`), >50 MB large-buffer launch floor (`#2648`), and LFM2.5 E4M3/E2M1 routed T=1 schedule A/B (`#2649`).
