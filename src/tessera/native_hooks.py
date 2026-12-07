@@ -14,7 +14,7 @@ the differential oracle and the one home of every refusal message.
 from __future__ import annotations
 
 #: Each hook's engine, ``None`` until one is registered.
-_ENGINES: "dict[str, object]" = dict.fromkeys(("scale_census",))
+_ENGINES: "dict[str, object]" = dict.fromkeys(("scale_census", "unpack_body", "pack_body", "window_codes"))
 
 
 def register(name: str, engine) -> None:

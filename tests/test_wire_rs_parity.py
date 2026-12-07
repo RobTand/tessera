@@ -21,9 +21,9 @@ import types
 
 import pytest
 
+from _wire_rs_fixtures import LIB, enabled, served  # noqa: F401
 from tessera import _wire_rs, native_hooks, scale_codec
 
-LIB = os.environ.get("TESSERA_WIRE_RS_LIB")
 _F_GET_SEALS = 1034  # linux/fcntl.h; CPython builds can lack the name
 _PIN = "0" * 64
 
@@ -53,28 +53,6 @@ def fresh(monkeypatch):
                 monkeypatch.setenv(name, value)
 
     return configure
-
-
-@pytest.fixture
-def enabled(monkeypatch):
-    """The engine the environment selects, registered for this test only."""
-    monkeypatch.setitem(native_hooks._ENGINES, "scale_census", None)
-    assert _wire_rs.enable() is bool(LIB)
-    assert (native_hooks.engine("scale_census") is _wire_rs.scale_classes) is bool(LIB)
-
-
-@pytest.fixture
-def served(monkeypatch):
-    """Count the engine calls that returned OK."""
-    count = {"ok": 0}
-    real = _wire_rs._call
-
-    def counting(*args):
-        real(*args)
-        count["ok"] += 1
-
-    monkeypatch.setattr(_wire_rs, "_call", counting)
-    return count
 
 
 # -- configuration: checked before any input, and fail closed ----------------
@@ -339,7 +317,7 @@ def test_an_interrupt_anywhere_leaks_and_double_closes_nothing(fresh, tmp_path, 
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL",
-                        lambda path: _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0))
+                        lambda path: _library())
     points, faults = _sweep(monkeypatch, str(lib), _pin_of(lib), kind)
     assert faults == []
     if kind == "after-close":  # "/", each of the path's directories and the leaf
@@ -353,7 +331,7 @@ def test_an_interrupt_inside_exitstack_never_leaves_a_loaded_library_unkept(fres
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL",
-                        lambda path: _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0))
+                        lambda path: _library())
     points, faults = _sweep(monkeypatch, str(lib), _pin_of(lib), "line", traced=(_wire_rs, contextlib),
                             strict=False)
     assert faults == []
@@ -484,6 +462,13 @@ def _stub(**symbols):
     return stub
 
 
+def _library(**symbols):
+    """A stub with every symbol the bridge binds (``_SIGNATURES``), each returning OK,
+    at the bridge's ABI; ``symbols`` overrides or, with ``None``, removes one."""
+    every = {"twr_abi_version": _wire_rs.ABI_VERSION, **dict.fromkeys(_wire_rs._SIGNATURES, 0), **symbols}
+    return _stub(**{name: value for name, value in every.items() if value is not None})
+
+
 def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkeypatch):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
@@ -493,7 +478,7 @@ def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkey
         fd = int(path.removeprefix("/proc/self/fd/"))
         assert path == f"/proc/self/fd/{fd}"
         seen.append((fcntl.fcntl(fd, _F_GET_SEALS), os.pread(fd, 64, 0)))
-        return _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0)
+        return _library()
 
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
     _wire_rs.load(str(lib), _pin_of(lib))
@@ -503,18 +488,15 @@ def test_dlopen_maps_a_sealed_copy_of_the_verified_bytes(fresh, tmp_path, monkey
 
 @pytest.mark.parametrize(
     "symbols, message",
-    [
-        (dict(twr_abi_version=1, twr_scale_classes=0), "speaks ABI 1, not 2"),
-        (dict(twr_abi_version=2), "lacks a tessera-wire-rs symbol"),
-        (dict(twr_scale_classes=0), "lacks a tessera-wire-rs symbol"),
-    ],
+    [(dict(twr_abi_version=1), f"speaks ABI 1, not {_wire_rs.ABI_VERSION}")]
+    + [({name: None}, "lacks a tessera-wire-rs symbol") for name in ("twr_abi_version", *_wire_rs._SIGNATURES)],
 )
 def test_a_library_that_fails_validation_is_unloaded_and_its_memfd_closed(fresh, tmp_path, monkeypatch,
                                                                          symbols, message):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     events, kept = [], _wire_rs._sealed_fds()
-    stub = _stub(**symbols)
+    stub = _library(**symbols)
 
     def cdll(path):
         events.append(("dlopen", int(path.removeprefix("/proc/self/fd/"))))
@@ -544,13 +526,13 @@ def test_wrong_abi_and_missing_symbols_are_refused(fresh, tmp_path, monkeypatch)
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
     stubs = iter([
-        _stub(twr_abi_version=1, twr_scale_classes=0),
-        _stub(twr_abi_version=_wire_rs.ABI_VERSION),
-        _stub(twr_scale_classes=0),
-        _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0),
+        _library(twr_abi_version=1),
+        _library(twr_unpack_body=None),
+        _library(twr_abi_version=None),
+        _library(),
     ])
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: next(stubs))
-    with pytest.raises(_wire_rs.WireEngineError, match="speaks ABI 1, not 2"):
+    with pytest.raises(_wire_rs.WireEngineError, match=f"speaks ABI 1, not {_wire_rs.ABI_VERSION}"):
         _wire_rs.load(str(lib), _pin_of(lib))
     for _ in range(2):
         with pytest.raises(_wire_rs.WireEngineError, match="lacks a tessera-wire-rs symbol"):
@@ -562,7 +544,7 @@ def test_wrong_abi_and_missing_symbols_are_refused(fresh, tmp_path, monkeypatch)
 def test_an_engine_defect_status_raises(fresh, tmp_path, monkeypatch, status):
     lib = tmp_path / "lib.so"
     lib.write_bytes(b"pinned bytes")
-    stub = _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=status)
+    stub = _library(twr_scale_classes=status)
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL", lambda path: stub)
     fresh("rust", str(lib), _pin_of(lib))
     assert _wire_rs.enable() is True
@@ -577,7 +559,7 @@ def test_the_first_load_runs_under_the_lock(fresh, tmp_path, monkeypatch):
 
     def cdll(path):
         held.append(_wire_rs._LOCK.locked())
-        return _stub(twr_abi_version=_wire_rs.ABI_VERSION, twr_scale_classes=0)
+        return _library()
 
     monkeypatch.setattr(_wire_rs.ctypes, "CDLL", cdll)
     fresh("rust", str(lib), _pin_of(lib))
@@ -638,3 +620,4 @@ def test_scale_census_out_of_domain_falls_back_to_the_reference(enabled, served)
             scale_codec.classification_census(clip)
     assert scale_codec.legal_set_digest(True) == scale_codec.legal_set_digest(1)
     assert served["ok"] == (1 if LIB else 0)
+

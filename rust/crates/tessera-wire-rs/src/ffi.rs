@@ -1,22 +1,28 @@
 //! The C ABI that `src/tessera/_wire_rs.py` loads with `ctypes`.
 //!
-//! Every entry point returns [`OK`] after it fills its output, [`BAD_ARGUMENT`] for a
-//! pointer or length that breaks the contract, or [`PANICKED`]. The bridge raises on
-//! anything but [`OK`]. No panic unwinds across this boundary.
+//! Every entry point returns [`OK`] after it fills its output, [`DECLINED`] for an input
+//! outside the domain the engine reproduces exactly (the bridge then runs the Python
+//! reference, which raises its own message), [`BAD_ARGUMENT`] for a pointer or length that
+//! breaks the contract, or [`PANICKED`]. The bridge raises on anything else. No panic
+//! unwinds across this boundary.
+//!
+//! Every input is read-only and every output is an initialized, writable buffer that
+//! overlaps no input; [`disjoint`] checks the overlap, [`require_extent`] the rest.
 //!
 //! This is the only module that may use `unsafe`: each block turns a checked pointer and
 //! extent into a slice, and every engine module forbids `unsafe` outright.
 #![allow(unsafe_code)]
 
-use crate::engine;
+use crate::{body, engine, window};
 use std::mem::MaybeUninit;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Bumped whenever a signature below changes.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const OK: i32 = 0;
 pub const PANICKED: i32 = 2;
 pub const BAD_ARGUMENT: i32 = 3;
+pub const DECLINED: i32 = 4;
 
 fn guard(body: impl FnOnce() -> Result<(), i32>) -> i32 {
     match catch_unwind(AssertUnwindSafe(body)) {
@@ -38,6 +44,51 @@ fn require_extent<T>(ptr: *const T, len: usize) -> Result<(), i32> {
         return Err(BAD_ARGUMENT);
     }
     Ok(())
+}
+
+/// `len` `T`s at `ptr`, read-only, once [`require_extent`] holds.
+///
+/// # Safety
+/// The extent is readable and nothing writes it for `'a`.
+unsafe fn view<'a, T>(ptr: *const T, len: usize) -> Result<&'a [T], i32> {
+    require_extent(ptr, len)?;
+    // SAFETY: the extent is checked above and readable by the caller's contract.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// `len` initialized `T`s at `ptr`, writable, once [`require_extent`] holds.
+///
+/// # Safety
+/// The extent is initialized, writable and exclusive to the call for `'a`.
+unsafe fn view_mut<'a, T>(ptr: *mut T, len: usize) -> Result<&'a mut [T], i32> {
+    require_extent(ptr.cast_const(), len)?;
+    // SAFETY: the extent is checked above; the caller's contract makes it writable and exclusive.
+    Ok(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+}
+
+/// `BAD_ARGUMENT` when `out` shares a byte with any of `inputs`.
+fn disjoint<T, U>(out: &[T], inputs: &[&[U]]) -> Result<(), i32> {
+    let span = |p: *const u8, bytes: usize| p.addr()..p.addr() + bytes;
+    let o = span(out.as_ptr().cast(), size_of_val(out));
+    let overlaps = inputs.iter().any(|input| {
+        let i = span(input.as_ptr().cast(), size_of_val(*input));
+        o.start < i.end && i.start < o.end
+    });
+    if overlaps { Err(BAD_ARGUMENT) } else { Ok(()) }
+}
+
+fn body_status(refusal: body::Refusal) -> i32 {
+    match refusal {
+        body::Refusal::Range => DECLINED,
+        body::Refusal::Shape | body::Refusal::Width | body::Refusal::Overrun => BAD_ARGUMENT,
+    }
+}
+
+fn window_status(refusal: window::Refusal) -> i32 {
+    match refusal {
+        window::Refusal::Domain => DECLINED,
+        window::Refusal::Shape => BAD_ARGUMENT,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -67,6 +118,212 @@ pub unsafe extern "C" fn twr_scale_classes(clip: i32, out: *mut u8, out_len: usi
         }
         Ok(())
     })
+}
+
+/// `wire.unpack_body`'s CPU expansion: `rows x cols` fields, row-major, into `out`.
+///
+/// # Safety
+/// Each input addresses its stated count of readable elements that nothing writes during
+/// the call; `out` addresses `rows * cols` initialized bytes exclusive to the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn twr_unpack_body(
+    plane: *const u8,
+    plane_len: usize,
+    rates: *const u8,
+    cursors: *const u64,
+    cols: usize,
+    span: usize,
+    rows: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    guard(|| {
+        // SAFETY: each extent is the caller's, per this function's contract.
+        let (plane, rates, cursors, out) = unsafe {
+            (
+                view(plane, plane_len)?,
+                view(rates, cols)?,
+                view(cursors, cols)?,
+                view_mut(out, out_len)?,
+            )
+        };
+        disjoint(out, &[plane, rates])?;
+        disjoint(out, &[cursors])?;
+        body::unpack(plane, rates, cursors, span, rows, out).map_err(body_status)
+    })
+}
+
+/// `wire.pack_body`'s CPU packing of `values` (`rows x cols`, row-major) into `out`.
+///
+/// # Safety
+/// As [`twr_unpack_body`]: inputs readable and unwritten, `out` initialized and exclusive.
+unsafe fn pack_body<T: body::Element>(
+    values: *const T,
+    rates: *const u8,
+    cols: usize,
+    span: usize,
+    rows: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    guard(|| {
+        let count = rows.checked_mul(cols).ok_or(BAD_ARGUMENT)?;
+        // SAFETY: each extent is the caller's, per this function's contract.
+        let (values, rates, out) = unsafe {
+            (
+                view(values, count)?,
+                view(rates, cols)?,
+                view_mut(out, out_len)?,
+            )
+        };
+        disjoint(out, &[values])?;
+        disjoint(out, &[rates])?;
+        body::pack(values, rates, span, rows, out).map_err(body_status)
+    })
+}
+
+/// [`pack_body`] over `uint8` values.
+///
+/// # Safety
+/// As [`pack_body`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn twr_pack_body_u8(
+    values: *const u8,
+    rates: *const u8,
+    cols: usize,
+    span: usize,
+    rows: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    // SAFETY: forwarded unchanged under the same contract.
+    unsafe { pack_body(values, rates, cols, span, rows, out, out_len) }
+}
+
+/// [`pack_body`] over `int64` values.
+///
+/// # Safety
+/// As [`pack_body`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn twr_pack_body_i64(
+    values: *const i64,
+    rates: *const u8,
+    cols: usize,
+    span: usize,
+    rows: usize,
+    out: *mut u8,
+    out_len: usize,
+) -> i32 {
+    // SAFETY: forwarded unchanged under the same contract.
+    unsafe { pack_body(values, rates, cols, span, rows, out, out_len) }
+}
+
+/// `decode._replay_window_codes`: `table[state]` of every position into `out`.
+/// A null `start` is the pinned zero start state.
+///
+/// # Safety
+/// Each input addresses its stated count of readable elements that nothing writes during
+/// the call; `start` is null or addresses `cols` of them; `out` addresses `count`
+/// initialized elements exclusive to the call.
+#[allow(clippy::too_many_arguments)]
+unsafe fn window_codes<T: Copy + Send + Sync>(
+    bits: *const u8,
+    count: usize,
+    rates: *const u8,
+    cols: usize,
+    start: *const i64,
+    window_bits: u32,
+    table: *const T,
+    table_len: usize,
+    out: *mut T,
+) -> i32 {
+    guard(|| {
+        // SAFETY: each extent is the caller's, per this function's contract.
+        let (bits, rates, table, out) = unsafe {
+            (
+                view(bits, count)?,
+                view(rates, cols)?,
+                view(table, table_len)?,
+                view_mut(out, count)?,
+            )
+        };
+        let start = if start.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null start addresses `cols` elements, per the contract.
+            Some(unsafe { view(start, cols)? })
+        };
+        disjoint(out, &[bits, rates])?;
+        disjoint(out, &[table])?;
+        disjoint(out, &[start.unwrap_or_default()])?;
+        window::window_codes(bits, rates, start, window_bits, table, out).map_err(window_status)
+    })
+}
+
+/// [`window_codes`] into `uint8` codes.
+///
+/// # Safety
+/// As [`window_codes`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn twr_window_codes_u8(
+    bits: *const u8,
+    count: usize,
+    rates: *const u8,
+    cols: usize,
+    start: *const i64,
+    window_bits: u32,
+    table: *const u8,
+    table_len: usize,
+    out: *mut u8,
+) -> i32 {
+    // SAFETY: forwarded unchanged under the same contract.
+    unsafe {
+        window_codes(
+            bits,
+            count,
+            rates,
+            cols,
+            start,
+            window_bits,
+            table,
+            table_len,
+            out,
+        )
+    }
+}
+
+/// [`window_codes`] into `int32` codes.
+///
+/// # Safety
+/// As [`window_codes`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn twr_window_codes_i32(
+    bits: *const u8,
+    count: usize,
+    rates: *const u8,
+    cols: usize,
+    start: *const i64,
+    window_bits: u32,
+    table: *const i32,
+    table_len: usize,
+    out: *mut i32,
+) -> i32 {
+    // SAFETY: forwarded unchanged under the same contract.
+    unsafe {
+        window_codes(
+            bits,
+            count,
+            rates,
+            cols,
+            start,
+            window_bits,
+            table,
+            table_len,
+            out,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -129,5 +386,90 @@ mod tests {
         let over = isize::MAX.unsigned_abs() / 4 + 1;
         assert_eq!(require_extent(word, over), Err(BAD_ARGUMENT));
         assert_eq!(require_extent(word, 1), Ok(()));
+    }
+
+    #[test]
+    fn overlap_range_and_domain_are_statuses() {
+        let plane = [0xA5u8, 0x5A];
+        let rates = [4u8];
+        let cursors = [0u64];
+        let mut out = [0u8; 4];
+        let call = |out: *mut u8| unsafe {
+            twr_unpack_body(
+                plane.as_ptr(),
+                2,
+                rates.as_ptr(),
+                cursors.as_ptr(),
+                1,
+                1,
+                4,
+                out,
+                4,
+            )
+        };
+        assert_eq!(call(out.as_mut_ptr()), OK);
+        assert_eq!(out, [0xA, 0x5, 0x5, 0xA]);
+        let mut shared = [0u8; 6];
+        let base = shared.as_mut_ptr();
+        // The output starts on the plane's last byte.
+        let status = unsafe {
+            twr_unpack_body(
+                base,
+                2,
+                rates.as_ptr(),
+                cursors.as_ptr(),
+                1,
+                1,
+                4,
+                base.wrapping_add(1),
+                4,
+            )
+        };
+        assert_eq!(status, BAD_ARGUMENT);
+        let mut packed = [0u8; 1];
+        let too_wide = [16u8];
+        let status = unsafe {
+            twr_pack_body_u8(
+                too_wide.as_ptr(),
+                rates.as_ptr(),
+                1,
+                1,
+                1,
+                packed.as_mut_ptr(),
+                1,
+            )
+        };
+        assert_eq!(status, DECLINED);
+        let table = [7u8; 16];
+        let zero_rate = [0u8];
+        let mut codes = [0u8; 1];
+        let status = unsafe {
+            twr_window_codes_u8(
+                [1u8].as_ptr(),
+                1,
+                zero_rate.as_ptr(),
+                1,
+                std::ptr::null(),
+                4,
+                table.as_ptr(),
+                16,
+                codes.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, DECLINED);
+        let status = unsafe {
+            twr_window_codes_u8(
+                [1u8].as_ptr(),
+                1,
+                rates.as_ptr(),
+                1,
+                std::ptr::null(),
+                4,
+                table.as_ptr(),
+                16,
+                codes.as_mut_ptr(),
+            )
+        };
+        assert_eq!((status, codes), (OK, [7]));
     }
 }

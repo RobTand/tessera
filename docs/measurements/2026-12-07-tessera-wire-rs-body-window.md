@@ -1,0 +1,109 @@
+# tessera-wire-rs: BODY unpack and pack, and window replay (ABI 3)
+
+Date: 2026-12-07. Host: dl380g10 (Intel Xeon Gold 6230, **no SHA extensions**), Flux, CPU only.
+Python: 3.12.11 (`/home/rob/venvs/pq-cpu312`), torch 2.10.0+cpu, one torch thread. Rust: 1.99.1.
+Library: `libtessera_wire_rs.so`, SHA-256 `76fce69457b4f2c116afc000991d29fc147236c4880205fd7974540883092aa2`,
+built from `eae50a743` (Flux `f6xhDrPJcwq`).
+
+These are CPU wall-time measurements of host code. They are not a served result, and no wire byte moves.
+
+## What decided the scope
+
+A profile of HEAD `0cdef1aa0` (Flux `f6xPcrkdYqM`, CPUs 14,54, tl3/tessera image, torch 2.11.0+cpu, one thread) on the
+#2661 corpus (ten 0.28-0.82 MB units, `/mnt/shared/flux-jobs/t2661/blobs`) and on synthetic BODY planes:
+
+| Stage | Units | 8192 x 14336 plane (44-59 MB) |
+|---|---:|---:|
+| `slicing.slice_unit`, half the rows and columns | 0.10-0.21 ms | - |
+| `container.parse` / `container.serialize` | 2.2-5.1 / 1.8-4.6 ms | - |
+| `wire.unpack_body` | 2.4-12.0 ms | 2.18-2.19 s |
+| `wire.pack_body` | 5.7-36.9 ms | 3.17-4.56 s |
+| `decode.replay_window` and the table gather | (in `reconstruct`, 9.6-27.9 ms) | 2.74-2.85 s and 0.49-0.56 s |
+
+Framing and slicing are not a cost. Parse and serialize spend their time in SHA-256, where `hashlib` beats Rust on
+this host (`2026-12-03-tessera-wire-rs-benchmark.md`). `container._verify_plane_region` already hashes the planes on a
+second thread while the main thread hashes the region; one SHA-256 stream cannot be split, so the region digest is
+the floor and more threads cannot lower it. The BODY plane and the window replay are the CPU cost, so those are the
+engines.
+
+## The A/B (one job, one process per arm, alternating)
+
+Flux `f6xmAMeaK6X`, `eae50a743`, CPUs 0-9,40-49 (20). Receipts: `/mnt/shared/flux-jobs/tw-rs/bench-mTpvMX/`
+(`ab-1.json`, `ab-all.json`, `bench-*.log`, `/usr/bin/time -v` in `bench-*.time`). In each process every op runs with
+the hooks unregistered (Python) and then registered (Rust), twice; best of 7 on units, best of 1 on the synthetic
+planes, of the two passes. Every Rust output equals the Python output: `bytes` equal, or `torch.equal` with the same
+dtype and shape, on every row of both arms. Arm "1" sets `RAYON_NUM_THREADS=1`; arm "all" leaves it unset, so Rayon
+sizes its pool from the affinity mask (20).
+
+Synthetic planes: seeded uniform BODY bits at one rate, `pack_body` of them, then `unpack_body` and the window replay
+of the unpacked bits. They are not encodes: a CPU encode of a unit this size takes minutes.
+
+| Op, Python -> Rust | 1 thread | 20 CPUs |
+|---|---:|---:|
+| `unpack_body`, 117.4 MB plane (16384 x 14336, rate 4) | 4229 -> 1567 ms | 4193 -> 207 ms (566 MB/s) |
+| `pack_body`, same plane | 6082 -> 1810 ms | 5856 -> 277 ms (424 MB/s) |
+| window replay and gather, same bits (L 12) | 6703 -> 417 ms | 6461 -> 50 ms |
+| `unpack_body`, 44.0 MB plane (8192 x 14336, rate 3) | 2043 -> 508 ms | 2086 -> 59 ms (750 MB/s) |
+| `pack_body`, same plane | 4185 -> 824 ms | 4018 -> 125 ms |
+| window replay and gather, same bits (L 8) | 3448 -> 187 ms | 3130 -> 29 ms |
+
+The ten corpus units, 20 CPUs (1 thread in brackets):
+
+| Op | Speedup range |
+|---|---:|
+| `unpack_body` | 2.0-8.0x (0.98-2.61x) |
+| `pack_body` | 3.2-23.6x (1.0-5.1x) |
+| `reconstruct_unit` | 1.55-5.0x (1.55-4.29x) |
+| `read_unit_artifact` | 1.35-2.86x (1.29-2.41x) |
+
+`read_unit_artifact` gains less because dequantization, the scale planes and SHA-256 stay in Python. Peak RSS was
+6.7-6.8 GB in both arms; the Python reference of the large plane holds most of it.
+
+The engine is the second version. The first (library `c2aa641e`, Flux `f6xWV38Dtfh`) decoded one column at a time
+with strided writes and lost to numpy on the units (`unpack_body` 0.44-0.81x). The second advances a 256-column tile
+row by row, reads each field as one 8-byte big-endian word, and packs 64-column tasks whose bit ranges are ORed
+together. In that job the "all CPUs" arm also ran on one thread, because the tl3/tessera image sets
+`RAYON_NUM_THREADS=1`.
+
+## Parity and RED evidence
+
+`tests/test_wire_rs_engines.py` compares each engine with the Python reference on seeded inputs: mixed and zero
+rates, span 1-3, rows that are not a multiple of eight super-symbols, a 130-column schedule whose second pack task
+starts mid-byte, shard start states, `uint8` and `int32` codes, and windows that cross the engine's 256-row bands.
+It also encodes, parses, decodes, slices and re-serializes one small unit for every `tessera_wire` family in the
+serving contract plus a TCQ span-2 unit, and requires byte-identical blobs and equal tensors with and without the
+engines. Every test counts the engine calls that returned OK: none without a library, every eligible one with it.
+
+**Mutants** (Flux `f6xmAGntfZ1`, `eae50a743`, `/mnt/shared/flux-jobs/tw-rs/mutants-BHcnpr/`): the control library
+passes 31 of 31; each of seven one-line mutants fails the file. Unpack cursor off by one (10 failed); unpack and pack
+label width swapped (10 each); pack chunks overwrite instead of OR (1); pack range unchecked (1); window warm-up one
+row short (12); window start state ignored (11). The warm-up mutant in the first run (`f6xbikeeN4f`) survived. It was
+equivalent: the engine warmed one row more than the closed form needs. The engine now warms `ceil(L / R) - 1` rows,
+and the shorter warm-up is a real defect that the tests catch.
+
+On master the new test file fails to import (`tessera.native_hooks` does not exist).
+
+**Targeted suites** (Flux `f6xmA6u9TVZ`, `eae50a743`, x86, `-n 8`, `RAYON_NUM_THREADS=1`): 21 files, both arms
+1072 passed / 16 failed / 128 skipped. Arm "rust" registered the engines for the whole session; it served 1,699 engine
+calls (632 `unpack_body`, 606 `pack_body`, 442 `window_codes`, 19 census) and declined 7. The 16 failures, in
+`tests/test_audit_byte_baseline.py`, are `ModuleNotFoundError: No module named 'triton'` in both arms; the same file at
+master `0cdef1aa0` fails the same 16 tests the same way (Flux `f6xmABtF3So`). Device: "torch 2.10.0+cpu reports no
+CUDA device"; `cuda_surface.executed` 0. The skip reasons are CUDA or GPU paths (124), two
+`TESSERA_SRCDEPS_RS` skips and two absent box artifacts. This is a CPU population; it covers no CUDA-gated test.
+
+**Cargo** (Flux `f6xhDrPJcwq`): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and
+`cargo test --release --locked` (13 passed), offline.
+
+## Found on the way
+
+`trellis.body_bits` and `pack_body` give a zero-rate BODY column `span - 1` label bits per super-symbol at
+`span > 1`; `unpack_body` reads none (#2679). No parsed artifact can carry a zero rate, so it is P3. The engines
+decline that input, so they take no side.
+
+## Not measured
+
+- aarch64 and GB10: no aarch64 Rust target is installed on the build host. The crate has no architecture-specific
+  code.
+- Hosts with SHA extensions, and the RDNA boxes.
+- A whole-model load or export; the units here are single layers.
+- Any served result: this change moves no byte, so served KL is not in question.

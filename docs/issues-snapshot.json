@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-07T04:27:47Z",
+ "generated": "2026-12-07T17:46:09Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -21868,16 +21868,80 @@
     "title": "merge queue: merged #5917: Fix Stage 1 structure-aware Tessera format resolution for E2M1 R1024 (#5915)"
    },
    "5919": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Stage 1 measure_b2 runs at 20 W (14% GB10) and ~3.4 h/wave (~150 h total on Qwen4-35B-A3B): redundant 16x nvfp4_two_term_qdq, sequential 1-probe autograd, and 6-wave re-runs"
    },
    "592": {
     "state": "CLOSED",
     "title": "Avoid COST-stage full-wire rehash after verified joint preparation"
    },
+   "5920": {
+    "state": "CLOSED",
+    "title": "Optimize Stage 1 B2 scoring with single-pass tap replay, probe sharing, and CUDA graph replay (#5919)"
+   },
+   "5921": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5920: Optimize Stage 1 B2 scoring with single-pass tap replay, probe sharing, and CUDA graph replay (#5919)"
+   },
+   "5922": {
+    "state": "CLOSED",
+    "title": "Stage 1 B2: bound tap spill by sequence chunks, write taps asynchronously, read wires ahead"
+   },
+   "5923": {
+    "state": "CLOSED",
+    "title": "Hash Stage 2 arm checkpoints and shared shards in parallel"
+   },
+   "5924": {
+    "state": "CLOSED",
+    "title": "Stage 1 B2: sequence chunks bounded by spill capacity, async tap spill, wire read-ahead"
+   },
+   "5925": {
+    "state": "CLOSED",
+    "title": "Hash Stage 2 arm checkpoints and shared shards in parallel"
+   },
+   "5926": {
+    "state": "OPEN",
+    "title": "Stage 1 native_teacher: bind load_resident_source_model reads to CaptureSourceAuthentication across chunk 1 and reloads"
+   },
+   "5927": {
+    "state": "OPEN",
+    "title": "Stage 1 B2: closed-form Fisher logit cotangent and a leaner wave-invariant scorer"
+   },
+   "5928": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5924: Stage 1 B2: sequence chunks bounded by spill capacity, async tap spill, wire read-ahead"
+   },
+   "5929": {
+    "state": "OPEN",
+    "title": "Stage 1 multi-chunk reload: head (deferred-logits / graph=False) path retained reloaded teacher after chunk 2 capture"
+   },
    "593": {
     "state": "CLOSED",
     "title": "Bind a separate diagnostic joint evaluation panel to the original GLM encoding draw"
+   },
+   "5930": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5925: Hash Stage 2 arm checkpoints and shared shards in parallel"
+   },
+   "5931": {
+    "state": "OPEN",
+    "title": "Add prismaquant.rust_env manifest loader for pinned Rust engines"
+   },
+   "5932": {
+    "state": "OPEN",
+    "title": "Stage 4 package: take Qwen4 MTP tensors from a second pinned source"
+   },
+   "5933": {
+    "state": "OPEN",
+    "title": "Stage 1 B2: closed-form Fisher logit cotangent and a leaner wave-invariant scorer"
+   },
+   "5934": {
+    "state": "OPEN",
+    "title": "Take the Stage 4 MTP passthrough from a second pinned source"
+   },
+   "5935": {
+    "state": "OPEN",
+    "title": "CI: stripe amd64 prequeue and gate shards across BuildBuddy Cloud x64 and selfhosted-amd64"
    },
    "594": {
     "state": "CLOSED",
@@ -31070,12 +31134,84 @@
     "title": "[P2] Optimize Qwen4-35B-A3B sm_121/sm_120 serving kernel latency (routed T=2 and untied lm_head, B=1..32)"
    },
    "2661": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Accelerate wire decoding in unit_codec.read_unit_artifact / wire.unpack_body / decode.reconstruct_unit"
+   },
+   "2662": {
+    "state": "CLOSED",
+    "title": "Add Apple Silicon Metal 4.1 kernels, MLX ops, swap modules, and AC M5 Pro receipts (Refs #2567)"
+   },
+   "2663": {
+    "state": "OPEN",
+    "title": "[P1] wire: at span > 1, pack_body writes label bits for a zero-rate column that unpack_body skips"
+   },
+   "2664": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2662: Add Apple Silicon Metal 4.1 kernels, MLX ops, swap modules, and AC M5 Pro receipts (Refs #2567)"
+   },
+   "2665": {
+    "state": "CLOSED",
+    "title": "RDNA4 BF16 DPP row_shr decode and multi-role strided direct-write (#2482)"
+   },
+   "2666": {
+    "state": "OPEN",
+    "title": "[P3] wire._columns_from_packed silently coerces float rates (e.g. 2.0) to int64 instead of raising TypeError"
+   },
+   "2667": {
+    "state": "CLOSED",
+    "title": "Accelerate bit-exact wire decoding in unpack_body, dequantize, and read_unit_artifact (Fixes #2661)"
+   },
+   "2668": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2665: RDNA4 BF16 DPP row_shr decode and multi-role strided direct-write (#2482)"
+   },
+   "2669": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2667: Accelerate bit-exact wire decoding in unpack_body, dequantize, and read_unit_artifact (Fixes #2661)"
    },
    "267": {
     "state": "CLOSED",
     "title": "Make channel diagonals invertible on the wire, derive the rotation block at readback, and price the encoded basis"
+   },
+   "2670": {
+    "state": "CLOSED",
+    "title": "Tune M5 Pro Metal 4 dense P1_M_MIN and E4M3 routed gate/up schedule (Refs #2567, #2647, #2648, #2649)"
+   },
+   "2671": {
+    "state": "OPEN",
+    "title": "[P1] dense_k_split_makespan (fixup=True) prices S=1 at 64 rows while _dense_roles launches BM_WIDE=128"
+   },
+   "2672": {
+    "state": "OPEN",
+    "title": "[P2] Measure dense_k_split_bandwidth on small-row non-wide roles at M > 128 (prefill regime)"
+   },
+   "2673": {
+    "state": "OPEN",
+    "title": "[P3] Pass library= to dense_k_split in bench/oracle helpers and isolate TESSERA_ROUTED_FUSED_WIDE in unit test"
+   },
+   "2674": {
+    "state": "CLOSED",
+    "title": "Price whole SM waves and wide S=1 superblocks in dense_k_split_bandwidth (Refs #2660)"
+   },
+   "2675": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2674: Price whole SM waves and wide S=1 superblocks in dense_k_split_bandwidth (Refs #2660)"
+   },
+   "2676": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2670: Tune M5 Pro Metal 4 dense P1_M_MIN and E4M3 routed gate/up schedule (Refs #2567, #2647, #2648, #2649)"
+   },
+   "2677": {
+    "state": "CLOSED",
+    "title": "RDNA4 E4M3 packed-lane DPP history decode (R1\u2013R3, R7\u2013R8) (#2482)"
+   },
+   "2678": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2677: RDNA4 E4M3 packed-lane DPP history decode (R1\u2013R3, R7\u2013R8) (#2482)"
+   },
+   "2679": {
+    "state": "OPEN",
+    "title": "[P3] BODY zero-rate column at span > 1: body_bits and pack_body price its label bits, unpack_body reads none"
    },
    "268": {
     "state": "CLOSED",

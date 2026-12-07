@@ -330,6 +330,7 @@ ts_py_library(
         ":errors",
         ":grammar",
         ":manifest",
+        ":native_hooks",
         ":scale_channel",
         ":shared_candidate",
         ":trellis",
@@ -3344,6 +3345,7 @@ ts_py_library(
         ":errors",
         ":fp8",
         ":kernel_wire",
+        ":native_hooks",
         ":trellis",
     ],
 )

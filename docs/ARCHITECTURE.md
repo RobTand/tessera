@@ -767,10 +767,11 @@ Held, failed, unsupported and pending results keep their refusal status and carr
 
 ## Opt-in Rust wire engine (tessera-wire-rs, #2255)
 
-`rust/crates/tessera-wire-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`, no dependencies).
-It builds a cdylib with a C ABI. `tessera._wire_rs` loads it with `ctypes`. The Python modules stay the default, the
-fallback and the differential oracle (`tests/test_wire_rs_parity.py`). No wire byte, plane layout or digest changes,
-and no public API changes.
+`rust/crates/tessera-wire-rs` is a standalone crate (empty `[workspace]`, committed `Cargo.lock`). Its one dependency
+is `rayon`. It builds a cdylib with a C ABI (ABI 3). `tessera._wire_rs` loads it with `ctypes`. The Python modules
+stay the default, the fallback and the differential oracle (`tests/test_wire_rs_parity.py`,
+`tests/test_wire_rs_engines.py`). No wire byte, plane layout or digest changes, and no public API changes. Only
+`ffi.rs` may use `unsafe`; the crate denies it, and every engine module forbids it.
 
 **Opt-in is a call, not an import.** `tessera.serving` reaches `scale_codec`, and nothing that serving reaches may
 load a library its runtime contract does not declare (`tests/test_serving_native_extensions.py`). So no module that
@@ -779,10 +780,25 @@ default and is the one home of the registration rule. A caller opts in with `tes
 reads the configuration, loads and verifies the library, and registers the engines. It returns `False` when no library is configured. Without that call, the environment variables below have
 no effect.
 
-The engine serves one path: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
-`legal_set_digest`. In the same-core A/B of Flux job `f65F5SrvgVu` (`19580a821`, library `b04d36a5`), the census took
-1.08-1.51 s in Python and 3.6-3.7 ms native, and `legal_set_digest` 1.04-1.17 s and 0.44-0.54 ms. Today only tests
-call those two functions.
+The engine serves four hooks:
+- `scale_census`: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
+  `legal_set_digest`. In the same-core A/B of Flux job `f65F5SrvgVu` (`19580a821`, library `b04d36a5`), the census
+  took 1.08-1.51 s in Python and 3.6-3.7 ms native, and `legal_set_digest` 1.04-1.17 s and 0.44-0.54 ms. Today only
+  tests call those two functions.
+- `unpack_body` and `pack_body`: the CPU expansion and packing of the BODY plane in `wire.unpack_body` and
+  `wire.pack_body`. Python still computes every column's cursor (`wire._column_cursors`) and runs the size, slack and
+  bool-rate refusals before the engine is called. A value that does not fit its field, or a zero rate at `span > 1`
+  (#2679), declines to the reference.
+- `window_codes`: `decode._replay_window_codes`, the window replay and table gather of `read_unit_artifact` and
+  `reconstruct_unit` on CPU. A rate outside `1..=L` declines to the reference.
+
+These run on Rayon, whose pool is the CPUs in the process's affinity mask unless `RAYON_NUM_THREADS` is set. Some
+images set `RAYON_NUM_THREADS=1` (`tl3/tessera` does), which serializes them. In the A/B of Flux job `f6xmAMeaK6X`
+(`eae50a743`, library `76fce694`, 20 CPUs), on a 117 MB BODY plane `unpack_body` took 4.19 s in Python and 0.21 s
+native, `pack_body` 5.86 s and 0.28 s, and the window replay and gather 6.46 s and 0.050 s. `read_unit_artifact` on
+0.3-0.8 MB units took 1.53-2.86x less time; dequantization and SHA-256 stay in Python
+(`docs/measurements/2026-12-07-tessera-wire-rs-body-window.md`). `slicing.slice_unit` (0.10-0.21 ms) and container
+framing stay in Python: neither is a cost.
 Everything else in `container`, `canonical`, `scale_codec`, `trellis` and `layout` stays in Python, because nothing
 native beat the best Python on the CI executor (`docs/measurements/2026-12-03-tessera-wire-rs-benchmark.md`):
 - Every SHA-256 path: `container.parse`, `serialize` and `verify_plane_region`, `canonical.digest`, and the plane
@@ -808,9 +824,11 @@ sealed with `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW` and `F_SEAL_WRITE`. Th
 glibc cannot match a later `dlopen` of a reused `/proc/self/fd/N` name to it. A lock serializes the first load. `WireEngineError` is not a
 `TesseraError`, so a loader that catches domain refusals cannot absorb it.
 
-**Parity contract.** For a clip exponent outside the engine's exact domain (not an exact `int`, or outside `int32`),
-the bridge returns `None` and the Python reference runs and raises with its own message. Every engine status but OK
-(bad argument, caught panic) raises `WireEngineError`. The `extern "C"` function runs inside `catch_unwind`. Before it
+**Parity contract.** For an input outside the engine's exact domain (a clip exponent that is not an exact `int` in
+`int32`; a tensor off the CPU or of another dtype; a rate that is not an exact `int`), the bridge returns `None` and
+the Python reference runs and raises with its own message. The engine itself returns DECLINED for a value it cannot
+reproduce exactly, with the same effect. Every other status but OK (bad argument, caught panic) raises
+`WireEngineError`. The bridge allocates every output itself, and the engine refuses an output that overlaps an input. The `extern "C"` function runs inside `catch_unwind`. Before it
 writes, it checks that the pointer is not null and is aligned, and that the extent is at most `isize::MAX` bytes and
 does not wrap the address space. All of this arithmetic is checked, not saturating. The parity tests run in every pytest session. They count what the engine served: 0 when no
 library is set, and every in-domain call when one is.

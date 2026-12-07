@@ -1,0 +1,188 @@
+"""``tessera._wire_rs``'s BODY and window engines against the Python reference.
+
+Every test here runs whether or not ``TESSERA_WIRE_RS_LIB`` is set, and counts
+the engine calls that returned OK: none without a library, every eligible one
+with it.  Without that count a parity test with no library compares Python
+with Python and proves nothing.
+"""
+
+import contextlib
+
+import pytest
+import torch
+
+from _wire_rs_fixtures import LIB, enabled, served  # noqa: F401
+from tessera import native_hooks
+
+
+# -- BODY unpack and pack, window replay: the engines against the reference --
+
+
+def _random_body(rng, rates, span, rows):
+    """A ``(rows, cols)`` uint8 plane whose every value fits its field."""
+    widths = torch.tensor([[r + (p > 0) if r else 0 for p in range(span)] for r in rates]).T
+    width = widths[torch.arange(rows) % span]
+    return (torch.randint(0, 1 << 9, (rows, len(rates)), generator=rng) & ((1 << width) - 1)).to(torch.uint8)
+
+
+@contextlib.contextmanager
+def _reference():
+    """Run the body with every hook unregistered: the Python reference."""
+    saved = dict(native_hooks._ENGINES)
+    native_hooks._ENGINES.update(dict.fromkeys(saved))
+    try:
+        yield
+    finally:
+        native_hooks._ENGINES.update(saved)
+
+
+#: Rates, span and rows: mixed and zero rates, a span the TCQ body uses, rows
+#: that are not a whole number of eight super-symbols, and unaligned cursors.
+_BODY_CASES = [
+    ((4,) * 33, 1, 64),
+    ((3, 4, 0, 4, 3, 8, 1, 0), 1, 37),
+    ((5, 6) * 50, 1, 129),
+    ((2, 3, 1, 7, 1), 2, 22),
+    ((3, 3, 4, 2, 5, 6, 1), 3, 63),
+    ((0, 0, 0), 1, 8),
+    # More than one 64-column pack task, the second starting mid-byte (bit 4).
+    (tuple(i * 7 % 9 for i in range(130)), 1, 37),
+]
+
+
+@pytest.mark.parametrize("rates, span, rows", _BODY_CASES)
+def test_body_pack_and_unpack_match_the_reference(enabled, served, rates, span, rows):
+    from tessera.wire import pack_body, unpack_body
+
+    rng = torch.Generator().manual_seed(rows * 131 + span)
+    body = _random_body(rng, rates, span, rows)
+    with _reference():
+        plane = pack_body(body, rates, span)
+        want = unpack_body(plane, rates, rows, "cpu", span)
+    assert torch.equal(want, body)
+    assert pack_body(body, rates, span) == plane
+    assert pack_body(body.long(), rates, span) == plane
+    got = unpack_body(plane, rates, rows, "cpu", span)
+    assert got.dtype == want.dtype and got.is_contiguous() and torch.equal(got, want)
+    assert served["ok"] == (3 if LIB else 0)
+
+
+def test_a_zero_rate_above_span_one_declines_to_the_reference(enabled, served):
+    """``trellis.body_bits`` prices a zero-rate column's labels at ``span > 1`` and
+    ``pack_body`` writes them, but ``unpack_body`` reads none: the engines leave
+    that disagreement to the reference instead of choosing a side."""
+    from tessera.wire import pack_body, unpack_body
+
+    rates, span, rows = (2, 0, 3), 2, 6
+    body = _random_body(torch.Generator().manual_seed(11), rates, span, rows)
+    with _reference():
+        plane = pack_body(body, rates, span)
+        want = unpack_body(plane, rates, rows, "cpu", span)
+    assert pack_body(body, rates, span) == plane
+    assert torch.equal(unpack_body(plane, rates, rows, "cpu", span), want)
+    assert served["ok"] == 0
+
+
+@pytest.mark.parametrize("value, message", [(16, "value out of range for a 4-bit field"),
+                                            (-1, "value out of range for a 4-bit field")])
+def test_a_body_value_that_does_not_fit_raises_the_reference_message(enabled, served, value, message):
+    from tessera.errors import GrammarError
+    from tessera.wire import pack_body
+
+    body = torch.zeros(8, 3, dtype=torch.int64)
+    body[5, 1] = value
+    with pytest.raises(GrammarError, match=message):
+        pack_body(body, (4, 4, 4))
+    assert served["ok"] == 0
+
+
+def _window_unit(rng, rates, window_bits, rows, start):
+    from types import SimpleNamespace
+
+    body = torch.stack([torch.randint(0, 1 << r, (rows,), generator=rng) for r in rates], 1).to(torch.uint8)
+    return SimpleNamespace(body_bits=body, rates=rates, window_bits=window_bits,
+                           initial_state=start)
+
+
+@pytest.mark.parametrize("rates, window_bits, rows", [
+    ((4,) * 40, 12, 300), ((3, 4, 3, 5, 8, 1), 8, 257), ((6, 5) * 20, 14, 513), ((1, 2), 3, 9)])
+@pytest.mark.parametrize("with_start", [False, True])
+@pytest.mark.parametrize("code_dtype", [torch.uint8, torch.int32])
+def test_window_codes_match_the_reference(enabled, served, rates, window_bits, rows, with_start, code_dtype):
+    from tessera.decode import _replay_window_codes
+
+    rng = torch.Generator().manual_seed(window_bits * 1000 + rows)
+    start = torch.randint(0, 1 << window_bits, (len(rates),), generator=rng) if with_start else None
+    unit = _window_unit(rng, rates, window_bits, rows, start)
+    table = torch.randint(0, 200, (1 << window_bits,), generator=rng)
+    with _reference():
+        want = _replay_window_codes(unit, table, code_dtype)
+    got = _replay_window_codes(unit, table, code_dtype)
+    assert got.dtype == want.dtype == code_dtype and torch.equal(got, want)
+    assert served["ok"] == (1 if LIB else 0)
+
+
+def test_a_window_rate_outside_the_window_raises_the_reference_message(enabled, served):
+    from tessera.decode import _replay_window_codes
+    from tessera.errors import GrammarError
+
+    unit = _window_unit(torch.Generator().manual_seed(5), (4, 0, 4), 8, 16, None)
+    with pytest.raises(GrammarError, match="rate 0 does not fit a 8-bit window"):
+        _replay_window_codes(unit, torch.arange(256), torch.uint8)
+    assert served["ok"] == 0
+
+
+def _families():
+    """Every tessera_wire family the serving contract publishes, plus a TCQ body at span 2."""
+    from tessera.manifest import BodyKind, ScalePlaneKind
+    from tessera.serving.contract import cached_serving_contract
+
+    planes = {"channel": ScalePlaneKind.CHANNEL, "lut16": ScalePlaneKind.LUT}
+    for f in cached_serving_contract()["formats"]:
+        if f["kind"] != "tessera_wire":
+            continue
+        wire = f["allowable_rungs"]["wire"]
+        recipe = {} if wire["plane"] == "channel" else dict(
+            body=BodyKind.WINDOW, scale_plane=planes[wire["plane"]], window_bits=wire["window_bits"])
+        yield pytest.param(f["grid"], recipe, id=f["family"])
+    yield pytest.param("E2M1x2", dict(body=BodyKind.TCQ, span=2, scale_plane=ScalePlaneKind.LUT), id="tcq-span2")
+
+
+_Q256 = {"E2M1x2": 512, "E4M3": 1536, "BF16": 768}
+
+
+@pytest.mark.parametrize("grid, recipe", list(_families()))
+def test_encode_read_and_shard_are_identical_with_the_engines(enabled, served, grid, recipe):
+    """Encode, parse, decode, slice and re-serialize a unit with the engines and without."""
+    from tessera.alphabet import grid_for_name
+    from tessera.export import encode_linear_planes
+    from tessera.slicing import slice_unit
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact, read_unit_artifact
+    from tessera.decode import reconstruct_unit
+    from tessera.trellis import ConvCode
+
+    weight = (torch.randn(64, 512, generator=torch.Generator().manual_seed(7)) * 0.02).contiguous()
+
+    def run():
+        exported, _unit, forests = encode_linear_planes(
+            weight, grid=grid_for_name(grid), q256=_Q256[grid], name="w", verify=False,
+            scale_refit=0, **recipe)
+        parsed = parse_unit_artifact(exported.blob, device="cpu")
+        rows = parsed.manifest.geometry.rows
+        shard = slice_unit(parsed, rows=(rows // 2, rows))
+        _m, _r, shard_blob = build_unit_artifact(
+            shard, "w.rank1", parsed.forests or forests, parsed.manifest.branch.root_q256,
+            parsed.code or ConvCode(), superblock=parsed.manifest.geometry.superblock_columns, fixture_id=None)
+        return (exported.blob, read_unit_artifact(exported.blob, "cpu"),
+                reconstruct_unit(shard, parsed.forests, parsed.code), shard_blob,
+                read_unit_artifact(shard_blob, "cpu"))
+
+    with _reference():
+        want = run()
+    got = run()
+    assert got[0] == want[0] and got[3] == want[3]
+    for a, b in zip(got[1:], want[1:]):
+        if isinstance(a, torch.Tensor):
+            assert a.dtype == b.dtype and torch.equal(a, b)
+    assert torch.equal(got[2], got[4])
+    assert (served["ok"] > 0) is bool(LIB)
