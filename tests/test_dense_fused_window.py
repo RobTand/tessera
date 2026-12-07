@@ -798,8 +798,7 @@ def test_every_split_the_model_picks_keeps_two_chunks_per_item():
     """tessera#805: the producers rewrite an item's descriptor slot two items
     after claiming it, so the split launch is legal only while every item keeps
     two K chunks (``floor(nk / S) >= 2``), and ``dense_k_split`` searches no
-    further.  Swept over few-row and small-K roles, where ``ceil(sms /
-    items0)`` would pass ``nk / 2``, and over three SM counts."""
+    further.  Swept over few-row and small-K roles and three SM counts."""
     for sms in (48, 132, 188):
         for rows in (4, 32, 64, 128, 256, 512, 4096):
             for cols in (128, 160, 256, 512, 1024, 4096):

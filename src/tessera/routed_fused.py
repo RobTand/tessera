@@ -195,10 +195,10 @@ BN = 128
 #: The dense launch's fixed cost per item, as the wire bytes one SM streams in
 #: that time at its share of the read rate (:func:`dense_k_split`): the
 #: item's claim (one atomic), its first K chunk's latency and its epilogue.
-#: Measured on GB10: at 32 items of a 4096 x 4096 role, forced splits of equal
-#: share (S = 3, 6, 12: two, four and eight waves) cost c = 1.5 us more per
-#: wave, which at 232.2 GB/s / 48 SMs is 7.3 KB (PENDING the sparklina
-#: receipt).
+#: A smoke fit on one GB10 shape, uncalibrated elsewhere: at 32 items of a
+#: 4096 x 4096 role, forced splits of equal share (S = 3, 6, 12: two, four and
+#: eight waves) cost c = 1.5 us more per wave, which at 232.2 GB/s / 48 SMs is
+#: 7.3 KB.  No receipt covers other shapes or SM counts.
 DENSE_ITEM_FIXED_BYTES = 7300
 #: The kernel's A/B stages (``STAGES`` in the source; the library publishes it).
 #: The producers run at most this many K chunks ahead of the consumers, so an
@@ -1870,8 +1870,8 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     slot = counter if counter.numel() == 1 else counter[:1]
     if not zeroed:
         slot.zero_()
-    # The wide superblock only where K is not split (``dense_k_split`` is the
-    # 64-route model, and a split launch has idle SMs to fill, not rows).
+    # The wide superblock only where K is not split: the library takes a split
+    # at 64-route superblocks only.
     bm = superblock_rows(role.library, 2, m, dense=True) if s == 1 else BM
     lib.dense_forward(
         bool(role.fp8), x, a_scale if a_scale is not None else empty,
