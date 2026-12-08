@@ -417,13 +417,27 @@ def test_a_body_only_mtp_census_refuses_a_draft_that_runs_a_shared_tessera_lm_he
     modules = {"model.layers.0.mlp": NS(quant_method=stock_method()),
                "lm_head": NS(quant_method=tessera_method())}
     draft = NS(named_modules=lambda: iter(modules.items()))
-    names = tool.draft_tessera_modules(NS(get_draft_model=lambda: draft))
+    target = NS(modules=lambda: iter(()))
+    worker = NS(get_draft_model=lambda: draft, get_model=lambda: target)
+    names = tool.draft_tessera_modules(worker)
     assert names == ["lm_head"]
     problems = tool.body_only_draft_problems([names])
     assert len(problems) == 1 and "['lm_head']" in problems[0] and "--draft-routes" in problems[0]
     del modules["lm_head"]
-    assert tool.body_only_draft_problems([tool.draft_tessera_modules(
-        NS(get_draft_model=lambda: draft))]) == []
+    assert tool.body_only_draft_problems([tool.draft_tessera_modules(worker)]) == []
+
+
+def test_a_draft_module_that_is_the_targets_own_is_covered_by_the_target_census():
+    """tessera#2747: the draft runs the target's Tessera head and embedding as the same objects;
+    the body census observes them, so the draft inspection does not refuse them."""
+    tool = _tool()
+    tessera_method = type("TesseraHeadMethod", (), {"__module__": "tessera.serving.head_route"})
+    shared_head, own = NS(quant_method=tessera_method()), NS(quant_method=tessera_method())
+    draft_modules = {"lm_head": shared_head, "model.layers.40.mlp.experts": own}
+    draft = NS(named_modules=lambda: iter(draft_modules.items()))
+    target = NS(modules=lambda: iter((shared_head,)))
+    names = tool.draft_tessera_modules(NS(get_draft_model=lambda: draft, get_model=lambda: target))
+    assert names == ["model.layers.40.mlp.experts"]
 
 
 def test_an_mtp_census_under_a_torch_trace_is_refused(capsys):

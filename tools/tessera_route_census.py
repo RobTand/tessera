@@ -461,13 +461,18 @@ def draft_tessera_modules(worker):
     on the drafter (``spec_decode/eagle/utils.share_target_lm_head``), so a
     Tessera target module can run inside a draft whose own weights pass
     through. Every module Tessera serves holds a Tessera quant method, and
-    only Tessera methods write route records, so the method is the test.
+    only Tessera methods write route records, so the method is the test. A
+    module that IS one of the target's (the same object, as the shared head and
+    the shared embedding are, tessera#2747) runs the target's census records
+    and is not a draft module this census misses.
     """
     draft = worker.get_draft_model()
     if draft is None:
         raise ValueError("the worker has no draft model to inspect")
+    target = {id(module) for module in worker.get_model().modules()}
     return sorted(name for name, module in draft.named_modules()
-                  if type(getattr(module, "quant_method", None)).__module__.startswith("tessera"))
+                  if id(module) not in target
+                  and type(getattr(module, "quant_method", None)).__module__.startswith("tessera"))
 
 
 def body_only_draft_problems(names_by_rank):

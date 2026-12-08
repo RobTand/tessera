@@ -4306,6 +4306,22 @@ draft. `partition_qwen4_mtp_targets` takes the `mtp.*` declarations inside
 one to its draft module (`model.layers.{i}.*`). No quantized Qwen4 draft has been exported
 or served yet.
 
+Re-stamped 2026-12-08 for the Qwen4ExpMTP draft vocabularies (tessera#2747).
+At vLLM `dae9b505a` the draft builds its own `lm_head` (with no quant config), and stock
+`share_target_lm_head` replaces it with the target's head. The draft also builds its own
+prefix-less `embed_tokens`, which stock never shares (one PP stage, no `has_own_embed_tokens`).
+So an MTP serve held a second 1.02 GB BF16 copy of the target embedding, loaded from the target's
+own tensor (`mtp_use_dedicated_embeddings` False), and loaded a 1.02 GB draft head only to discard it.
+`mtp_draft_lifetime` pins that interface by source digest and makes both into placeholders.
+It skips their checkpoint tensors at draft load (by the draft module's own
+`_remap_mtp_weight_name`) and binds the target's embedding module after stock installs the target head.
+It binds modules and never reads weights, so a Tessera head (`head_route`) and a Tessera
+embedding serve the draft as they serve the target. This lifts the draft loader's need for a pass-through `lm_head.weight`.
+It declines to the stock load for dedicated or tied embeddings and on unmatched sources. It refuses
+a dedicated draft embedding tensor, a target vocabulary that does not fit the draft's construction,
+and a placeholder that survives the load. The body-only census accepts a draft module that is the
+same object as a target module. The memory saving and the parity of a served draft are not measured here.
+
 The route census may additionally request the stock one-token GLM MTP
 speculative mode (tessera#631). It partitions the checkpoint's original
 declarations by its `num_hidden_layers`/`num_nextn_predict_layers` range:
