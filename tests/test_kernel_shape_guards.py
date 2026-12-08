@@ -265,9 +265,13 @@ def _modules_reaching(target, root=ROOT):
     every Python file a module loads by a resolved path, whatever the loader
     is called.
     """
-    spec = importlib.util.spec_from_file_location("evidence", ROOT / "tools" / "bazel" / "evidence.py")
-    evidence = sys.modules[spec.name] = importlib.util.module_from_spec(spec)  # for its dataclasses
-    spec.loader.exec_module(evidence)
+    name = "_kernel_shape_guards_evidence"          # never "evidence": the widened copy must not be importable
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / "bazel" / "evidence.py")
+    evidence = sys.modules[name] = importlib.util.module_from_spec(spec)  # its dataclasses look the module up here
+    try:
+        spec.loader.exec_module(evidence)
+    finally:
+        del sys.modules[name]
     evidence.is_module = lambda path: path.endswith(".py")
     files = []
     for directory, subdirectories, names in os.walk(root):
@@ -306,6 +310,39 @@ def test_the_reach_walk_sees_tools_bazel_and_an_aliased_path_load(tmp_path):
         (tmp_path / path).write_text(text)
     reaching = _modules_reaching("src/tessera/kernel.py", tmp_path)
     assert {"tools/bazel/route.py", "tools/loader.py"} <= reaching, reaching
+
+
+@pytest.fixture
+def bazel_evidence_path(monkeypatch):
+    """``tools/bazel`` on ``sys.path`` and ``sys.modules['evidence']`` restored on exit."""
+    monkeypatch.syspath_prepend(str(ROOT / "tools" / "bazel"))
+    prior = sys.modules.pop("evidence", None)
+    yield
+    sys.modules.pop("evidence", None)
+    if prior is not None:
+        sys.modules["evidence"] = prior
+
+
+@pytest.mark.parametrize("already_imported", [False, True])
+def test_the_reach_walk_leaves_the_evidence_module_alone(tmp_path, bazel_evidence_path, already_imported):
+    """The walk widens ``is_module`` on its own copy of ``tools/bazel/evidence.py``.
+
+    The copy must never become ``sys.modules['evidence']``: the next test in
+    the same worker that imports ``evidence`` would get the widened
+    ``is_module`` and the Bazel package map would lose ``tools/bazel`` (#2643).
+    """
+    if already_imported:
+        import evidence as before
+        narrow = before.is_module
+    (tmp_path / "pyproject.toml").write_text("")
+    for path in ("src/tessera/__init__.py", "src/tessera/kernel.py", "tools/bazel/route.py"):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text("import tessera.kernel\n" if path.endswith("route.py") else "")
+    assert "tools/bazel/route.py" in _modules_reaching("src/tessera/kernel.py", tmp_path)
+    import evidence
+    if already_imported:
+        assert evidence is before and evidence.is_module is narrow
+    assert evidence.is_module("tools/bazel/route.py") is False
 
 
 def test_the_prefill_gemm_copies_a_strided_activation_and_is_off_the_served_path():
