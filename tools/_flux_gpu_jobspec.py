@@ -151,11 +151,11 @@ finish(){
  exit "$rc"
 }
 trap finish EXIT
+export FLUX_MEMORY_GIB=$memory
 "$@"
 ''')
     split = argv.index('--')
     args = [*argv[2:split], f'--env=XDG_RUNTIME_DIR=/run/user/{os.getuid()}',
-            f'--env=FLUX_MEMORY_GIB={memory_gib}',
             '--', '/bin/bash', str(payload), str(directory), str(memory_gib), str(Path(__file__).resolve()),
             *argv[split + 1:]]
     (directory / 'submission.json').write_text(json.dumps({'state': 'unknown'}))

@@ -330,7 +330,8 @@ ID spelling; container receipts use the normalized ID. Suite and wrapper
 payloads sample their own cgroup `memory.peak`
 after cleanup and record `memory_peak_bytes` beside declared memory.
 `declared_memory_gib` is an integer or null, parsed from `FLUX_MEMORY_GIB`
-at container entry. `memory_peak_bytes` is the cumulative job cgroup peak,
+at container entry. The generated `payload.sh` exports that name; the submit
+argv never carries it, because the Flux F-6 environment allow-list refuses it. `memory_peak_bytes` is the cumulative job cgroup peak,
 not an individual container's peak; sequential containers in one job share
 that measurement scope.
 Read failures are recorded as a null peak with a reason and do not change the numerical verdict.

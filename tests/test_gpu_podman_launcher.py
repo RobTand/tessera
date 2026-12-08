@@ -371,6 +371,19 @@ def test_generated_payload_executes_shared_memory_receipt(tmp_path, monkeypatch,
     assert 'memory_peak_bytes' in receipt
 
 
+def test_memory_declaration_reaches_payload_not_the_flux_env_allowlist(tmp_path, monkeypatch):
+    """F-6 refuses unlisted env names at submit, so the payload exports the declaration itself."""
+    module, argv, out = controlled_submission(tmp_path, monkeypatch, evidence='payload')
+    monkeypatch.delenv('FLUX_MEMORY_GIB', raising=False)
+    seen = tmp_path / 'seen'
+    argv[-1:] = ['/bin/sh', '-c', 'printenv FLUX_MEMORY_GIB > "$0"', str(seen)]
+    assert module['submit_and_collect'](argv, out, cores=1, memory_gib=8, walltime='10m') == 0
+    submit = next(json.loads(line) for line in (tmp_path / 'flux-calls').read_text().splitlines()
+                  if json.loads(line)[0] == 'submit')
+    assert not any(arg.startswith('--env=FLUX_MEMORY_GIB') for arg in submit)
+    assert seen.read_text().strip() == '8'
+
+
 def test_memory_receipt_cli_preserves_unified_cgroup_colons(tmp_path):
     proc = tmp_path / 'cgroup'
     proc.write_text('5:cpu:/wrong\n0::/job:sys.service\n')
