@@ -2288,6 +2288,25 @@ token-ID/logit equality and teacher-forced KL remain separate gates. The
 publication is correctness-only source; it records no new deployment,
 current-artifact, serving or quality evidence.
 
+Re-stamped 2026-12-08 for source-record qualification at the serve-comparison
+intake (#1195). `comparison_input_intake.py` owns the one source-record
+grammar: `RECORD_KINDS` (finding, correction, review, receipt) and
+`bind_record`, which binds a record to its repository, its full 40-hex source
+commit, the SHA-256 of its exact title and body, the SHA-256 of the receipt
+bytes for a receipt, and a seal over all of these. When `--records` is given,
+`qualify_records` runs after the exact-commit check and before any output.
+It compares each record against the explicitly supplied `--repository`, the
+exact `--commit`, and the `--current` title, body and receipt file. The held
+record carries only the receipt digest, never the path that is read. It refuses a malformed or missing binding, a broken seal (a
+commit restamped onto a stale record), another repository, another commit (a
+rebase, even with an unchanged tree and text), a stale title, a stale body
+and stale receipt bytes. Each refusal names the field, the held source and
+the current source. Qualification reads no manifest and no exception reason,
+so the reviewed export exception and the historical pathname-only mode
+cannot bypass it. Records bound to the current source give the same intake
+output as no records. No export identity, gate owner, serving default or
+pin changes.
+
 Re-stamped 2026-10-04 (`fix/impacted-nonpython-directory-inputs-20261004`,
 #923): the impacted-test selector treats directory-wide reads as edges to the
 base directory, so a changed, added or deleted member of an enumerated
