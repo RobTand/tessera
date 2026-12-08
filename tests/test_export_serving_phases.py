@@ -461,7 +461,7 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
 
 
 def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
-    """``count`` one-tensor shards, a staging spy and shards whose first staging fails."""
+    """``count`` one-tensor shards, a staging spy, and a full disk for each stage named in ``fail_first``."""
     import errno
     import hashlib
     import threading
@@ -474,7 +474,7 @@ def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
         save_file({"w": torch.full((4,), float(index))}, src / name)
     digests = {name: hashlib.sha256((src / name).read_bytes()).hexdigest() for name in names}
     started = {name: threading.Event() for name in names}
-    failing = set(fail_first)
+    failing = list(fail_first)
     stage = export_serving.VerifiedShards._stage
 
     def observed(self, shard):
@@ -522,12 +522,17 @@ def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
         verified.close()
 
 
-def test_a_failed_staging_ahead_stages_again_at_its_own_open(tmp_path, monkeypatch):
-    src, staging, names, digests, started = _source_shards(tmp_path, monkeypatch, fail_first=["model-1.safetensors"])
+def test_a_failed_stage_is_never_kept(tmp_path, monkeypatch):
+    # The stage ahead and the first open both meet a full disk; the open after
+    # the space is freed stages the shard.
+    src, staging, names, digests, started = _source_shards(
+        tmp_path, monkeypatch, fail_first=["model-1.safetensors"] * 2)
     verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size)
     try:
         verified.open(names[0]).__exit__(None, None, None)
         assert started[names[1]].wait(60)
+        with pytest.raises(OSError, match="No space left"):
+            verified.open(names[1])
         with verified.open(names[1]) as handle:
             assert handle.get_tensor("w").tolist() == [1.0] * 4
     finally:
@@ -547,15 +552,16 @@ def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
         verified.close()
 
 
-def test_cached_intake_refuses_in_task_order_across_shards():
-    class Handle:
-        def __exit__(self, *exc):
-            return False
+class _Handle:
+    def __exit__(self, *exc):
+        return False
 
+
+def test_cached_intake_refuses_in_task_order_across_shards():
     def open_shard(shard):
         if shard == "b":
             raise ValueError("shard b refused")
-        return Handle()
+        return _Handle()
 
     def work(handle, shard, name, unit):
         if unit["tensor"] == "u1":
@@ -570,6 +576,27 @@ def test_cached_intake_refuses_in_task_order_across_shards():
         assert intake.take(*tasks[0]) == "u0"
         with pytest.raises(ValueError, match="unit u1 refused"):
             intake.take(*tasks[1])
+    finally:
+        intake.close()
+
+
+def test_a_shard_the_intake_cannot_open_yet_opens_at_its_own_take():
+    opened = []
+
+    def open_shard(shard):
+        opened.append(shard)
+        if opened == ["a", "b"]:
+            raise OSError(28, "No space left on device")
+        return _Handle()
+
+    tasks = [("a", "n", {"tensor": "u0"}), ("a", "n", {"tensor": "u1"}), ("b", "m", {"tensor": "u2"})]
+    intake = export_serving.CachedExpertIntake(open_shard, tasks, lambda handle, shard, name, unit: unit["tensor"],
+                                               threads=2, window_units=8, window_bytes=1 << 20,
+                                               estimate=lambda unit: 1)
+    try:
+        intake.prime()
+        assert [intake.take(*task) for task in tasks] == ["u0", "u1", "u2"]
+        assert opened == ["a", "b", "b"]
     finally:
         intake.close()
 

@@ -2529,6 +2529,7 @@ class CachedExpertIntake:
         self.window_bytes = window_bytes
         self._pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="cached-intake")
         self._handles: dict[str, object] = {}
+        self._unopened: set[str] = set()
         self._handle_lock = threading.Lock()
         self._pending = collections.deque()
         self._in_flight_bytes = 0
@@ -2573,12 +2574,14 @@ class CachedExpertIntake:
             size = self.estimate(unit)
             if self._pending and self._in_flight_bytes + size > self.window_bytes:
                 break
-            try:
-                future = self._pool.submit(self.work, self.handle(shard), shard, name, unit)
-            except Exception as error:
-                # A shard that cannot open refuses at its own unit's take, in task order.
-                future = Future()
-                future.set_exception(error)
+            future = None
+            if shard not in self._unopened:
+                try:
+                    future = self._pool.submit(self.work, self.handle(shard), shard, name, unit)
+                except Exception:
+                    # Not openable yet (a full disk the shard before frees, or a
+                    # refusal): its units open it again at their own takes.
+                    self._unopened.add(shard)
             self._pending.append((index, future, size))
             self._in_flight_bytes += size
             self._next_submit = index + 1
@@ -2595,7 +2598,11 @@ class CachedExpertIntake:
         taken, future, size = self._pending.popleft()
         assert taken == index
         try:
-            result = future.result()
+            if future is None:
+                self._unopened.discard(shard)
+                result = self.work(self.handle(shard), shard, name, unit)
+            else:
+                result = future.result()
         except BaseException:
             # The refusal is this unit's and it ends the export; nothing
             # queued behind it is wanted.
@@ -2704,8 +2711,9 @@ class VerifiedShards:
     Opening a shard also starts staging the shards after it in ``order`` -- the
     order the export opens them -- on a pool, while their bytes fit in
     ``ahead_bytes``, so their copy and hash run while this shard's units do.
-    A shard staged ahead that failed (a full disk, a refusal) stages again when
-    it is opened, so every refusal surfaces at its own shard.
+    A failed stage is never kept: opening the shard stages it again, so a full
+    disk that a discard has since freed does not end the export, and a refusal
+    surfaces when its own shard is opened.
     """
 
     def __init__(self, source, directory, digests, inspected_shapes, order=(), ahead_bytes=0):
@@ -2717,7 +2725,7 @@ class VerifiedShards:
         self.inspected_shapes = inspected_shapes
         self.order = list(order)
         self.ahead_bytes = ahead_bytes
-        self._staged, self._ahead = {}, set()
+        self._staged = {}
         self._pool = ThreadPoolExecutor(default_intake_threads(), thread_name_prefix="stage-shard")
 
     def _stage(self, shard):
@@ -2742,11 +2750,8 @@ class VerifiedShards:
         self._staged[shard] = self._pool.submit(self._stage, shard)
 
     def open(self, shard):
-        if shard in self._ahead:
-            self._ahead.remove(shard)
-            if self._staged[shard].exception() is not None:
-                self._submit(shard)
-        elif shard not in self._staged:
+        staged = self._staged.get(shard)
+        if staged is None or staged.exception() is not None:
             self._submit(shard)
         room = self.ahead_bytes
         for name in self.order[self.order.index(shard) + 1:] if shard in self.order else ():
@@ -2757,7 +2762,6 @@ class VerifiedShards:
             if room < 0:
                 break
             if name not in self._staged:
-                self._ahead.add(name)
                 self._submit(name)
         self._staged[shard].result()
         return safe_open(str(self.directory / shard), framework="pt")

@@ -643,7 +643,7 @@ An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
 A cached export reads each source shard from a private copy that it hashes during the copy.
 The shards after the current one that fit in `--cached-intake-window-bytes` stage on a pool while the export uses the current shard.
-A shard staged ahead that failed stages again when it is opened, so each refusal surfaces at its own shard.
+A failed stage is never kept: the shard stages again when it is opened, and the intake opens a shard it could not open again at that shard's first unit.
 A `tessera.cached_units.v1` record names its wire as a leaf next to the manifest or as a normalized absolute path.
 The bundle opens the wire one path component at a time from `/` with `O_NOFOLLOW`.
 It refuses a file that is not regular or whose size differs from the record before it reads the file, and binds the bytes by SHA-256 and length.
