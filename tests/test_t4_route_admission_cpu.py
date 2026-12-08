@@ -147,9 +147,10 @@ def test_routed_rates_refuse_impure():
         require_routed_rates([[896, 897, 896]])
 
 
-def test_routed_rates_refuse_disagreeing_experts():
-    with pytest.raises(ValueError, match="t4_admission: routed rates refused"):
-        require_routed_rates([[896, 896, 896], [768, 768, 768]])
+def test_routed_rates_admit_experts_of_different_classes():
+    # Each distinct row is its own storage class on the routed E2M1 lane (tessera#2726).
+    rates = [[896, 896, 896], [768, 768, 768], [896, 896, 512]]
+    assert require_routed_rates(rates) == rates
 
 
 def test_routed_rates_refuse_gate_up_split():
