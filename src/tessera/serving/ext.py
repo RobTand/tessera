@@ -35,6 +35,7 @@ import fcntl
 from io import FileIO
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 from tempfile import mkdtemp
@@ -59,6 +60,8 @@ __all__ = [
     "refuse_build",
     "GUARD_NAME",
     "GUARDED_BUILD_SUFFIX",
+    "abi_tag",
+    "guarded_build_name",
     "TORCH_BATON_NAME",
     "clear_stale_baton",
     "jit_build_directory",
@@ -1027,6 +1030,25 @@ GUARD_NAME = "tessera.build.flock"
 # A pre-#600 builder never uses this build directory. Do not reuse the legacy
 # name: its live FileBaton owner cannot be detected by flock.
 GUARDED_BUILD_SUFFIX = "_tessera_guarded_v1"
+
+
+def abi_tag() -> str:
+    """The torch version and Python major.minor a JIT build is made under (tessera#2590).
+
+    torch adds its own ``py{major}{minor}_cu{XY}`` to a build root only when
+    ``TORCH_EXTENSIONS_DIR`` is unset, and Flux sets it. Each serving-lane build
+    directory carries this tag, so installs with another ABI never share one.
+    """
+    import torch
+
+    return re.sub(r"[^0-9A-Za-z.]+", "_", f"torch{torch.__version__}_py{sys.version_info[0]}{sys.version_info[1]}")
+
+
+def guarded_build_name(name: str) -> str:
+    """The one name of a serving-lane JIT build directory: ``name``, the ABI, the guard."""
+    return f"{name}_{abi_tag()}{GUARDED_BUILD_SUFFIX}"
+
+
 #: The file ``torch.utils.cpp_extension`` serializes a build with.
 TORCH_BATON_NAME = "lock"
 _BUILDING = "tessera.building"

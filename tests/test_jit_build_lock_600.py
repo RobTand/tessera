@@ -124,7 +124,7 @@ def ext_build_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(kg, "torch", _cuda_torch())
     monkeypatch.setattr(kg, "_ensure_toolchain_on_path", lambda: None)
     kg._ext.cache_clear()
-    yield tmp_path / ("tessera_window_gemv_sm_121" + ext.GUARDED_BUILD_SUFFIX)
+    yield tmp_path / ext.guarded_build_name("tessera_window_gemv_sm_121")
     kg._ext.cache_clear()
 
 

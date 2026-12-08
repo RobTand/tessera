@@ -88,6 +88,7 @@ def test_loader_stages_sources_and_keeps_cache_intermediates(monkeypatch, tmp_pa
     torch = pytest.importorskip("torch")
     from torch.utils import cpp_extension
     from tessera import rdna_quant
+    from tessera.serving import ext
 
     calls = []
 
@@ -95,7 +96,7 @@ def test_loader_stages_sources_and_keeps_cache_intermediates(monkeypatch, tmp_pa
         calls.append(kwargs)
         return SimpleNamespace()
 
-    build_dir = tmp_path / f"build{rdna_quant.GUARDED_BUILD_SUFFIX}"
+    build_dir = tmp_path / f"build{ext.GUARDED_BUILD_SUFFIX}"
     build_dir.mkdir()
     monkeypatch.setattr(cpp_extension, "_get_build_directory", lambda *args, **kwargs: str(build_dir))
     monkeypatch.setattr(cpp_extension, "load", fake_load)

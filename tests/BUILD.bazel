@@ -145,6 +145,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/ext",
     ],
 )
 
@@ -20102,6 +20104,8 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:fp8",
         "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/ext",
         ":_nvfp4_nan_probes",
         ":_rdna_quant_build",
     ],
@@ -20576,6 +20580,8 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:rdna_window",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/ext",
         "//src/tessera:unit_artifact",
         ":_rdna_wmma_bounds",
         ":window_pack_reference",

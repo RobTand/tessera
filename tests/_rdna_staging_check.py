@@ -26,6 +26,7 @@ def assert_stages_and_hashes_transitive_includes(mod, monkeypatch, tmp_path) -> 
     torch = pytest.importorskip("torch")
     from torch.utils import cpp_extension
     from tessera import rdna_quant
+    from tessera.serving import ext
 
     module_name = mod.__name__.rsplit(".", 1)[-1]
     csrc = Path(rdna_quant.__file__).resolve().parent / "serving" / "csrc"
@@ -38,7 +39,7 @@ def assert_stages_and_hashes_transitive_includes(mod, monkeypatch, tmp_path) -> 
 
     shutil.copytree(csrc, shadow_csrc, copy_function=_copy_writable)
 
-    build = tmp_path / f"{module_name}{rdna_quant.GUARDED_BUILD_SUFFIX}"
+    build = tmp_path / f"{module_name}{ext.GUARDED_BUILD_SUFFIX}"
     build.mkdir()
     pinned: list[str] = []
     monkeypatch.setattr(rdna_quant, "__file__", str(shadow_pkg / "rdna_quant.py"))
