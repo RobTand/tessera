@@ -411,13 +411,14 @@ class _E2M1Class:
                 yield f"{part}.{field.name}", getattr(getattr(self, part), field.name)
 
 
-def _class_operands(full, view, start, end, scale) -> _E2M1Operands:
-    """Views of the full stack's planes over one class, and the class's own run and chunk tables."""
+def _class_operands(full, view, start, end, scale) -> "tuple[_E2M1Operands, int, int]":
+    """Views of the full stack's planes over one class, the class's own run and chunk tables,
+    and its tile and slot words."""
     codes = full.codes_all if full.codes_all.shape[0] == 1 else full.codes_all[start:end]
-    runs, desc, _tile, _slot = projection_tables(view)
-    return _E2M1Operands(words_by_expert(view), codes, full.init_all[start:end], full.has_init[start:end],
-                         full.scale_plane_all[start:end], full.scale_lut_all[start:end], scale[start:end],
-                         runs, desc)
+    runs, desc, tile_words, slot_words = projection_tables(view)
+    return (_E2M1Operands(words_by_expert(view), codes, full.init_all[start:end], full.has_init[start:end],
+                          full.scale_plane_all[start:end], full.scale_lut_all[start:end], scale[start:end],
+                          runs, desc), tile_words, slot_words)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -564,11 +565,9 @@ class FusedRoutedE2M1MoE:
                                static_global_ratio(down.global_all, g2, "down"))
         classes = []
         for start, end, g, u, d in views:
-            og, ou, od = (_class_operands(full, view, start, end, scale) for full, view, scale in
-                          zip((gate, up, down), (g, u, d), scales))
-            _rg, _dg, tw_gate, sw_gate = projection_tables(g)
-            _ru, _du, _tw_up, sw_up = projection_tables(u)
-            _rd, _dd, tw_down, sw_down = projection_tables(d)
+            (og, tw_gate, sw_gate), (ou, _tw_up, sw_up), (od, tw_down, sw_down) = (
+                _class_operands(full, view, start, end, scale)
+                for full, view, scale in zip((gate, up, down), (g, u, d), scales))
             classes.append(_E2M1Class(start, end, og, ou, od, tw_gate, tw_down, max(sw_gate, sw_up), sw_down,
                                       resident_rows(g)[0], resident_rows(d)[0]))
         dispatch = None
