@@ -1619,6 +1619,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "routed_window_launch",
+    srcs = [
+        "routed_window_launch.py",
+    ],
+)
+
+ts_py_library(
     name = "routed_window_op",
     srcs = [
         "routed_window_op.py",
@@ -2014,6 +2021,7 @@ ts_py_library(
         ":metadata",
         ":rdna_regdirect_launch",
         ":regdirect_launch",
+        ":routed_window_launch",
         ":structure",
     ],
 )
@@ -2809,6 +2817,7 @@ ts_py_library(
         ":metadata",
         ":rdna_regdirect_launch",
         ":regdirect_launch",
+        ":routed_window_launch",
         ":serving/__init__",
         ":serving/backend",
         ":serving/dispatch_spec",
