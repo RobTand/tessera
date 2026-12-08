@@ -100,7 +100,8 @@ def padded_families(config: Any, graph: Any) -> list[tuple[str, list[int]]]:
       these graphs too.
 
     These are the families of the autoregressive speculator, which vLLM runs
-    for method ``mtp``.
+    for method ``mtp``.  Where vLLM resolved ``decode_cudagraph_capture_request_sizes``
+    (``dae9b505a``), the decode family is that request grid.
     """
     sizes = sorted(set(config.compilation_config.cudagraph_capture_sizes or ()))
     name = _name(graph)
@@ -110,7 +111,15 @@ def padded_families(config: Any, graph: Any) -> list[tuple[str, list[int]]]:
     draft = num_draft_tokens(config)
     query = 1 + draft
     families = []
-    if name in ("FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
+    requests = getattr(config.compilation_config, "decode_cudagraph_capture_request_sizes", None)
+    if name in ("FULL_DECODE_ONLY", "FULL_AND_PIECEWISE") and requests is not None:
+        # vLLM dae9b505a keys decode graphs by the resolved request grid; the token list
+        # also holds prefill sizes, which no decode batch replays.
+        captured = sorted({n for n in requests if 0 < n <= max_num_seqs})
+        if captured:
+            families.append(("target verification and draft prefill" if draft else "decode",
+                             [n * query for n in range(1, captured[-1]) if n not in captured]))
+    elif name in ("FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
         ceiling = min(max_num_seqs * query, sizes[-1])
         uniform = {-(-n // query) * query for n in sizes}
         uniform = sorted(n for n in uniform if n <= ceiling)

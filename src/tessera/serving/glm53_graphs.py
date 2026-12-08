@@ -248,11 +248,19 @@ def pin_unpadded_capture_sizes(config: Any) -> list[int]:
     if not _judged(config):
         return []
     compilation = config.compilation_config
-    if compilation.cudagraph_capture_sizes is not None:
+    grid = ("decode_cudagraph_capture_request_sizes", "max_decode_cudagraph_capture_requests")
+    if compilation.cudagraph_capture_sizes is not None or any(
+            getattr(compilation, field, None) is not None for field in grid):
         return []
     query = 1 + num_draft_tokens(config)
-    sizes = [n * query for n in range(1, config.scheduler_config.max_num_seqs + 1)]
-    compilation.cudagraph_capture_sizes = sizes
+    requests = list(range(1, config.scheduler_config.max_num_seqs + 1))
+    sizes = [n * query for n in requests]
+    if hasattr(compilation, grid[0]):
+        # vLLM dae9b505a fills the decode grid from a platform default and would ignore the
+        # deprecated token list, so the request counts themselves are pinned.
+        compilation.decode_cudagraph_capture_request_sizes = requests
+    else:
+        compilation.cudagraph_capture_sizes = sizes
     _log.warning("tessera.glm53_graphs: graph serve captures every decode count, sizes %s", sizes)
     return sizes
 

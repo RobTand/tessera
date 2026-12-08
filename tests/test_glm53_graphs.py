@@ -416,3 +416,28 @@ def test_eagers_ir_priority_is_asked_of_vllm_with_the_serves_own_config(monkeypa
     assert gg.eager_ir_priority(cfg) == EAGER_PRIORITY
     assert seen == {"a2a": "allgather_reducescatter", "rope": False, "mode": "NONE"}
     assert cfg.compilation_config.mode == "VLLM_COMPILE"
+
+
+def test_a_padded_resolved_decode_grid_is_an_eager_gap_whatever_the_token_list_holds():
+    """vLLM dae9b505a keys decode graphs by the resolved request grid. Under FULL_AND_PIECEWISE
+    the token list also holds prefill sizes, so a token size 3 hides decode batch 3 padded."""
+    cfg = _config(arch=QWEN4, mode_name="FULL_AND_PIECEWISE", max_num_seqs=4, sizes=(1, 2, 3, 4),
+                  custom_ops=["all"], priority=EAGER_PRIORITY)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2, 4]
+    assert any("[3]" in g for g in gg.eager_gaps(cfg, breakable=False))
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2, 3, 4]
+    assert gg.eager_gaps(cfg, breakable=False) == []
+
+
+def test_the_capture_pin_sets_the_decode_request_grid_where_vllm_has_one():
+    spec = NS(method="mtp", num_speculative_tokens=1, draft_model_config=NS(hf_text_config=NS()))
+    cfg = _config(arch=QWEN4, spec=spec, max_num_seqs=2, sizes=())
+    cfg.compilation_config.cudagraph_capture_sizes = None
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = None
+    cfg.compilation_config.max_decode_cudagraph_capture_requests = None
+    assert gg.pin_unpadded_capture_sizes(cfg) == [2, 4]
+    assert cfg.compilation_config.decode_cudagraph_capture_request_sizes == [1, 2]
+    assert cfg.compilation_config.cudagraph_capture_sizes is None
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = None
+    cfg.compilation_config.max_decode_cudagraph_capture_requests = 4   # the serve's own bound
+    assert gg.pin_unpadded_capture_sizes(cfg) == []
