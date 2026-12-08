@@ -5,6 +5,7 @@ import copy
 import json
 from pathlib import Path
 import sys
+import types
 
 import pytest
 import torch
@@ -233,23 +234,21 @@ def _e2m1x2_member(name, rows, columns, q256, seed):
     return build_unit_artifact(unit, name, tuple_grid(E2M1_GRID, 2), q256 * 2, fixture_id=None)[2]
 
 
-@pytest.mark.parametrize("prefix,roles,buffer", [
-    ("model.layers.3.self_attn.indexer.wk_weights_proj", (("wk", 64), ("weights_proj", 32)),
-     "tessera_indexer_weights"),
-    ("model.layers.3.self_attn.kv_b_proj", (("kv_b_proj", 64),), "tessera_projection_weight")])
-def test_nvfp4_direct_consumer_serves_the_priced_wire(monkeypatch, prefix, roles, buffer):
-    import types
-    from tessera import stock
+_INDEXER = "model.layers.3.self_attn.indexer.wk_weights_proj"
+_MLA = "model.layers.3.self_attn.kv_b_proj"
+
+
+def _serve_nvfp4(monkeypatch, prefix, roles, *, columns=256, tp=(0, 1), axis=None, prepared=None,
+                 wire_roles=None):
+    """Load one NVFP4 layer through the direct-consumer adapter; return it and its members."""
     from tessera.fused_frame import pack_fused
     from tessera.metadata import TESSERA_NVFP4
-    from tessera.projection import direct_consumer_weight
     from tessera.serving import nvfp4_route, projection_routes
     from tessera.serving.scheme import MODE_RESIDENT
-    from tessera.unit_artifact import parse_unit_artifact
 
-    columns, q256 = 256, 448
+    q256 = 448
     members = [(name, rows, _e2m1x2_member(name, rows, columns, q256, seed))
-               for seed, (name, rows) in enumerate(roles)]
+               for seed, (name, rows) in enumerate(wire_roles or roles)]
     wire = pack_fused(members)
     scheme = {"family": TESSERA_NVFP4, "grid": "E2M1x2", "body": "WINDOW", "plane": "LUT",
               "span": 1, "q256": q256, "rows": sum(rows for _, rows in roles), "columns": columns,
@@ -265,21 +264,73 @@ def test_nvfp4_direct_consumer_serves_the_priced_wire(monkeypatch, prefix, roles
         monkeypatch.setattr(projection_routes, name, lambda: None)
     method = nvfp4_route.build_tessera_nvfp4_method(scheme, prefix, MODE_RESIDENT)
     layer = torch.nn.Module()
-    layer.tp_rank, layer.tp_size = 0, 1
-    method.create_weights(layer, columns, [rows for _, rows in roles], columns, scheme["rows"],
-                          torch.bfloat16)
+    layer.tp_rank, layer.tp_size = tp
+    method.create_weights(layer, columns // tp[1] if axis == "column" else columns,
+                          [rows // tp[1] if axis == "row" else rows for _, rows in roles],
+                          columns, scheme["rows"], torch.bfloat16)
     layer.wire_bytes.data = torch.frombuffer(bytearray(wire), dtype=torch.uint8).clone()
-    # The CUDA role preparation is replaced; its effect on the wire is kept.
-    method.process_weights_after_loading = lambda loaded: delattr(loaded, "wire_bytes")
-    projection_routes.adapt_method(method, scheme, prefix, layer).process_weights_after_loading(layer)
 
-    (role, member), = [(name, blob) for name, _, blob in members if name in ("weights_proj", "kv_b_proj")]
+    def prepare(loaded):
+        # The CUDA role preparation is replaced; its effects on the layer are kept.
+        del loaded.wire_bytes
+        if prepared is not None:
+            loaded.tessera_a4_roles = prepared
+
+    method.process_weights_after_loading = prepare
+    projection_routes.adapt_method(method, scheme, prefix, layer).process_weights_after_loading(layer)
+    return layer, members
+
+
+@pytest.mark.parametrize("prefix,roles,buffer,columns,tp,axis", [
+    (_INDEXER, (("wk", 64), ("weights_proj", 32)), "tessera_indexer_weights", 256, (0, 1), None),
+    (_MLA, (("kv_b_proj", 64),), "tessera_projection_weight", 256, (0, 1), None),
+    (_MLA, (("kv_b_proj", 64),), "tessera_projection_weight", 256, (1, 2), "row"),
+    (_MLA, (("kv_b_proj", 64),), "tessera_projection_weight", 512, (1, 2), "column")],
+    ids=["indexer", "mla", "mla-tp2-row", "mla-tp2-column"])
+def test_nvfp4_direct_consumer_serves_the_priced_wire(monkeypatch, prefix, roles, buffer, columns, tp, axis):
+    from tessera import stock
+    from tessera.metadata import TESSERA_NVFP4
+    from tessera.projection import direct_consumer_weight
+    from tessera.unit_artifact import parse_unit_artifact
+
+    layer, members = _serve_nvfp4(monkeypatch, prefix, roles, columns=columns, tp=tp, axis=axis)
+    (role, rows, member), = [m for m in members if m[0] in ("weights_proj", "kv_b_proj")]
     parsed = parse_unit_artifact(member, device="cpu")
     reference = stock.stock_dequant(stock.materialize_stock(parsed.unit, parsed.forests, parsed.code))
     producer = direct_consumer_weight(member, prefix, role, TESSERA_NVFP4)
+    if axis is not None:
+        dim = 0 if axis == "row" else 1
+        width = (rows if axis == "row" else columns) // tp[1]
+        reference, producer = (w.narrow(dim, tp[0] * width, width) for w in (reference, producer))
     served = getattr(layer, buffer)
     if role == "weights_proj":
         reference, producer = reference.t().contiguous(), producer.t()
     assert served.dtype == producer.dtype
+    assert served.shape == producer.shape
     assert torch.equal(served, reference.to(served.dtype))
     assert torch.equal(served, producer)
+
+
+def _cuda_roles(device):
+    from tessera.routed_fused_e2m1 import DenseE2M1Role
+
+    return [DenseE2M1Role(64, 256, *(torch.empty(1, device=device),) * 10, 0, 0)]
+
+
+@pytest.mark.parametrize("prefix,roles,buffer", [
+    (_INDEXER, (("wk", 64), ("weights_proj", 32)), "tessera_indexer_weights"),
+    (_MLA, (("kv_b_proj", 64),), "tessera_projection_weight")], ids=["indexer", "mla"])
+@pytest.mark.parametrize("prepared", [
+    lambda device: types.SimpleNamespace(device=device), _cuda_roles], ids=["rdna", "cuda"])
+def test_nvfp4_direct_weight_lands_on_the_prepared_roles_device(monkeypatch, prefix, roles, buffer,
+                                                                 prepared):
+    # The route promotes a host wire onto the device it prepares; meta stands in for it.
+    target = torch.device("meta")
+    layer, _ = _serve_nvfp4(monkeypatch, prefix, roles, prepared=prepared(target))
+    assert getattr(layer, buffer).device == target
+
+
+def test_nvfp4_direct_consumer_refuses_a_wire_without_its_role_by_name(monkeypatch):
+    with pytest.raises(ValueError, match=f"^{_INDEXER}: .*'weights_proj'"):
+        _serve_nvfp4(monkeypatch, _INDEXER, (("wk", 64), ("weights_proj", 32)),
+                     wire_roles=(("wk", 64),))

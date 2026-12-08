@@ -140,3 +140,16 @@ def test_direct_consumer_without_prepared_roles_refuses_by_name(monkeypatch):
     method = projection_routes.adapt_method(method, scheme, MLA, torch.nn.Module())
     with pytest.raises(ValueError, match=f"^{MLA}: .*tessera_native"):
         method.process_weights_after_loading(torch.nn.Module())
+
+
+def test_nvfp4_direct_consumer_without_wire_bytes_refuses_by_name(monkeypatch):
+    from types import SimpleNamespace
+    from tessera.metadata import TESSERA_NVFP4
+    from tessera.serving import projection_routes
+
+    monkeypatch.setattr(projection_routes, "_install_mla", lambda: None)
+    scheme = {"family": TESSERA_NVFP4, "rows": 64, "columns": 256, "roles": [["kv_b_proj", 64]]}
+    method = SimpleNamespace(process_weights_after_loading=lambda layer: None)
+    method = projection_routes.adapt_method(method, scheme, MLA, torch.nn.Module())
+    with pytest.raises(ValueError, match=f"^{MLA}: .*wire_bytes"):
+        method.process_weights_after_loading(torch.nn.Module())
