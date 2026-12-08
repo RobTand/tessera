@@ -2919,8 +2919,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
     static_assert(launch_decodes(MODE, RL, TWO), "only the pairs the launch decodes are instantiated");
     // A routed class launch reads only inputs written before the first class
     // launch and writes its own route rows, so the next class may start now
-    // (programmatic dependent launch, tessera#2734). A launch made without
-    // the attribute is unaffected, and a normal launch still waits for all.
+    // (programmatic dependent launch, tessera#2734). Block 0 waits at its exit
+    // (below), so this grid completes only after the grid it depends on.
     if constexpr (!DENSE) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     using L = Layout<MODE>;
     constexpr bool PREFETCH_A = A_PREFETCH > 0 && !DENSE && !TWO;
@@ -2980,6 +2980,16 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 if (tid == 0) desc[slot * 8 + 0] = -1;
                 __threadfence_block();
                 bar_arrive(BAR_FULL0 + (gc & 1), THREADS);
+                // PTX griddepcontrol: a dependent of a grid that issues
+                // launch_dependents uses wait, which returns once the grids it
+                // depends on have completed and their memory is visible. One
+                // thread of block 0 waits after its last item, so class c
+                // completes after class c - 1, and a normal launch after the
+                // last class orders after every class (tessera#2734). In a
+                // launch with no programmatic dependency it returns at once.
+                if constexpr (!DENSE) {
+                    if (tid == 0 && blockIdx.x == 0) asm volatile("griddepcontrol.wait;" ::: "memory");
+                }
                 return;
             }
             int e, nb, sb, pos0, mb, kc0, nkc, ks;
