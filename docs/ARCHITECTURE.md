@@ -13482,7 +13482,8 @@ The MLA absorbed path uses one decoded BF16 matrix and the stock split helper.
 Their decoded buffers increase resident prices; they do not become compressed BMM routes.
 FP8 and BF16 direct weights come from the prepared `tessera_native` bundles.
 The prepared NVFP4 roles keep no decodable bundle. Thus the adapter decodes the loaded NVFP4 wire with `decode.reconstruct_unit`, then cuts the rank's shard, before the route deletes the wire (#1241).
-A layer that has no prepared bundle and no NVFP4 wire is refused by name.
+The decoded weights go to the device of the prepared roles, because the route can prepare a host wire on CUDA.
+Each role is read by name. The adapter refuses by name an NVFP4 layer without `wire_bytes`, a declared role that the wire does not hold, and a non-NVFP4 layer without prepared bundles.
 The exporter refuses compressed stock twins for constructors that suppress quantization.
 
 The plugin installs a selective LinearBase constructor hook before model construction.

@@ -75,19 +75,27 @@ def _window_weight(bundle, dtype):
     return result
 
 
-def _wire_weights(wire, plan):
-    """Decode the rank-local roles of a route-validated wire with the core codec."""
+def _target_device(layer, fallback):
+    """The device of the prepared roles; the route can move a host wire there."""
+    roles = getattr(layer, "tessera_a4_roles", None)
+    if hasattr(roles, "device"):
+        return roles.device
+    return roles[0].words.device if roles else fallback
+
+
+def _wire_weights(wire, plan, device):
+    """Decode the rank-local roles of a route-validated wire with the core codec, by name."""
     from ..decode import reconstruct_unit
     from ..fused_frame import parse_fused
     from ..unit_codec import parse_unit_artifact
 
-    weights = []
+    weights = {}
     for member in parse_fused(wire.cpu().numpy().tobytes()):
         parsed, cut = parse_unit_artifact(member.blob), plan.role(member.name)
         weight = reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
         if plan.axis is not None:
             weight = weight.narrow(0 if plan.axis == "row" else 1, cut.lo, cut.hi - cut.lo)
-        weights.append(weight.to(wire.device))
+        weights[member.name] = weight.to(device)
     return weights
 
 
@@ -96,7 +104,11 @@ def _prepare_direct_weight(layer, prefix, consumer, roles, wire):
 
     def role_weight(index, dtype):
         if wire is not None:
-            return wire[index].to(dtype)
+            name = roles[index][0]
+            if name not in wire:
+                raise ValueError(f"{prefix}: the {consumer} direct consumer needs the role {name!r}, "
+                                 f"and the wire holds only {sorted(wire)}")
+            return wire[name].to(dtype)
         native = getattr(layer, "tessera_native", None)
         if native is None:
             raise ValueError(f"{prefix}: the {consumer} direct consumer reads the prepared "
@@ -173,10 +185,15 @@ def adapt_method(method, scheme, prefix, layer):
 
     def prepare(_method, loaded_layer):
         # The NVFP4 route keeps no decodable bundle, so the wire it validates and drops is decoded here.
-        wire = loaded_layer.wire_bytes.detach() if scheme["family"] == metadata.TESSERA_NVFP4 else None
+        nvfp4 = scheme["family"] == metadata.TESSERA_NVFP4
+        wire = getattr(loaded_layer, "wire_bytes", None) if nvfp4 else None
+        if nvfp4 and wire is None:
+            raise ValueError(f"{prefix}: the {consumer} direct consumer needs the loaded NVFP4 "
+                             "wire_bytes, and this layer has none")
         original(loaded_layer)
         if wire is not None:
-            wire = _wire_weights(wire, loaded_layer.tessera_shard_plan)
+            wire = _wire_weights(wire.detach(), loaded_layer.tessera_shard_plan,
+                                 _target_device(loaded_layer, wire.device))
         _prepare_direct_weight(loaded_layer, prefix, consumer, roles, wire)
 
     method.process_weights_after_loading = MethodType(prepare, method)
