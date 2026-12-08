@@ -835,12 +835,26 @@ def test_qwen4_dedicated_draft_embeddings_load_the_stock_way(qwen4_runtime):
     assert "" in r.allocations and "lm_head" in r.allocations
 
 
-def test_qwen4_a_dedicated_draft_embedding_tensor_is_refused(qwen4_runtime):
+@pytest.mark.parametrize("name", ["mtp.embed_tokens.weight",
+                                  "model.language_model.mtp.embed_tokens.weight",
+                                  "model.language_model.mtp.embed_tokens.wire_bytes",
+                                  "language_model.mtp.embed_tokens.weight"])
+def test_qwen4_a_dedicated_draft_embedding_tensor_is_refused(qwen4_runtime, name):
+    """However the checkpoint wraps it: the draft strips the wrapper before its own rules."""
     r = qwen4_runtime
-    r.extra.append(("mtp.embed_tokens.weight", torch.zeros(64, 8)))
-    with pytest.raises(RuntimeError, match="dedicated draft embedding 'mtp.embed_tokens.weight'"):
+    r.extra.append((name, torch.zeros(64, 8)))
+    with pytest.raises(RuntimeError, match=f"dedicated draft embedding {name!r}"):
         r.load()
     assert r.lifetime._LOAD.get() is None
+
+
+def test_qwen4_a_tessera_target_embedding_wire_is_skipped_not_loaded(qwen4_runtime):
+    """A Tessera embedding's own tensors are the target's; the draft has no slot for them."""
+    r = qwen4_runtime
+    r.extra.append(("model.language_model.embed_tokens.wire_bytes", torch.zeros(4)))
+    draft = r.load()
+    assert draft.model.embed_tokens is r.target.model.embed_tokens
+    assert "model.language_model.embed_tokens.wire_bytes" not in r.seen
 
 
 def test_qwen4_a_head_stock_did_not_share_is_refused(qwen4_runtime):

@@ -432,12 +432,15 @@ def test_a_draft_module_that_is_the_targets_own_is_covered_by_the_target_census(
     the body census observes them, so the draft inspection does not refuse them."""
     tool = _tool()
     tessera_method = type("TesseraHeadMethod", (), {"__module__": "tessera.serving.head_route"})
-    shared_head, own = NS(quant_method=tessera_method()), NS(quant_method=tessera_method())
-    draft_modules = {"lm_head": shared_head, "model.layers.40.mlp.experts": own}
+    shared_head, shared_embed, own, shared_other = (NS(quant_method=tessera_method())
+                                                     for _ in range(4))
+    draft_modules = {"lm_head": shared_head, "model.embed_tokens": shared_embed,
+                     "model.layers.40.mlp.experts": own, "model.fc_hidden": shared_other}
     draft = NS(named_modules=lambda: iter(draft_modules.items()))
-    target = NS(modules=lambda: iter((shared_head,)))
+    target = NS(modules=lambda: iter((shared_head, shared_embed, shared_other)))
     names = tool.draft_tessera_modules(NS(get_draft_model=lambda: draft, get_model=lambda: target))
-    assert names == ["model.layers.40.mlp.experts"]
+    # Only the vocabulary slots are exempt; a shared object anywhere else is still refused.
+    assert names == ["model.fc_hidden", "model.layers.40.mlp.experts"]
 
 
 def test_an_mtp_census_under_a_torch_trace_is_refused(capsys):

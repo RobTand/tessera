@@ -462,16 +462,16 @@ def draft_tessera_modules(worker):
     Tessera target module can run inside a draft whose own weights pass
     through. Every module Tessera serves holds a Tessera quant method, and
     only Tessera methods write route records, so the method is the test. A
-    module that IS one of the target's (the same object, as the shared head and
-    the shared embedding are, tessera#2747) runs the target's census records
-    and is not a draft module this census misses.
+    vocabulary slot (``lm_head``, ``model.embed_tokens``) that IS the target's
+    module (the same object, tessera#2747) runs the target's census records and
+    is not a draft module this census misses; no other slot is exempt.
     """
     draft = worker.get_draft_model()
     if draft is None:
         raise ValueError("the worker has no draft model to inspect")
     target = {id(module) for module in worker.get_model().modules()}
     return sorted(name for name, module in draft.named_modules()
-                  if id(module) not in target
+                  if not (id(module) in target and name in ("lm_head", "model.embed_tokens"))
                   and type(getattr(module, "quant_method", None)).__module__.startswith("tessera"))
 
 

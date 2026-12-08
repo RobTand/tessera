@@ -202,7 +202,12 @@ class _Qwen4DraftLoad:
         if mapped is None:
             return False
         if mapped.startswith("model.embed_tokens."):
-            if name.startswith(("mtp.", "model.mtp.")):
+            # The draft strips a wrapping language-model prefix before its own rules, so a
+            # dedicated tensor may arrive as model.language_model.mtp.embed_tokens.*.
+            bare = next((name.removeprefix(wrap) for wrap in ("model.language_model.",
+                                                               "language_model.")
+                         if name.startswith(wrap)), name)
+            if bare.startswith(("mtp.", "model.mtp.")):
                 raise RuntimeError(
                     f"Tessera Qwen4 MTP: the checkpoint carries a dedicated draft embedding "
                     f"{name!r} although mtp_use_dedicated_embeddings is False")
