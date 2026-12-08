@@ -1,9 +1,18 @@
 # The CUDA routed E2M1 stack's cut last tile on GB10 (tessera#2694)
 
-Branch `tessera-2694-e2m1-tile-rows-padding`. The final receipts are at
-`fe742a2703955637658255a3325d5d3aee74a3d6`. The first receipts are at
-`02b422c0a`. Its kernel, intake and pricing source is the same as the final
-commit; only `rdna_target.py` and the tests differ. Base: `d5b61e3b2`.
+Branch `tessera-2694-e2m1-tile-rows-padding`. Base: `d5b61e3b2`.
+
+| Commit | What was measured there |
+|---|---|
+| `02b422c0a` (ref `bbrun/tessera-2694-receipts-02b422c`) | VRAM, master hashes, the 13-file GPU run |
+| `fe742a270` | stride and rate probes, kernel RED |
+| `8d0f55e90` | T2 |
+| `3519a1b10` | after the R1 fixes: parity, T2 stages, compile gate |
+
+In `src/`, `02b422c0a` and `fe742a270` differ only in `rdna_target.py`.
+`512426f78` rewrites the cut-tile offset as `(cw0 >> 3) * pieces`. That is the
+same value for every `cw0` below 2^28, so latency was not measured again after
+it.
 
 All GPU runs are on sparklina (GB10, sm_121), exclusive (`gpu=4`):
 - image `spark-vllm-nccl230@sha256:f98fc178...`
@@ -44,7 +53,7 @@ At Qwen4's 40 layers, the gate and up saving is 40 × 268,435,456 B =
 10.74 GB at rate 8. This is computed from the measured layer, not measured on
 a served model.
 
-## Latency
+## Latency (T1, the static launch)
 
 Ratios are branch-cut over branch-whole. Branch-whole equals master within
 0.2% at q1024 and q448 (M = 1 and 512, 3 repeats). Gate/up is the mode-0
@@ -75,11 +84,40 @@ The stride effect is on master already, and #2704 records it.
 Jobs: `/mnt/shared/flux-jobs/tessera-2694-sweep-ENdxC1OY` (f79irL9C7i7) and
 the probe job above.
 
+T2 (`e2m1_group16_ue4m3_dynamic_t2`, the Qwen4 fp4 arms' contract, 32-route
+superblocks) has the same profile. These are measured at `8d0f55e90`, I = 512,
+cut over whole:
+
+| rate | gate/up, M = 64 | gate/up, M = 512 | full forward, M = 512 | cut == whole | == master |
+|---|---:|---:|---:|---|---|
+| 4 | 0.864 | 0.950 | 0.972 | yes | yes |
+| 6 | 0.905 | 0.923 | 0.949 | yes | — |
+| 8 | 1.104 | 1.097 | 1.071 | yes | yes |
+
+Job: `/mnt/shared/flux-jobs/tessera-2694-t2-s2MJRc1j` (f7A5PdnyxSB).
+
+## Test populations
+
+- **GB10, 13 files, `02b422c0a`** (`--strict-cuda`, `-n 4`, torch
+  2.11.0+cu130): 1446 passed, 4 failed. 0 skipped, 0 modules not collected,
+  1059 tests allocated on the device.
+  - 2 failures are the parity test's column cut at 640 on a two-run unit. The
+    cut is now 512.
+  - 2 are `test_window_nvfp4_serving_t2` vLLM import errors. Master fails them
+    in the same image (#2709).
+- **GB10, `3519a1b10`**: the parity test, the T1 rank cut and the T2 routed
+  stages and TP cuts. 15 passed, 0 skipped, 15 allocated on the device.
+  Job f7A6omcvCsh.
+- **CPU arms** (BuildBuddy, 68 targeted labels; the PR-gate selection, 740
+  tests) have no device. Their CUDA cases skip, so they do not cover the
+  CUDA-gated surface.
+
 ## Gates
 
-- **sm_121 compile.** No new warnings. 0 stack, spill, LDL and STL.
-  value / E4M3 / E4M3-MMA SASS is byte-identical to base (0 of 725 kernel
-  functions moved). E2M1: 150 of 163 moved, with no register change.
+- **sm_121 compile, at `02b422c0a` and `3519a1b10`.** No new warnings. 0
+  stack, spill, LDL and STL. value / E4M3 / E4M3-MMA SASS is byte-identical to
+  base (0 of 725 kernel functions moved). E2M1: 150 of 163 moved, with no
+  register change.
   Location: `/mnt/shared/flux-jobs/tessera-2694-kernels`.
 - **Pre-fix REDs.**
   - CPU, BuildBuddy `d983a4ca`, src before the cut: the intake writes whole
