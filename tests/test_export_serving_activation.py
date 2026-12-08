@@ -44,7 +44,8 @@ def test_dense_price_keeps_one_weight_multiplier_per_role():
                 tile_rows=512, window_bits=14)
     price = dense_resident_bytes_resident_mode
     # Two weight multipliers remain. Only the shared FP32 activation scalar goes.
-    persistent_role = 512 * 256 * 6 // 8 + 16384 + 128 * 256 // 32 + 16 + 256 * 4 + 64 + 4 + 4 + 32
+    # 64 tuples are held in one 128-tuple item of the cut tile (tessera#2696).
+    persistent_role = 128 * 256 * 6 // 8 + 16384 + 128 * 256 // 32 + 16 + 256 * 4 + 64 + 4 + 4 + 32
     assert price("TESSERA_NVFP4", 256, 256, native_roles=[role, role]) == 2 * persistent_role + 4
     assert price("TESSERA_NVFP4", 256, 256, native_roles=[role, role],
                  activation_contract=NVFP4_T2) == 2 * persistent_role

@@ -166,10 +166,12 @@ def test_native_routed_slices_rates_in_placement_order(planner, table_dtype, ele
 
 
 def test_native_a4_uses_shared_accountant(planner):
+    from tessera.resident_pricing import E2M1_TAIL_TUPLES
     from tessera.window_geometry import TILE_ROWS
     storage = {"kind": "dense_a4", "rates": [2] * 256, "arity": 2, "half": 16,
                "window_bits": 14, "tile_rows": TILE_ROWS}
-    expected = 4 + TILE_ROWS * 256 * 2 // 8 + 16384 + 256 + 16 + 1024 + 64 + 4 + 4 + 32
+    # 16 tuples are held in one item of the cut last tile (tessera#2696).
+    expected = 4 + E2M1_TAIL_TUPLES * 256 * 2 // 8 + 16384 + 256 + 16 + 1024 + 64 + 4 + 4 + 32
     report = planner.plan_residency(spec(weight=([32, 256], "bfloat16")),
         plan(allocation("weight", storage=storage), capacities=(expected,)))
     assert report["ranks"][0]["peak_bytes"] == expected

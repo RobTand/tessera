@@ -7,7 +7,7 @@ from tessera.window_gemm import prepare_window_gemm
 from tessera.serving.native_window import PreparedDenseNativeModule
 from tessera.serving_parts import dense_resident_bytes_resident_mode
 from tessera.window_geometry import TILE_ROWS
-from window_pack_reference import pack_bitstream
+from window_pack_reference import cut_tail, pack_bitstream
 
 
 @pytest.mark.parametrize('family', ['TESSERA_FP8', 'TESSERA_BF16'])
@@ -56,7 +56,9 @@ def test_manifest_counts_native_e2m1_window_roles_and_shared_activation_scale(mo
     gs = torch.tensor(2.0, dtype=torch.float32)
     units = []
     for global_scale in (1.0, 4.0):
-        rep = pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), (rate,) * cols)
+        # The CUDA intake's layout: the last tile cut to whole items (tessera#2696).
+        rep = cut_tail(pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), (rate,) * cols),
+                       fp4.e2m1_tail(rdna=False))
         unit = WindowLutUnit(
             rep=rep, codes=torch.zeros(1 << 14, dtype=torch.uint8),
             scale_plane=torch.zeros(rows * cols // 32, dtype=torch.uint8),

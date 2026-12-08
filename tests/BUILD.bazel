@@ -984,6 +984,7 @@ ts_py_library(
         "//src/tessera:kernel_a4",
         "//src/tessera:lane_planes",
         "//src/tessera:manifest",
+        "//src/tessera:routed_fused_e2m1",
         "//src/tessera:unit_artifact",
     ],
 )
@@ -6577,6 +6578,10 @@ ts_py_test(
     name = "test_e2m1_dense_tail",
     path = "tests/test_e2m1_dense_tail.py",
     library = ":test_e2m1_dense_tail_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -6588,6 +6593,10 @@ ts_py_test(
     name = "test_e2m1_dense_tail.bytes",
     path = "tests/test_e2m1_dense_tail.py",
     library = ":test_e2m1_dense_tail_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -6604,6 +6613,9 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:compact_prep",
         "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving_parts",
         "//src/tessera:unit_artifact",
         "//src/tessera:window_layout",
         ":window_lut_reference",

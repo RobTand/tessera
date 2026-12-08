@@ -1062,7 +1062,7 @@ class _StrSub(str):
                         "window_bits": 14, "tile_rows": 512}]}, 25616),
     (parts.dense_resident_bytes_resident_mode, ("TESSERA_NVFP4", 32, 256),
      {"native_roles": [{"rows": 32, "cols": 256, "rates": [2] * 256, "arity": 2,
-                        "half": 16, "window_bits": 14, "tile_rows": 512}]}, 50556),
+                        "half": 16, "window_bits": 14, "tile_rows": 512}]}, 25980),
     (parts.routed_window_unit_resident_bytes, ("TESSERA_FP8", 64, 32, [4] * 32),
      {"window_bits": 14, "tile_rows": 512}, 8580),
     (parts.routed_window_part_resident_bytes, (2,), {}, 24),

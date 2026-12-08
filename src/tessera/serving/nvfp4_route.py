@@ -22,7 +22,7 @@ from .scheme import MODES
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
 from ..routed_fused_e2m1 import (DenseE2M1Role, DenseE2M1RoleT2, dense_forward_quantized,
-                                 dense_forward_quantized_t2, prepare_dense_roles)
+                                 dense_forward_quantized_t2, e2m1_tail, prepare_dense_roles)
 from .dispatch_spec import DENSE_WINDOW_NVFP4_T2
 from .scheme import (FUSED_WINDOW_DENSE_E2M1_SYMBOL, GROUP_SIZE, ROUTES, STRUCTURE_DENSE,
                      TESSERA_NVFP4, e2m1_shape_reason, launch_pairs,
@@ -241,7 +241,8 @@ def build_tessera_nvfp4_method(scheme, prefix: str, mode: str):
                     shard = plan.role(name)
                     cut = (shard.lo, shard.hi)
                     yield (name, prepare_window_lut_compact(member, rows=cut if plan.axis == "row" else None,
-                                                            cols=cut if plan.axis == "column" else None, device=device))
+                                                            cols=cut if plan.axis == "column" else None, device=device,
+                                                            tail=e2m1_tail(on_rdna)))
 
             if on_rdna:
                 def _warm_rdna_a4(dev):
