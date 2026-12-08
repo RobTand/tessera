@@ -101,7 +101,7 @@ class Attn(torch.nn.Module):
     def forward(self, hidden_states, positions):
         h = torch.stack([
             torch.tanh(torch.mv(self.w_in, token) + pos.double() * 1e-3)
-            for token, pos in zip(hidden_states, positions)
+            for token, pos in zip(hidden_states, positions, strict=True)
         ])
         return self.o_proj(h)
 
@@ -171,14 +171,14 @@ class Layer(torch.nn.Module):
         # SP changes T; run every floating-point op on one token so dispatch and
         # reduction order cannot vary across stock, sharded, or single-token calls.
         items = [self._pre_token(row, fn, scale, base, norm_weight, norm_eps) for row in residual]
-        return tuple(torch.stack(group) for group in zip(*items))
+        return tuple(torch.stack(group) for group in zip(*items, strict=True))
 
     hc_pre = _pre
 
     def hc_post(self, x, residual, post, comb):
         return torch.stack([
             torch.mm(c, r) + p * x_i.unsqueeze(0)
-            for x_i, r, p, c in zip(x, residual, post, comb)
+            for x_i, r, p, c in zip(x, residual, post, comb, strict=True)
         ])
 
     def hc_fused_post_pre(self, x, residual, post, comb, fn, scale, base, norm_weight=None,
