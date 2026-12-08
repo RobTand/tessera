@@ -1,6 +1,6 @@
 """The register-direct binding behind ``routed_class_dispatch`` equals one direct launch.
 
-Three storage classes on two streams must write the same bytes as one launch over every
+Three storage classes on the caller stream must write the same bytes as one launch over every
 expert: the binding passes absolute expert bounds, the full superblock prefix and scratch
 indexed by absolute work unit.  A captured graph replays with new routing in place.
 """

@@ -1,9 +1,9 @@
 """Native WINDOW class dispatch and the existing dense kernel entries.
 
 The routed adapter uses one class dispatcher. Every class aliases its exact
-word storage and uses the CUDA body for its declared schedule. Two fixed side
-streams run the class projections. Events fork and join both streams inside
-one opaque native operation. Each replay computes routing prefixes on the
+word storage and uses the CUDA body for its declared schedule. The class
+projections run in issue order on the caller stream inside one opaque native
+operation. Each replay computes routing prefixes on the
 device and copies each class start into its own projection counter. The
 routing tables come from one native launch, ``route_worklist``, which also
 zeroes the uniform launch's two claim counters (``_Routing.claim``).

@@ -1995,10 +1995,10 @@ Class projection views alias retained words, scales and initial-state planes.
 Composed tables, run pairs and descriptors are prepared once.
 The adapter retains two int32 zero seeds per class. Each mixed-class invocation takes private counter storage.
 For mixed layers, each replay sets its class counters from the live route prefix.
-No host route-count read occurs. Fixed full-SM grids use two load-time streams, with fork/join events, an empty scale tensor and a per-adapter host lock (`_DispatchResources.lock`).
-`dispatch_class_projection` holds that lock across host submission from the `ready` record through the `finished` caller waits ([issue 1812](https://github.com/RobTand/tessera/issues/1812)).
-It adds no device sync and allocates no streams or events, preventing concurrent host threads from overwriting shared `ready` or `finished` events.
-Gate/up joins precede activation quantization. Down joins precede the fixed-order token reduction.
+No host route-count read occurs. `dispatch_class_projection` launches each class, in `issue_order`, on the caller's stream with fixed full-SM grids and a load-time empty scale tensor.
+It creates no stream or event, takes no host lock, adds no device sync and shares no host state between calls; CUDA graph capture records each class launch.
+Per-layer side streams were removed ([issue 2693](https://github.com/RobTand/tessera/issues/2693)). On GB10, work queued on blocked side streams slowed the dense kernels on the caller stream up to 2.9x, and BF16 layers before the first routed layer 1.7x.
+Gate/up precedes activation quantization on the same stream. Down precedes the fixed-order token reduction.
 `routed_window_op` registers `tessera::routed_window_classes`. Its dispatch resources
 and routing tables live in `routed_class_dispatch`. The registry retains no weights.
 
@@ -2064,7 +2064,7 @@ It sends SIGTERM, waits up to five seconds, and sends SIGKILL if group members r
 Its final cleanup uses the same path after a memory read fails.
 Process-group proof does not qualify Docker workload termination. PrismaBuild issue 1599 owns the shared signal relay.
 
-Mixed layers bind `_LutClassKernel` and call the unchanged CUDA decoder on two streams.
+Mixed layers bind `_LutClassKernel` and call the unchanged CUDA decoder once for each class on the caller stream.
 Uniform layers bind `_UniformWindowKernel` and use the direct native launch on the caller stream.
 Register-direct remains a separate build. Its mixed dispatcher interface does not change.
 It can supply M+1 activation buffers with a zero final row and scratch indexed by absolute work unit.

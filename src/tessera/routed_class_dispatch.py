@@ -1,4 +1,4 @@
-"""Kernel-neutral routing work intervals and two-stream class orchestration.
+"""Kernel-neutral routing work intervals and caller-stream class orchestration.
 
 Kernel bindings own packed payloads, activation buffers, optional persistent
 scratch, work geometry, grid/shared memory and the native launch. A payload may
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import dataclasses
 from numbers import Real
-import threading
 from typing import Protocol
 import weakref
 
@@ -50,7 +49,7 @@ class RoutedWindowKernel(RoutedClassKernel, Protocol):
 
 
 def declared_route_widths(kernel, tokens, issue_order, parameters, modes=(0, 2)):
-    """Return every bound-kernel width before route prefixes enter the stream DAG."""
+    """Return every bound-kernel width before the class launches read route prefixes."""
     return tuple(dict.fromkeys(kernel.work_shape(mode, tokens, c, parameters)[0]
                               for c in issue_order for mode in modes))
 
@@ -64,44 +63,26 @@ def initialize_class_counter(counter: torch.Tensor, prefix: torch.Tensor,
 
 def dispatch_class_projection(mode, x, a_scale, routing, *, parameters, starts,
         ends, issue_order, counters, resources, mul_weight, limit, a_row_mode, out):
-    """Issue declared expert spans with live prefixes and a fixed stream DAG.
+    """Issue declared expert spans in ``issue_order`` on the caller's stream, with live prefixes.
 
     Today each span is one class. The launch contract also accepts a wider span;
     grouping spans is a separate dispatcher decision, not a kernel fallback.
-    The current two-stream dispatcher remains the selected production policy.
+    No side stream, event or host lock: on GB10, work queued on blocked side
+    streams slowed the dense kernels on the caller stream up to 2.9x (tessera#2693).
     """
-    index = x.device.index if x.device.index is not None else torch.cuda.current_device()
-    caller = torch.cuda.current_stream(index)
-    streams = resources.streams
     kernel = resources.kernel
     projection = 1 if mode == 2 else 0
-    # Serialize host submission across shared ready/finished events and side streams
-    # without synchronizing on the device or allocating per-call CUDA resources.
-    with resources.lock:
-        resources.ready.record(caller)
-        for stream in streams:
-            stream.wait_event(resources.ready)
-        for c in issue_order:
-            with torch.cuda.stream(streams[c % 2]):
-                bm, work_units = kernel.work_shape(mode, routing.tokens, c, parameters)
-                prefix = routing.superblocks(bm)
-                counter = None if counters is None else counters[c, projection:projection + 1]
-                if counter is not None:
-                    initialize_class_counter(counter, prefix, starts[c], work_units)
-                kernel.launch(mode, x, a_scale, index=c, start=starts[c], end=ends[c],
-                    prefix=prefix, counter=counter, routing=routing, parameters=parameters,
-                    bm=bm, work_units=work_units, empty_scale=resources.empty,
-                    a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, out=out)
-                # A binding may request a different prefix width for a later span.
-                # Each used prefix records its real consuming stream, without a host read.
-                prefix.record_stream(streams[c % 2])
-        for stream, finished in zip(streams, resources.finished):
-            finished.record(stream)
-            caller.wait_event(finished)
-    for tensor in (x, a_scale, routing.offsets, routing.flat_sorted, routing.rw_sorted, out, counters, resources.empty):
-        if tensor is not None:
-            for stream in streams:
-                tensor.record_stream(stream)
+    for c in issue_order:
+        # A binding may request a different prefix width for a later span.
+        bm, work_units = kernel.work_shape(mode, routing.tokens, c, parameters)
+        prefix = routing.superblocks(bm)
+        counter = None if counters is None else counters[c, projection:projection + 1]
+        if counter is not None:
+            initialize_class_counter(counter, prefix, starts[c], work_units)
+        kernel.launch(mode, x, a_scale, index=c, start=starts[c], end=ends[c],
+            prefix=prefix, counter=counter, routing=routing, parameters=parameters,
+            bm=bm, work_units=work_units, empty_scale=resources.empty,
+            a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, out=out)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -375,12 +356,8 @@ def rdna_topk_route(router_logits, widths: tuple[int, ...], *, top_k: int, scori
 
 @dataclasses.dataclass(frozen=True)
 class _DispatchResources:
-    streams: tuple
-    ready: object
-    finished: tuple
     empty: torch.Tensor
     kernel: RoutedClassKernel
-    lock: object = dataclasses.field(default_factory=threading.Lock, compare=False, repr=False)
 
 
 # The registry holds no weights or adapters. The adapter owns these resources.
@@ -388,19 +365,7 @@ _dispatch_resources = weakref.WeakValueDictionary()
 
 
 def _make_dispatch_resources(device: torch.device, kernel: RoutedClassKernel) -> _DispatchResources:
-    resources = _DispatchResources(
-        streams=tuple(torch.cuda.Stream(device=device) for _ in range(2)),
-        ready=torch.cuda.Event(), finished=tuple(torch.cuda.Event() for _ in range(2)),
-        empty=torch.empty(0, dtype=torch.float32, device=device), kernel=kernel)
-    # CUDA creates event handles at the first record. Create them at load,
-    # before graph capture or a timed forward uses this adapter.
-    caller = torch.cuda.current_stream(device)
-    resources.ready.record(caller)
-    for stream, finished in zip(resources.streams, resources.finished):
-        stream.wait_event(resources.ready)
-        finished.record(stream)
-        caller.wait_event(finished)
-    return resources
+    return _DispatchResources(torch.empty(0, dtype=torch.float32, device=device), kernel)
 
 
 def _retain_dispatch_resources(resources: _DispatchResources) -> str:

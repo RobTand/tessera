@@ -2,7 +2,6 @@
 import dataclasses
 from pathlib import Path
 import sys
-import threading
 
 import pytest
 import torch
@@ -123,244 +122,50 @@ def test_factory_does_not_substitute_compact_on_native_failure(monkeypatch):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_two_stream_events_and_absolute_prefix_reseed(monkeypatch, reverse):
-    from contextlib import contextmanager
-    make_resources = rf._make_dispatch_resources
+def test_classes_launch_on_caller_stream_in_issue_order(monkeypatch, reverse):
+    from tessera.routed_class_dispatch import dispatch_class_projection
     allow_cpu(monkeypatch)
-    adapter = rf.FusedRoutedWindowMoE.from_bundles(*[projection() for _ in range(3)],
-        expert_classes=descriptors())
-    trace, launches, created_streams, created_events = [], [], [], []
-    active = ["caller"]
-    class Stream:
-        def __init__(self, name=None, *, device=None):
-            self.name = name if name is not None else f"side{len(created_streams)}"
-            if name is None:
-                created_streams.append(self)
-        def wait_event(self, event):
-            trace.append(("wait", self.name, event.recorded))
-    class Event:
-        def __init__(self):
-            created_events.append(self)
-        def record(self, stream):
-            self.recorded = stream.name
-            trace.append(("record", stream.name))
-    caller = Stream("caller")
-    @contextmanager
-    def context(stream):
-        prior = active[0]
-        active[0] = stream.name
-        yield
-        active[0] = prior
+    # tessera#2693: side streams queued behind each layer slowed GB10 caller-stream kernels.
+    def no_side_stream(*args, **kwargs):
+        raise AssertionError("class dispatch must not create, enter or record a side stream")
+    for name in ("Stream", "Event", "stream"):
+        monkeypatch.setattr(torch.cuda, name, no_side_stream)
+    monkeypatch.setattr(torch.Tensor, "record_stream", no_side_stream)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: caller)
-    monkeypatch.setattr(torch.cuda, "Stream", Stream)
-    monkeypatch.setattr(torch.cuda, "Event", Event)
-    monkeypatch.setattr(torch.cuda, "stream", context)
-    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
     monkeypatch.setattr(rf, "_sm_count", lambda index: 132)
+    launches = []
     class Library:
         def routed_fused_forward(self, *args):
-            launches.append((active[0], args[25].clone(), args[22], args[21].clone(), args[-2], args[3]))
+            launches.append((args[25].clone(), args[22], args[21].clone(), args[-2], args[3]))
     monkeypatch.setattr(rf, "_ext", lambda library: Library())
-    resources = make_resources(torch.device("cpu"), rf._LutClassKernel("value", Library()))
-    assert len(created_streams) == 2
-    assert len(created_events) == 3
+    adapter = rf.FusedRoutedWindowMoE.from_bundles(*[projection() for _ in range(3)],
+        expert_classes=descriptors())
+    resources = adapter.dispatch_resources
     assert resources.empty.numel() == 0
-    assert all(hasattr(event, "recorded") for event in created_events)
-    trace.clear()
     ids = torch.tensor([[0, 2], [1, 3]], dtype=torch.int32)
     rw = torch.ones_like(ids, dtype=torch.float32)
     routing = rf._routing_tables(ids, rw, 4, torch.device("cpu"), (rf.BM,))
     out = torch.empty(4, 128, dtype=torch.bfloat16)
     x = torch.empty(2, 128, dtype=torch.bfloat16)
     order = (1, 0) if reverse else (0, 1)
-    def no_resource_creation(*args, **kwargs):
-        raise AssertionError("a projection must reuse its load-time resources")
-    monkeypatch.setattr(torch.cuda, "Stream", no_resource_creation)
-    monkeypatch.setattr(torch.cuda, "Event", no_resource_creation)
-    monkeypatch.setattr(torch, "empty", no_resource_creation)
+    monkeypatch.setattr(torch, "empty", no_side_stream)
     for prefix in ([0, 2, 3, 5, 5], [0, 0, 0, 1, 3], [0, 1, 6, 7, 8]):
         routing.superblocks(rf.BM).copy_(torch.tensor(prefix, dtype=torch.int32))
         adapter.counters.fill_(-99)
         for mode, n_blocks in ((0, 2), (2, 1)):
-            from tessera.routed_class_dispatch import dispatch_class_projection
             dispatch_class_projection(mode, x if mode == 0 else out, None, routing,
                 parameters=adapter.operands, starts=adapter.operands["starts"],
                 ends=adapter.operands["ends"], issue_order=order, counters=adapter.counters,
                 resources=resources, mul_weight=False, limit=float("inf"),
                 a_row_mode=0 if mode == 0 else 1, out=out)
-            for launch, c in zip(launches[-2:], order):
-                stream, counter, index, offsets, grid, empty = launch
-                assert stream == f"side{c % 2}"
+            for launch, c in zip(launches[-2:], order, strict=True):
+                counter, index, offsets, grid, empty = launch
+                assert offsets.tolist() == routing.offsets[2*c:2*c+3].tolist()
                 assert counter.tolist() == [prefix[2*c] * n_blocks]
                 assert index is routing.flat_sorted
-                assert offsets.tolist() == routing.offsets[2*c:2*c+3].tolist()
                 assert grid == 132
                 assert empty is resources.empty
-    assert trace[:3] == [("record", "caller"), ("wait", "side0", "caller"), ("wait", "side1", "caller")]
-    assert trace[-4:] == [("record", "side0"), ("wait", "caller", "side0"),
-                         ("record", "side1"), ("wait", "caller", "side1")]
-
-
-@pytest.mark.parametrize("pause", ["after_ready_record", "after_finished_record"])
-def test_concurrent_class_dispatch_serializes_shared_events(monkeypatch, pause):
-    from contextlib import contextmanager
-    from tessera.routed_class_dispatch import dispatch_class_projection
-
-    make_resources = rf._make_dispatch_resources
-    allow_cpu(monkeypatch)
-    adapter = rf.FusedRoutedWindowMoE.from_bundles(*[projection() for _ in range(3)],
-        expert_classes=descriptors())
-
-    trace_lock = threading.Lock()
-    trace = []
-    waits_by_owner = {"A": [], "B": []}
-    tls = threading.local()
-    a_paused = threading.Event()
-    b_competing = threading.Event()
-    created_streams = []
-    created_events = []
-
-    class Stream:
-        def __init__(self, name=None, *, device=None):
-            self.name = name if name is not None else f"side{len(created_streams)}"
-            if name is None:
-                created_streams.append(self)
-
-        def wait_event(self, event):
-            owner = getattr(tls, "owner", "init")
-            with trace_lock:
-                observed = event.recorded
-                trace.append(("wait", owner, self.name, event.role, observed))
-                if owner in waits_by_owner:
-                    waits_by_owner[owner].append((self.name, event.role, observed))
-
-    class Event:
-        def __init__(self):
-            self.role = "ready" if not created_events else f"finished{len(created_events) - 1}"
-            created_events.append(self)
-
-        def record(self, stream):
-            owner = getattr(tls, "owner", "init")
-            with trace_lock:
-                self.recorded = (owner, stream.name)
-                trace.append(("record", owner, self.role, stream.name))
-            should_pause = (
-                (pause == "after_ready_record" and self.role == "ready")
-                or (pause == "after_finished_record" and self.role == "finished0")
-            )
-            if should_pause and owner == "A":
-                a_paused.set()
-                assert b_competing.wait(timeout=5.0), "Thread B never entered the competing path"
-            elif should_pause and owner == "B":
-                # Unfixed path: Thread B bypassed any lock and overwrote the shared event.
-                b_competing.set()
-
-    class SpyLock:
-        def __init__(self, inner):
-            self._inner = inner
-
-        def __enter__(self):
-            owner = getattr(tls, "owner", "init")
-            if owner == "B":
-                b_competing.set()
-            self._inner.acquire()
-            with trace_lock:
-                trace.append(("lock_enter", owner))
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            owner = getattr(tls, "owner", "init")
-            with trace_lock:
-                trace.append(("lock_exit", owner))
-            self._inner.release()
-            return False
-
-    caller_init = Stream("caller_init")
-    caller_a = Stream("caller_A")
-    caller_b = Stream("caller_B")
-    callers = {"A": caller_a, "B": caller_b}
-
-    def current_stream(device):
-        owner = getattr(tls, "owner", None)
-        if owner is None:
-            return caller_init
-        if owner == "B":
-            assert a_paused.wait(timeout=5.0), "Thread A never reached its pause point"
-        return callers[owner]
-
-    @contextmanager
-    def context(stream):
-        prior = getattr(tls, "active", None)
-        tls.active = stream.name
-        try:
-            yield
-        finally:
-            tls.active = prior
-
-    class Library:
-        def routed_fused_forward(self, *args):
-            owner = getattr(tls, "owner", "init")
-            with trace_lock:
-                trace.append(("launch", owner, tls.active))
-
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
-    monkeypatch.setattr(torch.cuda, "Stream", Stream)
-    monkeypatch.setattr(torch.cuda, "Event", Event)
-    monkeypatch.setattr(torch.cuda, "stream", context)
-    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
-    monkeypatch.setattr(rf, "_sm_count", lambda index: 132)
-    monkeypatch.setattr(rf, "_ext", lambda library: Library())
-
-    resources = make_resources(torch.device("cpu"), rf._LutClassKernel("value", Library()))
-    resources = dataclasses.replace(resources, lock=SpyLock(resources.lock))
-    trace.clear()
-
-    ids = torch.tensor([[0, 2], [1, 3]], dtype=torch.int32)
-    rw = torch.ones_like(ids, dtype=torch.float32)
-    routing_a = rf._routing_tables(ids, rw, 4, torch.device("cpu"), (rf.BM,))
-    routing_b = rf._routing_tables(ids, rw, 4, torch.device("cpu"), (rf.BM,))
-    x_a, out_a = torch.empty(2, 128, dtype=torch.bfloat16), torch.empty(4, 128, dtype=torch.bfloat16)
-    x_b, out_b = torch.empty(2, 128, dtype=torch.bfloat16), torch.empty(4, 128, dtype=torch.bfloat16)
-    counters_a = torch.zeros_like(adapter.counters)
-    counters_b = torch.zeros_like(adapter.counters)
-
-    errors = {}
-
-    def worker(owner, x, routing, counters, out):
-        tls.owner = owner
-        tls.active = f"caller_{owner}"
-        try:
-            dispatch_class_projection(0, x, None, routing,
-                parameters=adapter.operands, starts=adapter.operands["starts"],
-                ends=adapter.operands["ends"], issue_order=(0, 1), counters=counters,
-                resources=resources, mul_weight=False, limit=float("inf"),
-                a_row_mode=0, out=out)
-        except BaseException as exc:
-            errors[owner] = exc
-            a_paused.set()
-            b_competing.set()
-
-    t_a = threading.Thread(target=worker, args=("A", x_a, routing_a, counters_a, out_a))
-    t_b = threading.Thread(target=worker, args=("B", x_b, routing_b, counters_b, out_b))
-    t_a.start()
-    t_b.start()
-    t_a.join(timeout=10.0)
-    t_b.join(timeout=10.0)
-    assert not t_a.is_alive() and not t_b.is_alive(), "concurrent dispatch workers stalled"
-    assert not errors, f"worker raised: {errors!r}"
-
-    for owner in ("A", "B"):
-        assert waits_by_owner[owner] == [
-            ("side0", "ready", (owner, f"caller_{owner}")),
-            ("side1", "ready", (owner, f"caller_{owner}")),
-            (f"caller_{owner}", "finished0", (owner, "side0")),
-            (f"caller_{owner}", "finished1", (owner, "side1")),
-        ]
-    a_events = [i for i, entry in enumerate(trace) if entry[1] == "A"]
-    b_events = [i for i, entry in enumerate(trace) if entry[1] == "B"]
-    assert max(a_events) < min(b_events), f"interleaved critical sections: {trace!r}"
+    assert len(launches) == 3 * 2 * len(order)
 
 
 def test_dispatch_resources_have_one_adapter_owner(monkeypatch):
@@ -371,9 +176,7 @@ def test_dispatch_resources_have_one_adapter_owner(monkeypatch):
                 expert_classes=descriptors()) for _ in range(2)]
     first, second = adapters
     assert first.dispatch_resources is not second.dispatch_resources
-    assert first.dispatch_resources.ready is not second.dispatch_resources.ready
-    assert not any(a is b for a in first.dispatch_resources.finished for b in second.dispatch_resources.finished)
-    assert first.dispatch_resources.lock is not second.dispatch_resources.lock
+    assert first.dispatch_resources.empty is not second.dispatch_resources.empty
     key = first.resource_key
     assert rf.resolve_dispatch_resources(key) is first.dispatch_resources
     ref = weakref.ref(first.dispatch_resources)
@@ -418,22 +221,14 @@ def test_bound_kernel_widths_recompute_from_one_route_population(monkeypatch):
 @pytest.mark.parametrize("mixed", [False, True], ids=["uniform", "classes"])
 @pytest.mark.parametrize("entry", ["forward", "gate_up", "down_routes"])
 def test_outstanding_launch_counters_are_private(monkeypatch, mixed, entry):
-    from contextlib import nullcontext
     from types import SimpleNamespace
 
     allow_cpu(monkeypatch)
     pending = []
     native = SimpleNamespace(routed_fused_forward=lambda *args: pending.append(args[25]),
                              token_sum=lambda *args: None)
-    event = SimpleNamespace(record=lambda stream: None)
-    stream = SimpleNamespace(wait_event=lambda event: None)
     monkeypatch.setattr(rf, "_ext", lambda library: native)
-    monkeypatch.setattr(rf, "_make_dispatch_resources", lambda device, kernel: rf._DispatchResources(
-        (stream, stream), event, (event, event), torch.empty(0), kernel))
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
-    monkeypatch.setattr(torch.Tensor, "record_stream", lambda tensor, stream: None)
     monkeypatch.setattr(rf, "_sm_count", lambda index: 1)
     rates = (3, 3, 4, 4) if mixed else (4, 4)
     classes = descriptors() if mixed else descriptors(((0, 2, 1024),))

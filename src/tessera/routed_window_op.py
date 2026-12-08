@@ -16,7 +16,7 @@ def _routed_window_classes(
     tile_words: List[int], slot_words: List[int], issue_order: List[int], counters: torch.Tensor,
     library: str, piece_major: bool, resource_key: str, input_weight: bool, swiglu_limit: float,
 ) -> torch.Tensor:
-    """One opaque native routed operation, including the two-stream event DAG.
+    """One opaque native routed operation; every class launches on the caller stream.
 
     Routing prefixes are computed on-device on every invocation/replay. Class
     launches seed preallocated counters from absolute prefixes, then share the
@@ -39,8 +39,7 @@ def _routed_window_classes(
                 counters=counters, resources=resources)
     routed_class_dispatch.dispatch_class_projection(0, xq, a1, routing, **args, a_row_mode=0,
         mul_weight=False, limit=swiglu_limit, out=act)
-    # Join gate/up before quantizing the full sorted-route activation. The
-    # quantizer and all arithmetic/route boundaries are the existing ones.
+    # The quantizer and all arithmetic/route boundaries are the existing ones.
     aq, a2 = kernel.prepare_input(act, None, routing.routes, family, x.device)
     routed = torch.empty((routing.routes, hidden), dtype=torch.bfloat16, device=x.device)
     routed_class_dispatch.dispatch_class_projection(2, aq, a2, routing, **args, a_row_mode=1,
