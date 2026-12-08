@@ -387,6 +387,31 @@ def draft_worker_inventory(worker, targets):
             "lane_refusals": lane_refusals(draft)}
 
 
+def draft_tessera_modules(worker):
+    """Runs inside the worker: every module of the loaded draft that Tessera serves.
+
+    vLLM ``dae9b505a`` can install the target's ``lm_head`` (and its embedding)
+    on the drafter (``spec_decode/eagle/utils.share_target_lm_head``), so a
+    Tessera target module can run inside a draft whose own weights pass
+    through. Every module Tessera serves holds a Tessera quant method, and
+    only Tessera methods write route records, so the method is the test.
+    """
+    draft = worker.get_draft_model()
+    if draft is None:
+        raise ValueError("the worker has no draft model to inspect")
+    return sorted(name for name, module in draft.named_modules()
+                  if type(getattr(module, "quant_method", None)).__module__.startswith("tessera"))
+
+
+def body_only_draft_problems(names_by_rank):
+    """Why a body-only MTP census cannot attest this serve: its draft runs Tessera modules."""
+    return [f"{'' if len(names_by_rank) == 1 else f'rank {rank} '}the MTP draft runs Tessera "
+            f"module(s) {names[:3]} (a shared target lm_head or embedding, or a declared draft "
+            "target), which a body-only census does not observe; census the draft with "
+            "--draft-routes or pass those modules through"
+            for rank, names in enumerate(names_by_rank) if names]
+
+
 def clear_draft_route_records(worker):
     """Remove only stale route telemetry before a measured draft forward.
 
@@ -2499,6 +2524,8 @@ def _run_census(args, checkpoint):
     # Load facts, so once and after the forwards: which modules' lane refused
     # to prepare, and why.  Same for every phase by construction.
     refusals_by_rank = llm.collective_rpc(on_every_rank_model(lane_refusals))
+    draft_tessera = (llm.collective_rpc(draft_tessera_modules)
+                     if args.speculative_config is not None and not args.draft_routes else None)
     identities = llm.collective_rpc(on_every_rank_model(rank_identity, str(load_path)))
     topo_problems = identity_topology_problems(
         identities, require_world_size=True, platform=served_platform,
@@ -2554,6 +2581,8 @@ def _run_census(args, checkpoint):
                 "supported_families": {TESSERA_FP8, TESSERA_BF16}}
                if args.draft_routes else None))
     problems.extend(checked["problems"])
+    if draft_tessera is not None:
+        problems.extend(body_only_draft_problems([draft_tessera[i] for i in order]))
     if control is not None:
         problems.extend(replay_control_problems(
             [control["records_by_rank"][i] for i in order],

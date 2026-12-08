@@ -387,3 +387,21 @@ def test_full_replay_needs_one_rank(capsys):
         _args("--compiled", "--compilation-config", GRAPH_ONLY, "--graph-mode", "full_replay",
               "--tensor-parallel-size", "2")
     assert "--tensor-parallel-size 1" in capsys.readouterr().err
+
+
+def test_a_body_only_mtp_census_refuses_a_draft_that_runs_a_shared_tessera_lm_head():
+    """vLLM dae9b505a can install the target's lm_head on the drafter: if that head is a Tessera
+    module, a body-only census would not observe it running inside the draft."""
+    tool = _tool()
+    tessera_method = type("TesseraHeadMethod", (), {"__module__": "tessera.serving.head_route"})
+    stock_method = type("UnquantizedLinearMethod", (), {"__module__": "vllm.model_executor"})
+    modules = {"model.layers.0.mlp": NS(quant_method=stock_method()),
+               "lm_head": NS(quant_method=tessera_method())}
+    draft = NS(named_modules=lambda: iter(modules.items()))
+    names = tool.draft_tessera_modules(NS(get_draft_model=lambda: draft))
+    assert names == ["lm_head"]
+    problems = tool.body_only_draft_problems([names])
+    assert len(problems) == 1 and "['lm_head']" in problems[0] and "--draft-routes" in problems[0]
+    del modules["lm_head"]
+    assert tool.body_only_draft_problems([tool.draft_tessera_modules(
+        NS(get_draft_model=lambda: draft))]) == []
