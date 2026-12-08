@@ -172,6 +172,20 @@ def test_the_reader_refuses_a_member_its_writer_could_not_have_written():
         parse_fused(bytes(bad_utf8))
 
 
+def test_the_reader_refuses_duplicate_role_names_like_the_writer():
+    """`pack_fused` refuses duplicate roles; `parse_fused` must too, or a
+    hand-framed container the writer cannot produce decodes."""
+    def raw(names):
+        members = [(n.encode(), 4, b"\x01\x02") for n in names]
+        head = _HEADER.pack(b"TSRFUSE1", 1, len(members))
+        rows = b"".join(_MEMBER.pack(len(n), r, len(b)) + n for n, r, b in members)
+        return head + rows + b"".join(b for _, _, b in members)
+
+    assert [m.name for m in parse_fused(raw(["q", "k"]))] == ["q", "k"]
+    with pytest.raises(GrammarError, match="duplicate role names"):
+        parse_fused(raw(["q", "k", "q"]))
+
+
 def test_the_fused_a_side_scale_is_the_min_member_scale():
     """``input_global_scale`` is capacity/amax -- inverse in the activation
     range -- and the fused GEMM's one input tensor spans every member's range,
