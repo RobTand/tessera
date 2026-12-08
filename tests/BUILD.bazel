@@ -3086,6 +3086,7 @@ ts_py_library(
         "test_box_power_window.py",
         "test_cached_cohort_composition.py",
         "test_cached_producer.py",
+        "test_cached_unit_direct_paths.py",
         "test_cached_unit_identity_reuse.py",
         "test_cached_unit_reader_gamut.py",
         "test_calculator.py",
@@ -3820,6 +3821,49 @@ ts_py_library(
         ":cached_producer_support",
         ":hessian_reference_support",
         ":reuse_authority_fixture",
+    ],
+)
+
+ts_py_test(
+    name = "test_cached_unit_direct_paths",
+    path = "tests/test_cached_unit_direct_paths.py",
+    library = ":test_cached_unit_direct_paths_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_cached_unit_direct_paths.bytes",
+    path = "tests/test_cached_unit_direct_paths.py",
+    library = ":test_cached_unit_direct_paths_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_cached_unit_direct_paths_lib",
+    srcs = [
+        "test_cached_unit_direct_paths.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:cached_unit",
+        ":reuse_authority_fixture",
+        ":rooted_cached_bundle_support",
     ],
 )
 
@@ -12261,6 +12305,7 @@ ts_py_library(
         "test_box_power_window.py",
         "test_cached_cohort_composition.py",
         "test_cached_producer.py",
+        "test_cached_unit_direct_paths.py",
         "test_cached_unit_identity_reuse.py",
         "test_cached_unit_reader_gamut.py",
         "test_calculator.py",

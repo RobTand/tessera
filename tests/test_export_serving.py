@@ -642,7 +642,11 @@ def dense_slice_baseline(tmp_path_factory):
                     served_activations=dict.fromkeys(records, {"group": module, "input_global_scale": 2.}))
     parent = dict(schema=cached_unit.COMPOSED_CACHE_SCHEMA, source=source,
                   children=[dict(manifest=bound("child", manifest), producer_package=None)])
-    for name, document in (("flat", flat), ("rooted", manifest), ("composed", parent)):
+    # The producer's files where they lie, named from a manifest in another directory.
+    direct = dict(flat, units={key: dict(r, file=str(tmp_path / r["file"])) for key, r in records.items()})
+    (tmp_path / "elsewhere").mkdir()
+    for name, document in (("flat", flat), ("rooted", manifest), ("composed", parent),
+                           ("elsewhere/direct", direct)):
         (tmp_path / name).write_text(json.dumps(document))
     return tmp_path, run, fresh
 
@@ -661,7 +665,7 @@ def cached_slice(dense_slice_baseline, tmp_path, monkeypatch):
     return root, adopt, fresh
 
 
-@pytest.mark.parametrize("schema", ["flat", "rooted", "composed"])
+@pytest.mark.parametrize("schema", ["flat", "rooted", "composed", "elsewhere/direct"])
 def test_cached_dense_slice_export(cached_slice, schema):
     root, adopt, fresh = cached_slice
     assert adopt(schema, "--input-scales", root / "scales.safetensors") == fresh

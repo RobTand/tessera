@@ -140,7 +140,8 @@ method per module.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from concurrent.futures import Future
+from contextlib import ExitStack, closing
 import copy
 import functools
 import hashlib
@@ -201,7 +202,7 @@ from tessera.stock import (  # noqa: E402
     share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
-from tessera.checkpoint_identity import read_serving_manifest, unique_json_pairs  # noqa: E402
+from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
 from tessera.resident_pricing import pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
@@ -2528,6 +2529,7 @@ class CachedExpertIntake:
         self.window_bytes = window_bytes
         self._pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="cached-intake")
         self._handles: dict[str, object] = {}
+        self._unopened: set[str] = set()
         self._handle_lock = threading.Lock()
         self._pending = collections.deque()
         self._in_flight_bytes = 0
@@ -2553,12 +2555,10 @@ class CachedExpertIntake:
         first-use paths off the pool.
         """
         if self.tasks and self._next_submit == 0:
-            from concurrent.futures import Future
             shard, name, unit = self.tasks[0]
             future = Future()
-            handle = self.handle(shard)
             try:
-                future.set_result(self.work(handle, shard, name, unit))
+                future.set_result(self.work(self.handle(shard), shard, name, unit))
             except BaseException as error:
                 future.set_exception(error)
             size = self.estimate(unit)
@@ -2574,7 +2574,14 @@ class CachedExpertIntake:
             size = self.estimate(unit)
             if self._pending and self._in_flight_bytes + size > self.window_bytes:
                 break
-            future = self._pool.submit(self.work, self.handle(shard), shard, name, unit)
+            future = None
+            if shard not in self._unopened:
+                try:
+                    future = self._pool.submit(self.work, self.handle(shard), shard, name, unit)
+                except Exception:
+                    # Not openable yet (a full disk the shard before frees, or a
+                    # refusal): its units open it again at their own takes.
+                    self._unopened.add(shard)
             self._pending.append((index, future, size))
             self._in_flight_bytes += size
             self._next_submit = index + 1
@@ -2591,7 +2598,11 @@ class CachedExpertIntake:
         taken, future, size = self._pending.popleft()
         assert taken == index
         try:
-            result = future.result()
+            if future is None:
+                self._unopened.discard(shard)
+                result = self.work(self.handle(shard), shard, name, unit)
+            else:
+                result = future.result()
         except BaseException:
             # The refusal is this unit's and it ends the export; nothing
             # queued behind it is wanted.
@@ -2695,36 +2706,73 @@ def claim_export_outputs(resources, output, twin=None, *, fresh):
 
 
 class VerifiedShards:
-    """Stage and hash the same bytes before giving safetensors a private path."""
+    """Stage and hash the same bytes before giving safetensors a private path.
 
-    def __init__(self, source, directory, digests, inspected_shapes):
+    Opening a shard also starts staging the shards after it in ``order`` -- the
+    order the export opens them -- on a pool, while their bytes fit in
+    ``ahead_bytes``, so their copy and hash run while this shard's units do.
+    A failed stage is never kept: opening the shard stages it again, so a full
+    disk that a discard has since freed does not end the export, and a refusal
+    surfaces when its own shard is opened.
+    """
+
+    def __init__(self, source, directory, digests, inspected_shapes, order=(), ahead_bytes=0):
+        from concurrent.futures import ThreadPoolExecutor
+
         self.source = source
         self.directory = Path(directory)
         self.digests = digests
         self.inspected_shapes = inspected_shapes
-        self._verified = set()
+        self.order = list(order)
+        self.ahead_bytes = ahead_bytes
+        self._staged = {}
+        self._pool = ThreadPoolExecutor(default_intake_threads(), thread_name_prefix="stage-shard")
 
-    def open(self, shard):
+    def _stage(self, shard):
         staged = self.directory / shard
-        if shard not in self._verified:
-            expected = self.digests[shard]
+        try:
             digest = hashlib.sha256()
             with (self.source / shard).open("rb") as src, staged.open("xb") as dst:
                 while block := src.read(8 * 1024 * 1024):
                     digest.update(block)
                     dst.write(block)
-            if digest.hexdigest() != expected:
+            if digest.hexdigest() != self.digests[shard]:
                 raise ValueError(f"source changed during export: source shard digest mismatch for {shard}")
             with safe_open(str(staged), framework="pt") as handle:
                 for name, shape in self.inspected_shapes[shard].items():
                     if tuple(handle.get_slice(name).get_shape()) != shape:
                         raise ValueError(f"source shard geometry differs from planning: {name}")
-            self._verified.add(shard)
-        return safe_open(str(staged), framework="pt")
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+
+    def _submit(self, shard):
+        self._staged[shard] = self._pool.submit(self._stage, shard)
+
+    def open(self, shard):
+        staged = self._staged.get(shard)
+        if staged is None or staged.exception() is not None:
+            self._submit(shard)
+        room = self.ahead_bytes
+        for name in self.order[self.order.index(shard) + 1:] if shard in self.order else ():
+            try:
+                room -= (self.source / name).stat().st_size
+            except OSError:
+                break  # its own open refuses it, in order
+            if room < 0:
+                break
+            if name not in self._staged:
+                self._submit(name)
+        self._staged[shard].result()
+        return safe_open(str(self.directory / shard), framework="pt")
 
     def discard(self, shard):
         (self.directory / shard).unlink()
-        self._verified.remove(shard)
+        del self._staged[shard]
+
+    def close(self):
+        """Drop staging not yet started and wait for the rest; the caller removes the files."""
+        self._pool.shutdown(wait=True, cancel_futures=True)
 
 
 def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, snapshot, inspected_shapes,
@@ -2740,8 +2788,8 @@ def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, sn
     for parent in reversed(parents):
         sync_directory(parent)
     records = {}
-    with tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out) as staging:
-        verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
+    with (tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out) as staging,
+          closing(VerifiedShards(args.src, staging, source["files"], inspected_shapes)) as verified):
         for shard, names in sorted(shards.items()):
             selected = roles_by_tensor.keys() & set(names)
             if not selected:
@@ -2847,7 +2895,8 @@ def _main(resources):
                          "run on. The commit order is the shard loop's whatever the count.")
     ap.add_argument("--cached-intake-window-bytes", type=int, default=DEFAULT_INTAKE_WINDOW_BYTES,
                     help="bound on the estimated bytes the cached intake holds ahead of the "
-                         "shard loop (source slices plus wires), default 8 GiB")
+                         "shard loop (source slices plus wires), and on the source shards staged "
+                         "ahead of the one in use, default 8 GiB")
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--encode-batch", type=int, default=1, metavar="UNITS",
                     help="fresh routed-expert encodes joined UNITS same-shape units per "
@@ -3895,7 +3944,9 @@ def _main(resources):
     if cached_export:
         staging = resources.enter_context(
             tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out))
-        verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
+        verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes,
+                                  order=sorted(shards), ahead_bytes=args.cached_intake_window_bytes)
+        resources.callback(verified.close)
     else:
         for folder in (args.out,) if twin is None else (args.out, twin):
             opposite = folder / (STOCK_TWIN_MANIFEST_NAME if folder == args.out else WIRE_MANIFEST_NAME)
@@ -4006,8 +4057,10 @@ def _main(resources):
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
                                     unit_q256, accepted.wire_bytes)
             payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
+            # The layout's table digest, taken here so the shard loop parses no wire twice.
             return (exported, blob, cache_record, payload,
-                    float(accepted.manifest.scale_plane.global_scale), accepted.manifest)
+                    float(accepted.manifest.scale_plane.global_scale), accepted.manifest,
+                    served_table_sha256(parse_unit_metadata(accepted.blob)))
 
         def intake_estimate(unit):
             record = cached_units.units[ActivationSource.unit_name(unit["tensor"])]
@@ -4098,10 +4151,10 @@ def _main(resources):
                         unit_grid, unit_q256 = stack_spec["grid"], expert_unit_q256(stack_spec, unit)
                         unit_recipe = served_recipe(unit_grid, unit_q256,
                                                       STRUCTURE_ROUTED_MOE)
-                        source_weight = None
+                        source_weight = table_sha256 = None
                         if intake is not None:
                             (exported, blob, cache_record, payload, own_global,
-                             unit_manifest) = intake.take(shard, name, unit)
+                             unit_manifest, table_sha256) = intake.take(shard, name, unit)
                         elif joined is not None:
                             (exported, blob, payload, own_global,
                              unit_manifest) = joined.take(name, unit, tensor)
@@ -4153,7 +4206,7 @@ def _main(resources):
                             "cols": int(unit_manifest.geometry.columns),
                             "rates": tuple(int(r) for r in unit_manifest.rates),
                             "window_bits": int(unit_manifest.window_bits),
-                            "table_sha256": served_table_sha256(parse_unit_metadata(exported.blob))}
+                            "table_sha256": table_sha256 or served_table_sha256(parse_unit_metadata(exported.blob))}
                         if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
                                 raise SystemExit(
@@ -4716,8 +4769,8 @@ def _main(resources):
         manifest["shared_candidate_resident_pricing"] = shared_candidate_pricing(
             module_records, module_replay_groups)
     if partition_record is not None:
-        partition_record["output_sha256"] = {
-            shard: sha256_file(args.out / shard) for shard in output_shards}
+        partition_record["output_sha256"] = dict(zip(output_shards, sha256_files(
+            [args.out / shard for shard in output_shards])))
         if cached_units is not None:
             # Beside ``identity``, not inside it: the merge compares identity,
             # and parts whose H identity was established two ways carry the

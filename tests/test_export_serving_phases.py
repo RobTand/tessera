@@ -460,6 +460,147 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
     assert not (output / "config.json").exists()
 
 
+def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
+    """``count`` one-tensor shards, a staging spy, and a full disk for each stage named in ``fail_first``."""
+    import errno
+    import hashlib
+    import threading
+
+    src, staging = tmp_path / "src", tmp_path / "staging"
+    src.mkdir()
+    staging.mkdir()
+    names = [f"model-{index}.safetensors" for index in range(count)]
+    for index, name in enumerate(names):
+        save_file({"w": torch.full((4,), float(index))}, src / name)
+    digests = {name: hashlib.sha256((src / name).read_bytes()).hexdigest() for name in names}
+    started = {name: threading.Event() for name in names}
+    failing = list(fail_first)
+    stage = export_serving.VerifiedShards._stage
+
+    def observed(self, shard):
+        started.get(shard, threading.Event()).set()
+        if shard in failing:
+            failing.remove(shard)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return stage(self, shard)
+
+    monkeypatch.setattr(export_serving.VerifiedShards, "_stage", observed)
+    return src, staging, names, digests, started
+
+
+def _verified(src, staging, names, digests, ahead_bytes, order=None):
+    return export_serving.VerifiedShards(src, staging, digests, dict.fromkeys(names, {"w": (4,)}),
+                                         order=names if order is None else order, ahead_bytes=ahead_bytes)
+
+
+def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
+    src, staging, names, digests, started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size)
+    try:
+        with verified.open(names[0]) as handle:
+            assert started[names[1]].wait(60) and not started[names[2]].is_set()
+            assert handle.get_tensor("w").tolist() == [0.0] * 4
+        save_file({"w": torch.full((4,), 9.0)}, src / names[2])
+        with verified.open(names[1]) as handle:
+            assert handle.get_tensor("w").tolist() == [1.0] * 4
+        with pytest.raises(ValueError, match=f"source shard digest mismatch for {names[2]}"):
+            verified.open(names[2])
+    finally:
+        verified.close()
+
+
+def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
+    src, staging, names, digests, _started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size - 1)
+    submit, submitted = verified._pool.submit, []
+    verified._pool.submit = lambda stage, shard: (submitted.append(shard), submit(stage, shard))[1]
+    try:
+        with verified.open(names[0]) as handle:
+            assert handle.get_tensor("w").tolist() == [0.0] * 4
+        assert submitted == [names[0]]
+    finally:
+        verified.close()
+
+
+def test_a_failed_stage_is_never_kept(tmp_path, monkeypatch):
+    # The stage ahead and the first open both meet a full disk; the open after
+    # the space is freed stages the shard.
+    src, staging, names, digests, started = _source_shards(
+        tmp_path, monkeypatch, fail_first=["model-1.safetensors"] * 2)
+    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size)
+    try:
+        verified.open(names[0]).__exit__(None, None, None)
+        assert started[names[1]].wait(60)
+        with pytest.raises(OSError, match="No space left"):
+            verified.open(names[1])
+        with verified.open(names[1]) as handle:
+            assert handle.get_tensor("w").tolist() == [1.0] * 4
+    finally:
+        verified.close()
+
+
+def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
+    src, staging, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=2)
+    order = [names[0], "model-gone.safetensors", names[1]]
+    verified = _verified(src, staging, names, digests, 1 << 30, order=order)
+    try:
+        with verified.open(names[0]) as handle:
+            assert handle.get_tensor("w").tolist() == [0.0] * 4
+        with pytest.raises(FileNotFoundError):
+            verified.open(order[1])
+    finally:
+        verified.close()
+
+
+class _Handle:
+    def __exit__(self, *exc):
+        return False
+
+
+def test_cached_intake_refuses_in_task_order_across_shards():
+    def open_shard(shard):
+        if shard == "b":
+            raise ValueError("shard b refused")
+        return _Handle()
+
+    def work(handle, shard, name, unit):
+        if unit["tensor"] == "u1":
+            raise ValueError("unit u1 refused")
+        return unit["tensor"]
+
+    tasks = [("a", "n", {"tensor": "u0"}), ("a", "n", {"tensor": "u1"}), ("b", "m", {"tensor": "u2"})]
+    intake = export_serving.CachedExpertIntake(open_shard, tasks, work, threads=2, window_units=8,
+                                               window_bytes=1 << 20, estimate=lambda unit: 1)
+    try:
+        intake.prime()
+        assert intake.take(*tasks[0]) == "u0"
+        with pytest.raises(ValueError, match="unit u1 refused"):
+            intake.take(*tasks[1])
+    finally:
+        intake.close()
+
+
+def test_a_shard_the_intake_cannot_open_yet_opens_at_its_own_take():
+    opened = []
+
+    def open_shard(shard):
+        opened.append(shard)
+        if opened == ["a", "b"]:
+            raise OSError(28, "No space left on device")
+        return _Handle()
+
+    tasks = [("a", "n", {"tensor": "u0"}), ("a", "n", {"tensor": "u1"}), ("b", "m", {"tensor": "u2"})]
+    intake = export_serving.CachedExpertIntake(open_shard, tasks, lambda handle, shard, name, unit: unit["tensor"],
+                                               threads=2, window_units=8, window_bytes=1 << 20,
+                                               estimate=lambda unit: 1)
+    try:
+        intake.prime()
+        assert [intake.take(*task) for task in tasks] == ["u0", "u1", "u2"]
+        assert opened == ["a", "b", "b"]
+    finally:
+        intake.close()
+
+
 def test_only_one_cached_packer_can_claim_the_output(tmp_path, dense_only):
     src, _, run = dense_only
     bundle = tmp_path / "dense"
