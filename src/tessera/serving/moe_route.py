@@ -390,7 +390,7 @@ def _compact_expert_units(blob, declared_role, plan, target, *, device, family,
 
 
 
-def _mixed_axis_word_runs(declared, plans):
+def _mixed_axis_word_runs(declared, plans, *, tail=None):
     """Exact flat word/run sizes per (group, part, expert) for a mixed stack.
 
     The sizes are the wire's own arithmetic, read off the DECLARED rungs and
@@ -405,9 +405,10 @@ def _mixed_axis_word_runs(declared, plans):
     other slice carries the writer's canonical placement, which the put-time
     check makes binding; the exporter independently refuses a non-aligned
     importance placement whose sizes would differ, before the shard write.
-    ``w13`` is row-cut only and keeps the whole schedule; rows pad to the
-    512-row tile, so words = ``n_tiles * 16 * sum(local rates)`` and runs are
-    one per distinct local rate.
+    ``w13`` is row-cut only and keeps the whole schedule; code rows pad to
+    whole 512-row tiles, the last cut to whole ``tail`` rows
+    (``window_layout.tiled_rows``), so words = ``tiled_rows * sum(local
+    rates) / 32`` and runs are one per distinct local rate.
 
     Returns ``{group: {part: [(words, runs) per expert]}}``, or ``None`` when
     no group is mixed -- a uniform stack predeclares nothing and keeps the
@@ -420,7 +421,7 @@ def _mixed_axis_word_runs(declared, plans):
     from ..alphabet import grid_for_name
     from ..compact_prep import WINDOW_GEMM_RATE_MAX
     from ..grammar import bresenham_rate_schedule
-    from ..window_geometry import TILE_ROWS
+    from ..window_layout import TILE_ROWS, tiled_rows
     from .sharding import AXIS_COLUMNS, AXIS_ROWS
 
     sizes = {}
@@ -451,13 +452,13 @@ def _mixed_axis_word_runs(declared, plans):
                 raise ValueError(
                     f"{group} role {name!r}: this rank's {rows_local} row(s) do not divide "
                     f"into whole {arity}-row codes; the cut is not one the wire can start from")
-            n_tiles = -(-(rows_local // arity) // TILE_ROWS)
+            held = tiled_rows(rows_local // arity, TILE_ROWS if tail is None else tail)
             per_expert = []
             for e, row in enumerate(matrix):
                 root = Fraction(int(row[index]) * arity, 256)
                 local = bresenham_rate_schedule(root, columns,
                                                 cap=WINDOW_GEMM_RATE_MAX)[c0:c1]
-                per_expert.append((n_tiles * 16 * sum(local), len(set(local))))
+                per_expert.append((held * sum(local) // 32, len(set(local))))
             out[name] = per_expert
         sizes[group] = out
     return sizes

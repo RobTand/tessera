@@ -1103,7 +1103,7 @@ def grouped_class_view(bundle, start: int, end: int):
     count = end - start
     changes = {}
     for name in ("table_all", "codes_all", "native_all", "scale_all", "init_all", "has_init",
-                 "tile_words", "total_words", "perm_all"):
+                 "tile_words", "total_words", "perm_all", "scale_plane_all", "scale_lut_all", "global_all"):
         tensor = getattr(bundle, name)
         changes[name] = tensor if tensor is None or tensor.numel() == 0 else tensor[start:end]
     return dataclasses.replace(bundle, **changes, experts=count,
@@ -1119,10 +1119,12 @@ def _native_view(bundle, table):
 
 
 def _profile_schedule(bundle, q256: int, role: str) -> None:
+    """Refuse stored runs that are not the per-weight ``q256``'s schedule (an E2M1 code is two weights)."""
     from fractions import Fraction
     from .grammar import bresenham_rate_schedule
 
-    schedule = bresenham_rate_schedule(Fraction(q256, 256), int(bundle.cols), cap=RATE_MAX)
+    arity = 2 if bundle.family == "e2m1" else 1
+    schedule = bresenham_rate_schedule(Fraction(q256 * arity, 256), int(bundle.cols), cap=RATE_MAX)
     expected = [(rate, schedule.count(rate)) for rate in sorted(set(schedule))]
     for expert_runs in bundle.runs_all.view(bundle.experts, -1, 4):
         actual = [(int(row[0]), int(row[2])) for row in expert_runs.tolist()]
