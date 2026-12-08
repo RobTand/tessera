@@ -1234,7 +1234,8 @@ def test_codes_aliased_with_another_shape_are_refused():
     at two shapes is refused by name rather than read as shared."""
     held = _moe(512)
     whole = held.gate.codes_all.expand(E, -1).contiguous()
-    bad = _replace(held, gate=_replace(held.gate, codes_all=whole), up=_replace(held.up, codes_all=whole[:1]))
+    (c,) = held.classes          # a launch reads its class's operands
+    bad = _replace(held, classes=(_replace(c, gate=_replace(c.gate, codes=whole), up=_replace(c.up, codes=whole[:1])),))
     ids, rw = _routing(63)
     with pytest.raises(RuntimeError, match="codes1 shares codes0's storage with another shape"):
         bad.gate_up(_x(ids.size(0), H, "random", 64), ids, rw)
