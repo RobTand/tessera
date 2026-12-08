@@ -35,6 +35,9 @@ _spec = importlib.util.spec_from_file_location("eq_member", QUAL / "eq-member-50
 eq_member = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(eq_member)
 
+#: The glm53_graphs inspected interface every GLM-5.3 receipt so far ran on.
+GLM_INTERFACE = "nightly-20260929"
+
 #: The observer appends the PID to the arm's configured prefix.
 _DISPATCH = r"{arm}(?:\.rank(?P<rank>[0-9]+))?\.dispatch\.(?P<pid>[0-9]+)\.json"
 _LAUNCH_ARGV = re.compile(r"serve_(?:args|rank[0-9]+)")
@@ -392,9 +395,10 @@ def main() -> int:
     ap.add_argument("--legacy-script-provenance", type=pathlib.Path, default=None,
                     help="JSON {arm: {sha256, source}} for arms that predate the recorded "
                          "equal_script_sha256; supply the existing historical script provenance")
-    ap.add_argument("--interface", default="nightly-20260929",
-                    help="the inspected vLLM interface the arms ran on (GLM-5.3: the glm53_graphs "
-                         "interface name; Qwen4: the vLLM commit of the cell image)")
+    ap.add_argument("--interface", default=None,
+                    help="the inspected vLLM interface the arms ran on; required unless the model "
+                         "names GLM-5.3's index_topk, whose glm53_graphs interface "
+                         f"{GLM_INTERFACE} is the default (Qwen4: the cell image's vLLM commit)")
     ap.add_argument("--image", default=None,
                     help="optional cross-check: refuse unless the arms measured this image")
     a = ap.parse_args()
@@ -424,10 +428,14 @@ def main() -> int:
     text = text.get("text_config", text)
     threshold = graph_receipt.sparse_threshold(text)
     key = next(iter(threshold))
+    interface = a.interface or (GLM_INTERFACE if key == "index_topk" else None)
+    if interface is None:
+        raise SystemExit(f"a model with {key} (not GLM-5.3's index_topk) needs --interface: the "
+                         "receipt must name the vLLM interface its arms ran on")
     receipt = {
         "schema": graph_receipt.SCHEMA, "issue": "tessera#702",
         "runtime": {"image": scope["image"], "fabric": scope["fabric"], "vllm": arms[0]["vllm"],
-                    "interface": a.interface},
+                    "interface": interface},
         "tessera": {"commit": a.commit, "src_sha256": scope["tessera_src_sha256"]},
         "model": {"path": model, "config_sha256": scope["model_config_sha256"], **threshold},
         "equality_set": {
