@@ -4267,6 +4267,19 @@ names rather than the body's already mapped names; body lookups continue to
 use the target's view. An MTP lookup is admitted only when exactly one view
 owns its derived draft module name.
 
+Re-stamped 2026-12-08 for the Qwen4ExpMTP draft (tessera#2738). vLLM `dae9b505a`
+builds Qwen4 draft layer `i` at `mtp.layers.{num_hidden_layers + i}`, while the
+checkpoint ignores it as `mtp.layers.{i}`. Its `_make_draft_vllm_config` moves that
+index for a `tessera` quant config in neither of its two ways. `_qwen4_mtp_lookup`
+(`weights_mapper.qwen4_mtp_source_prefix`) resolves the shifted name back to the
+checkpoint name. It does so only while vLLM builds the `Qwen4ExpMTP` draft under
+method `mtp`, only inside `[num_hidden_layers, num_hidden_layers + mtp_num_hidden_layers)`,
+and only to a name the checkpoint ignores. Only a pass-through Qwen4 draft is
+supported: a Tessera wire declared for a draft layer is refused by name. Every
+other shifted name refuses as before. Smoke 2 (Flux `f7B3vE7T95h`, `f7B9DqRCEgX`)
+served the pass-through draft beside Tessera bodies, with these names added by
+hand to `ignore`. This change has no served receipt of its own.
+
 The route census may additionally request the stock one-token GLM MTP
 speculative mode (tessera#631). It partitions the checkpoint's original
 declarations by its `num_hidden_layers`/`num_nextn_predict_layers` range:

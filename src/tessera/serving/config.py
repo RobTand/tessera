@@ -470,8 +470,46 @@ class TesseraConfig(QuantizationConfig):
         if rename is not None:
             self.apply_vllm_mapper(PrefixRename(*rename))
 
+    def _qwen4_mtp_lookup(self, prefix: str) -> tuple[str, dict[str, dict], tuple[str, ...]] | None:
+        """A Qwen4ExpMTP draft layer's module, resolved to the checkpoint name it ignores.
+
+        vLLM builds the draft's layer ``i`` at ``mtp.layers.{num_hidden_layers + i}``
+        while the checkpoint ignores ``mtp.layers.{i}`` (tessera#2738,
+        ``weights_mapper.qwen4_mtp_source_prefix``). Fail closed: only inside the
+        draft's own construction (vLLM's current config is the ``Qwen4ExpMTP``
+        draft under method ``mtp``), only inside its speculative layer range, only
+        for a name the module itself does not already resolve, and only to a name
+        the checkpoint IGNORES. A Tessera wire declared for a draft layer is
+        refused by name: only a pass-through Qwen4 draft is supported. Anything
+        else returns None and the caller refuses as before.
+        """
+        if not prefix.startswith("mtp.layers.") or prefix in self.target_scheme or prefix in self.ignore:
+            return None
+        from vllm.config import get_current_vllm_config_or_none
+        from .weights_mapper import qwen4_mtp_source_prefix
+
+        current = get_current_vllm_config_or_none()
+        if getattr(getattr(current, "speculative_config", None), "method", None) != "mtp":
+            return None
+        model = getattr(current, "model_config", None)
+        text = getattr(model, "hf_text_config", None)
+        source = qwen4_mtp_source_prefix(
+            prefix, architectures=getattr(getattr(model, "hf_config", None), "architectures", None),
+            first_layer=getattr(text, "num_hidden_layers", None),
+            count=getattr(text, "mtp_num_hidden_layers", None))
+        if source is None:
+            return None
+        if source in self.target_scheme:
+            raise ValueError(
+                f"tessera Qwen4 MTP draft module {prefix!r}: the checkpoint declares a Tessera wire "
+                f"for {source!r}, and only a pass-through (ignored) Qwen4 draft is supported")
+        return (source, self.target_scheme, self.ignore) if source in self.ignore else None
+
     def _module_lookup(self, prefix: str) -> tuple[str, dict[str, dict], tuple[str, ...]]:
         """Resolve only the stock GLM MTP draft's model-owned block insertion.
+
+        The Qwen4ExpMTP draft's shifted layer index is resolved first, by
+        :meth:`_qwen4_mtp_lookup` (tessera#2738).
 
         vLLM gives ``apply_vllm_mapper`` only a name mapper, not its model
         class, and calls it before installing the current model-construction
@@ -491,6 +529,9 @@ class TesseraConfig(QuantizationConfig):
         blocked = ".mtp_block." in prefix
         if self._mapper_applied and not self._draft_rename_resolved:
             self._adopt_draft_load_rename()
+        qwen4 = self._qwen4_mtp_lookup(prefix)
+        if qwen4 is not None:
+            return qwen4
         if not blocked and (prefix in self.target_scheme or prefix in self.ignore
                             or len(self._mapped_views) < 2):
             # The body view owns it, or there is no second view to consult.

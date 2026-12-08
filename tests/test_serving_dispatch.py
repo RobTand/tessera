@@ -526,6 +526,73 @@ def test_glm_mtp_explicit_target_collision_refuses(monkeypatch):
         config.get_quant_method(object.__new__(RoutedExperts), actual)
 
 
+#: The Qwen4 v81 checkpoints' pass-through MTP names (row-1 ``quantization_config.ignore``).
+QWEN4_MTP_IGNORE = ("mtp.fc_embedding", "mtp.layers.0.self_attn.qkv_proj",
+                    "mtp.layers.0.self_attn.o_proj", "mtp.layers.0.mlp.experts")
+
+
+def _qwen4_mtp_context(monkeypatch, *, architecture="Qwen4ExpMTP", method="mtp", start=40,
+                       count=1):
+    """vLLM dae9b505a's current config while it builds the Qwen4ExpMTP draft."""
+    from vllm import config as vllm_config
+
+    draft = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=[architecture]),
+        hf_text_config=types.SimpleNamespace(num_hidden_layers=start,
+                                             mtp_num_hidden_layers=count))
+    context = types.SimpleNamespace(model_config=draft, speculative_config=types.SimpleNamespace(
+        method=method, draft_model_config=draft))
+    monkeypatch.setattr(vllm_config, "get_current_vllm_config_or_none", lambda: context)
+
+
+def test_qwen4_mtp_shifted_draft_layers_take_their_checkpoint_ignore(monkeypatch):
+    """tessera#2738: vLLM builds draft layer 0 at mtp.layers.40, the checkpoint ignores
+    mtp.layers.0; the Linear serves stock and the expert stack gets vLLM's own method."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    _qwen4_mtp_context(monkeypatch)
+    config = _resolved(_config(ignore=QWEN4_MTP_IGNORE))
+    for name in ("mtp.layers.40.self_attn.qkv_proj", "mtp.layers.40.self_attn.o_proj",
+                 "mtp.fc_embedding"):
+        assert type(config.get_quant_method(_layer(), name)).__name__ == "UnquantizedLinearMethod"
+    assert config.get_quant_method(object.__new__(RoutedExperts), "mtp.layers.40.mlp.experts") is None
+
+
+@pytest.mark.parametrize("name, over", [
+    ("mtp.layers.41.self_attn.qkv_proj", {}),                       # outside the layer range
+    ("mtp.layers.39.self_attn.qkv_proj", {}),
+    ("mtp.layers.40.self_attn.indexer.index_qk_proj", {}),          # not ignored in checkpoint
+    ("mtp.layers.40.self_attn.qkv_proj", {"architecture": "Glm5NextMTPModel"}),
+    ("mtp.layers.40.self_attn.qkv_proj", {"method": "ngram"}),
+    ("mtp.layers.40.self_attn.qkv_proj", {"count": None}),
+    ("model.language_model.layers.0.self_attn.qkv_proj", {}),       # an undeclared body module
+])
+def test_qwen4_mtp_shift_stays_fail_closed(monkeypatch, name, over):
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    _qwen4_mtp_context(monkeypatch, **over)
+    with pytest.raises(ValueError, match="declares no wire"):
+        _resolved(_config(ignore=QWEN4_MTP_IGNORE)).get_quant_method(_layer(), name)
+
+
+def test_qwen4_mtp_shift_outside_a_draft_build_refuses(monkeypatch):
+    from vllm import config as vllm_config
+
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    monkeypatch.setattr(vllm_config, "get_current_vllm_config_or_none", lambda: None)
+    with pytest.raises(ValueError, match="declares no wire"):
+        _resolved(_config(ignore=QWEN4_MTP_IGNORE)).get_quant_method(
+            _layer(), "mtp.layers.40.self_attn.qkv_proj")
+
+
+def test_qwen4_mtp_draft_with_a_declared_tessera_wire_is_refused_by_name(monkeypatch):
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    _qwen4_mtp_context(monkeypatch)
+    config = _resolved(_config(targets=("mtp.layers.0.self_attn.qkv_proj",)))
+    with pytest.raises(ValueError, match="only a pass-through"):
+        config.get_quant_method(_layer(), "mtp.layers.40.self_attn.qkv_proj")
+
+
 @pytest.mark.parametrize("build", ["real", "named"])
 def test_a_routed_moe_layer_refuses_and_never_returns_none(monkeypatch, build):
     """vLLM hands an MoE layer ``UnquantizedFusedMoEMethod`` when a config
