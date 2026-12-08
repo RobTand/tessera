@@ -265,9 +265,13 @@ def _modules_reaching(target, root=ROOT):
     every Python file a module loads by a resolved path, whatever the loader
     is called.
     """
-    spec = importlib.util.spec_from_file_location("evidence", ROOT / "tools" / "bazel" / "evidence.py")
-    evidence = sys.modules[spec.name] = importlib.util.module_from_spec(spec)  # for its dataclasses
-    spec.loader.exec_module(evidence)
+    name = "_kernel_shape_guards_evidence"          # never "evidence": the widened copy must not be importable
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / "bazel" / "evidence.py")
+    evidence = sys.modules[name] = importlib.util.module_from_spec(spec)  # its dataclasses look the module up here
+    try:
+        spec.loader.exec_module(evidence)
+    finally:
+        del sys.modules[name]
     evidence.is_module = lambda path: path.endswith(".py")
     files = []
     for directory, subdirectories, names in os.walk(root):
