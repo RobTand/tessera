@@ -101,7 +101,11 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     live = torch.cuda.is_available() and (is_rdna_device("cuda:0") if rdna else probed_platform_token(0, torch) == platform)
     device = torch.device("cuda:0" if live else "cpu")
     if device.type == "cpu":
+        from tessera.serving import telemetry
+
         cpu_repack(monkeypatch, platform)
+        # lane.build_tessera_method latches the served platform; a CPU run has no device to probe.
+        monkeypatch.setattr(telemetry, "_PLATFORM", platform)
 
     class Embed(torch.nn.Module, VocabParallelEmbedding):
         def forward(self, input_):
@@ -224,26 +228,24 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
             def audit(records):
                 audit_routes(records, {embed: (OWNER, spec)}, events[0][1]["platform"], routes)
             if not rdna:
-                # tools/tessera_served_kl audits RDNA routes only (#2558); read the CUDA pairs off the tables.
                 gather, projection = cuda_tied_pairs(
                     spec["native_library"], two_term=spec["activation_contract"] == "e4m3_per_row_unfloored_t2")
                 assert (embed.prepared.gather_pair, embed.prepared.launch_pair) == (gather, projection)
-                expected = {("tied_vocab_gather", *gather)}
-                if device.type == "cuda":
-                    expected.add(("tied_vocab_projection", *projection))
-                assert {(e["kind"], e["symbol"], e["decoder"]) for _, e in events} == expected
-                assert {(e["owner_id"], e["storage_id"]) for _, e in events} == {
-                    (id(embed), storage_identity(embed.prepared.named_tensors()))}
-            elif device.type == "cuda":
-                assert {event["kind"] for _, event in events} == {"tied_vocab_gather", "tied_vocab_projection"}
+            if device.type == "cpu":
+                assert events[0][1]["platform"] == platform
+            assert {e["kind"] for _, e in events} == (
+                {"tied_vocab_gather", "tied_vocab_projection"} if device.type == "cuda" else {"tied_vocab_gather"})
+            assert {(e["owner_id"], e["storage_id"]) for _, e in events} == {
+                (id(embed), storage_identity(embed.prepared.named_tensors()))}
+            for mutation, refusal in (({"storage_id": "wrong"}, "owner or storage mismatch"),
+                                      ({"owner_id": 0}, "owner or storage mismatch"),
+                                      ({"symbol": "fallback"}, "unexpected tied_vocab route")):
+                with pytest.raises(ValueError, match=refusal):
+                    audit([*events[:-1], (embed, dict(events[-1][1], **mutation))])
+            if device.type == "cuda":
                 audit(events)
-                for mutation in ({"storage_id": "wrong"}, {"owner_id": 0}, {"symbol": "fallback"}):
-                    with pytest.raises(ValueError):
-                        audit([*events[:-1], (embed, dict(events[-1][1], **mutation))])
-                assert len({(e["owner_id"], e["storage_id"]) for _, e in events}) == 1
             else:
                 # Without a nonempty projection dispatch, audit_routes must refuse gather-only events.
-                assert {event["kind"] for _, event in events} == {"tied_vocab_gather"}
                 with pytest.raises(ValueError, match="missing tied_vocab gather or projection"):
                     audit(events)
             with pytest.raises(ValueError, match="token IDs"):
@@ -389,12 +391,14 @@ def test_default_fp8_tied_vocab_plan_matches_between_export_and_swap(tmp_path, m
     assert swap_cfg["quantization_config"]["config_groups"]["tessera_model_embed_tokens"]["scheme"]["activation_contract"] == "e4m3_per_row_unfloored"
 
 
-def test_served_kl_score_accepts_tied_only_source_precision_body_and_rejects_retained_bf16(tmp_path):
+@pytest.mark.parametrize("platform", ["gfx1201", "sm_121"])
+def test_served_kl_score_accepts_tied_only_source_precision_body_and_rejects_retained_bf16(tmp_path, platform):
     import hashlib
     import math
     import numpy as np
     from tessera.rdna_regdirect_launch import RDNA_DENSE_BF16_PAIR, gather_pair
     from tessera.serving.storage import storage_identity
+    from tessera.serving.tied_vocab import cuda_tied_pairs
     from tessera.serving.telemetry import emit_route
     from tools import served_kl as kl
     from tools.tessera_served_kl import score
@@ -421,7 +425,15 @@ def test_served_kl_score_accepts_tied_only_source_precision_body_and_rejects_ret
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     save_file({WIRE: torch.zeros(16, dtype=torch.uint8)}, ckpt / "model.safetensors")
-    (ckpt / "config.json").write_text(json.dumps({"vocab_size": 2}))
+    # CUDA reads the priced native_library from the checkpoint's scheme; the manifest does not carry it.
+    scheme = {"structure": "tied_vocab", "grid": "BF16", "activation_contract": "bf16_unquantized",
+              "native_library": "value"}
+    groups = {"tessera_model_embed_tokens": {"format": "TESSERA", "targets": [OWNER], "scheme": scheme}}
+    config = {"vocab_size": 2} if platform.startswith("gfx") else {
+        "vocab_size": 2, "quantization_config": {"config_groups": groups}}
+    (ckpt / "config.json").write_text(json.dumps(config))
+    gather, projection = ((gather_pair("BF16"), RDNA_DENSE_BF16_PAIR) if platform.startswith("gfx")
+                          else cuda_tied_pairs("value"))
     prepared_plane = torch.zeros(4, dtype=torch.int32)
     priced = prepared_plane.nbytes
     (ckpt / "tessera_serving_manifest.json").write_text(json.dumps({
@@ -445,16 +457,16 @@ def test_served_kl_score_accepts_tied_only_source_precision_body_and_rejects_ret
         def forward(self, input_ids, positions):
             embed = self.model.embed_tokens
             emit_route(embed, kind="tied_vocab_gather", policy="TESSERA_BF16:resident",
-                       contract="bf16_unquantized", symbol=gather_pair("BF16")[0],
-                       decoder=gather_pair("BF16")[1], platform="gfx1201", state="served",
+                       contract="bf16_unquantized", symbol=gather[0],
+                       decoder=gather[1], platform=platform, state="served",
                        prepared=embed.prepared)
             return positions[:, None]
 
         def compute_logits(self, hidden):
             embed = self.lm_head
             emit_route(embed, kind="tied_vocab_projection", policy="TESSERA_BF16:resident",
-                       contract="bf16_unquantized", symbol=RDNA_DENSE_BF16_PAIR[0],
-                       decoder=RDNA_DENSE_BF16_PAIR[1], platform="gfx1201", state="served",
+                       contract="bf16_unquantized", symbol=projection[0],
+                       decoder=projection[1], platform=platform, state="served",
                        prepared=embed.prepared)
             table = torch.tensor([[.5, .5], [.25, .75], [.75, .25]], dtype=torch.float64).log()
             return table[hidden[:, 0]]
@@ -471,13 +483,26 @@ def test_served_kl_score_accepts_tied_only_source_precision_body_and_rejects_ret
     out = tmp_path / "receipt.json"
     args = SimpleNamespace(checkpoint=ckpt, gate_ids=gate, teacher_manifest=t_manifest,
                            gate_ids_sha256=digest(gate), max_windows=1, out=out,
-                           mode="eager", platform="gfx1201", tessera_commit="2" * 40)
-    runtime = {"platform": "gfx1201"}
+                           mode="eager", platform=platform, tessera_commit="2" * 40)
+    runtime = {"platform": platform}
     score(args, model, model, SimpleNamespace(prompt_logprobs=1), runtime, snapshot)
     receipt = json.loads(out.read_text())
     assert receipt["status"] == "pass"
     assert set(receipt["routes"]) == {"tied_vocab", "dispatch_count", "fallback_count"}
+    assert receipt["routes"]["tied_vocab"]["symbols"] == sorted({gather[0], projection[0]})
     assert receipt["pricing_audit"]["total_served_bytes"] == priced
+
+    # A CUDA scheme that prices no native_library cannot name the launches the serve must show.
+    if not platform.startswith("gfx"):
+        del scheme["native_library"]
+        (ckpt / "config.json").write_text(json.dumps(config))
+        args_unpriced = SimpleNamespace(**dict(vars(args), out=tmp_path / "receipt_unpriced.json"))
+        with pytest.raises(ValueError, match="tied_vocab is priced for RDNA, but the platform is sm_121"):
+            score(args_unpriced, model, model, SimpleNamespace(prompt_logprobs=1), runtime,
+                  kl.checkpoint_snapshot(ckpt))
+        assert not args_unpriced.out.exists()
+        scheme["native_library"] = "value"
+        (ckpt / "config.json").write_text(json.dumps(config))
 
     # Retained BF16 parameter or 1-row view on embed must be rejected inside score().
     bf16_table = torch.empty((128, 64), dtype=torch.bfloat16)
