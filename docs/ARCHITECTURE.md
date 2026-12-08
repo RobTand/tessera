@@ -12251,7 +12251,9 @@ requires `--compiled` with compilation mode NONE and `FULL_DECODE_ONLY`.
 It reads the generation phase at capture, before the first request, because a replay writes no record.
 It threads `graph_mode` through `cell_launch_agreement`. Each record is one concrete launch,
 so it joins `full_replay` cells as an eager record joins eager cells, with its shape held to its regime.
-A combined `a+b` pair stays unsupported. The receipt stamps
+A combined `a+b` pair stays unsupported. A control request then sends a fresh prompt and generates tokens.
+Every record must still show that prompt's prefill shape. Otherwise a generation step ran Python
+and did not replay, and the census refuses (`replay_control_problems`). The receipt stamps
 `compiled_attestation: capture_time_launches_replay_by_graph_receipt`: the replay is the graph receipt's claim.
 `--speculative-config` without `--draft-routes` censuses the body of a pass-through MTP serve
 (Qwen4's BF16 `Qwen4ExpMTP`) at M = k+1. A Tessera-declared draft target is refused there,

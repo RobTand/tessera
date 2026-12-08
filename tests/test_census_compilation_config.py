@@ -318,3 +318,18 @@ def test_a_body_only_mtp_census_refuses_a_declared_draft_target():
     """A body-only census observes no draft, so a Tessera draft target cannot pass silently."""
     assert "report no route" not in _graph_only_problems("full_replay")
     assert "report no route" in _graph_only_problems("full_replay", ("mtp.layers.0.proj",))
+
+
+def test_the_replay_control_refuses_a_generation_step_that_ran_python():
+    """Under full_replay the capture read stands for generation only if generation replayed:
+    after a fresh control request every record must still hold the control's prefill."""
+    control = _tool().replay_control_problems
+    prefill = {"a": {"shape": "M63:N8:K8"}, "b": {"shape": "M63:N8:K8"}}
+    assert control([prefill], prompt_m=63, generated_tokens=4) == []
+    ran = control([{**prefill, "b": {"shape": "M1:N8:K8"}}], prompt_m=63, generated_tokens=4)
+    assert len(ran) == 1 and "b last ran Python at M1" in ran[0] and "did not replay" in ran[0]
+    assert "no generation step ran" in control([prefill], prompt_m=63, generated_tokens=1)[0]
+    assert "canonical" in control([{"a": {"shape": "M*:N8:K8"}}], prompt_m=63,
+                                  generated_tokens=4)[0]
+    two = control([prefill, {"a": {"shape": "M2:N8:K8"}}], prompt_m=63, generated_tokens=4)
+    assert two and two[0].startswith("rank 1 replay control: a last ran Python at M2")

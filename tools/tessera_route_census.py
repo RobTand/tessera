@@ -40,8 +40,11 @@ as unattested and retain their exact records. A CUDA-graph-only serve
 full_replay`` (tessera#702) is the exception: no trace ran, so every record is
 one concrete launch. Its generation phase is read at capture, before the first
 request, because a replay writes no record. Those launches join
-``full_replay`` cells as eager records join eager cells. The graph receipt
-(``tessera.graph_receipt``) attests the replay.
+``full_replay`` cells as eager records join eager cells. A control request
+(a fresh prompt, then generated tokens) must leave every record at its
+prefill shape, or a generation step ran Python and did not replay
+(``replay_control_problems``). The graph receipt (``tessera.graph_receipt``)
+attests the replay itself.
 
 AND ONE QUESTION THE PER-MODULE CHECK CANNOT ASK.  Everything above is a check
 on AGREEMENT, and agreement is what a void experiment produces: every regime
@@ -1350,6 +1353,37 @@ def graph_mode_refusal(graph_mode, *, compiled, compilation_config):
     return None
 
 
+def replay_control_problems(records_by_rank, *, prompt_m, generated_tokens):
+    """Why a full_replay census's control request shows that generation did not replay.
+
+    The control is a fresh prompt of ``prompt_m`` tokens that shares no
+    prefix block with the census prompt, then two or more generated tokens.
+    A replayed step runs no Python, so after it every record still holds the
+    control's prefill. A record at any other M ran Python on a generation
+    step, so its graph did not replay, and the capture-time read does not
+    describe that step.
+    """
+    problems = []
+    if type(generated_tokens) is not int or generated_tokens < 2:
+        problems.append(f"replay control generated {generated_tokens!r} token(s); no "
+                        "generation step ran, so no replay was observed")
+    from tessera.serving.scheme import parse_eager_shape
+    for rank, records in enumerate(records_by_rank):
+        tag = "" if len(records_by_rank) == 1 else f"rank {rank} "
+        for name, record in sorted(records.items()):
+            try:
+                m = parse_eager_shape(record.get("shape"))[0]
+            except ValueError as exc:
+                problems.append(f"{tag}replay control: {name} {exc}")
+                continue
+            if m != prompt_m:
+                problems.append(
+                    f"{tag}replay control: {name} last ran Python at M{m}, not the control "
+                    f"prefill M{prompt_m}: a generation step ran Python, so its CUDA graph "
+                    "did not replay")
+    return problems
+
+
 def compiled_attestation(*, compiled, compilation_config, graph_mode="none"):
     """What a non-eager census attests about the shapes it recorded; None for eager."""
     if not compiled:
@@ -2375,6 +2409,17 @@ def _run_census(args, checkpoint):
     phases_by_rank[decode_phase] = (captured_by_rank if captured_by_rank is not None
                                     else llm.collective_rpc(on_every_rank_model(census)))
     generated = outs[0].outputs[0].text
+    control = None
+    if args.graph_mode == "full_replay":
+        # THE CONTROL FOR THE CAPTURE READ. A fresh prompt (rotated by one token, so no prefix
+        # block is shared and its prefill runs in full) and a few generated tokens; afterwards
+        # every record must still hold that prefill, or a generation step ran Python.
+        control_ids = ids[1:] + ids[:1]
+        control_out = llm.generate([{"prompt_token_ids": control_ids}],
+                                   SamplingParams(max_tokens=4, temperature=0.0))
+        control = {"prompt_m": len(control_ids),
+                   "generated_tokens": len(control_out[0].outputs[0].token_ids),
+                   "records_by_rank": llm.collective_rpc(on_every_rank_model(census))}
     if args.draft_routes and args.draft_batch_prompts:
         llm.collective_rpc(arm_draft_forward_observer,
                            args=(list(draft_declared), prefixes))
@@ -2442,6 +2487,10 @@ def _run_census(args, checkpoint):
                 "supported_families": {TESSERA_FP8, TESSERA_BF16}}
                if args.draft_routes else None))
     problems.extend(checked["problems"])
+    if control is not None:
+        problems.extend(replay_control_problems(
+            [control["records_by_rank"][i] for i in order],
+            prompt_m=control["prompt_m"], generated_tokens=control["generated_tokens"]))
     histogram, histogram_by_rank = checked["histogram"], checked["histogram_by_rank"]
     record_owner, engagement = checked["record_owner"], checked["lane_engagement"]
     decoder_coverage, agreement = checked["decoder_coverage"], checked["cell_launch_agreement"]
@@ -2531,6 +2580,10 @@ def _run_census(args, checkpoint):
     if args.graph_mode != "none":
         receipt["runtime"]["graph_mode"] = args.graph_mode
         receipt["phase_sources"] = {phase_plan["generation_phase"]: "graph_capture"}
+        receipt["replay_control"] = {
+            "prompt_m": control["prompt_m"], "generated_tokens": control["generated_tokens"],
+            "shapes": sorted({str(r.get("shape")) for records in control["records_by_rank"]
+                              for r in records.values()})}
     if draft_receipt is not None:
         receipt["draft"] = draft_receipt
     if args.speculative_config is not None:
