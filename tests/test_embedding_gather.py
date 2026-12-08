@@ -593,8 +593,7 @@ def test_qwen4_embedding_gather_with_cached_units_and_partition(tmp_path, monkey
         filename = f"unit-{idx}.wire"
         (cache_dir / filename).write_bytes(member.blob)
         inputs = cached_unit.encoding_input_identity(weight, name, grid, 960, activation=None)
-        identity = dict(inputs, unit=name)
-        records[name] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+        records[module] = cached_unit.make_unit_record(member.blob, inputs, filename=filename)
     cache_manifest = cache_dir / "manifest.json"
     cache_manifest.write_text(json.dumps({
         "schema": cached_unit.CACHE_SCHEMA,
