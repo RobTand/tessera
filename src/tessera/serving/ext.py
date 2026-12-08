@@ -99,7 +99,6 @@ __all__ = [
     "IncompleteInstallError",
     "csrc_dir",
     "native_source_path",
-    "substitutes_when_unavailable",
     "toolchain_report",
 ]
 
@@ -562,27 +561,6 @@ def native_extensions_for_version(version):
     if version >= 76:
         return _NATIVE_EXTENSIONS_V76
     return _NATIVE_EXTENSIONS_V74
-
-
-def substitutes_when_unavailable(mode: str, module_name_prefix: str) -> bool:
-    """May a serve in residency ``mode`` decode without this extension?
-
-    The routes gate on this rather than on a mode comparison of their own, so
-    the published ``when_unavailable`` block IS what the serve does -- the same
-    shape as ``sharding.ROUTE_TP_AXES`` behind ``loader_axes``.  A table that
-    said a mode substitutes where the route refuses would be a claim about a
-    runtime that does not exist.
-    """
-    for entry in NATIVE_EXTENSIONS:
-        if entry["module_name_prefix"] != module_name_prefix:
-            continue
-        behaviour = entry["when_unavailable"].get(mode)
-        if behaviour is None:
-            raise ValueError(
-                f"{module_name_prefix!r} publishes no behaviour for residency {mode!r}; "
-                f"it declares {sorted(entry['when_unavailable'])}")
-        return behaviour["status"] == FALLBACK_SUBSTITUTED
-    raise ValueError(f"no native extension is declared with prefix {module_name_prefix!r}")
 
 
 #: THE STOCK-KERNEL OVERRIDES (contract v54).  ``NATIVE_EXTENSIONS`` publishes

@@ -87,9 +87,8 @@ or finds it), so the first call -- under a compiled forward, the trace itself
 FALLBACK, NAMED.  ``prepare_fp8_gemv`` raises where the lane cannot serve: a
 rate-3 column, L != 14, a non-WINDOW body or non-CHANNEL plane, a shard start
 state, or an extension that cannot build.  The route serves those units
-through the torch window decode exactly as before (``ext.
-substitutes_when_unavailable`` with this lane's entry says both residencies
-substitute ``torch_window``).  At call time the op routes M > 8 and the
+through the torch window decode exactly as before (this lane's
+``native_extensions`` row says both residencies substitute ``torch_window``).  At call time the op routes M > 8 and the
 rate-1-at-M>=4 corner (no 8-row lane) to the materialised path itself, so a
 served unit is never refused for its batch shape.
 """

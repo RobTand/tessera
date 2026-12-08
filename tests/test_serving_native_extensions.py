@@ -478,15 +478,11 @@ def test_the_glob_matches_the_library_torch_actually_writes():
 
 
 def test_the_fallback_the_table_publishes_is_the_window_lane_s():
-    """``when_unavailable`` is what the window lanes' preparation gates on."""
+    """Both residencies substitute the torch window decode without the library."""
     pytest.importorskip("torch")
     from tessera.serving.scheme import MODE_RESIDENT, MODE_STREAMED
     from tessera.serving.telemetry import DECODERS, DECODER_TORCH_WINDOW
 
-    assert ext.substitutes_when_unavailable(
-        MODE_RESIDENT, ext.WINDOW_GEMV_MODULE_NAME) is True
-    assert ext.substitutes_when_unavailable(
-        MODE_STREAMED, ext.WINDOW_GEMV_MODULE_NAME) is True
     behaviours = ext.NATIVE_EXTENSIONS[0]["when_unavailable"]
     for mode in (MODE_RESIDENT, MODE_STREAMED):
         assert behaviours[mode]["decoder"] in DECODERS
@@ -494,11 +490,6 @@ def test_the_fallback_the_table_publishes_is_the_window_lane_s():
     # The lane the entry is for: the FP8 and BF16 routes' streamed preparation
     # loads it through ``fp8_gemv``'s module name constant.
     assert ext.NATIVE_EXTENSIONS[0]["routes"] == ["TESSERA_FP8", "TESSERA_BF16"]
-
-
-def test_an_unknown_residency_is_a_refusal_not_a_default():
-    with pytest.raises(ValueError, match="publishes no behaviour for residency"):
-        ext.substitutes_when_unavailable("hybrid", ext.WINDOW_GEMV_MODULE_NAME)
 
 
 # --- the list cannot go quietly short -----------------------------------------
