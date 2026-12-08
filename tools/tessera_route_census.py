@@ -2158,6 +2158,12 @@ def parse_args(argv=None, env=None):
         why = "records captures in-process, so it needs --tensor-parallel-size 1"
     if why:
         ap.error(f"--graph-mode {args.graph_mode}: {why}")
+    if args.speculative_config is not None and torch_trace_active(
+            compiled=args.compiled, compilation_config=args.compilation_config):
+        # The receipt states generation_step_m and decode_regime_served from the plan, and only
+        # a concrete shape proves the generation step ran at that M; a trace records M*.
+        ap.error("an MTP census needs concrete shapes: eager, or --compiled with "
+                 "compilation_config mode NONE (no Torch trace)")
     # No refusal for mode NONE here: a CUDA-graph-only run loads and measures,
     # and the census below states capture time only (issue #1062). The refusal
     # lives where the bytes are decided, as a problem, never as a parse error.

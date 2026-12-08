@@ -405,3 +405,13 @@ def test_a_body_only_mtp_census_refuses_a_draft_that_runs_a_shared_tessera_lm_he
     del modules["lm_head"]
     assert tool.body_only_draft_problems([tool.draft_tessera_modules(
         NS(get_draft_model=lambda: draft))]) == []
+
+
+def test_an_mtp_census_under_a_torch_trace_is_refused(capsys):
+    """A trace records M*, so nothing would back the receipt's generation_step_m = 2."""
+    for argv in (("--compiled",), ("--compiled", "--compilation-config", CONFIG)):
+        with pytest.raises(SystemExit):
+            _args(*argv, "--speculative-config", MTP)
+        assert "needs concrete shapes" in capsys.readouterr().err
+    assert _args("--compiled", "--compilation-config", GRAPH_ONLY,
+                 "--speculative-config", MTP).speculative_config["num_speculative_tokens"] == 1
