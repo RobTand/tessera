@@ -1166,6 +1166,7 @@ A layer can pass Et=0 when an earlier layer already counted its checkpoint-wide 
 
 The dense and routed kernels use `kperm`, `rate_offsets` and `expert_offsets` as raw offsets. Before a forward or DUMP of W4A16, W4A8 or W4A4,
 `tessera.rdna_index_check.check_rdna_indices` refuses values that point outside the planes, by plane name ([issue 2517](https://github.com/RobTand/tessera/issues/2517)).
+The planes must have the expert and group counts of the seeds, and W4A8 seeds must hold ceil(rows/64) tiles for a positive row count.
 `kperm` must hold each original group once. `rate_offsets` must start at zero and hold sorted rates in 1..8.
 `expert_offsets` must start at zero, end at the length of `words`, and give each expert `words_per_slot_rate * tiles * projections * total_rate` words (32 for W4A16 and W4A8, 16 for W4A4).
 The host reads the planes once for each tensor identity and version. A later call on the same tensors reads nothing, including a wire that a custom op rebuilds and a HIP graph capture.

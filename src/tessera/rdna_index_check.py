@@ -11,22 +11,23 @@ def _evict(ref, key):
         del _CHECKED[key]
 
 
-def check_rdna_indices(wire, *, tiles, projections, groups, words_per_slot_rate):
+def check_rdna_indices(wire, *, experts, tiles, projections, groups, words_per_slot_rate):
     """Refuse expert_offsets, rate_offsets and kperm values that index outside the planes.
 
     The kernels use these values as raw offsets. The host reads them once for each tensor identity
     and version, so a wire rebuilt on the same tensors, a repeated forward or a graph capture reads
     nothing. An inference tensor has no version counter, so the host reads it on every call.
     """
+    if min(experts, tiles, projections, groups) < 1:
+        raise GrammarError(f"RDNA index geometry needs positive experts, tiles, projections and groups, got "
+                           f"{(experts, tiles, projections, groups)}")
     planes = (wire.expert_offsets, wire.rate_offsets, wire.kperm)
-    experts = planes[0].numel() - 1
-    if (experts < 1 or groups < 1 or planes[0].shape != (experts + 1,) or planes[1].shape != (experts, groups + 1)
-            or planes[2].shape != (experts, groups)):
+    if planes[0].shape != (experts + 1,) or planes[1].shape != (experts, groups + 1) or planes[2].shape != (experts, groups):
         raise GrammarError("index planes need expert_offsets [E+1], rate_offsets [E, groups+1] and kperm [E, groups]")
     key = id(planes[0])
     tracked = not any(t.is_inference() for t in planes)
     if tracked:
-        state = (tiles, projections, words_per_slot_rate, wire.words.numel(), *(t._version for t in planes))
+        state = (experts, tiles, projections, words_per_slot_rate, wire.words.numel(), *(t._version for t in planes))
         entry = _CHECKED.get(key)
         if entry and entry[3] == state and all(ref() is t for ref, t in zip(entry, planes)):
             return

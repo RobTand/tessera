@@ -60,7 +60,7 @@ def _wire(w):
         _tensor(getattr(w, name), shape, dtype, device, name)
     if w.words.data_ptr() % 16:
         raise GrammarError("words must be 16-byte aligned")
-    check_rdna_indices(w, tiles=t, projections=p, groups=g, words_per_slot_rate=16)
+    check_rdna_indices(w, experts=e, tiles=t, projections=p, groups=g, words_per_slot_rate=16)
     return e, p, g
 
 

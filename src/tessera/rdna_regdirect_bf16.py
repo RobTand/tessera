@@ -238,7 +238,7 @@ def _weight_shape(weight):
     if (scale.shape != (e, p, w.rows) or scale.device != w.words.device
             or scale.dtype != torch.float32 or not scale.is_contiguous()):
         raise GrammarError("scale must be contiguous FP32 [experts, projections, rows] on the BODY device")
-    check_rdna_indices(w, tiles=tiles, projections=p, groups=g, words_per_slot_rate=32)
+    check_rdna_indices(w, experts=e, tiles=tiles, projections=p, groups=g, words_per_slot_rate=32)
     return e, p, g
 
 

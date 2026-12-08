@@ -231,8 +231,10 @@ def _weights(wire, tables):
 
     if wire.seeds.ndim != 6:
         raise GrammarError("RDNA seeds need [experts, tiles, projections, groups, 4, 16]")
-    e, _, p, g = wire.seeds.shape[:4]
-    check_rdna_indices(wire, tiles=(wire.rows + 63) // 64, projections=p, groups=g, words_per_slot_rate=32)
+    e, tiles, p, g = wire.seeds.shape[:4]
+    if wire.rows <= 0 or tiles != (wire.rows + 63) // 64:
+        raise GrammarError(f"RDNA seeds hold {tiles} tiles; rows {wire.rows} need a positive row count in that many tiles")
+    check_rdna_indices(wire, experts=e, tiles=tiles, projections=p, groups=g, words_per_slot_rate=32)
     return (*wire.planes(), table_view(tables, e, p, wire.window_bits))
 
 
