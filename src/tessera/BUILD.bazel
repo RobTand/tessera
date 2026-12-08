@@ -2542,11 +2542,12 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
-        ":alphabet",
-        ":kernel_a4",
+        ":decode",
+        ":fused_frame",
         ":metadata",
         ":serving/__init__",
         ":serving/e4m3_prefill",
+        ":unit_codec",
     ],
 )
 

@@ -13480,6 +13480,9 @@ The direct consumer byte rule belongs to tessera.metadata.
 The DSA head tail uses its stock FP32 cache.
 The MLA absorbed path uses one decoded BF16 matrix and the stock split helper.
 Their decoded buffers increase resident prices; they do not become compressed BMM routes.
+FP8 and BF16 direct weights come from the prepared `tessera_native` bundles.
+The prepared NVFP4 roles keep no decodable bundle. Thus the adapter decodes the loaded NVFP4 wire with `decode.reconstruct_unit`, then cuts the rank's shard, before the route deletes the wire (#1241).
+A layer that has no prepared bundle and no NVFP4 wire is refused by name.
 The exporter refuses compressed stock twins for constructors that suppress quantization.
 
 The plugin installs a selective LinearBase constructor hook before model construction.
