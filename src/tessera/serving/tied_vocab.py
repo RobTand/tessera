@@ -40,6 +40,31 @@ def cuda_tied_pairs(library: str, *, two_term: bool = False):
     return (FUSED_GATHER_SYMBOL, "native_fused_window_gather_" + library), projection
 
 
+def tied_launch_pairs(scheme, platform: str) -> dict:
+    """The ``(symbol, decoder)`` pair each tied_vocab operation stamps on ``platform``, by route kind.
+
+    RDNA reads the register-direct tables and prices no library. CUDA reads the priced
+    ``native_library``, which must be a library of the grid's family.
+    """
+    grid, library, rdna = scheme["grid"], scheme.get("native_library"), platform.startswith("gfx")
+    two_term = scheme["activation_contract"] == FP8_T2
+    if rdna == (library is not None):
+        raise ValueError(f"{VOCAB_OWNER}: tied_vocab is priced for {'CUDA' if library else 'RDNA'}, "
+                         f"but the platform is {platform}")
+    family = {"BF16": "value", "E4M3": "e4m3", "E2M1x2": "e2m1"}[grid]
+    if rdna:
+        pairs = gather_pair(grid), rdna_target.rdna_launch_pair(family, structure="dense", two_term=two_term)
+    else:
+        from ..routed_fused import LIBRARIES
+
+        libraries = ["e2m1"] if family == "e2m1" else sorted(k for k, (_, f, _) in LIBRARIES.items() if f == family)
+        if library not in libraries:
+            raise ValueError(f"{VOCAB_OWNER}: a CUDA {grid} tied_vocab needs native_library in {libraries}, "
+                             f"got {library!r}")
+        pairs = cuda_tied_pairs(library, two_term=two_term)
+    return dict(zip(("tied_vocab_gather", "tied_vocab_projection"), pairs))
+
+
 @torch.library.custom_op("tessera::tied_vocab_unfloored_fp8", mutates_args=())
 def _unfloored_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     x = x.resolve_neg().contiguous()
