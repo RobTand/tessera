@@ -78,6 +78,10 @@ def register() -> None:
 
     install_projection_routes(TesseraConfig)
 
+    from .pinned_embedding import install as install_pinned_embedding
+
+    install_pinned_embedding(TesseraConfig)
+
     # A Tessera GLM-5.3 graph serve resolves eager's operators (tessera#702
     # cause 1). Registered here because vLLM loads plugins before it builds
     # any VllmConfig, and resolves those defaults while building one.

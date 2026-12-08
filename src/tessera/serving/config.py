@@ -690,6 +690,13 @@ class TesseraConfig(QuantizationConfig):
                 self._require_a_cutter(prefix)
                 self._declare_once()
                 return build_tessera_head_method(scheme, prefix, self._mode, layer)
+        # Auto-topology discrete-GPU pinned-host gather for untied passthrough
+        # input embeddings (fails closed to stock VRAM on UMA/MPS/unknown;
+        # declared STRUCTURE_EMBEDDING always takes precedence above).
+        from .pinned_embedding import build_pinned_embedding_method, should_use_pinned_embedding
+
+        if should_use_pinned_embedding(self, layer, prefix):
+            return build_pinned_embedding_method(prefix, layer)
         # vLLM owns undeclared embeddings, heads and attention.
         return None
 

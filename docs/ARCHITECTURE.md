@@ -95,6 +95,14 @@ body derives its ignore list from the same tensor ownership rules as a full expo
 checks each body tensor's name, dtype, shape and SHA-256 payload digest before
 publishing the directory. The serving manifest records these digests.
 
+## Discrete-GPU pinned-host input embeddings
+
+On verified discrete GPUs (`serving.host_topology.detect_host_topology`: CUDA or ROCm with `is_integrated == 0` and live `cudaHostRegister(Portable|Mapped)` verification), an untied passthrough BF16 input `VocabParallelEmbedding` is served automatically from page-aligned UVA mapped pinned host memory via `serving.pinned_embedding` with zero environment flags.
+The loader stages weights on CPU during loading (avoiding a load-time VRAM spike), pins and maps only the rank-local vocabulary rows (`[org_vocab_start_index:org_vocab_end_index]`), wraps the mapped device pointer as a zero-copy DLPack device view (`kDLCUDA` / `kDLROCM`), runs a 1-row load-time bit-exact self-check, deletes `layer.weight`, and executes `torch.nn.functional.embedding` with zero host synchronizations and full CUDA-graph capture/replay safety.
+On unified-memory devices (`is_integrated != 0`, including DGX Spark GB10 and AMD Strix Halo APUs), Apple Silicon MPS, CPUs, or any unverified or failing topology probe, detection fails closed and leaves the stock VRAM-resident embedding untouched.
+A checkpoint that declares Tessera `embedding_gather` (`EmbeddingShard`) always takes precedence over pinned-host gather on every hardware topology; `ParallelLMHead`, tied vocabularies, and MTP draft construction are never intercepted.
+`endpoint_runtime.storage_observation` charges `0 B` VRAM in `unique_resident_bytes` for the pinned embedding and publishes exact host bytes, storage ID, shape, dtype, and topology under `pinned_host_embedding`; `endpoint_runtime.resident_bytes` hashes the pinned host table under `pinned_host:<prefix>:weight` for tamper detection.
+
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.

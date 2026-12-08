@@ -1921,6 +1921,7 @@ ts_py_library(
         ":serving/lane",
         ":serving/moe_route",
         ":serving/mtp_draft_lifetime",
+        ":serving/pinned_embedding",
         ":serving/projection_routes",
         ":serving/scheme",
         ":serving/sharding",
@@ -2251,6 +2252,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/host_topology",
+    srcs = [
+        "serving/host_topology.py",
+    ],
+)
+
+ts_py_library(
     name = "serving/lane",
     srcs = [
         "serving/lane.py",
@@ -2550,6 +2558,19 @@ ts_py_library(
         ":serving/__init__",
         ":serving/contract",
         ":serving/timing_panel",
+    ],
+)
+
+ts_py_library(
+    name = "serving/pinned_embedding",
+    srcs = [
+        "serving/pinned_embedding.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/host_topology",
+        ":serving/telemetry",
     ],
 )
 

@@ -72,13 +72,19 @@ def resident_bytes(model):
     for prefix, module in model.named_modules():
         method = getattr(module, "quant_method", None)
         resident = getattr(method, "resident_tensors", None)
-        if not callable(resident):
-            continue
-        for name, tensor in resident(module):
-            ew.require(tensor.numel(), f"resident tensor {prefix}:{name} is empty")
-            key = "resident:" + prefix + ":" + name
-            ew.require(key not in result, f"resident tensor {key} repeats")
-            result[key] = tensor_fact(tensor)
+        if callable(resident):
+            for name, tensor in resident(module):
+                ew.require(tensor.numel(), f"resident tensor {prefix}:{name} is empty")
+                key = "resident:" + prefix + ":" + name
+                ew.require(key not in result, f"resident tensor {key} repeats")
+                result[key] = tensor_fact(tensor)
+        pinned = getattr(method, "pinned_host_tensors", None)
+        if callable(pinned):
+            for name, tensor in pinned(module):
+                ew.require(tensor.numel(), f"pinned host tensor {prefix}:{name} is empty")
+                key = "pinned_host:" + prefix + ":" + name
+                ew.require(key not in result, f"pinned host tensor {key} repeats")
+                result[key] = tensor_fact(tensor)
     ew.require(result, "loaded model has no resident bytes")
     return result
 
@@ -115,6 +121,19 @@ def storage_observation(model, worker_allocations=None):
         result["tied_vocab"] = {"owner_ids": [id(embed), id(head)], "storage_id": storage,
                                 "unique_resident_bytes": resident_storage_bytes(chain(planes(embed), planes(head))),
                                 "retained_bf16_table_bytes": retained}
+    elif getattr(embed, "pinned_gather", None) is not None:
+        pg = embed.pinned_gather
+        host_tables = (("weight", pg.host_weight),) if pg.host_weight is not None else ()
+        result["pinned_host_embedding"] = {
+            "owner_id": id(embed),
+            "storage_id": storage_identity(host_tables),
+            "vram_bytes": 0,
+            "pinned_host_bytes": resident_storage_bytes(host_tables),
+            "dtype": str(pg.dtype),
+            "shape": [int(pg.rows), int(pg.columns)],
+            "device": str(pg.target_device),
+            "topology": pg.topology.as_dict(),
+        }
     elif embed is not None and head is not None:
         tables = [(name, layer.weight) for name, layer in (("embedding", embed), ("head", head))
                   if getattr(layer, "weight", None) is not None]

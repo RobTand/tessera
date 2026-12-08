@@ -206,6 +206,9 @@ def _make_vpe_layer(rank: int, start: int, stop: int, *, tp: int = 1,
 def _install_fake_vllm(monkeypatch, *, tie_word_embeddings=False, vocab_size=96, hidden_size=64,
                        device="cuda:0", target_arch="Qwen4MoeForConditionalGeneration",
                        draft_arch="Qwen4ExpMTP"):
+    class QuantizationConfig:
+        pass
+
     class QuantizeMethodBase:
         pass
 
@@ -237,7 +240,9 @@ def _install_fake_vllm(monkeypatch, *, tie_word_embeddings=False, vocab_size=96,
     ):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
 
-    sys.modules["vllm.model_executor.layers.quantization.base_config"].QuantizeMethodBase = QuantizeMethodBase
+    base_mod = sys.modules["vllm.model_executor.layers.quantization.base_config"]
+    base_mod.QuantizationConfig = QuantizationConfig
+    base_mod.QuantizeMethodBase = QuantizeMethodBase
     sys.modules["vllm.model_executor.layers.linear"].LinearBase = LinearBase
     sys.modules["vllm.model_executor.layers.linear"].UnquantizedLinearMethod = UnquantizedLinearMethod
     vpe_mod = sys.modules["vllm.model_executor.layers.vocab_parallel_embedding"]
@@ -473,48 +478,58 @@ def test_auto_topology_dispatch_and_constructor_hook_precedence(monkeypatch, cal
 
 
 def test_tessera_config_get_quant_method_routes_discrete_vs_uma(monkeypatch):
-    from tessera.serving import pinned_embedding as pe
-    from tessera.serving.config import TesseraConfig
+    from tessera.serving import lane, pinned_embedding as pe
     from tessera.serving.host_topology import HostMemoryTopology
 
     active, _target, _draft, VocabParallelEmbedding, ParallelLMHead = _install_fake_vllm(
         monkeypatch, tie_word_embeddings=False, vocab_size=96, hidden_size=64, device="cuda:0",
     )
-    discrete_topo = HostMemoryTopology(
-        device="cuda:0", backend="cuda", is_integrated=False,
-        can_map_host_memory=True, discrete_mapped_host=True, reason="discrete RTX",
-    )
-    uma_topo = HostMemoryTopology(
-        device="cuda:0", backend="cuda", is_integrated=True,
-        can_map_host_memory=None, discrete_mapped_host=False, reason="unified memory GPU (is_integrated=1)",
-    )
+    lane.reset_for_tests()
+    monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
+    sys.modules.pop("tessera.serving.config", None)
+    try:
+        from tessera.serving.config import TesseraConfig
 
-    cfg = TesseraConfig(
-        target_scheme={"language_model.model.layers.0.self_attn.qkv_proj": {"structure": "dense"}},
-        ignore=("language_model.model.embed_tokens", "language_model.lm_head"),
-    )
-    active.quant_config = cfg
-    vpe = VocabParallelEmbedding(96, 64, prefix="language_model.model.embed_tokens")
-    vpe.org_vocab_size = 96
-    vpe.num_embeddings = 96
-    vpe.embedding_dim = 64
-    vpe.tp_size = 1
-    vpe.tp_rank = 0
-    vpe.num_embeddings_padded = 128
-    vpe.num_embeddings_per_partition = 128
-    vpe.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=96)
+        discrete_topo = HostMemoryTopology(
+            device="cuda:0", backend="cuda", is_integrated=False,
+            can_map_host_memory=True, discrete_mapped_host=True, reason="discrete RTX",
+        )
+        uma_topo = HostMemoryTopology(
+            device="cuda:0", backend="cuda", is_integrated=True,
+            can_map_host_memory=None, discrete_mapped_host=False, reason="unified memory GPU (is_integrated=1)",
+        )
 
-    head = ParallelLMHead(96, 64, prefix="language_model.lm_head")
+        cfg = TesseraConfig(
+            {},
+            ("language_model.model.embed_tokens", "language_model.lm_head"),
+            {"quant_method": "tessera", "config_groups": {},
+             "ignore": ["language_model.model.embed_tokens", "language_model.lm_head"]},
+        )
+        active.quant_config = cfg
+        vpe = VocabParallelEmbedding(96, 64, prefix="language_model.model.embed_tokens")
+        vpe.org_vocab_size = 96
+        vpe.num_embeddings = 96
+        vpe.embedding_dim = 64
+        vpe.tp_size = 1
+        vpe.tp_rank = 0
+        vpe.num_embeddings_padded = 128
+        vpe.num_embeddings_per_partition = 128
+        vpe.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=96)
 
-    # On verified discrete GPU -> PinnedHostEmbeddingMethod; head stays None.
-    monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: discrete_topo)
-    method = cfg.get_quant_method(vpe, "language_model.model.embed_tokens")
-    assert method is not None and type(method).__name__ == "PinnedHostEmbeddingMethod"
-    assert cfg.get_quant_method(head, "language_model.lm_head") is None
+        head = ParallelLMHead(96, 64, prefix="language_model.lm_head")
 
-    # On UMA GPU (DGX Spark / Strix Halo) -> returns None (stock VRAM-resident).
-    monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: uma_topo)
-    assert cfg.get_quant_method(vpe, "language_model.model.embed_tokens") is None
+        # On verified discrete GPU -> PinnedHostEmbeddingMethod; head stays None.
+        monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: discrete_topo)
+        method = cfg.get_quant_method(vpe, "language_model.model.embed_tokens")
+        assert method is not None and type(method).__name__ == "PinnedHostEmbeddingMethod"
+        assert cfg.get_quant_method(head, "language_model.lm_head") is None
+
+        # On UMA GPU (DGX Spark / Strix Halo) -> returns None (stock VRAM-resident).
+        monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: uma_topo)
+        assert cfg.get_quant_method(vpe, "language_model.model.embed_tokens") is None
+    finally:
+        sys.modules.pop("tessera.serving.config", None)
+        lane.reset_for_tests()
 
 
 def test_endpoint_runtime_accounts_zero_vram_and_exact_pinned_host_bytes(monkeypatch):
