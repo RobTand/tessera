@@ -346,6 +346,49 @@ def equality_refusal(receipt: Any) -> str | None:
         return f"malformed receipt ({type(exc).__name__})"
 
 
+#: The owner the observer names for the target model's graphs (vLLM's V2 runner).
+TARGET_OWNER = "ModelCudaGraphManager"
+
+
+def replayed_regimes(arm: dict) -> set[str]:
+    """The regimes of the target FULL graphs an arm replayed, in the contract's words.
+
+    ``decode`` is one query token per request; ``batch`` is two or more (the
+    M = 1 + k verification step of one-step MTP).
+    """
+    found = set()
+    for process in arm["graph"]["processes"]:
+        for key, owner in process["owner_evidence"].items():
+            if key.partition("@")[0] != TARGET_OWNER:
+                continue
+            for record in owner["replays"]:
+                query = record["uniform_token_count"] or record["tokens"] // record["num_reqs"]
+                found.add("decode" if query == 1 else "batch")
+    return found
+
+
+def citation_refusal(receipt: Any, *, image: str, regime: str) -> str | None:
+    """Why ``receipt`` cannot be a compiled cell's ``graph_equality`` citation, or None.
+
+    The cell names its image and regime, so the receipt must be equal by the
+    rule (:func:`equality_refusal`), measured on that image, and every graph
+    arm must have replayed a target graph of that regime.
+    """
+    why = equality_refusal(receipt)
+    if why:
+        return why
+    try:
+        if receipt["runtime"]["image"] != image:
+            return f"the receipt measured image {receipt['runtime']['image']!r}, not the cell's {image!r}"
+        missing = [arm["name"] for arm in receipt["arms"] if regime not in replayed_regimes(arm)]
+    except Exception as exc:  # noqa: BLE001 -- the same public-boundary rule as verify
+        return f"malformed receipt ({type(exc).__name__})"
+    if missing:
+        return (f"graph arm(s) {missing} replayed no target {regime} graph (decode: one query "
+                "token per request; batch: two or more)")
+    return None
+
+
 def _schema_refusal(receipt: Any) -> str | None:
     if not isinstance(receipt, dict):
         return f"schema {type(receipt).__name__!r} is not {SCHEMA}"
@@ -391,6 +434,6 @@ def _verify(receipt: dict, serve: dict) -> str | None:
 
 
 __all__ = ["ARM_HEADER_FIELDS", "ARM_SCOPE_FIELDS", "FABRICS", "NO_FABRIC", "SHARED_ARM_SCOPE", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "SPARSE_THRESHOLD_KEYS",
-           "arm_equal", "equality_refusal",
+           "TARGET_OWNER", "arm_equal", "citation_refusal", "equality_refusal",
            "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything",
-           "sparse_threshold", "valid_dispatch_attempt", "verify"]
+           "replayed_regimes", "sparse_threshold", "valid_dispatch_attempt", "verify"]

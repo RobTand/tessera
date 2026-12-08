@@ -353,8 +353,9 @@ PLUGIN_ENTRY_POINT = "tessera = tessera.serving:register"
 #:   cites the gap keeps ``grade`` ``route_only``;
 #: - compiled-scoped (tessera#702), exactly ``["compiled"]`` in a cell whose
 #:   ``runtime.graph_mode`` is ``full_replay``, it cites a
-#:   ``tessera.graph_equals_eager.v2`` JSON receipt whose own rule says
-#:   ``equal`` (a tree test re-derives it). It is allowed in a decode cell and
+#:   ``tessera.graph_equals_eager.v2`` JSON receipt that a tree test checks with
+#:   ``graph_receipt.citation_refusal``: equal by its own rule, on the cell's image,
+#:   with target replays in the cell's regime. It is allowed in a decode cell and
 #:   in a batch cell: under one-step MTP every replayed graph is the M = 1 + k
 #:   batch step, and a compiled ``full_replay`` batch cell covers those replays
 #:   and the prefill outside the graph in one compiled invocation.

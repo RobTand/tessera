@@ -10445,8 +10445,9 @@ nothing attests quality in the cell's regime, else `kl_lower_bound`, else
 An eager-scoped record cites the open graph gap and attests no equality, compiled KL, or compiled scope.
 It is decode-only and refused elsewhere. A compiled-scoped record (tessera#702) is exactly
 `["compiled"]`, sits in a cell whose `runtime.graph_mode` is `full_replay`, and cites a
-`tessera.graph_equals_eager.v2` JSON receipt. A tree test re-derives that receipt's `equal` verdict
-(`graph_receipt.equality_refusal`). A compiled-scoped record is allowed in a decode cell and in a batch cell.
+`tessera.graph_equals_eager.v2` JSON receipt. A tree test checks the receipt with `graph_receipt.citation_refusal`.
+The receipt must be `equal` by the rule and measured on the cell's image. Every graph arm must also have replayed
+a target graph of the cell's regime: one query token per request for decode, two or more for batch. A compiled-scoped record is allowed in a decode cell and in a batch cell.
 Under one-step MTP every replayed graph is the M = 1 + k batch step. A compiled `full_replay` batch
 cell therefore covers those replays and the prefill outside the graph in one compiled invocation.
 Neither scope carries a top-K number, and neither raises the grade.

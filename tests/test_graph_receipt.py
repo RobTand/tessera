@@ -358,16 +358,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def compiled_citation_refusals(contract, read):
-    """Every compiled graph_equality record of ``contract`` whose receipt is not equal by the rule.
+    """Every compiled graph_equality record of ``contract`` its receipt does not back.
 
     ``read(path)`` returns the cited receipt's JSON. The contract validator checks the
-    citation's grammar; the wheel ships no docs, so the receipt is checked here, in the tree.
+    citation's grammar; the wheel ships no docs, so the receipt is checked here, in the tree:
+    equal by the rule, on the cell's image, with target replays in the cell's regime.
     """
     return {(cell["id"], entry["receipt"]): why
             for cell in contract["lane_eligibility"]["cells"]
             for entry in cell["evidence"]["kl"]
             if entry["kind"] == "graph_equality" and "compiled" in entry["execution_modes"]
-            and (why := gr.equality_refusal(read(entry["receipt"])))}
+            and (why := gr.citation_refusal(read(entry["receipt"]), image=cell["runtime"]["image"],
+                                            regime=cell["regime"]))}
 
 
 def _read_tree(path):
@@ -379,8 +381,37 @@ def test_every_compiled_graph_equality_citation_is_an_equal_v2_receipt():
     assert compiled_citation_refusals(contract, _read_tree) == {}
 
 
+def _mtp_only(receipt):
+    """The receipt with every graph arm's target replays cut to the M = 2 (batch) graphs."""
+    for arm in receipt["arms"]:
+        for process in arm["graph"]["processes"]:
+            owners = process["owner_evidence"]
+            for key in list(owners):
+                kept = [r for r in owners[key]["captured"] if r["uniform_token_count"] == 2]
+                if not kept:
+                    del owners[key]
+                    continue
+                owners[key]["captured"] = kept
+                owners[key]["replays"] = [r for r in owners[key]["replays"]
+                                          if r["uniform_token_count"] == 2]
+    return gr.finish(receipt)
+
+
+@pytest.mark.parametrize("regime", ["decode", "batch"])
+def test_a_citation_must_match_the_cells_image_and_regime(regime):
+    receipt = _receipt()
+    assert gr.replayed_regimes(receipt["arms"][0]) == {"decode", "batch"}
+    assert gr.citation_refusal(receipt, image=IMAGE, regime=regime) is None
+    other = IMAGE.replace("5be13705", "e813795a")
+    assert "not the cell's" in gr.citation_refusal(receipt, image=other, regime=regime)
+    mtp = _mtp_only(_receipt())
+    assert mtp["verdict"] == "equal" and gr.replayed_regimes(mtp["arms"][0]) == {"batch"}
+    why = gr.citation_refusal(mtp, image=IMAGE, regime=regime)
+    assert why is None if regime == "batch" else "replayed no target decode graph" in why
+
+
 def test_a_citation_of_an_unequal_or_v1_receipt_is_refused():
-    cell = {"id": "c", "evidence": {"kl": [
+    cell = {"id": "c", "regime": "decode", "runtime": {"image": IMAGE}, "evidence": {"kl": [
         {"kind": "graph_equality", "execution_modes": ["compiled"], "receipt": "r.json"}]}}
     contract = {"lane_eligibility": {"cells": [cell]}}
     assert compiled_citation_refusals(contract, lambda _: _receipt()) == {}
