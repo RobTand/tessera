@@ -38,9 +38,7 @@ def pack_fused(members: "list[tuple[str, int, bytes]]") -> bytes:
         raise GrammarError("a fused container needs at least one member")
     if len(members) > 255:
         raise GrammarError("a fused container holds at most 255 members")
-    names = [m[0] for m in members]
-    if len(set(names)) != len(names):
-        raise GrammarError(f"duplicate role names in a fused container: {names}")
+    _check_unique_names([m[0] for m in members])
     out = [_HEADER.pack(FUSED_MAGIC, _VERSION, len(members))]
     for name, rows, blob in members:
         raw = name.encode("utf-8")
@@ -50,6 +48,12 @@ def pack_fused(members: "list[tuple[str, int, bytes]]") -> bytes:
     for _name, _rows, blob in members:
         out.append(blob)
     return b"".join(out)
+
+
+def _check_unique_names(names: "list[str]") -> None:
+    """Role names are unique in a container: stated once for writer and reader."""
+    if len(set(names)) != len(names):
+        raise GrammarError(f"duplicate role names in a fused container: {names}")
 
 
 def _check_member(name: str, name_bytes: int, rows: int, blob_len: int) -> None:
@@ -103,6 +107,7 @@ def parse_fused(data: bytes) -> "list[FusedMember]":
         cursor += name_len
         _check_member(name, name_len, rows, blob_len)
         heads.append((name, rows, blob_len))
+    _check_unique_names([name for name, _, _ in heads])
     members = []
     for name, rows, blob_len in heads:
         blob = data[cursor:cursor + blob_len]
