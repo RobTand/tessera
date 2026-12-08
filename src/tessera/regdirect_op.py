@@ -82,7 +82,7 @@ def bind(parameters: dict, kernel, device) -> tuple:
 
 
 class ResidentRegDirect:
-    """Retain the fragment planes and stream resources for one routed T2 stack."""
+    """Retain the fragment planes and dispatch resources for one routed T2 stack."""
 
     def __init__(self, prepared, top_k):
         from . import regdirect_binding, regdirect_routed, routed_fused, two_term_fp8_cuda
