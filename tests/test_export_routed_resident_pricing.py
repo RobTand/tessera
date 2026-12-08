@@ -1098,3 +1098,14 @@ def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkey
     assert (owner.w2.tables is owner.w13.tables) == shared
     assert record["resident_bytes_resident_mode"] == owner.resident_bytes() + (0 if family == "e2m1" else 4 * experts)
     assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+
+
+@pytest.mark.parametrize("text, layers", [
+    ({"mtp_num_hidden_layers": 1, "num_hidden_layers": 40}, 1),     # Qwen4
+    ({"num_nextn_predict_layers": 1}, 1),                           # GLM
+    ({"num_hidden_layers": 40}, 0),                                 # no draft
+])
+def test_the_mtp_draft_depth_is_read_under_either_architectures_name(text, layers):
+    """tessera#2747: reading only GLM's num_nextn_predict_layers priced no Qwen4 draft."""
+    assert serving_parts.mtp_draft_layers({"text_config": text}) == layers
+    assert serving_parts.mtp_draft_layers(text) == layers

@@ -13664,6 +13664,9 @@ For GLM and Qwen4, `lm_head.weight` maps to `language_model.lm_head.weight`.
 The exporter writes `language_model.lm_head.wire_bytes` and uses the runtime owner in `config_groups`.
 The manifest records the source name, shape, grid, rung, and container bytes.
 MTP draft accounting uses the source precision size.
+`serving_parts.mtp_draft_layers` reads the draft depth for the embed/head duplicate allowance at export and merge.
+It reads Qwen4's `mtp_num_hidden_layers`, then GLM's `num_nextn_predict_layers` (tessera#2747).
+Before, it read only the GLM field, so a Qwen4 MTP export priced no draft and no allowance.
 
 Export, part validation, and merge require explicit `tie_word_embeddings: false` and one shard for the selected source weight.
 All three reject other source keys that map to the selected head's parameters.

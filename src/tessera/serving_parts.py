@@ -502,6 +502,20 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
     return lut_launch_bytes(window_bits, cols, table_element_bytes, backend)
 
 
+#: The config fields a checkpoint names its MTP draft depth by: Qwen4's own, then GLM's.
+MTP_DRAFT_LAYER_FIELDS = ("mtp_num_hidden_layers", "num_nextn_predict_layers")
+
+
+def mtp_draft_layers(config) -> int:
+    """The MTP draft's layer count a checkpoint config declares, or 0.
+
+    Qwen4 names it ``mtp_num_hidden_layers``; reading only GLM's
+    ``num_nextn_predict_layers`` priced no Qwen4 draft at all (tessera#2747).
+    """
+    text = config.get("text_config", config)
+    return next((int(text[field]) for field in MTP_DRAFT_LAYER_FIELDS if text.get(field)), 0)
+
+
 def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
     """Conservative legacy MTP ``embed_tokens`` + ``lm_head`` allowance (#645).
 
@@ -1374,7 +1388,7 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     fit = [row[3]["totals"].get("per_rank") for row in loaded]
     if any(block is not None for block in fit):
         tp = identity["options"]["fit_tp_size"]
-        draft = int(source_config.get("text_config", source_config).get("num_nextn_predict_layers") or 0)
+        draft = mtp_draft_layers(source_config)
         routed = [0] * tp
         duplicate = 0
         for block in fit:

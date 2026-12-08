@@ -207,7 +207,8 @@ from tessera.resident_pricing import pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
-    is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
+    is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, mtp_draft_layers, parse_partition,
+    make_artifact_readable,
     partition_owner, per_rank_fit_items, rdna_group_rates, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
     require_json, require_resident_pricing_backend, routed_fused_unit_bytes, routed_role_wire,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
@@ -4690,7 +4691,7 @@ def _main(resources):
             native_library=stack_plan[stack]["native_library"], activation_contract=stack_plan[stack]["activation_contract"],
             backend=pricing_backend, tp_size=fit_tp, tp_rank=rank)) for stack, layouts in routed_layouts.items())
         for rank in range(fit_tp)]
-    mtp_layers = int(src_config.get("text_config", src_config).get("num_nextn_predict_layers") or 0)
+    mtp_layers = mtp_draft_layers(src_config)
     totals["per_rank"] = per_rank_fit_items(
         tp_size=fit_tp, routed_bytes_by_rank=routed_by_rank,
         mtp_duplicate_bytes=(mtp_draft_embed_head_duplicate_bytes(vocab_tensors.values(), fit_tp)
