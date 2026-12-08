@@ -95,6 +95,7 @@ __all__ = [
     "dense_role_reason",
     "dense_split_max",
     "fused_routed_e2m1_supported",
+    "held_rows",
     "prepare_dense_role",
     "prepare_dense_roles",
     "projection_tables",
@@ -329,16 +330,21 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
 
 
 def resident_rows(bundle) -> "tuple[int | None, str | None]":
-    """``(rows_p, None)``: the tuples each expert's words hold, from its word
-    count -- whole ``TILE_ROWS``-tuple tiles, then whole ``TAIL_TUPLES`` items
-    up to the last tuple, at most a whole tile (tessera#2694) -- or ``(None,
-    reason)``."""
-    totals = sorted({int(t) for t in bundle.total_words.reshape(-1).tolist()})
-    tile_words, code_rows = int(bundle.tile_words.reshape(-1)[0]), int(bundle.rows) // 2
+    """:func:`held_rows` of a routed stack: the tuples each expert's words hold."""
+    return held_rows(bundle.total_words.reshape(-1).tolist(), int(bundle.tile_words.reshape(-1)[0]),
+                     int(bundle.rows) // 2)
+
+
+def held_rows(totals, tile_words: int, code_rows: int) -> "tuple[int | None, str | None]":
+    """``(rows_p, None)``: the tuples that one word count in ``totals`` holds
+    -- whole ``TILE_ROWS``-tuple tiles, then whole ``TAIL_TUPLES`` items up to
+    the last of ``code_rows`` tuples, at most a whole tile (tessera#2694) --
+    or ``(None, reason)``."""
+    totals = sorted({int(t) for t in totals})
     rows_p, rem = divmod(totals[0] * TILE_ROWS, tile_words)
     if (len(totals) != 1 or rem or rows_p % TAIL_TUPLES
             or not tiled_rows(code_rows, TAIL_TUPLES) <= rows_p <= tiled_rows(code_rows)):
-        return None, (f"experts hold {totals} words each; the lane reads one count of whole "
+        return None, (f"{totals} words each: the launch reads one count of whole "
                       f"{TAIL_TUPLES}-tuple items at {tile_words} words per {TILE_ROWS} tuples, "
                       f"holding the {code_rows} tuples within their last tile")
     return rows_p, None
@@ -847,7 +853,8 @@ def dense_role_reason(unit) -> "str | None":
         return why
     if unit.rep.perm.numel() != unit.cols:
         return f"perm must have {unit.cols} columns"
-    return perm_reason(unit.rep.perm, int(pair[2]), unit.cols)
+    return (perm_reason(unit.rep.perm, int(pair[2]), unit.cols)
+            or held_rows((unit.rep.words.numel(),), pair_tile_words(pair), unit.rows // 2)[1])
 
 
 def prepare_dense_role(unit, gs) -> DenseE2M1Role:
