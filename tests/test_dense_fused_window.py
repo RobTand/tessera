@@ -622,6 +622,63 @@ def test_the_unsplit_launch_is_priced_at_its_wide_superblock(monkeypatch):
     assert launched == [1]
 
 
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+@pytest.mark.parametrize("cols", [4096, 6144])
+def test_the_module_launch_prices_its_unsplit_wide_superblock(two_term, cols, monkeypatch):
+    """tessera#2671: the module launch (``fixup``) on the E4M3 instruction's library runs ``S = 1`` at
+    the wide superblock from M = 65 (one term) or M = 33 (two terms), so its makespan prices that width.
+    A 4096-row role is 32 blocks: 32 wide items are one wave on GB10's 48 SMs, and no split streams less
+    per SM in whole waves.  One step below the boundary, and on the E4M3 library without the width, the
+    launch runs 64 routes and the 64-route model prices it."""
+    monkeypatch.delenv(rf.ENV_WIDE, raising=False)
+    n, launched = 4096, []
+    monkeypatch.setattr(rf, "_ext", lambda library: types.SimpleNamespace(
+        dense_forward_roles=lambda *a: launched.append((a[13], a[17])),
+        dense_forward_roles_t2=lambda *a: launched.append((a[12], a[16]))))
+    monkeypatch.setattr(rf, "_sm_count", lambda index: 48)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    tile_words, edge = 16 * cols * 1088 // 256, (rf.BM_T2 if two_term else rf.BM) + 1
+    for table, m in ((torch.uint8, edge), (torch.uint8, edge - 1), (torch.int16, edge)):
+        role = rf.FusedDenseWindowRole(
+            family="e4m3", rows=n, cols=cols, words=None, table16=torch.zeros(1, dtype=table), init=None,
+            has_init=None, wscale=None, runs=None, bdesc=None, tile_words=tile_words, slot_words=12)
+        if two_term:
+            rf.dense_forward_roles_t2([role], torch.zeros(2, m, cols), torch.ones(2, m), torch.empty(m, n))
+        else:
+            rf.dense_forward_roles([role], torch.zeros(m, cols), torch.ones(m), torch.empty(m, n))
+    narrow = [(rf.dense_k_split_makespan(m, n, cols, 48, tile_words=tile_words, two_term=two_term), rf.BM)
+              for m in (edge - 1, edge)]
+    assert launched == [(1, rf.BM_WIDE), *narrow]
+
+
+@pytest.mark.parametrize("wide", ["auto", "0", "1"])
+def test_the_module_launch_splits_only_where_each_sm_streams_less(wide, monkeypatch):
+    """tessera#2671: the in-kernel fixup's split is taken only where each SM streams fewer K chunks in
+    whole waves than the unsplit launch at the superblock ``_dense_roles`` runs (``superblock_rows``,
+    under every ``TESSERA_ROUTED_FUSED_WIDE``): ``ceil(items(S) / sms) * ceil(nk / S) < ceil(items(1) /
+    sms) * nk``.  Whatever the fixed and partial costs, a split that breaks this costs at least one pass."""
+    if wide == "auto":
+        monkeypatch.delenv(rf.ENV_WIDE, raising=False)
+    else:
+        monkeypatch.setenv(rf.ENV_WIDE, wide)
+    sms = 48
+
+    def waves(m, rows, s, bm, two_term):
+        return -(-(s * -(-rows // rf.BN) * -(-m // (bm // 2 if two_term else bm))) // sms)
+
+    for library in rf.LIBRARIES:
+        for rows, cols in ((4096, 4096), (4096, 6144), (256, 4096), (8192, 1536), (4096, 2048)):
+            nk = cols // rf.BK
+            for two_term in (False, True):
+                for m in (*range(1, 160), 256, 512):
+                    got = rf.dense_k_split(m, rows, cols, sms, fixup=True, tile_words=16 * cols * 1088 // 256,
+                                           two_term=two_term, library=library)
+                    bm1 = rf.superblock_rows(library, 2, m, dense=True, two_term=two_term)
+                    assert 1 <= got <= rf.dense_fixup_split_max(cols)
+                    assert got == 1 or (waves(m, rows, got, rf.BM, two_term) * -(-nk // got)
+                                        < waves(m, rows, 1, bm1, two_term) * nk), (library, m, rows, cols, got)
+
+
 def test_the_reduce_launch_k_split_is_the_bandwidth_model():
     """Pure arithmetic: for a launch whose split the reduce kernel sums, ``dense_k_split`` is the bandwidth
     model inside ``dense_split_max`` (tessera#805).  Whatever the fixed and partial costs, it splits only where
