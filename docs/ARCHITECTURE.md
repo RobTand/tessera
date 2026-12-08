@@ -12233,7 +12233,8 @@ when every choice of both tessera#508 equality passes is bit-identical to a
 choice from an eager run of the same batch. Each captured FULL descriptor also
 requires a successful replay in the same rank, process, owner, and capture
 bound. Every eager and graph arm must also be one measurement: each carries the same
-`SHARED_ARM_SCOPE` (speculative tokens, `max_model_len`, `max_num_seqs`, TP size). Only the
+`SHARED_ARM_SCOPE` (speculative tokens, `max_model_len`, `max_num_seqs`, TP size), and each
+arm's image and Tessera source digest equal the header's (`ARM_HEADER_FIELDS`). Only the
 compilation config separates a graph arm from its eager pool (tessera#1226).
 `verify` re-applies the rule and matches the serve's
 image, model config digest, Tessera source digest, compilation config,

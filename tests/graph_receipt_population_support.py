@@ -181,6 +181,7 @@ def _verifier_receipt():
         "replayed_everything": True,
         "compilation_config": dict(CC), "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
+        "image": IMAGE, "src_sha256": serve["tessera_src_sha256"],
         "graph": {
             "processes": [dict(_dispatch(), emitter_rank=0)],
             "managers": {"ModelCudaGraphManager@a": {
@@ -195,6 +196,7 @@ def _verifier_receipt():
         "tessera": {"src_sha256": serve["tessera_src_sha256"]},
         "equality_set": {"choices_per_pass": total},
         "eager_pool": [{"name": name, "execution": "eager", "passes": passes(name),
+                        "image": IMAGE, "src_sha256": serve["tessera_src_sha256"],
                         **{f: serve[f] for f in gr.SHARED_ARM_SCOPE}} for name in ("e1", "e2")],
         "arms": [arm],
         "attests": [{**serve, "execution_mode": "compiled", "arm": "g"}],

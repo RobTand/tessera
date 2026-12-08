@@ -28,6 +28,7 @@ def _arm(name="rGR", members=48, replays=1, class_replays=1, cc=None):
     }
     return {
         "name": name, "execution": "graph", "compilation_config": cc or dict(RELEASE_CC),
+        "image": IMAGE, "src_sha256": "s" * 64,
         "dispatch_attempt": "a" * 32,
         "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
@@ -410,3 +411,18 @@ def test_a_mixed_scope_receipt_is_not_one_measurement(field):
     # The compilation config is what separates the arms: it differs by design.
     assert _receipt()["eager_pool"][0]["compilation_config"] is None
     assert gr.verify(_receipt(), _serve()) is None
+
+
+@pytest.mark.parametrize("field, value", [("image", IMAGE.replace("5be13705", "e813795a")),
+                                          ("src_sha256", "t" * 64)])
+def test_an_arm_from_another_image_or_tree_is_not_this_receipts_measurement(field, value):
+    receipt = _receipt()
+    receipt["eager_pool"][1][field] = value
+    assert gr.finish(copy.deepcopy(receipt))["verdict"] == "not_equal"
+    assert f"differing ['{field}']" in gr.verify(receipt, _serve())
+    receipt = _receipt()
+    del receipt["arms"][0][field]
+    assert f"missing ['{field}']" in gr.verify(receipt, _serve())
+    receipt = _receipt()
+    receipt["runtime"]["image"] = None
+    assert "malformed receipt header" in gr.verify(receipt, _serve())

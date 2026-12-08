@@ -16,7 +16,8 @@ top-20 logprobs, batch 1 at prompt lengths 1..2000 and batches 2..8 admitted
 paused, 48 choices per pass, two passes per serve.  A graph choice is a
 MEMBER when its token ids and every top-20 list are bit-identical to the same
 choice of some eager run of the same batch. Every arm, eager or graph, carries
-the same :data:`SHARED_ARM_SCOPE`: only the compilation config separates them,
+the same :data:`SHARED_ARM_SCOPE` and the header's image and Tessera source
+digest (:data:`ARM_HEADER_FIELDS`): only the compilation config separates them,
 or the pool judges another serve (tessera#1226). An arm is ``equal`` when every
 choice is a member and every captured FULL graph descriptor has a successful
 host replay in the same rank, process, owner and capture bound, and no owner
@@ -98,6 +99,9 @@ ARM_SCOPE_FIELDS = ("compilation_config", "speculative_tokens", "max_model_len",
 #: compilation config, which is what separates a graph arm from its eager pool (tessera#1226).
 SHARED_ARM_SCOPE = tuple(f for f in ARM_SCOPE_FIELDS if f != "compilation_config")
 assert set(ARM_SCOPE_FIELDS) <= set(SCOPE_FIELDS)
+#: Each arm's own record of a header fact, ``(arm field, header block, header field)``: an arm
+#: measured on another image or Tessera tree is another serve (tessera#1226).
+ARM_HEADER_FIELDS = (("image", "runtime", "image"), ("src_sha256", "tessera", "src_sha256"))
 
 #: The text-config keys that name a model's sparse-attention selection threshold: GLM-5.3's
 #: indexer ``index_topk`` and Qwen4's QSA ``indexer_budget``.
@@ -183,13 +187,17 @@ def population_refusal(receipt: dict) -> str | None:
     if type(total) is not int or total != CHOICES_PER_PASS:
         return "equality_set choices_per_pass contradicts the authoritative protocol"
     first = (eager + graph)[0]
+    header = {f: (receipt.get(block) or {}).get(key) for f, block, key in ARM_HEADER_FIELDS}
+    if not all(isinstance(v, str) and v for v in header.values()):
+        return f"malformed receipt header: it names no image or Tessera source digest ({header})"
     for arm in eager + graph:
-        missing = [f for f in SHARED_ARM_SCOPE if f not in arm]
+        missing = [f for f in (*SHARED_ARM_SCOPE, *header) if f not in arm]
         differ = [f for f in SHARED_ARM_SCOPE if f not in missing
                   and canonical(arm[f]) != canonical(first.get(f))]
+        differ += [f for f in header if f not in missing and arm[f] != header[f]]
         if missing or differ:
-            return (f"arm {arm['name']} is not one measurement with arm {first['name']}: "
-                    f"shared scope missing {missing}, differing {differ}")
+            return (f"arm {arm['name']} is not one measurement with arm {first['name']} and the "
+                    f"header: shared scope missing {missing}, differing {differ}")
     for records, role in ((eager, "eager"), (graph, "graph")):
         for arm in records:
             observed = arm.get("enforce_eager")
@@ -382,7 +390,7 @@ def _verify(receipt: dict, serve: dict) -> str | None:
             f"{differ}")
 
 
-__all__ = ["ARM_SCOPE_FIELDS", "FABRICS", "NO_FABRIC", "SHARED_ARM_SCOPE", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "SPARSE_THRESHOLD_KEYS",
+__all__ = ["ARM_HEADER_FIELDS", "ARM_SCOPE_FIELDS", "FABRICS", "NO_FABRIC", "SHARED_ARM_SCOPE", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "SPARSE_THRESHOLD_KEYS",
            "arm_equal", "equality_refusal",
            "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything",
            "sparse_threshold", "valid_dispatch_attempt", "verify"]
