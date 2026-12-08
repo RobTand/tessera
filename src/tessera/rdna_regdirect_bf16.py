@@ -7,6 +7,7 @@ from operator import index
 from typing import TYPE_CHECKING
 
 from .errors import GrammarError
+from .rdna_index_check import check_rdna_indices
 from .table_plan import physical_table_counts as _physical_table_counts
 from .lazy_neg import resolve_neg_float as _resolve_neg
 from .tensor_storage import views_overlap
@@ -186,10 +187,14 @@ def repack_bf16_stack(experts, *, device=None, tables=None, table_experts=None, 
                                       for u in pair]) for pair in pairs])
     starts = torch.stack([torch.stack([u.initial_state.cpu() if u.initial_state is not None
                                        else torch.zeros(k, dtype=torch.int32) for u in pair]) for pair in pairs])
-    wire = repack_codes(codes, schedules, projection_group="down" if len(pairs[0]) == 1 else "gate_up",
-                        window_bits=window, start_state=starts)
+    # Version-tracked index planes let every later forward reuse the bounds check made here.
+    with torch.inference_mode(False):
+        wire = repack_codes(codes, schedules, projection_group="down" if len(pairs[0]) == 1 else "gate_up",
+                            window_bits=window, start_state=starts).to(device)
     scales = torch.stack([u.scale.to(device) for pair in pairs for u in pair]).view(len(pairs), -1, n)
-    return BF16Stack(wire.to(device), _pack_tables(pairs, scales.device, tables, table_experts, tables_per_expert), scales)
+    stack = BF16Stack(wire, _pack_tables(pairs, scales.device, tables, table_experts, tables_per_expert), scales)
+    _weight_shape(stack)
+    return stack
 
 
 def repack_bf16_unit(unit, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
@@ -233,6 +238,7 @@ def _weight_shape(weight):
     if (scale.shape != (e, p, w.rows) or scale.device != w.words.device
             or scale.dtype != torch.float32 or not scale.is_contiguous()):
         raise GrammarError("scale must be contiguous FP32 [experts, projections, rows] on the BODY device")
+    check_rdna_indices(w, experts=e, tiles=tiles, projections=p, groups=g, words_per_slot_rate=32)
     return e, p, g
 
 

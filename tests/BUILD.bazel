@@ -3423,6 +3423,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna4_qwen4_roofline.py",
         "test_rdna4_shortconv_lmhead.py",
+        "test_rdna_index_bounds.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
@@ -12066,6 +12067,7 @@ ts_py_library(
         "//src/tessera:provenance.py",
         "//src/tessera:rdna_fragment_wire.py",
         "//src/tessera:rdna_fragment_wire_a4.py",
+        "//src/tessera:rdna_index_check.py",
         "//src/tessera:rdna_quant.py",
         "//src/tessera:rdna_regdirect.py",
         "//src/tessera:rdna_regdirect_a4.py",
@@ -12641,6 +12643,7 @@ ts_py_library(
         "test_rate_menu.py",
         "test_rdna4_qwen4_roofline.py",
         "test_rdna4_shortconv_lmhead.py",
+        "test_rdna_index_bounds.py",
         "test_rdna_quant_contract.py",
         "test_rdna_quant_two_term.py",
         "test_rdna_regdirect.py",
@@ -20059,6 +20062,46 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/rdna_a4_dispatch",
         "//src/tessera:serving/rdna_window_dispatch",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdna_index_bounds",
+    path = "tests/test_rdna_index_bounds.py",
+    library = ":test_rdna_index_bounds_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdna_index_bounds.bytes",
+    path = "tests/test_rdna_index_bounds.py",
+    library = ":test_rdna_index_bounds_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdna_index_bounds_lib",
+    srcs = [
+        "test_rdna_index_bounds.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:rdna_fragment_wire",
+        "//src/tessera:rdna_fragment_wire_a4",
+        "//src/tessera:rdna_regdirect",
+        "//src/tessera:rdna_regdirect_a4",
+        "//src/tessera:rdna_regdirect_bf16",
+        ":window_pack_reference",
     ],
 )
 
