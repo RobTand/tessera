@@ -75,43 +75,53 @@ def _window_weight(bundle, dtype):
     return result
 
 
-def _a4_weight(unit, dtype):
-    """Decode the native span-2 tile for a direct consumer at load."""
+def _target_device(layer, fallback):
+    """The device of the prepared roles; the route can move a host wire there."""
+    roles = getattr(layer, "tessera_a4_roles", None)
+    if hasattr(roles, "device"):
+        return roles.device
+    return roles[0].words.device if roles else fallback
+
+
+def _wire_weights(wire, plan, device):
+    """Decode the rank-local roles of a route-validated wire with the core codec, by name."""
+    from ..decode import reconstruct_unit
+    from ..fused_frame import parse_fused
+    from ..unit_codec import parse_unit_artifact
+
+    weights = {}
+    for member in parse_fused(wire.cpu().numpy().tobytes()):
+        parsed, cut = parse_unit_artifact(member.blob), plan.role(member.name)
+        weight = reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
+        if plan.axis is not None:
+            weight = weight.narrow(0 if plan.axis == "row" else 1, cut.lo, cut.hi - cut.lo)
+        weights[member.name] = weight.to(device)
+    return weights
+
+
+def _prepare_direct_weight(layer, prefix, consumer, roles, wire):
     import torch
-    from ..alphabet import E2M1_VALUES
-    from ..kernel_a4 import a4_decode_span2_tile
 
-    even, odd, scales = a4_decode_span2_tile(unit)
-    shifts = torch.arange(4, device=even.device, dtype=torch.int32) * 4
-    even = ((even.t().to(torch.int32)[:, None, :] >> shifts[None, :, None]) & 15).reshape(
-        int(unit.rows), int(unit.cols) // 2)
-    odd = ((odd.t().to(torch.int32)[:, None, :] >> shifts[None, :, None]) & 15).reshape_as(even)
-    table = torch.tensor(E2M1_VALUES, device=even.device, dtype=torch.float32)
-    values = torch.empty(int(unit.rows), int(unit.cols), device=even.device, dtype=torch.float32)
-    values[:, 0::2] = table[even]
-    values[:, 1::2] = table[odd]
-    values = values.reshape(int(unit.rows), -1, int(unit.half))
-    values = values * scales.float()[:, :, None]
-    return (values.reshape(int(unit.rows), int(unit.cols)) * float(unit.global_scale)).to(dtype)
-
-
-def _role_weight(layer, index, dtype):
-    native = getattr(layer, "tessera_native", None)
-    if native is not None:
+    def role_weight(index, dtype):
+        if wire is not None:
+            name = roles[index][0]
+            if name not in wire:
+                raise ValueError(f"{prefix}: the {consumer} direct consumer needs the role {name!r}, "
+                                 f"and the wire holds only {sorted(wire)}")
+            return wire[name].to(dtype)
+        native = getattr(layer, "tessera_native", None)
+        if native is None:
+            raise ValueError(f"{prefix}: the {consumer} direct consumer reads the prepared "
+                             "tessera_native roles, and this layer has none")
         return _window_weight(native.role_bundles[index], dtype)
-    return _a4_weight(layer.tessera_a4_units[index], dtype)
-
-
-def _prepare_direct_weight(layer, consumer, roles):
-    import torch
 
     if consumer == "indexer":
         index = next(i for i, (name, _size) in enumerate(roles) if name == "weights_proj")
         # This buffer and the stock indexer's cache share the same storage.
-        tail = _role_weight(layer, index, torch.float32).t().contiguous()
+        tail = role_weight(index, torch.float32).t().contiguous()
         layer.register_buffer("tessera_indexer_weights", tail, persistent=False)
     else:
-        parts = [_role_weight(layer, index, torch.bfloat16) for index in range(len(roles))]
+        parts = [role_weight(index, torch.bfloat16) for index in range(len(roles))]
         weight = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
         layer.register_buffer("tessera_projection_weight", weight, persistent=False)
 
@@ -174,8 +184,17 @@ def adapt_method(method, scheme, prefix, layer):
     original = method.process_weights_after_loading
 
     def prepare(_method, loaded_layer):
+        # The NVFP4 route keeps no decodable bundle, so the wire it validates and drops is decoded here.
+        nvfp4 = scheme["family"] == metadata.TESSERA_NVFP4
+        wire = getattr(loaded_layer, "wire_bytes", None) if nvfp4 else None
+        if nvfp4 and wire is None:
+            raise ValueError(f"{prefix}: the {consumer} direct consumer needs the loaded NVFP4 "
+                             "wire_bytes, and this layer has none")
         original(loaded_layer)
-        _prepare_direct_weight(loaded_layer, consumer, roles)
+        if wire is not None:
+            wire = _wire_weights(wire.detach(), loaded_layer.tessera_shard_plan,
+                                 _target_device(loaded_layer, wire.device))
+        _prepare_direct_weight(loaded_layer, prefix, consumer, roles, wire)
 
     method.process_weights_after_loading = MethodType(prepare, method)
     return method
