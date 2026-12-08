@@ -147,7 +147,7 @@ def stack(blobs, cut, dev, axis="rows"):
     for e, u in enumerate(units):
         plane[e, :u.scale_plane.numel()] = u.scale_plane.reshape(-1)
     return {
-        "rows": rows, "cols": cols, "tile_words": tws.pop(),
+        "rows": rows, "cols": cols, "tile_words": tws.pop(), "rows_p": int(u0.rep.rows_p),
         "words": words, "codes": torch.stack([u.codes for u in units]).contiguous(),
         "init": torch.stack(inits).contiguous(),
         "has_init": torch.tensor([int(h) for h in has], dtype=torch.int32, device=dev),
@@ -260,7 +260,7 @@ def run_routed(lib, mode, xq, sfa, s0, s1, ratio0, ratio1, R, a_row_mode, mul_we
         s0["words"], s1["words"], s0["codes"], s1["codes"], s0["init"], s1["init"],
         s0["has_init"], s1["has_init"], s0["plane"], s1["plane"], s0["lut"], s1["lut"],
         ratio0, ratio1, s0["runs"], s1["runs"], s0["desc"], s1["desc"],
-        int(s0["rows"]), int(s0["tile_words"]), int(s0["slot_words"]),
+        int(s0["rows"]), int(s0["tile_words"]), int(s0["slot_words"]), int(s0["rows_p"]),
         R["offsets"], R["flat_sorted"], R["rw_sorted"], R["item_off"], counter,
         int(R["top_k"]), int(a_row_mode), bool(mul_weight), float("inf"), out,
         int(torch.cuda.get_device_properties(dev).multi_processor_count))

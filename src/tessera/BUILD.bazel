@@ -1599,6 +1599,7 @@ ts_py_library(
         ":serving/residency",
         ":serving/scheme",
         ":serving/telemetry",
+        ":window_layout",
     ],
 )
 

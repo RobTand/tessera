@@ -192,6 +192,7 @@ def test_routed_native_owner_includes_bundles_tables_and_static_scales():
         suffix = "down" if part == "down" else "gate_up"
         values[f"tile_words_{suffix}"] = tile_words
         values[f"slot_words_{suffix}"] = slot_words
+        values[f"rows_p_{suffix}"] = native.resident_rows(bundle)[0]
     owner = FusedRoutedE2M1MoE(**values, gs13=torch.tensor(2.0), gs2=torch.tensor(2.0))
     assert not hasattr(owner, "counters")
     assert "routed_fused.counters" not in dict(owner.named_tables())

@@ -8602,6 +8602,10 @@ T2 requires finite positive weight globals and refuses static activation scales.
 
 The native dense and routed entries derive the exact word slot from K and the tile word count.
 Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.
+The E2M1 routed launch also takes `rows_p`, the tuples that each expert's words hold. `routed_fused_e2m1.resident_rows` reads it from the word count.
+`rows_p` must be a multiple of 128, hold the rows, and be at most their whole tiles.
+A cut last tile multiplies each column's word offset by its piece count over 8. The history word of a tile's first piece comes from the whole tile before it.
+The dense E2M1 launch reads whole tiles.
 Each kernel specialization requests shared memory on the device that executes it.
 All operands share that device. Vector loads and stores require aligned pointers, including 16-byte alignment for the run tables.
 Writable buffers must have disjoint contents.

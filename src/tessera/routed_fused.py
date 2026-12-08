@@ -66,7 +66,7 @@ from .serving.dispatch_spec import (
     fused_dense_shape_reason, routed_class_launch_pair,
 )
 from .window_layout import (
-    DENSE_RATE_MAX, RATE_MIN, TILE_ROWS, WINDOW_GEMM_RATE_MAX as RATE_MAX,
+    DENSE_RATE_MAX, RATE_MIN, TILE_ROWS, WINDOW_GEMM_RATE_MAX as RATE_MAX, tiled_rows,
     run_pair_values, window_column_runs,
 )
 from .routed_class_dispatch import (
@@ -899,11 +899,12 @@ def has_one_rate_four_run(b, e: int) -> bool:
     return n_hi == 0 and r_lo == 4 and n_lo == int(b.cols)
 
 
-def _run_stack_reason(name: str, b, e: int) -> "str | None":
+def _run_stack_reason(name: str, b, e: int, *, tail: int = TILE_ROWS) -> "str | None":
     """The wire checks every fused window lane makes on one projection's
     stack: words by expert, one run table for the stack that is the kernel's
     run pair, the packer's column order, the tile stride and the start
-    states.  ``None`` when the stack is read as the wire lays it out."""
+    states.  ``None`` when the stack is read as the wire lays it out.
+    ``tail`` is the fewest code rows the lane reads the last tile cut to."""
     try:
         words = words_by_expert(b)
     except GrammarError as exc:
@@ -935,8 +936,8 @@ def _run_stack_reason(name: str, b, e: int) -> "str | None":
     want_tile = pair_tile_words(pair)
     if not bool((b.tile_words == want_tile).all()):
         return f"{name} tile_words is not {want_tile} (from its run table) for every expert"
-    rows_per_tile = TILE_ROWS * (2 if b.family == "e2m1" else 1)
-    required = -(-b.rows // rows_per_tile) * want_tile
+    # E2M1 codes are row pairs.
+    required = tiled_rows(b.rows // (2 if b.family == "e2m1" else 1), tail) * want_tile // TILE_ROWS
     width = words.shape[1]
     if width < required:
         return f"{name} words_all has {width} words per expert, needs at least {required} for {b.rows} rows"

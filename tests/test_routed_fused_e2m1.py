@@ -130,7 +130,7 @@ def extension_boundary(monkeypatch):
     from types import SimpleNamespace
     from torch.utils import cpp_extension
 
-    fields = dict(BM=rf.BM, BM_T2=fe.BM_T2, BN=fe.BN, HALF_ROWS=fe.HALF_ROWS, BK=fe.BK,
+    fields = dict(BM=rf.BM, BM_T2=fe.BM_T2, BN=fe.BN, HALF_ROWS=fe.HALF_ROWS, BK=fe.BK, TAIL_TUPLES=fe.TAIL_TUPLES,
                   RATE_MIN=rf.RATE_MIN, RATE_MAX=rf.RATE_MAX, SLOT_WORDS_MAX=rf.SLOT_WORDS_MAX,
                   WORD_STAGES=fe.WORD_STAGES, DESC_WORDS=fe.DESC_WORDS, WINDOW_BITS=rf.WINDOW_BITS,
                   SMEM_FIXED_GATE_UP=fe.SMEM_FIXED[0], SMEM_FIXED_DOWN=fe.SMEM_FIXED[2], SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT,
@@ -175,7 +175,8 @@ def test_extension_consumer_freezes_distinct_compiled_arm(monkeypatch, extension
     assert len(builds) == len(loads) == 1
 
 
-@pytest.mark.parametrize("field,value", [("A_PREFETCH", 4), ("BK", 32), ("BM_T2", 16), ("FAMILY_FP4", False)])
+@pytest.mark.parametrize("field,value", [("A_PREFETCH", 4), ("BK", 32), ("BM_T2", 16), ("FAMILY_FP4", False),
+                                         ("TAIL_TUPLES", 256)])
 def test_extension_consumer_refuses_incompatible_binary(monkeypatch, extension_boundary, field, value):
     compiled, builds, loads = extension_boundary
     monkeypatch.setenv(fe.PREFETCH_ENV, "0")
@@ -309,7 +310,7 @@ def test_every_routed_launch_receives_the_bm_route_superblock_prefix(monkeypatch
                              init_all=None, has_init=None, scale_plane_all=None, scale_lut_all=None)
     fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
     fields.update(gate=bundle, up=bundle, down=bundle, tile_words_gate_up=1, tile_words_down=1,
-                  slot_words_gate_up=1, slot_words_down=1)
+                  slot_words_gate_up=1, slot_words_down=1, rows_p_gate_up=1, rows_p_down=1)
     moe = fe.FusedRoutedE2M1MoE(**fields)
     ids = torch.tensor([[0, 3], [3, 1], [3, 3]], dtype=torch.int32)
     routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), E, torch.device("cpu"), (fe.BM,))
@@ -341,7 +342,7 @@ def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monk
                              init_all=None, has_init=None, scale_plane_all=None, scale_lut_all=None)
     fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
     fields.update(gate=bundle, up=bundle, down=bundle, tile_words_gate_up=1, tile_words_down=1,
-                  slot_words_gate_up=1, slot_words_down=1,
+                  slot_words_gate_up=1, slot_words_down=1, rows_p_gate_up=1, rows_p_down=1,
                   gs13=torch.tensor(2.0), gs2=torch.tensor(4.0))
     moe = fe.FusedRoutedE2M1MoE(**fields)
     assert not hasattr(moe, "counters")
@@ -355,7 +356,7 @@ def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monk
     for _ in range(2):
         moe._launch(0, out, out, routing, a_row_mode=0, mul_weight=False, limit=float("inf"),
                     out=out)
-    slots = [call[28] for call in seen]
+    slots = [call[29] for call in seen]
     assert len(slots) == 2 and slots[0].data_ptr() != slots[1].data_ptr()
     for slot in slots:
         assert slot.shape == (1,) and slot.dtype == torch.int32
@@ -935,6 +936,8 @@ def _raw_window(library, *, routed, m=4, split=1):
         if fp4:
             args["N"] = n
         args.update(tile_words=tile_words, slot_words=8)
+        if fp4 and routed:
+            args["rows_p"] = -(-n // tile_rows) * tile_rows // 2
         if routed:
             if not fp4:
                 args["piece_major"] = False

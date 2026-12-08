@@ -2461,13 +2461,12 @@ void check_routing(int64_t mode, const torch::Tensor& x, const torch::Tensor& of
     }
 }
 
-void check_words(const torch::Tensor& words, const char* name, int64_t N, int tile_rows, int64_t tile_words) {
+void check_words(const torch::Tensor& words, const char* name, int64_t need) {
     TORCH_CHECK(words.is_cuda() && words.scalar_type() == torch::kInt32 && words.dim() == 2
                 && words.is_contiguous(), name, " must be a contiguous int32 [E, words_stride] CUDA tensor");
     check_alignment(words, 16, name);
     TORCH_CHECK(words.size(1) % 4 == 0, name, ": words_stride must be a multiple of 4 words");
-    TORCH_CHECK(words.size(1) / tile_words >= ceil_blocks(N, tile_rows), name,
-                " words must hold every ", tile_rows, "-row tile of each projection");
+    TORCH_CHECK(words.size(1) >= need, name, " words must hold the ", need, " words of each projection");
 }
 // The slot and shared-memory checks both host entries make.
 void check_slot(int mode, int64_t slot_words, const torch::Tensor& on, int bmt, bool paired = false) {
@@ -2615,6 +2614,11 @@ constexpr int HALF_ROWS = 2 * HALF_T;           // weight rows per half
 constexpr int BN = 2 * HALF_ROWS;               // B rows per item
 constexpr int TILE_TUPLES = TILE_ROWS;          // the wire's tile: 512 tuples, 16 * rate words per column
 constexpr int TILE_WROWS = 2 * TILE_TUPLES;     // 1024 weight rows
+// The routed layout cuts its last tile to whole 128-tuple items (``rows_p``,
+// tessera#2694): one down item of BN rows, and an even piece count, so every
+// column of the cut tile starts 16-byte aligned (``copy_half``).
+constexpr int TAIL_TUPLES = 2 * HALF_T;
+static_assert(TILE_TUPLES % TAIL_TUPLES == 0 && PIECES_PER_TILE == 8, "the cut tile is whole items of a tile");
 constexpr int TABLE_BYTES = TABLE_ENTRIES;      // one code byte per window state
 constexpr int B_ROW = BK / 2;                   // 32 bytes: one row's 64 E2M1 codes
 constexpr int B_STAGE = BN * B_ROW;             // 8192
@@ -2886,6 +2890,9 @@ struct Params {
     long codes_stride0;
     long codes_stride1;
     int gate_up_shared;
+    // ---- appended (tessera#2694): the tuples each expert's words hold, whole
+    // TILE_TUPLES tiles and a last tile of whole TAIL_TUPLES items.
+    int rows_p;
 };
 
 __device__ __forceinline__ int input_row(int pos, int flat, const Params& p) {
@@ -3031,7 +3038,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             // two projections): tile g, 64-tuple index t64 within it.
             const int n0 = (MODE == 2) ? nb * BN : nb * HALF_ROWS;
             const int32_t* tbase_h[2];
-            int g_h[2], t64_h[2];
+            int g_h[2], t64_h[2], pieces_h[2];
             const int32_t* init_h[2];
             int hasinit_h[2];
             RunPair rp_h[2];
@@ -3044,6 +3051,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 const int g = nh0 / TILE_WROWS;
                 g_h[h] = g;
                 t64_h[h] = (nh0 - g * TILE_WROWS) / HALF_ROWS;
+                // Tile g's pieces: PIECES_PER_TILE, or fewer in a cut last tile.
+                pieces_h[h] = min(PIECES_PER_TILE, (p.rows_p - g * TILE_TUPLES) / HALF_T);
                 tbase_h[h] = (second ? p.words1 : p.words0) + (long)e * p.words_stride + (long)g * p.tile_words;
                 init_h[h] = (second ? p.init1 : p.init0) + (long)e * p.K;
                 hasinit_h[h] = (second ? p.has_init1 : p.has_init0)[e];
@@ -3098,6 +3107,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
             const int32_t* tbase_i = ih ? tbase_h[1] : tbase_h[0];
             const int t64_i = ih ? t64_h[1] : t64_h[0];
             const int g_i = ih ? g_h[1] : g_h[0];
+            const int pieces_i = ih ? pieces_h[1] : pieces_h[0];
             const int32_t* init_i = ih ? init_h[1] : init_h[0];
             const int hasinit_i = ih ? hasinit_h[1] : hasinit_h[0];
             // The decode role's half: its table, its LUT (16 bytes, once per
@@ -3138,7 +3148,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 // word stage kc % WSTAGES.
                 auto issue_words = [&](int kc, bool from_ring) {
                     const ColMap4 c = col_map4<RL, TWO>(dsc_of(kc, ih, from_ring), n_lo, w_hi, kc, icol);
-                    const int32_t* col = tbase_i + c.cw0;
+                    // A column holds 2 * rate words per piece of its tile.
+                    const int32_t* col = tbase_i + ((c.cw0 * pieces_i) >> 3);
                     int32_t* slotp = Ws + (kc % WSTAGES) * W_STAGE + (ih * (BK / 16) + (icol >> 4)) * GI
                                      + (icol & 15) * SS;
                     const int wr0 = 2 * c.rate * t64_i;
@@ -3151,7 +3162,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                     if (iq) {
                         const int32_t* hs = nullptr;
                         if (wr0 > 0) hs = col + wr0 - 1;
-                        else if (g_i > 0) hs = col + 16 * c.rate - 1 - p.tile_words;
+                        else if (g_i > 0) hs = tbase_i + c.cw0 + 16 * c.rate - 1 - p.tile_words;
                         else if (hasinit_i) hs = init_i + c.p;
                         if (hs) cp_async4(slotp + SLOT_PAD - 1, hs);
                         else slotp[SLOT_PAD - 1] = 0;
@@ -3608,8 +3619,13 @@ void launch(const Params& p, int grid, cudaStream_t stream) {
 void check_projection(const torch::Tensor& words, const torch::Tensor& codes, const torch::Tensor& init,
                       const torch::Tensor& has_init, const torch::Tensor& plane, const torch::Tensor& lut,
                       const torch::Tensor& ratio, const torch::Tensor& runs, const torch::Tensor& dsc,
-                      int64_t E, int64_t K, int64_t N, int64_t tile_words, const char* name) {
-    check_words(words, name, N, TILE_WROWS, tile_words);
+                      int64_t E, int64_t K, int64_t N, int64_t tile_words, int64_t rows_p, const char* name) {
+    // rows_p tuples: whole tiles, then whole items up to N's last tuple and at most its whole tile.
+    TORCH_CHECK(rows_p > 0 && rows_p % TAIL_TUPLES == 0 && 2 * rows_p >= N
+                && rows_p <= ceil_blocks(N / 2, TILE_TUPLES) * TILE_TUPLES, name, ": rows_p ", rows_p,
+                " must be a multiple of ", TAIL_TUPLES, " tuples holding the ", N / 2, " of the rows, within their last ",
+                TILE_TUPLES, "-tuple tile");
+    check_words(words, name, rows_p / TAIL_TUPLES * (tile_words / (TILE_TUPLES / TAIL_TUPLES)));
     TORCH_CHECK(words.size(0) == E, name, ": words must be [E, W]");
     TORCH_CHECK(codes.is_cuda() && codes.dim() == 2 && (codes.size(0) == 1 || codes.size(0) == E)
                 && codes.size(1) == TABLE_BYTES && codes.scalar_type() == torch::kUInt8 && codes.is_contiguous()
@@ -3957,7 +3973,7 @@ void routed_fused_forward(
     const int64_t N = wscale0.size(1);
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX, "wscale0 must be [E, N] with positive int32 N");
     check_wire(K, tile_words, slot_words, ROUTED_RATE_MAX);
-    check_words(words0, "words0", N, TILE_ROWS, tile_words);
+    check_words(words0, "words0", ceil_blocks(N, TILE_ROWS) * tile_words);
     TORCH_CHECK(words0.size(0) == E, "words0 must be int32 [E, W]");
     check_table(table0, E, "table0");
     TORCH_CHECK(init0.dim() == 2 && init0.size(0) == E && init0.size(1) == K
@@ -3966,7 +3982,7 @@ void routed_fused_forward(
                 "has_init0 must be contiguous int32 [E]");
     TORCH_CHECK(wscale0.scalar_type() == torch::kFloat32 && wscale0.is_contiguous(), "wscale0 must be fp32 [E, N]");
     if (two) {
-        check_words(words1, "words1", N, TILE_ROWS, tile_words);
+        check_words(words1, "words1", ceil_blocks(N, TILE_ROWS) * tile_words);
         TORCH_CHECK(words1.sizes() == words0.sizes(),
                     "words1 must match words0");
         check_table(table1, E, "table1");
@@ -4135,7 +4151,7 @@ void dense_launch(
         TORCH_CHECK(N % DENSE_ROW_QUANTUM == 0 && N > 0, "the role's rows must be a multiple of ",
                     DENSE_ROW_QUANTUM);
         const torch::Tensor& w = words[r];
-        check_words(w, "words", N, TILE_ROWS, tile_words);
+        check_words(w, "words", ceil_blocks(N, TILE_ROWS) * tile_words);
         TORCH_CHECK(w.size(0) == 1, "words must be int32 [1, W]");
         TORCH_CHECK(N <= CLAIM_MAX - n_total, "dense output columns must fit int32");
         const int nb = (int)ceil_blocks(N, BN);
@@ -4337,7 +4353,7 @@ void routed_fused_forward_fp4(
     torch::Tensor ratio0, torch::Tensor ratio1,
     torch::Tensor runs0, torch::Tensor runs1,
     torch::Tensor desc0, torch::Tensor desc1,
-    int64_t N, int64_t tile_words, int64_t slot_words,
+    int64_t N, int64_t tile_words, int64_t slot_words, int64_t rows_p,
     torch::Tensor offsets, torch::Tensor flat_sorted, torch::Tensor rw_sorted,
     torch::Tensor item_off, torch::Tensor counter,
     int64_t top_k, int64_t a_row_mode, bool mul_weight, double limit,
@@ -4353,9 +4369,11 @@ void routed_fused_forward_fp4(
     check_wire(K, tile_words, slot_words, RATE_MAX);
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX && N % (two ? fp4::HALF_ROWS : fp4::BN) == 0, "the ", (two ? "intermediate" : "down"),
                 " rows must be a positive multiple of ", (two ? fp4::HALF_ROWS : fp4::BN));
-    fp4::check_projection(words0, codes0, init0, has_init0, plane0, lut0, ratio0, runs0, desc0, E, K, N, tile_words, "projection 0");
+    fp4::check_projection(words0, codes0, init0, has_init0, plane0, lut0, ratio0, runs0, desc0, E, K, N, tile_words,
+                          rows_p, "projection 0");
     if (two) {
-        fp4::check_projection(words1, codes1, init1, has_init1, plane1, lut1, ratio1, runs1, desc1, E, K, N, tile_words, "projection 1");
+        fp4::check_projection(words1, codes1, init1, has_init1, plane1, lut1, ratio1, runs1, desc1, E, K, N, tile_words,
+                              rows_p, "projection 1");
         TORCH_CHECK(words1.sizes() == words0.sizes() && plane1.sizes() == plane0.sizes(),
                     "gate and up must carry one word and plane layout");
         TORCH_CHECK(codes1.data_ptr() != codes0.data_ptr() || codes1.sizes() == codes0.sizes(),
@@ -4422,6 +4440,7 @@ void routed_fused_forward_fp4(
     p.out_stride = out.size(-1);
     p.inter = (int)N;
     p.rows_x = (int)hi.size(0);
+    p.rows_p = (int)rows_p;
     if (p.executed && mode == 2) p.executed += 2;
     p.k_split = 1;
     p.partial = nullptr;
@@ -4456,7 +4475,10 @@ void dense_forward_fp4(
     // multiple of 32 keeps the plane's 16-byte parts whole.
     check_wire(K, tile_words, slot_words, RATE_MAX);
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX && N % 32 == 0, "the role's rows must be a positive multiple of 32");
-    fp4::check_projection(words, codes, init, has_init, plane, lut, ratio, runs, dsc, 1, K, N, tile_words, "the role");
+    // A dense role keeps whole tiles (``prepare_window_lut_compact``'s default).
+    const int64_t rows_p = ceil_blocks(N / 2, fp4::TILE_TUPLES) * fp4::TILE_TUPLES;
+    fp4::check_projection(words, codes, init, has_init, plane, lut, ratio, runs, dsc, 1, K, N, tile_words, rows_p,
+                          "the role");
     auto executed = terms.counters(M, 1);
     check_buffers(x.device(), {{"out", out}, {"counter", counter}, {"partial", partial}, {"counters", executed}},
                   {{"x", x}, {"globals", terms.globals}, {"sfa", sfa}, {"words", words}, {"codes", codes}, {"init", init}, {"has_init", has_init},
@@ -4505,6 +4527,7 @@ void dense_forward_fp4(
     p.out_stride = out.stride(0);
     p.inter = (int)N;
     p.rows_x = (int)M;
+    p.rows_p = (int)rows_p;
     p.k_split = (int)k_split;
     p.partial = k_split > 1 ? partial.data_ptr<float>() : nullptr;
 
@@ -4715,6 +4738,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("BM") = BM;
     m.attr("BN") = fp4::BN;
     m.attr("HALF_ROWS") = fp4::HALF_ROWS;
+    m.attr("TAIL_TUPLES") = fp4::TAIL_TUPLES;
     m.attr("BK") = fp4::BK;
     m.attr("A_PREFETCH") = fp4::A_PREFETCH;
     m.attr("RATE_MIN") = RATE_MIN;
