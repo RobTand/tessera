@@ -274,11 +274,45 @@ def test_toy_fixture_ops_dispatch_per_token_across_partitions(tokens):
                 name, tokens, index, "per_token", (actual - from_tokens).abs().max(),
             )
 
+        assert one_ops, (name, tokens)
         expected_ops = {op: count * tokens for op, count in one_ops.items()}
         batch_shaped = sorted(set(full_ops) - set(one_ops))
         assert dict(full_ops) == expected_ops, (
             f"{name} (tokens={tokens}) dispatched batch-shaped ATen ops: {batch_shaped}"
         )
+
+
+@pytest.mark.parametrize("op", ["self_attn", "hc_post"])
+def test_toy_fixture_rejects_mismatched_token_counts(op):
+    """Toy fixture ops must fail closed rather than silently truncate mismatched batches."""
+    ranks = TwoRanks()
+    ranks.local.rank = 0
+    layer = _stack(ranks)[0]
+    layer.self_attn.o_proj.reduce_results = False
+
+    gen = torch.Generator().manual_seed(7)
+    hidden = torch.randn(8, H, generator=gen, dtype=torch.float64)
+    if op == "self_attn":
+        with pytest.raises(ValueError):
+            layer.self_attn(hidden, torch.arange(7))
+        with pytest.raises(ValueError):
+            layer.self_attn(hidden[:7], torch.arange(8))
+        return
+
+    residual = _hc_expand(hidden, N)
+    post, comb, normed = layer.hc_pre(
+        residual, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base,
+        norm_weight=layer.input_layernorm.weight.data,
+        norm_eps=layer.input_layernorm.variance_epsilon,
+    )
+    for args in (
+        (normed[:7], residual, post, comb),
+        (normed, residual[:7], post, comb),
+        (normed, residual, post[:7], comb),
+        (normed, residual, post, comb[:7]),
+    ):
+        with pytest.raises(ValueError):
+            layer.hc_post(*args)
 
 
 class _Capturing:
