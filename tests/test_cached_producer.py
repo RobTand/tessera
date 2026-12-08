@@ -1170,6 +1170,19 @@ def test_committed_parallel_intake_is_byte_identical_to_digested_serial(
     assert serial["receipt"]["cached_units"]["intake"]["threads"] == 1
 
 
+def test_the_intake_workers_take_each_table_digest(tmp_path, calibrated_wires, monkeypatch):
+    """The shard loop parses no accepted expert wire; only the primed unit runs on the caller's thread."""
+    import threading
+
+    exporter = _exporter()
+    parse, on_main = exporter.parse_unit_metadata, []
+    monkeypatch.setattr(exporter, "parse_unit_metadata", lambda *args, **kwargs: (
+        on_main.append(threading.current_thread() is threading.main_thread()), parse(*args, **kwargs))[1])
+    case = _identity_run(tmp_path, calibrated_wires, monkeypatch, "workers", ["--cached-intake-threads", "4"])
+    assert len(on_main) == case["receipt"]["cached_units"]["intake"]["units"] > 1
+    assert on_main.count(True) == 1
+
+
 def test_committed_identity_equals_full_derivation_for_every_unit(tmp_path, calibrated_wires):
     """The deriver's committed form is the producer's own digested form, field for field."""
     from tessera.cached_unit import CachedUnitIdentity

@@ -4031,8 +4031,10 @@ def _main(resources):
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
                                     unit_q256, accepted.wire_bytes)
             payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
+            # The layout's table digest, taken here so the shard loop parses no wire twice.
             return (exported, blob, cache_record, payload,
-                    float(accepted.manifest.scale_plane.global_scale), accepted.manifest)
+                    float(accepted.manifest.scale_plane.global_scale), accepted.manifest,
+                    served_table_sha256(parse_unit_metadata(accepted.blob)))
 
         def intake_estimate(unit):
             record = cached_units.units[ActivationSource.unit_name(unit["tensor"])]
@@ -4123,10 +4125,10 @@ def _main(resources):
                         unit_grid, unit_q256 = stack_spec["grid"], expert_unit_q256(stack_spec, unit)
                         unit_recipe = served_recipe(unit_grid, unit_q256,
                                                       STRUCTURE_ROUTED_MOE)
-                        source_weight = None
+                        source_weight = table_sha256 = None
                         if intake is not None:
                             (exported, blob, cache_record, payload, own_global,
-                             unit_manifest) = intake.take(shard, name, unit)
+                             unit_manifest, table_sha256) = intake.take(shard, name, unit)
                         elif joined is not None:
                             (exported, blob, payload, own_global,
                              unit_manifest) = joined.take(name, unit, tensor)
@@ -4178,7 +4180,7 @@ def _main(resources):
                             "cols": int(unit_manifest.geometry.columns),
                             "rates": tuple(int(r) for r in unit_manifest.rates),
                             "window_bits": int(unit_manifest.window_bits),
-                            "table_sha256": served_table_sha256(parse_unit_metadata(exported.blob))}
+                            "table_sha256": table_sha256 or served_table_sha256(parse_unit_metadata(exported.blob))}
                         if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
                                 raise SystemExit(
