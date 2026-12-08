@@ -68,6 +68,7 @@ from .routed_fused import (
     _run_stack_reason,
     _sm_count,
     build_library,
+    dense_k_split_bandwidth,
     pair_tile_words,
     perm_reason,
     run_pair,
@@ -93,6 +94,7 @@ __all__ = [
     "quantize_t2",
     "prepare_dense_role_t2",
     "dense_role_reason",
+    "dense_k_split",
     "dense_split_max",
     "fused_routed_e2m1_supported",
     "prepare_dense_role",
@@ -150,6 +152,22 @@ def dense_split_max(cols: int) -> int:
     ``floor(nk / S) >= 2``.  The library refuses a larger split by name.
     """
     return int(cols) // BK // 2
+
+
+def dense_k_split(m: int, role) -> int:
+    """The K split the dense launch of ``role`` runs at ``m`` rows.
+
+    The launch sums a split with the reduce kernel, so this is
+    :func:`tessera.routed_fused.dense_k_split_bandwidth` on this launch's
+    geometry: ``BN``-row blocks, :func:`dense_split_max`, and ``tile_words``
+    per tile of ``TILE_ROWS`` tuples, which is ``2 * TILE_ROWS`` weight rows.
+    At decode a role of a few blocks unsplit runs on a few SMs (tessera#2749).
+    """
+    device = role.words.device
+    sms = _sm_count(device.index if device.index is not None else torch.cuda.current_device())
+    return dense_k_split_bandwidth(m, role.rows, role.cols, sms, tile_words=role.tile_words,
+                                   two_term=isinstance(role, DenseE2M1RoleT2), block_rows=BN,
+                                   split_max=dense_split_max(role.cols), tile_rows=2 * TILE_ROWS)
 
 
 PREFETCH_ENV = "TESSERA_ROUTED_FUSED_FP4_A_PREFETCH"

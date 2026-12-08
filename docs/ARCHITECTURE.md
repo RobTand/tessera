@@ -3255,6 +3255,15 @@ most 128 rows at small M, is tracked in tessera#805.
 split still binds. No route, rung, cell, served byte or contract field
 changes.
 
+The E2M1 dense launch (`nvfp4_route._project`, T1 and T2) asks
+`routed_fused_e2m1.dense_k_split`. That is `dense_k_split_bandwidth` on the
+E2M1 launch's own geometry: 256-row blocks, its `dense_split_max` (`K / 128`),
+and tiles of 512 tuples (1024 weight rows). The reduce kernel sums the split.
+Until tessera#2749 every role launched unsplit. At decode a role of B blocks
+then ran on B of GB10's 48 SMs, and the NVFP4-T2 dense modules of a Qwen4
+token took 19.0 ms against 8.19 ms for FP8-T2 (isolated graphs, M = 1). A
+split changes the fp32 summation order, so it changes the output bits.
+
 Re-stamped 2026-10-10 for issues #1020 and #1182 and the bench geometry preflight.
 `bench_dense_module.require_module_geometry` refuses a module outside its pinned
 contract before timing. The KDA floor (128 rows per replicated role) and the
