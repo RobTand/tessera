@@ -13254,12 +13254,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[0]",
-        "--deselect=tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[1]",
-        "--deselect=tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-0]",
-        "--deselect=tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-1]",
-        "--deselect=tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-0]",
-        "--deselect=tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-1]",
     ],
     timeout = "moderate",
 )

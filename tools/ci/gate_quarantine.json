@@ -1,21 +1,7 @@
 {
   "lanes": {
     "bytes": [],
-    "torch": [
-      "tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[0]",
-      "tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[1]",
-      "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-0]",
-      "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-1]",
-      "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-0]",
-      "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-1]"
-    ]
+    "torch": []
   },
-  "issues": {
-    "tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[0]": 1568,
-    "tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[1]": 1568,
-    "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-0]": 1568,
-    "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-1]": 1568,
-    "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-0]": 1568,
-    "tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-1]": 1568
-  }
+  "issues": {}
 }
