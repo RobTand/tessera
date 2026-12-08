@@ -81,8 +81,11 @@ rank-local gathers and joins the vocabulary logits.
 The endpoint records unique storage bytes across parameters, buffers and
 prepared planes. The tied record identifies both owners and counts retained
 BF16 table bytes. The served-KL audit (`tools/tessera_served_kl.py`) requires both
-operations on the same allocations. It knows only the RDNA route pairs, so it cannot
-audit a CUDA tied vocabulary yet. These observations do not qualify a runtime contract cell.
+operations on the same allocations. It reads the pair each operation must stamp from
+`tied_vocab.tied_launch_pairs`: on RDNA the register-direct pairs, on CUDA the pairs of the
+`native_library` that the checkpoint's `config.json` scheme prices. The manifest does not
+record that library. CPU tests prove the CUDA arm. No GB10 serve receipt exists yet; that
+measurement waits for a Spark slot under #2434. These observations do not qualify a runtime contract cell.
 
 Run `python -m tessera.vocab_swap SOURCE BF16_SAFETENSORS NEW_DIRECTORY --entry JSON`
 to change the vocabulary of a monolithic serving checkpoint. A source-precision
@@ -11551,7 +11554,7 @@ fail-closed behaviours, both deliberate, and neither one a silent pass.
 
 ### 4.5a A served KL names which FORWARD it scored
 
-`tools/tessera_served_kl.py` scores eager RDNA batch forwards against FP64
+`tools/tessera_served_kl.py` scores eager RDNA or CUDA batch forwards against FP64
 log-probabilities from a BF16 teacher. Row j predicts prompt token j+1.
 The teacher manifest or its digest-bound capture receipt supplies the gate and model hashes.
 The scorer projects all scored rows together. Each target's FP32 logprob
@@ -11560,7 +11563,12 @@ alone and requires agreement with the greedy sampler.
 A `tessera.served-kl/1` receipt records both checks,
 the dispatch counts per window and priced module, the resident byte audit, the student weight shard hashes,
 and the number of scored windows.
-Each scored window must cover every priced module. Every dispatch must report a served RDNA route on the requested platform.
+Each scored window must cover every priced module. `--platform` is `gfx1151`, `gfx1201` or a CUDA
+token such as `sm_121`, and it must equal the token probed from the device: `gcnArchName` on HIP,
+the compute capability on CUDA. Every dispatch must report a served route on that platform. A dense
+or routed pair must be a launch that `dispatch_spec.ROUTE_LAUNCHES` serves for the module's structure
+on that platform. RDNA admits only the register-direct pairs, and CUDA admits none of them.
+`torch_window` and `torch_materialize_stock` are not launches in that table, so they are refused.
 The scorer hashes the student config, serving manifest, optional weight index, and shards before and after vLLM loads the model.
 
 `kl_tool.py dump` has two regimes and they are two metrics. `--regime

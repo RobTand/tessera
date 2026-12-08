@@ -12,8 +12,15 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from tessera.rdna_regdirect_launch import RDNA_DENSE_BF16_PAIR, RDNA_ROUTED_BF16_PAIR
-from tessera.serving.telemetry import emit_route
+from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2, NVFP4_ACTIVATION_CONTRACT
+from tessera.rdna_regdirect_launch import (RDNA_DENSE_BF16_PAIR, RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_PLATFORMS,
+                                           RDNA_ROUTED_BF16_PAIR, gather_pair)
+from tessera.serving.dispatch_spec import MOE_GEMM_SYMBOL, routed_class_launch_pair
+from tessera.serving.rdna_target import rdna_launch_pair
+from tessera.serving.scheme import FUSED_WINDOW_DENSE_SYMBOL
+from tessera.serving.storage import storage_identity
+from tessera.serving.telemetry import (DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16, DECODER_TORCH_STOCK,
+                                       DECODER_TORCH_WINDOW, emit_route)
 from tools.served_kl import full_vocab_kl_rows, summarize
 from tools.tessera_served_kl import main
 
@@ -38,9 +45,9 @@ def test_analytic_kl():
 class Engine(torch.nn.Module):
     """Exercise the model hook and return independent vLLM-shaped observations."""
 
-    def __init__(self, fault):
+    def __init__(self, fault, platform="gfx1201", pairs=(RDNA_DENSE_BF16_PAIR, RDNA_ROUTED_BF16_PAIR)):
         super().__init__()
-        self.fault = fault
+        self.fault, self.platform, self.pairs = fault, platform, pairs
         self.projection_rows = []
         for name in ("linear", "experts"):
             layer = torch.nn.Module()
@@ -50,21 +57,20 @@ class Engine(torch.nn.Module):
 
     def generate(self, prompts, params, use_tqdm):
         assert params.prompt_logprobs == 1
-        for layer, kind, pair in ((self.linear, "dense", RDNA_DENSE_BF16_PAIR),
-                                  (self.experts, "moe", RDNA_ROUTED_BF16_PAIR)):
+        for layer, kind, pair in ((self.linear, "dense", self.pairs[0]), (self.experts, "moe", self.pairs[1])):
             if self.fault == "missing route" and kind == "moe":
                 continue
             if self.fault == "dense only":
-                kind, pair = "dense", RDNA_DENSE_BF16_PAIR
+                kind, pair = "dense", self.pairs[0]
             if self.fault == "non-RDNA pair" and kind == "dense":
                 pair = ("other", "torch_window")
             if kind == "dense":
                 emit_route(layer, kind=kind, policy="resident", tile_m=None if self.fault == "invalid event" else 0,
                            symbol="other" if self.fault == "overwritten pair" else pair[0], decoder=pair[1],
-                           platform="gfx1151" if self.fault == "overwritten platform" else "gfx1201",
+                           platform="gfx1151" if self.fault == "overwritten platform" else self.platform,
                            state="fallback" if self.fault == "overwritten fallback" else "served")
             emit_route(layer, kind=kind, policy="resident", symbol=pair[0], decoder=pair[1],
-                       platform="gfx1201", state="fallback" if self.fault == "fallback" else "served")
+                       platform=self.platform, state="fallback" if self.fault == "fallback" else "served")
         tokens = prompts[0]["prompt_token_ids"]
         if self.fault == "extra fallback":
             emit_route(self, kind="dense", policy="resident", symbol="other", state="fallback")
@@ -93,7 +99,8 @@ class Engine(torch.nn.Module):
     def compute_logits(self, hidden):
         self.projection_rows.append(hidden.shape[0])
         if self.fault == "projection fallback":
-            emit_route(self.linear, kind="dense", policy="resident", symbol="other", platform="gfx1201", state="fallback")
+            emit_route(self.linear, kind="dense", policy="resident", symbol="other", platform=self.platform,
+                       state="fallback")
         table = torch.tensor([[.5, .5], [.25, .75], [.75, .25]], dtype=torch.float64).log()
         if self.fault in ("student NaN", "student Inf"):
             table[0, 1] = float(self.fault.split()[1])
@@ -102,7 +109,9 @@ class Engine(torch.nn.Module):
         return table[hidden[:, 0]]
 
 
-def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
+def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None, platform="gfx1201", pairs=None,
+               probed=None):
+    """Score one synthetic window; ``probed`` is the device platform when it differs from ``--platform``."""
     gate = tmp_path / "gate.safetensors"
     ids = torch.tensor([[0, 1, 0], [0, 1, 0]])
     save_file({"input_ids": ids[:, :2].contiguous() if fault == "gate shape" else ids}, str(gate))
@@ -187,11 +196,11 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
     (checkpoint / "tessera_serving_manifest.json").write_text(json.dumps({
         "modules": entries, "totals": {"resident_mode_bytes": 9 if fault == "total" else 8}}))
     args = SimpleNamespace(checkpoint=checkpoint, gate_ids=gate, teacher_manifest=manifest, max_windows=limit,
-                           out=tmp_path / "out.json", mode="graph" if fault == "mode" else "eager", platform="gfx1201",
+                           out=tmp_path / "out.json", mode="graph" if fault == "mode" else "eager", platform=platform,
                            gate_ids_sha256="0" * 64 if fault == "gate SHA" else digest(gate),
                            tessera_commit="2" * 40, max_model_len=3, gpu_memory_utilization=.7)
     if engine is None:
-        engine = Engine(fault)
+        engine = Engine(fault, platform, *([pairs] if pairs else []))
 
     def load_engine(model, **kwargs):
         assert model == str(checkpoint.resolve(strict=True))
@@ -232,7 +241,18 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None):
         patch.setattr("argparse.ArgumentParser.parse_args", lambda self: args)
         patch.setattr("tessera.serving.register", lambda: None)
         patch.setattr("tools.tessera_served_kl.declared_reference", lambda _: {"image": "fixture", "record": {}})
-        device = SimpleNamespace(name="synthetic", gcnArchName="gfx1151" if fault == "platform" else args.platform)
+        probed = "gfx1151" if fault == "platform" else probed or platform
+        if probed.startswith("gfx"):
+            device, versions = SimpleNamespace(name="synthetic", gcnArchName=probed), {"hip": "6.4.0", "cuda": None}
+        else:
+            # A CUDA torch answers gcnArchName with the device name; only the capability is a platform.
+            capability = int(probed[3:-1]), int(probed[-1])
+            device = SimpleNamespace(name="NVIDIA GB10", gcnArchName="NVIDIA GB10", major=capability[0],
+                                     minor=capability[1])
+            versions = {"hip": None, "cuda": "13.0"}
+            patch.setattr(torch.cuda, "get_device_capability", lambda _: capability)
+        for key, value in versions.items():
+            patch.setattr(torch.version, key, value)
         patch.setattr(torch.cuda, "get_device_properties", lambda _: device)
         patch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         patch.setenv("TESSERA_SERVE_MODE", "resident")
@@ -467,6 +487,7 @@ def test_symlink_checkpoint_pins_resolved_target(tmp_path):
         patch.setattr("tessera.serving.register", lambda: None)
         patch.setattr("tools.tessera_served_kl.declared_reference", lambda _: {"image": "fixture", "record": {}})
         patch.setattr(torch.cuda, "get_device_properties", lambda _: SimpleNamespace(name="synthetic", gcnArchName="gfx1201"))
+        patch.setattr(torch.version, "hip", "6.4.0")
         patch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
         patch.setenv("TESSERA_SERVE_MODE", "resident")
         main()
@@ -484,3 +505,160 @@ def test_refuses_symlink_checkpoint_file(tmp_path):
     with pytest.raises(ValueError, match=r"^checkpoint file must not be a symlink: model\.safetensors$"):
         run_window(tmp_path, "symlink shard")
     assert not (tmp_path / "out.json").exists()
+
+
+#: What a CUDA dense Linear and a CUDA routed expert stack stamp, read off their owners.
+CUDA_PAIRS = ((FUSED_WINDOW_DENSE_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_BF16), routed_class_launch_pair("value"))
+
+
+def test_cuda_receipt(tmp_path):
+    receipt = run_window(tmp_path, platform="sm_121", pairs=CUDA_PAIRS)
+    assert receipt["status"] == "pass"
+    runtime = receipt["runtime"]
+    assert runtime["platform"] == "sm_121" and runtime["device"] == "NVIDIA GB10"
+    assert runtime["versions"]["cuda"] == "13.0" and runtime["versions"]["hip"] is None
+    routes = receipt["routes"]
+    assert [*routes["dense"]["symbols"], *routes["dense"]["decoders"]] == list(CUDA_PAIRS[0])
+    assert [*routes["routed_moe"]["symbols"], *routes["routed_moe"]["decoders"]] == list(CUDA_PAIRS[1])
+    assert routes["dense"]["platforms"] == routes["routed_moe"]["platforms"] == ["sm_121"]
+
+
+def test_rdna_receipt_records_hip(tmp_path):
+    versions = run_window(tmp_path)["runtime"]["versions"]
+    assert versions["hip"] == "6.4.0" and versions["cuda"] is None
+
+
+@pytest.mark.parametrize(("platform", "probed", "pairs", "message"), [
+    ("sm_121", None, (RDNA_DENSE_BF16_PAIR, CUDA_PAIRS[1]), f"non-sm_121 route for linear: {RDNA_DENSE_BF16_PAIR}"),
+    ("sm_121", None, (CUDA_PAIRS[0], RDNA_ROUTED_BF16_PAIR), f"non-sm_121 route for experts: {RDNA_ROUTED_BF16_PAIR}"),
+    ("sm_121", None, ((FUSED_WINDOW_DENSE_SYMBOL, DECODER_TORCH_WINDOW), CUDA_PAIRS[1]),
+     f"non-sm_121 route for linear: {(FUSED_WINDOW_DENSE_SYMBOL, DECODER_TORCH_WINDOW)}"),
+    ("sm_121", None, (CUDA_PAIRS[0], (MOE_GEMM_SYMBOL, DECODER_TORCH_STOCK)),
+     f"non-sm_121 route for experts: {(MOE_GEMM_SYMBOL, DECODER_TORCH_STOCK)}"),
+    # A routed launch stamped by a dense module is not that module's route.
+    ("sm_121", None, (CUDA_PAIRS[1], CUDA_PAIRS[1]), f"non-sm_121 route for linear: {CUDA_PAIRS[1]}"),
+    ("gfx1201", None, CUDA_PAIRS, f"non-RDNA route for linear: {CUDA_PAIRS[0]}"),
+    ("sm_121", "sm_120", CUDA_PAIRS, "device platform sm_120, expected sm_121"),
+    ("sm_121", "gfx1201", CUDA_PAIRS, "device platform gfx1201, expected sm_121"),
+    ("gfx1201", "sm_121", None, "device platform sm_121, expected gfx1201"),
+])
+def test_refuses_platform_route(tmp_path, platform, probed, pairs, message):
+    with pytest.raises(ValueError, match="^" + re.escape(message) + "$"):
+        run_window(tmp_path, platform=platform, probed=probed, pairs=pairs)
+    assert not (tmp_path / "out.json").exists()
+
+
+@pytest.mark.parametrize(("platform", "message"), [
+    *((token, "--platform must be a platform token") for token in ("", "sm_abc", "sm121", "cuda", "gfx")),
+    ("gfx1100", f"--platform gfx1100: RDNA serving needs one of {sorted(RDNA_REGDIRECT_PLATFORMS)}"),
+])
+def test_refuses_platform_token(tmp_path, platform, message):
+    with pytest.raises(ValueError, match="^" + re.escape(message)):
+        run_window(tmp_path, platform=platform, probed="sm_121", pairs=CUDA_PAIRS)
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_rdna_route_set_is_the_register_direct_set():
+    """The RDNA arm still admits exactly the register-direct launches, each on its own structure."""
+    from tools.tessera_served_kl import audit_routes
+
+    for platform in sorted(RDNA_REGDIRECT_PLATFORMS):
+        for pair in RDNA_REGDIRECT_PAIRS:
+            layer = torch.nn.Module()
+            structure, kind, other = (("routed_moe", "moe", "dense") if "_routed_" in pair[0]
+                                      else ("dense", "dense", "routed_moe"))
+            event = dict(kind=kind, symbol=pair[0], decoder=pair[1], platform=platform, state="served")
+            group = dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
+            audit_routes([(layer, event)], {layer: ("m", {"structure": structure})}, platform,
+                         {structure: group, other: dict(group, module_dispatches={"n": 1})})
+            assert group["module_dispatches"] == {"m": 1}
+
+
+#: Each CUDA tied vocabulary the exporter prices: (grid, activation contract, native_library).
+TIED_CUDA = [("BF16", BF16_ACTIVATION_CONTRACT, "value"),
+             ("E4M3", FP8_T1_UNFLOORED, "e4m3"), ("E4M3", FP8_T1_UNFLOORED, "e4m3mma"),
+             ("E4M3", FP8_T2, "e4m3"), ("E4M3", FP8_T2, "e4m3mma"),
+             ("E2M1x2", NVFP4_ACTIVATION_CONTRACT, "e2m1")]
+TIED_OWNER = "model.embed_tokens"
+
+
+def tied_owner_pairs(contract, library):
+    """The (gather, projection) pairs the CUDA tied owner on ``library`` stamps."""
+    from tessera.serving.tied_vocab import E2M1Vocabulary, FusedVocabulary
+
+    owner = (E2M1Vocabulary(None, None) if library == "e2m1"
+             else FusedVocabulary(SimpleNamespace(library=library), two_term=contract == FP8_T2))
+    return owner.gather_pair, owner.launch_pair
+
+
+def rdna_tied_pairs(grid, contract):
+    family = {"BF16": "value", "E4M3": "e4m3", "E2M1x2": "e2m1"}[grid]
+    return gather_pair(grid), rdna_launch_pair(family, structure="dense", two_term=contract == FP8_T2)
+
+
+def audit_tied(spec, requested, pairs, *, owner_id=None, storage_id=None, **change):
+    """Audit one gather and one projection event (a ``None`` pair omits it) of a tied owner on ``requested``."""
+    from tools.tessera_served_kl import audit_routes
+
+    layer = torch.nn.Module()
+    plane = torch.zeros(4, dtype=torch.int32)
+    layer.quant_method = SimpleNamespace(resident_tensors=lambda module: [("plane", plane)])
+    route = dict(platform=requested, state="served", contract=spec["activation_contract"],
+                 owner_id=id(layer) if owner_id is None else owner_id,
+                 storage_id=storage_identity([("plane", plane)]) if storage_id is None else storage_id)
+    events = [(layer, dict(route, kind=kind, symbol=pair[0], decoder=pair[1], **change))
+              for kind, pair in zip(("tied_vocab_gather", "tied_vocab_projection"), pairs) if pair]
+    group = dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
+    audit_routes(events, {layer: (TIED_OWNER, spec)}, requested, {"tied_vocab": group})
+    return group
+
+
+def tied_spec(grid, contract, library=None):
+    spec = {"structure": "tied_vocab", "grid": grid, "activation_contract": contract}
+    return spec if library is None else dict(spec, native_library=library)
+
+
+@pytest.mark.parametrize(("grid", "contract", "library"), TIED_CUDA)
+def test_audits_cuda_tied_vocab(grid, contract, library):
+    pairs = tied_owner_pairs(contract, library)
+    group = audit_tied(tied_spec(grid, contract, library), "sm_121", pairs)
+    assert group["module_dispatches"] == {TIED_OWNER: 2}
+    assert group["symbols"] == {p[0] for p in pairs} and group["decoders"] == {p[1] for p in pairs}
+    assert group["platforms"] == {"sm_121"}
+
+
+@pytest.mark.parametrize(("grid", "contract"), sorted({(grid, contract) for grid, contract, _ in TIED_CUDA}))
+def test_audits_rdna_tied_vocab(grid, contract):
+    group = audit_tied(tied_spec(grid, contract), "gfx1201", rdna_tied_pairs(grid, contract))
+    assert group["module_dispatches"] == {TIED_OWNER: 2}
+
+
+@pytest.mark.parametrize("case", range(len(TIED_CUDA)))
+def test_refuses_cuda_tied_vocab(case):
+    grid, contract, library = TIED_CUDA[case]
+    spec, pairs = tied_spec(grid, contract, library), tied_owner_pairs(contract, library)
+    unexpected = f"^unexpected tied_vocab route for {TIED_OWNER}: "
+    # Another priced library's launches, an RDNA launch, and another activation contract.
+    for other in (tied_owner_pairs(*TIED_CUDA[(case + 1) % len(TIED_CUDA)][1:]), rdna_tied_pairs(grid, contract)):
+        with pytest.raises(ValueError, match=unexpected):
+            audit_tied(spec, "sm_121", other)
+    with pytest.raises(ValueError, match=unexpected):
+        audit_tied(spec, "sm_121", pairs, contract="other")
+    for missing in ((pairs[0], None), (None, pairs[1])):
+        with pytest.raises(ValueError, match=f"^missing tied_vocab gather or projection for {TIED_OWNER}$"):
+            audit_tied(spec, "sm_121", missing)
+    for mismatch in ({"owner_id": 0}, {"storage_id": "other"}):
+        with pytest.raises(ValueError, match=f"^tied_vocab owner or storage mismatch for {TIED_OWNER}$"):
+            audit_tied(spec, "sm_121", pairs, **mismatch)
+    with pytest.raises(ValueError, match="^route platform for model.embed_tokens: gfx1201, expected sm_121$"):
+        audit_tied(spec, "sm_121", pairs, platform="gfx1201")
+    # The CUDA launches on an RDNA platform, and an unpriced or mispriced library on CUDA.
+    with pytest.raises(ValueError, match=f"^{TIED_OWNER}: tied_vocab is priced for CUDA, but the platform is gfx1201$"):
+        audit_tied(spec, "gfx1201", pairs)
+    with pytest.raises(ValueError, match=unexpected):
+        audit_tied(tied_spec(grid, contract), "gfx1201", pairs)
+    with pytest.raises(ValueError, match=f"^{TIED_OWNER}: tied_vocab is priced for RDNA, but the platform is sm_121$"):
+        audit_tied(tied_spec(grid, contract), "sm_121", pairs)
+    for wrong in ("e2m1" if library != "e2m1" else "value", "bogus"):
+        with pytest.raises(ValueError, match=f"^{TIED_OWNER}: a CUDA {grid} tied_vocab needs native_library in "):
+            audit_tied(tied_spec(grid, contract, wrong), "sm_121", pairs)
