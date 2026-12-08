@@ -1725,8 +1725,8 @@ def routed_stack_resident_bytes(family: str, experts: int, layouts, *,
 
         return regdirect_stack_resident_bytes(experts, layouts, tp_size=tp_size, tp_rank=tp_rank, backend=backend)
     if family == NVFP4:
-        return _e2m1_stack_resident_bytes(experts, layouts, activation_contract=activation_contract,
-                                          tp_size=tp_size, tp_rank=tp_rank)
+        return _e2m1_stack_resident_bytes(experts, layouts, expert_classes=expert_classes,
+                                          activation_contract=activation_contract, tp_size=tp_size, tp_rank=tp_rank)
     from tessera.expert_classes import normalize_expert_classes
 
     classes = normalize_expert_classes(expert_classes, experts)
@@ -1881,17 +1881,22 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
     return out
 
 
-def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
+def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size: int = 1,
                                tp_rank: int = 0, activation_contract=None) -> tuple[int, int]:
     """Price rank-local E2M1 unit tensors and stack-level launch tensors.
 
     Each projection owns its packed words, scale plane and code table.
     Both modes retain run pairs, descriptors and per-part run offsets.
     T1 also retains three FP32 ratios per expert and two static input scales per stack.
+    Each storage class reads one schedule per projection; a stack of more
+    than one class also retains the int32 storage inverse of its expert IDs.
     """
+    from tessera.expert_classes import normalize_expert_classes
     from tessera.resident_pricing import held_table_bytes
     from tessera.table_plan import routed_table_plan
 
+    classes = normalize_expert_classes(expert_classes, experts)
+    class_of = [i for i, c in enumerate(classes) for _ in range(c["start"], c["end"])]
     layouts = list(layouts)
     units_total, parts, refused, fused_total = 0, set(), False, 0
     schedules = {}
@@ -1903,21 +1908,23 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, tp_size: int = 1,
         parts.add(part)
         counts = tuple((rate, cut["rates"].count(rate)) for rate in sorted(set(cut["rates"])))
         signature = (cut["rows"], cut["cols"], int(cut["window_bits"]), counts)
-        if schedules.setdefault(part, signature) != signature:
+        if schedules.setdefault((part, class_of[cut["expert"]]), signature) != signature:
             refused = True
         fused_total += routed_fused_unit_bytes(int(cut["window_bits"]), cut["cols"], family=NVFP4,
                                               activation_contract=activation_contract)
-    gate, up = schedules.get("gate"), schedules.get("up")
-    if gate is not None and up is not None:
-        if sum(r * n for r, n in gate[-1]) != sum(r * n for r, n in up[-1]):
+    for c in range(len(classes)):
+        gate, up = schedules.get(("gate", c)), schedules.get(("up", c))
+        if gate is not None and up is not None and sum(r * n for r, n in gate[-1]) != sum(r * n for r, n in up[-1]):
             refused = True
     if not layouts:
         return units_total, 0
     if refused:
-        raise SystemExit("the fused E2M1 stack has unequal expert schedules or gate/up strides")
+        raise SystemExit("the fused E2M1 stack has unequal expert schedules within a class or gate/up strides")
     stack_total = len(parts) * routed_window_part_resident_bytes(experts)
     codes = held_table_bytes(layouts, experts, element_bytes=1, table_plan=routed_table_plan)
-    return units_total, stack_total + codes + fused_total + 2 * static_input_scale_bytes(NVFP4, activation_contract)
+    inverse = 4 * experts if len(classes) > 1 else 0
+    return units_total, (stack_total + codes + fused_total + inverse
+                         + 2 * static_input_scale_bytes(NVFP4, activation_contract))
 
 
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None,
@@ -1934,6 +1941,13 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
 
         if type(fit_tp_size) is not int or fit_tp_size < 1:
             raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
+        if record["family"] == NVFP4 and len(record["expert_classes"]) > 1:
+            refusal = (f"{record['stack']}: unservable_native_class_geometry: RDNA W4A4 serves one "
+                       f"expert class per stack, this one has {len(record['expert_classes'])}")
+            if not allow_unserveable:
+                raise SystemExit(refusal)
+            if overrides is not None:
+                overrides.append({"target": record["stack"], "structure": STRUCTURE_ROUTED_MOE, "refusal": refusal})
         for descriptor in record["expert_classes"]:
             gate_q, up_q = descriptor["q256"]["w13"]
             if gate_q != up_q:

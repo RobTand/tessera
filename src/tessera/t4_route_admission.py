@@ -169,8 +169,9 @@ def require_routed_rates(rungs: Any) -> list:
     Each row holds one expert as gate, up, down in that order. This
     admission covers complete stacks only: a row with fewer or more
     than three rungs refuses, even where the lane reads subsets.
-    Every rung must name one pure T-4 class. Experts must agree and
-    gate and up must share one stride. Anything else refuses by name.
+    Every rung must name one pure T-4 class. Experts may differ: equal
+    rows form one storage class (tessera#2726). Gate and up must share
+    one stride. Anything else refuses by name.
     """
     if not isinstance(rungs, (list, tuple)) or not rungs:
         raise ValueError("t4_admission: routed rates must be a non-empty matrix")

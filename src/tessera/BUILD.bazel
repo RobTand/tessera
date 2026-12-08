@@ -1603,6 +1603,7 @@ ts_py_library(
         ":__init__",
         ":e2m1_scales",
         ":errors",
+        ":expert_classes",
         ":kernel_a4",
         ":kernel_window_gemv",
         ":native_window_moe",
@@ -2372,7 +2373,7 @@ ts_py_library(
         ":serving/short_conv_profile",
         ":serving/telemetry",
         ":window_gemm_grouped",
-        ":window_geometry",
+        ":window_layout",
     ],
 )
 
@@ -2467,6 +2468,7 @@ ts_py_library(
         ":__init__",
         ":compact_prep",
         ":errors",
+        ":expert_classes",
         ":moe_layout",
         ":native_window_moe",
         ":rdna_quant",

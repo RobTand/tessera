@@ -306,11 +306,10 @@ def test_every_routed_launch_receives_the_bm_route_superblock_prefix(monkeypatch
     monkeypatch.setattr(fe, "_ext", lambda: Recorder())
     monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I, codes_all=None,
-                             init_all=None, has_init=None, scale_plane_all=None, scale_lut_all=None)
+    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I)
+    operands = fe._E2M1Operands(*(torch.empty(0) for _ in dataclasses.fields(fe._E2M1Operands)))
     fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
-    fields.update(gate=bundle, up=bundle, down=bundle, tile_words_gate_up=1, tile_words_down=1,
-                  slot_words_gate_up=1, slot_words_down=1, rows_p_gate_up=1, rows_p_down=1)
+    fields.update(gate=bundle, up=bundle, down=bundle, classes=(fe._E2M1Class(0, E, *(operands,) * 3, *(1,) * 6),))
     moe = fe.FusedRoutedE2M1MoE(**fields)
     ids = torch.tensor([[0, 3], [3, 1], [3, 3]], dtype=torch.int32)
     routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), E, torch.device("cpu"), (fe.BM,))
@@ -338,11 +337,10 @@ def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monk
     monkeypatch.setattr(fe, "_ext", lambda: Recorder())
     monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I, codes_all=None,
-                             init_all=None, has_init=None, scale_plane_all=None, scale_lut_all=None)
+    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I)
+    operands = fe._E2M1Operands(*(torch.empty(0) for _ in dataclasses.fields(fe._E2M1Operands)))
     fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
-    fields.update(gate=bundle, up=bundle, down=bundle, tile_words_gate_up=1, tile_words_down=1,
-                  slot_words_gate_up=1, slot_words_down=1, rows_p_gate_up=1, rows_p_down=1,
+    fields.update(gate=bundle, up=bundle, down=bundle, classes=(fe._E2M1Class(0, E, *(operands,) * 3, *(1,) * 6),),
                   gs13=torch.tensor(2.0), gs2=torch.tensor(4.0))
     moe = fe.FusedRoutedE2M1MoE(**fields)
     assert not hasattr(moe, "counters")
@@ -368,9 +366,11 @@ def _bundle(blobs, part, tail=fe.TAIL_TUPLES, **cut):
     from tessera.native_window_moe import WindowUnitAxis
     from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
 
-    axis = WindowUnitAxis(len(blobs), [part], family="e2m1")
-    for e, b in enumerate(blobs):
-        axis.put(part, e, _unit(b, tail=tail, **cut))
+    units = [_unit(b, tail=tail, **cut) for b in blobs]
+    sizes = [(u.rep.words.numel(), u.rep.runs.shape[0]) for u in units]   # a mixed stack's own sizes
+    axis = WindowUnitAxis(len(blobs), [part], family="e2m1", word_runs={part: sizes})
+    for e, u in enumerate(units):
+        axis.put(part, e, u)
     s = axis.finish()[part]
     return prepare_grouped_window_gemm_from_soa(
         words_all=s["words"], table_all=s["table"], codes_all=s["codes"], native_all=s["native"],
@@ -603,12 +603,14 @@ def test_a_cut_last_tile_serves_bitwise_as_the_whole_tile(q256, cut):
     x = _x(ids.shape[0], H, "random", q256 + 7)
     cut_moe, whole = (_moe(q256, cut, gs13=_gs(x), tail=tail) for tail in (fe.TAIL_TUPLES, rf.TILE_ROWS))
     code_rows, tile, item = (cut[1] - cut[0] if cut else I) // 2, rf.TILE_ROWS, fe.TAIL_TUPLES
-    assert (cut_moe.rows_p_gate_up, cut_moe.rows_p_down) == (-(-code_rows // item) * item, H // 2)
-    assert (whole.rows_p_gate_up, whole.rows_p_down) == (-(-code_rows // tile) * tile, tile)
-    for name in ("words_gate", "words_up", "words_down"):
-        rows_p = cut_moe.rows_p_down if name == "words_down" else cut_moe.rows_p_gate_up
-        assert getattr(cut_moe, name).shape[1] == rows_p * int(getattr(cut_moe, name[6:]).tile_words[0]) // tile
-        assert getattr(cut_moe, name).shape[1] < getattr(whole, name).shape[1]
+    (cut_c,), (whole_c,) = cut_moe.classes, whole.classes
+    assert (cut_c.rows_p_gate_up, cut_c.rows_p_down) == (-(-code_rows // item) * item, H // 2)
+    assert (whole_c.rows_p_gate_up, whole_c.rows_p_down) == (-(-code_rows // tile) * tile, tile)
+    for name in ("gate", "up", "down"):
+        rows_p = cut_c.rows_p_down if name == "down" else cut_c.rows_p_gate_up
+        words = getattr(cut_c, name).words
+        assert words.shape[1] == rows_p * int(getattr(cut_moe, name).tile_words[0]) // tile
+        assert words.shape[1] < getattr(whole_c, name).words.shape[1]
     pairs = [(cut_moe.gate_up(x, ids, rw), whole.gate_up(x, ids, rw))]
     pairs.append((_mode0(cut_moe, x, ids, rw)[0], _mode0(whole, x, ids, rw)[0]))
     xa = _x(ids.numel(), cut_moe.down.cols, "random", q256 + 8)
@@ -632,7 +634,8 @@ def test_each_e2m1_run_table_against_the_reader(q256):
     moe = fe.FusedRoutedE2M1MoE.from_bundles(*bundles, gs13=gs, gs2=gs)
     role = fe.prepare_dense_role(_unit(blobs[2][0]), gs)
     rate, remainder = divmod(q256, 128)
-    for runs in (moe.runs_gate, moe.runs_up, moe.runs_down, role.runs):
+    (c,) = moe.classes
+    for runs in (c.gate.runs, c.up.runs, c.down.runs, role.runs):
         assert runs[:, (0, 4)].tolist() == [[rate, rate + 1 if remainder else 0]] * len(runs)
 
     flat = torch.tensor([1, 0], device="cuda").repeat(width)
@@ -1231,7 +1234,144 @@ def test_codes_aliased_with_another_shape_are_refused():
     at two shapes is refused by name rather than read as shared."""
     held = _moe(512)
     whole = held.gate.codes_all.expand(E, -1).contiguous()
-    bad = _replace(held, gate=_replace(held.gate, codes_all=whole), up=_replace(held.up, codes_all=whole[:1]))
+    (c,) = held.classes          # a launch reads its class's operands
+    bad = _replace(held, classes=(_replace(c, gate=_replace(c.gate, codes=whole), up=_replace(c.up, codes=whole[:1])),))
     ids, rw = _routing(63)
     with pytest.raises(RuntimeError, match="codes1 shares codes0's storage with another shape"):
         bad.gate_up(_x(ids.size(0), H, "random", 64), ids, rw)
+
+
+# ------------------------------------------------------------- expert classes (tessera#2726)
+#: Two storage classes: experts 0-1 at a two-run rate, 2-3 at rate 8 (the largest slot).
+CLASS_RUNGS = (448, 448, 1024, 1024)
+
+
+def _class_moe(rungs, two_term):
+    """The stack whose expert ``e`` is ``_blobs(rungs[e])``'s expert ``e``, as storage classes."""
+    blobs = [[_blobs(rungs[e])[p][e] for e in range(E)] for p in range(3)]
+    gate, up, down = (_bundle(b, part) for b, part in zip(blobs, ("gate_proj", "up_proj", "down_proj")))
+    scales = {} if two_term else {"gs13": 2.0, "gs2": 2.0}
+    return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, expert_classes=_descriptors(rungs),
+                                              two_term_act=two_term, **scales)
+
+
+def _descriptors(rungs):
+    """The contiguous storage classes of per-expert ``rungs``."""
+    classes = []
+    for e, q in enumerate(rungs):
+        if classes and classes[-1]["q256"]["w2"] == [q]:
+            classes[-1]["end"] = e + 1
+        else:
+            classes.append({"start": e, "end": e + 1, "q256": {"w13": [q, q], "w2": [q]}})
+    return classes
+
+
+def _class_routing(tokens, seed, classes, forced=None):
+    """Each token routes to both experts of one class (``forced``, else drawn), so its output
+    reads one class only."""
+    g = torch.Generator().manual_seed(seed)
+    which = (torch.randint(0, len(classes), (tokens,), generator=g) if forced is None
+             else torch.full((tokens,), forced))
+    ids = torch.stack([torch.tensor(classes[int(c)])[torch.randperm(2, generator=g)] for c in which])
+    rw = (torch.rand(ids.shape, generator=g) + 0.25).float()
+    return ids.cuda(), rw.cuda(), which.cuda()
+
+
+@gpu
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+@pytest.mark.parametrize("tokens", [1, 512])
+def test_each_class_serves_bitwise_as_its_own_rate_stack(two_term, tokens):
+    """A two-class stack serves a class's tokens bit for bit as the one-class stack of that
+    class's rate holding the same experts: the forward, gate/up and down."""
+    mixed = _class_moe(CLASS_RUNGS, two_term)
+    assert [(c.start, c.end) for c in mixed.classes] == [(0, 2), (2, 4)]
+    assert mixed.classes[0].tile_words_gate_up != mixed.classes[1].tile_words_gate_up
+    ones = [_class_moe((q,) * E, two_term) for q in (448, 1024)]
+    assert all(len(one.classes) == 1 and one.dispatch is None for one in ones)
+    x = _x(tokens, H, "random", tokens + 4)
+    xa = _x(tokens * TOP_K, I, "random", tokens + 5)
+    # One token is routed into each class in turn; 512 tokens draw their class.
+    for forced in (range(len(ones)) if tokens == 1 else (None,)):
+        ids, rw, which = _class_routing(tokens, tokens + 3, ((0, 1), (2, 3)), forced)
+        for c, one in enumerate(ones):
+            rows = which == c
+            if not bool(rows.any()):
+                continue
+            for what, run in (("forward", lambda m: m(x, ids, rw)), ("gate_up", lambda m: m.gate_up(x, ids, rw)),
+                              ("down", lambda m: m.down_routes(xa, ids, rw))):
+                got, want = run(mixed)[rows], run(one)[rows]
+                assert got.shape[0] and torch.equal(got.view(torch.int16), want.view(torch.int16)), \
+                    f"{what} class {c} T={tokens}"
+
+
+@gpu
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_a_class_owner_rebuilds_from_its_own_shared_table_bundles(two_term):
+    """The owner's bundles hold one ``[1, 2^14]`` code table every expert reads; a class
+    owner rebuilt from them admits each class past expert 0 and serves the same bits."""
+    import dataclasses
+
+    mixed = _class_moe(CLASS_RUNGS, two_term)
+    row = mixed.gate.codes_all[:1].clone()
+    gate, up, down = (dataclasses.replace(b, codes_all=row) for b in (mixed.gate, mixed.up, mixed.down))
+    first = fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, expert_classes=_descriptors(CLASS_RUNGS),
+                                               two_term_act=two_term, **({} if two_term else {"gs13": 2.0, "gs2": 2.0}))
+    assert tuple(first.gate.codes_all.shape) == (1, rf.TABLE_ENTRIES)
+    again = fe.FusedRoutedE2M1MoE.from_bundles(first.gate, first.up, first.down,
+                                               expert_classes=_descriptors(CLASS_RUNGS), two_term_act=two_term,
+                                               **({} if two_term else {"gs13": 2.0, "gs2": 2.0}))
+    ids = torch.randint(0, E, (64, TOP_K), generator=torch.Generator().manual_seed(71)).cuda()
+    rw = torch.rand(64, TOP_K, generator=torch.Generator().manual_seed(72)).float().cuda() + 0.25
+    x = _x(64, H, "random", 73)
+    assert torch.equal(again(x, ids, rw).view(torch.int16), first(x, ids, rw).view(torch.int16))
+
+
+def _split(moe, bounds):
+    """``moe``'s one class split at ``bounds`` into classes of the same rate."""
+    import dataclasses
+    from tessera.routed_class_dispatch import _make_dispatch_resources
+
+    (c,) = moe.classes
+
+    def part(ops, s, e):
+        return fe._E2M1Operands(*(t if f.name == "codes" and t.shape[0] == 1 else t[s:e]
+                                  for f, t in ((f, getattr(ops, f.name)) for f in dataclasses.fields(ops))))
+
+    classes = tuple(dataclasses.replace(c, start=s, end=e, gate=part(c.gate, s, e), up=part(c.up, s, e),
+                                        down=part(c.down, s, e)) for s, e in bounds)
+    kernel = fe._E2M1ClassKernel(moe.two_term_act, int(moe.gate.rows), int(moe.down.rows))
+    return dataclasses.replace(moe, classes=classes, dispatch=_make_dispatch_resources(moe.device, kernel))
+
+
+@gpu
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_class_dispatch_is_bitwise_the_one_launch_and_replays_under_a_graph(two_term):
+    """Classes of one rate launch through the class dispatcher bit for bit as the one direct
+    launch (sliced offsets and prefix, device-set counters, the fixed-order token sum), and a
+    captured graph replays new routes bit for bit as eager, for one rate and for two."""
+    one = _class_moe((448,) * E, two_term)
+    split = _split(one, ((0, 1), (1, 3), (3, 4)))
+    mixed = _class_moe(CLASS_RUNGS, two_term)
+    for tokens in (1, 512):
+        ids = torch.randint(0, E, (tokens, TOP_K), generator=torch.Generator().manual_seed(tokens)).cuda()
+        rw = torch.rand(tokens, TOP_K, generator=torch.Generator().manual_seed(tokens + 1)).float().cuda() + 0.25
+        x = _x(tokens, H, "random", tokens + 12)
+        want = one(x, ids, rw)
+        assert torch.equal(split(x, ids, rw).view(torch.int16), want.view(torch.int16)), f"split T={tokens}"
+        for moe in (split, mixed):
+            static = (x.clone(), ids.clone(), rw.clone())
+            moe(*static)
+            graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.graph(graph, stream=stream):
+                captured = moe(*static)
+            torch.cuda.current_stream().wait_stream(stream)
+            for seed in (1, 2):
+                g = torch.Generator().manual_seed(100 * seed + tokens)
+                static[0].copy_(_x(tokens, H, "random", 100 * seed + tokens))
+                static[1].copy_(torch.randint(0, E, (tokens, TOP_K), generator=g).cuda())
+                static[2].copy_(torch.rand(tokens, TOP_K, generator=g).float().cuda() + 0.25)
+                graph.replay()
+                eager = moe(*static)
+                torch.cuda.synchronize()
+                assert torch.equal(captured.view(torch.int16), eager.view(torch.int16)), f"replay T={tokens}"

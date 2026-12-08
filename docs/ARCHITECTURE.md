@@ -10106,6 +10106,22 @@ One `WindowUnitAxis` per group stores projection inputs in preallocated
 structure-of-arrays storage. Each prepared unit copies into its expert slot;
 its temporary storage is not retained as a separate expert pool.
 The finalizer builds `FusedRoutedE2M1MoE` and releases the intake owner.
+An NVFP4 stack can hold more than one expert class (tessera#2726), on CUDA,
+for T1 and T2. `dispatch_spec.e2m1_expert_rate_reason` requires only gate and
+up to have the same rung for each expert. Equal expert rows form one storage class.
+For a mixed stack, the intake preallocates the word and run count of each expert
+at the cut tail of the CUDA lane (`moe_route._mixed_axis_word_runs(tail=TAIL_TUPLES)`).
+Each class reads its own run pair, chunk descriptors, tile stride and cut tail
+through views of the stack's planes (`grouped_class_view`). Code tables are shared
+by the stack-wide `shared_tables` rule only. One class keeps the direct native
+launch with a zeroed counter. More than one class launches through
+`routed_class_dispatch.dispatch_class_projection` on the caller's stream.
+Each class gets its slice of the route offsets and prefix, and a counter that
+the device sets from the live prefix. There is no host read, and graph capture
+records each class launch. The route holds an int32 original-to-storage inverse
+only when there is more than one class. It remaps the router IDs once for each
+invocation, and the resident price adds `4 * experts` bytes for the inverse.
+RDNA W4A4 refuses a stack of more than one class at intake.
 It retains separate gate, up, and down weight globals. It preserves the
 checkpoint's reciprocal input-scale reduction. The runtime runner retains
 shared experts and TP reduction; the native owner preserves router-weight

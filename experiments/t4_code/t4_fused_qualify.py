@@ -310,9 +310,10 @@ def geometry(role, mode):
 def bundle_geometry(owner, part, mode):
     from types import SimpleNamespace
 
-    role = SimpleNamespace(words=getattr(owner, "words_" + part),
-        slot_words=owner.slot_words_down if part == "down" else owner.slot_words_gate_up,
-        tile_words=owner.tile_words_down if part == "down" else owner.tile_words_gate_up)
+    (c,) = owner.classes
+    role = SimpleNamespace(words=getattr(c, part).words,
+        slot_words=c.slot_words_down if part == "down" else c.slot_words_gate_up,
+        tile_words=c.tile_words_down if part == "down" else c.tile_words_gate_up)
     return geometry(role, mode)
 
 
