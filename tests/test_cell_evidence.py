@@ -42,6 +42,7 @@ from tessera.serving.contract import (
     EVIDENCE_SMOKE_INTERFACES,
     EVIDENCE_SMOKE_STATUSES,
     cell_evidence,
+    compiled_evidence_refusal,
     derive_evidence_grade,
     derive_smoke_attribution,
     derive_smoke_status,
@@ -1131,3 +1132,51 @@ def test_tree_arithmetic_receipts(contract):
             ROOT / "docs/measurements/numerics/pass-rule.md",
             expected_rdna_source_sha256=check_rdna_wmma_arith.source_sha256(),
         )
+
+
+# --- compiled graph_equality and PRI-11 (tessera#702 B7, B8) -------------------
+
+#: A grammar-valid path; the receipt itself is the graph-receipt tree test's to check.
+GRAPH_RECEIPT = "docs/measurements/graph-equals-eager/qwen4-35b-a3b/receipt.json"
+_SCOPE_IMAGE = "example/runtime@sha256:" + "a" * 64
+
+
+def _compiled_cell(regime, kl, *, modes=("compiled",), graph_mode="full_replay"):
+    return {"id": f"synthetic_{regime}", "regime": regime,
+            "runtime": {"image": _SCOPE_IMAGE, "execution_modes": list(modes),
+                        "graph_mode": graph_mode},
+            "evidence": {"grade": "route_only", "kl": kl, "smoke": _NO_SMOKE, "artifact": None}}
+
+
+@pytest.mark.parametrize("regime", ["decode", "batch"])
+def test_a_compiled_graph_equality_record_attests_decode_and_mtp_batch_replays(regime):
+    """Under one-step MTP every replayed graph is the M = 2 batch step, so a compiled
+    full_replay batch cell cites the graph receipt as a decode cell does; grade stays
+    route_only."""
+    entry = _graph_equality(regime, ["compiled"], GRAPH_RECEIPT)
+    parsed = cell_evidence(_compiled_cell(regime, [entry]))
+    assert parsed["kl"] == [entry] and parsed["grade"] == "route_only"
+
+
+@pytest.mark.parametrize("over, match", [
+    (dict(modes=("eager", "compiled"), entry_modes=["eager", "compiled"]), r"exactly \['compiled'\]"),
+    (dict(graph_mode="none"), "not 'full_replay'"),
+    (dict(receipt=GRAPH_GAP), "JSON receipt"),
+])
+def test_a_compiled_graph_equality_record_outside_its_scope_is_refused(over, match):
+    entry = _graph_equality("batch", over.pop("entry_modes", ["compiled"]),
+                            over.pop("receipt", GRAPH_RECEIPT))
+    with pytest.raises(ValueError, match=match):
+        cell_evidence(_compiled_cell("batch", [entry], **over))
+
+
+def test_pri11_a_compiled_cell_needs_compiled_evidence_for_its_own_regime():
+    eager_only = _compiled_cell("decode", [_graph_equality("decode", ["eager"])],
+                                modes=("eager", "compiled"))
+    assert "no compiled evidence for its 'decode' regime" in compiled_evidence_refusal(eager_only)
+    assert compiled_evidence_refusal(_compiled_cell("decode", [])) is not None
+    compiled = _compiled_cell("batch", [_graph_equality("batch", ["compiled"], GRAPH_RECEIPT)])
+    assert compiled_evidence_refusal(compiled) is None
+    # Every packaged cell is eager, so the rule asks nothing of the shipped table.
+    for cell in load_serving_contract()["lane_eligibility"]["cells"]:
+        assert compiled_evidence_refusal(cell) is None, cell["id"]

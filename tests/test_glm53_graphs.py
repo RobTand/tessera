@@ -301,3 +301,168 @@ def test_breakable_piecewise_graphs_are_an_eager_gap():
 
 def test_an_unpadded_eager_operator_serve_has_no_gap():
     assert gg.eager_gaps(_config(custom_ops=["all"], priority=EAGER_PRIORITY), breakable=False) == []
+
+
+# ------------------------------------------------------------------ Qwen4 (tessera#702)
+
+QWEN4 = "Qwen4MoeForConditionalGeneration"
+
+
+@pytest.mark.parametrize("arch", sorted(gg.QWEN4_ARCHITECTURES))
+def test_a_qwen4_graph_serve_takes_eagers_operators(arch):
+    """Qwen4Exp is not torch-compiled either, so cause 1 applies: the pin fills eager's ops."""
+    cfg = _config(arch=arch)
+    assert len(gg.pin_eager_operators(cfg, eager_priority=_eager_priority)) == 3
+    assert ge.op_implementation_gap(cfg) is None
+
+
+@pytest.mark.parametrize("spec, sizes", [
+    (None, [1]),
+    (NS(method="mtp", num_speculative_tokens=1, draft_model_config=NS(hf_text_config=NS())), [2]),
+])
+def test_a_qwen4_release_serve_captures_only_its_unpadded_decode_count(spec, sizes):
+    """The release serve runs one sequence: one size, M = 1 + k, so no decode batch is padded."""
+    cfg = _config(arch=QWEN4, spec=spec, max_num_seqs=1, sizes=())
+    cfg.compilation_config.cudagraph_capture_sizes = None
+    assert gg.pin_unpadded_capture_sizes(cfg) == sizes
+    assert ge.padded_token_counts(cfg, cfg.compilation_config.cudagraph_mode) == []
+
+
+def test_a_qwen4_serve_has_no_class_split_at_any_context():
+    """Cause 2 is a Glm5Next rule: no host branch on max_seq_len in the Qwen4 decode step."""
+    assert gg.branch_plan(_config(arch=QWEN4, max_model_len=65536)) == (None, [])
+
+
+def test_a_qwen4_graph_serve_with_other_operators_is_refused_by_name(monkeypatch):
+    monkeypatch.setattr(gg, "_STATE", NS(installed=False, bounds=None, capture_bound=None,
+                                         bound_applied=False, step_max_seq_len=None))
+    cfg = _config(arch=QWEN4, custom_ops=["none"],
+                  priority={"rms_norm": ["native"], "fused_add_rms_norm": ["native"]})
+    with pytest.raises(RuntimeError, match=r"Tessera Qwen4 CUDA-graph serve.*custom_ops resolves"):
+        gg.install_branch_capture(cfg, breakable=lambda: False)
+    padded = _config(arch=QWEN4, sizes=(1, 2, 4, 8), custom_ops=["all"], priority=EAGER_PRIORITY)
+    with pytest.raises(RuntimeError, match=r"\[3, 5, 6, 7\]"):
+        gg.install_branch_capture(padded, breakable=lambda: False)
+    # An eager-operator, unpadded Qwen4 serve installs nothing: one class, stock capture.
+    assert gg.install_branch_capture(_config(arch=QWEN4, max_model_len=65536, custom_ops=["all"],
+                                             priority=EAGER_PRIORITY),
+                                     breakable=lambda: False) is False
+
+
+def test_the_operator_pin_is_registered_for_every_judged_architecture(monkeypatch):
+    """vLLM looks the hook up by its resolved architecture name; every Qwen4 name chains."""
+    import sys
+
+    calls = []
+
+    class Base:
+        @classmethod
+        def verify_and_update_config(cls, vllm_config):
+            calls.append(vllm_config)
+
+    previous = type("Qwen4ExpForConditionalGenerationConfig", (Base,), {})
+    table = {"Qwen4MoeForConditionalGeneration": previous}
+    fake = NS(MODELS_CONFIG_MAP=table, VerifyAndUpdateConfig=Base)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.config", fake)
+    assert gg.install_operator_pin() is True
+    assert set(table) == set(gg.GRAPH_ARCHITECTURES)
+    cfg = _config(arch=QWEN4, max_num_seqs=1, sizes=(), priority=EAGER_PRIORITY)
+    cfg.compilation_config.cudagraph_capture_sizes = None
+    table[QWEN4].verify_and_update_config(cfg)
+    assert calls == [cfg]                       # vLLM's own Qwen4 hook still runs first
+    assert cfg.compilation_config.custom_ops == ["all"]
+    assert cfg.compilation_config.cudagraph_capture_sizes == [1]
+
+
+@pytest.mark.parametrize("arch", [QWEN4, "Glm5NextForConditionalGeneration"])
+def test_breakable_graphs_vllm_enabled_by_default_are_judged(monkeypatch, arch):
+    """vLLM dae9b505a turns breakable graphs on for these architectures in the resolved config,
+    not in the environment, so the environment-only predicate alone would pass the serve."""
+    monkeypatch.setattr(gg, "_STATE", NS(installed=False, bounds=None, capture_bound=None,
+                                         bound_applied=False, step_max_seq_len=None))
+    cfg = _config(arch=arch, max_model_len=TOPK, mode_name="FULL_AND_PIECEWISE",
+                  custom_ops=["all"], priority=EAGER_PRIORITY)
+    cfg.compilation_config.use_breakable_cudagraph = True
+    with pytest.raises(RuntimeError, match="breakable piecewise CUDA graphs"):
+        gg.install_branch_capture(cfg, breakable=lambda: False)
+    cfg.compilation_config.use_breakable_cudagraph = False
+    assert gg.install_branch_capture(cfg, breakable=lambda: True) is False
+
+
+def test_eagers_ir_priority_is_asked_of_vllm_with_the_serves_own_config(monkeypatch):
+    """vLLM dae9b505a's ``set_platform_defaults`` reads ``parallel_config`` and calls
+    ``compilation_config.uses_rope_kernel()``; the eager view keeps both and only drops the
+    mode to NONE, on a copy, so the serve's own config is untouched."""
+    import sys
+
+    seen = {}
+
+    class KernelConfig:
+        def __init__(self):
+            self.ir_op_priority = NS(rms_norm=[], fused_add_rms_norm=[])
+
+        def set_platform_defaults(self, vllm_config):
+            seen["a2a"] = vllm_config.parallel_config.all2all_backend
+            cc = vllm_config.compilation_config
+            seen["rope"], seen["mode"] = cc.uses_rope_kernel(), cc.mode
+            order = ["native"] if cc.mode != "NONE" else ["vllm_c", "native"]
+            self.ir_op_priority = NS(rms_norm=order, fused_add_rms_norm=order)
+
+    monkeypatch.setitem(sys.modules, "vllm.config.compilation", NS(CompilationMode=NS(NONE="NONE")))
+    monkeypatch.setitem(sys.modules, "vllm.config.kernel", NS(KernelConfig=KernelConfig))
+    cfg = _config(arch=QWEN4, parallel=dict(all2all_backend="allgather_reducescatter"))
+    cfg.compilation_config.mode = "VLLM_COMPILE"
+    cfg.compilation_config.uses_rope_kernel = lambda: False
+    assert gg.eager_ir_priority(cfg) == EAGER_PRIORITY
+    assert seen == {"a2a": "allgather_reducescatter", "rope": False, "mode": "NONE"}
+    assert cfg.compilation_config.mode == "VLLM_COMPILE"
+
+
+def test_a_padded_resolved_decode_grid_is_an_eager_gap_whatever_the_token_list_holds():
+    """vLLM dae9b505a keys decode graphs by the resolved request grid. Under FULL_AND_PIECEWISE
+    the token list also holds prefill sizes, so a token size 3 hides decode batch 3 padded."""
+    cfg = _config(arch=QWEN4, mode_name="FULL_AND_PIECEWISE", max_num_seqs=4, sizes=(1, 2, 3, 4),
+                  custom_ops=["all"], priority=EAGER_PRIORITY)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2, 4]
+    assert any("[3]" in g for g in gg.eager_gaps(cfg, breakable=False))
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2, 3, 4]
+    assert gg.eager_gaps(cfg, breakable=False) == []
+
+
+def test_a_decode_batch_above_the_token_cap_runs_eager_and_is_not_padded():
+    """vLLM dae9b505a captures min(n, limit) for the reachable request sizes, limit set by the
+    decode token cap: at a cap of 2 tokens, [1, 2, 4] captures [1, 2] and batch 3 runs eager."""
+    cfg = _config(arch=QWEN4, max_num_seqs=4, sizes=(1, 2), custom_ops=["all"],
+                  priority=EAGER_PRIORITY)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2, 4]
+    cfg.compilation_config.max_cudagraph_capture_size = 2
+    assert gg.eager_gaps(cfg, breakable=False) == []
+    cfg.compilation_config.max_cudagraph_capture_size = 3   # 4 is reachable, captured at 3
+    assert gg.eager_gaps(cfg, breakable=False) == []
+    cfg.compilation_config.max_cudagraph_capture_size = 4
+    assert any("[3]" in g for g in gg.eager_gaps(cfg, breakable=False))
+
+
+def test_draft_decode_padding_is_judged_on_the_resolved_grid_too():
+    """At k = 2 the drafter's one-token decode graphs sit on their own grid; a dense target grid
+    does not make them unpadded."""
+    spec = NS(method="mtp", num_speculative_tokens=2, draft_model_config=NS(hf_text_config=NS()))
+    tokens = sorted({1, 2, 4, 8} | {3 * n for n in range(1, 9)})
+    cfg = _config(arch=QWEN4, spec=spec, max_num_seqs=8, sizes=tokens, custom_ops=["all"],
+                  priority=EAGER_PRIORITY)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = list(range(1, 9))
+    assert any("[5, 7]" in g for g in gg.eager_gaps(cfg, breakable=False))
+
+
+def test_the_capture_pin_sets_the_decode_request_grid_where_vllm_has_one():
+    spec = NS(method="mtp", num_speculative_tokens=1, draft_model_config=NS(hf_text_config=NS()))
+    cfg = _config(arch=QWEN4, spec=spec, max_num_seqs=2, sizes=())
+    cfg.compilation_config.cudagraph_capture_sizes = None
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = None
+    cfg.compilation_config.max_decode_cudagraph_capture_requests = None
+    assert gg.pin_unpadded_capture_sizes(cfg) == [2, 4]
+    assert cfg.compilation_config.decode_cudagraph_capture_request_sizes == [1, 2]
+    assert cfg.compilation_config.cudagraph_capture_sizes is None
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = None
+    cfg.compilation_config.max_decode_cudagraph_capture_requests = 4   # the serve's own bound
+    assert gg.pin_unpadded_capture_sizes(cfg) == []

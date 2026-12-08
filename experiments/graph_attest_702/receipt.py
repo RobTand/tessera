@@ -35,6 +35,9 @@ _spec = importlib.util.spec_from_file_location("eq_member", QUAL / "eq-member-50
 eq_member = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(eq_member)
 
+#: The glm53_graphs inspected interface every GLM-5.3 receipt so far ran on.
+GLM_INTERFACE = "nightly-20260929"
+
 #: The observer appends the PID to the arm's configured prefix.
 _DISPATCH = r"{arm}(?:\.rank(?P<rank>[0-9]+))?\.dispatch\.(?P<pid>[0-9]+)\.json"
 _LAUNCH_ARGV = re.compile(r"serve_(?:args|rank[0-9]+)")
@@ -392,6 +395,10 @@ def main() -> int:
     ap.add_argument("--legacy-script-provenance", type=pathlib.Path, default=None,
                     help="JSON {arm: {sha256, source}} for arms that predate the recorded "
                          "equal_script_sha256; supply the existing historical script provenance")
+    ap.add_argument("--interface", default=None,
+                    help="the inspected vLLM interface the arms ran on; required unless the model "
+                         "names GLM-5.3's index_topk, whose glm53_graphs interface "
+                         f"{GLM_INTERFACE} is the default (Qwen4: the cell image's vLLM commit)")
     ap.add_argument("--image", default=None,
                     help="optional cross-check: refuse unless the arms measured this image")
     a = ap.parse_args()
@@ -419,13 +426,18 @@ def main() -> int:
     config = pathlib.Path(model) / "config.json"
     text = json.loads(config.read_text())
     text = text.get("text_config", text)
+    threshold = graph_receipt.sparse_threshold(text)
+    key = next(iter(threshold))
+    interface = a.interface or (GLM_INTERFACE if key == "index_topk" else None)
+    if interface is None:
+        raise SystemExit(f"a model with {key} (not GLM-5.3's index_topk) needs --interface: the "
+                         "receipt must name the vLLM interface its arms ran on")
     receipt = {
         "schema": graph_receipt.SCHEMA, "issue": "tessera#702",
         "runtime": {"image": scope["image"], "fabric": scope["fabric"], "vllm": arms[0]["vllm"],
-                    "interface": "nightly-20260929"},
+                    "interface": interface},
         "tessera": {"commit": a.commit, "src_sha256": scope["tessera_src_sha256"]},
-        "model": {"path": model, "config_sha256": scope["model_config_sha256"],
-                  "index_topk": text.get("index_topk")},
+        "model": {"path": model, "config_sha256": scope["model_config_sha256"], **threshold},
         "equality_set": {
             "name": "tessera#508", "script_sha256": scope["equal_script_sha256"], "choices_per_pass": graph_equality.CHOICES_PER_PASS,
             # Where each arm's script hash comes from: what the arm recorded, or legacy provenance.
@@ -434,13 +446,13 @@ def main() -> int:
                     else legacy[n]["source"]) for n in eager + graph}},
         "eager_pool": pool_records, "arms": arms,
         "screens": {"long_context": {
-            "why": "above index_topk eager is not repeat-exact (stock top-k arrival order); "
+            "why": f"above {key} eager is not repeat-exact (stock top-k arrival order); "
                    "membership against the eager pool's outcomes is a screen, never the verdict",
             "eager_pool": {r["name"]: r["screen_long"] for r in pool_records},
             "arms": {r["name"]: r["screen_long"] for r in arms}}},
         "not_measured": [
-            # Every receipt: the > index_topk class replays only under screen traffic (review #2).
-            "equality of the max_seq_len > index_topk class. The long-context screen supplies "
+            # Every receipt: the > threshold class replays only under screen traffic (review #2).
+            f"equality of the max_seq_len > {key} class. The long-context screen supplies "
             "replay evidence only.",
             *(a.not_measured if a.not_measured is not None else [
                 "tensor_parallel_size 2", "the full GLM-5.3 artifact (u1 stub B, 8 layers)",
