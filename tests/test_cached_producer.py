@@ -751,7 +751,10 @@ def test_cached_record_refuses_single_incomplete_terminal(encoded):
 
 @pytest.fixture(scope="module")
 def calibrated_wires():
-    """Real CPU wires fitted to distinct source/H pairs for every expert role."""
+    """Real CPU wires fitted to distinct source/H pairs for every expert role.
+
+    Wiring and byte-identity tests read these blobs; none judges refit quality, so
+    ``scale_refit=0`` (the amax plane) replaces the default four trellis refits."""
     from tessera.export import wire_recipe
 
     provenance = dict(text_sha256="a" * 64, fit_ids_sha256="b" * 64,
@@ -765,7 +768,7 @@ def calibrated_wires():
         extra = activation.for_unit("fixture", DIM, "cpu",
                                     scale_plane=wire_recipe(E4M3_GRID, 1024).scale_plane)
         blob = encode_linear(weight.float(), grid=E4M3_GRID, q256=1024,
-                             name="fixture", verify=False, **extra).blob
+                             name="fixture", verify=False, scale_refit=0, **extra).blob
         result.append((weight, hessian, blob))
     return provenance, result
 
