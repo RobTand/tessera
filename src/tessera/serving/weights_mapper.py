@@ -7,6 +7,8 @@ import re
 
 _GLM_MTP_DRAFT_ARCHITECTURE = "Glm5NextMTPModel"
 _GLM_LAYER_PREFIX = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
+_QWEN4_MTP_DRAFT_ARCHITECTURE = "Qwen4ExpMTP"
+_QWEN4_MTP_LAYER_PREFIX = re.compile(r"^mtp\.layers\.(\d+)\.(.+)$")
 
 
 def glm5next_mtp_module_prefix(declared: str, *, architecture: str,
@@ -36,6 +38,30 @@ def glm5next_mtp_module_prefix(declared: str, *, architecture: str,
     if remainder.startswith("mtp_block."):
         return None
     return f"model.layers.{index}.mtp_block.{remainder}"
+
+
+def qwen4_mtp_source_prefix(module: str, *, architectures, first_layer, count) -> str | None:
+    """The checkpoint name of a Qwen4ExpMTP draft layer's module, or None.
+
+    vLLM ``dae9b505a`` builds draft layer ``i`` at ``mtp.layers.{num_hidden_layers + i}``
+    (``models/qwen4_exp/nvidia/mtp.py``), while the checkpoint names it
+    ``mtp.layers.{i}``. Its ``_make_draft_vllm_config`` moves the index only for
+    ``ignored_layers``, ``exclude_modules`` and ``quantized_layers``, and through
+    ``apply_vllm_mapper`` only for quark and compressed-tensors, so a Tessera
+    checkpoint's ``ignore`` never sees the shift (tessera#2738). Only the draft
+    architecture and the speculative layer range vLLM itself configured qualify;
+    every other name returns None. This changes no checkpoint name.
+    """
+    if (architectures != [_QWEN4_MTP_DRAFT_ARCHITECTURE] or type(first_layer) is not int
+            or type(count) is not int or first_layer < 0 or count <= 0):
+        return None
+    match = _QWEN4_MTP_LAYER_PREFIX.fullmatch(module)
+    if match is None:
+        return None
+    index = int(match.group(1))
+    if not first_layer <= index < first_layer + count:
+        return None
+    return f"mtp.layers.{index - first_layer}.{match.group(2)}"
 
 
 class PrefixRename:
