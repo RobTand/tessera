@@ -284,6 +284,8 @@ def declared_in_module_space(model, targets):
 # accepted by name as before. Any other module must be the one a source-digest
 # recognized interface names (tessera.serving.mtp_draft_lifetime).
 _EUGR_DRAFT_MODULE = "vllm.models.glm5next.nvidia.mtp"
+# The stock Qwen4 draft's module (vLLM dae9b505a), tessera#2747.
+_QWEN4_DRAFT_MODULE = "vllm.models.qwen4_exp.nvidia.mtp"
 
 
 def _recognized_draft_interface():
@@ -310,6 +312,8 @@ def draft_declared_in_module_space(model, targets):
     are deliberately absent from this separate model, not missing routes.
     """
     cls = type(model)
+    if cls.__name__ == "Qwen4ExpMTP":
+        return qwen4_draft_declared_in_module_space(model, targets)
     recognized = None
     if cls.__name__ == "Glm5NextMTP" and cls.__module__ != _EUGR_DRAFT_MODULE:
         recognized = _recognized_draft_interface()
@@ -352,6 +356,47 @@ def draft_declared_in_module_space(model, targets):
     return out
 
 
+def qwen4_draft_declared_in_module_space(model, targets):
+    """Resolve checkpoint Qwen4 MTP declarations against the stock Qwen4ExpMTP draft tree.
+
+    The draft's own ``load_weights`` renames a checkpoint ``mtp.*`` name to
+    ``model.*`` (``_remap_mtp_weight_name``, read off the draft's own module), so
+    the declared ``mtp.layers.{i}.<rest>`` is the draft module
+    ``model.layers.{i}.<rest>``. Its quant method was built under the runtime
+    prefix ``mtp.layers.{num_hidden_layers + i}``, which the serving config
+    resolves (tessera#2738) and also accepts as a declaration; that spelling is
+    normalized to the checkpoint's first (``weights_mapper.qwen4_mtp_source_prefix``).
+    Body targets are absent from the separate draft.
+    """
+    from tessera.serving.weights_mapper import qwen4_mtp_source_prefix
+
+    cls = type(model)
+    if cls.__module__ != _QWEN4_DRAFT_MODULE:
+        raise ValueError("draft census requires the stock Qwen4ExpMTP model class")
+    remap = getattr(sys.modules.get(cls.__module__), "_remap_mtp_weight_name", None)
+    if remap is None:
+        raise ValueError("Qwen4ExpMTP exposes no checkpoint-name rule")
+    config = getattr(model, "config", None)
+    modules = {name for name, _ in model.named_modules()}
+    out = {}
+    for source in targets:
+        if not source.startswith("mtp."):
+            continue
+        checkpoint = qwen4_mtp_source_prefix(
+            source, architectures=["Qwen4ExpMTP"],
+            first_layer=getattr(config, "num_hidden_layers", None),
+            count=getattr(config, "mtp_num_hidden_layers", None)) or source
+        actual = remap(checkpoint)
+        if actual not in modules:
+            raise ValueError(f"Qwen4ExpMTP has no module {actual!r} for checkpoint target {source!r}")
+        if actual in out.values():
+            raise ValueError(f"two checkpoint targets map to the same Qwen4ExpMTP module {actual!r}")
+        out[source] = actual
+    if not out:
+        raise ValueError("Qwen4ExpMTP has no declared Tessera target")
+    return out
+
+
 def on_every_rank_model(fn, *fargs):
     """Wrap ``fn(model, *fargs)`` as a ``collective_rpc`` callable for every rank.
 
@@ -372,6 +417,28 @@ def on_every_rank_model(fn, *fargs):
     return call
 
 
+#: The draft slots a target vocabulary module is installed in (tessera#2747 PR 1).
+SHARED_VOCABULARY_SLOTS = ("lm_head", "model.embed_tokens")
+
+
+def shared_vocabulary_slots(worker, draft):
+    """The draft's vocabulary slots that hold the target's own module (the same object).
+
+    Such a module is the target's, observed and checked by the body census; its
+    route record in the draft carries no draft declaration. Any other slot is a
+    draft module and stays subject to the draft's checks.
+    """
+    target = {id(module) for module in worker.get_model().modules()}
+    return {name for name, module in draft.named_modules()
+            if name in SHARED_VOCABULARY_SLOTS and id(module) in target}
+
+
+def draft_census(worker, draft):
+    """``census(draft)`` without the target's shared vocabulary modules."""
+    shared = shared_vocabulary_slots(worker, draft)
+    return {name: record for name, record in census(draft).items() if name not in shared}
+
+
 def draft_worker_inventory(worker, targets):
     """Return small draft observations from one worker, never its model object.
 
@@ -383,7 +450,7 @@ def draft_worker_inventory(worker, targets):
     if draft is None:
         raise ValueError("the worker has no draft model to census")
     return {"name_mapping": draft_declared_in_module_space(draft, targets),
-            "records": census(draft), "identity": rank_identity(draft),
+            "records": draft_census(worker, draft), "identity": rank_identity(draft),
             "lane_refusals": lane_refusals(draft)}
 
 
@@ -450,6 +517,7 @@ def arm_draft_forward_observer(worker, targets, policy_prefixes):
     from tessera.serving.scheme import parse_eager_shape, regime_of_m
 
     clear_draft_route_records(worker)
+    shared = shared_vocabulary_slots(worker, draft)
     state = {"draft": draft, "mapping": mapping, "calls": 0,
              "by_regime": {}, "unclassified_calls": 0, "mixed_shape_calls": 0}
 
@@ -459,7 +527,8 @@ def arm_draft_forward_observer(worker, targets, policy_prefixes):
     def after(module, _inputs, _output):
         state["calls"] += 1
         records = {name: record for name, record in census(module).items()
-                   if str(record.get("policy", "")).startswith(policy_prefixes)}
+                   if name not in shared
+                   and str(record.get("policy", "")).startswith(policy_prefixes)}
         try:
             ms = {parse_eager_shape(record.get("shape"))[0]
                   for record in records.values()}
@@ -557,6 +626,47 @@ def partition_glm_mtp_targets(config, declared):
     if not body or not draft:
         raise ValueError("GLM draft census needs both body and MTP Tessera targets")
     return body, draft
+
+
+def partition_qwen4_mtp_targets(config, declared):
+    """Split Qwen4 checkpoint declarations into the body's and the MTP draft's.
+
+    A Qwen4 checkpoint names its draft ``mtp.*`` (``mtp.layers.{i}`` for
+    ``i < mtp_num_hidden_layers``), or, as the serving config also accepts, by
+    the runtime index ``num_hidden_layers + i``. A layer index in neither range
+    is refused, because the draft builds no such layer.
+    """
+    if config.get("architectures") != ["Qwen4MoeForConditionalGeneration"]:
+        raise ValueError("Qwen4 draft census requires the Qwen4MoeForConditionalGeneration "
+                         "checkpoint architecture")
+    text = config.get("text_config") or config
+    count, first = text.get("mtp_num_hidden_layers"), text.get("num_hidden_layers")
+    if type(count) is not int or count <= 0 or type(first) is not int or first < 0:
+        raise ValueError("Qwen4 draft census needs positive num_hidden_layers and "
+                         "mtp_num_hidden_layers")
+    layer = re.compile(r"^mtp\.layers\.(\d+)\.")
+    body, draft = {}, {}
+    for target, value in declared.items():
+        if not target.startswith("mtp."):
+            body[target] = value
+            continue
+        match = layer.match(target)
+        index = None if match is None else int(match.group(1))
+        if index is not None and not (index < count or first <= index < first + count):
+            raise ValueError(f"declared MTP target {target!r} is outside the draft's {count} "
+                             f"layer(s) (checkpoint 0..{count - 1}, runtime "
+                             f"{first}..{first + count - 1})")
+        draft[target] = value
+    if not body or not draft:
+        raise ValueError("Qwen4 draft census needs both body and MTP Tessera targets")
+    return body, draft
+
+
+def partition_mtp_targets(config, declared):
+    """The body's and the draft's declarations, by the checkpoint's own architecture."""
+    if config.get("architectures") == ["Qwen4MoeForConditionalGeneration"]:
+        return partition_qwen4_mtp_targets(config, declared)
+    return partition_glm_mtp_targets(config, declared)
 
 
 def parse_mtp_speculative_config(raw, *, world):
@@ -852,13 +962,43 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
 
 
 def required_draft_native_decoders(families_by_module, *, native_decoder,
-                                   supported_families):
-    """Require the exact native decoder for every selected draft family."""
+                                   supported_families, structures=None, contracts=None):
+    """Require the exact native decoder for every selected draft module.
+
+    ``native_decoder(family, structure, operator)`` names it; a family whose
+    decoder depends on the structure and operator (E2M1) gets one per pair.
+    """
     families = set(families_by_module.values())
     unsupported = families - set(supported_families)
     if unsupported:
         raise ValueError(f"unsupported draft native decoder family: {sorted(unsupported)!r}")
-    return [native_decoder(family) for family in sorted(families)]
+    keys = sorted({(family, (structures or {}).get(module), (contracts or {}).get(module))
+                   for module, family in families_by_module.items()},
+                  key=lambda key: tuple(map(str, key)))
+    return list(dict.fromkeys(native_decoder(*key) for key in keys))
+
+
+def draft_native_decoder(family, structure, operator, *, platform):
+    """The native decoder a draft module of ``family`` must report on ``platform``.
+
+    FP8 and BF16 drafts require their routed window class decoder (the GLM
+    draft's contract). An E2M1 draft requires the one native launch its
+    structure and activation operator own on this platform (tessera#2747).
+    """
+    from tessera.serving.scheme import TESSERA_NVFP4, launch_pairs
+
+    if family != TESSERA_NVFP4:
+        from tessera.serving import moe_route   # imports torch; the E2M1 path needs none
+        return moe_route.native_decoder(family, token=platform)
+    decoders = {decoder for regime in ("decode", "batch")
+                for _, decoder in launch_pairs(family, structure=structure, regime=regime,
+                                               mode="resident", platform=platform,
+                                               activation_contract=operator,
+                                               include_experimental=True)}
+    if len(decoders) != 1:
+        raise ValueError(f"the {family} {structure} draft at {operator!r} has no single native "
+                         f"decoder on {platform!r}: {sorted(decoders)}")
+    return decoders.pop()
 
 
 def join_records_to_declared(records, declared):
@@ -1920,7 +2060,10 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         problems.extend(f"draft: {message}" for message in draft_agreement_problems)
         required_draft_decoder = required_draft_native_decoders(
             draft_families, native_decoder=draft["native_decoder"],
-            supported_families=draft["supported_families"])
+            supported_families=draft["supported_families"],
+            structures={source_to_module[name]: draft["structures"][name]
+                        for name in draft_declared},
+            contracts=draft_module_contracts)
         draft_decoder_coverage, draft_decoder_problems = required_decoder_coverage(
             draft_phase_records, required_draft_decoder)
         problems.extend(f"draft: {message}" for message in draft_decoder_problems)
@@ -2079,7 +2222,8 @@ def parse_args(argv=None, env=None):
                          "only, at M = k+1, and refuses a checkpoint that declares a Tessera "
                          "draft target (its records would be missing)")
     ap.add_argument("--draft-routes", action="store_true",
-                    help="also observe the separate stock Glm5NextMTP draft on every worker")
+                    help="also observe the separate stock Glm5NextMTP or Qwen4ExpMTP draft "
+                         "on every worker")
     ap.add_argument("--draft-batch-prompts", type=int, default=0, metavar="N",
                     help="drive an additional N-request, two-output-token draft arm; 0 uses "
                          "only the normal decode arm's per-forward snapshots. Only actual "
@@ -2409,7 +2553,7 @@ def _run_census(args, checkpoint):
     declared_rungs = {t: declared_rung(scheme) for t, scheme in module_schemes.items()}
     declared_contracts = checkpoint_operators(tessera_groups.values())
     if args.draft_routes:
-        body_declared, draft_declared = partition_glm_mtp_targets(cfg, declared)
+        body_declared, draft_declared = partition_mtp_targets(cfg, declared)
         draft_rungs = {name: declared_rungs[name] for name in draft_declared}
         draft_structures = draft_declared_structures(module_schemes, draft_declared)
         draft_contracts = {name: declared_contracts[name] for name in draft_declared}
@@ -2597,8 +2741,9 @@ def _run_census(args, checkpoint):
                 "rungs": draft_rungs, "contracts": draft_contracts, "structures": draft_structures, "source_to_module": draft_names[0],
                 "speculative_config": args.speculative_config,
                 "batch_prompts": args.draft_batch_prompts,
-                "native_decoder": lambda family: moe_route.native_decoder(family, token=served_platform),
-                "supported_families": {TESSERA_FP8, TESSERA_BF16}}
+                "native_decoder": lambda family, structure, operator: draft_native_decoder(
+                    family, structure, operator, platform=served_platform),
+                "supported_families": {TESSERA_FP8, TESSERA_BF16, TESSERA_NVFP4}}
                if args.draft_routes else None))
     problems.extend(checked["problems"])
     if draft_tessera is not None:

@@ -110,7 +110,7 @@ def _replay(fixture, *, plan, with_draft=True):
                 "source_to_module": draft["source_to_module"],
                 "speculative_config": draft["speculative_config"],
                 "batch_prompts": draft["requested_batch_prompts"],
-                "native_decoder": moe_route.native_decoder,
+                "native_decoder": lambda family, *_: moe_route.native_decoder(family),
                 "supported_families": {TESSERA_FP8, TESSERA_BF16}}
                if with_draft else None))
 
@@ -217,7 +217,7 @@ def test_draft_census_checks_declared_structure(fields, kind, child, agrees):
                "structures": tool.draft_declared_structures({source: fields}, mapping),
                "source_to_module": mapping,
                "batch_prompts": 0, "speculative_config": fixture["draft"]["speculative_config"],
-               "native_decoder": lambda _: decoder, "supported_families": {family}})
+               "native_decoder": lambda *_: decoder, "supported_families": {family}})
     agreement = result["draft"]["cell_launch_agreement"]
     (block,) = agreement["structures"].values()
     coverage = dict.fromkeys(CENSUS_PHASE_REGIMES, int(agrees))
@@ -291,7 +291,7 @@ def test_draft_world_size_mismatch_refuses_draft_cell_credit(target_drop, mutati
                "structures": tool.draft_declared_structures({source: fields}, mapping),
                "source_to_module": mapping,
                "batch_prompts": 0, "speculative_config": fixture["draft"]["speculative_config"],
-               "native_decoder": lambda _: decoder, "supported_families": {family}})
+               "native_decoder": lambda *_: decoder, "supported_families": {family}})
     assert any(expected_fragment in p for p in result["problems"]), result["problems"]
     agreement = result["draft"]["cell_launch_agreement"]
     assert agreement["agrees"] is False

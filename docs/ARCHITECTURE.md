@@ -4295,6 +4295,17 @@ other shifted name refuses as before. Smoke 2 (Flux `f7B3vE7T95h`, `f7B9DqRCEgX`
 served the pass-through draft beside Tessera bodies, with these names added by
 hand to `ignore`. This change has no served receipt of its own.
 
+Amended 2026-12-08 for a quantized Qwen4 draft (tessera#2747 Part A). An in-range
+draft layer can now be a declared Tessera wire as well as an ignored pass-through module.
+Either can use the checkpoint spelling `mtp.layers.{i}` or, as written, the runtime spelling.
+Exactly one of those four declarations may own the layer. Two declarations are refused by
+name, and none refuses as before. The builder, the loader and the route record keep the
+runtime prefix. With `--draft-routes`, the route census also observes a stock `Qwen4ExpMTP`
+draft. `partition_qwen4_mtp_targets` takes the `mtp.*` declarations inside
+`mtp_num_hidden_layers` as the draft's. The draft's own `_remap_mtp_weight_name` maps each
+one to its draft module (`model.layers.{i}.*`). No quantized Qwen4 draft has been exported
+or served yet.
+
 The route census may additionally request the stock one-token GLM MTP
 speculative mode (tessera#631). It partitions the checkpoint's original
 declarations by its `num_hidden_layers`/`num_nextn_predict_layers` range:

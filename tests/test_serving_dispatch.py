@@ -585,22 +585,48 @@ def test_qwen4_mtp_shift_outside_a_draft_build_refuses(monkeypatch):
             _layer(), "mtp.layers.40.self_attn.qkv_proj")
 
 
-@pytest.mark.parametrize("targets, ignore, wired", [
-    (("mtp.layers.0.self_attn.qkv_proj",), (), "mtp.layers.0.self_attn.qkv_proj"),
-    # The runtime spelling declared as a wire must not bypass the pass-through rule.
-    (("mtp.layers.40.self_attn.qkv_proj",), (), "mtp.layers.40.self_attn.qkv_proj"),
-    # A literal ignore of the runtime name must not mask a wire on the checkpoint name.
-    (("mtp.layers.0.self_attn.qkv_proj",), ("mtp.layers.40.self_attn.qkv_proj",),
-     "mtp.layers.0.self_attn.qkv_proj"),
+@pytest.mark.parametrize("target", ["mtp.layers.0.self_attn.qkv_proj",     # checkpoint spelling
+                                    "mtp.layers.40.self_attn.qkv_proj"])   # runtime, as written
+def test_a_quantized_qwen4_mtp_draft_layer_takes_its_declared_wire(monkeypatch, target):
+    """tessera#2747: a Tessera wire declared for a draft layer builds the Tessera method at the
+    draft's runtime module, under either spelling."""
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    _qwen4_mtp_context(monkeypatch)
+    config = _resolved(_config(targets=(target,), ignore=QWEN4_MTP_IGNORE[2:]))
+    method = config.get_quant_method(_layer(), "mtp.layers.40.self_attn.qkv_proj")
+    assert type(method).__name__ == "TesseraNvfp4LinearMethod"
+
+
+def test_a_quantized_qwen4_mtp_expert_stack_builds_at_the_draft_module(monkeypatch):
+    """The declared mtp.layers.0.mlp.experts wire builds the routed method under the draft's
+    runtime prefix, which the loader and route record keep."""
+    from tessera.serving import moe_route
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    _qwen4_mtp_context(monkeypatch)
+    config = _resolved(_config(_moe_scheme(), targets=("mtp.layers.0.mlp.experts",)))
+    calls = []
+    monkeypatch.setattr(moe_route, "build_tessera_moe_method",
+                        lambda *args, **kwargs: calls.append((args, kwargs)) or object())
+    assert config.get_quant_method(object.__new__(RoutedExperts),
+                                   "mtp.layers.40.mlp.experts") is not None
+    assert calls[0][0][1] == "mtp.layers.40.mlp.experts"
+
+
+@pytest.mark.parametrize("targets, ignore", [
+    (("mtp.layers.0.self_attn.qkv_proj", "mtp.layers.40.self_attn.qkv_proj"), ()),
+    (("mtp.layers.0.self_attn.qkv_proj",), ("mtp.layers.40.self_attn.qkv_proj",)),
+    (("mtp.layers.40.self_attn.qkv_proj",), ("mtp.layers.0.self_attn.qkv_proj",)),
+    ((TARGET,), ("mtp.layers.0.self_attn.qkv_proj", "mtp.layers.40.self_attn.qkv_proj")),
 ])
-def test_qwen4_mtp_draft_with_a_declared_tessera_wire_is_refused_by_name(monkeypatch, targets,
-                                                                         ignore, wired):
+def test_a_qwen4_mtp_draft_layer_with_two_declarations_is_refused_by_name(monkeypatch, targets,
+                                                                           ignore):
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     _qwen4_mtp_context(monkeypatch)
     config = _resolved(_config(targets=targets, ignore=ignore))
     with pytest.raises(ValueError, match=re.escape(
-            f"'mtp.layers.40.self_attn.qkv_proj': the checkpoint declares a Tessera wire "
-            f"for ['{wired}'], and only a pass-through")):
+            "'mtp.layers.40.self_attn.qkv_proj' has 2 declarations")):
         config.get_quant_method(_layer(), "mtp.layers.40.self_attn.qkv_proj")
 
 
