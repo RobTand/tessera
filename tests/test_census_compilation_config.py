@@ -17,6 +17,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -229,3 +230,207 @@ def test_torch_compiled_receipt_still_requires_m_star():
         receipt,
         compilation_config={"mode": 3, "cudagraph_mode": "FULL_DECODE_ONLY"})
     assert "shape-polymorphic" in " ".join(problems)
+
+
+# --- graph_mode full_replay (tessera#702 B5, B5b) ---
+
+MTP = '{"method": "mtp", "num_speculative_tokens": 1}'
+
+
+def test_graph_mode_defaults_to_none_and_full_replay_needs_a_graph_only_serve(capsys):
+    assert _args("--compiled", "--compilation-config", GRAPH_ONLY).graph_mode == "none"
+    args = _args("--compiled", "--compilation-config", GRAPH_ONLY, "--graph-mode", "full_replay")
+    assert args.graph_mode == "full_replay"
+    for argv, needle in (
+            ((), "needs --compiled"),
+            (("--compiled",), "needs --compiled with compilation_config mode NONE"),
+            (("--compiled", "--compilation-config", CONFIG), "mode NONE"),
+            (("--compiled", "--compilation-config",
+              '{"mode": "NONE", "cudagraph_mode": "FULL_AND_PIECEWISE"}'), "FULL_DECODE_ONLY")):
+        with pytest.raises(SystemExit) as excinfo:
+            _args(*argv, "--graph-mode", "full_replay")
+        assert excinfo.value.code == 2
+        assert needle in capsys.readouterr().err
+
+
+def test_compiled_attestation_names_what_each_observation_attests():
+    attest = _tool().compiled_attestation
+    graph_only = json.loads(GRAPH_ONLY)
+    assert attest(compiled=False, compilation_config=None) is None
+    assert attest(compiled=True, compilation_config=None) == "routes_only_shapes_unattested"
+    assert attest(compiled=True, compilation_config=graph_only) == "capture_time_shapes_unattested"
+    assert (attest(compiled=True, compilation_config=graph_only, graph_mode="full_replay")
+            == "capture_time_launches_replay_by_graph_receipt")
+
+
+def test_a_body_only_mtp_census_parses_without_draft_routes(capsys):
+    """Qwen4's MTP draft is BF16 pass-through: no draft routes to observe, M = k+1 = 2."""
+    args = _args("--compiled", "--compilation-config", GRAPH_ONLY, "--graph-mode", "full_replay",
+                 "--speculative-config", MTP, "--prompt-tokens", "64")
+    assert args.speculative_config == {"method": "mtp", "num_speculative_tokens": 1}
+    assert args.draft_routes is False
+    plan = _tool().census_phase_plan(args.speculative_config, prompt_tokens=64)
+    assert plan["expected_m"] == {"prefill": 64, "decode": 2}
+    for argv, needle in ((("--speculative-config", '{"method": "ngram"}'), "method mtp"),
+                         (("--speculative-config", MTP, "--prompt-tokens", "2"), "k+1"),
+                         (("--draft-batch-prompts", "2"), "requires --draft-routes")):
+        with pytest.raises(SystemExit):
+            _args(*argv)
+        assert needle in capsys.readouterr().err
+
+
+def _graph_only_problems(graph_mode, extra_declared=()):
+    """The problems a graph-only capture's own concrete records raise under ``graph_mode``."""
+    from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
+
+    tool = _tool()
+    route = next(iter(PAYLOAD_FAMILY_BY_ROUTE))
+    pair = ("tessera::fused_window_dense", "native")
+
+    def record(m):
+        return {"kind": "dense", "policy": f"{route}:resident", "state": "served",
+                "contract": "c", "symbol": pair[0], "decoder": pair[1],
+                "shape": f"M{m}:N4096:K4096"}
+
+    checked = tool.validate_census_observations(
+        phases_by_rank={"prefill": [{"model.proj": record(64)}],
+                        "decode": [{"model.proj": record(1)}]},
+        identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121",
+                     "runtime_image": IMAGE}],
+        refusals_by_rank=[{}], declared={"model.proj": route, **dict.fromkeys(extra_declared, route)},
+        declared_rungs={},
+        phase_plan=tool.census_phase_plan(None), mode="resident", platform="sm_121",
+        runtime_image=IMAGE, execution_mode="compiled", compiled=True,
+        compilation_config=json.loads(GRAPH_ONLY), graph_mode=graph_mode, cells=[],
+        contract_for={route: "c"}, expected=lambda *a: {pair}, symbol_for={route: pair[0]},
+        symbol_base=lambda symbol: symbol, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+        policy_prefixes=(f"{route}:",))
+    return " ".join(checked["problems"])
+
+
+def test_full_replay_lifts_the_capture_time_refusal_only_under_its_own_graph_mode():
+    """Under graph_mode none a capture states capture time only; under full_replay its
+    launches join full_replay cells and the graph receipt attests the replay."""
+    assert "capture time" in _graph_only_problems("none")
+    assert "capture time" not in _graph_only_problems("full_replay")
+
+
+def test_a_body_only_mtp_census_refuses_a_declared_draft_target():
+    """A body-only census observes no draft, so a Tessera draft target cannot pass silently."""
+    assert "report no route" not in _graph_only_problems("full_replay")
+    assert "report no route" in _graph_only_problems("full_replay", ("mtp.layers.0.proj",))
+
+
+def test_the_replay_control_refuses_a_generation_step_that_ran_python():
+    """Under full_replay the capture read stands for generation only if generation replayed:
+    after a fresh control request every record must still hold the control's prefill."""
+    control = _tool().replay_control_problems
+    prefill = {"a": {"shape": "M63:N8:K8"}, "b": {"shape": "M63:N8:K8"}}
+    assert control([prefill], prompt_m=63, generated_tokens=4) == []
+    ran = control([{**prefill, "b": {"shape": "M1:N8:K8"}}], prompt_m=63, generated_tokens=4)
+    assert len(ran) == 1 and "b last ran Python at M1" in ran[0] and "did not replay" in ran[0]
+    assert "no generation step ran" in control([prefill], prompt_m=63, generated_tokens=1)[0]
+    assert "canonical" in control([{"a": {"shape": "M*:N8:K8"}}], prompt_m=63,
+                                  generated_tokens=4)[0]
+    two = control([prefill, {"a": {"shape": "M2:N8:K8"}}], prompt_m=63, generated_tokens=4)
+    assert two and two[0].startswith("rank 1 replay control: a last ran Python at M2")
+
+
+def _toy_cudagraph_utils():
+    """vLLM dae9b505a's capture shape: warm-up, then forward_fn(FULL) inside the capture, per
+    descriptor; ModelCudaGraphManager reaches the base loop through super()."""
+    full, none = NS(name="FULL"), NS(name="NONE")
+
+    class CudaGraphManager:
+        def __init__(self, descs):
+            self.descs = descs
+
+        def capture(self, create_forward_fn):
+            for desc in self.descs:
+                create_forward_fn(desc)(none)        # warm-up
+                create_forward_fn(desc)(full)        # the capture
+
+    class ModelCudaGraphManager(CudaGraphManager):
+        def capture(self, model):
+            def create(desc):
+                return lambda mode: model.forward(desc.num_tokens)
+            super().capture(create)
+
+    return NS(CudaGraphManager=CudaGraphManager, ModelCudaGraphManager=ModelCudaGraphManager)
+
+
+def test_full_replay_records_each_full_capture_before_the_post_capture_warmup():
+    """vLLM dae9b505a runs an M1 dummy forward after capture_model; the generation phase must be
+    the M2 capture, not whatever ran last. Only routes emitted inside the FULL forward count: a
+    stale record written before it (compute_logits' lm_head at startup) is not the capture's."""
+    from contextlib import contextmanager
+
+    tool = _tool()
+    utils = _toy_cudagraph_utils()
+    sink = {"events": None}
+
+    @contextmanager
+    def observe():
+        sink["events"] = []
+        try:
+            yield sink["events"]
+        finally:
+            sink["events"] = None
+
+    class Model:
+        def __init__(self):
+            self.proj, self.lm_head, self.other = NS(), NS(), NS()
+
+        def named_modules(self):
+            return iter([("proj", self.proj), ("lm_head", self.lm_head)])
+
+        def forward(self, m):
+            if sink["events"] is not None:
+                sink["events"].append((self.proj, {"shape": f"M{m}:N8:K8", "storage_id": "x"}))
+                sink["events"].append((self.other, {"shape": "M9:N8:K8"}))  # not this model's
+
+    model = Model()
+    model.lm_head.stale = {"shape": "M64:N8:K8"}      # a record from before the capture
+    captured = tool.install_capture_census(utils, observe=observe, fields=("shape",))
+    utils.ModelCudaGraphManager([NS(num_tokens=2, num_reqs=1)]).capture(model)
+    utils.CudaGraphManager([NS(num_tokens=9, num_reqs=1)]).capture(lambda d: lambda m: None)
+    model.forward(1)                                  # the post-capture dummy run
+    assert captured == {(2, 1): {"proj": {"shape": "M2:N8:K8"}}}
+    assert tool.generation_capture(captured, 2) == {"proj": {"shape": "M2:N8:K8"}}
+    with pytest.raises(SystemExit, match="no FULL capture of one request at M1"):
+        tool.generation_capture(captured, 1)
+
+
+def test_full_replay_needs_one_rank(capsys):
+    with pytest.raises(SystemExit):
+        _args("--compiled", "--compilation-config", GRAPH_ONLY, "--graph-mode", "full_replay",
+              "--tensor-parallel-size", "2")
+    assert "--tensor-parallel-size 1" in capsys.readouterr().err
+
+
+def test_a_body_only_mtp_census_refuses_a_draft_that_runs_a_shared_tessera_lm_head():
+    """vLLM dae9b505a can install the target's lm_head on the drafter: if that head is a Tessera
+    module, a body-only census would not observe it running inside the draft."""
+    tool = _tool()
+    tessera_method = type("TesseraHeadMethod", (), {"__module__": "tessera.serving.head_route"})
+    stock_method = type("UnquantizedLinearMethod", (), {"__module__": "vllm.model_executor"})
+    modules = {"model.layers.0.mlp": NS(quant_method=stock_method()),
+               "lm_head": NS(quant_method=tessera_method())}
+    draft = NS(named_modules=lambda: iter(modules.items()))
+    names = tool.draft_tessera_modules(NS(get_draft_model=lambda: draft))
+    assert names == ["lm_head"]
+    problems = tool.body_only_draft_problems([names])
+    assert len(problems) == 1 and "['lm_head']" in problems[0] and "--draft-routes" in problems[0]
+    del modules["lm_head"]
+    assert tool.body_only_draft_problems([tool.draft_tessera_modules(
+        NS(get_draft_model=lambda: draft))]) == []
+
+
+def test_an_mtp_census_under_a_torch_trace_is_refused(capsys):
+    """A trace records M*, so nothing would back the receipt's generation_step_m = 2."""
+    for argv in (("--compiled",), ("--compiled", "--compilation-config", CONFIG)):
+        with pytest.raises(SystemExit):
+            _args(*argv, "--speculative-config", MTP)
+        assert "needs concrete shapes" in capsys.readouterr().err
+    assert _args("--compiled", "--compilation-config", GRAPH_ONLY,
+                 "--speculative-config", MTP).speculative_config["num_speculative_tokens"] == 1

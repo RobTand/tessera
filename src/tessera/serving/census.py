@@ -225,6 +225,16 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
     the family's rule in ``formats`` (the ``formats[]`` rows of the contract
     ``cells`` came from; the packaged contract's by default).
 
+    COMPILED RECORDS (tessera#702).  A Torch trace combines launches as
+    ``a+b`` over symbolic M, so under ``graph_mode`` ``none`` a compiled dense
+    record is unsupported and a compiled routed record joins only a
+    single-launch cell.  Under ``graph_mode`` ``full_replay`` the serve ran no
+    trace (compilation mode NONE): each record is the concrete launch a FULL
+    graph captured, so it joins as an eager record does and its own shape is
+    held to the regime (a shape that is not concrete is a problem, not a
+    pass); a record with a combined pair stays unsupported.  Replay itself is
+    the graph receipt's claim (``tessera.graph_receipt``), not this block's.
+
     Returns ``(block, problems)``.  ``agrees`` is three-valued for the same
     reason ``all_required_engaged`` is: ``None`` when no record was covered by
     any cell, so a gate can tell "nothing to check" from "everything checked".
@@ -251,10 +261,11 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
         runtime["graph_mode"] = graph_mode
     if world_size != 1:
         runtime["world_size"] = world_size
+    graph_only = execution_mode == "compiled" and graph_mode != "none"
     unsupported_reason = (
         "compiled dense route records combine shape-polymorphic launches; "
         "per-cell agreement is unsupported for this observation"
-        if execution_mode == "compiled" and structure != "routed_moe" else None)
+        if execution_mode == "compiled" and structure != "routed_moe" and not graph_only else None)
     by_regime = {}
     for cell in cells:
         if cell.get("platform") != platform or cell.get("structure") != structure:
@@ -320,14 +331,14 @@ def cell_launch_agreement(records_by_phase, *, cells, phase_regimes, platform,
             pair = (str(record.get("symbol")), str(record.get("decoder")))
             allowed = cell_executes(cell, q256=int(rung), entry=entries.get(family))
             if execution_mode == "compiled" and (
-                    len(allowed) != 1 or any("+" in item for item in pair)):
+                    any("+" in item for item in pair) or (not graph_only and len(allowed) != 1)):
                 # Only the routed single-launch observation can be joined to
                 # a phase cell. A combined trace does not identify which of
                 # its branches the driven phase executed.
                 unattested += 1
                 unsupported += 1
                 continue
-            if execution_mode == "eager":
+            if execution_mode == "eager" or graph_only:
                 # THE PHASE LABEL IS NOT THE OBSERVATION.  The cell above was
                 # selected by the regime this phase DECLARES; what the machine
                 # ran is the record's own M, and the two are different facts.

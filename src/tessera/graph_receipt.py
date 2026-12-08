@@ -15,7 +15,10 @@ mode, run the tessera#508 equality set
 top-20 logprobs, batch 1 at prompt lengths 1..2000 and batches 2..8 admitted
 paused, 48 choices per pass, two passes per serve.  A graph choice is a
 MEMBER when its token ids and every top-20 list are bit-identical to the same
-choice of some eager run of the same batch. An arm is ``equal`` when every
+choice of some eager run of the same batch. Every arm, eager or graph, carries
+the same :data:`SHARED_ARM_SCOPE` and the header's image and Tessera source
+digest (:data:`ARM_HEADER_FIELDS`): only the compilation config separates them,
+or the pool judges another serve (tessera#1226). An arm is ``equal`` when every
 choice is a member and every captured FULL graph descriptor has a successful
 host replay in the same rank, process, owner and capture bound, and no owner
 recorded a replay failure.
@@ -28,10 +31,20 @@ from a stub to an artifact, from TP 1 to TP 2, or from one ``max_model_len``
 to another.
 
 THE SCREEN.  The equality set stops at 2048 tokens by construction: above
-GLM-5.3's ``index_topk`` the stock top-k writes its selection in arrival
-order and eager does not reproduce itself.  The long-context class is
-therefore recorded as a ``screens`` entry (membership against the eager pool's
-outcomes), never as part of the verdict.
+the sparse-attention threshold (:data:`SPARSE_THRESHOLD_KEYS`: GLM-5.3's
+``index_topk``, Qwen4's ``indexer_budget``, both 2048) the stock top-k writes
+its selection in arrival order and eager does not reproduce itself.  The
+long-context class is therefore recorded as a ``screens`` entry (membership
+against the eager pool's outcomes), never as part of the verdict.
+
+THE ARCHITECTURE.  Nothing in the rule is GLM-shaped.  Replay coverage reads
+the owner evidence the tessera#702 observer
+(``experiments/glm53_508_graph_qual/digest/usercustomize.py``) writes for
+every ``CudaGraphManager`` of vLLM's V2 runner, whatever the model: a serve
+with no ``max_seq_len`` class split (every Qwen4 serve) records
+``max_seq_len: null`` on each descriptor, which :func:`replayed_everything`
+accepts.  The model names its threshold under its own config key, and
+``runtime.interface`` names the vLLM interface the arms were inspected on.
 
 THE FABRIC (v2, CEO decision dec-1005-003356-6ba2).  A tensor-parallel serve
 reduces across the two Sparks over sockets or over RoCE, and the two are two
@@ -46,10 +59,10 @@ Schema ``tessera.graph_equals_eager.v2`` (JSON object):
 
 - ``schema``, ``verdict`` (``equal`` | ``not_equal``), ``issue``;
 - ``runtime``: ``image`` (by digest), ``fabric`` (``socket`` | ``roce`` |
-  ``none``), ``vllm``, ``interface`` (the ``glm53_graphs`` inspected
-  interface name);
+  ``none``), ``vllm``, ``interface`` (the inspected vLLM interface name);
 - ``tessera``: ``commit``, ``src_sha256``;
-- ``model``: ``path``, ``config_sha256``, ``index_topk``;
+- ``model``: ``path``, ``config_sha256``, and its sparse threshold under the
+  config's own key (:func:`sparse_threshold`);
 - ``equality_set``: ``name``, ``script_sha256``, ``choices_per_pass``;
 - ``eager_pool``: list of arm records;
 - ``arms``: list of graph arm records (``arm_schema`` ``tessera.graph_arm.v2`` names the job in
@@ -79,6 +92,21 @@ SCOPE_FIELDS = ("image", "model_config_sha256", "tessera_src_sha256", "compilati
                 "speculative_tokens", "max_model_len", "max_num_seqs", "tensor_parallel_size",
                 "fabric")
 
+#: The scope fields each arm record carries itself (:func:`attestation` reads them off the arm).
+ARM_SCOPE_FIELDS = ("compilation_config", "speculative_tokens", "max_model_len", "max_num_seqs",
+                    "tensor_parallel_size")
+#: The arm-local scope every eager and graph arm of one receipt shares: all of it but the
+#: compilation config, which is what separates a graph arm from its eager pool (tessera#1226).
+SHARED_ARM_SCOPE = tuple(f for f in ARM_SCOPE_FIELDS if f != "compilation_config")
+assert set(ARM_SCOPE_FIELDS) <= set(SCOPE_FIELDS)
+#: Each arm's own record of a header fact, ``(arm field, header block, header field)``: an arm
+#: measured on another image or Tessera tree is another serve (tessera#1226).
+ARM_HEADER_FIELDS = (("image", "runtime", "image"), ("src_sha256", "tessera", "src_sha256"))
+
+#: The text-config keys that name a model's sparse-attention selection threshold: GLM-5.3's
+#: indexer ``index_topk`` and Qwen4's QSA ``indexer_budget``.
+SPARSE_THRESHOLD_KEYS = ("index_topk", "indexer_budget")
+
 #: The fabrics a tensor-parallel serve reduces over; ``none`` is the one-rank serve's.
 FABRICS = ("socket", "roce")
 NO_FABRIC = "none"
@@ -101,6 +129,19 @@ def fabric_refusal(fabric: Any, tensor_parallel_size: Any) -> str | None:
         return (f"fabric {fabric!r} at tensor_parallel_size > 1: "
                 f"a tensor-parallel serve names one of {list(FABRICS)}")
     return None
+
+
+def sparse_threshold(text_config: Mapping) -> dict[str, int]:
+    """``{key: value}`` of the one sparse threshold a model's text config names, or raise.
+
+    The equality set's 2048-token bound and the long-context screen are stated
+    against this value, so a receipt that cannot name it is refused here.
+    """
+    found = {k: text_config[k] for k in SPARSE_THRESHOLD_KEYS if text_config.get(k) is not None}
+    if len(found) != 1 or not all(_positive_int(v) for v in found.values()):
+        raise ValueError(f"the model config must name exactly one positive sparse threshold "
+                         f"of {list(SPARSE_THRESHOLD_KEYS)}, got {found}")
+    return found
 
 
 def canonical(value: Any) -> str:
@@ -145,6 +186,18 @@ def population_refusal(receipt: dict) -> str | None:
     total = receipt.get("equality_set", {}).get("choices_per_pass")
     if type(total) is not int or total != CHOICES_PER_PASS:
         return "equality_set choices_per_pass contradicts the authoritative protocol"
+    first = (eager + graph)[0]
+    header = {f: (receipt.get(block) or {}).get(key) for f, block, key in ARM_HEADER_FIELDS}
+    if not all(isinstance(v, str) and v for v in header.values()):
+        return f"malformed receipt header: it names no image or Tessera source digest ({header})"
+    for arm in eager + graph:
+        missing = [f for f in (*SHARED_ARM_SCOPE, *header) if f not in arm]
+        differ = [f for f in SHARED_ARM_SCOPE if f not in missing
+                  and canonical(arm[f]) != canonical(first.get(f))]
+        differ += [f for f in header if f not in missing and arm[f] != header[f]]
+        if missing or differ:
+            return (f"arm {arm['name']} is not one measurement with arm {first['name']} and the "
+                    f"header: shared scope missing {missing}, differing {differ}")
     for records, role in ((eager, "eager"), (graph, "graph")):
         for arm in records:
             observed = arm.get("enforce_eager")
@@ -236,10 +289,7 @@ def attestation(receipt: dict, arm: dict) -> dict:
     return {"execution_mode": "compiled", "image": receipt["runtime"]["image"],
             "model_config_sha256": receipt["model"]["config_sha256"],
             "tessera_src_sha256": receipt["tessera"]["src_sha256"],
-            "compilation_config": arm["compilation_config"],
-            "speculative_tokens": arm["speculative_tokens"],
-            "max_model_len": arm["max_model_len"], "max_num_seqs": arm["max_num_seqs"],
-            "tensor_parallel_size": arm["tensor_parallel_size"],
+            **{f: arm[f] for f in ARM_SCOPE_FIELDS},
             "fabric": receipt["runtime"].get("fabric"), "arm": arm["name"]}
 
 
@@ -264,15 +314,9 @@ def verify(receipt: dict, serve: dict) -> str | None:
     edited to say ``equal`` without equal arms is refused.
     """
     try:
-        if not isinstance(receipt, dict):
-            return f"schema {type(receipt).__name__!r} is not {SCHEMA}"
-        schema = receipt.get("schema")
-        if isinstance(schema, str) and schema == SCHEMA_V1:
-            return (f"a {SCHEMA_V1} receipt names no fabric, so it cannot attest a card's serve; "
-                    f"produce a {SCHEMA} receipt")
-        if not isinstance(schema, str) or schema != SCHEMA:
-            shown = repr(schema) if isinstance(schema, str) else type(schema).__name__
-            return f"schema {shown} is not {SCHEMA}"
+        why = _schema_refusal(receipt)
+        if why:
+            return why
         if not isinstance(serve, Mapping):
             return f"the serve is a {type(serve).__name__}, not a mapping of {list(SCOPE_FIELDS)}"
         missing = [f for f in SCOPE_FIELDS if f not in serve]
@@ -288,18 +332,96 @@ def verify(receipt: dict, serve: dict) -> str | None:
         return f"malformed receipt ({type(exc).__name__})"
 
 
-def _verify(receipt: dict, serve: dict) -> str | None:
-    why = population_refusal(receipt)
+def equality_refusal(receipt: Any) -> str | None:
+    """Why this is not a v2 receipt whose own rule says ``equal``, or None. Scope-free.
+
+    What a contract cell's compiled ``graph_equality`` record cites
+    (``contract._compiled_graph_equality_scope``): the cell names its own
+    scope, so this checks only that the receipt is well formed and equal by
+    the rule; a card's serve is matched by :func:`verify`.
+    """
+    try:
+        return _schema_refusal(receipt) or _rederive(receipt)[1]
+    except Exception as exc:  # noqa: BLE001 -- the same public-boundary rule as verify
+        return f"malformed receipt ({type(exc).__name__})"
+
+
+#: The owner the observer names for the target model's graphs (vLLM's V2 runner).
+TARGET_OWNER = "ModelCudaGraphManager"
+
+
+def replayed_regimes(arm: dict) -> set[str]:
+    """The regimes of the target FULL graphs an arm replayed, in the contract's words.
+
+    The regime is the forward's total rows, as ``dispatch_spec.regime_of_m``
+    and the census read it: ``decode`` is a one-token forward, ``batch`` any
+    larger one (four one-token requests, or the M = 1 + k step of one-step MTP).
+    """
+    found = set()
+    for process in arm["graph"]["processes"]:
+        for key, owner in process["owner_evidence"].items():
+            if key.partition("@")[0] != TARGET_OWNER:
+                continue
+            for record in owner["replays"]:
+                found.add("decode" if record["tokens"] == 1 else "batch")
+    return found
+
+
+def citation_refusal(receipt: Any, *, image: str, regime: str) -> str | None:
+    """Why ``receipt`` cannot be a compiled cell's ``graph_equality`` citation, or None.
+
+    The cell names its image and regime, so the receipt must be equal by the
+    rule (:func:`equality_refusal`), measured on that image, and every graph
+    arm must have replayed a target graph of that regime.
+    """
+    why = equality_refusal(receipt)
     if why:
         return why
+    try:
+        if receipt["runtime"]["image"] != image:
+            return f"the receipt measured image {receipt['runtime']['image']!r}, not the cell's {image!r}"
+        missing = [arm["name"] for arm in receipt["arms"] if regime not in replayed_regimes(arm)]
+    except Exception as exc:  # noqa: BLE001 -- the same public-boundary rule as verify
+        return f"malformed receipt ({type(exc).__name__})"
+    if missing:
+        return (f"graph arm(s) {missing} replayed no target {regime} graph (decode: a one-token "
+                "forward; batch: two or more tokens)")
+    return None
+
+
+def _schema_refusal(receipt: Any) -> str | None:
+    if not isinstance(receipt, dict):
+        return f"schema {type(receipt).__name__!r} is not {SCHEMA}"
+    schema = receipt.get("schema")
+    if isinstance(schema, str) and schema == SCHEMA_V1:
+        return (f"a {SCHEMA_V1} receipt names no fabric, so it cannot attest a card's serve; "
+                f"produce a {SCHEMA} receipt")
+    if not isinstance(schema, str) or schema != SCHEMA:
+        shown = repr(schema) if isinstance(schema, str) else type(schema).__name__
+        return f"schema {shown} is not {SCHEMA}"
+    return None
+
+
+def _rederive(receipt: dict) -> tuple[dict | None, str | None]:
+    """The receipt re-derived by the rule, and why it is not ``equal`` (None when it is)."""
+    why = population_refusal(receipt)
+    if why:
+        return None, why
     rederived = finish({**receipt, "arms": [arm.copy() for arm in receipt["arms"]]})
     for entry in rederived["attests"]:
         why = fabric_refusal(entry["fabric"], entry["tensor_parallel_size"])
         if why:
-            return f"the receipt's arm {entry['arm']}: {why}"
+            return None, f"the receipt's arm {entry['arm']}: {why}"
     if rederived["verdict"] != receipt.get("verdict") or rederived["verdict"] != "equal":
         bad = [a["name"] for a in rederived["arms"] if not a["equal"]]
-        return f"verdict is {rederived['verdict']!r} by the rule (arms not equal: {bad})"
+        return None, f"verdict is {rederived['verdict']!r} by the rule (arms not equal: {bad})"
+    return rederived, None
+
+
+def _verify(receipt: dict, serve: dict) -> str | None:
+    rederived, why = _rederive(receipt)
+    if why:
+        return why
     want = {f: canonical(serve[f]) for f in SCOPE_FIELDS}
     for entry in rederived["attests"]:
         if all(canonical(entry[f]) == want[f] for f in SCOPE_FIELDS):
@@ -311,6 +433,7 @@ def _verify(receipt: dict, serve: dict) -> str | None:
             f"{differ}")
 
 
-__all__ = ["FABRICS", "NO_FABRIC", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "arm_equal",
+__all__ = ["ARM_HEADER_FIELDS", "ARM_SCOPE_FIELDS", "FABRICS", "NO_FABRIC", "SHARED_ARM_SCOPE", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "SPARSE_THRESHOLD_KEYS",
+           "TARGET_OWNER", "arm_equal", "citation_refusal", "equality_refusal",
            "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything",
-           "valid_dispatch_attempt", "verify"]
+           "replayed_regimes", "sparse_threshold", "valid_dispatch_attempt", "verify"]
