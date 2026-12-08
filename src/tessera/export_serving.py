@@ -2698,9 +2698,10 @@ class VerifiedShards:
     """Stage and hash the same bytes before giving safetensors a private path.
 
     Opening a shard also starts staging the shards after it in ``order`` -- the
-    order the export opens them -- on a pool, the next one always and more while
-    their bytes fit in ``ahead_bytes``, so their copy and hash run while this
-    shard's units do.  A refusal still surfaces when its shard is opened.
+    order the export opens them -- on a pool, while their bytes fit in
+    ``ahead_bytes``, so their copy and hash run while this shard's units do.
+    A shard staged ahead that failed (a full disk, a refusal) stages again when
+    it is opened, so every refusal surfaces at its own shard.
     """
 
     def __init__(self, source, directory, digests, inspected_shapes, order=(), ahead_bytes=0):
@@ -2710,33 +2711,50 @@ class VerifiedShards:
         self.directory = Path(directory)
         self.digests = digests
         self.inspected_shapes = inspected_shapes
-        self.sizes = {shard: (source / shard).stat().st_size for shard in order}
+        self.order = list(order)
         self.ahead_bytes = ahead_bytes
-        self._staged = {}
+        self._staged, self._ahead = {}, set()
         self._pool = ThreadPoolExecutor(default_intake_threads(), thread_name_prefix="stage-shard")
 
     def _stage(self, shard):
         staged = self.directory / shard
-        digest = hashlib.sha256()
-        with (self.source / shard).open("rb") as src, staged.open("xb") as dst:
-            while block := src.read(8 * 1024 * 1024):
-                digest.update(block)
-                dst.write(block)
-        if digest.hexdigest() != self.digests[shard]:
-            raise ValueError(f"source changed during export: source shard digest mismatch for {shard}")
-        with safe_open(str(staged), framework="pt") as handle:
-            for name, shape in self.inspected_shapes[shard].items():
-                if tuple(handle.get_slice(name).get_shape()) != shape:
-                    raise ValueError(f"source shard geometry differs from planning: {name}")
+        try:
+            digest = hashlib.sha256()
+            with (self.source / shard).open("rb") as src, staged.open("xb") as dst:
+                while block := src.read(8 * 1024 * 1024):
+                    digest.update(block)
+                    dst.write(block)
+            if digest.hexdigest() != self.digests[shard]:
+                raise ValueError(f"source changed during export: source shard digest mismatch for {shard}")
+            with safe_open(str(staged), framework="pt") as handle:
+                for name, shape in self.inspected_shapes[shard].items():
+                    if tuple(handle.get_slice(name).get_shape()) != shape:
+                        raise ValueError(f"source shard geometry differs from planning: {name}")
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+
+    def _submit(self, shard):
+        self._staged[shard] = self._pool.submit(self._stage, shard)
 
     def open(self, shard):
-        order, ahead = list(self.sizes), 0
-        later = order[order.index(shard) + 1:] if shard in self.sizes else []
-        for name in [shard, *later]:
-            if name != shard and (ahead := ahead + self.sizes[name]) > self.ahead_bytes and name != later[0]:
+        if shard in self._ahead:
+            self._ahead.remove(shard)
+            if self._staged[shard].exception() is not None:
+                self._submit(shard)
+        elif shard not in self._staged:
+            self._submit(shard)
+        room = self.ahead_bytes
+        for name in self.order[self.order.index(shard) + 1:] if shard in self.order else ():
+            try:
+                room -= (self.source / name).stat().st_size
+            except OSError:
+                break  # its own open refuses it, in order
+            if room < 0:
                 break
             if name not in self._staged:
-                self._staged[name] = self._pool.submit(self._stage, name)
+                self._ahead.add(name)
+                self._submit(name)
         self._staged[shard].result()
         return safe_open(str(self.directory / shard), framework="pt")
 
@@ -2870,7 +2888,7 @@ def _main(resources):
     ap.add_argument("--cached-intake-window-bytes", type=int, default=DEFAULT_INTAKE_WINDOW_BYTES,
                     help="bound on the estimated bytes the cached intake holds ahead of the "
                          "shard loop (source slices plus wires), and on the source shards staged "
-                         "beyond the next one, default 8 GiB")
+                         "ahead of the one in use, default 8 GiB")
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--encode-batch", type=int, default=1, metavar="UNITS",
                     help="fresh routed-expert encodes joined UNITS same-shape units per "

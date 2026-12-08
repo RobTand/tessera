@@ -460,23 +460,42 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
     assert not (output / "config.json").exists()
 
 
-def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
+def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
+    """``count`` one-tensor shards, a staging spy and shards whose first staging fails."""
+    import errno
     import hashlib
     import threading
 
     src, staging = tmp_path / "src", tmp_path / "staging"
     src.mkdir()
     staging.mkdir()
-    names = [f"model-{index}.safetensors" for index in range(3)]
+    names = [f"model-{index}.safetensors" for index in range(count)]
     for index, name in enumerate(names):
         save_file({"w": torch.full((4,), float(index))}, src / name)
     digests = {name: hashlib.sha256((src / name).read_bytes()).hexdigest() for name in names}
     started = {name: threading.Event() for name in names}
+    failing = set(fail_first)
     stage = export_serving.VerifiedShards._stage
-    monkeypatch.setattr(export_serving.VerifiedShards, "_stage",
-                        lambda self, shard: (started[shard].set(), stage(self, shard))[1])
-    verified = export_serving.VerifiedShards(src, staging, digests, dict.fromkeys(names, {"w": (4,)}),
-                                             order=names, ahead_bytes=(src / names[1]).stat().st_size)
+
+    def observed(self, shard):
+        started.get(shard, threading.Event()).set()
+        if shard in failing:
+            failing.remove(shard)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return stage(self, shard)
+
+    monkeypatch.setattr(export_serving.VerifiedShards, "_stage", observed)
+    return src, staging, names, digests, started
+
+
+def _verified(src, staging, names, digests, ahead_bytes, order=None):
+    return export_serving.VerifiedShards(src, staging, digests, dict.fromkeys(names, {"w": (4,)}),
+                                         order=names if order is None else order, ahead_bytes=ahead_bytes)
+
+
+def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
+    src, staging, names, digests, started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size)
     try:
         with verified.open(names[0]) as handle:
             assert started[names[1]].wait(60) and not started[names[2]].is_set()
@@ -486,6 +505,44 @@ def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
             assert handle.get_tensor("w").tolist() == [1.0] * 4
         with pytest.raises(ValueError, match=f"source shard digest mismatch for {names[2]}"):
             verified.open(names[2])
+    finally:
+        verified.close()
+
+
+def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
+    src, staging, names, digests, _started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size - 1)
+    submit, submitted = verified._pool.submit, []
+    verified._pool.submit = lambda stage, shard: (submitted.append(shard), submit(stage, shard))[1]
+    try:
+        with verified.open(names[0]) as handle:
+            assert handle.get_tensor("w").tolist() == [0.0] * 4
+        assert submitted == [names[0]]
+    finally:
+        verified.close()
+
+
+def test_a_failed_staging_ahead_stages_again_at_its_own_open(tmp_path, monkeypatch):
+    src, staging, names, digests, started = _source_shards(tmp_path, monkeypatch, fail_first=["model-1.safetensors"])
+    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size)
+    try:
+        verified.open(names[0]).__exit__(None, None, None)
+        assert started[names[1]].wait(60)
+        with verified.open(names[1]) as handle:
+            assert handle.get_tensor("w").tolist() == [1.0] * 4
+    finally:
+        verified.close()
+
+
+def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
+    src, staging, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=2)
+    order = [names[0], "model-gone.safetensors", names[1]]
+    verified = _verified(src, staging, names, digests, 1 << 30, order=order)
+    try:
+        with verified.open(names[0]) as handle:
+            assert handle.get_tensor("w").tolist() == [0.0] * 4
+        with pytest.raises(FileNotFoundError):
+            verified.open(order[1])
     finally:
         verified.close()
 
