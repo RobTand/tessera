@@ -6151,6 +6151,7 @@ and path loads through the non-executing resolver
 `tessera._dev.source_dependencies`. Tests that run the handwritten evidence tool
 declare its resolver in `tools/bazel/test_inputs.bzl` for both test lanes.
 A table of module names supplies import edges only to a caller that resolves names at runtime.
+Literal `pytest.importorskip` calls (including `modname=...` and `map(pytest.importorskip, (...))`) resolve in-repo modules into Bazel `deps`, while external packages remain optional skips (#2506).
 The evidence tracks `python -m` launches by module path.
 It records the loader modules that `runtime_contract.json` names as data of the contract validator.
 A package `__init__`'s function-level
