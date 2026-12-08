@@ -125,6 +125,16 @@ class _DraftLoad:
     def intercepted(self) -> set[str]:
         return {"model.embed_tokens"} | (self.heads if self.draft_heads else set())
 
+    def expected(self, head: bool) -> set[str]:
+        """The construction prefixes this load turns into placeholders."""
+        return self.heads if head else {"model.embed_tokens"}
+
+    def accepts(self, values: dict, head: bool) -> bool:
+        """Whether an intercepted construction is the one the interface builds."""
+        return (values.get("num_embeddings") == self.vocab_size
+                and values.get("embedding_dim") == self.hidden_size
+                and (not head or values.get("quant_config") is self.quant_config))
+
     @cached_property
     def shared_weights(self) -> set[str]:
         return (glm_mtp_vocab_weights(self.first_layer, self.layer_count, head=False)
@@ -337,15 +347,11 @@ def _constructor(original: Any, *, head: bool) -> Any:
             bound.apply_defaults()
             values = bound.arguments
             prefix = values.get("prefix")
-            expected = state.heads if head else {"model.embed_tokens"}
-            if prefix not in expected:
+            if prefix not in state.expected(head):
                 # Other vocab constructions remain real; verified source and
-                # exact counts below keep a changed GLM construction fail-closed.
+                # exact counts below keep a changed construction fail-closed.
                 return original(*args, **kwargs)
-            if (values.get("num_embeddings") != state.vocab_size
-                    or values.get("embedding_dim") != state.hidden_size
-                    or (head and values.get("quant_config") is not state.quant_config)
-                    or prefix in state.constructed):
+            if not state.accepts(values, head) or prefix in state.constructed:
                 raise RuntimeError("Tessera MTP unsupported vocabulary constructor shape/interface")
             state.constructed.append(prefix)
             return _UnallocatedVocabulary()
