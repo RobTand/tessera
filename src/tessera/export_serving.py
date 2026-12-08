@@ -2713,7 +2713,7 @@ class VerifiedShards:
         self.sizes = {shard: (source / shard).stat().st_size for shard in order}
         self.ahead_bytes = ahead_bytes
         self._staged = {}
-        self._pool = ThreadPoolExecutor(thread_name_prefix="stage-shard")
+        self._pool = ThreadPoolExecutor(default_intake_threads(), thread_name_prefix="stage-shard")
 
     def _stage(self, shard):
         staged = self.directory / shard
