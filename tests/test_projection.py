@@ -128,3 +128,15 @@ def test_serving_adapter_does_not_publish_the_producer_api():
                  "direct_consumer_resident_bytes"):
         assert not hasattr(projection_routes, name), name
     assert projection_routes.metadata is metadata
+
+
+def test_direct_consumer_without_prepared_roles_refuses_by_name(monkeypatch):
+    from types import SimpleNamespace
+    from tessera.serving import projection_routes
+
+    monkeypatch.setattr(projection_routes, "_install_mla", lambda: None)
+    scheme = {"family": "TESSERA_FP8", "rows": 64, "columns": 256, "roles": [["kv_b_proj", 64]]}
+    method = SimpleNamespace(process_weights_after_loading=lambda layer: None)
+    method = projection_routes.adapt_method(method, scheme, MLA, torch.nn.Module())
+    with pytest.raises(ValueError, match=f"^{MLA}: .*tessera_native"):
+        method.process_weights_after_loading(torch.nn.Module())
