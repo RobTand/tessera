@@ -14,10 +14,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
+import errno
 import hashlib
 import inspect
 import json
 import math
+import os
+import stat
 import struct
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -375,10 +378,41 @@ class CachedUnitIdentity:
                            "committed_units_served": served})
 
 
-def _local_filename(name: str) -> str:
+def _unit_file(name: str, *, absolute: bool = False) -> str:
+    """A leaf under the bundle root or, where ``absolute``, a normalized absolute path.
+
+    An absolute path reads a producer's immutable wire where it lies, with no copy
+    or link; the record's SHA-256 and length bind the bytes either way.
+    """
+    if (absolute and isinstance(name, str) and name.startswith("/") and not name.startswith("//")
+            and os.path.normpath(name) == name):
+        return name
     if not isinstance(name, str) or not name or Path(name).name != name or name in {".", ".."}:
-        raise ValueError(f"cached unit filename must be a local leaf: {name!r}")
+        spelling = "a local leaf or a normalized absolute path" if absolute else "a local leaf"
+        raise ValueError(f"cached unit filename must be {spelling}: {name!r}")
     return name
+
+
+def _open_following_no_link(path: Path) -> int:
+    """Open ``path`` one component at a time from ``/`` with ``O_NOFOLLOW``.
+
+    No symlink at any component is followed, even one swapped in while the
+    walk runs; a link refuses by name.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return os.open(path.name, flags | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"cached unit filename escapes bundle: {path}") from error
+        raise
+    finally:
+        os.close(directory)
 
 
 @dataclass(frozen=True)
@@ -479,7 +513,7 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
 def make_unit_record(blob: bytes, identity: dict, *, filename: str) -> dict:
     """Record a just-produced unit using the same validator as export intake."""
     _check_wire(blob, identity)
-    return {"file": _local_filename(filename), "blob_sha256": hashlib.sha256(blob).hexdigest(),
+    return {"file": _unit_file(filename), "blob_sha256": hashlib.sha256(blob).hexdigest(),
             "blob_bytes": len(blob), "identity": _json_copy(identity)}
 
 
@@ -525,7 +559,7 @@ def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
                         observed_wire: ObservedWire | None) -> ParsedArtifact:
     if set(record) != {"file", "blob_sha256", "blob_bytes", "identity"}:
         raise ValueError("cached unit record has missing or unknown fields")
-    _local_filename(record["file"])
+    _unit_file(record["file"], absolute=True)
     digest = None if observed_wire is None else _observed_digest(blob, observed_wire)
     if record["blob_bytes"] != len(blob) or record["blob_sha256"] != (
             digest if digest is not None else hashlib.sha256(blob).hexdigest()):
@@ -662,8 +696,8 @@ class CachedUnitBundle:
             self._bind_rooted(manifest, units)
         files = set()
         for key, record in units.items():
-            name = _local_filename(record["file"])
-            location = (str(self.roots[self.unit_roots[key]]), name)
+            name = _unit_file(record["file"], absolute=not rooted)
+            location = self.roots[self.unit_roots[key]] / name
             if location in files:
                 raise ValueError(f"duplicate cached unit filename: {name}")
             files.add(location)
@@ -676,11 +710,21 @@ class CachedUnitBundle:
         if self.children:
             return self.children[key].read(key)
         record = self.units[key]
-        root = self.roots[self.unit_roots[key]]
-        path = root / record["file"]
-        if root.resolve() != root or path.is_symlink() or path.resolve().parent != root:
-            raise ValueError(f"cached unit filename escapes bundle: {path}")
-        return path.read_bytes(), record
+        path = self.roots[self.unit_roots[key]] / record["file"]
+        descriptor = _open_following_no_link(path)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"cached unit file is not a regular file: {path}")
+            if info.st_size != record["blob_bytes"]:
+                raise ValueError("cached unit blob size/sha256 mismatch")
+            with open(descriptor, "rb", closefd=False) as wire:
+                blob = wire.read(info.st_size + 1)
+        finally:
+            os.close(descriptor)
+        if len(blob) != record["blob_bytes"]:
+            raise ValueError("cached unit blob size/sha256 mismatch")
+        return blob, record
 
     def _bind_composed(self, manifest, expected_units):
         """Join independently completed child manifests without changing receipts."""
