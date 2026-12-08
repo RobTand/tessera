@@ -1,9 +1,9 @@
 """Standalone folded-FP16 Wave32 projections for quantized E2M1 activations."""
 from collections.abc import Mapping
 from math import inf
-import weakref
 
 from .errors import GrammarError
+from .rdna_index_check import check_rdna_indices
 from .rdna_fragment_wire_a4 import (
     _geometry, _integer, _positive_fp32, decode_a4_fragment, physical_table_counts, prepared_bytes, repack_a4_stack,
     repack_a4_unit, resident_bytes,
@@ -39,47 +39,6 @@ def _resolve_all(tensors):
     return tuple(_resolve_neg(t) for t in tensors)
 
 
-_CHECKED_INDICES = {}
-
-
-def _evict_checked(ref, key):
-    entry = _CHECKED_INDICES.get(key)
-    if entry is not None and entry[0] is ref:
-        _CHECKED_INDICES.pop(key, None)
-
-
-def _check_indices(w, tiles, projections, groups):
-    indices = (w.expert_offsets, w.rate_offsets, w.kperm)
-    versions = (tiles, projections, w.words.numel(), *(t._version for t in indices))
-    if versions == getattr(w, "_checked_indices", None):
-        return
-    key = id(w.expert_offsets)
-    cached = _CHECKED_INDICES.get(key)
-    if (cached is not None and cached[0]() is w.expert_offsets
-            and cached[1]() is w.rate_offsets and cached[2]() is w.kperm
-            and cached[3] == versions):
-        object.__setattr__(w, "_checked_indices", versions)
-        return
-    ends, offsets, permutations = (t.tolist() for t in indices)
-    if ends[0] != 0 or ends[-1] != w.words.numel():
-        raise GrammarError("expert_offsets must cover the complete words plane")
-    original = list(range(groups))
-    for i, (prefix, perm) in enumerate(zip(offsets, permutations)):
-        rates = [hi - lo for lo, hi in zip(prefix, prefix[1:])]
-        if prefix[0] or rates != sorted(rates) or not 1 <= rates[0] <= rates[-1] <= 8:
-            raise GrammarError("rate_offsets must start at zero and contain sorted rates in 1..8")
-        if ends[i+1] - ends[i] != 16 * tiles * projections * prefix[-1]:
-            raise GrammarError("expert_offsets and rate_offsets disagree on the number of words")
-        if sorted(perm) != original:
-            raise GrammarError("kperm must contain every original K group once")
-    object.__setattr__(w, "_checked_indices", versions)
-    try:
-        ref = weakref.ref(w.expert_offsets, lambda r, k=key: _evict_checked(r, k))
-        _CHECKED_INDICES[key] = (ref, weakref.ref(w.rate_offsets), weakref.ref(w.kperm), versions)
-    except TypeError:
-        pass
-
-
 def _wire(w):
     import torch
 
@@ -101,7 +60,7 @@ def _wire(w):
         _tensor(getattr(w, name), shape, dtype, device, name)
     if w.words.data_ptr() % 16:
         raise GrammarError("words must be 16-byte aligned")
-    _check_indices(w, t, p, g)
+    check_rdna_indices(w, tiles=t, projections=p, groups=g, words_per_slot_rate=16)
     return e, p, g
 
 

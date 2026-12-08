@@ -1320,6 +1320,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "rdna_index_check",
+    srcs = [
+        "rdna_index_check.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "rdna_quant",
     srcs = [
         "rdna_quant.py",
@@ -1364,6 +1375,7 @@ ts_py_library(
         ":lazy_neg",
         ":moe_activation",
         ":rdna_fragment_wire",
+        ":rdna_index_check",
         ":rdna_quant",
         ":routed_class_dispatch",
         ":serving/__init__",
@@ -1391,6 +1403,7 @@ ts_py_library(
         ":errors",
         ":lazy_neg",
         ":rdna_fragment_wire_a4",
+        ":rdna_index_check",
         ":rdna_quant",
         ":routed_class_dispatch",
         ":tensor_storage",
@@ -1416,6 +1429,7 @@ ts_py_library(
         ":lazy_neg",
         ":moe_activation",
         ":rdna_fragment_wire",
+        ":rdna_index_check",
         ":rdna_quant",
         ":routed_class_dispatch",
         ":serving/__init__",
