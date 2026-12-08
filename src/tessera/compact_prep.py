@@ -540,8 +540,8 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     arity 1 the two are the same.
 
     ``tail`` cuts the last tile to whole ``tail`` code rows
-    (:func:`window_layout.tiled_rows`): its columns then hold
-    ``tail * rate / 32`` words each, in the same order (tessera#2694).
+    (:func:`window_layout.tiled_rows`): a cut tile of ``last`` code rows holds
+    ``last * rate / 32`` words a column, in the same order (tessera#2694).
     """
     from .kernel_window_gemv import Repacked
 
