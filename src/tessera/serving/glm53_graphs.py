@@ -185,16 +185,20 @@ def eager_ir_priority(config: Any) -> dict[str, list[str]]:
 
     Asked of vLLM itself, through the path an eager serve resolves by:
     ``KernelConfig.set_platform_defaults`` on a fresh kernel config, for this
-    serve's backend at compilation mode NONE.  A platform default that moves
+    serve's own parallel and compilation config at compilation mode NONE (vLLM
+    ``dae9b505a`` reads ``parallel_config`` and ``compilation_config.uses_rope_kernel()``
+    there, so a stand-in config would raise).  A platform default that moves
     moves this with it.
     """
+    import copy
+
     from vllm.config.compilation import CompilationMode
     from vllm.config.kernel import KernelConfig
 
-    no_codegen = SimpleNamespace(
-        model_config=None,
-        compilation_config=SimpleNamespace(backend=config.compilation_config.backend,
-                                           mode=CompilationMode.NONE))
+    compilation = copy.copy(config.compilation_config)
+    compilation.mode = CompilationMode.NONE
+    no_codegen = SimpleNamespace(model_config=None, parallel_config=config.parallel_config,
+                                 compilation_config=compilation)
     kernel = KernelConfig()
     kernel.set_platform_defaults(no_codegen)
     return {op: list(getattr(kernel.ir_op_priority, op)) for op in EAGER_IR_OPS}

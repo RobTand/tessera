@@ -387,3 +387,32 @@ def test_breakable_graphs_vllm_enabled_by_default_are_judged(monkeypatch, arch):
         gg.install_branch_capture(cfg, breakable=lambda: False)
     cfg.compilation_config.use_breakable_cudagraph = False
     assert gg.install_branch_capture(cfg, breakable=lambda: True) is False
+
+
+def test_eagers_ir_priority_is_asked_of_vllm_with_the_serves_own_config(monkeypatch):
+    """vLLM dae9b505a's ``set_platform_defaults`` reads ``parallel_config`` and calls
+    ``compilation_config.uses_rope_kernel()``; the eager view keeps both and only drops the
+    mode to NONE, on a copy, so the serve's own config is untouched."""
+    import sys
+
+    seen = {}
+
+    class KernelConfig:
+        def __init__(self):
+            self.ir_op_priority = NS(rms_norm=[], fused_add_rms_norm=[])
+
+        def set_platform_defaults(self, vllm_config):
+            seen["a2a"] = vllm_config.parallel_config.all2all_backend
+            cc = vllm_config.compilation_config
+            seen["rope"], seen["mode"] = cc.uses_rope_kernel(), cc.mode
+            order = ["native"] if cc.mode != "NONE" else ["vllm_c", "native"]
+            self.ir_op_priority = NS(rms_norm=order, fused_add_rms_norm=order)
+
+    monkeypatch.setitem(sys.modules, "vllm.config.compilation", NS(CompilationMode=NS(NONE="NONE")))
+    monkeypatch.setitem(sys.modules, "vllm.config.kernel", NS(KernelConfig=KernelConfig))
+    cfg = _config(arch=QWEN4, parallel=dict(all2all_backend="allgather_reducescatter"))
+    cfg.compilation_config.mode = "VLLM_COMPILE"
+    cfg.compilation_config.uses_rope_kernel = lambda: False
+    assert gg.eager_ir_priority(cfg) == EAGER_PRIORITY
+    assert seen == {"a2a": "allgather_reducescatter", "rope": False, "mode": "NONE"}
+    assert cfg.compilation_config.mode == "VLLM_COMPILE"
