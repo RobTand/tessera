@@ -4,7 +4,7 @@ The routed stack's rule from tessera#2694 (``test_e2m1_routed_tail.py``), for
 the dense roles of ``nvfp4_route``.  Held here on the CPU:
 
 * the dense launch reads a role's extent from its word count, and refuses at
-  load a count it cannot read;
+  load a count it cannot read, or a role it cannot index in int32;
 * a CUDA intake cuts the last tile, and an RDNA intake keeps it whole;
 * the RDNA repack refuses a cut unit by name;
 * the dense E2M1 price charges the cut layout's words, and a tied
@@ -15,7 +15,10 @@ The launch reads the cut tile on GB10 only:
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
+import torch
 
 from tessera import routed_fused_e2m1 as fe
 from tessera.compact_prep import prepare_window_lut_compact
@@ -60,6 +63,20 @@ def test_the_dense_launch_refuses_a_word_count_it_cannot_read(rows, tail):
     ``tail`` is refused at load, by name, and never reaches the launch."""
     why = fe.dense_role_reason(_unit(rows, tail))
     assert why is not None and f"whole {ITEM}-tuple items" in why
+
+
+@pytest.mark.parametrize("rate, refused", [(8, True), (7, False)])
+def test_the_dense_launch_refuses_a_role_it_cannot_index_in_int32(rate, refused):
+    """The native launch indexes rows, columns and a tile's words in int32
+    (``CLAIM_MAX``).  2^24 columns at rate 8 hold 2^31 words per tile: the
+    role is refused at load, by name, from its metadata alone.  At rate 7 the
+    words fit, and the next check (the column order) gives the reason."""
+    cols = 1 << 24
+    rep = SimpleNamespace(word_layout="legacy", tile_words=16 * rate * cols, runs=torch.tensor([[rate, 0, cols, 0]]),
+                          perm=torch.empty(0, dtype=torch.int32), words=torch.empty(0, dtype=torch.int32))
+    unit = SimpleNamespace(rep=rep, rows=32, cols=cols, window_bits=fe.WINDOW_BITS, arity=2, half=16)
+    why = fe.dense_role_reason(unit)
+    assert why is not None and ("int32" in why) is refused
 
 
 def test_a_cuda_intake_cuts_the_last_tile_and_an_rdna_intake_keeps_it():
