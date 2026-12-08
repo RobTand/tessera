@@ -4321,8 +4321,21 @@ name, and none refuses as before. The builder, the loader and the route record k
 runtime prefix. With `--draft-routes`, the route census also observes a stock `Qwen4ExpMTP`
 draft. `partition_qwen4_mtp_targets` takes the `mtp.*` declarations inside
 `mtp_num_hidden_layers` as the draft's. The draft's own `_remap_mtp_weight_name` maps each
-one to its draft module (`model.layers.{i}.*`). No quantized Qwen4 draft has been exported
-or served yet.
+one to its draft module (`model.layers.{i}.*`). The exporter below can write such a draft
+wire, but no quantized Qwen4 draft has been exported or served yet.
+
+The exporter encodes a Qwen4 MTP draft tensor (`mtp.*`) only when the plan selects it (tessera#2747).
+A plan that names no draft module keeps the draft at source precision and in `ignore`, as before.
+One selected member admits its whole fused group (`fused_module`), so a group never splits between a wire and the source.
+A packed or 2D expert tensor is selected by its stack key `<moe>.experts`, as the plan keys every stack.
+The draft is outside `BODY_LAYER`, so a `--layers` smoke bound always stops before it, and a plan that gives it a rung under such a bound is refused.
+The construction gate judges an `mtp.*` module by the construction entry of the draft architecture (`Qwen4ExpMTP`), never by the body's entry.
+Without that entry the module is `uncensused`.
+`tools/tessera_construction_census.py --draft-mtp` records that entry.
+It builds the draft as stock `load_eagle_model` does, under `{"method": "mtp", "num_speculative_tokens": 1}`.
+The draft module's own `get_draft_quant_config` reads the checkpoint, not the installed quant config, so the census gives the probe to that binding.
+A draft module without that binding is refused, because the probe would never be called.
+The flag records the stock view only.
 
 The route census may additionally request the stock one-token GLM MTP
 speculative mode (tessera#631). It partitions the checkpoint's original

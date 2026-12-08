@@ -101,3 +101,48 @@ def test_input_width_variants_do_not_hide_offers_but_missing_offers_do(monkeypat
             assert classify_construction(entry, layer.prefix)[0] == expected
         assert rows["linears"][0]["input_sizes"] == [4, 8]
         assert [item["input_size"] for item in rows["linears"][0]["instances"]] == [4, 8]
+
+
+def test_the_mtp_draft_census_hands_the_probe_to_the_drafts_own_binding(monkeypatch):
+    """tessera#2747: the draft asks its module's get_draft_quant_config, which reads the
+    checkpoint, so the probe must answer there for the build and be removed after."""
+    import contextlib
+    import types
+    from types import SimpleNamespace as NS
+
+    pytest.importorskip("torch")
+    module = types.ModuleType("fake_qwen4_mtp")
+    module.get_draft_quant_config = lambda config: "the checkpoint's quant config"
+    Draft = type("Qwen4ExpMTP", (), {"__module__": "fake_qwen4_mtp"})
+    monkeypatch.setitem(sys.modules, "fake_qwen4_mtp", module)
+    seen = {}
+
+    def initialize_model(*, vllm_config, model_config):
+        seen.update(vllm=vllm_config, model=model_config,
+                    quant=sys.modules[Draft.__module__].get_draft_quant_config(vllm_config))
+        return Draft()
+
+    utils = types.ModuleType("vllm.model_executor.model_loader.utils")
+    utils.get_model_architecture = lambda config: (Draft, "Qwen4ExpMTP")
+    utils.initialize_model = initialize_model
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.utils", utils)
+    draft_config, overridden, probe = NS(dtype=None), NS(), object()
+    config = NS(speculative_config=NS(draft_model_config=draft_config,
+                                      apply_draft_overrides=lambda _: overridden))
+    model, got_probe, got_config, got_model = census._build_mtp_draft(
+        config, probe, "meta", lambda dtype: contextlib.nullcontext())
+    assert isinstance(model, Draft) and got_probe is probe and got_model is draft_config
+    assert seen == {"vllm": overridden, "model": draft_config, "quant": probe}
+    assert got_config is overridden
+    assert module.get_draft_quant_config(None) == "the checkpoint's quant config"
+    del module.get_draft_quant_config
+    with pytest.raises(ValueError, match="without get_draft_quant_config"):
+        census._build_mtp_draft(config, probe, "meta", lambda dtype: contextlib.nullcontext())
+
+
+def test_the_mtp_draft_census_records_the_stock_view_only(config_dir):
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "tools/tessera_construction_census.py"), str(config_dir),
+         str(config_dir / "out.json"), "--dry-run", "--draft-mtp", "--runtime-image", "x"],
+        cwd=ROOT, capture_output=True, text=True)
+    assert result.returncode == 2 and "--draft-mtp records the stock view" in result.stderr
