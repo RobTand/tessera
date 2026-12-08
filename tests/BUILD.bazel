@@ -6750,6 +6750,7 @@ ts_py_library(
         "//src/tessera:serving/embedding",
         "//src/tessera:serving/endpoint_runtime",
         "//src/tessera:serving/lane",
+        "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/scheme",
         "//src/tessera:unit_artifact",
         ":serving_dispatch_support",
