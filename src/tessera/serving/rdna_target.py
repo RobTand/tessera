@@ -192,6 +192,11 @@ def units_from_grouped_bundle(bundle, context: str) -> list:
 
     units = []
     for e in range(experts):
+        if int(total_words[e]) != n_tiles * int(tile_words[e]):
+            raise GrammarError(
+                f"{context} expert {e}: RDNA repacking reads {n_tiles} whole {TILE_ROWS}-row tiles of "
+                f"{int(tile_words[e])} words, and the stack holds {int(total_words[e])} words (a CUDA routed "
+                "E2M1 stack cuts its last tile, tessera#2694)")
         words_e = (
             bundle.words_all[int(word_off[e]):int(word_off[e]) + int(total_words[e])].contiguous()
             if words_flat else bundle.words_all[e].contiguous()

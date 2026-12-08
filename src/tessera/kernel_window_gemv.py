@@ -494,7 +494,7 @@ def require_legacy_word_layout(word_layout: str, reader: str) -> None:
 class Repacked:
     """The BODY plane in tile order (see the module docstring)."""
 
-    words: torch.Tensor        # int32 [n_tiles * tile_words] on the device
+    words: torch.Tensor        # int32 [rows_p * tile_words / TILE_ROWS] on the device (a cut last tile holds fewer)
     tile_words: int
     n_tiles: int
     rows: int

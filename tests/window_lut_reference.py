@@ -18,8 +18,9 @@ from tessera.lane_planes import lut_scale_bytes, pack_scale_nibbles
 from tessera.manifest import BodyKind, ScalePlaneKind
 from tessera.slicing import slice_unit
 from tessera.unit_artifact import _window_unit, build_unit_artifact
+from tessera.window_layout import TILE_ROWS
 
-from window_pack_reference import pack_bitstream
+from window_pack_reference import cut_tail, pack_bitstream
 
 
 def window_blob(q256, *, rows=512, cols=512, seed=0, global_scale=1.0,
@@ -48,13 +49,14 @@ def window_blob(q256, *, rows=512, cols=512, seed=0, global_scale=1.0,
     return build_unit_artifact(unit, name, grid, int(q256) * 2, fixture_id=None)[2]
 
 
-def prepare_reference(wire, *, rows=None, cols=None, device="cpu", scratch=None):
-    """Independent test substitute for hardware packing, not for validation."""
+def prepare_reference(wire, *, rows=None, cols=None, device="cpu", scratch=None, tail=TILE_ROWS):
+    """Independent test substitute for hardware packing, not for validation;
+    ``tail`` is ``prepare_window_lut_compact``'s."""
     assert torch.device(device).type == "cpu"
     parsed = _window_unit(wire.metadata, "cpu")
     unit = (slice_unit(parsed, rows=rows, cols=cols)
             if rows is not None or cols is not None else parsed.unit)
-    rep = pack_bitstream(unit.body_bits, unit.rates)
+    rep = cut_tail(pack_bitstream(unit.body_bits, unit.rates), tail)
     state = getattr(unit, "initial_state", None)
     if state is None:
         state = torch.zeros(rep.cols, dtype=torch.int32)
