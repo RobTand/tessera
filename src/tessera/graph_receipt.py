@@ -353,8 +353,9 @@ TARGET_OWNER = "ModelCudaGraphManager"
 def replayed_regimes(arm: dict) -> set[str]:
     """The regimes of the target FULL graphs an arm replayed, in the contract's words.
 
-    ``decode`` is one query token per request; ``batch`` is two or more (the
-    M = 1 + k verification step of one-step MTP).
+    The regime is the forward's total rows, as ``dispatch_spec.regime_of_m``
+    and the census read it: ``decode`` is a one-token forward, ``batch`` any
+    larger one (four one-token requests, or the M = 1 + k step of one-step MTP).
     """
     found = set()
     for process in arm["graph"]["processes"]:
@@ -362,8 +363,7 @@ def replayed_regimes(arm: dict) -> set[str]:
             if key.partition("@")[0] != TARGET_OWNER:
                 continue
             for record in owner["replays"]:
-                query = record["uniform_token_count"] or record["tokens"] // record["num_reqs"]
-                found.add("decode" if query == 1 else "batch")
+                found.add("decode" if record["tokens"] == 1 else "batch")
     return found
 
 
@@ -384,8 +384,8 @@ def citation_refusal(receipt: Any, *, image: str, regime: str) -> str | None:
     except Exception as exc:  # noqa: BLE001 -- the same public-boundary rule as verify
         return f"malformed receipt ({type(exc).__name__})"
     if missing:
-        return (f"graph arm(s) {missing} replayed no target {regime} graph (decode: one query "
-                "token per request; batch: two or more)")
+        return (f"graph arm(s) {missing} replayed no target {regime} graph (decode: a one-token "
+                "forward; batch: two or more tokens)")
     return None
 
 

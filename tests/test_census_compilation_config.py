@@ -361,23 +361,42 @@ def _toy_cudagraph_utils():
 
 def test_full_replay_records_each_full_capture_before_the_post_capture_warmup():
     """vLLM dae9b505a runs an M1 dummy forward after capture_model; the generation phase must be
-    the M2 capture, not whatever ran last."""
+    the M2 capture, not whatever ran last. Only routes emitted inside the FULL forward count: a
+    stale record written before it (compute_logits' lm_head at startup) is not the capture's."""
+    from contextlib import contextmanager
+
     tool = _tool()
     utils = _toy_cudagraph_utils()
+    sink = {"events": None}
+
+    @contextmanager
+    def observe():
+        sink["events"] = []
+        try:
+            yield sink["events"]
+        finally:
+            sink["events"] = None
 
     class Model:
-        shape = None
+        def __init__(self):
+            self.proj, self.lm_head, self.other = NS(), NS(), NS()
+
+        def named_modules(self):
+            return iter([("proj", self.proj), ("lm_head", self.lm_head)])
 
         def forward(self, m):
-            self.shape = f"M{m}:N8:K8"
+            if sink["events"] is not None:
+                sink["events"].append((self.proj, {"shape": f"M{m}:N8:K8", "storage_id": "x"}))
+                sink["events"].append((self.other, {"shape": "M9:N8:K8"}))  # not this model's
 
-    captured = tool.install_capture_census(utils, read=lambda model: {"p": {"shape": model.shape}})
     model = Model()
+    model.lm_head.stale = {"shape": "M64:N8:K8"}      # a record from before the capture
+    captured = tool.install_capture_census(utils, observe=observe, fields=("shape",))
     utils.ModelCudaGraphManager([NS(num_tokens=2, num_reqs=1)]).capture(model)
     utils.CudaGraphManager([NS(num_tokens=9, num_reqs=1)]).capture(lambda d: lambda m: None)
     model.forward(1)                                  # the post-capture dummy run
-    assert captured == {(2, 1): {"p": {"shape": "M2:N8:K8"}}}
-    assert tool.generation_capture(captured, 2) == {"p": {"shape": "M2:N8:K8"}}
+    assert captured == {(2, 1): {"proj": {"shape": "M2:N8:K8"}}}
+    assert tool.generation_capture(captured, 2) == {"proj": {"shape": "M2:N8:K8"}}
     with pytest.raises(SystemExit, match="no FULL capture of one request at M1"):
         tool.generation_capture(captured, 1)
 

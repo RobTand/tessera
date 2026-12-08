@@ -31,6 +31,7 @@ drive these with doubles and the answers are vLLM's own members at serve time.
 """
 from __future__ import annotations
 
+import bisect
 from typing import Any
 
 __all__ = ["EAGER_IR_OPS", "branch_bound", "branch_capture_bounds", "graph_mode",
@@ -111,15 +112,17 @@ def padded_families(config: Any, graph: Any) -> list[tuple[str, list[int]]]:
     draft = num_draft_tokens(config)
     query = 1 + draft
     families = []
+    full = name in ("FULL_DECODE_ONLY", "FULL_AND_PIECEWISE")
     requests = getattr(config.compilation_config, "decode_cudagraph_capture_request_sizes", None)
-    if name in ("FULL_DECODE_ONLY", "FULL_AND_PIECEWISE") and requests is not None:
+    if full and requests is not None:
         # vLLM dae9b505a keys decode graphs by the resolved request grid; the token list
         # also holds prefill sizes, which no decode batch replays.
-        captured = sorted({n for n in requests if 0 < n <= max_num_seqs})
+        captured = _captured_decode_requests(config.compilation_config, requests,
+                                             max_num_seqs, query)
         if captured:
             families.append(("target verification and draft prefill" if draft else "decode",
                              [n * query for n in range(1, captured[-1]) if n not in captured]))
-    elif name in ("FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"):
+    elif full:
         ceiling = min(max_num_seqs * query, sizes[-1])
         uniform = {-(-n // query) * query for n in sizes}
         uniform = sorted(n for n in uniform if n <= ceiling)
@@ -127,14 +130,32 @@ def padded_families(config: Any, graph: Any) -> list[tuple[str, list[int]]]:
             families.append(("target verification and draft prefill" if draft else "decode",
                              [n * query for n in range(1, max_num_seqs + 1)
                               if n * query < uniform[-1] and n * query not in uniform]))
-        if draft >= 2:
-            steps = [n for n in sizes if n <= max_num_seqs]
-            if steps:
-                families.append(("draft decode",
-                                 [n for n in range(1, steps[-1]) if n not in steps]))
+    if full and draft >= 2:
+        steps = [n for n in sizes if n <= max_num_seqs]
+        if steps:
+            families.append(("draft decode",
+                             [n for n in range(1, steps[-1]) if n not in steps]))
     if name in ("PIECEWISE", "FULL_AND_PIECEWISE"):
         families.append(("mixed", [n for n in range(1, sizes[-1]) if n not in sizes]))
     return [(family, counts) for family, counts in families if counts]
+
+
+def _captured_decode_requests(compilation: Any, requests: Any, max_num_seqs: int,
+                              query: int) -> list[int]:
+    """The request counts vLLM dae9b505a captures decode graphs at, for one query length.
+
+    ``compilation.decode_cudagraph_capture_shapes``: the token cap
+    (``decode_cudagraph_capture_max_tokens``, unbounded while unresolved)
+    limits the requests a graph holds; the first size above the limit is
+    captured at it, and larger ones are unreachable, so their batches run
+    eager, unpadded.
+    """
+    cap = getattr(compilation, "max_cudagraph_capture_size", None) or max_num_seqs * query
+    cap = min(cap, getattr(compilation, "max_decode_cudagraph_capture_tokens", None) or cap)
+    limit = min(max_num_seqs, cap // query)
+    sizes = sorted(set(requests))
+    reachable = sizes[: bisect.bisect_left(sizes, limit) + 1]
+    return sorted({min(n, limit) for n in reachable}) if limit >= 1 else []
 
 
 def padded_token_counts(config: Any, graph: Any) -> list[int]:

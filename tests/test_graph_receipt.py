@@ -410,6 +410,17 @@ def test_a_citation_must_match_the_cells_image_and_regime(regime):
     assert why is None if regime == "batch" else "replayed no target decode graph" in why
 
 
+def test_the_replay_regime_is_the_forwards_total_rows():
+    """Four one-token requests are a four-row forward: the batch regime, as regime_of_m reads it,
+    never decode."""
+    arm = _arm()
+    four = dict(mode="FULL", tokens=4, num_reqs=4, max_seq_len=None, uniform_token_count=1,
+                max_query_len=None, num_active_loras=0, num_ubatches=1)
+    for owner in arm["graph"]["processes"][0]["owner_evidence"].values():
+        owner.update(captured=[four], replays=[dict(four, count=3)])
+    assert gr.replayed_regimes(arm) == {"batch"}
+
+
 def test_a_citation_of_an_unequal_or_v1_receipt_is_refused():
     cell = {"id": "c", "regime": "decode", "runtime": {"image": IMAGE}, "evidence": {"kl": [
         {"kind": "graph_equality", "execution_modes": ["compiled"], "receipt": "r.json"}]}}

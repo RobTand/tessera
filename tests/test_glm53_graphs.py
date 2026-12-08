@@ -429,6 +429,31 @@ def test_a_padded_resolved_decode_grid_is_an_eager_gap_whatever_the_token_list_h
     assert gg.eager_gaps(cfg, breakable=False) == []
 
 
+def test_a_decode_batch_above_the_token_cap_runs_eager_and_is_not_padded():
+    """vLLM dae9b505a captures min(n, limit) for the reachable request sizes, limit set by the
+    decode token cap: at a cap of 2 tokens, [1, 2, 4] captures [1, 2] and batch 3 runs eager."""
+    cfg = _config(arch=QWEN4, max_num_seqs=4, sizes=(1, 2), custom_ops=["all"],
+                  priority=EAGER_PRIORITY)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = [1, 2, 4]
+    cfg.compilation_config.max_cudagraph_capture_size = 2
+    assert gg.eager_gaps(cfg, breakable=False) == []
+    cfg.compilation_config.max_cudagraph_capture_size = 3   # 4 is reachable, captured at 3
+    assert gg.eager_gaps(cfg, breakable=False) == []
+    cfg.compilation_config.max_cudagraph_capture_size = 4
+    assert any("[3]" in g for g in gg.eager_gaps(cfg, breakable=False))
+
+
+def test_draft_decode_padding_is_judged_on_the_resolved_grid_too():
+    """At k = 2 the drafter's one-token decode graphs sit on their own grid; a dense target grid
+    does not make them unpadded."""
+    spec = NS(method="mtp", num_speculative_tokens=2, draft_model_config=NS(hf_text_config=NS()))
+    tokens = sorted({1, 2, 4, 8} | {3 * n for n in range(1, 9)})
+    cfg = _config(arch=QWEN4, spec=spec, max_num_seqs=8, sizes=tokens, custom_ops=["all"],
+                  priority=EAGER_PRIORITY)
+    cfg.compilation_config.decode_cudagraph_capture_request_sizes = list(range(1, 9))
+    assert any("[5, 7]" in g for g in gg.eager_gaps(cfg, breakable=False))
+
+
 def test_the_capture_pin_sets_the_decode_request_grid_where_vllm_has_one():
     spec = NS(method="mtp", num_speculative_tokens=1, draft_model_config=NS(hf_text_config=NS()))
     cfg = _config(arch=QWEN4, spec=spec, max_num_seqs=2, sizes=())

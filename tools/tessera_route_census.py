@@ -1380,19 +1380,23 @@ def graph_mode_refusal(graph_mode, *, compiled, compilation_config):
     return None
 
 
-def install_capture_census(cudagraph_utils, read=None):
+def install_capture_census(cudagraph_utils, observe=None, fields=None):
     """Record the target's route records at each FULL capture, keyed by its descriptor.
 
     A replay writes no record, and vLLM ``dae9b505a`` runs an M1 dummy forward
     after ``capture_model`` (``gpu_worker``), so the records left when ``LLM()``
     returns are not the captured launches. The target's
     ``ModelCudaGraphManager.capture`` names the model; the base capture loop
-    calls each descriptor's ``forward_fn(FULL)`` inside the capture, and the
-    records are read right after it. Host attributes only. In-process engines
-    only: a worker in another process never sees this patch.
+    calls each descriptor's ``forward_fn(FULL)`` inside the capture. Only the
+    routes emitted during that call are kept (``telemetry.observe_routes``):
+    a record written before it, such as ``compute_logits``' ``lm_head`` record
+    from startup profiling, is not the captured forward's. Host metadata only.
+    In-process engines only: a worker in another process never sees this patch.
     Returns ``{(num_tokens, num_reqs): records}``, filled as the engine captures.
     """
-    read = census if read is None else read
+    if observe is None:
+        from tessera.serving.telemetry import ROUTE_FIELDS, observe_routes
+        observe, fields = observe_routes, ROUTE_FIELDS
     base, model_manager = cudagraph_utils.CudaGraphManager, cudagraph_utils.ModelCudaGraphManager
     model_capture, capture = model_manager.capture, base.capture
     captured, state = {}, {"model": None}
@@ -1413,9 +1417,19 @@ def install_capture_census(cudagraph_utils, read=None):
             forward_fn = create_forward_fn(desc)
 
             def forward(mode):
-                out = forward_fn(mode)
-                if getattr(mode, "name", None) == "FULL":
-                    captured[(desc.num_tokens, desc.num_reqs)] = read(model)
+                if getattr(mode, "name", None) != "FULL":
+                    return forward_fn(mode)
+                with observe() as events:
+                    out = forward_fn(mode)
+                names = {id(module): name for name, module in model.named_modules()}
+                records = {}
+                for layer, values in events:  # the last emission per module wins
+                    if id(layer) in names and values is not None:
+                        record = {k: v for k, v in values.items() if k in fields}
+                        if hasattr(layer, "tessera_routed_groups"):
+                            record["routed_groups"] = layer.tessera_routed_groups
+                        records[names[id(layer)]] = record
+                captured[(desc.num_tokens, desc.num_reqs)] = records
                 return out
             return forward
         return capture(self, create, *args, **kwargs)
