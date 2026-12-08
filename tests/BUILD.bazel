@@ -3225,6 +3225,7 @@ ts_py_library(
         "test_doc_alphabet_70.py",
         "test_doc_route_71.py",
         "test_doc_scope_69.py",
+        "test_e2m1_dense_tail.py",
         "test_e2m1_routed_tail.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
@@ -6620,6 +6621,43 @@ ts_py_library(
         "//src/tessera:manifest",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
+    name = "test_e2m1_dense_tail",
+    path = "tests/test_e2m1_dense_tail.py",
+    library = ":test_e2m1_dense_tail_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_e2m1_dense_tail.bytes",
+    path = "tests/test_e2m1_dense_tail.py",
+    library = ":test_e2m1_dense_tail_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_e2m1_dense_tail_lib",
+    srcs = [
+        "test_e2m1_dense_tail.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:window_layout",
+        ":window_lut_reference",
     ],
 )
 
@@ -12552,6 +12590,7 @@ ts_py_library(
         "test_doc_alphabet_70.py",
         "test_doc_route_71.py",
         "test_doc_scope_69.py",
+        "test_e2m1_dense_tail.py",
         "test_e2m1_routed_tail.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",

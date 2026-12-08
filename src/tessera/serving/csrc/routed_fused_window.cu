@@ -4530,8 +4530,11 @@ void dense_forward_fp4(
     // multiple of 32 keeps the plane's 16-byte parts whole.
     check_wire(K, tile_words, slot_words, RATE_MAX);
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX && N % 32 == 0, "the role's rows must be a positive multiple of 32");
-    // A dense role keeps whole tiles (``prepare_window_lut_compact``'s default).
-    const int64_t rows_p = ceil_blocks(N / 2, fp4::TILE_TUPLES) * fp4::TILE_TUPLES;
+    // The role's extent is its word count (``held_rows``); check_projection judges it.
+    const int64_t held = words.dim() == 2 ? words.size(1) : 0;
+    const int64_t rows_p = held * fp4::TILE_TUPLES / tile_words;
+    TORCH_CHECK(rows_p * tile_words == held * fp4::TILE_TUPLES, "the role's ", held, " words are not whole tuples at ",
+                tile_words, " words per ", fp4::TILE_TUPLES, " tuples");
     fp4::check_projection(words, codes, init, has_init, plane, lut, ratio, runs, dsc, 1, K, N, tile_words, rows_p,
                           "the role");
     auto executed = terms.counters(M, 1);
