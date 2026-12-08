@@ -2837,7 +2837,7 @@ def _main(resources):
     ap.add_argument("--target-platform", type=validate_platform_token,
                     help="price routed lookup tables for this platform (for example, sm_86)")
     ap.add_argument("--shared-candidate-pricing", action="store_true",
-                    help="add versioned per-process/rank replay-table composition; legacy unit prices stay intact")
+                    help="refused: no export lane emits the replay groups this pricing needs (#2243)")
     ap.add_argument("--grid", default="E2M1x2",
                     help="default grid per Linear: E2M1, E2M1x2 (NVFP4), E4M3 (FP8) or BF16 (W16A16)")
     ap.add_argument("--q256", type=int, default=896, help="default body bits per 256 weights")
@@ -2978,6 +2978,10 @@ def _main(resources):
                     help="write research checkpoints with an unsupported wire or activation operator. "
                          "The manifest records each refusal in serving_gate.unserveable_overrides.")
     args = ap.parse_args()
+    if args.shared_candidate_pricing:
+        # No encoder emits replay groups since the dense trellis producer was removed (a5e48082b),
+        # and pricing requires them for every NVFP4 module: refuse before any output exists.
+        raise SystemExit("--shared-candidate-pricing is unsupported: no export lane emits replay groups")
     dense_phase = args.encode_dense_only or args.dense_cache is not None
     cached_export = dense_phase or args.cached_units is not None or args.cached_expert_units is not None
     if args.stock_twin is not None:
@@ -3130,8 +3134,6 @@ def _main(resources):
         if isinstance(choice, dict):
             if dense_phase:
                 raise SystemExit(f"{EMBEDDING_WEIGHT}: embedding_gather does not support the dense handoff")
-            if args.shared_candidate_pricing:
-                raise SystemExit(f"{EMBEDDING_WEIGHT}: --shared-candidate-pricing does not price embedding_gather")
             if args.partition or args.cached_units or required_lanes:
                 raise SystemExit(f"{EMBEDDING_WEIGHT}: embedding_gather does not support --partition, "
                                  "--cached-units or --require-lane")
@@ -3971,13 +3973,6 @@ def _main(resources):
     config_groups: dict[str, dict] = {}
     units: dict[str, dict] = {}
     module_records: dict[str, dict] = {}
-    module_replay_groups: dict[str, list[dict]] = {}
-    if args.shared_candidate_pricing and args.partition:
-        raise SystemExit("--shared-candidate-pricing requires a whole artifact, not a serving part")
-    if args.shared_candidate_pricing and is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
-        raise SystemExit(
-            f"--shared-candidate-pricing is CUDA-only and cannot be combined with --target-platform {args.target_platform!r}"
-        )
     twin_modules: dict[str, list[str]] = {NVFP4: [], FP8: [], BF16: []}
     twin_records: dict[str, dict] = {}
     # No seed: every ignored module is named from the tensor that was passed
@@ -4764,10 +4759,6 @@ def _main(resources):
     }
     if args.target_platform is not None:
         manifest["target_platform"] = args.target_platform
-    if args.shared_candidate_pricing:
-        from tessera.serving_parts import shared_candidate_pricing
-        manifest["shared_candidate_resident_pricing"] = shared_candidate_pricing(
-            module_records, module_replay_groups)
     if partition_record is not None:
         partition_record["output_sha256"] = dict(zip(output_shards, sha256_files(
             [args.out / shard for shard in output_shards])))
