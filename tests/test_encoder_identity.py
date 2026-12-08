@@ -255,12 +255,14 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
         assert (contribution == b"") is neutral, case.label
         if not neutral:
             assert contribution.endswith(encoded), case.label
-        # The layout change (#144) and the refit fix (#360) moved these witnesses.
+        # The layout change (#144), refit fix (#360) and fractional importance
+        # placement (#2727) moved these witnesses.
         if case.label in {
             "e4m3-1024/window-channel-unraised-boundary",
             "e4m3-1024/window-channel-refit-cancellation",
             "e2m1-768/s6b", "e2m1-768/diagonals", "e2m1-256/completion",
             "e2m1-768/release", "e2m1-768/shard",
+            "e4m3-640/channel+activation-fractional",
         }:
             assert not neutral, f"{case.label} matches its superseded baseline {computed}"
 

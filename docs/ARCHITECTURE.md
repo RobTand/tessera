@@ -7535,8 +7535,8 @@ mixed-rate BF16_K1@1088 with LDLQ on at the default refit schedule, and every
 and 2, completion level 0 and above, span 1 and 2, and the reach floor.
 
 The batched entry points are `export.encode_linears_planes` /
-`export.encode_linears`: one recipe, one rate schedule and one set of forests
-for the batch, per-unit inputs either as sequences (`ldl`, `refit_metric`,
+`export.encode_linears`: one recipe and one set of forests
+for the batch, per-unit inputs either as sequences (`ldl`, `ldl_diag`, `refit_metric`,
 `refit_metric_trailing`) or as `per_unit`, one `ActivationSource.for_unit`
 mapping per weight, whose non-tensor keys (`ldl_block`, `refit_reach_floor`,
 `refit_gauss_seidel`) must agree across the batch, including presence: each
@@ -7545,6 +7545,49 @@ disagreement is refused by key before fixture computation. A producer hands a
 list of same-shape, same-rung units -- an
 expert stack's projections are the natural batch -- and gets each unit's
 `ExportedUnit` in order.
+
+### 3.1c Post-LDL `D_b * W^2` importance-placed fractional column schedules (tessera#2727)
+
+On any fractional rung whose canonical Bresenham schedule carries two adjacent
+rates `(r_lo, n_lo) + (r_lo + 1, n_hi)` (`n_hi > 0`) and where Hessian/LDL
+calibration is active (`ActivationSource` with `ldlq_sigma is not None`, or an
+explicit `ldl` accompanied by `ldl_diag` or a 2-D PSD `refit_metric`),
+`linear_encoding.encode_linears_planes` replaces blind Bresenham column
+placement with deterministic post-LDL importance placement
+(`grammar.importance_rate_schedule`):
+
+- **Scoring (`compensate.post_ldl_diag` / `activation_source.column_importance_tensor`).**
+  `ActivationSource._unit_metric` computes `D_b = block_ldl_diag(regularize_hessian(H, sigma_reg=0.025), block)`
+  in the encoder's working basis (falling back to `ldlq_sigma` if Cholesky at
+  `0.025` is not PD) and caches `ldl_diag` beside `ldl` in `_held_unit`.
+  Each column `j` is scored by `D_b[j] * ||W_eff[:, j]||_2^2` in float64
+  (where `W_eff = rotated / su` when `with_diagonals=True`, cancelling the row
+  gauge `sv`). Uncalibrated encodes (`ldl=None` or `ldlq_sigma=None`) fall back
+  deterministically to `grammar.bresenham_rate_schedule` (`ArrangementMode.BRESENHAM`).
+- **Per-superblock quota and wire invariance.** Within every superblock of 256
+  columns (and any trailing partial superblock), the exact Bresenham quota
+  `k_hi` of `r_lo + 1` columns is assigned to the top-`k_hi` scored columns
+  with ascending column-index tie-breaking (`(-score, col)`). This preserves
+  `Counter(rates) == Counter(bresenham_rate_schedule(...))`,
+  `superblock_quota_ok(rates, 256, root)`, `0 B` wire plane-region delta,
+  `encoder_profile_id`, TP-plannable layouts, and every serving kernel's
+  `run_pair_values` / `perm_reason` / `block_desc` / `chunk_desc` contract with
+  zero wire-format, kernel, or serving-contract changes. When the placed
+  schedule differs from canonical Bresenham, `unit_codec._arrangement_for`
+  records `ArrangementMode.STORED` in the manifest header.
+- **Batched parity, cached intake, and encoder identity.** `encode.encode_units`
+  and `wire.pack_bodies` accept per-unit rate schedules so batched
+  `encode_linears` stays byte-for-byte identical to single-unit `encode_linear`
+  even when every unit in the batch has a distinct importance-placed schedule.
+  `cached_unit._check_wire` validates `Counter(manifest.rates) == Counter(rates)`
+  when `identity["calibration"]["settings"]["ldlq_sigma"] is not None` while
+  keeping exact `manifest.rates == rates` when uncalibrated or with LDLQ off.
+  `encoder_identity.fixtures()` adds the calibrated fractional witness
+  `e4m3-640/channel+activation-fractional` with its measured pre-#2727
+  compatibility baseline so `encoder_fixture_id()` moves on #2727 and prevents
+  silent reuse of pre-#2727 blind-Bresenham cached units, and
+  `experiments/audit_byte_baseline.py` adds `e4m3-640-128c/hessian+ldlq` to the
+  value matrix (`tests/test_adjimp_fractional_rates.py`).
 
 What the batch buys is measured, not assumed, and it differs by body. The
 coset trellis (`_TCQPlan`, the E2M1_K2 cap rung) was launch-bound at

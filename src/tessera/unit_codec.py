@@ -352,19 +352,29 @@ def serialize_unit(*args, **kwargs):
 
 
 class _BatchBodies:
-    """Packed columns from a single encoder schedule, keyed by their source tensor."""
+    """Packed columns from a batch of encoder schedules, keyed by source tensor."""
 
     def __init__(self, units):
-        self.rates, self.span = units[0].rates, units[0].span
+        self.span = units[0].span
+        self.unit_rates = {u.body_bits: u.rates for u in units}
+        if len({u.span for u in units}) != 1:
+            self.packed = {}
+            return
         bits = [u.body_bits for u in units]
+        rates_list = [u.rates for u in units]
+        rates_arg = rates_list[0] if len(set(rates_list)) == 1 else rates_list
         try:
-            self.packed = dict(zip(bits, pack_bodies(bits, self.rates, self.span)))
+            self.packed = dict(zip(bits, pack_bodies(bits, rates_arg, self.span)))
         except GrammarError:
             # The unit's own packer reports its column number at its turn.
             self.packed = {}
 
     def pack(self, unit):
-        if unit.rates == self.rates and unit.span == self.span and unit.body_bits in self.packed:
+        if (
+            unit.span == self.span
+            and unit.body_bits in self.packed
+            and self.unit_rates.get(unit.body_bits) == unit.rates
+        ):
             return self.packed[unit.body_bits]
         return pack_body(unit.body_bits, unit.rates, unit.span)
 

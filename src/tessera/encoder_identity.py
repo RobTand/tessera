@@ -287,6 +287,13 @@ _REFIT_CANCELLATION_BASELINE = (
 # SHA-256 of the served A4 q896 fixture contribution at 22c6bf7e (#1840).
 _SERVED_A4_BASELINE = "676bfae2f8961870e9e982c1c217ccc79b18c5bd7e6fc1cd52669f02be8998b8"
 
+# SHA-256 of the calibrated fractional E4M3 q640 witness under blind Bresenham
+# at 788e17e3e (RobTand/tessera#2727): neutral on pre-#2727 blind Bresenham,
+# contributes and moves encoder_fixture_id() under post-LDL D32*W^2 placement.
+_FRACTIONAL_ACTIVATION_BASELINE = (
+    "9300e1750c9523ca4a935b8056fdcd80e20f04d4d0d9e590ea2a3a5cc3c2951a"
+)
+
 _DOMAIN = b"prismaquant.tessera.v1/encoder_fixture_id"
 
 _LOCK = threading.RLock()
@@ -598,6 +605,11 @@ def fixtures() -> "tuple[Fixture, ...]":
         Fixture(
             "e2m1x2-896/served-window-lut", "E2M1x2", 896, served=True,
             compatibility_baseline=_SERVED_A4_BASELINE,
+        ),
+        Fixture(
+            "e4m3-640/channel+activation-fractional", "E4M3", 640,
+            activation=True,
+            compatibility_baseline=_FRACTIONAL_ACTIVATION_BASELINE,
         ),
     )
 
