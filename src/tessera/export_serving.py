@@ -201,7 +201,7 @@ from tessera.stock import (  # noqa: E402
     share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
-from tessera.checkpoint_identity import read_serving_manifest, unique_json_pairs  # noqa: E402
+from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
 from tessera.resident_pricing import pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
@@ -4743,8 +4743,8 @@ def _main(resources):
         manifest["shared_candidate_resident_pricing"] = shared_candidate_pricing(
             module_records, module_replay_groups)
     if partition_record is not None:
-        partition_record["output_sha256"] = {
-            shard: sha256_file(args.out / shard) for shard in output_shards}
+        partition_record["output_sha256"] = dict(zip(output_shards, sha256_files(
+            [args.out / shard for shard in output_shards])))
         if cached_units is not None:
             # Beside ``identity``, not inside it: the merge compares identity,
             # and parts whose H identity was established two ways carry the
