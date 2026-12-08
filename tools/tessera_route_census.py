@@ -284,6 +284,8 @@ def declared_in_module_space(model, targets):
 # accepted by name as before. Any other module must be the one a source-digest
 # recognized interface names (tessera.serving.mtp_draft_lifetime).
 _EUGR_DRAFT_MODULE = "vllm.models.glm5next.nvidia.mtp"
+# The stock Qwen4 draft's module (vLLM dae9b505a), tessera#2747.
+_QWEN4_DRAFT_MODULE = "vllm.models.qwen4_exp.nvidia.mtp"
 
 
 def _recognized_draft_interface():
@@ -310,6 +312,8 @@ def draft_declared_in_module_space(model, targets):
     are deliberately absent from this separate model, not missing routes.
     """
     cls = type(model)
+    if cls.__name__ == "Qwen4ExpMTP":
+        return qwen4_draft_declared_in_module_space(model, targets)
     recognized = None
     if cls.__name__ == "Glm5NextMTP" and cls.__module__ != _EUGR_DRAFT_MODULE:
         recognized = _recognized_draft_interface()
@@ -349,6 +353,38 @@ def draft_declared_in_module_space(model, targets):
         out[source] = actual
     if not out:
         raise ValueError("Glm5NextMTP has no declared Tessera target in its speculative layer range")
+    return out
+
+
+def qwen4_draft_declared_in_module_space(model, targets):
+    """Resolve checkpoint Qwen4 MTP declarations against the stock Qwen4ExpMTP draft tree.
+
+    The draft's own ``load_weights`` renames a checkpoint ``mtp.*`` name to
+    ``model.*`` (``_remap_mtp_weight_name``, read off the draft's own module), so
+    the declared ``mtp.layers.{i}.<rest>`` is the draft module
+    ``model.layers.{i}.<rest>``. Its quant method was built under the runtime
+    prefix ``mtp.layers.{num_hidden_layers + i}``, which the serving config
+    resolves (tessera#2738). Body targets are absent from the separate draft.
+    """
+    cls = type(model)
+    if cls.__module__ != _QWEN4_DRAFT_MODULE:
+        raise ValueError("draft census requires the stock Qwen4ExpMTP model class")
+    remap = getattr(sys.modules.get(cls.__module__), "_remap_mtp_weight_name", None)
+    if remap is None:
+        raise ValueError("Qwen4ExpMTP exposes no checkpoint-name rule")
+    modules = {name for name, _ in model.named_modules()}
+    out = {}
+    for source in targets:
+        if not source.startswith("mtp."):
+            continue
+        actual = remap(source)
+        if actual not in modules:
+            raise ValueError(f"Qwen4ExpMTP has no module {actual!r} for checkpoint target {source!r}")
+        if actual in out.values():
+            raise ValueError(f"two checkpoint targets map to the same Qwen4ExpMTP module {actual!r}")
+        out[source] = actual
+    if not out:
+        raise ValueError("Qwen4ExpMTP has no declared Tessera target")
     return out
 
 
@@ -557,6 +593,42 @@ def partition_glm_mtp_targets(config, declared):
     if not body or not draft:
         raise ValueError("GLM draft census needs both body and MTP Tessera targets")
     return body, draft
+
+
+def partition_qwen4_mtp_targets(config, declared):
+    """Split Qwen4 checkpoint declarations into the body's and the MTP draft's.
+
+    A Qwen4 checkpoint names its draft ``mtp.*`` (``mtp.layers.{i}`` for
+    ``i < mtp_num_hidden_layers``); a draft layer index outside that range is
+    refused, because the draft builds no such layer.
+    """
+    if config.get("architectures") != ["Qwen4MoeForConditionalGeneration"]:
+        raise ValueError("Qwen4 draft census requires the Qwen4MoeForConditionalGeneration "
+                         "checkpoint architecture")
+    text = config.get("text_config") or config
+    count = text.get("mtp_num_hidden_layers")
+    if type(count) is not int or count <= 0:
+        raise ValueError("Qwen4 draft census needs a positive mtp_num_hidden_layers")
+    layer = re.compile(r"^mtp\.layers\.(\d+)\.")
+    body, draft = {}, {}
+    for target, value in declared.items():
+        if not target.startswith("mtp."):
+            body[target] = value
+            continue
+        match = layer.match(target)
+        if match is not None and int(match.group(1)) >= count:
+            raise ValueError(f"declared MTP target {target!r} is outside the draft's {count} layer(s)")
+        draft[target] = value
+    if not body or not draft:
+        raise ValueError("Qwen4 draft census needs both body and MTP Tessera targets")
+    return body, draft
+
+
+def partition_mtp_targets(config, declared):
+    """The body's and the draft's declarations, by the checkpoint's own architecture."""
+    if config.get("architectures") == ["Qwen4MoeForConditionalGeneration"]:
+        return partition_qwen4_mtp_targets(config, declared)
+    return partition_glm_mtp_targets(config, declared)
 
 
 def parse_mtp_speculative_config(raw, *, world):
@@ -2079,7 +2151,8 @@ def parse_args(argv=None, env=None):
                          "only, at M = k+1, and refuses a checkpoint that declares a Tessera "
                          "draft target (its records would be missing)")
     ap.add_argument("--draft-routes", action="store_true",
-                    help="also observe the separate stock Glm5NextMTP draft on every worker")
+                    help="also observe the separate stock Glm5NextMTP or Qwen4ExpMTP draft "
+                         "on every worker")
     ap.add_argument("--draft-batch-prompts", type=int, default=0, metavar="N",
                     help="drive an additional N-request, two-output-token draft arm; 0 uses "
                          "only the normal decode arm's per-forward snapshots. Only actual "
@@ -2409,7 +2482,7 @@ def _run_census(args, checkpoint):
     declared_rungs = {t: declared_rung(scheme) for t, scheme in module_schemes.items()}
     declared_contracts = checkpoint_operators(tessera_groups.values())
     if args.draft_routes:
-        body_declared, draft_declared = partition_glm_mtp_targets(cfg, declared)
+        body_declared, draft_declared = partition_mtp_targets(cfg, declared)
         draft_rungs = {name: declared_rungs[name] for name in draft_declared}
         draft_structures = draft_declared_structures(module_schemes, draft_declared)
         draft_contracts = {name: declared_contracts[name] for name in draft_declared}

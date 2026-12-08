@@ -328,3 +328,66 @@ def test_forward_observer_removes_hooks_after_failing_generation(monkeypatch):
             census.disarm_draft_forward_observer(worker)
     assert not draft._forward_hooks and not draft._forward_pre_hooks
     assert not hasattr(worker, "_tessera_draft_forward_observer")
+
+
+# ------------------------------------------------------------------ Qwen4ExpMTP (tessera#2747)
+
+
+def _qwen4_module(monkeypatch):
+    """The stock Qwen4 draft module: its own checkpoint-name rule (mtp.* -> model.*)."""
+    import sys
+    import types
+
+    module = types.ModuleType("vllm.models.qwen4_exp.nvidia.mtp")
+    module._remap_mtp_weight_name = (
+        lambda name: name.replace("mtp.", "model.", 1) if name.startswith("mtp.") else None)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module
+
+
+class Qwen4ExpMTP:
+    __module__ = "vllm.models.qwen4_exp.nvidia.mtp"
+
+    def named_modules(self):
+        yield "", self
+        yield "model.layers.0.mlp.experts", SimpleNamespace()
+        yield "model.layers.0.self_attn.qkv_proj", SimpleNamespace()
+
+
+def test_qwen4_mtp_declarations_map_through_the_drafts_own_rule(monkeypatch):
+    _qwen4_module(monkeypatch)
+    sources = ["mtp.layers.0.mlp.experts", "mtp.layers.0.self_attn.qkv_proj",
+               "model.language_model.layers.0.mlp.experts"]        # a body target: skipped
+    assert census.draft_declared_in_module_space(Qwen4ExpMTP(), sources) == {
+        "mtp.layers.0.mlp.experts": "model.layers.0.mlp.experts",
+        "mtp.layers.0.self_attn.qkv_proj": "model.layers.0.self_attn.qkv_proj"}
+
+
+def test_qwen4_mtp_mapping_refuses_a_missing_module_or_another_class(monkeypatch):
+    _qwen4_module(monkeypatch)
+    with pytest.raises(ValueError, match="no module 'model.layers.0.self_attn.o_proj'"):
+        census.draft_declared_in_module_space(Qwen4ExpMTP(), ["mtp.layers.0.self_attn.o_proj"])
+    with pytest.raises(ValueError, match="no declared Tessera target"):
+        census.draft_declared_in_module_space(Qwen4ExpMTP(), ["model.language_model.layers.0.x"])
+
+    other = type("Qwen4ExpMTP", (Qwen4ExpMTP,), {"__module__": "elsewhere"})
+    with pytest.raises(ValueError, match="stock Qwen4ExpMTP"):
+        census.draft_declared_in_module_space(other(), ["mtp.layers.0.mlp.experts"])
+
+
+def test_qwen4_partition_splits_the_draft_by_its_checkpoint_names():
+    config = {"architectures": ["Qwen4MoeForConditionalGeneration"],
+              "text_config": {"num_hidden_layers": 40, "mtp_num_hidden_layers": 1}}
+    body = "model.language_model.layers.39.mlp.experts"
+    mtp = "mtp.layers.0.mlp.experts"
+    got_body, got_draft = census.partition_mtp_targets(config, {body: "BF16", mtp: "E2M1"})
+    assert (got_body, got_draft) == ({body: "BF16"}, {mtp: "E2M1"})
+    with pytest.raises(ValueError, match="outside the draft's 1 layer"):
+        census.partition_mtp_targets(config, {body: "BF16", "mtp.layers.1.mlp.experts": "E2M1"})
+    with pytest.raises(ValueError, match="both body and MTP"):
+        census.partition_mtp_targets(config, {body: "BF16"})
+    glm = {"model_type": "glm5_next", "architectures": ["Glm5NextForConditionalGeneration"],
+           "text_config": {"num_hidden_layers": 45, "num_nextn_predict_layers": 1}}
+    assert census.partition_mtp_targets(
+        glm, {"model.language_model.layers.44.x": 1, "model.language_model.layers.45.x": 2}) == (
+        {"model.language_model.layers.44.x": 1}, {"model.language_model.layers.45.x": 2})
