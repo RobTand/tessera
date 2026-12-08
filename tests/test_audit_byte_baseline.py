@@ -236,6 +236,15 @@ def test_the_value_matrix_reaches_every_condition_the_shape_matrix_cannot():
         "no value case runs LDLQ, so a change to block_ldl or to the block "
         "schedule moves real exported bytes and this harness reports 0 changed"
     )
+    assert any(
+        c.source.get("ldlq_sigma", DEFAULT_LDLQ_SIGMA) is not None
+        and (c.q256 * c.grid.arity) % 256 != 0
+        for c in cases
+    ), (
+        "no calibrated fractional-rung value case runs LDLQ, so a change to "
+        "post-LDL D_b*W^2 fractional column placement moves real exported "
+        "bytes and this harness reports 0 changed"
+    )
     assert any(c.source.get("refit_reach_floor") for c in cases), (
         "no value case sets refit_reach_floor, so the refit caller of "
         "land_at_least is uncovered"

@@ -21,6 +21,7 @@ would no longer be decodable without a per-position rate lookup.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from itertools import repeat
 from operator import is_
 
@@ -434,21 +435,54 @@ def pack_body(
     return packed.cpu().numpy().tobytes()
 
 
-def pack_bodies(bodies, rates: tuple[int, ...], span: int = 1) -> list[bytes]:
-    """Pack a batch in column order. Each unit has its own trailing zero bits."""
+def pack_bodies(
+    bodies, rates: "tuple[int, ...] | Sequence[tuple[int, ...]]", span: int = 1
+) -> list[bytes]:
+    """Pack a batch in column order. Each unit has its own trailing zero bits.
+
+    ``rates`` is either one shared ``cols``-tuple or a sequence of ``len(bodies)``
+    per-unit ``cols``-tuples (e.g. importance-placed schedules per unit).
+    """
     if not bodies:
         return []
     rows, cols = bodies[0].shape
-    if any(body.shape != (rows, cols) for body in bodies) or len(rates) != cols:
-        raise GrammarError("batched BODY planes must share one shape and rate schedule")
     count = len(bodies)
-    packed = pack_body(torch.cat(bodies, dim=1), rates * count, span)
-    bits = _body_bits_total(rates, rows, span)
-    if bits % 8 == 0:
-        size = bits // 8
-        return [packed[i * size:(i + 1) * size] for i in range(count)]
-    stream = np.unpackbits(np.frombuffer(packed, dtype=np.uint8), count=bits * count, bitorder="big")
-    return [row.tobytes() for row in np.packbits(stream.reshape(count, bits), axis=1, bitorder="big")]
+    if len(rates) == count and not isinstance(rates[0], (int, np.integer)):
+        per_unit_rates = [tuple(r) for r in rates]
+        if any(body.shape != (rows, cols) for body in bodies) or any(
+            len(r) != cols for r in per_unit_rates
+        ):
+            raise GrammarError("batched BODY planes must share one shape and column count")
+        combined_rates = tuple(r for unit_rates in per_unit_rates for r in unit_rates)
+        bit_counts = [_body_bits_total(r, rows, span) for r in per_unit_rates]
+    else:
+        if any(body.shape != (rows, cols) for body in bodies) or len(rates) != cols:
+            raise GrammarError("batched BODY planes must share one shape and rate schedule")
+        shared = tuple(rates)
+        combined_rates = shared * count
+        bit_counts = [_body_bits_total(shared, rows, span)] * count
+    packed = pack_body(torch.cat(bodies, dim=1), combined_rates, span)
+    if len(set(bit_counts)) == 1:
+        bits = bit_counts[0]
+        if bits % 8 == 0:
+            size = bits // 8
+            return [packed[i * size : (i + 1) * size] for i in range(count)]
+        stream = np.unpackbits(
+            np.frombuffer(packed, dtype=np.uint8), count=bits * count, bitorder="big"
+        )
+        return [
+            row.tobytes()
+            for row in np.packbits(stream.reshape(count, bits), axis=1, bitorder="big")
+        ]
+    stream = np.unpackbits(
+        np.frombuffer(packed, dtype=np.uint8), count=sum(bit_counts), bitorder="big"
+    )
+    out = []
+    offset = 0
+    for bits in bit_counts:
+        out.append(np.packbits(stream[offset : offset + bits], bitorder="big").tobytes())
+        offset += bits
+    return out
 
 
 def _bit_cube(plane: torch.Tensor, width: int) -> torch.Tensor:

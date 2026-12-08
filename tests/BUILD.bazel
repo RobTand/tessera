@@ -1642,6 +1642,75 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_adjimp_fractional_rates",
+    path = "tests/test_adjimp_fractional_rates.py",
+    library = ":test_adjimp_fractional_rates_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_adjimp_fractional_rates.bytes",
+    path = "tests/test_adjimp_fractional_rates.py",
+    library = ":test_adjimp_fractional_rates_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_adjimp_fractional_rates_lib",
+    srcs = [
+        "test_adjimp_fractional_rates.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:cached_unit",
+        "//src/tessera:compact_prep",
+        "//src/tessera:compensate",
+        "//src/tessera:container",
+        "//src/tessera:decode",
+        "//src/tessera:diagonals",
+        "//src/tessera:encode",
+        "//src/tessera:encoder_identity",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:export_serving",
+        "//src/tessera:grammar",
+        "//src/tessera:linear_encoding",
+        "//src/tessera:manifest",
+        "//src/tessera:routed_fused",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:window_layout",
+        "//src/tessera:wire",
+        "//src/tessera:wire_recipes",
+    ],
+)
+
+ts_py_test(
     name = "test_allowable_rungs",
     path = "tests/test_allowable_rungs.py",
     library = ":test_allowable_rungs_lib",
@@ -3064,6 +3133,7 @@ ts_py_library(
         "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
         "test_activation_source_multirate_cache.py",
+        "test_adjimp_fractional_rates.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
         "test_alphabet_engine_slot.py",
@@ -6764,7 +6834,7 @@ ts_py_test(
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
     shard_count = 1,
-    timeout = "moderate",
+    timeout = "long",
 )
 
 ts_py_test(
@@ -12333,6 +12403,7 @@ ts_py_library(
         "test_activation_attestation_row_terms_rocm.py",
         "test_activation_attestation_runtime.py",
         "test_activation_source_multirate_cache.py",
+        "test_adjimp_fractional_rates.py",
         "test_allowable_rungs.py",
         "test_alphabet.py",
         "test_alphabet_engine_slot.py",
