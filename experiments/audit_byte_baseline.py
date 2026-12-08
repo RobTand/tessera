@@ -1073,8 +1073,9 @@ def projection_record(case: ProjectionCase) -> dict:
               "window_bits": unit.window_bits, "tile_rows": TILE_ROWS}
     if family == "TESSERA_NVFP4":
         layout.update(arity=parsed.grid.arity, half=unit.half)
+    native_library = {"TESSERA_BF16": "value", "TESSERA_FP8": "e4m3mma"}.get(family)
     native = dense_resident_bytes_resident_mode(family, exported.rows, exported.columns,
-                                               native_roles=[layout])
+                                               native_roles=[layout], native_library=native_library)
     direct = 0
     if case.condition != "nope":
         costs = direct_consumer_resident_bytes(owner, family, exported.rows, exported.columns,

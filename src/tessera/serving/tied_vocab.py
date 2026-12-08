@@ -156,8 +156,7 @@ class FusedVocabulary:
         return "tessera::fused_window_gather", "native_fused_window_gather_" + self.role.library
 
     def named_tensors(self):
-        r = self.role
-        yield from (("words", r.words), ("init", r.init), ("wscale", r.wscale), *r.named_tables())
+        yield from self.role.named_tensors()
 
     def packed_bytes(self):
         return sum(t.numel() * t.element_size() for _, t in self.named_tensors())

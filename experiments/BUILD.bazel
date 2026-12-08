@@ -2751,6 +2751,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:e4m3_operands",
         "//src/tessera:fused",
         "//src/tessera:serving_parts",
         "//src/tessera:unit_artifact",

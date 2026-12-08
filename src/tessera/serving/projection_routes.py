@@ -64,7 +64,8 @@ def _window_weight(bundle, dtype):
         return (values.float() * bundle.scale[:, None]).to(dtype)
     if bundle.family != "value":
         raise ValueError(f"a direct BF16 consumer needs value weights, not {bundle.family!r}")
-    raw = dataclasses.replace(bundle, scale=torch.ones_like(bundle.scale))
+    raw = (bundle.with_unit_scale() if hasattr(bundle, "with_unit_scale")
+           else dataclasses.replace(bundle, scale=torch.ones_like(bundle.scale)))
     columns = int(bundle.cols)
     result = torch.empty(int(bundle.rows), columns, device=bundle.scale.device, dtype=dtype)
     for lo in range(0, columns, 1024):

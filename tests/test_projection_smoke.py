@@ -334,3 +334,40 @@ def test_nvfp4_direct_consumer_refuses_a_wire_without_its_role_by_name(monkeypat
     with pytest.raises(ValueError, match=f"^{_INDEXER}: .*'weights_proj'"):
         _serve_nvfp4(monkeypatch, _INDEXER, (("wk", 64), ("weights_proj", 32)),
                      wire_roles=(("wk", 64),))
+
+
+@pytest.mark.parametrize("family,table_dtype,out_dtype", [
+    ("value", torch.int16, torch.float32),
+    ("e4m3", torch.uint8, torch.bfloat16),
+    ("e4m3", torch.int16, torch.float32),
+])
+def test_projection_routes_window_weight_decodes_fused_dense_role(monkeypatch, family, table_dtype, out_dtype):
+    """Direct consumers decode LANE_FUSED roles via FusedDenseWindowRole.__call__
+    after Triton-only planes are retired (#2257)."""
+    from tessera import routed_fused as rf
+    from tessera.serving import projection_routes
+
+    rows, cols = 32, 128
+    role = rf.FusedDenseWindowRole(
+        family=family, rows=rows, cols=cols,
+        words=torch.zeros((1, 16), dtype=torch.int32),
+        table16=torch.zeros((1, rf.TABLE_ENTRIES), dtype=table_dtype),
+        init=torch.zeros((1, cols), dtype=torch.int32),
+        has_init=torch.zeros((1,), dtype=torch.int32),
+        wscale=torch.full((1, rows), 2.0, dtype=torch.float32),
+        runs=torch.zeros((1, 8), dtype=torch.int32),
+        bdesc=torch.zeros((1, cols // 32, rf.BDESC_INTS), dtype=torch.int32),
+        tile_words=64 * cols, slot_words=8,
+    )
+    calls = []
+
+    def fake_forward(arg, x, a_scale, out, counter, *, zeroed=False):
+        calls.append((arg.library, tuple(x.shape), a_scale is not None, bool((arg.wscale == 1).all())))
+        out.fill_(1.5)
+
+    monkeypatch.setattr(rf, "dense_forward", fake_forward)
+    got = projection_routes._window_weight(role, out_dtype)
+    assert got.shape == (rows, cols) and got.dtype == out_dtype
+    assert torch.equal(got, torch.full((rows, cols), 3.0, dtype=out_dtype))
+    expected_lib = "e4m3mma" if table_dtype == torch.uint8 else family
+    assert calls == [(expected_lib, (cols, cols), family == "e4m3", True)]

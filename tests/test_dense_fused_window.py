@@ -454,7 +454,9 @@ def test_the_served_module_takes_the_fused_lane_and_serves_two_roles(family, mon
         # through the same flag the Triton bundle sets, ``has_init``).
         flag = int(named[f"roles.{index}.fused_has_init"].item())
         assert flag in (0, 1) and flag >= int(facts.has_history)
-        assert named[f"roles.{index}.init_perm"].shape == (256,)
+        assert named[f"roles.{index}.init"].shape == (1, 256)
+        for retired in ("table", "codes", "native", "runs", "perm"):
+            assert f"roles.{index}.{retired}" not in named
     for m in (1, 5, 64, 129):
         x, xq, a = _inputs(family, m, 256, 500 + m)
         got = _served(module, family, xq, x, a)
@@ -474,12 +476,17 @@ def test_the_served_module_takes_the_fused_lane_and_serves_two_roles(family, mon
         _within(_served(module, family, xq, x, a), _module_bound(family, ref_w, xq, x, a),
                 f"{family} module M={m} over the same bytes",
                 triton=_served(twin, family, xq, x, a))
-    # The fused lane's own storage beyond the shared bundles: one composed
-    # table (16-bit, or the E4M3 bytes on the E4M3 instruction), one int32
-    # flag, the run pair (8 int32) and the block descriptor (BDESC_INTS int32
-    # per 32 columns) per role (tessera#694).
-    assert module.packed_bytes() - twin.packed_bytes() == len(roles) * (
-        rf.TABLE_ENTRIES * table_bytes + 4 + 8 * 4 + (256 // 32) * rf.BDESC_INTS * 4)
+    # On LANE_FUSED, Triton-only planes (table, codes, native, runs, perm) are
+    # retired and replaced by the composed table (16-bit, or E4M3 bytes on
+    # e4m3mma), has_init flag, run pair (8 int32) and block descriptors
+    # (BDESC_INTS int32 per 32 columns) per role (tessera#694, tessera#2257).
+    fused_extra = rf.TABLE_ENTRIES * table_bytes + 4 + 8 * 4 + (256 // 32) * rf.BDESC_INTS * 4
+    triton_table = rf.TABLE_ENTRIES * (2 if family == "value" else 1) + (256 if family == "e4m3" else 0)
+    expected_delta = sum(
+        fused_extra - (triton_table + len(set(facts.rates)) * 16 + 256 * 4)
+        for facts in module.layout_facts()
+    )
+    assert module.packed_bytes() - twin.packed_bytes() == expected_delta
     assert not any(name.endswith(("fused_table16", "fused_has_init"))
                    for name, _ in twin.named_tensors())
 

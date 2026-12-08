@@ -389,14 +389,15 @@ def test_dense_pricing_follows_the_dense_loaders_rate_bound():
     def role(rate, bits=WINDOW_BITS):
         return [{"rows": 256, "cols": 128, "rates": [rate] * 128, "window_bits": bits, "tile_rows": 512}]
 
-    priced = {rate: serving_parts.dense_resident_bytes_resident_mode(
-        "TESSERA_BF16", 256, 128, native_roles=role(rate)) for rate in (8, 9, 14)}
-    assert priced[9] - priced[8] == 512 * 128 // 8
-    assert priced[14] - priced[9] == 5 * 512 * 128 // 8
-    for rate, bits in ((15, WINDOW_BITS), (15, 16), (9, 8)):
-        with pytest.raises(ValueError, match="native dense window layout"):
-            serving_parts.dense_resident_bytes_resident_mode(
-                "TESSERA_BF16", 256, 128, native_roles=role(rate, bits))
+    for kw in ({"native_library": "value"}, {"lane": "triton"}):
+        priced = {rate: serving_parts.dense_resident_bytes_resident_mode(
+            "TESSERA_BF16", 256, 128, native_roles=role(rate), **kw) for rate in (8, 9, 14)}
+        assert priced[9] - priced[8] == 512 * 128 // 8
+        assert priced[14] - priced[9] == 5 * 512 * 128 // 8
+        for rate, bits in ((15, WINDOW_BITS), (15, 16), (9, 8)):
+            with pytest.raises(ValueError, match="native dense window layout"):
+                serving_parts.dense_resident_bytes_resident_mode(
+                    "TESSERA_BF16", 256, 128, native_roles=role(rate, bits), **kw)
 
 
 def _single_profile_stack_layouts(rates_w13, rates_w2) -> list:

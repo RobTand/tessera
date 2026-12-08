@@ -4373,6 +4373,7 @@ def _main(resources):
             shard_payload[f"{module}.wire_bytes"] = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
             pricing_backend = _pricing_backend(args.target_platform)
             native_roles = None
+            dense_library = None
             if family != NVFP4:
                 from tessera.window_geometry import TILE_ROWS
                 raw_roles = [{"rows": role_rows, "cols": cols, "rates": unit.rates,
@@ -4382,6 +4383,13 @@ def _main(resources):
                                  and (operator == FP8_T2 or rdna_roles_eligible(raw_roles)))
                 role_tile = RDNA_TILE_ROWS if use_rdna_tile else TILE_ROWS
                 native_roles = [{**role, "tile_rows": role_tile} for role in raw_roles]
+                if not is_rdna_pricing_backend(pricing_backend):
+                    from tessera.routed_fused import library_for
+                    try:
+                        dense_library = library_for(
+                            "value" if family == BF16 else "e4m3", token=args.target_platform)
+                    except (ValueError, GrammarError) as exc:
+                        raise SystemExit(f"{module}: {exc}") from exc
             try:
                 if family == NVFP4:
                     if module in dense_input_scales:
@@ -4393,11 +4401,13 @@ def _main(resources):
                         backend=pricing_backend, activation_contract=operator)
                 elif family == BF16:
                     record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
-                        family, rows_total, cols, native_roles=native_roles, backend=pricing_backend)
+                        family, rows_total, cols, native_roles=native_roles,
+                        backend=pricing_backend, native_library=dense_library)
                 else:
                     record["resident_bytes_resident_mode"] = dense_resident_bytes_resident_mode(
                         family, rows_total, cols, native_roles=native_roles,
-                        backend=pricing_backend, activation_contract=operator)
+                        backend=pricing_backend, activation_contract=operator,
+                        native_library=dense_library)
             except ValueError as exc:
                 raise SystemExit(f"{module}: cannot price native retained planes from its wire ({exc})") from exc
             if family == NVFP4:

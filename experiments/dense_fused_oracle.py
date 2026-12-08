@@ -356,19 +356,24 @@ def oracle_case(store, module, m, seed, sigma, mode, tp_rank, tp_size, sms):
             "bf16_ulps": rpo.bf16_ulp_stats(a, b),
             "bitwise_equal_fraction": float((a == b).double().mean()),
             "max_abs": float((a.float() - b.float()).abs().max())}
-    # The fused lane shares the wire with the Triton lane and holds, per role,
-    # only its launch arguments (FusedDenseWindowRole.named_tables): the int16
-    # decode table, the int32 has-init flag, the int32 [1, 8] run pair and the
-    # int32 [K / BK, BDESC_INTS] block descriptors (tessera#694 added the last
-    # two), K being the layer's local columns.
+    # On LANE_FUSED, Triton-only planes (table, codes, native, runs, perm) are
+    # retired and replaced by FusedDenseWindowRole's composed decode table,
+    # int32 has-init flag, [1, 8] run pair and [K / BK, BDESC_INTS] block
+    # descriptors (tessera#694, tessera#2257), K being the layer's local columns.
+    cols = int(fused_info["local_columns"])
     itemsize = fused_info["fused_table_itemsize"]
-    per_role = (rf.TABLE_ENTRIES * (itemsize[0] if len(itemsize) == 1 else 2) + 4 + 8 * 4
-                + (int(fused_info["local_columns"]) // rf.BK) * rf.BDESC_INTS * 4)
+    fused_extra = (rf.TABLE_ENTRIES * (itemsize[0] if len(itemsize) == 1 else 2) + 4 + 8 * 4
+                   + (cols // rf.BK) * rf.BDESC_INTS * 4)
+    triton_table = (rf.TABLE_ENTRIES * (2 if fused_info["family"] == "TESSERA_BF16" else 1)
+                    + (256 if fused_info["family"] == "TESSERA_FP8" else 0))
+    expected_delta = sum(
+        fused_extra - (triton_table + len(role["rates_hist"]) * 16 + cols * 4)
+        for role in fused_info["layout"])
     case["residency"] = {
         "fused_bytes": fused_info["resident_bytes"], "triton_bytes": triton_info["resident_bytes"],
         "delta_bytes": fused_info["resident_bytes"] - triton_info["resident_bytes"],
         "fused_tables": fused_info["resident_fused_tables"],
-        "expected_delta_bytes": fused_info["resident_fused_tables"] * per_role}
+        "expected_delta_bytes": expected_delta}
     case["pass"] = bool(
         case["lane_ok"]
         and all(leg["vs_reference"]["pass"] and leg["deterministic"] and leg["pair_is_the_layers"]
