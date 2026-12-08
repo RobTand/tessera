@@ -1737,14 +1737,13 @@ def dense_k_split(m: int, rows: int, cols: int, sms: int, *, fixup: bool, tile_w
     a launch that reduces the split in the kernel (``fixup``) takes
     :func:`dense_k_split_makespan`, inside :func:`dense_fixup_split_max`; a
     launch reduced by the reduce kernel takes :func:`dense_k_split_bandwidth`,
-    inside :func:`dense_split_max`, at the superblock ``library`` runs unsplit
-    (:func:`superblock_rows`; ``BM`` when no library is given).  Every launch
-    asks this name, so a test or bench that forces a split replaces it here."""
-    if fixup:
-        return dense_k_split_makespan(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term)
+    inside :func:`dense_split_max`.  Both price ``S = 1`` at the superblock
+    ``library`` runs unsplit (:func:`superblock_rows`; ``BM`` when no library
+    is given).  Every launch asks this name, so a test or bench that forces a
+    split replaces it here."""
     bm1 = BM if library is None else superblock_rows(library, 2, m, dense=True, two_term=two_term)
-    return dense_k_split_bandwidth(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term,
-                                   bm1=bm1)
+    model = dense_k_split_makespan if fixup else dense_k_split_bandwidth
+    return model(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term, bm1=bm1)
 
 
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
@@ -1792,24 +1791,21 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
 
 
 def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
-                           blocks: "int | None" = None, two_term: bool = False) -> int:
+                           blocks: "int | None" = None, two_term: bool = False, bm1: int = BM) -> int:
     """How many ways to split K for one launch at ``m`` rows: the makespan
     model, the model of a launch that reduces its split in the kernel.
 
-    An item is 64 rows of ``x`` by 128 rows of a role, so ``items0 =
-    ceil(m / 64) * blocks``, with ``blocks = ceil(rows / 128)`` for one role
-    (the last block partial on an N-tail).  A launch of several roles
-    (:func:`dense_forward_roles`) passes ``rows`` summed over them and
-    ``blocks`` summed over their own ``ceil(rows_r / 128)``.
-    A split ``S`` makes ``S * items0`` items of ``ceil(K / 32 / S)`` K chunks at
-    most (the kernel's ``kc0 = ks * nk / S``), and the persistent grid hands
-    them to ``sms`` SMs, so the launch ends when an SM that got
-    ``ceil(S * items0 / sms)`` items finishes them.  Each item streams its
-    chunks' wire bytes at one SM's share of the read rate and pays
-    :data:`DENSE_ITEM_FIXED_BYTES` besides; each split adds an fp32 partial
-    written and read back at the full rate:
+    ``items(S)`` counts the launch's own superblocks and ``blocks`` as
+    :func:`dense_k_split_bandwidth` does: ``bm1`` routes unsplit, 64 split
+    (tessera#2671).  A split ``S`` gives each item ``ceil(K / 32 / S)`` K
+    chunks at most (the kernel's ``kc0 = ks * nk / S``), and the persistent
+    grid hands the items to ``sms`` SMs, so the launch ends when an SM that
+    got ``ceil(items(S) / sms)`` items finishes them.  Each item streams its
+    chunks' wire bytes once, whatever rows it holds, at one SM's share of the
+    read rate and pays :data:`DENSE_ITEM_FIXED_BYTES` besides; each split
+    adds an fp32 partial written and read back at the full rate:
 
-        t(S) = ceil(S * items0 / sms) * sms * (item * ceil(nk / S) / nk + c)
+        t(S) = ceil(items(S) / sms) * sms * (item * ceil(nk / S) / nk + c)
                + [S > 1] * 2 * S * m * rows * 4
 
     with ``item = 128 * tile_words * 4 / 512``, the wire bytes of one 128-row
@@ -1825,14 +1821,14 @@ def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words
     """
     if m <= 0:
         return 1
-    logical_bm = BM_T2 if two_term else BM
-    items0 = -(-m // logical_bm) * (-(-rows // BN) if blocks is None else int(blocks))
+    blocks = -(-rows // BN) if blocks is None else int(blocks)
     nk = cols // BK
     words = 64 * cols if tile_words is None else int(tile_words)
     item = BN * words * 4 / 512
     best_s, best_t = 1, None
     for s in range(1, max(1, min(dense_fixup_split_max(cols), sms)) + 1):
-        waves = -(-(s * items0) // sms)
+        bm = bm1 if s == 1 else BM
+        waves = -(-(s * blocks * -(-m // (bm // 2 if two_term else bm))) // sms)
         t = waves * sms * (item * -(-nk // s) / nk + DENSE_ITEM_FIXED_BYTES)
         if s > 1:
             t += 2.0 * s * m * rows * (8 if two_term else 4)

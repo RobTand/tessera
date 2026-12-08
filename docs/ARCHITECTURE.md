@@ -8693,8 +8693,10 @@ model's range is its own launch's legality bound (#2412):
   On GB10 Qwen4-35B-A3B's 8192 x 2048 `q_proj` role splits in three at M = 1.
 - **A split the kernel sums itself (`fixup=True`: the E4M3 module launch).**
   `dense_k_split_makespan`: the integer minimiser of the launch's
-  makespan, `ceil(S * items / sms) * sms * (item * ceil(nk / S) / nk + c) +
+  makespan, `ceil(items(S) / sms) * sms * (item * ceil(nk / S) / nk + c) +
   2 S M N 4` over `1 .. min(dense_fixup_split_max(K), sms)`.
+  - `items(S)` counts the launch's own superblocks, as above: the unsplit
+    launch runs at `superblock_rows` (tessera#2671).
   - `item` is the wire bytes of one 128-row block over K, and `c =
     DENSE_ITEM_FIXED_BYTES` is the measured per-item cost.
   - tessera#750: the last wave's idle SMs cost a whole wave, so 32 items split
