@@ -560,6 +560,11 @@ filegroup(
 )
 
 filegroup(
+    name = "files/fixtures/a4_wires",
+    srcs = glob(["fixtures/a4_wires/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+filegroup(
     name = "files/fixtures/d41_structure_spec_harvest",
     srcs = glob(["fixtures/d41_structure_spec_harvest/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
@@ -13257,12 +13262,6 @@ ts_py_test(
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-        "--deselect=tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[0]",
-        "--deselect=tests/test_kernel_a4.py::test_code_nibbles_match_subset_semantics[1]",
-        "--deselect=tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-0]",
-        "--deselect=tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w13-1]",
-        "--deselect=tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-0]",
-        "--deselect=tests/test_kernel_a4.py::test_plane_decode_matches_materialize_stock[w2-1]",
     ],
     timeout = "moderate",
 )
@@ -13314,6 +13313,9 @@ ts_py_library(
     name = "test_kernel_a4_lib",
     srcs = [
         "test_kernel_a4.py",
+    ],
+    data = [
+        ":files/fixtures/a4_wires",
     ],
     deps = [
         "//src/tessera:__init__",

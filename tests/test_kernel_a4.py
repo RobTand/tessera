@@ -1,17 +1,20 @@
-"""Research TCQ A4 span-2 compute on archived expert wires.
+"""Research TCQ A4 span-2 compute on archived or portable expert wires.
 
 The candidate is tessera.kernel_a4, not the current production WINDOW owner.
 The oracle uses the reference plane decoder and exact FP64 products.
 The W4A4 reference uses scaled_fp4_quant and torch._scaled_mm.
 
-The wires are external bytes, not fixtures: point ``TESSERA_A4_WIRE_DIR`` at a
-directory holding ``gate_proj_wire.bin``, ``up_proj_wire.bin``,
-``down_proj_wire.bin`` and ``a4-config.json`` (the checkout's own tester
-publishes them under ``/mnt/shared/astra-native-a4/data``).  A missing
-directory fails with the variable named, it does not silently skip.
+Point ``TESSERA_A4_WIRE_DIR`` at a directory holding ``gate_proj_wire.bin``,
+``up_proj_wire.bin``, ``down_proj_wire.bin`` and ``a4-config.json`` (fleet GPU
+boxes mount the archived wires under ``/mnt/shared/astra-native-a4/data``).
+An explicit ``TESSERA_A4_WIRE_DIR`` override fails closed if ``a4-config.json``
+is absent; when unset and the shared box directory is absent (portable checkouts
+and hosted/remote CI runners), the tests fall back to the committed portable
+representative span-2 fixtures in ``tests/fixtures/a4_wires`` (tessera#1568).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -79,11 +82,43 @@ from tessera.kernel_a4 import (
 )
 from tessera.lane_planes import prepare_span2_planes
 
-#: The shared A4 wire fixtures.  Resolved through ``box_artifacts`` so the path
-#: lives in the one module allowed to name a box's address space
-#: (``tests/test_box_artifacts.py`` holds that rule); ``TESSERA_A4_WIRE_DIR``
-#: still overrides it.
-DATA = box_artifacts.path("a4_wires")
+#: Committed portable representative A4 span-2 wire fixtures (tessera#1568),
+#: used whenever ``TESSERA_A4_WIRE_DIR`` is unset and the shared box-artifact
+#: root is absent on this host.
+PORTABLE_DATA = Path(__file__).resolve().parent / "fixtures" / "a4_wires"
+PORTABLE_FILES = (
+    "a4-config.json",
+    "gate_proj_wire.bin",
+    "up_proj_wire.bin",
+    "down_proj_wire.bin",
+    "manifest.json",
+)
+
+
+def _data_dir() -> Path:
+    """Resolve the A4 wire fixture directory.
+
+    1. An explicit non-empty ``TESSERA_A4_WIRE_DIR`` override is always
+       honoured unconditionally so a misconfigured override fails closed.
+    2. Otherwise, if the shared box-artifact directory holds ``a4-config.json``
+       (fleet GPU boxes), use it.
+    3. Otherwise, use the committed portable representative fixtures under
+       ``PORTABLE_DATA``.
+    """
+    spec = box_artifacts.ROOTS["a4_wires"]
+    if os.environ.get(spec.env, ""):
+        return box_artifacts.path("a4_wires")
+    box_dir = box_artifacts.path("a4_wires")
+    if box_dir is not None and (box_dir / "a4-config.json").is_file():
+        return box_dir
+    return PORTABLE_DATA
+
+
+#: The resolved A4 wire directory at import time.  Resolved through
+#: ``box_artifacts`` so the box path lives in the one module allowed to name a
+#: box's address space (``tests/test_box_artifacts.py`` holds that rule);
+#: ``TESSERA_A4_WIRE_DIR`` still overrides it.
+DATA = _data_dir()
 PREFIX = "model.language_model.layers.3.mlp.experts"
 LAYER = "layers_3"
 TP = 2
@@ -91,20 +126,22 @@ E2M1_VALUES = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA device")
 
 
-def _require_data() -> None:
-    if not DATA.is_dir() or not (DATA / "a4-config.json").is_file():
+def _require_data() -> Path:
+    data = _data_dir()
+    if not data.is_dir() or not (data / "a4-config.json").is_file():
         pytest.fail(
-            f"the A4 wire fixtures are absent: TESSERA_A4_WIRE_DIR={DATA} holds no "
+            f"the A4 wire fixtures are absent: TESSERA_A4_WIRE_DIR={data} holds no "
             "a4-config.json. Point it at the shared A4 fixture directory instead of "
             "skipping the gate.")
+    return data
 
 
 def declared():
-    _require_data()
-    cfg = json.loads((DATA / "a4-config.json").read_text())
+    data = _require_data()
+    cfg = json.loads((data / "a4-config.json").read_text())
     scheme = cfg["quantization_config"]["config_groups"][
         f"tessera_model_language_model_{LAYER}_mlp_experts"]["scheme"]
-    # The archived research declaration supplies only the shard geometry.
+    # The research declaration supplies the shard geometry.
     return {**scheme, "hidden_size": scheme["groups"]["w13"]["columns"],
             "intermediate_size": scheme["groups"]["w2"]["columns"]}
 
@@ -115,7 +152,7 @@ def rank_roles(rank: int, device: str = "cpu"):
     The full container is parsed and verified (the integrity path the loader
     uses), then cut to the rank: gate/up rows and down columns.
     """
-    _require_data()
+    data = _require_data()
     from tessera.serving.moe_route import _packed_group_shard_plan
     from tessera.fused import parse_fused
     from tessera.unit_artifact import parse_unit_artifact
@@ -126,7 +163,7 @@ def rank_roles(rank: int, device: str = "cpu"):
     plan2 = _packed_group_shard_plan(declared_scheme, "w2", PREFIX, rank, TP)
     parsed = {}
     for name in ("gate_proj", "up_proj", "down_proj"):
-        blob = (DATA / f"{name}_wire.bin").read_bytes()
+        blob = (data / f"{name}_wire.bin").read_bytes()
         parsed[name] = [(member.name, parse_unit_artifact(member.blob, device=device))
                         for member in parse_fused(blob)]
     parsed13 = parsed["gate_proj"] + parsed["up_proj"]
@@ -277,6 +314,36 @@ def test_plane_decode_matches_materialize_stock(rank, group):
         assert scales.shape == oracle_scales.shape, name
         assert np.array_equal(tile, oracle_tile), f"{name}: code tile differs"
         assert np.array_equal(scales, oracle_scales), f"{name}: scale tile differs"
+
+
+def test_explicit_a4_wire_dir_override_fails_closed(monkeypatch, tmp_path):
+    """An explicit TESSERA_A4_WIRE_DIR without a4-config.json must fail closed."""
+    monkeypatch.setenv(box_artifacts.ROOTS["a4_wires"].env, str(tmp_path))
+    with pytest.raises(pytest.fail.Exception, match="TESSERA_A4_WIRE_DIR=.*a4-config.json"):
+        _require_data()
+
+
+def test_portable_a4_wire_fixtures_manifest_and_fallback(monkeypatch, tmp_path):
+    """Committed portable fixtures match pinned digests and activate when box root is absent."""
+    manifest = json.loads((PORTABLE_DATA / "manifest.json").read_text())
+    expected_files = manifest["files"]
+    assert set(expected_files) == set(PORTABLE_FILES) - {"manifest.json"}
+    for name, entry in expected_files.items():
+        blob = (PORTABLE_DATA / name).read_bytes()
+        assert len(blob) == entry["bytes"], name
+        assert hashlib.sha256(blob).hexdigest() == entry["sha256"], name
+
+    monkeypatch.delenv(box_artifacts.ROOTS["a4_wires"].env, raising=False)
+    missing_box = tmp_path / "absent_box_wires"
+    monkeypatch.setattr(box_artifacts, "path", lambda key, *parts: missing_box.joinpath(*parts))
+    assert _data_dir() == PORTABLE_DATA
+    assert _require_data() == PORTABLE_DATA
+
+    present_box = tmp_path / "present_box_wires"
+    present_box.mkdir()
+    (present_box / "a4-config.json").write_text("{}\n")
+    monkeypatch.setattr(box_artifacts, "path", lambda key, *parts: present_box.joinpath(*parts))
+    assert _data_dir() == present_box
 
 
 # ---------------------------------------------------------------------------

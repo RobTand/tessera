@@ -1,0 +1,64 @@
+{
+  "description": "Portable representative A4 span-2 E2M1x2 TCQ/LUT wire fixtures for CPU proofs.",
+  "files": {
+    "a4-config.json": {
+      "bytes": 1197,
+      "sha256": "76c7ab312369e0d3dc1f4765e27dd2b28a10e04b2c7ef2da620d4143e524d928"
+    },
+    "down_proj_wire.bin": {
+      "bytes": 66740,
+      "sha256": "f2ed246cf9c5209a019171cfa2339b0fb2fb441e637234851a09c31ad81f4c0b"
+    },
+    "gate_proj_wire.bin": {
+      "bytes": 66746,
+      "sha256": "e05a068ff1d64f5af76750f70924b6d7ab25fba5f0352e86b1584b74b2e3fdb1"
+    },
+    "up_proj_wire.bin": {
+      "bytes": 66742,
+      "sha256": "473f53d5f2da5fc29936c7bc8b036b036f1418bdff945a386e387d1c60a59e36"
+    }
+  },
+  "issue": 1568,
+  "recipe": {
+    "body": "TCQ",
+    "grid": "E2M1x2",
+    "hidden_size": 512,
+    "intermediate_size": 256,
+    "q256": 896,
+    "scale_plane": "LUT",
+    "span": 2,
+    "tp_size": 2
+  },
+  "roles": {
+    "down_proj": {
+      "columns": 256,
+      "rows": 512,
+      "scale_global": 0.000244140625,
+      "scale_lut_hex": "595a5b5c5d5e5f606162636465666769",
+      "seed": 156803,
+      "std": 0.025,
+      "unit_bytes": 66707,
+      "wire_bytes": 66740
+    },
+    "gate_proj": {
+      "columns": 512,
+      "rows": 256,
+      "scale_global": 0.000244140625,
+      "scale_lut_hex": "5a5c5d5e5f606162636465666768696b",
+      "seed": 156801,
+      "std": 0.03,
+      "unit_bytes": 66713,
+      "wire_bytes": 66746
+    },
+    "up_proj": {
+      "columns": 512,
+      "rows": 256,
+      "scale_global": 0.00048828125,
+      "scale_lut_hex": "5658595a5b5c5d5e5f60616263646567",
+      "seed": 156802,
+      "std": 0.04,
+      "unit_bytes": 66711,
+      "wire_bytes": 66742
+    }
+  }
+}
