@@ -167,11 +167,17 @@ def test_native_rate_plan_preserves_an_independent_down_rate():
         assert torch.equal(decode_window_bytes(encoded.blob), read_unit_artifact(encoded.blob))
 
 
-@pytest.mark.parametrize("assignments", [
-    {"experts.0.down_proj": 512},
-    {"experts.0.up_proj": 512, "experts.1.up_proj": 512},
-], ids=["unequal-expert-strides", "unequal-gate-up-strides"])
-def test_native_rate_plan_refuses_invalid_strides_before_encode(assignments):
+def test_native_rate_plan_refuses_unequal_gate_up_strides_before_encode():
     from tessera.export_serving import assign_expert_unit_rungs
-    with pytest.raises(SystemExit):
-        assign_expert_unit_rungs(_expert_rate_record(), assignments)
+    with pytest.raises(SystemExit, match="one tile stride"):
+        assign_expert_unit_rungs(_expert_rate_record(), {"experts.0.up_proj": 512, "experts.1.up_proj": 512})
+
+
+def test_native_rate_plan_plans_unequal_expert_strides_as_storage_classes():
+    """Experts of different strides are storage classes of the routed E2M1 lane (tessera#2726)."""
+    from tessera.export_serving import assign_expert_unit_rungs
+    record = _expert_rate_record()
+    assign_expert_unit_rungs(record, {"experts.0.down_proj": 512})
+    assert record["expert_ids"] == [0, 1]
+    assert [(c["start"], c["end"], c["q256"]) for c in record["expert_classes"]] == [
+        (0, 1, {"w13": [896, 896], "w2": [512]}), (1, 2, {"w13": [896, 896], "w2": [896]})]
