@@ -1,0 +1,51 @@
+{
+  "quantization_config": {
+    "config_groups": {
+      "tessera_model_language_model_layers_3_mlp_experts": {
+        "format": "TESSERA",
+        "targets": [
+          "model.language_model.layers.3.mlp.experts"
+        ],
+        "scheme": {
+          "family": "TESSERA_NVFP4",
+          "structure": "routed_moe",
+          "source_layout": "unpacked_per_expert",
+          "grid": "E2M1x2",
+          "body": "TCQ",
+          "plane": "LUT",
+          "experts": 2,
+          "groups": {
+            "w13": {
+              "q256": 896,
+              "rows": 512,
+              "columns": 512,
+              "roles": [
+                [
+                  "gate_proj",
+                  256
+                ],
+                [
+                  "up_proj",
+                  256
+                ]
+              ],
+              "wire_stride": 66746
+            },
+            "w2": {
+              "q256": 896,
+              "rows": 512,
+              "columns": 256,
+              "roles": [
+                [
+                  "down_proj",
+                  512
+                ]
+              ],
+              "wire_stride": 66740
+            }
+          }
+        }
+      }
+    }
+  }
+}

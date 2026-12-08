@@ -560,6 +560,11 @@ filegroup(
 )
 
 filegroup(
+    name = "files/fixtures/a4_wires",
+    srcs = glob(["fixtures/a4_wires/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+filegroup(
     name = "files/fixtures/d41_structure_spec_harvest",
     srcs = glob(["fixtures/d41_structure_spec_harvest/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )
@@ -13305,6 +13310,9 @@ ts_py_library(
     name = "test_kernel_a4_lib",
     srcs = [
         "test_kernel_a4.py",
+    ],
+    data = [
+        ":files/fixtures/a4_wires",
     ],
     deps = [
         "//src/tessera:__init__",
