@@ -67,11 +67,15 @@ def _hc_expand(x, n):
 
 
 def _hc_contract(x, n):
-    return x.sum(1) / n
+    return torch.stack([row.sum(0) / n for row in x])
 
 
 def _token_linear(x, weight):
     return torch.stack([torch.mv(weight, token) for token in x])
+
+
+def _token_relu_linear(x, weight):
+    return torch.stack([torch.relu(torch.mv(weight, token)) for token in x])
 
 
 class RowParallel(torch.nn.Module):
@@ -95,7 +99,10 @@ class Attn(torch.nn.Module):
         self.o_proj = RowParallel(w_out, ranks)
 
     def forward(self, hidden_states, positions):
-        h = torch.tanh(_token_linear(hidden_states, self.w_in) + positions[:, None].double() * 1e-3)
+        h = torch.stack([
+            torch.tanh(torch.mv(self.w_in, token) + pos.double() * 1e-3)
+            for token, pos in zip(hidden_states, positions)
+        ])
         return self.o_proj(h)
 
 
@@ -110,7 +117,7 @@ class MoeRunner:
 
     def __call__(self, x):
         self.down.reduce_results = not self.moe_config.skip_final_all_reduce
-        return self.down(torch.relu(_token_linear(x, self.w_up)))
+        return self.down(_token_relu_linear(x, self.w_up))
 
 
 class Moe(torch.nn.Module):
@@ -129,7 +136,7 @@ class Dense(torch.nn.Module):
         self.down_proj = RowParallel(w_down, ranks)
 
     def forward(self, x):
-        return self.down_proj(torch.relu(_token_linear(x, self.w_up)))
+        return self.down_proj(_token_relu_linear(x, self.w_up))
 
 
 class Layer(torch.nn.Module):
@@ -151,19 +158,28 @@ class Layer(torch.nn.Module):
             self.mlp = Dense(rnd(2 * H, H), rnd(H, 2 * H), ranks)
         self._mlp_is_moe = moe
 
-    def _pre(self, residual, fn, scale, base, norm_weight=None, norm_eps=0.0):
-        flat = residual.reshape(residual.shape[0], -1)
-        projected = _token_linear(flat, fn)
-        mix = torch.stack([torch.sigmoid(row) for row in projected * scale[0] + base])
-        comb = torch.softmax(torch.einsum("ti,tj->tij", mix, mix), -1)  # (T, N, N)
-        x = (mix.unsqueeze(-1) * residual).sum(1)
-        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm_eps) * norm_weight
+    @staticmethod
+    def _pre_token(residual, fn, scale, base, norm_weight, norm_eps):
+        projected = torch.mv(fn, residual.reshape(-1))
+        mix = torch.sigmoid(projected * scale[0] + base)
+        comb = torch.softmax(mix.unsqueeze(-1) * mix.unsqueeze(-2), -1)  # (N, N)
+        x = (mix.unsqueeze(-1) * residual).sum(0)
+        x = x * torch.rsqrt(x.pow(2).mean() + norm_eps) * norm_weight
         return mix.unsqueeze(-1), comb, x
+
+    def _pre(self, residual, fn, scale, base, norm_weight=None, norm_eps=0.0):
+        # SP changes T; run every floating-point op on one token so dispatch and
+        # reduction order cannot vary across stock, sharded, or single-token calls.
+        items = [self._pre_token(row, fn, scale, base, norm_weight, norm_eps) for row in residual]
+        return tuple(torch.stack(group) for group in zip(*items))
 
     hc_pre = _pre
 
     def hc_post(self, x, residual, post, comb):
-        return torch.einsum("tij,tjh->tih", comb, residual) + post * x.unsqueeze(1)
+        return torch.stack([
+            torch.mm(c, r) + p * x_i.unsqueeze(0)
+            for x_i, r, p, c in zip(x, residual, post, comb)
+        ])
 
     def hc_fused_post_pre(self, x, residual, post, comb, fn, scale, base, norm_weight=None,
                           norm_eps=0.0):
