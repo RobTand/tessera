@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-08T21:45:35Z",
+ "generated": "2026-12-09T00:19:31Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -22291,6 +22291,26 @@
     "state": "CLOSED",
     "title": "merge queue: merged #6006: Wire compiled full_replay CUDA-graph plumbing across PACT Stage 2/4 and native validation (#5774)"
    },
+   "6013": {
+    "state": "CLOSED",
+    "title": "Add deterministic routed_class_additive_v1 fitter and CUDA E2M1 multi-class pricing (#5774)"
+   },
+   "6014": {
+    "state": "OPEN",
+    "title": "[P2] Tighten RoutedClassAdditiveModel fit-arm & class_count evidence checks (follow-up from #6013)"
+   },
+   "6015": {
+    "state": "CLOSED",
+    "title": "Support Qwen4 MTP shared vocab, nested embedding_gather, and mtp.layers planning/catalog (#5774)"
+   },
+   "6016": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6013: Add deterministic routed_class_additive_v1 fitter and CUDA E2M1 multi-class pricing (#5774)"
+   },
+   "6017": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6015: Support Qwen4 MTP shared vocab, nested embedding_gather, and mtp.layers planning/catalog (#5774)"
+   },
    "602": {
     "state": "CLOSED",
     "title": "Joint COST: admit retained PWC windows across probes with combined physical-memory accounting"
@@ -27026,7 +27046,7 @@
     "title": "[P2] Measure Flux cancellation through GPU wrappers and cover rootless Podman SIGKILL residue"
    },
    "1668": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] test_glm53_prefill bitwise rebound-vs-stock check failed by 8.9e-16 under an xdist CPU population"
    },
    "1669": {
@@ -29586,7 +29606,7 @@
     "title": "merge queue: checking #2212 on master (e827ae2), stacked on #2216, #2214 and #2204"
    },
    "2243": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Shared-candidate export preflight admits plans with no replay groups"
    },
    "2244": {
@@ -30982,7 +31002,7 @@
     "title": "merge queue: merged #2554: perf(lut_fused,encode): batched CUDA C++ LUT swap passes, batched elimination, and batched _fit_lut (Wave-4 PR 4)"
    },
    "2558": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] tools/tessera_served_kl.py cannot audit a CUDA tied_vocab route"
    },
    "2559": {
@@ -31698,7 +31718,7 @@
     "title": "Bind intake records to the exact current source (#1195)"
    },
    "2719": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "fix: refuse --shared-candidate-pricing before any export output exists"
    },
    "272": {
@@ -31738,7 +31758,7 @@
     "title": "[P1] Replace blind Bresenham fractional column placement with post-LDL D32*W\u00b2 importance-placed adjacent (r, r+1) (+0.14\u20130.17 bpp, zero wire/kernel change)"
    },
    "2728": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Cut CPU work in serving export wiring and receipt tests (Refs #1783)"
    },
    "2729": {
@@ -31750,7 +31770,7 @@
     "title": "Give the S6b 32-weight group rule one home, and enforce it at the writer and the reader"
    },
    "2730": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "fix(tests): make all glm53_prefill toy fixture ops strictly per-token (#1668)"
    },
    "2731": {
@@ -31758,7 +31778,7 @@
     "title": "merge queue: merged #2718: Bind intake records to the exact current source (#1195)"
    },
    "2732": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Audit CUDA served routes, including tied_vocab, in tessera_served_kl"
    },
    "2733": {
@@ -31830,7 +31850,7 @@
     "title": "[P1] Qwen4 untied embed_tokens (1.017 GB BF16) VRAM reduction: EmbeddingShard quantization + discrete-GPU pinned-host gather"
    },
    "2749": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Profile and close NVFP4-T2 M=1/M=2 CUDA-graph decode gap vs FP8-T2/BF16 on GB10 (31.84 ms vs 24.64 ms)"
    },
    "275": {
@@ -31838,12 +31858,12 @@
     "title": "Fused A-side static scale: join to the MIN member scale; refuse divergence beyond one bf16 ULP"
    },
    "2750": {
-    "state": "OPEN",
-    "title": "merge queue: checking #2719 + #2732 together on master (3946aca)"
+    "state": "CLOSED",
+    "title": "merge queue: merged #2719, #2732: fix: refuse --shared-candidate-pricing before any export output exists (+1 more)"
    },
    "2751": {
-    "state": "OPEN",
-    "title": "merge queue: checking #2728 + #2730 together on master (3946aca), stacked on #2719 and #2732"
+    "state": "CLOSED",
+    "title": "merge queue: merged #2728, #2730: Cut CPU work in serving export wiring and receipt tests (Refs #1783) (+1 more)"
    },
    "2752": {
     "state": "OPEN",
@@ -31857,13 +31877,77 @@
     "state": "OPEN",
     "title": "[P2] native_extensions.when_unavailable cannot say the routed fused libraries' dense identity keeps Triton"
    },
+   "2755": {
+    "state": "CLOSED",
+    "title": "[P1] Support Qwen4 nested EmbeddingShard and selective VocabParallelEmbedding routing (Refs #2748)"
+   },
+   "2756": {
+    "state": "CLOSED",
+    "title": "Support a Tessera-quantized Qwen4ExpMTP draft in serving lookup and the route census (#2747 PR 2)"
+   },
+   "2757": {
+    "state": "CLOSED",
+    "title": "Split the E2M1 dense launch over K at decode"
+   },
+   "2758": {
+    "state": "OPEN",
+    "title": "feat(serving): retire Triton-only planes on dense LANE_FUSED and price exact library width (#2257)"
+   },
+   "2759": {
+    "state": "OPEN",
+    "title": "[P1] Auto-topology discrete-GPU UVA pinned-host BF16 embed_tokens (#2748 Part B)"
+   },
    "276": {
     "state": "CLOSED",
     "title": "[P2] PR #272's body is a PrismaQuant PR body; the tessera diff's attestation is only in the commit messages"
    },
+   "2760": {
+    "state": "OPEN",
+    "title": "[P2] Bind priced dense native_library and lane into dense manifest records and refuse load-time mismatch"
+   },
+   "2761": {
+    "state": "OPEN",
+    "title": "[P2] Run CUDA-gated dense fused-window test suite for #2257 (PR #2758)"
+   },
+   "2762": {
+    "state": "OPEN",
+    "title": "[P1] Contract v85: publish what a routed stack does without its fused library"
+   },
+   "2763": {
+    "state": "OPEN",
+    "title": "Launch each E2M1 class after the first as a programmatic dependent"
+   },
+   "2764": {
+    "state": "OPEN",
+    "title": "[P2] Calibrate the E2M1 dense K-split model: it reuses FP8 constants and leaves time at M \u2265 2"
+   },
+   "2765": {
+    "state": "OPEN",
+    "title": "[P1] Allow embedding_gather with --cached-units and --partition (#2748 PR 3)"
+   },
+   "2766": {
+    "state": "OPEN",
+    "title": "[P2] Tighten embedding_gather partition/cached-units gate tests & wire-derived merge proofs (follow-up from #2765)"
+   },
+   "2767": {
+    "state": "OPEN",
+    "title": "Cut the CUDA dense E2M1 role's last tile to whole items (-11.2% Qwen4 dense NVFP4 words)"
+   },
+   "2768": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2757, #2755, #2756: Split the E2M1 dense launch over K at decode (+2 more)"
+   },
+   "2769": {
+    "state": "OPEN",
+    "title": "merge queue: checking #2765 + #2763 + #2762 + #2758 together on master (b0ac828)"
+   },
    "277": {
     "state": "CLOSED",
     "title": "[P3] \"scalar 256-code hardware grid\" is spelled four times as literals (window GEMV, FP8 route, Triton lane, materialize_fp8), never derived from the grid"
+   },
+   "2770": {
+    "state": "OPEN",
+    "title": "Export a selected Qwen4 MTP draft; publish its construction entry (contract v85)"
    },
    "278": {
     "state": "CLOSED",
