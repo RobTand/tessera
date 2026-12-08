@@ -311,6 +311,10 @@ def rdna_routed_stack_resident_bytes(
 
 #: The column rates the fused routed and tied-vocabulary window launches read.
 FUSED_RATE_MAX = 8
+#: The CUDA routed E2M1 stack's last tile holds whole items of this many
+#: tuples, restated from ``routed_fused_e2m1.TAIL_TUPLES`` for this leaf
+#: (pinned equal by ``tests/test_e2m1_routed_tail.py``; tessera#2694).
+E2M1_TAIL_TUPLES = 128
 
 
 def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
@@ -329,7 +333,8 @@ def routed_window_unit_resident_bytes(family: str, rows: int, cols: int, rates,
     if family == "TESSERA_NVFP4":
         if tile != 512 or rows % 2 or cols % 16:
             raise ValueError("invalid paired LUT window layout")
-        padded = -(-(rows // 2) // tile) * tile
+        # Whole tiles, then a last tile of whole items (``compact_prep``'s ``tail``).
+        padded = -(-(rows // 2) // E2M1_TAIL_TUPLES) * E2M1_TAIL_TUPLES
         words = padded * sum(rates) // 8
         # The 2^bits code table is the stack's (held_table_bytes, tessera#2560).
         return (words + rows * cols // 32 + 16 + 4

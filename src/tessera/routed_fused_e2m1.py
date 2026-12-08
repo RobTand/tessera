@@ -52,6 +52,7 @@ import torch
 from .e2m1_scales import require_positive_scale, static_global_ratio
 from .errors import GrammarError
 from .routed_class_dispatch import _Routing
+from .window_layout import TILE_ROWS, tiled_rows
 from .routed_fused import (
     MODULE_NAME_VALUE,
     RATE_MAX,
@@ -97,6 +98,7 @@ __all__ = [
     "prepare_dense_role",
     "prepare_dense_roles",
     "projection_tables",
+    "resident_rows",
     "smem_bytes",
 ]
 
@@ -115,6 +117,11 @@ WORD_STAGES = 3
 #: A dense projection's rows are a multiple of this: one 16-byte part of the
 #: LUT16 plane's row run (two rows per byte).
 DENSE_ROWS = 32
+#: The routed stack's last tile holds whole items of this many tuples
+#: (``fp4::TAIL_TUPLES``, tessera#2694): one down item of ``BN`` rows, and an
+#: even 64-tuple piece count, so each column of the cut tile starts 16-byte
+#: aligned for the kernel's copies.
+TAIL_TUPLES = BN // 2
 #: Fixed dynamic shared memory per launch mode: the code tables (16 KB each),
 #: two 8 KB B stages and their scales, four A slots, the descriptor and
 #: scale-plane rings.
@@ -160,6 +167,7 @@ def _check_library(lib, prefetch: int) -> None:
     """The producer owner's single ABI rule."""
     require_shared_table_layout(lib, MODULE_NAME)
     for name, want in (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
+                       ("TAIL_TUPLES", TAIL_TUPLES),
                        ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
                        ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
                        ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
@@ -286,7 +294,7 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
                                             "down": "down_proj"}[name])
         if why is not None:
             return why
-        why = _run_stack_reason(name, b, e)
+        why = _run_stack_reason(name, b, e, tail=TAIL_TUPLES) or resident_rows(b)[1]
         if why is not None:
             return why
         if b.device != down.device:
@@ -309,12 +317,31 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
     if int(gate.tile_words[0]) != int(up.tile_words[0]):
         return (f"gate tile_words {int(gate.tile_words[0])} != up tile_words {int(up.tile_words[0])}; "
                 "the gate/up launch reads one tile stride for both")
+    if resident_rows(gate)[0] != resident_rows(up)[0]:
+        return (f"gate holds {resident_rows(gate)[0]} tuples and up {resident_rows(up)[0]}; "
+                "the gate/up launch reads one word layout for both")
     for mode, bs in ((0, (gate, up)), (2, (down,))):
         slot = max(slot_words_for_pair(run_pair(b.runs_all.reshape(e, -1, 4)[0], b.cols)[0]) for b in bs)
         why = smem_reason(mode, slot, down.device)
         if why is not None:
             return why
     return None
+
+
+def resident_rows(bundle) -> "tuple[int | None, str | None]":
+    """``(rows_p, None)``: the tuples each expert's words hold, from its word
+    count -- whole ``TILE_ROWS``-tuple tiles, then whole ``TAIL_TUPLES`` items
+    up to the last tuple, at most a whole tile (tessera#2694) -- or ``(None,
+    reason)``."""
+    totals = sorted({int(t) for t in bundle.total_words.reshape(-1).tolist()})
+    tile_words, code_rows = int(bundle.tile_words.reshape(-1)[0]), int(bundle.rows) // 2
+    rows_p, rem = divmod(totals[0] * TILE_ROWS, tile_words)
+    if (len(totals) != 1 or rem or rows_p % TAIL_TUPLES
+            or not tiled_rows(code_rows, TAIL_TUPLES) <= rows_p <= tiled_rows(code_rows)):
+        return None, (f"experts hold {totals} words each; the lane reads one count of whole "
+                      f"{TAIL_TUPLES}-tuple items at {tile_words} words per {TILE_ROWS} tuples, "
+                      f"holding the {code_rows} tuples within their last tile")
+    return rows_p, None
 
 
 def projection_tables(bundle) -> "tuple[torch.Tensor, torch.Tensor, int, int]":
@@ -386,6 +413,8 @@ class FusedRoutedE2M1MoE:
     tile_words_down: int
     slot_words_gate_up: int
     slot_words_down: int
+    rows_p_gate_up: int
+    rows_p_down: int
     gs13: "torch.Tensor | None"
     gs2: "torch.Tensor | None"
     ratio_gate: "torch.Tensor | None"
@@ -429,6 +458,7 @@ class FusedRoutedE2M1MoE:
                    desc_gate=desc_gate, desc_up=desc_up, desc_down=desc_down,
                    tile_words_gate_up=tw_gate, tile_words_down=tw_down,
                    slot_words_gate_up=max(sw_gate, sw_up), slot_words_down=sw_down,
+                   rows_p_gate_up=resident_rows(gate)[0], rows_p_down=resident_rows(down)[0],
                    gs13=g13, gs2=g2,
                    ratio_gate=None if two_term_act else static_global_ratio(gate.global_all, g13, "gate"),
                    ratio_up=None if two_term_act else static_global_ratio(up.global_all, g13, "up"),
@@ -509,14 +539,14 @@ class FusedRoutedE2M1MoE:
             r0 = r1 = self.runs_down
             d0 = d1 = self.desc_down
             q0 = q1 = self.ratio_down
-            tile_words, slot_words = self.tile_words_down, self.slot_words_down
+            tile_words, slot_words, rows_p = self.tile_words_down, self.slot_words_down, self.rows_p_down
         else:
             b0, b1 = self.gate, self.up
             w0, w1 = self.words_gate, self.words_up
             r0, r1 = self.runs_gate, self.runs_up
             d0, d1 = self.desc_gate, self.desc_up
             q0, q1 = self.ratio_gate, self.ratio_up
-            tile_words, slot_words = self.tile_words_gate_up, self.slot_words_gate_up
+            tile_words, slot_words, rows_p = self.tile_words_gate_up, self.slot_words_gate_up, self.rows_p_gate_up
         slot = torch.zeros(1, dtype=torch.int32, device=self.device)
         index = self.device.index if self.device.index is not None else torch.cuda.current_device()
         if self.two_term_act:
@@ -531,7 +561,7 @@ class FusedRoutedE2M1MoE:
             b0.init_all, b1.init_all, b0.has_init, b1.has_init,
             b0.scale_plane_all, b1.scale_plane_all, b0.scale_lut_all, b1.scale_lut_all,
             q0, q1, r0, r1, d0, d1,
-            int(b0.rows), int(tile_words), int(slot_words),
+            int(b0.rows), int(tile_words), int(slot_words), int(rows_p),
             routing.offsets, routing.flat_sorted, routing.rw_sorted, routing.superblocks(BM_T2 if self.two_term_act else BM), slot,
             int(routing.top_k), int(a_row_mode), bool(mul_weight), float(limit),
             out, _sm_count(index), *extra)

@@ -1613,6 +1613,7 @@ ts_py_library(
         ":serving/residency",
         ":serving/scheme",
         ":serving/telemetry",
+        ":window_layout",
     ],
 )
 
@@ -2485,6 +2486,7 @@ ts_py_library(
         ":serving/short_conv_profile",
         ":serving/telemetry",
         ":window_gemm_grouped",
+        ":window_layout",
     ],
 )
 

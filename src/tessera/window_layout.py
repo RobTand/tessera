@@ -15,6 +15,14 @@ DENSE_WINDOW_RATE_MAX = 14
 DENSE_RATE_MAX = {"value": DENSE_WINDOW_RATE_MAX, "e4m3": WINDOW_GEMM_RATE_MAX}
 
 
+def tiled_rows(code_rows: int, tail: int = TILE_ROWS) -> int:
+    """The code rows a tile-word layout holds: whole ``TILE_ROWS`` tiles, the
+    last one cut to whole ``tail`` rows (``TILE_ROWS``: a whole tile)."""
+    if tail <= 0 or tail % 32 or TILE_ROWS % tail:
+        raise GrammarError(f"a tile's tail of {tail} rows is not whole words that divide {TILE_ROWS}")
+    return -(-int(code_rows) // tail) * tail
+
+
 def require_window_rates(rates, *, rate_max):
     """Check the rates a compact WINDOW repack will read."""
     if not 1 <= rate_max <= DENSE_WINDOW_RATE_MAX:

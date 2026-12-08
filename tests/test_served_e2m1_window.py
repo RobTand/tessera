@@ -91,12 +91,14 @@ def test_serialized_rank_cuts_replay_the_parent_values(q256, cut):
 
 @pytest.mark.parametrize("q256", range(128, 1025, 128))
 def test_routed_unit_price_matches_cpu_reference_packed_tensors(q256):
-    from window_pack_reference import pack_bitstream
+    from window_pack_reference import cut_tail, pack_bitstream
+    from tessera.routed_fused_e2m1 import TAIL_TUPLES
     from tessera.unit_artifact import parse_unit_artifact
     from tessera.serving_parts import routed_window_unit_resident_bytes
     parsed = parse_unit_artifact(_encode(q256, STRUCTURE_ROUTED_MOE).blob)
     unit = parsed.unit
-    rep = pack_bitstream(unit.body_bits, tuple(unit.rates))
+    # The CUDA routed stack cuts its last tile to whole items (tessera#2694).
+    rep = cut_tail(pack_bitstream(unit.body_bits, tuple(unit.rates)), TAIL_TUPLES)
     scale = unit.scale_refine.reshape(ROWS, COLS // 16).T.contiguous()
     plane = ((scale[:, 0::2] << 4) | scale[:, 1::2]).to(torch.uint8)
     # The code table is the stack's, held once (resident_pricing.held_table_bytes).
