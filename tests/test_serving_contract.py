@@ -2058,6 +2058,24 @@ def test_v79_to_v84_documents_keep_the_routed_rows_they_published(contract):
             validate_serving_contract(historical)
 
 
+def test_a_scoped_routed_lane_check_finds_the_class_launch_it_names(contract):
+    """v85 (tessera#1239): each routed fused lane's ``lane.decoder`` is its class
+    launch's, so a producer's scoped lane check finds the launch that serves it.
+    Through v84 the e4m3 and value class launches, which name no lane, matched no
+    published decoder, and the check refused both lanes for routed stacks."""
+    pytest.importorskip("torch")  # tessera.routed_fused owns the library -> lane map
+    from tessera.routed_fused import LIBRARIES
+    from tessera.serving.contract import require_lane_route
+    from tessera.serving.dispatch_spec import STRUCTURE_ROUTED_MOE, WINDOW_CLASS_LAUNCHES
+
+    rows = {e["module_name_prefix"]: e for e in contract["native_extensions"]}
+    for library, launch in WINDOW_CLASS_LAUNCHES.items():
+        lane = LIBRARIES[library][0]
+        for family in rows[lane]["routes"]:
+            require_lane_route(lane, family, STRUCTURE_ROUTED_MOE, library, contract,
+                               activation_contract=launch["activation_contract"])
+
+
 @pytest.mark.parametrize("platform,suffix", [("sm_86", "_f16"), ("sm_89", ""), ("sm_90", ""), ("sm_121", "")])
 def test_triton_e4m3_qualification_platform(platform, suffix):
     from tessera.serving import scheme

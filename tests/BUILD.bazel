@@ -26602,6 +26602,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:metadata",
         "//src/tessera:rdna_regdirect_launch",
+        "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/bf16_route",
         "//src/tessera:serving/contract",
