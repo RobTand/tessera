@@ -12231,9 +12231,11 @@ dec-1005-003356-6ba2) is what every rank's NCCL banner reported: `socket` or
 `roce` at TP 2 or more, `none` for a one-rank serve. An all-reduce over
 sockets and one over RoCE are two serves, so a receipt on one attests no card
 on the other. A v1 receipt (no fabric) stays readable, but `verify` refuses it
-for a card. Contexts above `index_topk` are a screen only: there eager does
-not reproduce itself.
-
+for a card. Contexts above the sparse threshold are a screen only: there eager does
+not reproduce itself. The threshold is `index_topk` for GLM-5.3 and `indexer_budget` for Qwen4,
+read by `sparse_threshold` under the config's own key. Nothing in the rule is GLM-shaped.
+Replay coverage reads owner evidence that the tessera#702 observer writes for every V2-runner
+`CudaGraphManager`, whatever the model. A serve with no class split records `max_seq_len: null`.
 `src/tessera/graph_equality.py` owns the import-safe authoritative case geometry
 and derives the per-case and total choice counts; the runner exposes its `CASES`
 without startup I/O. The producer validates every summary and raw case against

@@ -28,10 +28,20 @@ from a stub to an artifact, from TP 1 to TP 2, or from one ``max_model_len``
 to another.
 
 THE SCREEN.  The equality set stops at 2048 tokens by construction: above
-GLM-5.3's ``index_topk`` the stock top-k writes its selection in arrival
-order and eager does not reproduce itself.  The long-context class is
-therefore recorded as a ``screens`` entry (membership against the eager pool's
-outcomes), never as part of the verdict.
+the sparse-attention threshold (:data:`SPARSE_THRESHOLD_KEYS`: GLM-5.3's
+``index_topk``, Qwen4's ``indexer_budget``, both 2048) the stock top-k writes
+its selection in arrival order and eager does not reproduce itself.  The
+long-context class is therefore recorded as a ``screens`` entry (membership
+against the eager pool's outcomes), never as part of the verdict.
+
+THE ARCHITECTURE.  Nothing in the rule is GLM-shaped.  Replay coverage reads
+the owner evidence the tessera#702 observer
+(``experiments/glm53_508_graph_qual/digest/usercustomize.py``) writes for
+every ``CudaGraphManager`` of vLLM's V2 runner, whatever the model: a serve
+with no ``max_seq_len`` class split (every Qwen4 serve) records
+``max_seq_len: null`` on each descriptor, which :func:`replayed_everything`
+accepts.  The model names its threshold under its own config key, and
+``runtime.interface`` names the vLLM interface the arms were inspected on.
 
 THE FABRIC (v2, CEO decision dec-1005-003356-6ba2).  A tensor-parallel serve
 reduces across the two Sparks over sockets or over RoCE, and the two are two
@@ -46,10 +56,10 @@ Schema ``tessera.graph_equals_eager.v2`` (JSON object):
 
 - ``schema``, ``verdict`` (``equal`` | ``not_equal``), ``issue``;
 - ``runtime``: ``image`` (by digest), ``fabric`` (``socket`` | ``roce`` |
-  ``none``), ``vllm``, ``interface`` (the ``glm53_graphs`` inspected
-  interface name);
+  ``none``), ``vllm``, ``interface`` (the inspected vLLM interface name);
 - ``tessera``: ``commit``, ``src_sha256``;
-- ``model``: ``path``, ``config_sha256``, ``index_topk``;
+- ``model``: ``path``, ``config_sha256``, and its sparse threshold under the
+  config's own key (:func:`sparse_threshold`);
 - ``equality_set``: ``name``, ``script_sha256``, ``choices_per_pass``;
 - ``eager_pool``: list of arm records;
 - ``arms``: list of graph arm records (``arm_schema`` ``tessera.graph_arm.v2`` names the job in
@@ -79,6 +89,10 @@ SCOPE_FIELDS = ("image", "model_config_sha256", "tessera_src_sha256", "compilati
                 "speculative_tokens", "max_model_len", "max_num_seqs", "tensor_parallel_size",
                 "fabric")
 
+#: The text-config keys that name a model's sparse-attention selection threshold: GLM-5.3's
+#: indexer ``index_topk`` and Qwen4's QSA ``indexer_budget``.
+SPARSE_THRESHOLD_KEYS = ("index_topk", "indexer_budget")
+
 #: The fabrics a tensor-parallel serve reduces over; ``none`` is the one-rank serve's.
 FABRICS = ("socket", "roce")
 NO_FABRIC = "none"
@@ -101,6 +115,19 @@ def fabric_refusal(fabric: Any, tensor_parallel_size: Any) -> str | None:
         return (f"fabric {fabric!r} at tensor_parallel_size > 1: "
                 f"a tensor-parallel serve names one of {list(FABRICS)}")
     return None
+
+
+def sparse_threshold(text_config: Mapping) -> dict[str, int]:
+    """``{key: value}`` of the one sparse threshold a model's text config names, or raise.
+
+    The equality set's 2048-token bound and the long-context screen are stated
+    against this value, so a receipt that cannot name it is refused here.
+    """
+    found = {k: text_config[k] for k in SPARSE_THRESHOLD_KEYS if text_config.get(k) is not None}
+    if len(found) != 1 or not all(_positive_int(v) for v in found.values()):
+        raise ValueError(f"the model config must name exactly one positive sparse threshold "
+                         f"of {list(SPARSE_THRESHOLD_KEYS)}, got {found}")
+    return found
 
 
 def canonical(value: Any) -> str:
@@ -311,6 +338,7 @@ def _verify(receipt: dict, serve: dict) -> str | None:
             f"{differ}")
 
 
-__all__ = ["FABRICS", "NO_FABRIC", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "arm_equal",
+__all__ = ["FABRICS", "NO_FABRIC", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "SPARSE_THRESHOLD_KEYS",
+           "arm_equal",
            "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything",
-           "valid_dispatch_attempt", "verify"]
+           "sparse_threshold", "valid_dispatch_attempt", "verify"]

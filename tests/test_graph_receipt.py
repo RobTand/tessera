@@ -309,3 +309,41 @@ def test_a_v1_receipt_stays_readable_but_verifies_no_card():
     assert gr.finish(receipt)["verdict"] == "equal"           # still readable
     why = gr.verify(receipt, _serve())
     assert why is not None and "v1" in why and "fabric" in why
+
+
+# ------------------------------------------------------------------ Qwen4 (tessera#702 A2, A3)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ({"index_topk": 2048}, {"index_topk": 2048}),                       # GLM-5.3
+    ({"indexer_budget": 2048, "indexer_compress_ratio": 4}, {"indexer_budget": 2048}),  # Qwen4
+])
+def test_the_sparse_threshold_is_read_under_the_models_own_key(text, expected):
+    assert gr.sparse_threshold(text) == expected
+
+
+@pytest.mark.parametrize("text", [{}, {"index_topk": None}, {"indexer_budget": 0},
+                                  {"index_topk": 2048, "indexer_budget": 2048}])
+def test_a_config_without_exactly_one_sparse_threshold_is_refused(text):
+    with pytest.raises(ValueError, match="exactly one positive sparse threshold"):
+        gr.sparse_threshold(text)
+
+
+def test_owner_evidence_with_no_class_split_proves_replay():
+    """A Qwen4 serve has no max_seq_len class split, so the observer writes ``max_seq_len: null``
+    for the target's and the MTP drafter's graphs; the rule reads that as full coverage."""
+    m2 = dict(mode="FULL", tokens=2, num_reqs=1, max_seq_len=None, uniform_token_count=2,
+              max_query_len=None, num_active_loras=0, num_ubatches=1)
+    m1 = dict(m2, tokens=1, uniform_token_count=1)
+    owners = {
+        "ModelCudaGraphManager@a": dict(capture_complete=True, capture_error=None, captured=[m2],
+                                        replays=[dict(m2, count=9)], replay_failures=[]),
+        "SpeculatorCudaGraphManager@b": dict(capture_complete=True, capture_error=None,
+                                             captured=[m1], replays=[dict(m1, count=9)],
+                                             replay_failures=[]),
+    }
+    graph = {"processes": [dict(rank=0, emitter_rank=0, pid=7, final=True, attempt="c" * 32,
+                                owner_evidence=owners)]}
+    assert gr.replayed_everything(graph, 1, "c" * 32) is True
+    owners["SpeculatorCudaGraphManager@b"]["replays"] = []
+    assert gr.replayed_everything(graph, 1, "c" * 32) is False
