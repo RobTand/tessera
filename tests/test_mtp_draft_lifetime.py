@@ -688,8 +688,8 @@ def _qwen4_remap(name):
 @pytest.fixture
 def qwen4_runtime(request, monkeypatch, runtime_modules):
     """The inspected dae9b505a boundaries: the draft builds its own head and prefix-less
-    embedding, loads checkpoint names through its own rule, and stock sharing installs
-    the target head but never the embedding (one PP stage, no has_own_embed_tokens)."""
+    embedding, loads checkpoint names through its own rule, and stock load_eagle_model
+    installs the target embedding and then the target head (PP=1, no has_own_* flags)."""
     from tessera.serving import lane
     from tessera.serving.config import TesseraConfig
 
@@ -752,7 +752,7 @@ def qwen4_runtime(request, monkeypatch, runtime_modules):
             return set(seen)
 
     qwen4.Qwen4ExpMTP = Qwen4ExpMTP
-    seen, extra, break_share = [], [], [False]
+    seen, extra, break_share = [], [], [False, False]   # [head, embedding]
     checkpoint = [("lm_head.weight", torch.full((64, 8), 3.0)),
                   ("model.language_model.embed_tokens.weight", torch.full((64, 8), 2.0)),
                   ("model.language_model.layers.0.mlp.gate.weight", torch.zeros(1)),
@@ -770,10 +770,13 @@ def qwen4_runtime(request, monkeypatch, runtime_modules):
         def load_draft_model(self, target_model, target_attn_layer_names):
             draft = qwen4.Qwen4ExpMTP()
             draft.load_weights(checkpoint + extra)
+            if not break_share[1]:                       # stock maybe_share_target_embed
+                del draft.model.embed_tokens
+                draft.model.embed_tokens = target_model.model.embed_tokens
             if not break_share[0]:                       # stock share_target_lm_head
                 del draft.lm_head
                 draft.lm_head = target_model.lm_head
-            return draft                                 # stock never shares embed_tokens here
+            return draft
 
     modules["vllm.v1.worker.gpu.spec_decode.mtp.speculator"].MTPSpeculator = MTPSpeculator
     config = TesseraConfig({}, (), {})
@@ -830,9 +833,9 @@ def test_qwen4_shares_tessera_vocabularies_without_reading_their_weights(qwen4_r
 @pytest.mark.parametrize("qwen4_runtime", [{"dedicated": True}], indirect=True)
 def test_qwen4_dedicated_draft_embeddings_load_the_stock_way(qwen4_runtime):
     r = qwen4_runtime
-    draft = r.load()
-    assert draft.model.embed_tokens is not r.target.model.embed_tokens
+    r.load()
     assert "" in r.allocations and "lm_head" in r.allocations
+    assert "model.language_model.embed_tokens.weight" in r.seen
 
 
 @pytest.mark.parametrize("name", ["mtp.embed_tokens.weight",
@@ -848,19 +851,25 @@ def test_qwen4_a_dedicated_draft_embedding_tensor_is_refused(qwen4_runtime, name
     assert r.lifetime._LOAD.get() is None
 
 
-def test_qwen4_a_tessera_target_embedding_wire_is_skipped_not_loaded(qwen4_runtime):
-    """A Tessera embedding's own tensors are the target's; the draft has no slot for them."""
+@pytest.mark.parametrize("name", ["model.language_model.embed_tokens.wire_bytes",
+                                  "language_model.lm_head.wire_bytes"])
+def test_qwen4_a_tessera_target_vocabulary_wire_is_skipped_not_loaded(qwen4_runtime, name):
+    """A Tessera embedding's or head's own tensors are the target's; the draft's unquantized
+    modules have no parameter for them (stock AutoWeightsLoader would refuse the name)."""
     r = qwen4_runtime
-    r.extra.append(("model.language_model.embed_tokens.wire_bytes", torch.zeros(4)))
+    r.extra.append((name, torch.zeros(4)))
     draft = r.load()
     assert draft.model.embed_tokens is r.target.model.embed_tokens
-    assert "model.language_model.embed_tokens.wire_bytes" not in r.seen
+    assert draft.lm_head is r.target.lm_head
+    assert name not in r.seen
 
 
-def test_qwen4_a_head_stock_did_not_share_is_refused(qwen4_runtime):
+@pytest.mark.parametrize("slot", [0, 1], ids=["lm_head", "embed_tokens"])
+def test_qwen4_a_vocabulary_stock_did_not_share_is_refused(qwen4_runtime, slot):
+    """This module binds nothing: a slot stock left as a placeholder fails the load."""
     r = qwen4_runtime
-    r.break_share[0] = True
-    with pytest.raises(RuntimeError, match="did not leave the inspected vocabulary placeholders"):
+    r.break_share[slot] = True
+    with pytest.raises(RuntimeError, match="did not replace both vocabulary placeholders"):
         r.load()
     assert r.lifetime._LOAD.get() is None
 
@@ -875,8 +884,8 @@ def test_qwen4_a_target_vocabulary_that_does_not_fit_is_refused_before_the_draft
 
 @pytest.mark.parametrize("qwen4_runtime", [{"patch_sources": False}], indirect=True)
 def test_qwen4_unmatched_sources_load_the_stock_way(qwen4_runtime):
-    draft = qwen4_runtime.load()
-    assert draft.model.embed_tokens is not qwen4_runtime.target.model.embed_tokens
+    qwen4_runtime.load()
+    assert "" in qwen4_runtime.allocations and "lm_head" in qwen4_runtime.allocations
 
 
 def test_qwen4_interface_pins_every_touched_module():

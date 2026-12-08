@@ -11,16 +11,14 @@ saving is absent (tessera#749). A recognized interface that misbehaves (a
 changed signature, an unsupported target layout, sharing that leaves a
 placeholder behind) still fails closed.
 
-QWEN4 (tessera#2747, vLLM ``dae9b505a``). ``Qwen4ExpMTP`` builds its own
-``lm_head`` (no quant config) that stock ``share_target_lm_head`` then replaces
-with the target's, and its own prefix-less ``embed_tokens`` that stock never
-shares (one PP stage, no ``has_own_embed_tokens``), so the draft holds a second
-copy of the target's embedding (``mtp_use_dedicated_embeddings`` False: the
-draft loads it from the target's own tensor). Both become placeholders, their
-weights are skipped at draft load, stock installs the target head, and this
-module binds the target embedding module itself. It works whatever owns the
-target vocabularies (stock BF16, a Tessera head, a Tessera embedding) because
-it binds the modules and never reads their weights.
+QWEN4 (tessera#2747, vLLM ``dae9b505a``). ``Qwen4ExpMTP`` builds an unquantized
+``lm_head`` and ``embed_tokens``, fills them from the target's tensors, and stock
+``load_eagle_model`` replaces both with the target's modules (PP=1, no ``has_own_*``
+flag, no weight read). So the load fills two vocabulary copies (2 x 1.02 GB BF16)
+only to drop them, and a Tessera head's or embedding's wire tensors reach modules
+with no parameter for them. Both become placeholders whose tensors the draft load
+skips; this module verifies that stock installed the target's modules. It binds
+nothing and reads no weight, so any target vocabulary owner works.
 """
 from __future__ import annotations
 
@@ -537,17 +535,14 @@ def _qwen4_target_load(config: Any, target: Any, remap: Any) -> _Qwen4DraftLoad:
     return _Qwen4DraftLoad(embed, head, text.vocab_size, text.hidden_size, remap)
 
 
-def _share_qwen4_embedding(draft: Any, state: _Qwen4DraftLoad) -> None:
-    """Bind the target embedding where stock left the draft's placeholder, then verify."""
-    inner = getattr(draft, "model", None)
+def _verify_qwen4_sharing(draft: Any, state: _Qwen4DraftLoad) -> None:
+    """Refuse unless stock replaced both placeholders with the target's own modules."""
     if (sorted(state.constructed) != ["", "lm_head"]
             or getattr(draft, "lm_head", None) is not state.head
-            or not isinstance(getattr(inner, "embed_tokens", None), _UnallocatedVocabulary)):
-        raise RuntimeError("Tessera Qwen4 MTP: stock loading did not leave the inspected "
-                           "vocabulary placeholders and share the target head")
-    inner.embed_tokens = state.embedding
-    if any(isinstance(module, _UnallocatedVocabulary) for module in draft.modules()):
-        raise RuntimeError("Tessera Qwen4 MTP: a vocabulary placeholder survived the draft load")
+            or getattr(getattr(draft, "model", None), "embed_tokens", None) is not state.embedding
+            or any(isinstance(module, _UnallocatedVocabulary) for module in draft.modules())):
+        raise RuntimeError("Tessera Qwen4 MTP: stock loading did not replace both vocabulary "
+                           "placeholders with the target's head and embedding")
 
 
 def _wrap_qwen4_load(original: Any, *, config_module: str, remap: Any) -> Any:
@@ -561,7 +556,7 @@ def _wrap_qwen4_load(original: Any, *, config_module: str, remap: Any) -> Any:
         finally:
             _LOAD.reset(token)
         if state is not None:
-            _share_qwen4_embedding(draft, state)
+            _verify_qwen4_sharing(draft, state)
         return draft
     return load
 
