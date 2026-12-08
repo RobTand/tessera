@@ -1105,7 +1105,9 @@ def grouped_class_view(bundle, start: int, end: int):
     for name in ("table_all", "codes_all", "native_all", "scale_all", "init_all", "has_init",
                  "tile_words", "total_words", "perm_all", "scale_plane_all", "scale_lut_all", "global_all"):
         tensor = getattr(bundle, name)
-        changes[name] = tensor if tensor is None or tensor.numel() == 0 else tensor[start:end]
+        # A [1, 2^L] table is every expert's row (shared_tables, tessera#2560).
+        whole = tensor is None or tensor.numel() == 0 or (name in ("table_all", "codes_all") and tensor.shape[0] == 1)
+        changes[name] = tensor if whole else tensor[start:end]
     return dataclasses.replace(bundle, **changes, experts=count,
         words_all=words.narrow(0, w0, width * count).view(count, width),
         runs_all=runs.narrow(0, r0, r1 - r0),

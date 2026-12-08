@@ -45,6 +45,16 @@ def test_class_views_bound_every_plane_and_normalize_offsets():
     assert torch.equal(view.runs_all, original.runs_all[2:4])
 
 
+@pytest.mark.parametrize("field", ["table_all", "codes_all"])
+def test_class_view_keeps_a_one_row_table_that_every_expert_reads(field):
+    """A ``[1, 2^L]`` table is every expert's row (``shared_tables``, tessera#2560), so a
+    class view past expert 0 keeps it whole rather than slicing it empty."""
+    original = projection()
+    row = torch.arange(rf.TABLE_ENTRIES, dtype=torch.int32).to(torch.uint8)[None]
+    view = rf.grouped_class_view(dataclasses.replace(original, **{field: row}), 2, 4)
+    assert getattr(view, field) is row
+
+
 @pytest.mark.parametrize("start,end", [(-1, 2), (0, 5), (2, 2), (3, 1), (True, 2)])
 def test_class_view_refuses_outside_or_empty_extent(start, end):
     with pytest.raises(GrammarError, match="class extent"):

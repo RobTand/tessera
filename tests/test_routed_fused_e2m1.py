@@ -1250,15 +1250,20 @@ def _class_moe(rungs, two_term):
     """The stack whose expert ``e`` is ``_blobs(rungs[e])``'s expert ``e``, as storage classes."""
     blobs = [[_blobs(rungs[e])[p][e] for e in range(E)] for p in range(3)]
     gate, up, down = (_bundle(b, part) for b, part in zip(blobs, ("gate_proj", "up_proj", "down_proj")))
+    scales = {} if two_term else {"gs13": 2.0, "gs2": 2.0}
+    return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, expert_classes=_descriptors(rungs),
+                                              two_term_act=two_term, **scales)
+
+
+def _descriptors(rungs):
+    """The contiguous storage classes of per-expert ``rungs``."""
     classes = []
     for e, q in enumerate(rungs):
         if classes and classes[-1]["q256"]["w2"] == [q]:
             classes[-1]["end"] = e + 1
         else:
             classes.append({"start": e, "end": e + 1, "q256": {"w13": [q, q], "w2": [q]}})
-    scales = {} if two_term else {"gs13": 2.0, "gs2": 2.0}
-    return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, expert_classes=classes, two_term_act=two_term,
-                                              **scales)
+    return classes
 
 
 def _class_routing(tokens, seed, classes, forced=None):
@@ -1297,6 +1302,28 @@ def test_each_class_serves_bitwise_as_its_own_rate_stack(two_term, tokens):
                 got, want = run(mixed)[rows], run(one)[rows]
                 assert got.shape[0] and torch.equal(got.view(torch.int16), want.view(torch.int16)), \
                     f"{what} class {c} T={tokens}"
+
+
+@gpu
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_a_class_owner_rebuilds_from_its_own_shared_table_bundles(two_term):
+    """The owner's bundles hold one ``[1, 2^14]`` code table every expert reads; a class
+    owner rebuilt from them admits each class past expert 0 and serves the same bits."""
+    import dataclasses
+
+    mixed = _class_moe(CLASS_RUNGS, two_term)
+    row = mixed.gate.codes_all[:1].clone()
+    gate, up, down = (dataclasses.replace(b, codes_all=row) for b in (mixed.gate, mixed.up, mixed.down))
+    first = fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, expert_classes=_descriptors(CLASS_RUNGS),
+                                               two_term_act=two_term, **({} if two_term else {"gs13": 2.0, "gs2": 2.0}))
+    assert tuple(first.gate.codes_all.shape) == (1, rf.TABLE_ENTRIES)
+    again = fe.FusedRoutedE2M1MoE.from_bundles(first.gate, first.up, first.down,
+                                               expert_classes=_descriptors(CLASS_RUNGS), two_term_act=two_term,
+                                               **({} if two_term else {"gs13": 2.0, "gs2": 2.0}))
+    ids = torch.randint(0, E, (64, TOP_K), generator=torch.Generator().manual_seed(71)).cuda()
+    rw = torch.rand(64, TOP_K, generator=torch.Generator().manual_seed(72)).float().cuda() + 0.25
+    x = _x(64, H, "random", 73)
+    assert torch.equal(again(x, ids, rw).view(torch.int16), first(x, ids, rw).view(torch.int16))
 
 
 def _split(moe, bounds):
