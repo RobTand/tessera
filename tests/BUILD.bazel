@@ -27811,6 +27811,7 @@ ts_py_library(
         "//src/tessera:serving/backend",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/native_ops",
+        "//src/tessera:serving/nvfp4_quant",
         "//src/tessera:serving/nvfp4_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",

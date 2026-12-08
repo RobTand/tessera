@@ -22,7 +22,7 @@ from .scheme import MODES
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
 from ..routed_fused_e2m1 import (DenseE2M1Role, DenseE2M1RoleT2, dense_forward_quantized,
-                                 dense_forward_quantized_t2, prepare_dense_roles)
+                                 dense_forward_quantized_t2, dense_k_split, prepare_dense_roles)
 from .dispatch_spec import DENSE_WINDOW_NVFP4_T2
 from .scheme import (FUSED_WINDOW_DENSE_E2M1_SYMBOL, GROUP_SIZE, ROUTES, STRUCTURE_DENSE,
                      TESSERA_NVFP4, e2m1_shape_reason, launch_pairs,
@@ -111,7 +111,7 @@ def _project(x, gs, rows, tile_words, slot_words, words, codes, init, has_init, 
                        tile_words=tile_words[i], slot_words=slot_words[i])
         role = (DenseE2M1RoleT2(**weights, weight_global=scales[i]) if gs is None
                 else DenseE2M1Role(**weights, gs=gs, ratio=scales[i]))
-        forward(role, *quantized, out=y.narrow(1, first, width))
+        forward(role, *quantized, k_split=dense_k_split(int(x.shape[0]), role), out=y.narrow(1, first, width))
         first += width
     return y
 
