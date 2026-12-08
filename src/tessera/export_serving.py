@@ -207,7 +207,8 @@ from tessera.resident_pricing import pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
-    is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, mtp_draft_layers, parse_partition,
+    is_rdna_pricing_backend, mtp_draft_duplicates_vocabulary, mtp_draft_embed_head_duplicate_bytes,
+    mtp_draft_layers, parse_partition,
     make_artifact_readable,
     partition_owner, per_rank_fit_items, rdna_group_rates, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
     require_json, require_resident_pricing_backend, routed_fused_unit_bytes, routed_role_wire,
@@ -4695,7 +4696,7 @@ def _main(resources):
     totals["per_rank"] = per_rank_fit_items(
         tp_size=fit_tp, routed_bytes_by_rank=routed_by_rank,
         mtp_duplicate_bytes=(mtp_draft_embed_head_duplicate_bytes(vocab_tensors.values(), fit_tp)
-                             if mtp_layers > 0 else 0),
+                             if mtp_draft_duplicates_vocabulary(src_config) else 0),
         mtp_layers=mtp_layers,
         dense_static_scale_bytes=dense_static_scale_bytes(module_records, backend=pricing_backend),
         embedding_structure=embedding.structure if embedding else "embedding_gather",

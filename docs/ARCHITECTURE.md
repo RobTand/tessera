@@ -13667,6 +13667,9 @@ MTP draft accounting uses the source precision size.
 `serving_parts.mtp_draft_layers` reads the draft depth for the embed/head duplicate allowance at export and merge.
 It reads Qwen4's `mtp_num_hidden_layers`, then GLM's `num_nextn_predict_layers` (tessera#2747).
 Before, it read only the GLM field, so a Qwen4 MTP export priced no draft and no allowance.
+The allowance is 0 by rule for an architecture whose stock draft binds the target's own `embed_tokens` and `lm_head` (`serving_parts.MTP_DRAFT_SHARES_TARGET_VOCABULARY`: Qwen4).
+vLLM `dae9b505a` `load_eagle_model` shares both at PP=1. Live Flux runs `f7CNtJoXZ1H` and `f7CTSMa4avK` read both as the target's objects, with 1.600 GiB of drafter-only bytes.
+GLM keeps the conservative #645 allowance.
 
 Export, part validation, and merge require explicit `tie_word_embeddings: false` and one shard for the selected source weight.
 All three reject other source keys that map to the selected head's parameters.

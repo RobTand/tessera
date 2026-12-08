@@ -516,6 +516,24 @@ def mtp_draft_layers(config) -> int:
     return next((int(text[field]) for field in MTP_DRAFT_LAYER_FIELDS if text.get(field)), 0)
 
 
+#: Architectures whose stock MTP draft load binds the target's own ``embed_tokens`` and
+#: ``lm_head`` modules, so the served draft holds no vocabulary duplicate (tessera#2747).
+#: vLLM dae9b505a ``load_eagle_model`` shares both at PP=1 (``maybe_share_target_embed``,
+#: ``share_target_lm_head``); live Flux f7CNtJoXZ1H and f7CTSMa4avK on image 8bcb1465 read
+#: both as the target's objects, with 1.600 GiB drafter-only bytes.
+MTP_DRAFT_SHARES_TARGET_VOCABULARY = frozenset({"Qwen4MoeForConditionalGeneration"})
+
+
+def mtp_draft_duplicates_vocabulary(config) -> bool:
+    """Whether the fit prices the draft embed/head duplicate (#645) for this checkpoint.
+
+    It does for a declared draft, except where the architecture's stock draft
+    shares the target's vocabulary modules (``MTP_DRAFT_SHARES_TARGET_VOCABULARY``).
+    """
+    return (mtp_draft_layers(config) > 0 and not MTP_DRAFT_SHARES_TARGET_VOCABULARY.intersection(
+        config.get("architectures") or ()))
+
+
 def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
     """Conservative legacy MTP ``embed_tokens`` + ``lm_head`` allowance (#645).
 
@@ -562,7 +580,8 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
                  "(native packed words, scales, init, selected composed tables, launch "
                  "descriptors, the expert inverse and class counters); "
                  "mtp_draft_embed_head_duplicate_bytes is the MTP draft's own rank-local "
-                 "embed_tokens + lm_head (0 when the config declares no draft layers). "
+                 "embed_tokens + lm_head (0 when the config declares no draft layers, or when "
+                 "its architecture's stock draft shares the target's vocabulary modules). "
                  "dense_static_input_scale_bytes counts one replicated 4-byte input scale per static NVFP4 module "
                  "on CUDA (0 on RDNA, where nvfp4_route deletes the static input scale tensor). "
                  "Each dense module already includes its scale in resident_bytes_resident_mode. "

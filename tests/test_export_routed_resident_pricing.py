@@ -1109,3 +1109,16 @@ def test_the_mtp_draft_depth_is_read_under_either_architectures_name(text, layer
     """tessera#2747: reading only GLM's num_nextn_predict_layers priced no Qwen4 draft."""
     assert serving_parts.mtp_draft_layers({"text_config": text}) == layers
     assert serving_parts.mtp_draft_layers(text) == layers
+
+
+@pytest.mark.parametrize("config, priced", [
+    ({"architectures": ["Qwen4MoeForConditionalGeneration"],
+      "text_config": {"mtp_num_hidden_layers": 1}}, False),        # stock draft shares both
+    ({"architectures": ["Glm5NextForConditionalGeneration"],
+      "text_config": {"num_nextn_predict_layers": 1}}, True),      # #645 allowance stays
+    ({"architectures": ["Qwen4MoeForConditionalGeneration"],
+      "text_config": {"num_hidden_layers": 40}}, False),           # no draft
+])
+def test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one(config, priced):
+    """tessera#2747: the Qwen4 stock draft binds the target's embed_tokens and lm_head."""
+    assert serving_parts.mtp_draft_duplicates_vocabulary(config) is priced
