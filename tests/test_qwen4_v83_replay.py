@@ -2,6 +2,7 @@
 quantized untied ParallelLMHead serves, and #2426 Part 2 gfx1201 full-vocab KL."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -14,7 +15,7 @@ from tessera.serving.census import STRUCTURE_BY_RECORD_KIND, cell_launch_agreeme
 from tessera.serving.contract import (
     CENSUS_PHASE_REGIMES, PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung, cell_matches_runtime,
     cell_residency_modes, cell_runtime_id_suffix, derived_cell_run_tables, format_entry,
-    load_serving_contract,
+    load_serving_contract, validate_serving_contract,
 )
 from tessera.serving.scheme import moe_census_symbol_base, parse_eager_shape
 
@@ -371,3 +372,61 @@ def test_v83_gfx1201_2426_part2_full_vocab_kl_receipts():
         got_pairs = set(zip(route_sec["symbols"], route_sec["decoders"]))
         assert got_pairs == want_pairs
     assert len(seen_receipts) == 4
+
+
+def test_a_qwen4_full_replay_sibling_pair_validates_and_joins_capture_records(monkeypatch):
+    """tessera#702 (Option A): the shape of what the minting PR publishes, on CPU.
+
+    BF16 dense decode and batch siblings of the v83 cells, ``["compiled"]`` and
+    ``full_replay``, each citing a compiled graph_equality record (the batch one
+    covers the M = 2 MTP replays), pass the real validator once compiled scoped
+    receipts exist, and a capture-time record joins them through the census rule.
+    The receipt rows here are stand-ins: the minting PR adds the real ones.
+    """
+    contract = load_serving_contract()
+    cells = contract["lane_eligibility"]["cells"]
+    eager = {c["regime"]: c for c in cells
+             if (c["platform"], c["family"], c["structure"]) == ("sm_121", "TESSERA_BF16_K1", "dense")
+             and c["runtime"]["image"] == IMAGE and c["runtime"]["execution_modes"] == ["eager"]}
+    assert set(eager) == {"decode", "batch"}
+    receipt = "docs/measurements/graph-equals-eager/qwen4-35b-a3b/receipt.json"
+    for regime, cell in eager.items():
+        sibling = copy.deepcopy(cell)
+        sibling["runtime"].update(execution_modes=["compiled"], graph_mode="full_replay")
+        sibling["id"] = (cell["id"].removesuffix(cell_runtime_id_suffix(cell)) + "_full_replay"
+                         + cell_runtime_id_suffix(sibling))
+        sibling["evidence"] = {**cell["evidence"], "grade": "route_only", "kl": [
+            {"kind": "graph_equality", "top_k": None, "regime": regime,
+             "execution_modes": ["compiled"], "receipt": receipt}]}
+        cells.append(sibling)
+    import tessera.serving.contract as contract_module
+    rows = contract_module._SCOPED_EXECUTION_RECEIPTS
+    compiled = tuple({**row, "execution_modes": ("compiled",), "graph_mode": "full_replay"}
+                     for row in rows if row.get("image") == IMAGE
+                     and row["family"] == "TESSERA_BF16_K1" and row["structure"] == "dense")
+    assert compiled
+    monkeypatch.setattr(contract_module, "_SCOPED_EXECUTION_RECEIPTS", rows + compiled)
+    validate_serving_contract(contract)
+
+    kind = next(k for k, v in STRUCTURE_BY_RECORD_KIND.items() if v == "dense")
+    rung = eager["decode"]["rungs_q256"][0]
+
+    def record(m):
+        return {"kind": kind, "policy": "TESSERA_BF16:resident", "contract": "bf16_unquantized",
+                "symbol": "tessera::fused_window_dense", "decoder": "native_fused_window_dense_bf16",
+                "shape": f"M{m}:N2048:K2048", "state": "served"}
+
+    phase_of = {regime: phase for phase, regime in CENSUS_PHASE_REGIMES.items()}
+    block, problems = cell_launch_agreement(
+        {phase_of["batch"]: {"m.proj": record(64)}, phase_of["decode"]: {"m.proj": record(1)}},
+        cells=cells, phase_regimes=dict(CENSUS_PHASE_REGIMES), platform="sm_121",
+        rungs_by_module={"m.proj": rung}, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+        structure="dense", runtime_image=IMAGE, execution_mode="compiled", kernel_build=BUILD,
+        graph_mode="full_replay", formats=contract["formats"])
+    assert problems == [] and block["agrees"] is True
+    assert {p["covered_by_cell"] for p in block["phases"].values()} == {1}
+
+    # PRI-11: the batch sibling without its compiled record is refused.
+    cells[-1]["evidence"] = {**cells[-1]["evidence"], "kl": []}
+    with pytest.raises(ValueError, match="compiled scope but no compiled evidence"):
+        validate_serving_contract(contract)
