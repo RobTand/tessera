@@ -492,6 +492,57 @@ def test_the_fallback_the_table_publishes_is_the_window_lane_s():
     assert ext.NATIVE_EXTENSIONS[0]["routes"] == ["TESSERA_FP8", "TESSERA_BF16"]
 
 
+def test_each_routed_library_row_is_what_the_routed_stack_does(monkeypatch):
+    """tessera#1239: each routed fused row's ``when_unavailable`` and
+    ``lane.decoder``, read off ``PackedWindowMoeBundles.adapter`` -- the call
+    ``moe_route`` makes at load -- with the library unbuildable and with it
+    built, never off this table."""
+    pytest.importorskip("torch")
+    from tessera import routed_fused as rf
+    from tessera.native_window_moe import PackedWindowMoeBundles
+    from tessera.serving.dispatch_spec import MODES
+    from routed_window_classes_support import descriptors, projection
+
+    class NoToolchain(RuntimeError):
+        pass
+
+    def no_toolchain(module, source_module, compile_fn):
+        raise NoToolchain(f"Error building extension '{module}'")
+
+    # Two storage classes (the class dispatcher) and one (the uniform kernel), whose
+    # experts must then share one rate.
+    mixed, uniform = (((0, 2, 768), (2, 4, 1024)), (3, 3, 4, 4)), (((0, 4, 1024),), (4, 4, 4, 4))
+
+    def adapter(library, classes, ext_fn):
+        (extents, rates), family = classes, rf.LIBRARIES[library][1]
+        with monkeypatch.context() as patch:
+            patch.setattr(rf, "fused_routed_window_supported", lambda *args: None)
+            patch.setattr(rf, "library_for_device", lambda *args, **kwargs: library)
+            patch.setattr(rf, "build_library", no_toolchain)
+            patch.setattr(rf, "_ext", ext_fn)
+            return PackedWindowMoeBundles(*[projection(rates, family=family) for _ in range(3)], family=family,
+                                          expert_classes=descriptors(extents)).adapter()
+
+    routed_rows = {e["module_name_prefix"]: e for e in ext.NATIVE_EXTENSIONS
+                   if e["loaded_by"] == "tessera.serving.moe_route" and e["source"] == ext.ROUTED_FUSED_SOURCE}
+    assert sorted(routed_rows) == sorted(module for module, _family, _mma8 in rf.LIBRARIES.values())
+    wrong = {}
+    for library, (module, _family, _mma8) in sorted(rf.LIBRARIES.items()):
+        try:
+            served = adapter(library, mixed, rf._ext.__wrapped__)
+            behaviour = {"status": ext.FALLBACK_SUBSTITUTED, "decoder": served.launch_pair[1]}
+        except NoToolchain:
+            behaviour = {"status": ext.FALLBACK_REFUSED, "decoder": None}
+        stamped = {adapter(library, classes, lambda library: object()).launch_pair[1]
+                   for classes in (uniform, mixed)}
+        derived = ({mode: behaviour for mode in MODES}, stamped)
+        row = routed_rows[module]
+        published = (row["when_unavailable"], {row["lane"]["decoder"]})
+        if published != derived:
+            wrong[module] = {"published": published, "route": derived}
+    assert not wrong, f"the routed rows are not what the route does: {wrong}"
+
+
 # --- the list cannot go quietly short -----------------------------------------
 
 def test_every_native_load_reachable_from_serving_is_declared():
@@ -894,8 +945,11 @@ def test_the_contract_publishes_exactly_the_pinned_libraries_this_build_loads():
     (lambda c: c.pop("native_libraries"), "missing.*native_libraries"),
     (lambda c: c["native_libraries"][0]["sha256"].update(x86_64="0" * 64), "not what this build loads"),
     (lambda c: c["native_libraries"].clear(), "not what this build loads"),
-    (lambda c: c.update(contract_version=83), "first appears in contract v84"),
-    (lambda c: c.update(contract_version=83, native_libraries=None), "first appears in contract v84"),
+    # A v83 document carries the extension rows v83 published (v85 moved three).
+    (lambda c: c.update(contract_version=83, native_extensions=ext.native_extensions_for_version(83)),
+     "first appears in contract v84"),
+    (lambda c: c.update(contract_version=83, native_extensions=ext.native_extensions_for_version(83),
+                        native_libraries=None), "first appears in contract v84"),
     (lambda c: c.update(native_libraries=None), "not what this build loads"),
 ])
 def test_a_wrong_native_libraries_block_is_refused(change, message):

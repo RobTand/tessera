@@ -52,6 +52,7 @@ from ..rdna_regdirect_launch import (
 from .. import native_wire
 from ..regdirect_launch import REGDIRECT_T2_PAIR
 from ..fragment_rates import FRAGMENT_RATES, FRAGMENT_WINDOW
+from ..routed_window_launch import ROUTED_WINDOW_CLASS_DECODERS
 from ..kernel_roster import SUPPORTED_RATES, WINDOW_BITS_SUPPORTED
 
 __all__ = [
@@ -391,11 +392,9 @@ _NATIVE_EXTENSIONS_V74 = [
     # ``tessera.routed_fused`` builds each with
     # ``-DTESSERA_ROUTED_FUSED_FP8={1,0}``; ``moe_route``'s
     # ``process_weights_after_loading`` reaches it through
-    # ``native_window_moe.PackedWindowMoeBundles.adapter``.  Without the
-    # library a stack keeps the compact Triton adapter in either residency
-    # (expert stacks are resident-only; the streamed answer is the same
-    # substitute, stated so a reader has an answer per mode), and the
-    # substitute is VISIBLE: it stamps the compact pair's decoder.
+    # ``native_window_moe.PackedWindowMoeBundles.adapter``.  These three rows
+    # are v74-v84 history: they publish a compact substitute and lane
+    # decoders no route stamps.  Contract v85 corrects them (``NATIVE_EXTENSIONS``).
     {
         "module_name_prefix": ROUTED_FUSED_E4M3_MODULE_NAME,
         "filename_glob": ROUTED_FUSED_E4M3_MODULE_NAME + "*.so",
@@ -480,6 +479,8 @@ RDNA_REGDIRECT_E2M1_LANE_REQUIRES = {
     "grid_arities": [2],
 }
 
+_REFUSED = {mode: {"status": FALLBACK_REFUSED, "decoder": None} for mode in ("resident", "streamed")}
+
 _NATIVE_EXTENSIONS_V76 = _NATIVE_EXTENSIONS_V74 + [
     {
         "module_name_prefix": "tessera_" + source,
@@ -489,8 +490,7 @@ _NATIVE_EXTENSIONS_V76 = _NATIVE_EXTENSIONS_V74 + [
         "loaded_by": "tessera.serving.moe_route",
         "routes": ["TESSERA_FP8"],
         "lane": {"decoder": REGDIRECT_T2_PAIR[1], **predicate},
-        "when_unavailable": {mode: {"status": FALLBACK_REFUSED, "decoder": None}
-                             for mode in ("resident", "streamed")},
+        "when_unavailable": _REFUSED,
     }
     for source, predicate in (
         ("regdirect_routed", {"requires": {"column_rates": list(FRAGMENT_RATES),
@@ -499,7 +499,7 @@ _NATIVE_EXTENSIONS_V76 = _NATIVE_EXTENSIONS_V74 + [
     )
 ]
 
-NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V76 + [
+_NATIVE_EXTENSIONS_V79 = _NATIVE_EXTENSIONS_V76 + [
     {
         "module_name_prefix": prefix,
         "filename_glob": prefix + "*.so",
@@ -508,8 +508,7 @@ NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V76 + [
         "loaded_by": loader,
         "routes": routes,
         "lane": lane,
-        "when_unavailable": {mode: {"status": FALLBACK_REFUSED, "decoder": None}
-                             for mode in ("resident", "streamed")},
+        "when_unavailable": _REFUSED,
     }
     for prefix, source, loader, routes, lane in (
         (RDNA_QUANT_MODULE_PREFIX, "csrc/rdna_quant.cu", "tessera.serving.rdna_window_dispatch",
@@ -521,6 +520,23 @@ NATIVE_EXTENSIONS = _NATIVE_EXTENSIONS_V76 + [
         (RDNA_REGDIRECT_A4_MODULE_PREFIX, "csrc/rdna_regdirect_a4.cu", "tessera.serving.rdna_a4_dispatch",
          ["TESSERA_NVFP4"], {"decoder": RDNA_ROUTED_A4_PAIR[1], "requires": RDNA_REGDIRECT_E2M1_LANE_REQUIRES}),
     )
+]
+
+#: Contract v85 (tessera#1239): the three routed fused rows say what a routed
+#: stack does.  ``FusedRoutedWindowMoE.from_bundles`` builds the library at load
+#: and has no compact substitute, so a routed stack without it is refused in
+#: either residency, and a stack on it stamps its class launch's decoder.  The
+#: rows keep one gap the schema cannot state: a DENSE module the library's dense
+#: identity would take keeps the Triton GEMM when the build fails
+#: (``native_window._decide_lane``), so a dense-only serve exists without the
+#: library.  ``when_unavailable`` has no structure axis (tessera#2754).
+_ROUTED_FUSED_LIBRARIES = {ROUTED_FUSED_E4M3_MODULE_NAME: "e4m3", ROUTED_FUSED_MMA_E4M3_MODULE_NAME: "e4m3mma",
+                           ROUTED_FUSED_VALUE_MODULE_NAME: "value"}
+NATIVE_EXTENSIONS = [
+    {**entry, "lane": {**entry["lane"], "decoder": ROUTED_WINDOW_CLASS_DECODERS[library]},
+     "when_unavailable": _REFUSED}
+    if (library := _ROUTED_FUSED_LIBRARIES.get(entry["module_name_prefix"])) else entry
+    for entry in _NATIVE_EXTENSIONS_V79
 ]
 
 
@@ -556,8 +572,10 @@ def native_libraries_for_version(version):
 
 
 def native_extensions_for_version(version):
-    if version >= 79:
+    if version >= 85:
         return NATIVE_EXTENSIONS
+    if version >= 79:
+        return _NATIVE_EXTENSIONS_V79
     if version >= 76:
         return _NATIVE_EXTENSIONS_V76
     return _NATIVE_EXTENSIONS_V74

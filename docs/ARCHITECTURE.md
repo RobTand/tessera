@@ -800,6 +800,18 @@ machine's SHA-256, built from the loader's own constants. A consumer that attest
 block before it pins v84. The native-load scanner names a `/proc/self/fd/<fd>` load by the `memfd_create` that made
 that descriptor, traced in the same function or through one call, and skips `CDLL(None)`, which maps nothing new.
 
+**Routed library rows, contract v85 (tessera#1239).** The rows of `tessera_routed_fused_e4m3`,
+`tessera_routed_fused_mma_e4m3` and `tessera_routed_fused_value` publish what a routed stack does.
+`moe_route` calls `PackedWindowMoeBundles.adapter` with no catch, and `FusedRoutedWindowMoE.from_bundles` builds the
+library at load with no compact substitute, so `when_unavailable` is `refused` in both residencies. `lane.decoder` is
+the decoder the class launch stamps (`native_routed_window_classes`, `_e4m3mma`, `_bf16`), read from
+`tessera.routed_window_launch`, which `dispatch_spec.WINDOW_CLASS_LAUNCHES` and `telemetry` also read. v74-v84
+published `substituted` with the compact decoder and `native_routed_fused_window*` lane names, which no route stamps;
+`ext.native_extensions_for_version` keeps those rows for v74-v84 documents. `tests/test_serving_native_extensions.py`
+derives both fields from the loader with the build failing and succeeding. Limit: a dense module of the same library
+keeps the Triton GEMM when the build fails (`native_window._decide_lane`), and `when_unavailable` has no structure
+axis to say so (tessera#2754).
+
 The engine serves four ops:
 - the census: the class of all 65,536 S6b words behind `scale_codec.classification_census` and
   `legal_set_digest`. In the same-core A/B of Flux job `f65F5SrvgVu` (`19580a821`, library `b04d36a5`), the census
@@ -8497,11 +8509,12 @@ by `tests/test_glm_u1_census_cells.py`) recorded the fused pair on the q256
 1024 E4M3 and BF16 stacks and the compact pair on the three mixed-rate E4M3
 stacks, both regimes, `problems: []`; on that receipt the four window routed
 cells name the fused pair beside the compact pair, with `requires_serve_flags`
-unchanged, and `scheme.EXPERIMENTAL_LAUNCHES` is empty again. A build that
-cannot compile the extension is the published `when_unavailable` case:
-`adapter()` builds it at construction, and a build failure is logged and
-answered with the compact adapter, so the substitute the table names is the
-one the code makes. The oracle, profile, NCU, census and bench receipts are
+unchanged, and `scheme.EXPERIMENTAL_LAUNCHES` is empty again. That compact
+fallback is history: today `FusedRoutedWindowMoE.from_bundles` builds the
+library at load with no compact substitute, so a routed stack without it
+refuses, and contract v85 publishes `when_unavailable: refused` and the class
+launch's decoder for the three libraries (see "Routed library rows, contract
+v85"). The oracle, profile, NCU, census and bench receipts are
 recorded in `docs/measurements/2026-09-28-routed-fused-640.md`.
 The E2M1 family now has its own native serving owner, described below.
 Historical span-2 measurements do not qualify that replacement route.
@@ -8866,8 +8879,9 @@ identity column order, the family-specific table representation, a
 bundle prepared with the native quantizer, and a
 word-stage slot the device's shared memory holds); a refusal names its reason
 (`lane_reason`, logged), `TESSERA_DENSE_FUSED=0` keeps the Triton lane for
-every module, and a build failure of the library after admission is the
-published `when_unavailable` substitution. For 1 to 16 input rows, the
+every module, and a build failure of the library after admission keeps the
+Triton lane. The library's `when_unavailable` row (v85: `refused`) states the
+routed stack's answer and cannot state this one (tessera#2754). For 1 to 16 input rows, the
 Triton dense fallback uses BM 16 and caps BN at 32; larger batches use the
 prepared BM and BN, and both schedules keep the prepared BK (GB10 parity and
 ABBA timing/power receipt: `docs/measurements/tessera1447-window-gemm-small-m-2026-12-01.md`,

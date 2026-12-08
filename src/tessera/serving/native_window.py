@@ -606,8 +606,8 @@ def prepare_dense_native_module(
     identity when ``routed_fused.fused_dense_window_supported`` admits every
     role and ``TESSERA_DENSE_FUSED`` is not ``0`` (its libraries are built or
     loaded HERE, so a toolchain that cannot compile them fails at load into
-    the Triton lane -- the ``when_unavailable`` substitution -- and not on a
-    serve's first forward); the Triton GEMM otherwise, with the reason kept
+    the Triton lane -- a substitution the extension row's ``when_unavailable``
+    cannot state, tessera#2754 -- and not on a serve's first forward); the Triton GEMM otherwise, with the reason kept
     on the module (``lane_reason``) and logged.
     """
     from .. import window_gemm as wg
@@ -702,9 +702,9 @@ def _decide_lane(roles, window_family: str, *, two_term=False):
 
     Every role must pass the predicate (one decoder per module); the first
     refusal is the module's reason.  A build or load failure of the family's
-    library after the predicate admitted the module is the substitution the
-    extension entry's ``when_unavailable`` publishes: the Triton lane, with a
-    warning naming the cause.
+    library after the predicate admitted the module keeps the Triton lane, with
+    a warning naming the cause.  The extension row publishes ``refused``, which
+    is the routed stack's answer; tessera#2754 owns the dense one.
     """
     from .. import routed_fused as rf
     from ..errors import GrammarError

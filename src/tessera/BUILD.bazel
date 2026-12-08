@@ -2104,6 +2104,7 @@ ts_py_library(
         ":native_wire",
         ":rdna_regdirect_launch",
         ":regdirect_launch",
+        ":routed_window_launch",
     ],
 )
 
