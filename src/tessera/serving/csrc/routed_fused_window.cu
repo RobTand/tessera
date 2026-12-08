@@ -4771,6 +4771,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("BN") = fp4::BN;
     m.attr("HALF_ROWS") = fp4::HALF_ROWS;
     m.attr("TAIL_TUPLES") = fp4::TAIL_TUPLES;
+    // The routed launch takes a programmatic-dependent-launch flag (tessera#2734).
+    m.attr("ROUTED_PDL") = true;
     m.attr("BK") = fp4::BK;
     m.attr("A_PREFETCH") = fp4::A_PREFETCH;
     m.attr("RATE_MIN") = RATE_MIN;

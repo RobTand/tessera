@@ -257,6 +257,21 @@ def test_a_library_built_before_the_shared_table_layout_is_refused_at_load(monke
         fe._check_library(SimpleNamespace(SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT), 0)
 
 
+def test_a_library_built_before_the_routed_pdl_flag_is_refused_at_load():
+    """A retained library built before tessera#2734 takes no programmatic-dependent-launch
+    flag, so its first routed forward would fail on the extra argument; it is refused by
+    name when it loads."""
+    from types import SimpleNamespace
+
+    from tessera.errors import GrammarError
+
+    current = dict(fe.library_abi(0), SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT)
+    fe._check_library(SimpleNamespace(**current), 0)          # the current library loads
+    before = {k: v for k, v in current.items() if k != "ROUTED_PDL"}
+    with pytest.raises(GrammarError, match="ROUTED_PDL=None.*Rebuild"):
+        fe._check_library(SimpleNamespace(**before), 0)
+
+
 def test_two_term_scales_are_resolved_once_when_the_owner_is_built(monkeypatch):
     """A lazily negated weight global is materialized once, when the owner is built, so no
     resolve kernel precedes a launch of the class chain (tessera#2734): every launch reads

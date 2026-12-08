@@ -163,20 +163,27 @@ def activation_prefetch() -> int:
     return int(value)
 
 
+def library_abi(prefetch: int) -> "tuple[tuple[str, object], ...]":
+    """The attributes a loaded library must publish, with the values this module expects.
+    ``ROUTED_PDL``: the routed launch takes the programmatic-dependent-launch flag (tessera#2734)."""
+    return (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
+            ("TAIL_TUPLES", TAIL_TUPLES), ("ROUTED_PDL", True),
+            ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
+            ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
+            ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
+            ("SMEM_FIXED_DOWN", SMEM_FIXED[2]), ("FAMILY_FP8", False),
+            ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch))
+
+
 def _check_library(lib, prefetch: int) -> None:
-    """The producer owner's single ABI rule."""
+    """The producer owner's single ABI rule, checked when the library loads."""
     require_shared_table_layout(lib, MODULE_NAME)
-    for name, want in (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
-                       ("TAIL_TUPLES", TAIL_TUPLES),
-                       ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
-                       ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
-                       ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
-                       ("SMEM_FIXED_DOWN", SMEM_FIXED[2]), ("FAMILY_FP8", False),
-                       ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch)):
+    for name, want in library_abi(prefetch):
         got = getattr(lib, name, None)
         if got != want:
             raise GrammarError(
-                f"{MODULE_NAME} was built with {name}={got!r}; this module expects {want!r}")
+                f"{MODULE_NAME} was built with {name}={got!r}; this module expects {want!r}. "
+                "Rebuild the library from this source (a TESSERA_LOAD_BUILT library predates it)")
 
 
 def _ext():
