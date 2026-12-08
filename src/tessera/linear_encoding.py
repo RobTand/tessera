@@ -19,8 +19,12 @@ from .alphabet import (
 from .decode import _reconstruct_framed_unit
 from .encode import EncodedUnit, encode_units
 from .errors import GrammarError
-from .grammar import Q256_UNIT, bresenham_rate_schedule
-from .activation_source import DEFAULT_LDLQ_BLOCK
+from .grammar import Q256_UNIT, bresenham_rate_schedule, importance_rate_schedule
+from .activation_source import (
+    DEFAULT_LDLQ_BLOCK,
+    column_importance_tensor,
+    validate_column_importance_scores,
+)
 from .wire_recipes import (DEFAULT_CHANNEL_SIGMA, DEFAULT_WINDOW_SIGMA,
                            _resolve_recipe, rung_ceiling, tcq_cap_q256)
 from .manifest import BodyKind, RotationState, ScalePlaneKind, body_rate_cap
@@ -237,7 +241,7 @@ _plan_for.cache_clear = _plan_cache_clear
 #: The keys of ``ActivationSource.for_unit`` that are one tensor PER UNIT, and
 #: so travel to ``encode_units`` as a sequence; every other key it emits is
 #: an encoder setting the batch shares and must agree across the units.
-_PER_UNIT_KEYS = ("ldl", "refit_metric", "refit_metric_trailing")
+_PER_UNIT_KEYS = ("ldl", "ldl_diag", "refit_metric", "refit_metric_trailing")
 
 
 #: The per-unit mapping keys the JOINED trellis must share: encoder settings
@@ -361,6 +365,7 @@ def encode_linears_planes(
     channel_sigma: "float | None" = DEFAULT_CHANNEL_SIGMA,
     ldl: "Sequence[torch.Tensor | None] | None" = None,
     ldl_block: int = DEFAULT_LDLQ_BLOCK,
+    ldl_diag: "Sequence[torch.Tensor | None] | None" = None,
     refit_metric: "Sequence[torch.Tensor | None] | None" = None,
     refit_metric_trailing: "Sequence[torch.Tensor | None] | None" = None,
     refit_reach_floor: bool = False,
@@ -407,15 +412,21 @@ def encode_linears_planes(
         if weight.ndim != 2:
             raise ValueError(f"{name}: expected a 2-D weight, got {tuple(weight.shape)}")
     if per_unit is not None:
-        if ldl is not None or refit_metric is not None or refit_metric_trailing is not None:
+        if (
+            ldl is not None
+            or ldl_diag is not None
+            or refit_metric is not None
+            or refit_metric_trailing is not None
+        ):
             raise ValueError(
-                "per_unit carries each unit's ldl / refit_metric / "
+                "per_unit carries each unit's ldl / ldl_diag / refit_metric / "
                 "refit_metric_trailing; pass one spelling, not both"
             )
         per_unit = [dict(m) for m in per_unit]
         if len(per_unit) != count:
             raise ValueError(f"{len(per_unit)} per_unit mappings for {count} weights")
         ldl = [m.pop("ldl", None) for m in per_unit]
+        ldl_diag = [m.pop("ldl_diag", None) for m in per_unit]
         refit_metric = [m.pop("refit_metric", None) for m in per_unit]
         refit_metric_trailing = [m.pop("refit_metric_trailing", None) for m in per_unit]
         for key in sorted(set().union(*(m.keys() for m in per_unit))):
@@ -475,11 +486,68 @@ def encode_linears_planes(
     window_bits, window_seed = recipe.window_bits, recipe.window_seed
     window_sigma, channel_sigma = recipe.window_sigma, recipe.channel_sigma
     source_sigma = channel_sigma if scale_plane is ScalePlaneKind.CHANNEL else None
+    ldl_seq = [None] * count if ldl is None else list(ldl)
+    ldl_diag_seq = [None] * count if ldl_diag is None else list(ldl_diag)
+    if len(ldl_diag_seq) != count:
+        raise GrammarError(
+            f"ldl_diag: {len(ldl_diag_seq)} entries for {count} units -- a per-unit "
+            "argument is one entry per weight, in order"
+        )
+    metric_seq = [None] * count if refit_metric is None else list(refit_metric)
+    for name, weight, diag in zip(names, weights, ldl_diag_seq):
+        if diag is not None and (
+            not isinstance(diag, torch.Tensor)
+            or diag.ndim != 1
+            or diag.shape[0] != weight.shape[1]
+        ):
+            raise GrammarError(
+                f"{name}: ldl_diag must be a 1-D tensor of length {weight.shape[1]}, got "
+                f"{tuple(diag.shape) if isinstance(diag, torch.Tensor) else type(diag).__name__}"
+            )
     rates, forests = _plan_for(grid, q256, columns, body, source_sigma)
     if body is BodyKind.WINDOW and completion not in (None, 0):
         raise GrammarError(f"{names[0]}: a window body has no completion axis")
+    rates_arg: "tuple[int, ...] | list[tuple[int, ...]]" = rates
+    if (
+        len(set(rates)) > 1
+        and len(ldl_seq) == count
+        and len(metric_seq) == count
+        and all(w.shape == (rows, columns) for w in weights)
+        and len({str(w.device) for w in weights}) == 1
+        and all(l is not None for l in ldl_seq)
+        and not (with_diagonals and scale_plane in (ScalePlaneKind.CHANNEL, ScalePlaneKind.MX))
+    ):
+        root = Fraction(q256 * grid.arity, 256)
+        cap = body_rate_cap(body, grid)
+        scored: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+        for i in range(count):
+            computed = column_importance_tensor(
+                weights[i],
+                ldl=ldl_seq[i],
+                ldl_block=ldl_block,
+                ldl_diag=ldl_diag_seq[i],
+                refit_metric=metric_seq[i],
+                rotation=rotation,
+                with_diagonals=with_diagonals,
+            )
+            if computed is not None:
+                scored.append((i, computed[0], computed[1]))
+        if scored:
+            host_scores = (
+                torch.stack([t for _, t, _ in scored]).detach().cpu().tolist()
+            )
+            per_unit_rates = [rates] * count
+            for (i, _, d_col), s_host in zip(scored, host_scores):
+                valid = validate_column_importance_scores(s_host, d_col)
+                if valid is not None:
+                    per_unit_rates[i] = importance_rate_schedule(root, valid, cap=cap)
+            rates_arg = (
+                per_unit_rates[0]
+                if count == 1 or len(set(per_unit_rates)) == 1
+                else per_unit_rates
+            )
     units = encode_units(
-        weights, forests, rates, code,
+        weights, forests, rates_arg, code,
         rotation=rotation, with_diagonals=with_diagonals,
         completion=0 if body is BodyKind.WINDOW else completion, group=group, half=half,
         scale_refit=scale_refit, span=span, scale_plane=scale_plane,
@@ -595,6 +663,7 @@ def encode_linear_planes(
     channel_sigma: "float | None" = DEFAULT_CHANNEL_SIGMA,
     ldl: "torch.Tensor | None" = None,
     ldl_block: int = DEFAULT_LDLQ_BLOCK,
+    ldl_diag: "torch.Tensor | None" = None,
     refit_metric: "torch.Tensor | None" = None,
     refit_metric_trailing: "torch.Tensor | None" = None,
     refit_reach_floor: bool = False,
@@ -672,7 +741,7 @@ def encode_linear_planes(
         span=span, scale_plane=scale_plane, trellis_weighting=trellis_weighting,
         body=body, window_bits=window_bits, window_seed=window_seed,
         window_sigma=window_sigma, channel_sigma=channel_sigma,
-        ldl=[ldl], ldl_block=ldl_block, refit_metric=[refit_metric],
+        ldl=[ldl], ldl_block=ldl_block, ldl_diag=[ldl_diag], refit_metric=[refit_metric],
         refit_metric_trailing=[refit_metric_trailing],
         refit_reach_floor=refit_reach_floor,
         refit_gauss_seidel=refit_gauss_seidel,

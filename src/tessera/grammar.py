@@ -23,10 +23,12 @@ structurally only.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 from itertools import repeat
+import math
 from operator import is_
 
 from .errors import GrammarError
@@ -43,6 +45,7 @@ __all__ = [
     "forest_plane_bytes",
     "descendant_set_size",
     "bresenham_rate_schedule",
+    "importance_rate_schedule",
     "rate_set",
     "validate_rate_schedule",
     "superblock_quota_ok",
@@ -447,6 +450,76 @@ def bresenham_rate_schedule(
             schedule.append(upper)
         else:
             schedule.append(lower)
+    return tuple(schedule)
+
+
+def importance_rate_schedule(
+    root: Fraction,
+    scores: Sequence[float],
+    cap: "int | None" = C_FULL_BITS,
+    *,
+    superblock_columns: int = Q256_UNIT,
+) -> tuple[int, ...]:
+    """Importance-placed exact quota for ``root`` over ``len(scores)`` columns.
+
+    Mixes the exact same two adjacent rates ``(lower, lower + 1)`` and exact
+    same per-rate counts as :func:`bresenham_rate_schedule`, assigning the
+    ``lower + 1`` slots to the highest-scoring columns within each superblock
+    so every complete superblock preserves :func:`superblock_quota_ok` (doc S6)
+    and ``Counter(rates)`` equals Bresenham identically.  Ties break
+    deterministically by ascending column index.
+    """
+    n_columns = len(scores)
+    if n_columns <= 0:
+        raise GrammarError(f"n_columns must be positive: {n_columns}")
+    if superblock_columns <= 0:
+        raise GrammarError(f"superblock_columns must be positive: {superblock_columns}")
+
+    lower = int(root) if root.denominator == 1 else root.numerator // root.denominator
+    upper = lower if root.denominator == 1 else lower + 1
+    _check_rate(lower, cap)
+    if upper != lower:
+        _check_rate(upper, cap)
+
+    exact_upper_count = (root - lower) * n_columns
+    if exact_upper_count.denominator != 1:
+        raise GrammarError(
+            f"root {root} is not realisable over {n_columns} columns: "
+            f"it needs {exact_upper_count} columns at rate {upper}"
+        )
+    n_upper = int(exact_upper_count)
+    if n_upper == 0:
+        return (lower,) * n_columns
+
+    vals = [float(s) for s in scores]
+    if not all(math.isfinite(v) for v in vals):
+        raise GrammarError("column importance scores must be finite")
+
+    n_complete = n_columns // superblock_columns
+    remainder = n_columns - n_complete * superblock_columns
+    k_sb = 0
+    if n_complete > 0:
+        per_sb = (root - lower) * superblock_columns
+        if per_sb.denominator != 1:
+            raise GrammarError(
+                f"root {root} does not yield an integral quota over "
+                f"{superblock_columns} columns"
+            )
+        k_sb = int(per_sb)
+
+    schedule = [lower] * n_columns
+    for sb in range(n_complete):
+        start = sb * superblock_columns
+        stop = start + superblock_columns
+        order = sorted(range(start, stop), key=lambda col: (-vals[col], col))
+        for col in order[:k_sb]:
+            schedule[col] = upper
+    if remainder > 0:
+        start = n_complete * superblock_columns
+        k_tail = n_upper - n_complete * k_sb
+        order = sorted(range(start, n_columns), key=lambda col: (-vals[col], col))
+        for col in order[:k_tail]:
+            schedule[col] = upper
     return tuple(schedule)
 
 

@@ -343,7 +343,7 @@
       "tests/test_doc_route_71.py": 0.001,
       "tests/test_e4m3_ladder.py": 4.2620000000000005,
       "tests/test_encode_host_sync_contract.py": 0.0,
-      "tests/test_encoder_identity.py": 60.16,
+      "tests/test_encoder_identity.py": 135.0,
       "tests/test_endpoint_observer.py": 3.5439999999999996,
       "tests/test_endpoint_verifier_cli.py": 11.799999999999994,
       "tests/test_enum_domain_rejection.py": 1.507,
