@@ -3148,8 +3148,9 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
                 // word stage kc % WSTAGES.
                 auto issue_words = [&](int kc, bool from_ring) {
                     const ColMap4 c = col_map4<RL, TWO>(dsc_of(kc, ih, from_ring), n_lo, w_hi, kc, icol);
-                    // A column holds 2 * rate words per piece of its tile.
-                    const int32_t* col = tbase_i + ((c.cw0 * pieces_i) >> 3);
+                    // A column holds 2 * rate words per piece of its tile.  cw0 is a
+                    // multiple of 16, so the shift is exact and the product is at most cw0.
+                    const int32_t* col = tbase_i + (c.cw0 >> 3) * pieces_i;
                     int32_t* slotp = Ws + (kc % WSTAGES) * W_STAGE + (ih * (BK / 16) + (icol >> 4)) * GI
                                      + (icol & 15) * SS;
                     const int wr0 = 2 * c.rate * t64_i;
