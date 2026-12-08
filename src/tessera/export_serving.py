@@ -140,6 +140,7 @@ method per module.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future
 from contextlib import ExitStack
 import copy
 import functools
@@ -2553,12 +2554,10 @@ class CachedExpertIntake:
         first-use paths off the pool.
         """
         if self.tasks and self._next_submit == 0:
-            from concurrent.futures import Future
             shard, name, unit = self.tasks[0]
             future = Future()
-            handle = self.handle(shard)
             try:
-                future.set_result(self.work(handle, shard, name, unit))
+                future.set_result(self.work(self.handle(shard), shard, name, unit))
             except BaseException as error:
                 future.set_exception(error)
             size = self.estimate(unit)
@@ -2574,7 +2573,12 @@ class CachedExpertIntake:
             size = self.estimate(unit)
             if self._pending and self._in_flight_bytes + size > self.window_bytes:
                 break
-            future = self._pool.submit(self.work, self.handle(shard), shard, name, unit)
+            try:
+                future = self._pool.submit(self.work, self.handle(shard), shard, name, unit)
+            except Exception as error:
+                # A shard that cannot open refuses at its own unit's take, in task order.
+                future = Future()
+                future.set_exception(error)
             self._pending.append((index, future, size))
             self._in_flight_bytes += size
             self._next_submit = index + 1

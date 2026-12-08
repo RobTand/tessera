@@ -547,6 +547,33 @@ def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
         verified.close()
 
 
+def test_cached_intake_refuses_in_task_order_across_shards():
+    class Handle:
+        def __exit__(self, *exc):
+            return False
+
+    def open_shard(shard):
+        if shard == "b":
+            raise ValueError("shard b refused")
+        return Handle()
+
+    def work(handle, shard, name, unit):
+        if unit["tensor"] == "u1":
+            raise ValueError("unit u1 refused")
+        return unit["tensor"]
+
+    tasks = [("a", "n", {"tensor": "u0"}), ("a", "n", {"tensor": "u1"}), ("b", "m", {"tensor": "u2"})]
+    intake = export_serving.CachedExpertIntake(open_shard, tasks, work, threads=2, window_units=8,
+                                               window_bytes=1 << 20, estimate=lambda unit: 1)
+    try:
+        intake.prime()
+        assert intake.take(*tasks[0]) == "u0"
+        with pytest.raises(ValueError, match="unit u1 refused"):
+            intake.take(*tasks[1])
+    finally:
+        intake.close()
+
+
 def test_only_one_cached_packer_can_claim_the_output(tmp_path, dense_only):
     src, _, run = dense_only
     bundle = tmp_path / "dense"
