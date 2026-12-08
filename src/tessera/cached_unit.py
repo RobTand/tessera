@@ -10,6 +10,7 @@ readers check capability identity in private state.
 """
 from __future__ import annotations
 
+from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
@@ -490,7 +491,18 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
     profile = encoder_profile_id(code, rates, grid, recipe.span, recipe.scale_plane,
                                  recipe.body, recipe.window_bits, recipe.window_seed,
                                  recipe.window_sigma, recipe.channel_sigma)
-    if manifest.encoder_profile_id != profile or manifest.rates != rates:
+    calibration = identity.get("calibration")
+    calibrated_ldlq = (
+        isinstance(calibration, dict)
+        and isinstance(calibration.get("settings"), dict)
+        and calibration["settings"].get("ldlq_sigma") is not None
+    )
+    rates_ok = (
+        Counter(manifest.rates) == Counter(rates)
+        if calibrated_ldlq
+        else manifest.rates == rates
+    )
+    if manifest.encoder_profile_id != profile or not rates_ok:
         raise ValueError("cached unit wire encoder profile/rate schedule differs from recipe")
     wire_profile = encoder_profile_id(
         code, manifest.rates, grid, manifest.span, manifest.scale_plane.kind,

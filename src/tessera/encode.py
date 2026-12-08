@@ -3071,7 +3071,7 @@ def _constant_stride_slice(listed: "list[int]") -> "slice | None":
 def encode_units(
     weights: "Sequence[torch.Tensor]",
     forest: "AnchorForest | dict[int, AnchorForest]",
-    rates: "tuple[int, ...]",
+    rates: "tuple[int, ...] | Sequence[tuple[int, ...]]",
     code: ConvCode = ConvCode(),
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
@@ -3163,6 +3163,16 @@ def encode_units(
         return values
 
     weights = list(weights)
+    if len(rates) > 0 and isinstance(rates[0], Sequence):
+        rates_ = [tuple(r) for r in rates]
+        if len(rates_) != count:
+            raise GrammarError(
+                f"rates: {len(rates_)} entries for {count} units -- a per-unit "
+                "argument is one entry per weight, in order"
+            )
+    else:
+        shared_rates = tuple(rates)
+        rates_ = [shared_rates] * count
     diagonals_ = per_unit("diagonals", diagonals)
     ldl_ = per_unit("ldl", ldl)
     refit_metric_ = per_unit("refit_metric", refit_metric)
@@ -3194,7 +3204,7 @@ def encode_units(
             ldl_block >= 1
             and cols > 0
             and cols % ldl_block == 0
-            and len(rates) == cols
+            and all(len(rs) == cols for rs in rates_)
             and first_ldl.device.type in ("cpu", "cuda")
             and first_ldl.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
             and first_ldl.layout == torch.strided
@@ -3220,7 +3230,7 @@ def encode_units(
     shared_tables: dict = {}
     steps = [
         _encode_unit_steps(
-            weights[i], forest, rates, code,
+            weights[i], forest, rates_[i], code,
             rotation=rotation,
             with_diagonals=with_diagonals,
             diagonals=diagonals_[i],
@@ -4084,7 +4094,7 @@ class _Schedule:
     @functools.cached_property
     def key(self) -> tuple:
         """Everything two units' passes must share to run as one."""
-        return (self.rates, self.rows, self.arity, self.body, self.body_dtype,
+        return (len(self.rates), self.rows, self.arity, self.body, self.body_dtype,
                 tuple((rate, id(forest)) for rate, forest in sorted(self.forests.items())),
                 self.code, self.completion, self.span, self.window_bits,
                 self.window_table_key, self.ldl_block, self.reach_floor)
@@ -4275,17 +4285,20 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
     Returns ``(units, ldlq_target)`` per unit: the decoded grid units of the
     pass and, under a reach floor with LDLQ, the target the trellis saw.
     """
-    s = passes[0].schedule
+    schedules = [p.schedule for p in passes]
+    s = schedules[0]
     count, rows, cols, arity = len(passes), s.rows, len(s.rates), s.arity
+    uniform_rates = count == 1 or all(sc.rates == s.rates for sc in schedules[1:])
     device = passes[0].base.device
     steps = rows // arity
     need_planes = passes[0].need_planes
     sr = passes[0].scale_repeat
     per_unit = list(zip(*(p.planes for p in passes))) if need_planes else ()
+    all_rates = set(s.rates) if uniform_rates else set().union(*(sc.rates for sc in schedules))
     writes_completion = (
         need_planes
         and s.body is BodyKind.TCQ
-        and any(s.tcq_rate(r)[2].ndim > 1 for r in set(s.rates))
+        and any(s.tcq_rate(r)[2].ndim > 1 for r in all_rates)
     )
     with torch.no_grad():
         bases = [p.base.detach() for p in passes]
@@ -4377,6 +4390,26 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                 found = row_weights[width] = join(weights.expand(count, rows, width))
             return found
 
+        def unit_weights(i, which, width):
+            if weights is None:
+                return None
+            if sr > 1:
+                if isinstance(which, slice):
+                    w_start, w_stop, step_s = which.indices(cols)
+                    if step_s == 1 and w_start % sr == 0 and w_stop % sr == 0:
+                        return weights[i, :, w_start // sr : w_stop // sr].repeat_interleave(sr, dim=1)
+                    if width == 0:
+                        return weights.new_empty(rows, 0)
+                    lo_blk = w_start // sr
+                    hi_blk = (w_stop - 1) // sr + 1
+                    off_start = w_start - lo_blk * sr
+                    off_stop = w_stop - lo_blk * sr
+                    return weights[i, :, lo_blk:hi_blk].repeat_interleave(sr, dim=1)[:, off_start:off_stop:step_s]
+                return weights[i, :, which // sr]
+            if weights.shape[2] > 1:
+                return weights[i, :, which]
+            return weights[i].expand(rows, width)
+
         def decode(c):          # [B, steps, n] codes -> [B, rows, n] grid units
             if arity == 1:
                 return s.vectors.squeeze(1)[c]
@@ -4388,7 +4421,110 @@ def _run_pass(passes: "list[_Pass]", nonfinite, *, _cache: "dict | None" = None)
                 return av[a].reshape(steps, count, width).permute(1, 0, 2)
             return av[a].reshape(steps, count, width, arity).permute(1, 0, 3, 2).reshape(count, rows, width)
 
+        def trellis_per_unit(targets, lo, hi, unit_targets=None):
+            block_rates = sorted(set().union(*(sc.rates[lo:hi] for sc in schedules)))
+            rate_groups = []
+            for rate in block_rates:
+                active = []
+                t_parts = []
+                w_parts = []
+                for i in range(count):
+                    which_i, local_i, width_i = schedules[i].columns_of(lo, hi, rate)
+                    if width_i == 0:
+                        continue
+                    active.append((i, which_i, local_i, width_i))
+                    t_parts.append(targets[i] if local_i is None else targets[i, :, local_i])
+                    if weights is not None:
+                        w_parts.append(unit_weights(i, which_i, width_i))
+                sub = t_parts[0].contiguous() if len(t_parts) == 1 else torch.cat(t_parts, dim=1).contiguous()
+                sub_w = (
+                    None if weights is None
+                    else (w_parts[0].contiguous() if len(w_parts) == 1 else torch.cat(w_parts, dim=1).contiguous())
+                )
+                rate_groups.append((rate, active, sub, sub_w))
+
+            if s.body is BodyKind.WINDOW:
+                states = _run_group(
+                    [(rate, sub, sub_w) for rate, _, sub, sub_w in rate_groups],
+                    s, nonfinite,
+                )
+                if need_planes:
+                    for (rate, active, _, _), state in zip(rate_groups, states):
+                        mask = (1 << rate) - 1
+                        offset = 0
+                        for i, which_i, _, width_i in active:
+                            part = state[:, offset : offset + width_i]
+                            anchors[i, :, which_i] = part
+                            body_bits[i, :, which_i] = (part & mask).to(s.body_dtype)
+                            codes[i, :, which_i] = s.window_index[part]
+                            offset += width_i
+                    return decode(codes[:, :, lo:hi])
+                block_codes = torch.empty((count, steps, hi - lo), dtype=torch.long, device=device)
+                for (_, active, _, _), state in zip(rate_groups, states):
+                    offset = 0
+                    for i, _, local_i, width_i in active:
+                        dst = slice(None) if local_i is None else local_i
+                        block_codes[i, :, dst] = s.window_index[state[:, offset : offset + width_i]]
+                        offset += width_i
+                return decode(block_codes)
+
+            block_codes = (
+                None if need_planes
+                else torch.empty((count, steps, hi - lo), dtype=torch.long, device=device)
+            )
+            for rate, active, sub, sub_w in rate_groups:
+                forest, level, reachable = s.tcq_rate(rate)
+                a, b, _ = viterbi_columns(
+                    sub, forest, s.code, level, span=s.span, weights=sub_w, want_sse=False,
+                )
+                if need_planes:
+                    offset = 0
+                    for i, which_i, _, width_i in active:
+                        anchors[i, :, which_i] = a[:, offset : offset + width_i]
+                        body_bits[i, :, which_i] = b[:, offset : offset + width_i].to(s.body_dtype)
+                        offset += width_i
+                if reachable.ndim == 1:
+                    offset = 0
+                    for i, which_i, local_i, width_i in active:
+                        part_codes = reachable[a[:, offset : offset + width_i]]
+                        if need_planes:
+                            codes[i, :, which_i] = part_codes
+                        else:
+                            dst = slice(None) if local_i is None else local_i
+                            block_codes[i, :, dst] = part_codes
+                        offset += width_i
+                    continue
+                per_code = s.vectors[reachable]
+                offset = 0
+                for i, which_i, local_i, width_i in active:
+                    a_i = a[:, offset : offset + width_i]
+                    t_i = (
+                        (unit_targets[i] if local_i is None else unit_targets[i][:, local_i])
+                        if unit_targets is not None
+                        else sub[:, offset : offset + width_i]
+                    ).contiguous().reshape(steps, arity, width_i).permute(0, 2, 1).unsqueeze(2)
+                    w_i = (
+                        None if weights_list is None
+                        else (
+                            (weights_list[i][:, which_i] if weights_list[i].shape[1] > 1
+                             else weights_list[i].expand(rows, width_i))
+                            if mixed_weights
+                            else sub_w[:, offset : offset + width_i]
+                        ).contiguous()
+                    )
+                    c_i = _completion_choice(t_i, per_code[a_i], w_i, steps, arity)
+                    if need_planes:
+                        completion_bits[i, :, which_i] = c_i
+                        codes[i, :, which_i] = reachable[a_i, c_i]
+                    else:
+                        dst = slice(None) if local_i is None else local_i
+                        block_codes[i, :, dst] = reachable[a_i, c_i]
+                    offset += width_i
+            return decode(codes[:, :, lo:hi] if need_planes else block_codes)
+
         def trellis(targets, lo, hi, unit_targets=None):
+            if not uniform_rates:
+                return trellis_per_unit(targets, lo, hi, unit_targets=unit_targets)
             # One Viterbi per rate on ``targets``, the ``[B, rows, hi - lo]``
             # columns ``[lo, hi)``: a mixed-rate schedule is a partition of
             # columns and not a harder problem.  Encoding a range is

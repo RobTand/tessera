@@ -61,8 +61,15 @@ import torch
 
 from .errors import GrammarError
 
-__all__ = ["regularize_hessian", "block_ldl", "compensated_targets",
+__all__ = ["IMPORTANCE_SIGMA_REG", "regularize_hessian", "block_ldl",
+           "block_ldl_diag", "post_ldl_diag", "compensated_targets",
            "block_penalty", "choose_ldl_block"]
+
+#: Regulariser for post-LDL column importance ``D_b`` (RobTand/tessera#2727).
+#: Matches ``regularize_hessian``'s own EXL3 default (0.025) so heavy LDLQ
+#: damping (e.g. ``ldlq_sigma=1.0``) does not drown out post-LDL column
+#: sensitivity ratios.
+IMPORTANCE_SIGMA_REG = 0.025
 
 
 def regularize_hessian(
@@ -137,6 +144,63 @@ def block_ldl(H: torch.Tensor, block: int) -> torch.Tensor:
     index = torch.arange(m, device=L.device)
     blocked[index, index] = eye
     return L
+
+
+def block_ldl_diag(H_reg: torch.Tensor, block: int) -> torch.Tensor:
+    """Block-LDL Schur diagonal ``diag(D_b)`` for ``H_reg = L D_b L^T``.
+
+    With ``C = cholesky(H_reg)`` partitioned into ``block x block`` diagonal
+    blocks ``C_ii``, ``D_ii = C_ii C_ii^T`` so column ``j``'s post-LDL residual
+    weight is ``sum_{k <= j in block} C[j, k]^2``.  At ``block = 1`` this is
+    the scalar LDL diagonal ``C[j, j]^2``; at ``block = n`` it is
+    ``diag(H_reg)`` (no cross-column feedback).
+    """
+    if H_reg.ndim != 2 or H_reg.shape[0] != H_reg.shape[1]:
+        raise GrammarError(f"H must be square, got {tuple(H_reg.shape)}")
+    n = H_reg.shape[0]
+    if block < 1 or n % block:
+        raise GrammarError(f"{n} inputs is not a multiple of the LDL block {block}")
+    try:
+        C = torch.linalg.cholesky(H_reg.float())
+    except Exception as exc:                        # noqa: BLE001 - re-raised
+        raise GrammarError(
+            "Cholesky failed on the regularised Hessian: it is not positive "
+            "definite. Raise sigma_reg rather than silently falling back to an "
+            "uncompensated encode -- a silent fallback prices a compensated arm "
+            "that never ran."
+        ) from exc
+    m = n // block
+    diag_blocks = torch.diagonal(
+        C.reshape(m, block, m, block), dim1=0, dim2=2
+    ).permute(2, 0, 1)                              # [m, block, block]
+    return diag_blocks.pow(2).sum(dim=2).reshape(n).contiguous()
+
+
+def post_ldl_diag(
+    H: torch.Tensor,
+    block: int,
+    *,
+    sigma_reg: float = IMPORTANCE_SIGMA_REG,
+    fallback_sigma: "float | None" = None,
+) -> torch.Tensor:
+    """Post-LDL column sensitivity diagonal ``D_b`` from a working-basis ``H``.
+
+    Regularises ``H`` at ``sigma_reg`` (clamped to ``fallback_sigma`` when
+    smaller) and returns :func:`block_ldl_diag`.  If Cholesky fails at
+    ``sigma_reg`` on a noisy/indefinite capture and a larger ``fallback_sigma``
+    is supplied, retries at ``fallback_sigma`` (the damping LDLQ itself
+    succeeded at).
+    """
+    eff_sigma = (
+        float(sigma_reg) if fallback_sigma is None
+        else min(float(sigma_reg), float(fallback_sigma))
+    )
+    try:
+        return block_ldl_diag(regularize_hessian(H, sigma_reg=eff_sigma), block)
+    except GrammarError:
+        if fallback_sigma is None or float(fallback_sigma) <= eff_sigma:
+            raise
+        return block_ldl_diag(regularize_hessian(H, sigma_reg=float(fallback_sigma)), block)
 
 
 def block_penalty(H_reg: torch.Tensor, block: int) -> float:

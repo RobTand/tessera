@@ -1,0 +1,563 @@
+"""Post-LDL D32*W^2 importance-placed adjacent (r, r+1) column rates (#2727).
+
+Verifies:
+  (a) Exact rate histogram equality Counter(rates) == Counter(bresenham_rate_schedule(...)),
+      superblock quota compliance (doc S6), and 0 B wire plane region delta.
+  (b) Calibrated non-uniform Hessian/LDL assigns r_lo+1 to the exact top-n_hi
+      post-LDL D_b*W^2 columns and strictly lowers true FP64 Hessian MSE vs blind
+      Bresenham across BF16, E4M3, and E2M1x2.
+  (c) Uncalibrated (ldl=None / ActivationSource(ldlq_sigma=None)) falls back
+      deterministically to bresenham_rate_schedule (ArrangementMode.BRESENHAM).
+  (d) Wire round-trip, cached_unit intake, batched encode_linears bit-exactness
+      with distinct per-unit schedules, serving-lane run_pair_values / block_desc
+      / chunk_desc acceptance, and encoder_fixture_id sensitivity.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from fractions import Fraction
+import hashlib
+
+import pytest
+import torch
+
+from tessera import cached_unit, encoder_identity as ei
+from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
+from tessera.compensate import (
+    IMPORTANCE_SIGMA_REG,
+    block_ldl,
+    block_ldl_diag,
+    post_ldl_diag,
+    regularize_hessian,
+)
+from tessera.compact_prep import _repack_window_compact
+from tessera.container import parse
+from tessera.decode import reconstruct_unit
+from tessera.encode import encode_unit
+from tessera.errors import GrammarError
+from tessera.export import (
+    DEFAULT_CODE,
+    ActivationSource,
+    encode_linear,
+    encode_linear_planes,
+    encode_linears_planes,
+    served_recipe,
+    wire_recipe,
+)
+from tessera.export_serving import require_plannable_unit_layout
+from tessera.grammar import (
+    bresenham_rate_schedule,
+    importance_rate_schedule,
+    superblock_quota_ok,
+    validate_rate_schedule,
+)
+from tessera.manifest import (
+    ArrangementMode,
+    BodyKind,
+    RotationState,
+    ScalePlaneKind,
+    body_rate_cap,
+)
+from tessera.routed_fused import block_desc, perm_reason
+from tessera.routed_fused_e2m1 import chunk_desc
+from tessera.unit_artifact import parse_unit_metadata, read_unit_artifact
+from tessera.window_layout import run_pair_values, window_column_runs
+from tessera.wire import pack_bodies, pack_body
+from tessera.wire_recipes import _recipe_kwargs
+
+K2 = tuple_grid(E2M1_GRID, 2)
+PROVENANCE = {
+    "text_sha256": "0" * 64,
+    "fit_tokens": 256,
+    "fit_ids_sha256": "1" * 64,
+}
+
+
+def _spiky_weight_and_hessian(rows: int, cols: int, *, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Deterministic correlated (W, H) with strong non-uniform post-LDL D32*W^2 contrast."""
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    w = torch.randn(rows, cols, generator=g, dtype=torch.float32) * 0.05
+    # Create strong non-uniform activation + weight column importance that does NOT
+    # align with Bresenham's alternating pattern.
+    x = torch.randn(4 * cols, cols, generator=g, dtype=torch.float32)
+    mix = torch.eye(cols) + 0.15 * torch.randn(cols, cols, generator=g, dtype=torch.float32) / (cols ** 0.5)
+    x = x @ mix
+    col_gain = torch.ones(cols, dtype=torch.float32)
+    # Place hot columns in contiguous clusters (worst case for blind alternating Bresenham).
+    hot_idx = [j for j in range(cols) if (j % 32) < 8]
+    col_gain[hot_idx] = 6.0
+    x = x * col_gain.unsqueeze(0)
+    w[:, hot_idx] *= 2.0
+    h = ((x.T @ x) / x.shape[0]).contiguous()
+    return w.contiguous(), h
+
+
+def _hessian_mse(w: torch.Tensor, w_hat: torch.Tensor, h: torch.Tensor) -> float:
+    err = w_hat.to(torch.float64) - w.to(torch.float64)
+    return float(((err @ h.to(torch.float64)) * err).sum().item())
+
+
+@pytest.mark.parametrize(
+    "root,cols,cap",
+    [
+        (Fraction(5, 2), 64, 8),
+        (Fraction(13, 4), 128, 8),
+        (Fraction(7, 2), 256, 8),
+        (Fraction(13, 4), 384, 8),
+        (Fraction(5, 2), 512, 8),
+        (Fraction(17, 4), 768, 8),
+        (Fraction(9, 2), 512, 8),
+        (Fraction(13, 2), 512, 8),
+        (Fraction(3, 1), 256, 8),
+    ],
+)
+def test_importance_rate_schedule_preserves_counts_superblock_quota_and_tie_breaking(root, cols, cap):
+    g = torch.Generator(device="cpu").manual_seed(cols * 31 + root.numerator)
+    scores = torch.rand(cols, generator=g, dtype=torch.float64).tolist()
+    canonical = bresenham_rate_schedule(root, cols, cap=cap)
+    placed = importance_rate_schedule(root, scores, cap=cap)
+
+    assert len(placed) == cols
+    assert Counter(placed) == Counter(canonical)
+    validate_rate_schedule(placed, root, cap=cap)
+    assert superblock_quota_ok(placed, 256, root)
+
+    if root.denominator == 1:
+        assert placed == canonical
+    else:
+        r_lo = root.numerator // root.denominator
+        r_hi = r_lo + 1
+        for start in range(0, cols, 256):
+            stop = min(start + 256, cols)
+            k_hi = int((root - r_lo) * (stop - start))
+            expected_hi = set(
+                sorted(range(start, stop), key=lambda c: (-scores[c], c))[:k_hi]
+            )
+            actual_hi = {c for c in range(start, stop) if placed[c] == r_hi}
+            assert actual_hi == expected_hi
+            assert all(placed[c] == r_lo for c in range(start, stop) if c not in actual_hi)
+
+    # Exact deterministic ascending column-index tie-breaking when all scores tie.
+    tied = importance_rate_schedule(root, [1.0] * cols, cap=cap)
+    assert Counter(tied) == Counter(canonical)
+    if root.denominator != 1:
+        r_lo = root.numerator // root.denominator
+        r_hi = r_lo + 1
+        for start in range(0, cols, 256):
+            stop = min(start + 256, cols)
+            k_hi = int((root - r_lo) * (stop - start))
+            assert tied[start:stop] == (r_hi,) * k_hi + (r_lo,) * (stop - start - k_hi)
+
+
+def test_importance_rate_schedule_rejects_nonfinite_scores():
+    with pytest.raises(GrammarError, match="finite"):
+        importance_rate_schedule(Fraction(5, 2), [float("nan")] + [1.0] * 15, cap=8)
+    with pytest.raises(GrammarError, match="finite"):
+        importance_rate_schedule(Fraction(5, 2), [float("inf")] + [1.0] * 15, cap=8)
+
+
+@pytest.mark.parametrize("block", [1, 4, 16, 32, 64])
+def test_block_ldl_diag_matches_cholesky_formula_across_blocks(block):
+    _, h = _spiky_weight_and_hessian(16, 64, seed=11)
+    h_reg = regularize_hessian(h, sigma_reg=IMPORTANCE_SIGMA_REG)
+    got = block_ldl_diag(h_reg, block)
+
+    c = torch.linalg.cholesky(h_reg.float())
+    m = 64 // block
+    want = (
+        torch.diagonal(c.reshape(m, block, m, block), dim1=0, dim2=2)
+        .permute(2, 0, 1)
+        .pow(2)
+        .sum(dim=2)
+        .reshape(64)
+    )
+    assert torch.allclose(got, want, atol=1e-6, rtol=1e-6)
+    if block == 1:
+        assert torch.allclose(got, c.diagonal().pow(2), atol=1e-6, rtol=1e-6)
+    if block == 64:
+        assert torch.allclose(got, h_reg.diagonal(), atol=1e-5, rtol=1e-5)
+
+    # post_ldl_diag falls back cleanly to fallback_sigma if sigma_reg is not PD.
+    indef = h.clone()
+    eigvals, eigvecs = torch.linalg.eigh(indef)
+    eigvals[0] = -0.1 * float(indef.diagonal().mean())
+    indef = (eigvecs * eigvals.unsqueeze(0)) @ eigvecs.T
+    with pytest.raises(GrammarError, match="Cholesky failed"):
+        post_ldl_diag(indef, block)
+    recovered = post_ldl_diag(indef, block, fallback_sigma=1.0)
+    assert recovered.shape == (64,) and bool((recovered > 0).all())
+
+
+@pytest.mark.parametrize(
+    "label,grid,q256,use_served",
+    [
+        ("bf16-2.50", BF16_GRID, 640, False),
+        ("e4m3-3.25", E4M3_GRID, 832, False),
+        ("e2m1x2-2.25-subcap", K2, 576, False),
+        ("e2m1x2-3.25-served", K2, 832, True),
+    ],
+)
+def test_calibrated_fractional_assigns_top_post_ldl_columns_and_lowers_hessian_mse(
+    label, grid, q256, use_served
+):
+    rows, cols, block = 8, 64, 32
+    w, h = _spiky_weight_and_hessian(rows, cols, seed=42)
+    recipe = served_recipe(grid, q256) if use_served else wire_recipe(grid, q256)
+    source = ActivationSource({"u": h}, PROVENANCE, ldlq_block=block)
+    kw = source.for_unit("u.weight", cols, scale_plane=recipe.scale_plane)
+
+    # Encode via calibrated production path (should pick adjImp automatically).
+    exported, unit, forests = encode_linear_planes(
+        w,
+        grid=grid,
+        q256=q256,
+        name="u.weight",
+        scale_refit=1,
+        **_recipe_kwargs(recipe),
+        **kw,
+    )
+    art = parse(exported.blob)
+    manifest = art.manifest
+    root = Fraction(q256 * grid.arity, 256)
+    cap = body_rate_cap(recipe.body, grid)
+    canonical = bresenham_rate_schedule(root, cols, cap=cap)
+
+    # (a) Exact rate histogram equality & superblock quota compliance.
+    assert Counter(manifest.rates) == Counter(canonical)
+    assert superblock_quota_ok(manifest.rates, 256, root)
+    assert manifest.rates != canonical
+    assert manifest.arrangement is ArrangementMode.STORED
+
+    # (b) Exact post-LDL D32*W^2 top-n_hi column placement.
+    d32 = post_ldl_diag(h, block, fallback_sigma=source.ldlq_sigma)
+    expected_scores = (d32.to(torch.float64) * w.pow(2).sum(dim=0, dtype=torch.float64)).tolist()
+    expected_rates = importance_rate_schedule(root, expected_scores, cap=cap)
+    assert manifest.rates == expected_rates
+    assert unit.rates == expected_rates
+
+    # Wire round-trip parity.
+    w_hat_adj = read_unit_artifact(exported.blob)
+    assert torch.equal(w_hat_adj, reconstruct_unit(unit, forests, DEFAULT_CODE))
+
+    # Compare against blind Bresenham with identical LDL + refit settings.
+    unit_bres = encode_unit(
+        w,
+        forests,
+        canonical,
+        DEFAULT_CODE,
+        scale_refit=1,
+        trellis_weighting="scale",
+        body=recipe.body,
+        span=recipe.span,
+        scale_plane=recipe.scale_plane,
+        window_bits=recipe.window_bits,
+        window_seed=recipe.window_seed,
+        window_sigma=recipe.window_sigma,
+        channel_sigma=recipe.channel_sigma,
+        ldl=kw["ldl"],
+        ldl_block=kw["ldl_block"],
+        refit_metric=kw.get("refit_metric"),
+    )
+    w_hat_bres = reconstruct_unit(unit_bres, forests, DEFAULT_CODE)
+    mse_adj = _hessian_mse(w, w_hat_adj, h)
+    mse_bres = _hessian_mse(w, w_hat_bres, h)
+    # Also verify cached_unit identity uses default scale_refit/recipe cleanly:
+    # print receipt for BuildBuddy log inspection when run with -s.
+    assert mse_adj < mse_bres * 0.85, (
+        f"{label}: expected adjImp H-MSE ({mse_adj:.6e}) strictly lower than "
+        f"blind Bresenham ({mse_bres:.6e})"
+    )
+
+    # Zero wire plane-region byte delta vs uncalibrated Bresenham.
+    exported_uncal, _, _ = encode_linear_planes(
+        w,
+        grid=grid,
+        q256=q256,
+        name="u.weight",
+        scale_refit=0,
+        **_recipe_kwargs(recipe),
+    )
+    assert exported.exact_bytes == exported_uncal.exact_bytes
+
+    # (d) Serving-lane run_pair_values, _repack_window_compact, perm_reason, block_desc/chunk_desc.
+    runs, _ = window_column_runs(manifest.rates)
+    pair, reason = run_pair_values(runs, cols)
+    assert reason is None and pair is not None
+    expected_hist = [(r, canonical.count(r)) for r in sorted(set(canonical))]
+    assert [(r, n) for r, _, n, _ in runs] == expected_hist
+    rep = _repack_window_compact(parse_unit_metadata(exported.blob), (0, rows), (0, cols), "cpu")
+    assert perm_reason(rep.perm, int(pair[2]), cols) is None
+    if grid.arity == 2:
+        desc = chunk_desc(rep.perm.reshape(1, -1), int(pair[2]), cols)
+        assert desc.shape == (1, cols // 64, 4)
+    else:
+        bdesc = block_desc(rep.perm.reshape(1, -1), int(pair[2]), cols)
+        assert bdesc.shape == (1, cols // 32, 12)
+
+    # Cached-unit intake accepts calibrated adjImp wire (for served recipes) and refuses uncalibrated.
+    if use_served or grid in (BF16_GRID, E4M3_GRID):
+        identity = cached_unit.encoding_input_identity(w, "u.weight", grid, q256, activation=source)
+        record = cached_unit.make_unit_record(exported.blob, identity, filename="u.wire")
+        accepted = cached_unit.verify_cached_unit(exported.blob, record, identity)
+        assert accepted.manifest.rates == expected_rates
+
+        uncal_identity = cached_unit.encoding_input_identity(w, "u.weight", grid, q256, activation=None)
+        with pytest.raises(ValueError, match="rate schedule differs"):
+            cached_unit.make_unit_record(exported.blob, uncal_identity, filename="u.wire")
+
+
+def test_multi_superblock_preserves_superblock_quota_and_tp_plannability():
+    rows, cols, q256 = 8, 512, 640
+    g = torch.Generator(device="cpu").manual_seed(99)
+    w = torch.randn(rows, cols, generator=g, dtype=torch.float32)
+    # Normalize column energy so D32*W^2 contrast follows diag directly.
+    w = (w / w.norm(dim=0, keepdim=True)) * 0.05
+    # Put all extreme outliers inside superblock 0 [0:256] so unconstrained global top-k
+    # would violate superblock_quota_ok.
+    diag = torch.ones(cols, dtype=torch.float32)
+    diag[:256] = 100.0
+    diag[:64] = 500.0
+    diag[256:320] = 20.0
+    h = torch.diag(diag)
+
+    source = ActivationSource({"u": h}, PROVENANCE, ldlq_block=32)
+    kw = source.for_unit("u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL)
+    exported = encode_linear(
+        w,
+        grid=E4M3_GRID,
+        q256=q256,
+        name="u.weight",
+        window_bits=8,
+        scale_refit=1,
+        **kw,
+    )
+    manifest = parse(exported.blob).manifest
+    root = Fraction(q256, 256)
+    canonical = bresenham_rate_schedule(root, cols, cap=8)
+    assert Counter(manifest.rates) == Counter(canonical)
+    assert superblock_quota_ok(manifest.rates, 256, root)
+    assert sum(1 for r in manifest.rates[:256] if r == 3) == 128
+    assert sum(1 for r in manifest.rates[256:] if r == 3) == 128
+    assert all(r == 3 for r in manifest.rates[:64])
+    assert all(r == 3 for r in manifest.rates[256:320])
+
+    # Must satisfy TP=1 and TP=2 routed layout planning.
+    layout = {
+        "group": "w2",
+        "projection": "down_proj",
+        "rows": rows,
+        "cols": cols,
+        "rates": manifest.rates,
+        "window_bits": int(manifest.window_bits),
+    }
+    require_plannable_unit_layout(layout, q256, "u.weight", manifest=manifest)
+
+
+@pytest.mark.parametrize(
+    "grid,q256",
+    [(BF16_GRID, 640), (E4M3_GRID, 832), (K2, 576)],
+)
+def test_uncalibrated_and_ldlq_off_fall_back_deterministically_to_bresenham(grid, q256):
+    rows, cols = 16, 64
+    w, h = _spiky_weight_and_hessian(rows, cols, seed=7)
+    recipe = served_recipe(grid, q256)
+    root = Fraction(q256 * grid.arity, 256)
+    cap = body_rate_cap(recipe.body, grid)
+    canonical = bresenham_rate_schedule(root, cols, cap=cap)
+
+    exported = encode_linear(
+        w,
+        grid=grid,
+        q256=q256,
+        name="u.weight",
+        body=BodyKind.WINDOW,
+        span=1,
+        scale_plane=recipe.scale_plane,
+        window_bits=8,
+        scale_refit=0,
+    )
+    manifest = parse(exported.blob).manifest
+    assert manifest.rates == canonical
+    assert manifest.arrangement is ArrangementMode.BRESENHAM
+
+    # ActivationSource with ldlq_sigma=None (ldl=None) also falls back deterministically.
+    source_no_ldl = ActivationSource({"u": h}, PROVENANCE, ldlq_sigma=None)
+    kw = source_no_ldl.for_unit("u.weight", cols, scale_plane=recipe.scale_plane)
+    assert "ldl" not in kw
+    exported_no_ldl = encode_linear(
+        w,
+        grid=grid,
+        q256=q256,
+        name="u.weight",
+        body=BodyKind.WINDOW,
+        span=1,
+        scale_plane=recipe.scale_plane,
+        window_bits=8,
+        scale_refit=1,
+        **kw,
+    )
+    manifest_no_ldl = parse(exported_no_ldl.blob).manifest
+    assert manifest_no_ldl.rates == canonical
+    assert manifest_no_ldl.arrangement is ArrangementMode.BRESENHAM
+
+
+@pytest.mark.parametrize(
+    "grid,q256,body,plane,span,completion",
+    [
+        (E4M3_GRID, 640, BodyKind.WINDOW, ScalePlaneKind.CHANNEL, 1, 0),
+        (BF16_GRID, 832, BodyKind.WINDOW, ScalePlaneKind.CHANNEL, 1, 0),
+        (K2, 576, BodyKind.WINDOW, ScalePlaneKind.LUT, 1, 0),
+        (E2M1_GRID, 384, BodyKind.TCQ, ScalePlaneKind.LUT, 2, 0),
+        (E2M1_GRID, 384, BodyKind.TCQ, ScalePlaneKind.LUT, 2, 1),
+    ],
+)
+def test_batched_encode_linears_matches_single_unit_bit_exact_with_distinct_schedules(
+    grid, q256, body, plane, span, completion
+):
+    rows, cols, block = 16, 32, 16
+    weights, hessians = [], {}
+    for i in range(3):
+        w_i, h_i = _spiky_weight_and_hessian(rows, cols, seed=100 + i)
+        # Rotate column indices per unit so each unit has a genuinely distinct rate schedule.
+        shift = (i * 7) % cols
+        w_i = torch.roll(w_i, shifts=shift, dims=1).contiguous()
+        h_i = torch.roll(torch.roll(h_i, shifts=shift, dims=0), shifts=shift, dims=1).contiguous()
+        weights.append(w_i)
+        hessians[f"u{i}"] = h_i
+
+    source = ActivationSource(hessians, PROVENANCE, ldlq_block=block)
+    per_unit = [source.for_unit(f"u{i}.weight", cols, scale_plane=plane) for i in range(3)]
+    common = dict(
+        grid=grid,
+        q256=q256,
+        body=body,
+        span=span,
+        scale_plane=plane,
+        window_bits=8 if body is BodyKind.WINDOW else 0,
+        completion=completion,
+        scale_refit=2,
+        verify=True,
+    )
+    alone = [
+        encode_linear_planes(w, name=f"u{i}.weight", **common, **kw)
+        for i, (w, kw) in enumerate(zip(weights, per_unit))
+    ]
+    batched = encode_linears_planes(
+        weights,
+        names=[f"u{i}.weight" for i in range(3)],
+        per_unit=per_unit,
+        **common,
+    )
+
+    assert len({u.rates for _, u, _ in batched}) == 3, "units must have distinct schedules"
+    for (exp_a, unit_a, _), (exp_b, unit_b, _) in zip(alone, batched):
+        assert exp_b.blob == exp_a.blob
+        assert unit_b.rates == unit_a.rates
+        assert torch.equal(unit_b.codes, unit_a.codes)
+        assert unit_b.sse == unit_a.sse
+
+    # Direct explicit (ldl, refit_metric=H) without ldl_diag matches ActivationSource bit-exact on CHANNEL.
+    if plane is ScalePlaneKind.CHANNEL:
+        direct = encode_linear_planes(
+            weights[0],
+            name="u0.weight",
+            ldl=per_unit[0]["ldl"],
+            ldl_block=per_unit[0]["ldl_block"],
+            refit_metric=per_unit[0]["refit_metric"],
+            **common,
+        )
+        assert direct[0].blob == alone[0][0].blob
+        assert direct[1].rates == alone[0][1].rates
+
+
+def test_encoder_identity_moves_when_fractional_importance_reverts_to_bresenham(monkeypatch):
+    import tessera.linear_encoding as le
+
+    witness = next(c for c in ei.fixtures() if c.label == "e4m3-640/channel+activation-fractional")
+    assert witness.activation and witness.scale_refit == 0
+    seen_scale_refit: list = []
+    orig_encode = le.encode_linear_planes
+
+    def record_scale_refit(*args, **kwargs):
+        seen_scale_refit.append(kwargs.get("scale_refit"))
+        return orig_encode(*args, **kwargs)
+
+    monkeypatch.setattr(le, "encode_linear_planes", record_scale_refit)
+    with ei._fixture_build():
+        current_contribution = ei._identity_contribution(witness)
+    assert seen_scale_refit == [0], "scale_refit=0 must be forwarded even when activation=True"
+    assert current_contribution != b"", "post-#2727 witness must diverge from pre-#2727 baseline"
+
+    def blind_bresenham(root, scores, cap=None, *, superblock_columns=256):
+        return bresenham_rate_schedule(root, len(scores), cap=cap)
+
+    monkeypatch.setattr(le, "importance_rate_schedule", blind_bresenham)
+    with ei._fixture_build():
+        reverted_contribution = ei._identity_contribution(witness)
+    assert reverted_contribution == b"", "reverting to blind Bresenham must match the pre-#2727 baseline"
+
+
+def test_working_basis_rotation_and_diagonals_score_in_transported_basis():
+    from tessera.diagonals import apply_rotation, fit_diagonals, rotation_block_for, transport_metric
+
+    rows, cols, block, q256 = 16, 64, 32, 384
+    w, h = _spiky_weight_and_hessian(rows, cols, seed=31)
+    source = ActivationSource({"u": h}, PROVENANCE, ldlq_block=block)
+    kw = source.for_unit(
+        "u.weight",
+        cols,
+        scale_plane=ScalePlaneKind.LUT,
+        rotation=RotationState.R_IN_ONLY,
+        with_diagonals=True,
+        weight=w,
+    )
+    exported, unit, _ = encode_linear_planes(
+        w,
+        grid=E2M1_GRID,
+        q256=q256,
+        name="u.weight",
+        rotation=RotationState.R_IN_ONLY,
+        with_diagonals=True,
+        scale_refit=2,
+        **kw,
+    )
+    rot, _ = apply_rotation(w, RotationState.R_IN_ONLY)
+    fitted = fit_diagonals(rot)
+    h_work = transport_metric(h, RotationState.R_IN_ONLY, rotation_block_for(RotationState.R_IN_ONLY, cols), fitted)
+    d_work = post_ldl_diag(h_work, block, fallback_sigma=source.ldlq_sigma)
+    w_eff = rot.to(torch.float32) / fitted.su.to(torch.float32).unsqueeze(0)
+    expected_scores = (d_work.to(torch.float64) * w_eff.square().sum(dim=0, dtype=torch.float64)).tolist()
+    root = Fraction(q256, 256)
+    expected_rates = importance_rate_schedule(root, expected_scores, cap=3)
+    assert unit.rates == expected_rates
+    assert parse(exported.blob).manifest.rates == expected_rates
+
+
+def test_ldl_diag_validation_fails_closed():
+    w = torch.randn(16, 32, generator=torch.Generator().manual_seed(3))
+    eye = torch.eye(32)
+    with pytest.raises(GrammarError, match="ldl_diag must be a 1-D tensor"):
+        encode_linear(w, grid=E4M3_GRID, q256=1024, ldl=eye, ldl_block=32, ldl_diag=torch.ones(16), scale_refit=0)
+    with pytest.raises(GrammarError, match="ldl_diag must be a 1-D tensor"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32, ldl_diag=torch.ones(2, 32), scale_refit=0)
+    with pytest.raises(GrammarError, match="finite non-negative"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32,
+                      ldl_diag=torch.tensor([float("nan")] + [1.0] * 31), scale_refit=0)
+    with pytest.raises(GrammarError, match="finite non-negative"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32,
+                      ldl_diag=torch.tensor([-1.0] + [1.0] * 31), scale_refit=0)
+
+
+@pytest.mark.parametrize("rows,span", [(16, 1), (7, 1), (10, 2)])
+def test_pack_bodies_per_unit_schedules_match_pack_body(rows, span):
+    g = torch.Generator(device="cpu").manual_seed(rows * 17 + span)
+    r0 = (2, 3, 2, 3, 2, 2, 3, 3)
+    r1 = (3, 3, 3, 3, 2, 2, 2, 2)
+    r2 = (2, 2, 2, 2, 3, 3, 3, 3)
+    bodies = [
+        torch.stack([torch.randint(0, 1 << r, (rows,), generator=g, dtype=torch.uint8) for r in rs], dim=1)
+        for rs in (r0, r1, r2)
+    ]
+    batched = pack_bodies(bodies, [r0, r1, r2], span=span)
+    separate = [pack_body(b, rs, span=span) for b, rs in zip(bodies, (r0, r1, r2))]
+    assert batched == separate
