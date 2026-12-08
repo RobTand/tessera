@@ -20,6 +20,50 @@ from .storage import storage_identity
 from .scheme import parse_compact_blob_for_scheme
 from .telemetry import emit_route
 
+FUSED_GATHER_SYMBOL = "tessera::fused_window_gather"
+FUSED_GATHER_E2M1_SYMBOL = "tessera::fused_window_gather_e2m1"
+
+
+def cuda_tied_pairs(library: str, *, two_term: bool = False):
+    """The ``(gather, projection)`` launch pairs a CUDA tied vocabulary on ``library`` stamps."""
+    if library == "e2m1":
+        from .nvfp4_route import GEMM_SYMBOL
+        from .telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
+
+        return ((FUSED_GATHER_E2M1_SYMBOL, "native_fused_window_gather_e2m1"),
+                (GEMM_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
+    from .native_window import (FUSED_WINDOW_DENSE_LIBRARY_DECODER, FUSED_WINDOW_DENSE_SYMBOL,
+                                FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER, FUSED_WINDOW_DENSE_T2_SYMBOL)
+
+    projection = ((FUSED_WINDOW_DENSE_T2_SYMBOL, FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER[library]) if two_term
+                  else (FUSED_WINDOW_DENSE_SYMBOL, FUSED_WINDOW_DENSE_LIBRARY_DECODER[library]))
+    return (FUSED_GATHER_SYMBOL, "native_fused_window_gather_" + library), projection
+
+
+def tied_launch_pairs(scheme, platform: str) -> dict:
+    """The ``(symbol, decoder)`` pair each tied_vocab operation stamps on ``platform``, by route kind.
+
+    RDNA reads the register-direct tables and prices no library. CUDA reads the priced
+    ``native_library``, which must be a library of the grid's family.
+    """
+    grid, library, rdna = scheme["grid"], scheme.get("native_library"), platform.startswith("gfx")
+    two_term = scheme["activation_contract"] == FP8_T2
+    if rdna == (library is not None):
+        raise ValueError(f"{VOCAB_OWNER}: tied_vocab is priced for {'CUDA' if library else 'RDNA'}, "
+                         f"but the platform is {platform}")
+    family = {"BF16": "value", "E4M3": "e4m3", "E2M1x2": "e2m1"}[grid]
+    if rdna:
+        pairs = gather_pair(grid), rdna_target.rdna_launch_pair(family, structure="dense", two_term=two_term)
+    else:
+        from ..routed_fused import LIBRARIES
+
+        libraries = ["e2m1"] if family == "e2m1" else sorted(k for k, (_, f, _) in LIBRARIES.items() if f == family)
+        if library not in libraries:
+            raise ValueError(f"{VOCAB_OWNER}: a CUDA {grid} tied_vocab needs native_library in {libraries}, "
+                             f"got {library!r}")
+        pairs = cuda_tied_pairs(library, two_term=two_term)
+    return dict(zip(("tied_vocab_gather", "tied_vocab_projection"), pairs))
+
 
 @torch.library.custom_op("tessera::tied_vocab_unfloored_fp8", mutates_args=())
 def _unfloored_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -51,7 +95,7 @@ def _gather_columns(ids, words, table, init, has_init, wscale, runs, bdesc, rows
         lambda cols: [("table", table, (1, TABLE_ENTRIES), table_dtype), ("wscale", wscale, (1, rows), torch.float32)])
 
 
-@torch.library.custom_op("tessera::fused_window_gather", mutates_args=())
+@torch.library.custom_op(FUSED_GATHER_SYMBOL, mutates_args=())
 def _fused_gather(ids: torch.Tensor, words: torch.Tensor, table: torch.Tensor, init: torch.Tensor,
                   has_init: torch.Tensor, wscale: torch.Tensor, runs: torch.Tensor, bdesc: torch.Tensor,
                   rows: int, tile_words: int, library: str) -> torch.Tensor:
@@ -91,7 +135,7 @@ def _gather_columns_e2m1(ids, words, codes, init, has_init, plane, lut, weight_g
                       ("weight_global", weight_global, (1,), torch.float32)], e2m1=True)
 
 
-@torch.library.custom_op("tessera::fused_window_gather_e2m1", mutates_args=())
+@torch.library.custom_op(FUSED_GATHER_E2M1_SYMBOL, mutates_args=())
 def _fused_gather_e2m1(ids: torch.Tensor, words: torch.Tensor, codes: torch.Tensor, init: torch.Tensor,
                        has_init: torch.Tensor, plane: torch.Tensor, lut: torch.Tensor, weight_global: torch.Tensor,
                        runs: torch.Tensor, desc: torch.Tensor, rows: int, tile_words: int) -> torch.Tensor:
@@ -143,17 +187,12 @@ class FusedVocabulary:
         return self.role.words.device
 
     @property
-    def launch_pair(self):
-        from .native_window import (FUSED_WINDOW_DENSE_LIBRARY_DECODER, FUSED_WINDOW_DENSE_SYMBOL,
-                                    FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER, FUSED_WINDOW_DENSE_T2_SYMBOL)
-
-        if self.two_term:
-            return FUSED_WINDOW_DENSE_T2_SYMBOL, FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER[self.role.library]
-        return FUSED_WINDOW_DENSE_SYMBOL, FUSED_WINDOW_DENSE_LIBRARY_DECODER[self.role.library]
+    def gather_pair(self):
+        return cuda_tied_pairs(self.role.library, two_term=self.two_term)[0]
 
     @property
-    def gather_pair(self):
-        return "tessera::fused_window_gather", "native_fused_window_gather_" + self.role.library
+    def launch_pair(self):
+        return cuda_tied_pairs(self.role.library, two_term=self.two_term)[1]
 
     def named_tensors(self):
         r = self.role
@@ -207,13 +246,12 @@ class E2M1Vocabulary:
         return self.role.words.device
 
     @property
+    def gather_pair(self):
+        return cuda_tied_pairs("e2m1")[0]
+
+    @property
     def launch_pair(self):
-        from .nvfp4_route import GEMM_SYMBOL
-        from .telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
-
-        return GEMM_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
-
-    gather_pair = ("tessera::fused_window_gather_e2m1", "native_fused_window_gather_e2m1")
+        return cuda_tied_pairs("e2m1")[1]
 
     def named_tensors(self):
         yield from (*self.role.named_tensors(), ("weight_global", self.weight_global))
