@@ -151,6 +151,11 @@ def _graphs_requested(config: Any) -> bool:
     return not getattr(getattr(config, "model_config", None), "enforce_eager", False)
 
 
+def _judged(config: Any) -> bool:
+    """A Tessera graph serve of an architecture whose graph equivalence this module owns."""
+    return _is_tessera(config) and is_glm5next(config) and _graphs_requested(config)
+
+
 def eager_ir_priority(config: Any) -> dict[str, list[str]]:
     """The IR-op priority vLLM resolves without codegen, which the eager serve runs.
 
@@ -180,7 +185,7 @@ def pin_eager_operators(config: Any, eager_priority=eager_ir_priority) -> list[s
     only appends to a priority list the serve set). A field the serve set
     stays as the serve set it; the worker refuses it if eager would not run it.
     """
-    if not (_is_tessera(config) and is_glm5next(config) and _graphs_requested(config)):
+    if not _judged(config):
         return []
     pinned = []
     ops = config.compilation_config.custom_ops
@@ -212,7 +217,7 @@ def pin_unpadded_capture_sizes(config: Any) -> list[int]:
     where vLLM still honours an unset field (``_set_cudagraph_sizes`` fills it
     after this hook); sizes a serve set are its own, and the worker judges them.
     """
-    if not (_is_tessera(config) and is_glm5next(config) and _graphs_requested(config)):
+    if not _judged(config):
         return []
     compilation = config.compilation_config
     if compilation.cudagraph_capture_sizes is not None:
@@ -323,8 +328,7 @@ def branch_plan(config: Any) -> tuple[tuple[int, ...] | None, list[str]]:
     already eager's.  ``(bounds, [])``: install.  ``(bounds, reasons)``:
     refuse, naming each reason.
     """
-    if not (_is_tessera(config) and is_glm5next(config) and _graphs_requested(config)
-            and _full_graphs(config)):
+    if not (_judged(config) and _full_graphs(config)):
         return None, []
     max_model_len = int(config.model_config.max_model_len)
     thresholds = index_topk_thresholds(config)
@@ -466,7 +470,7 @@ def install_branch_capture(config: Any, breakable=_breakable_enabled) -> bool:
     Called from ``TesseraConfig.get_quant_method`` during model construction,
     before the runner captures.  Returns True when installed (once per process).
     """
-    if not (_is_tessera(config) and is_glm5next(config) and _graphs_requested(config)):
+    if not _judged(config):
         return False
     bounds, reasons = branch_plan(config)
     # The operators and the padded replay do not depend on the frozen branch: judged on every
