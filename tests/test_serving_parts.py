@@ -1220,7 +1220,7 @@ def test_rdna_triton_fallback_refuses_non_512_tile_rows():
 def test_dense_fused_pricing_constants_match_owners():
     """Pin resident_pricing leaf constants equal to their normative owners (Core Principle 3)."""
     from tessera import resident_pricing, window_geometry, window_layout
-    from tessera.serving import dispatch_spec, native_window
+    from tessera.serving import dispatch_spec
 
     assert resident_pricing.NATIVE_TILE_ROWS == window_geometry.TILE_ROWS
     assert resident_pricing.FUSED_DENSE_MIN_COLS == dispatch_spec.FUSED_WINDOW_MIN_COLUMNS
@@ -1228,6 +1228,14 @@ def test_dense_fused_pricing_constants_match_owners():
     assert resident_pricing.DENSE_BF16_RATE_MAX == window_layout.DENSE_WINDOW_RATE_MAX
     assert resident_pricing.DENSE_BF16_RATE_MAX == window_layout.DENSE_RATE_MAX["value"]
     assert resident_pricing.FUSED_RATE_MAX == window_layout.DENSE_RATE_MAX["e4m3"]
+
+
+def test_dense_fused_lanes_match_native_window():
+    """Pin resident_pricing.DENSE_NATIVE_LANES equal to native_window.DENSE_LANES (torch lane)."""
+    pytest.importorskip("torch")
+    from tessera import resident_pricing
+    from tessera.serving import native_window
+
     assert set(resident_pricing.DENSE_NATIVE_LANES) == set(native_window.DENSE_LANES)
 
 
