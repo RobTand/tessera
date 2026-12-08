@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Score eager RDNA batch logits against a BF16 teacher. Run inside the serving image."""
+"""Score eager RDNA or CUDA batch logits against a BF16 teacher. Run inside the serving image."""
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 from pathlib import Path
@@ -14,15 +15,37 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import served_kl as kl
+from tessera.arithmetic_models import validate_platform_token
 from tessera.image_metadata import CENSUS_IMAGE_ENV, declared_reference
-from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_PLATFORMS, gather_pair
-from tessera.metadata import FP8_T2
-from tessera.serving.rdna_target import rdna_launch_pair
+from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS, is_rdna_regdirect_decoder
+from tessera.serving.backend import probed_platform_token
 from tessera.serving.census import STRUCTURE_BY_RECORD_KIND
+from tessera.serving.dispatch_spec import ROUTE_LAUNCHES, launch_pairs
 from tessera.serving.storage import resident_storage_bytes, storage_allocations, storage_identity
 from tessera.serving.telemetry import observe_routes
+from tessera.serving.tied_vocab import tied_launch_pairs
 
 CHUNK_ROWS = 16
+
+
+def served_platform(token):
+    """Refuse a platform token that no served route runs on."""
+    validate_platform_token(token, "--platform")
+    kl.require(not token.startswith("gfx") or token in RDNA_REGDIRECT_PLATFORMS,
+               f"--platform {token}: RDNA serving needs one of {sorted(RDNA_REGDIRECT_PLATFORMS)}")
+    return token
+
+
+@functools.cache
+def route_pairs(structure, platform):
+    """Every ``(symbol, decoder)`` the dispatch table serves for ``structure`` on ``platform``.
+
+    RDNA serves only its register-direct launches, and CUDA serves none of them.
+    """
+    rdna = platform.startswith("gfx")
+    return frozenset(pair for family in ROUTE_LAUNCHES
+                     for pair in launch_pairs(family, structure=structure, platform=platform, include_experimental=True)
+                     if is_rdna_regdirect_decoder(pair[1]) == rdna)
 
 
 def live_modules(model, manifest):
@@ -62,6 +85,7 @@ def audit_pricing(modules, manifest_total):
 
 
 def audit_routes(events, modules, platform_name, routes):
+    served_platform(platform_name)
     seen = set()
     tied_ops = {}
     for layer, route in events:
@@ -74,10 +98,7 @@ def audit_routes(events, modules, platform_name, routes):
         pair = route["symbol"], route["decoder"]
         if structure == "tied_vocab":
             kind = route["kind"]
-            family = {"BF16": "value", "E4M3": "e4m3", "E2M1x2": "e2m1"}[spec["grid"]]
-            expected = {"tied_vocab_gather": gather_pair(spec["grid"]),
-                        "tied_vocab_projection": rdna_launch_pair(family, structure="dense",
-                                                            two_term=spec["activation_contract"] == FP8_T2)}
+            expected = tied_launch_pairs(spec, platform_name)
             kl.require(kind in expected and pair == expected[kind] and route["contract"] == spec["activation_contract"],
                        f"unexpected tied_vocab route for {name}: {route}")
             kl.require(route.get("owner_id") == id(layer)
@@ -87,7 +108,8 @@ def audit_routes(events, modules, platform_name, routes):
         else:
             kl.require(structure in routes and STRUCTURE_BY_RECORD_KIND.get(route["kind"]) == structure,
                        f"unexpected route for {name}: {route}")
-            kl.require(pair in RDNA_REGDIRECT_PAIRS, f"non-RDNA route for {name}: {pair}")
+            kl.require(pair in route_pairs(structure, platform_name),
+                       f"non-{'RDNA' if platform_name.startswith('gfx') else platform_name} route for {name}: {pair}")
         group = routes[structure]
         for key in ("symbol", "decoder", "platform", "state"):
             group[key + "s"].add(route[key])
@@ -148,9 +170,13 @@ def score(args, llm, model, sampling, runtime, snapshot):
     if "model.safetensors.index.json" in files:
         checkpoint["weight_index_sha256"] = files["model.safetensors.index.json"]
     modules = live_modules(model, manifest)
+    groups = metadata["config.json"].get("quantization_config", {}).get("config_groups", {})
+    schemes = {target: group["scheme"] for group in groups.values() for target in group.get("targets", ())}
     for layer, (name, spec) in modules.items():
         if spec.get("structure") == "tied_vocab":
             kl.require(getattr(model, "lm_head", None) is layer, f"pricing {name}: tied_vocab lm_head has a different owner")
+            # The manifest does not record the priced CUDA library; the scheme vLLM loads does.
+            modules[layer] = name, dict(spec, native_library=schemes.get(name, {}).get("native_library"))
     structures = {spec.get("structure", "dense") for _, spec in modules.values()}
     required = structures if structures == {"tied_vocab"} else {"dense", "routed_moe"} | structures
     routes = {structure: dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
@@ -197,7 +223,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--gate-ids-sha256", help="Additional required digest for the gate corpus")
     parser.add_argument("--mode", choices=["eager"], default="eager")
-    parser.add_argument("--platform", choices=sorted(RDNA_REGDIRECT_PLATFORMS), default="gfx1201")
+    parser.add_argument("--platform", default="gfx1201", help="gfx1151, gfx1201 or a CUDA token such as sm_121")
     parser.add_argument("--tessera-commit", required=True)
     parser.add_argument("--max-windows", type=int)
     parser.add_argument("--max-model-len", type=int, default=1024)
@@ -205,6 +231,7 @@ def main():
     args = parser.parse_args()
     if args.out.exists():
         parser.error("--out must name a new receipt")
+    served_platform(args.platform)
     os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     kl.require(os.environ.setdefault("TESSERA_SERVE_MODE", "resident") == "resident", "resident serving required")
     from tessera.serving import register
@@ -212,11 +239,11 @@ def main():
 
     register()
     declaration = declared_reference(os.environ.get(CENSUS_IMAGE_ENV, ""))
-    props = torch.cuda.get_device_properties(0)
-    runtime = {"device": props.name, "platform": props.gcnArchName.split(":")[0], "tessera_commit": args.tessera_commit,
-               "image": declaration["image"], "image_declaration": declaration["record"],
-               "versions": {"torch": torch.__version__, "vllm": vllm.__version__,
-                            "hip": torch.version.hip, "python": platform.python_version()}}
+    runtime = {"device": torch.cuda.get_device_properties(0).name, "platform": probed_platform_token(0, torch),
+               "tessera_commit": args.tessera_commit, "image": declaration["image"],
+               "image_declaration": declaration["record"],
+               "versions": {"torch": torch.__version__, "vllm": vllm.__version__, "hip": torch.version.hip,
+                            "cuda": torch.version.cuda, "python": platform.python_version()}}
     args.checkpoint = args.checkpoint.resolve(strict=True)
     snapshot = kl.checkpoint_snapshot(args.checkpoint)
     llm = vllm.LLM(model=str(args.checkpoint), dtype="bfloat16", enforce_eager=True, tensor_parallel_size=1,
