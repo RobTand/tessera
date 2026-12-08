@@ -14,6 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
+import errno
 import hashlib
 import inspect
 import json
@@ -392,6 +393,28 @@ def _unit_file(name: str, *, absolute: bool = False) -> str:
     return name
 
 
+def _open_following_no_link(path: Path) -> int:
+    """Open ``path`` one component at a time from ``/`` with ``O_NOFOLLOW``.
+
+    No symlink at any component is followed, even one swapped in while the
+    walk runs; a link refuses by name.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return os.open(path.name, flags | os.O_NONBLOCK, dir_fd=directory)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"cached unit filename escapes bundle: {path}") from error
+        raise
+    finally:
+        os.close(directory)
+
+
 @dataclass(frozen=True)
 class AcceptedUnit:
     blob: bytes
@@ -688,16 +711,20 @@ class CachedUnitBundle:
             return self.children[key].read(key)
         record = self.units[key]
         path = self.roots[self.unit_roots[key]] / record["file"]
-        if path.resolve() != path:
-            raise ValueError(f"cached unit filename escapes bundle: {path}")
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        descriptor = _open_following_no_link(path)
         try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"cached unit file is not a regular file: {path}")
+            if info.st_size != record["blob_bytes"]:
+                raise ValueError("cached unit blob size/sha256 mismatch")
             with open(descriptor, "rb", closefd=False) as wire:
-                return wire.read(), record
+                blob = wire.read(info.st_size + 1)
         finally:
             os.close(descriptor)
+        if len(blob) != record["blob_bytes"]:
+            raise ValueError("cached unit blob size/sha256 mismatch")
+        return blob, record
 
     def _bind_composed(self, manifest, expected_units):
         """Join independently completed child manifests without changing receipts."""

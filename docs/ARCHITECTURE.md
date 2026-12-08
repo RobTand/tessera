@@ -644,7 +644,8 @@ An uncached whole export checks both the wire and stock-twin directories before 
 A cached export reads each source shard from a private copy that it hashes during the copy.
 The next shard, and the shards after it that fit in `--cached-intake-window-bytes`, stage on a pool while the export uses the current shard.
 A `tessera.cached_units.v1` record names its wire as a leaf next to the manifest or as a normalized absolute path.
-The bundle reads the wire through `O_NOFOLLOW`, refuses a file that is not regular, and binds the bytes by SHA-256 and length.
+The bundle opens the wire one path component at a time from `/` with `O_NOFOLLOW`.
+It refuses a file that is not regular or whose size differs from the record before it reads the file, and binds the bytes by SHA-256 and length.
 A historical producer (`--cached-producer-package`) checks the record by its own rules, so a producer older than this rule refuses an absolute path.
 It refuses a manifest for the opposite export role, an existing index, or a shard outside the single-file replacement case.
 The exporter writes each destination's role manifest and skips both role manifests when it copies auxiliary files.

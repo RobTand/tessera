@@ -16,8 +16,8 @@ def record(key, path, blob=b""):
             "identity": {"unit": key}}
 
 
-def bundle(tmp_path, files):
-    units = {key: record(key, path) for key, path in files.items()}
+def bundle(tmp_path, files, blobs=None):
+    units = {key: record(key, path, (blobs or {}).get(key, b"")) for key, path in files.items()}
     directory = tmp_path / "bundle"
     directory.mkdir(exist_ok=True)
     return CachedUnitBundle({"schema": CACHE_SCHEMA, "source": SOURCE, "units": units},
@@ -32,7 +32,7 @@ def test_absolute_paths_read_the_producer_files_in_place(tmp_path):
         path.write_bytes(key.encode() * 3)
         os.chmod(path, 0o444)
     before = {key: path.stat() for key, path in wires.items()}
-    cached = bundle(tmp_path, wires)
+    cached = bundle(tmp_path, wires, {key: key.encode() * 3 for key in wires})
     for key, path in wires.items():
         blob, row = cached.read(key)
         after = path.stat()
@@ -86,3 +86,11 @@ def test_a_direct_record_still_binds_its_bytes(tmp_path):
     expected = {"unit": "a"}
     with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
         verify_cached_unit(b"other", record("a", tmp_path / "a.tessera", b"wire"), expected)
+
+
+def test_a_wire_whose_size_differs_from_its_record_refuses_before_it_is_read(tmp_path):
+    path = tmp_path / "large.tessera"
+    with path.open("wb") as wire:
+        wire.truncate(64 << 20)
+    with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
+        bundle(tmp_path, {"a": path}, {"a": b"wire"}).read("a")
