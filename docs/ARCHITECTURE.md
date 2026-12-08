@@ -641,6 +641,9 @@ An already fused QKVZ or BA parameter keeps its checkpoint name and carries no c
 The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
+A `tessera.cached_units.v1` record names its wire as a leaf next to the manifest or as a normalized absolute path.
+The bundle reads the wire through `O_NOFOLLOW`, refuses a file that is not regular, and binds the bytes by SHA-256 and length.
+A historical producer (`--cached-producer-package`) checks the record by its own rules, so a producer older than this rule refuses an absolute path.
 It refuses a manifest for the opposite export role, an existing index, or a shard outside the single-file replacement case.
 The exporter writes each destination's role manifest and skips both role manifests when it copies auxiliary files.
 An unindexed single-shard export can replace its matching shard by atomic rename.
