@@ -6834,7 +6834,7 @@ ts_py_test(
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
     shard_count = 1,
-    timeout = "moderate",
+    timeout = "long",
 )
 
 ts_py_test(

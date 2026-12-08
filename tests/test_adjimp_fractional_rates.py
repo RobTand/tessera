@@ -474,8 +474,18 @@ def test_encoder_identity_moves_when_fractional_importance_reverts_to_bresenham(
     import tessera.linear_encoding as le
 
     witness = next(c for c in ei.fixtures() if c.label == "e4m3-640/channel+activation-fractional")
+    assert witness.activation and witness.scale_refit == 0
+    seen_scale_refit: list = []
+    orig_encode = le.encode_linear_planes
+
+    def record_scale_refit(*args, **kwargs):
+        seen_scale_refit.append(kwargs.get("scale_refit"))
+        return orig_encode(*args, **kwargs)
+
+    monkeypatch.setattr(le, "encode_linear_planes", record_scale_refit)
     with ei._fixture_build():
         current_contribution = ei._identity_contribution(witness)
+    assert seen_scale_refit == [0], "scale_refit=0 must be forwarded even when activation=True"
     assert current_contribution != b"", "post-#2727 witness must diverge from pre-#2727 baseline"
 
     def blind_bresenham(root, scores, cap=None, *, superblock_columns=256):

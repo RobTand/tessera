@@ -287,11 +287,12 @@ _REFIT_CANCELLATION_BASELINE = (
 # SHA-256 of the served A4 q896 fixture contribution at 22c6bf7e (#1840).
 _SERVED_A4_BASELINE = "676bfae2f8961870e9e982c1c217ccc79b18c5bd7e6fc1cd52669f02be8998b8"
 
-# SHA-256 of the calibrated fractional E4M3 q640 witness under blind Bresenham
-# at 788e17e3e (RobTand/tessera#2727): neutral on pre-#2727 blind Bresenham,
-# contributes and moves encoder_fixture_id() under post-LDL D32*W^2 placement.
+# SHA-256 of the calibrated fractional E4M3 q640 witness (scale_refit=0) under
+# blind Bresenham at 0621d1ce9 (RobTand/tessera#2727): neutral on pre-#2727
+# blind Bresenham, contributes and moves encoder_fixture_id() under post-LDL
+# D32*W^2 placement without paying 4 redundant refit passes per startup build.
 _FRACTIONAL_ACTIVATION_BASELINE = (
-    "9300e1750c9523ca4a935b8056fdcd80e20f04d4d0d9e590ea2a3a5cc3c2951a"
+    "d1b8d03e2dbaa02499fe278f1271a4a8ac0265d21772cbf1356f6597f26fd84c"
 )
 
 _DOMAIN = b"prismaquant.tessera.v1/encoder_fixture_id"
@@ -609,6 +610,7 @@ def fixtures() -> "tuple[Fixture, ...]":
         Fixture(
             "e4m3-640/channel+activation-fractional", "E4M3", 640,
             activation=True,
+            scale_refit=0,
             compatibility_baseline=_FRACTIONAL_ACTIVATION_BASELINE,
         ),
     )
@@ -680,16 +682,24 @@ def _fixture_blob(case: Fixture) -> bytes:
         # Named by naming nothing: a case that spelled ``ldlq_sigma=1.0``
         # would stop tracking ``DEFAULT_LDLQ_SIGMA`` the moment that default
         # moved, and a moved default is a byte change this identity exists to
-        # carry.  ``refit_reach_floor`` is the one setting stated, because it
+        # carry.  ``refit_reach_floor`` is stated when refits run, because it
         # is off by default and is the only arm ``land_at_least`` is reachable
-        # from -- and it is stated only on the CHANNEL plane, which is the one
-        # plane it means anything on (``encode_unit`` refuses it elsewhere).
+        # from -- and only on CHANNEL (``encode_unit`` refuses it elsewhere).
+        # When ``scale_refit == 0``, ``encode_unit`` refuses a non-plain refit
+        # metric or reach floor so neither is silently ignored.
+        source_kwargs: dict = {
+            "refit_reach_floor": (
+                plane is ScalePlaneKind.CHANNEL and case.scale_refit != 0
+            ),
+        }
+        if case.scale_refit == 0:
+            source_kwargs["refit_objective"] = "plain"
         source = ActivationSource(
             {"fixture": _fixture_hessian()},
             {"text_sha256": "fixture", "fit_tokens": 0, "fit_ids_sha256": "fixture"},
-            refit_reach_floor=plane is ScalePlaneKind.CHANNEL,
+            **source_kwargs,
         )
-        kwargs = source.for_unit("fixture.weight", FIXTURE_COLS, scale_plane=plane)
+        kwargs.update(source.for_unit("fixture.weight", FIXTURE_COLS, scale_plane=plane))
     if case.served:
         kwargs.update(_recipe_kwargs(case.recipe))
     exported, _, _ = encode_linear_planes(
