@@ -96,6 +96,7 @@ __all__ = [
     "dense_role_reason",
     "dense_k_split",
     "dense_split_max",
+    "e2m1_tail",
     "fused_routed_e2m1_supported",
     "held_rows",
     "prepare_dense_role",
@@ -120,8 +121,8 @@ WORD_STAGES = 3
 #: A dense projection's rows are a multiple of this: one 16-byte part of the
 #: LUT16 plane's row run (two rows per byte).
 DENSE_ROWS = 32
-#: The routed stack's last tile holds whole items of this many tuples
-#: (``fp4::TAIL_TUPLES``, tessera#2694): one down item of ``BN`` rows, and an
+#: The last tile of a routed stack or dense role holds whole items of this
+#: many tuples (``fp4::TAIL_TUPLES``, tessera#2694): one item of ``BN`` rows, and an
 #: even 64-tuple piece count, so each column of the cut tile starts 16-byte
 #: aligned for the kernel's copies.
 TAIL_TUPLES = BN // 2
@@ -352,6 +353,13 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
         if why is not None:
             return why
     return None
+
+
+def e2m1_tail(rdna: bool) -> int:
+    """The ``tail`` of an E2M1 unit that an NVFP4 intake prepares
+    (``compact_prep``): the RDNA repack reads whole tiles, and the CUDA dense
+    and routed launches read a last tile cut to whole items (tessera#2694)."""
+    return TILE_ROWS if rdna else TAIL_TUPLES
 
 
 def resident_rows(bundle) -> "tuple[int | None, str | None]":

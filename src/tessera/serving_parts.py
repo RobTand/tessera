@@ -27,7 +27,7 @@ if __package__:
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .resident_pricing import (
-        DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, FUSED_DENSE_MIN_COLS,
+        DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, E2M1_TAIL_TUPLES, FUSED_DENSE_MIN_COLS,
         FUSED_DENSE_ROW_QUANTUM, FUSED_RATE_MAX, NATIVE_TILE_ROWS, NATIVE_WINDOW_BITS,
         RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS,
         ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits, dense_fused_role_refusal,
@@ -379,7 +379,10 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                     or any(rate < 1 or rate > FUSED_RATE_MAX for rate in rates)
                     or max(rates) - min(rates) > 1):
                 raise ValueError(f"invalid native E2M1 WINDOW role layout: {reason}")
-            padded_steps = -(-(count // arity) // tile) * tile
+            # A dense role cuts its last tile to whole items (``routed_fused_e2m1.e2m1_tail``);
+            # a tied vocabulary keeps it whole, as its gather reads whole tiles.
+            item = tile if tied_vocab else E2M1_TAIL_TUPLES
+            padded_steps = -(-(count // arity) // item) * item
             words = padded_steps * sum(rates) // 8
             table = 1 << bits
             scale_plane = count * width // (half * 2)

@@ -236,6 +236,8 @@ def test_fused_roles_stack_with_their_own_row_slices(monkeypatch):
     got, want, layer, method, (_packed, _scale, globals_) = _drive(
         monkeypatch, MODE_RESIDENT, roles=roles, seed=3, mutate_loaded_scale=True)
     assert [role.rows for role in layer.tessera_a4_roles] == [256, 128, 128]
+    # tessera#2696: each role's last tile is cut to whole 128-tuple items.
+    assert [role.words.numel() * 512 // role.tile_words for role in layer.tessera_a4_roles] == [128, 128, 128]
     assert [float(role.ratio[0]) for role in layer.tessera_a4_roles] == [g / 4.0 for g in globals_]
     err = (got.float() - want.float()).abs().max().item()
     assert err <= torch.finfo(torch.bfloat16).eps * want.float().abs().max().item()

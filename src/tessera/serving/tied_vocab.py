@@ -308,6 +308,7 @@ def prepare_tied_vocab(blob, scheme, cut, device, scale):
     require_no_post_decode_transforms(release_positions=meta.release_positions,
                                       diagonals=meta.has_diagonals, rotation=meta.rotation)
     if requires_input_global_scale(scheme["activation_contract"]):
+        # Whole tiles on CUDA too: the gather reads whole tiles.
         unit = prepare_window_lut_compact(wire, rows=cut, device=device)
         if not on_rdna:
             from ..routed_fused_e2m1 import _ext, prepare_dense_role

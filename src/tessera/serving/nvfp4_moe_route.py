@@ -102,8 +102,7 @@ class _ExpertIntake:
 
     def take(self, group, index, expert, blob: bytes, device, axes=None):
         from ..compact_prep import prepare_window_lut_compact
-        from ..routed_fused_e2m1 import TAIL_TUPLES
-        from ..window_layout import TILE_ROWS
+        from ..routed_fused_e2m1 import e2m1_tail
         from .rdna_target import is_rdna_device
         from .scheme import parse_compact_tessera_expert_blob
 
@@ -124,10 +123,8 @@ class _ExpertIntake:
         shard = plan.role(name)
         rows = (shard.lo, shard.hi) if plan.axis == "row" else None
         cols = (shard.lo, shard.hi) if plan.axis == "column" else None
-        # The CUDA lane reads a last tile cut to whole items (tessera#2694);
-        # the RDNA repack reads whole tiles (``rdna_target.units_from_grouped_bundle``).
         unit = prepare_window_lut_compact(member, rows=rows, cols=cols, device=device, scratch=self._scratch,
-                                          tail=TILE_ROWS if is_rdna_device(device) else TAIL_TUPLES)
+                                          tail=e2m1_tail(is_rdna_device(device)))
         if axes is None:
             return name, unit
         # Scratch-backed temporary words are copied into their one resident

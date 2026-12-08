@@ -38,10 +38,13 @@ def _ref_weight(blob, cut):
 
 
 def _unit(blob, **cut):
+    """The CUDA intake's unit (``routed_fused_e2m1.e2m1_tail``): its last tile cut to whole items."""
     from tessera.compact_prep import prepare_window_lut_compact
+    from tessera.routed_fused_e2m1 import TAIL_TUPLES
     from tessera.unit_artifact import parse_compact_wire
 
-    return prepare_window_lut_compact(parse_compact_wire(blob, device="cuda", name="w"), device="cuda", **cut)
+    return prepare_window_lut_compact(parse_compact_wire(blob, device="cuda", name="w"), device="cuda",
+                                      **{"tail": TAIL_TUPLES, **cut})
 
 
 def _a_deq(x, gs):
