@@ -200,8 +200,11 @@ The three projection artifact mutation cases are excluded under open issue
 safetensors fixture contaminated later consumers in the first hosted canary;
 the consumer tests remain active. One shape accounting node depends on a host-local
 PrismaQuant checkout, owned by [the portable accounting test issue](https://github.com/RobTand/tessera/issues/1567).
-Six A4 CPU wire nodes depend on unpublished archived artifacts, owned by
-[the portable A4 fixtures issue](https://github.com/RobTand/tessera/issues/1568).
+The six A4 CPU wire proofs previously excluded under
+[the portable A4 fixtures issue](https://github.com/RobTand/tessera/issues/1568)
+are restored and run against committed portable representative A4 span-2
+fixtures in `tests/fixtures/a4_wires/` (while preserving `TESSERA_A4_WIRE_DIR`
+and shared box-artifact overrides).
 The historical Stageprev receiver-name proof required the published PB source
 tree, recorded under [the observer contract issue](https://github.com/RobTand/tessera/issues/1562).
 That operative scenario and its dedicated tests are now archived under
