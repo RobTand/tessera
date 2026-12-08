@@ -11241,6 +11241,9 @@ ts_py_library(
     srcs = [
         "test_graph_receipt.py",
     ],
+    data = [
+        "//src/tessera:serving/runtime_contract.json",
+    ],
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:graph_receipt",

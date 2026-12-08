@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import json
+from pathlib import Path
 
 import pytest
 
@@ -347,3 +349,44 @@ def test_owner_evidence_with_no_class_split_proves_replay():
     assert gr.replayed_everything(graph, 1, "c" * 32) is True
     owners["SpeculatorCudaGraphManager@b"]["replays"] = []
     assert gr.replayed_everything(graph, 1, "c" * 32) is False
+
+
+# ------------------------------------------------------------------ contract citations (tessera#702 B7)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def compiled_citation_refusals(contract, read):
+    """Every compiled graph_equality record of ``contract`` whose receipt is not equal by the rule.
+
+    ``read(path)`` returns the cited receipt's JSON. The contract validator checks the
+    citation's grammar; the wheel ships no docs, so the receipt is checked here, in the tree.
+    """
+    return {(cell["id"], entry["receipt"]): why
+            for cell in contract["lane_eligibility"]["cells"]
+            for entry in cell["evidence"]["kl"]
+            if entry["kind"] == "graph_equality" and "compiled" in entry["execution_modes"]
+            and (why := gr.equality_refusal(read(entry["receipt"])))}
+
+
+def _read_tree(path):
+    return json.loads((ROOT / path).read_text())
+
+
+def test_every_compiled_graph_equality_citation_is_an_equal_v2_receipt():
+    contract = json.loads((ROOT / "src/tessera/serving/runtime_contract.json").read_text())
+    assert compiled_citation_refusals(contract, _read_tree) == {}
+
+
+def test_a_citation_of_an_unequal_or_v1_receipt_is_refused():
+    cell = {"id": "c", "evidence": {"kl": [
+        {"kind": "graph_equality", "execution_modes": ["compiled"], "receipt": "r.json"}]}}
+    contract = {"lane_eligibility": {"cells": [cell]}}
+    assert compiled_citation_refusals(contract, lambda _: _receipt()) == {}
+    unequal = _receipt(_arm(members=47))
+    assert "not equal" in compiled_citation_refusals(contract, lambda _: unequal)[("c", "r.json")]
+    v1 = {**_receipt(), "schema": gr.SCHEMA_V1}
+    assert gr.SCHEMA_V1 in compiled_citation_refusals(contract, lambda _: v1)[("c", "r.json")]
+    # An eager graph_equality record cites the open gap (prose) and is not read here.
+    cell["evidence"]["kl"][0]["execution_modes"] = ["eager"]
+    assert compiled_citation_refusals(contract, lambda _: unequal) == {}

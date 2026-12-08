@@ -179,6 +179,7 @@ __all__ = [
     "VERSIONS_KEYS",
     "validate_activation_quantizers",
     "cell_evidence",
+    "compiled_evidence_refusal",
     "cell_runtime_code",
     "cell_runtime_versions",
     "derive_evidence_grade",
@@ -343,12 +344,24 @@ PLUGIN_ENTRY_POINT = "tessera = tessera.serving:register"
 #: :data:`EVIDENCE_RECEIPT_ROOT`; the validator checks its grammar and a tree
 #: test checks the file (a wheel does not ship docs).
 #:
-#: ``graph_equality`` (contract v67, tessera#1152) is not a KL bound.
-#: This decode-only record cites the open graph gap and attests no equality,
-#: compiled KL, or compiled scope. A CUDA-graph serve replays decode batches,
-#: so the validator refuses the kind outside a decode cell.
-#: It carries no top-K number and never raises the grade.
-#: A decode cell that cites the open gap keeps ``grade`` ``route_only``.
+#: ``graph_equality`` (contract v67, tessera#1152) is not a KL bound. It
+#: carries no top-K number and never raises the grade, and its scope decides
+#: what it claims:
+#:
+#: - eager-scoped, it cites the open graph gap and attests no equality,
+#:   compiled KL or compiled scope; it is decode-only, so a decode cell that
+#:   cites the gap keeps ``grade`` ``route_only``;
+#: - compiled-scoped (tessera#702), exactly ``["compiled"]`` in a cell whose
+#:   ``runtime.graph_mode`` is ``full_replay``, it cites a
+#:   ``tessera.graph_equals_eager.v2`` JSON receipt whose own rule says
+#:   ``equal`` (a tree test re-derives it). It is allowed in a decode cell and
+#:   in a batch cell: under one-step MTP every replayed graph is the M = 1 + k
+#:   batch step, and a compiled ``full_replay`` batch cell covers those replays
+#:   and the prefill outside the graph in one compiled invocation.
+#:
+#: PRI-11: a cell with compiled scope must carry compiled evidence for its own
+#: regime -- a ``kl`` entry whose ``execution_modes`` include ``compiled``
+#: (:func:`compiled_evidence_refusal`).
 EVIDENCE_KL_KINDS = ("topk_intersection_lower_bound", "full_vocab", "graph_equality")
 EVIDENCE_GRADES = ("route_only", "kl_lower_bound", "kl_full_vocab")
 # Arithmetic is attested at measured M configurations and, by D3, at by-rule
@@ -2063,6 +2076,9 @@ def validate_serving_contract(contract: Mapping[str, Any], *,
     images_by_platform: dict[str, set[str]] = {}
     for cell in block["cells"]:
         images_by_platform.setdefault(cell["platform"], set()).add(cell["runtime"]["image"])
+        # After every per-cell rule, so a cell that is wrong for another reason says so first.
+        if why := compiled_evidence_refusal(cell):
+            raise ValueError(f"runtime_contract.lane_eligibility: {why}")
     serve_images: set[str] = set()
     for key, entry in block["platforms"].items():
         where = f"runtime_contract.lane_eligibility.platforms[{key!r}]"
@@ -2771,6 +2787,40 @@ def _evidence_artifact(payload: Any, where: str) -> dict[str, Any] | None:
             "reencode": dict(reencode)}
 
 
+def _compiled_graph_equality_scope(cell: Mapping[str, Any], spot: str, modes: list,
+                                   receipt: str) -> None:
+    """Refuse a compiled ``graph_equality`` record outside the scope it claims (tessera#702)."""
+    if modes != ["compiled"]:
+        raise ValueError(
+            f"{spot}.execution_modes {modes!r}: a compiled graph-equality record is exactly "
+            "['compiled']; it attests a graph serve, never the eager one it equals")
+    graph = (cell.get("runtime") or {}).get("graph_mode", "none")
+    if graph != "full_replay":
+        raise ValueError(
+            f"{spot}: a compiled graph-equality record attests a CUDA-graph replay, but the "
+            f"cell's runtime.graph_mode is {graph!r}, not 'full_replay'")
+    if not receipt.endswith(".json"):
+        raise ValueError(
+            f"{spot}.receipt {receipt!r}: a compiled graph-equality record cites a "
+            "tessera.graph_equals_eager.v2 JSON receipt, not prose")
+
+
+def compiled_evidence_refusal(cell: Mapping[str, Any]) -> str | None:
+    """PRI-11: why a cell with compiled scope lacks compiled evidence for its regime, or None.
+
+    The entries are already in the cell's own regime (:func:`cell_evidence`),
+    so the rule is one ``kl`` entry whose ``execution_modes`` include
+    ``compiled``: a compiled ``graph_equality`` record or a compiled KL.
+    """
+    if "compiled" not in cell["runtime"]["execution_modes"]:
+        return None
+    if any("compiled" in entry["execution_modes"] for entry in cell["evidence"]["kl"]):
+        return None
+    return (f"cell {cell['id']!r} has compiled scope but no compiled evidence for its "
+            f"{cell['regime']!r} regime: cite a compiled graph_equality record or a compiled "
+            "KL in evidence.kl (PRI-11, tessera#702)")
+
+
 def cell_evidence(cell: Mapping[str, Any], where: str = "lane_eligibility cell",
                   regimes: Any = None) -> dict[str, Any]:
     """The parsed ``evidence`` a cell states, or raise (#133).
@@ -2780,7 +2830,8 @@ def cell_evidence(cell: Mapping[str, Any], where: str = "lane_eligibility cell",
     execution_modes, receipt}``: ``kind`` from :data:`EVIDENCE_KL_KINDS`,
     ``top_k`` a positive integer for a top-K bound and ``null`` for a
     full-vocabulary KL or a ``graph_equality`` record (tessera#1152: the record
-    is not a bound, and it is decode-only -- refused outside a decode cell),
+    is not a bound; an eager one is decode-only, and a compiled one obeys
+    :func:`_compiled_graph_equality_scope`),
     ``regime`` the CELL'S OWN regime (a prefill bound
     written into a decode cell is the confusion this field exists to refuse),
     ``execution_modes`` a non-empty distinct subset of the cell's, ``receipt``
@@ -2866,11 +2917,13 @@ def cell_evidence(cell: Mapping[str, Any], where: str = "lane_eligibility cell",
             raise ValueError(
                 f"{spot}.top_k must be null for a full-vocabulary KL, got {top_k!r}")
         regime = entry["regime"]
-        if kind == "graph_equality" and regime != "decode":
+        listed = entry["execution_modes"]
+        compiled_scope = isinstance(listed, list) and "compiled" in listed
+        if kind == "graph_equality" and regime != "decode" and not compiled_scope:
             raise ValueError(
-                f"{spot}.regime {regime!r}: a graph-equality record is a decode-only claim "
-                "(a CUDA-graph serve replays decode batches), so one outside a decode cell "
-                "attests nothing")
+                f"{spot}.regime {regime!r}: an eager graph-equality record is a decode-only "
+                "claim (it cites the open graph gap for decode replays), so one outside a "
+                "decode cell attests nothing")
         if regimes is not None and regime not in regimes:
             raise ValueError(
                 f"{spot}.regime {regime!r} is not a declared regime {sorted(regimes)} "
@@ -2895,6 +2948,8 @@ def cell_evidence(cell: Mapping[str, Any], where: str = "lane_eligibility cell",
                     f"({list(cell_modes)}); a KL under a mode the census never joined attests "
                     "a runtime this cell does not scope")
         receipt = _require_receipt_path(entry["receipt"], spot)
+        if kind == "graph_equality" and compiled_scope:
+            _compiled_graph_equality_scope(cell, spot, modes, receipt)
         stamp = entry.get("q256")
         if stamp is not None:
             # The rung the receipt measured, travelling with the entry: a top-K

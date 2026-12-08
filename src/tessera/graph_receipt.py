@@ -291,15 +291,9 @@ def verify(receipt: dict, serve: dict) -> str | None:
     edited to say ``equal`` without equal arms is refused.
     """
     try:
-        if not isinstance(receipt, dict):
-            return f"schema {type(receipt).__name__!r} is not {SCHEMA}"
-        schema = receipt.get("schema")
-        if isinstance(schema, str) and schema == SCHEMA_V1:
-            return (f"a {SCHEMA_V1} receipt names no fabric, so it cannot attest a card's serve; "
-                    f"produce a {SCHEMA} receipt")
-        if not isinstance(schema, str) or schema != SCHEMA:
-            shown = repr(schema) if isinstance(schema, str) else type(schema).__name__
-            return f"schema {shown} is not {SCHEMA}"
+        why = _schema_refusal(receipt)
+        if why:
+            return why
         if not isinstance(serve, Mapping):
             return f"the serve is a {type(serve).__name__}, not a mapping of {list(SCOPE_FIELDS)}"
         missing = [f for f in SCOPE_FIELDS if f not in serve]
@@ -315,18 +309,53 @@ def verify(receipt: dict, serve: dict) -> str | None:
         return f"malformed receipt ({type(exc).__name__})"
 
 
-def _verify(receipt: dict, serve: dict) -> str | None:
+def equality_refusal(receipt: Any) -> str | None:
+    """Why this is not a v2 receipt whose own rule says ``equal``, or None. Scope-free.
+
+    What a contract cell's compiled ``graph_equality`` record cites
+    (``contract._compiled_graph_equality_scope``): the cell names its own
+    scope, so this checks only that the receipt is well formed and equal by
+    the rule; a card's serve is matched by :func:`verify`.
+    """
+    try:
+        return _schema_refusal(receipt) or _rederive(receipt)[1]
+    except Exception as exc:  # noqa: BLE001 -- the same public-boundary rule as verify
+        return f"malformed receipt ({type(exc).__name__})"
+
+
+def _schema_refusal(receipt: Any) -> str | None:
+    if not isinstance(receipt, dict):
+        return f"schema {type(receipt).__name__!r} is not {SCHEMA}"
+    schema = receipt.get("schema")
+    if isinstance(schema, str) and schema == SCHEMA_V1:
+        return (f"a {SCHEMA_V1} receipt names no fabric, so it cannot attest a card's serve; "
+                f"produce a {SCHEMA} receipt")
+    if not isinstance(schema, str) or schema != SCHEMA:
+        shown = repr(schema) if isinstance(schema, str) else type(schema).__name__
+        return f"schema {shown} is not {SCHEMA}"
+    return None
+
+
+def _rederive(receipt: dict) -> tuple[dict | None, str | None]:
+    """The receipt re-derived by the rule, and why it is not ``equal`` (None when it is)."""
     why = population_refusal(receipt)
     if why:
-        return why
+        return None, why
     rederived = finish({**receipt, "arms": [arm.copy() for arm in receipt["arms"]]})
     for entry in rederived["attests"]:
         why = fabric_refusal(entry["fabric"], entry["tensor_parallel_size"])
         if why:
-            return f"the receipt's arm {entry['arm']}: {why}"
+            return None, f"the receipt's arm {entry['arm']}: {why}"
     if rederived["verdict"] != receipt.get("verdict") or rederived["verdict"] != "equal":
         bad = [a["name"] for a in rederived["arms"] if not a["equal"]]
-        return f"verdict is {rederived['verdict']!r} by the rule (arms not equal: {bad})"
+        return None, f"verdict is {rederived['verdict']!r} by the rule (arms not equal: {bad})"
+    return rederived, None
+
+
+def _verify(receipt: dict, serve: dict) -> str | None:
+    rederived, why = _rederive(receipt)
+    if why:
+        return why
     want = {f: canonical(serve[f]) for f in SCOPE_FIELDS}
     for entry in rederived["attests"]:
         if all(canonical(entry[f]) == want[f] for f in SCOPE_FIELDS):
@@ -339,6 +368,6 @@ def _verify(receipt: dict, serve: dict) -> str | None:
 
 
 __all__ = ["FABRICS", "NO_FABRIC", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "SPARSE_THRESHOLD_KEYS",
-           "arm_equal",
+           "arm_equal", "equality_refusal",
            "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything",
            "sparse_threshold", "valid_dispatch_attempt", "verify"]

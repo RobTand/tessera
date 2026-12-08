@@ -10442,10 +10442,17 @@ derived from the entries and checked, like `executes`: `route_only` when
 nothing attests quality in the cell's regime, else `kl_lower_bound`, else
 `kl_full_vocab`. Contract v67 (tessera#1152) adds a third kind,
 `graph_equality`, for the decode compiled path. It is not a KL bound.
-The record cites the open graph gap and attests no equality, compiled KL, or compiled scope.
-A CUDA-graph serve replays decode batches, so the kind
-is decode-only and refused elsewhere. It carries no top-K number and never
-raises the grade. On the shipped table every decode cell
+An eager-scoped record cites the open graph gap and attests no equality, compiled KL, or compiled scope.
+It is decode-only and refused elsewhere. A compiled-scoped record (tessera#702) is exactly
+`["compiled"]`, sits in a cell whose `runtime.graph_mode` is `full_replay`, and cites a
+`tessera.graph_equals_eager.v2` JSON receipt. A tree test re-derives that receipt's `equal` verdict
+(`graph_receipt.equality_refusal`). A compiled-scoped record is allowed in a decode cell and in a batch cell.
+Under one-step MTP every replayed graph is the M = 1 + k batch step. A compiled `full_replay` batch
+cell therefore covers those replays and the prefill outside the graph in one compiled invocation.
+Neither scope carries a top-K number, and neither raises the grade.
+PRI-11: a cell with compiled scope must carry compiled evidence for its own regime, that is, a
+`kl` entry whose `execution_modes` include `compiled` (`contract.compiled_evidence_refusal`,
+checked after every per-cell rule). On the shipped table every cell is eager, and every decode cell
 is `route_only` and cites the open gap
 (`2026-09-30-glm-nightly-cells-and-graph-equivalence.md`) as one
 `graph_equality` record, and no decode cell claims a compiled KL. Two cells were not `route_only`:

@@ -26,7 +26,16 @@ RUNTIME = {"image": IMAGE, "execution_modes": ["eager", "compiled"],
            "vllm": "0.99.0", "torch": "2.99.0+cu999"}
 
 
-def _scoped_contract():
+#: A grammar-valid compiled KL receipt path for synthetic compiled cells (PRI-11).
+COMPILED_KL = "docs/measurements/synthetic-compiled-kl.json"
+
+
+def _compiled_kl(regime):
+    return {"kind": "full_vocab", "top_k": None, "regime": regime,
+            "execution_modes": ["compiled"], "receipt": COMPILED_KL}
+
+
+def _scoped_contract(modes=("eager",), validate=True):
     contract = runtime_contract.load_serving_contract()
     block = contract["lane_eligibility"]
     family = "TESSERA_E4M3_K1"
@@ -38,7 +47,7 @@ def _scoped_contract():
                     rungs_q256=[1024], route_status="backed_with_serve_flag",
                     qualification="device_qualified", requires_plugin="tessera",
                     requires_serve_flags=["TESSERA_SERVE_MODE=resident|streamed"], predicates=[],
-                    runtime=copy.deepcopy(RUNTIME), evidence={
+                    runtime={**copy.deepcopy(RUNTIME), "execution_modes": list(modes)}, evidence={
                         "grade": "route_only", "artifact": None, "kl": [],
                         "smoke": dict(status="not_recorded", receipt=None, attribution="unattributed",
                                       control=None, record=None)})
@@ -53,7 +62,8 @@ def _scoped_contract():
         entry["serve_image"] = IMAGE if platform == "sm_121" else None
     contract["activation_quantizers"]["platforms"] = {}
     contract["versions"]["default_serve_image"] = IMAGE
-    runtime_contract.validate_serving_contract(contract)
+    if validate:
+        runtime_contract.validate_serving_contract(contract)
     return contract
 
 
@@ -171,6 +181,7 @@ def test_runtime_variants_have_disjoint_scopes_and_unique_ids():
     first["runtime"]["execution_modes"] = ["eager"]
     other_mode = copy.deepcopy(first)
     other_mode["runtime"]["execution_modes"] = ["compiled"]
+    other_mode["evidence"].update(grade="kl_full_vocab", kl=[_compiled_kl(first["regime"])])
     other_mode["id"] += runtime_contract.cell_runtime_id_suffix(other_mode)
     other_image = copy.deepcopy(first)
     other_image["runtime"]["image"] = OTHER_IMAGE
@@ -214,3 +225,13 @@ def test_validator_reads_runtime_scope_instead_of_accepting_prose():
     contract["lane_eligibility"]["cells"][0]["runtime"]["image"] = "example/runtime:latest"
     with pytest.raises(ValueError, match="digest reference"):
         runtime_contract.validate_serving_contract(contract)
+
+
+def test_pri11_the_validator_refuses_compiled_scope_without_compiled_evidence():
+    """tessera#702 B8: a cell with compiled scope carries compiled evidence for its own regime."""
+    contract = _scoped_contract(modes=("eager", "compiled"), validate=False)
+    with pytest.raises(ValueError, match="compiled scope but no compiled evidence"):
+        runtime_contract.validate_serving_contract(contract)
+    for cell in contract["lane_eligibility"]["cells"]:
+        cell["evidence"].update(grade="kl_full_vocab", kl=[_compiled_kl(cell["regime"])])
+    runtime_contract.validate_serving_contract(contract)
