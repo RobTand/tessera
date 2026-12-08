@@ -870,7 +870,8 @@ def dense_role_reason(unit) -> "str | None":
     The rows must be a multiple of 32 (``DENSE_ROWS``, one 16-byte part of
     the scale plane); they need not fill the last 256-row block, so GLM-5.3's
     DSA indexer ``wk`` (128 rows) and ``weights_proj`` (32) and a vocab-parallel
-    ``lm_head`` (77,440 rows per rank at TP2) are in."""
+    ``lm_head`` (77,440 rows per rank at TP2) are in.  The rows, the columns
+    and a tile's words must fit int32, as the native launch indexes them."""
     from .kernel_window_gemv import require_legacy_word_layout
     try:
         require_legacy_word_layout(getattr(unit.rep, "word_layout", "legacy"),
@@ -887,6 +888,9 @@ def dense_role_reason(unit) -> "str | None":
     why = e2m1_shape_reason(unit.rows, unit.cols)
     if why is not None:
         return why
+    if max(int(unit.rows), int(unit.cols), int(unit.rep.tile_words)) > torch.iinfo(torch.int32).max:
+        return (f"{unit.rows} rows, {unit.cols} columns and {unit.rep.tile_words} words per tile: "
+                "the native E2M1 launch indexes each in int32")
     pair, why = run_pair(unit.rep.runs, unit.cols)
     if pair is None:
         return why
