@@ -1261,10 +1261,12 @@ def _class_moe(rungs, two_term):
                                               **scales)
 
 
-def _class_routing(tokens, seed, classes):
-    """Each token routes to both experts of one class, so its output reads one class only."""
+def _class_routing(tokens, seed, classes, forced=None):
+    """Each token routes to both experts of one class (``forced``, else drawn), so its output
+    reads one class only."""
     g = torch.Generator().manual_seed(seed)
-    which = torch.randint(0, len(classes), (tokens,), generator=g)
+    which = (torch.randint(0, len(classes), (tokens,), generator=g) if forced is None
+             else torch.full((tokens,), forced))
     ids = torch.stack([torch.tensor(classes[int(c)])[torch.randperm(2, generator=g)] for c in which])
     rw = (torch.rand(ids.shape, generator=g) + 0.25).float()
     return ids.cuda(), rw.cuda(), which.cuda()
@@ -1279,17 +1281,22 @@ def test_each_class_serves_bitwise_as_its_own_rate_stack(two_term, tokens):
     mixed = _class_moe(CLASS_RUNGS, two_term)
     assert [(c.start, c.end) for c in mixed.classes] == [(0, 2), (2, 4)]
     assert mixed.classes[0].tile_words_gate_up != mixed.classes[1].tile_words_gate_up
-    ids, rw, which = _class_routing(tokens, tokens + 3, ((0, 1), (2, 3)))
+    ones = [_class_moe((q,) * E, two_term) for q in (448, 1024)]
+    assert all(len(one.classes) == 1 and one.dispatch is None for one in ones)
     x = _x(tokens, H, "random", tokens + 4)
     xa = _x(tokens * TOP_K, I, "random", tokens + 5)
-    for c, q in enumerate((448, 1024)):
-        one = _class_moe((q,) * E, two_term)
-        assert len(one.classes) == 1 and one.dispatch is None
-        rows = which == c
-        for what, run in (("forward", lambda m: m(x, ids, rw)), ("gate_up", lambda m: m.gate_up(x, ids, rw)),
-                          ("down", lambda m: m.down_routes(xa, ids, rw))):
-            got, want = run(mixed)[rows], run(one)[rows]
-            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), f"{what} class {c} T={tokens}"
+    # One token is routed into each class in turn; 512 tokens draw their class.
+    for forced in (range(len(ones)) if tokens == 1 else (None,)):
+        ids, rw, which = _class_routing(tokens, tokens + 3, ((0, 1), (2, 3)), forced)
+        for c, one in enumerate(ones):
+            rows = which == c
+            if not bool(rows.any()):
+                continue
+            for what, run in (("forward", lambda m: m(x, ids, rw)), ("gate_up", lambda m: m.gate_up(x, ids, rw)),
+                              ("down", lambda m: m.down_routes(xa, ids, rw))):
+                got, want = run(mixed)[rows], run(one)[rows]
+                assert got.shape[0] and torch.equal(got.view(torch.int16), want.view(torch.int16)), \
+                    f"{what} class {c} T={tokens}"
 
 
 def _split(moe, bounds):
