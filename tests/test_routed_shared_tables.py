@@ -132,10 +132,19 @@ int cudaFuncSetAttribute(void(*)(), int, int bytes) { opted.push_back(bytes); re
 #define C10_CUDA_KERNEL_LAUNCH_CHECK()
 int launch_smem_bytes(int, int, int, bool, bool shared = false) { return 90000 - (shared ? 32768 : 0); }
 int smem_bytes(int, int, bool shared = false) { return 60000 - (shared ? 16384 : 0); }
+// The programmatic dependent launch path (tessera#2734) launches at the same size.
+constexpr int THREADS = 384;
+struct dim3 { dim3(int = 1) {} };
+enum { cudaLaunchAttributeProgrammaticStreamSerialization = 1 };
+struct cudaLaunchAttribute { int id; struct { int programmaticStreamSerializationAllowed; } val; };
+struct cudaLaunchConfig_t { dim3 gridDim, blockDim; int dynamicSmemBytes; cudaStream_t stream;
+                            cudaLaunchAttribute* attrs; int numAttrs; };
+template <class... A> int cudaLaunchKernelEx(const cudaLaunchConfig_t* c, void(*)(), A&&...) {
+    launched.push_back(c->dynamicSmemBytes); return 0; }
 """ + source[ceil_start:source.index("\n}", ceil_start) + 2] + "\n" + launchers + r"""
 int main() {
     for (int shared : {1, 0}) launch_variant<false,0,false,false,4,false,64,false>({8, 0, 0, shared}, 1, 0);
-    for (int shared : {1, 0}) launch_pair<0,false,false,4,false>({8, 0, 0, shared}, 1, 0);
+    for (int shared : {1, 0}) launch_pair<0,false,false,4,false>({8, 0, 0, shared}, 1, 0, false, bool(shared));
     for (int v : opted) std::printf("o%d ", v);
     for (int v : launched) std::printf("l%d ", v);
 }

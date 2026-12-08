@@ -3597,11 +3597,10 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms 
     const int smem = smem_bytes(MODE, p.slot_words, p.gate_up_shared);
     auto submit = [&](auto terms) {
         constexpr bool t2 = decltype(terms)::value;
-        auto kernel = routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>;
         // Opt in at the two-table size, as the LUT launcher does.
         opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>>(smem_bytes(MODE, p.slot_words));
         if (!pdl) {
-            kernel<<<grid, THREADS, smem, stream>>>(p);
+            routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2><<<grid, THREADS, smem, stream>>>(p);
             return;
         }
         // Start while the previous class launch runs (tessera#2734).
@@ -3615,7 +3614,7 @@ void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms 
         config.stream = stream;
         config.attrs = &attribute;
         config.numAttrs = 1;
-        C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, p));
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&config, routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>, p));
     };
     if (two_terms) submit(std::true_type{}); else submit(std::false_type{});
     C10_CUDA_KERNEL_LAUNCH_CHECK();
