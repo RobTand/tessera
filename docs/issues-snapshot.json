@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-08T19:10:58Z",
+ "generated": "2026-12-08T20:24:49Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -22255,6 +22255,14 @@
     "state": "OPEN",
     "title": "perf(tessera): eliminate deepcopy, O(N) rate scans, and redundant menu/inventory walks (#3200)"
    },
+   "6005": {
+    "state": "OPEN",
+    "title": "[P2] Rebalance //tests:test_full_engine_resource_report_rs 4-way shard split (shard 4 takes 148.5s alone vs 1.7-3s)"
+   },
+   "6006": {
+    "state": "OPEN",
+    "title": "Wire compiled full_replay CUDA-graph plumbing across PACT Stage 2/4 and native validation (#5774)"
+   },
    "601": {
     "state": "CLOSED",
     "title": "Host-side Tessera campaign launcher imports quantization dependencies before Docker"
@@ -24894,7 +24902,7 @@
     "title": "[P2] Verify retained trace bytes and allow sharing between serves"
    },
    "1195": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Bind finding and review records to current source and content"
    },
    "1196": {
@@ -31554,7 +31562,7 @@
     "title": "[P1] FP8-T2 (e4m3_per_row_unfloored_t2) exhibits 2.1x non-local prefill full-forward slowdown (+200..+423 ms) with 10-layer lookahead bleed into BF16 on GB10"
    },
    "2694": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] E2M1_K2 pads code_rows to TILE_ROWS=512 (1024-row granularity), wasting 4.0\u201310.7 GB (28\u201334%) VRAM on Qwen4 routed gate+up"
    },
    "2695": {
@@ -31610,7 +31618,7 @@
     "title": "Launch every routed class on the caller stream (#2693)"
    },
    "2706": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Cut the CUDA routed E2M1 stack's last tile to whole items (-50% Qwen4 gate/up words)"
    },
    "2707": {
@@ -31618,7 +31626,7 @@
     "title": "test(cached_producer): cut calibrated_wires fixture CPU time (Fixes #2633)"
    },
    "2708": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Qwen4 compiled full_replay qualification plumbing (A1\u2013A4, B5, B5b, B7, B8)"
    },
    "2709": {
@@ -31630,7 +31638,7 @@
     "title": "Fix the impacted-test selector's dropped edges and the merge suite's unbacked green"
    },
    "2710": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Price the unsplit module launch at its own superblock (Refs #2671)"
    },
    "2711": {
@@ -31662,7 +31670,7 @@
     "title": "fix: decode NVFP4 direct-consumer weights from the loaded wire (#1241)"
    },
    "2718": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Bind intake records to the exact current source (#1195)"
    },
    "2719": {
@@ -31694,8 +31702,8 @@
     "title": "[P2] routed_fused_window.cu: e2m1 build emits 20 nvcc #177-D unused-declaration warnings"
    },
    "2725": {
-    "state": "OPEN",
-    "title": "merge queue: checking #2710 on master (788e17e), stacked on #2702, #2707 and #2714"
+    "state": "CLOSED",
+    "title": "merge queue: merged #2710: Price the unsplit module launch at its own superblock (Refs #2671)"
    },
    "2726": {
     "state": "OPEN",
@@ -31722,12 +31730,56 @@
     "title": "fix(tests): make all glm53_prefill toy fixture ops strictly per-token (#1668)"
    },
    "2731": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2718: Bind intake records to the exact current source (#1195)"
+   },
+   "2732": {
     "state": "OPEN",
-    "title": "merge queue: checking #2718 on master (00ae281), stacked on #2710"
+    "title": "Audit CUDA served routes, including tied_vocab, in tessera_served_kl"
+   },
+   "2733": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2708: Qwen4 compiled full_replay qualification plumbing (A1\u2013A4, B5, B5b, B7, B8)"
+   },
+   "2734": {
+    "state": "OPEN",
+    "title": "[P2] Routed class dispatch costs a launch per class that does not track its work (E2M1, GB10)"
+   },
+   "2735": {
+    "state": "OPEN",
+    "title": "Replace blind Bresenham fractional column placement with post-LDL D_b*W^2 importance placement (#2727)"
+   },
+   "2736": {
+    "state": "OPEN",
+    "title": "Serve more than one expert class on the CUDA routed E2M1 lane"
+   },
+   "2737": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2706: Cut the CUDA routed E2M1 stack's last tile to whole items (-50% Qwen4 gate/up words)"
+   },
+   "2738": {
+    "state": "OPEN",
+    "title": "[P0] Qwen4ExpMTP fails to load beside a Tessera body (mtp.layers.{num_hidden_layers+i} ignore-prefix mismatch) + census support"
+   },
+   "2739": {
+    "state": "OPEN",
+    "title": "[P0] Resolve the Qwen4ExpMTP draft's shifted layers to their checkpoint ignore names"
    },
    "274": {
     "state": "CLOSED",
     "title": "Publish the window-GEMV lane's whole predicate; one home for the readability rule (#264)"
+   },
+   "2740": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2717 + #2719 together on master (0621d1c)"
+   },
+   "2741": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2717 + #2719 together on master (0621d1c)"
+   },
+   "2742": {
+    "state": "OPEN",
+    "title": "merge queue: checking #2717 on master (0621d1c)"
    },
    "275": {
     "state": "CLOSED",
