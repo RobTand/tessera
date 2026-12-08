@@ -464,7 +464,7 @@ def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, coun
     index = device.index if device.index is not None else torch.cuda.current_device()
     if two_term_act:
         launch, extra = lib.routed_fused_forward_fp4_t2, (globals_, counters)
-        q0, q1 = p0.scale.resolve_neg(), p1.scale.resolve_neg()
+        q0, q1 = p0.scale, p1.scale   # resolved once at construction: no kernel inside the class chain
     else:
         launch, extra, q0, q1 = lib.routed_fused_forward_fp4, (), p0.scale, p1.scale
     launch(
@@ -552,8 +552,10 @@ class FusedRoutedE2M1MoE:
                 raise GrammarError(f"the fused E2M1 lane refuses this stack{where}: {reason}")
         _ext()
         # Hold equal code tables once (tessera#2560): the kernel reads a
-        # [1, 16384] table once per CTA and one table for gate and up.
-        gate, up, down = (dataclasses.replace(b, codes_all=c) for b, c in zip(
+        # [1, 16384] table once per CTA and one table for gate and up. Resolve
+        # a lazily negated weight global here, once: a launch inside the class
+        # chain must find no resolve kernel before it (tessera#2734).
+        gate, up, down = (dataclasses.replace(b, codes_all=c, global_all=b.global_all.resolve_neg()) for b, c in zip(
             (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)], e)))
         device = down.device
         if two_term_act:

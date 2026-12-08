@@ -257,6 +257,40 @@ def test_a_library_built_before_the_shared_table_layout_is_refused_at_load(monke
         fe._check_library(SimpleNamespace(SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT), 0)
 
 
+def test_two_term_scales_are_resolved_once_when_the_owner_is_built(monkeypatch):
+    """A lazily negated weight global is materialized once, when the owner is built, so no
+    resolve kernel precedes a launch of the class chain (tessera#2734): every launch reads
+    the owner's own resolved scale."""
+    import dataclasses
+
+    seen = []
+
+    class Recorder:
+        def routed_fused_forward_fp4_t2(self, *args):
+            seen.append(args)
+
+    monkeypatch.setattr(fe, "fused_routed_e2m1_supported", lambda *_args: None)
+    monkeypatch.setattr(fe, "_ext", lambda: Recorder())
+    monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    bundles = _e2m1_bundles()
+    lazy = [dataclasses.replace(b, global_all=(-b.global_all)._neg_view()) for b in (bundles.gate, bundles.up, bundles.down)]
+    assert all(b.global_all.is_neg() for b in lazy)
+    owner = fe.FusedRoutedE2M1MoE.from_bundles(*lazy, two_term_act=True)
+    assert not any(b.global_all.is_neg() for b in (owner.gate, owner.up, owner.down))
+    assert torch.equal(owner.gate.global_all, bundles.gate.global_all)
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), 2, torch.device("cpu"), (fe.BM_T2,))
+    out = torch.empty(0)
+    for mode in (0, 2):
+        owner._launch(mode, out, out, routing, a_row_mode=0, mul_weight=False, limit=float("inf"), out=out,
+                      globals_=out, counters=None)
+    (c,) = owner.classes
+    assert [(call[15] is p.scale, call[16] is p.scale) for call, p in zip(seen, (c.gate, c.down))] == [
+        (True, False), (True, True)]
+    assert seen[0][16] is c.up.scale
+
+
 def _e2m1_bundles(experts=2, rows=512, cols=512, rates=(4,) * 512):
     """A CPU E2M1 stack through the loader's axis (zero weights)."""
     from tessera.compact_prep import WindowLutUnit

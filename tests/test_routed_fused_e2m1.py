@@ -1291,10 +1291,15 @@ def test_codes_aliased_with_another_shape_are_refused():
 CLASS_RUNGS = (448, 448, 1024, 1024)
 
 
-def _class_moe(rungs, two_term):
-    """The stack whose expert ``e`` is ``_blobs(rungs[e])``'s expert ``e``, as storage classes."""
+def _class_moe(rungs, two_term, lazy=False):
+    """The stack whose expert ``e`` is ``_blobs(rungs[e])``'s expert ``e``, as storage classes.
+    ``lazy``: each weight global is a lazily negated view over negative storage."""
+    import dataclasses
+
     blobs = [[_blobs(rungs[e])[p][e] for e in range(E)] for p in range(3)]
     gate, up, down = (_bundle(b, part) for b, part in zip(blobs, ("gate_proj", "up_proj", "down_proj")))
+    if lazy:
+        gate, up, down = (dataclasses.replace(b, global_all=(-b.global_all)._neg_view()) for b in (gate, up, down))
     scales = {} if two_term else {"gs13": 2.0, "gs2": 2.0}
     return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, expert_classes=_descriptors(rungs),
                                               two_term_act=two_term, **scales)
@@ -1386,6 +1391,30 @@ def _split(moe, bounds):
                                         down=part(c.down, s, e)) for s, e in bounds)
     kernel = fe._E2M1ClassKernel(moe.two_term_act, int(moe.gate.rows), int(moe.down.rows))
     return dataclasses.replace(moe, classes=classes, dispatch=_make_dispatch_resources(moe.device, kernel))
+
+
+@gpu
+@pytest.mark.parametrize("tokens", [1, 512])
+def test_lazily_negated_weight_globals_serve_the_bits_of_plain_ones(tokens):
+    """A two-term class stack whose weight globals are lazy negative views over negative
+    storage serves the bits of the same stack with plain globals, eager and under a graph:
+    the views are resolved before the class chain, never inside it (tessera#2734)."""
+    plain, lazy = (_class_moe(CLASS_RUNGS, True, lazy=flag) for flag in (False, True))
+    g = torch.Generator().manual_seed(tokens + 21)
+    ids = torch.randint(0, E, (tokens, TOP_K), generator=g).cuda()
+    rw = torch.rand(tokens, TOP_K, generator=g).float().cuda() + 0.25
+    x = _x(tokens, H, "random", tokens + 22)
+    want = plain(x, ids, rw)
+    assert torch.equal(lazy(x, ids, rw).view(torch.int16), want.view(torch.int16))
+    lazy(x, ids, rw)
+    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.graph(graph, stream=stream):
+        captured = lazy(x, ids, rw)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured.view(torch.int16), want.view(torch.int16))
 
 
 @gpu
