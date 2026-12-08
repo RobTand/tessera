@@ -3477,6 +3477,7 @@ ts_py_library(
         "test_piece_major_preparation.py",
         "test_piece_major_reader_boundaries.py",
         "test_piece_major_real_bytes.py",
+        "test_pinned_embedding.py",
         "test_plan_from_layer_config.py",
         "test_plane_layout.py",
         "test_plane_promotion.py",
@@ -12749,6 +12750,7 @@ ts_py_library(
         "test_piece_major_preparation.py",
         "test_piece_major_reader_boundaries.py",
         "test_piece_major_real_bytes.py",
+        "test_pinned_embedding.py",
         "test_plan_from_layer_config.py",
         "test_plane_layout.py",
         "test_plane_promotion.py",
@@ -18900,6 +18902,47 @@ ts_py_library(
         ":piece_major_preparation_support",
         ":window_lut_reference",
         ":window_pack_reference",
+    ],
+)
+
+ts_py_test(
+    name = "test_pinned_embedding",
+    path = "tests/test_pinned_embedding.py",
+    library = ":test_pinned_embedding_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_pinned_embedding.bytes",
+    path = "tests/test_pinned_embedding.py",
+    library = ":test_pinned_embedding_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_pinned_embedding_lib",
+    srcs = [
+        "test_pinned_embedding.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/config",
+        "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/flags",
+        "//src/tessera:serving/glm53_graphs",
+        "//src/tessera:serving/mla_sparse_sm120",
+        "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/stock_nvfp4_t2",
+        "//src/tessera:serving/telemetry",
     ],
 )
 
