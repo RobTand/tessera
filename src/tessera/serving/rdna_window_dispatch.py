@@ -368,13 +368,20 @@ class PreparedRdnaWindowDenseModule:
             s = stacks[0]
             w = getattr(s, "wire", None)
             if isinstance(w, RDNAFragmentWire):
-                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime.
+                # Isolate private, non-inference, version-tracked index planes for the owner's lifetime,
+                # and check the owned copies here so that the first apply() inside HIP graph capture
+                # reads no index on the host.
                 with torch.inference_mode(False), torch.no_grad():
                     wire = RDNAFragmentWire(
                         w.words, w.seeds, w.kperm.clone(), w.rate_offsets.clone(),
                         w.expert_offsets.clone(), w.rows, w.window_bits,
                     )
-                self.__stacks = (type(s)(wire, s.tables, s.scales),)
+                    owned = type(s)(wire, s.tables, s.scales)
+                    if family == "value":
+                        rdna_regdirect_bf16._weight_shape(owned)
+                    else:
+                        rdna_regdirect._weights(owned.wire, owned.tables)
+                self.__stacks = (owned,)
             else:
                 self.__stacks = tuple(stacks)
         else:
