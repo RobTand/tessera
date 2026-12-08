@@ -344,6 +344,19 @@ def _breakable_enabled() -> bool:
     return bool(cudagraph_utils.is_breakable_cudagraph_enabled())
 
 
+def _resolved_breakable(config: Any, unresolved) -> bool:
+    """Whether this serve runs breakable graphs: vLLM's resolved field, else ``unresolved()``.
+
+    vLLM ``dae9b505a`` turns breakable graphs on by default for Glm5Next and
+    every Qwen4 name and stores the result in
+    ``compilation_config.use_breakable_cudagraph``. Its predicate called with no
+    config reads only ``VLLM_USE_BREAKABLE_CUDAGRAPH``, so the resolved field is
+    read first.
+    """
+    resolved = getattr(config.compilation_config, "use_breakable_cudagraph", None)
+    return bool(resolved) if resolved is not None else bool(unresolved())
+
+
 def branch_plan(config: Any) -> tuple[tuple[int, ...] | None, list[str]]:
     """The capture bounds this serve needs, and why it cannot have them.
 
@@ -499,7 +512,7 @@ def install_branch_capture(config: Any, breakable=_breakable_enabled) -> bool:
     bounds, reasons = branch_plan(config)
     # The operators and the padded replay do not depend on the frozen branch: judged on every
     # graph serve, one class or many.
-    reasons += eager_gaps(config, breakable=breakable())
+    reasons += eager_gaps(config, breakable=_resolved_breakable(config, breakable))
     if bounds is None and not reasons:
         return False
     with _LOCK:

@@ -372,3 +372,18 @@ def test_the_operator_pin_is_registered_for_every_judged_architecture(monkeypatc
     assert calls == [cfg]                       # vLLM's own Qwen4 hook still runs first
     assert cfg.compilation_config.custom_ops == ["all"]
     assert cfg.compilation_config.cudagraph_capture_sizes == [1]
+
+
+@pytest.mark.parametrize("arch", [QWEN4, "Glm5NextForConditionalGeneration"])
+def test_breakable_graphs_vllm_enabled_by_default_are_judged(monkeypatch, arch):
+    """vLLM dae9b505a turns breakable graphs on for these architectures in the resolved config,
+    not in the environment, so the environment-only predicate alone would pass the serve."""
+    monkeypatch.setattr(gg, "_STATE", NS(installed=False, bounds=None, capture_bound=None,
+                                         bound_applied=False, step_max_seq_len=None))
+    cfg = _config(arch=arch, max_model_len=TOPK, mode_name="FULL_AND_PIECEWISE",
+                  custom_ops=["all"], priority=EAGER_PRIORITY)
+    cfg.compilation_config.use_breakable_cudagraph = True
+    with pytest.raises(RuntimeError, match="breakable piecewise CUDA graphs"):
+        gg.install_branch_capture(cfg, breakable=lambda: False)
+    cfg.compilation_config.use_breakable_cudagraph = False
+    assert gg.install_branch_capture(cfg, breakable=lambda: True) is False
