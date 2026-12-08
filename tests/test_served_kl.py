@@ -596,20 +596,20 @@ def rdna_tied_pairs(grid, contract):
     return gather_pair(grid), rdna_launch_pair(family, structure="dense", two_term=contract == FP8_T2)
 
 
-def audit_tied(spec, platform, pairs, *, owner_id=None, storage_id=None, **change):
-    """Audit one gather and one projection event (a ``None`` pair omits it) of a tied owner."""
+def audit_tied(spec, requested, pairs, *, owner_id=None, storage_id=None, **change):
+    """Audit one gather and one projection event (a ``None`` pair omits it) of a tied owner on ``requested``."""
     from tools.tessera_served_kl import audit_routes
 
     layer = torch.nn.Module()
     plane = torch.zeros(4, dtype=torch.int32)
     layer.quant_method = SimpleNamespace(resident_tensors=lambda module: [("plane", plane)])
-    route = dict(platform=platform, state="served", contract=spec["activation_contract"],
+    route = dict(platform=requested, state="served", contract=spec["activation_contract"],
                  owner_id=id(layer) if owner_id is None else owner_id,
                  storage_id=storage_identity([("plane", plane)]) if storage_id is None else storage_id)
     events = [(layer, dict(route, kind=kind, symbol=pair[0], decoder=pair[1], **change))
               for kind, pair in zip(("tied_vocab_gather", "tied_vocab_projection"), pairs) if pair]
     group = dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
-    audit_routes(events, {layer: (TIED_OWNER, spec)}, platform, {"tied_vocab": group})
+    audit_routes(events, {layer: (TIED_OWNER, spec)}, requested, {"tied_vocab": group})
     return group
 
 
