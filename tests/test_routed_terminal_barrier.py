@@ -43,6 +43,16 @@ constexpr int BAR_FULL0 = 1, BAR_EMPTY0 = 3, THREADS = 512;
 struct Waiting {};
 bool full_pending[2] = {}, empty_released[2] = {};
 int32_t desc[16];
+// The routed (non-dense) block 0 waits for the class launched before it
+// (tessera#2734); the fixture replaces that PTX with this recording stub.
+constexpr bool DENSE = false;
+struct { int x = 0; } blockIdx;
+int waited = 0;
+void griddepcontrol_wait() {
+    if (desc[0] != -1 || (!full_pending[0] && !full_pending[1]))
+        throw std::runtime_error("dependency wait before the terminal sentinel was published");
+    ++waited;
+}
 void __threadfence_block() {}
 void bar_sync(int barrier, int count) {
     if (count != THREADS || barrier < BAR_EMPTY0 || barrier > BAR_EMPTY0 + 1)
@@ -92,6 +102,8 @@ int main(int argc, char** argv) {
         }
         if (desc[slot * 8] != -1 || !full_pending[gc & 1])
             throw std::runtime_error("terminal sentinel was not published");
+        if (waited != (which == 1 ? 1 : 0))
+            throw std::runtime_error("terminal dependency wait count is wrong");
         // The next consumer FULL observes the sentinel and terminates.
         full_pending[gc & 1] = false;
         std::cout << "terminal acknowledged; gc=" << gc << '\n';
@@ -115,6 +127,11 @@ def terminal_build(tmp_path_factory):
         key = family, mutation
         if key not in binaries:
             branches = terminal_branches()
+            # The FP4 routed branch waits for the class launched before it (tessera#2734);
+            # the host harness records that PTX instead of assembling it.
+            wait = 'asm volatile("griddepcontrol.wait;" ::: "memory");'
+            assert wait in branches[1] and wait not in branches[0]
+            branches[1] = branches[1].replace(wait, 'griddepcontrol_wait();')
             guard = 'if (gc >= 2) bar_sync(BAR_EMPTY0 + (gc & 1), THREADS);'
             if mutation:
                 assert guard in branches[family]
