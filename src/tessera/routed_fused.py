@@ -1752,7 +1752,9 @@ def dense_k_split(m: int, rows: int, cols: int, sms: int, *, fixup: bool, tile_w
 
 
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
-                            blocks: "int | None" = None, two_term: bool = False, bm1: int = BM) -> int:
+                            blocks: "int | None" = None, two_term: bool = False, bm1: int = BM,
+                            block_rows: int = BN, split_max: "int | None" = None,
+                            tile_rows: int = TILE_ROWS) -> int:
     """How many ways to split K for one launch at ``m`` rows: the bandwidth
     model, the model of a launch whose split the reduce kernel sums.
 
@@ -1771,9 +1773,12 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
 
         t(S) = ceil(items(S) / sms) * sms * (wire / (S * blocks) + c) + 2 * S * m * rows * 4
 
-    with ``wire = rows * tile_words * 4 / 512`` -- the wire bytes, from the
-    words per 512-row tile (``rows * cols / 2`` at rate 4, the default when
+    with ``wire = rows * tile_words * 4 / tile_rows`` -- the wire bytes, from the
+    words per ``tile_rows``-row tile (``rows * cols / 2`` at rate 4, the default when
     ``tile_words`` is not given) -- and ``c =`` :data:`DENSE_ITEM_FIXED_BYTES`.
+    ``block_rows``, ``split_max`` and ``tile_rows`` are the launch's geometry: this
+    library's 128-row blocks, :func:`dense_split_max` and 512-row tiles by default;
+    the E2M1 launch passes its own (:func:`tessera.routed_fused_e2m1.dense_k_split`).
     Once ``m`` is large enough for the partial-traffic term to dominate (or
     wide unsplit superblocks win), it returns ``1``; small-row non-wide roles
     can still split past ``m = 128`` (tessera#2672).  The minimiser over ``1 ..
@@ -1782,10 +1787,10 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
     """
     if m <= 0:
         return 1
-    blocks = -(-rows // BN) if blocks is None else int(blocks)
-    wire = rows * cols // 2 if tile_words is None else rows * int(tile_words) * 4 // 512
+    blocks = -(-rows // block_rows) if blocks is None else int(blocks)
+    wire = rows * cols // 2 if tile_words is None else rows * int(tile_words) * 4 // tile_rows
     best_s, best_t = 1, None
-    for s in range(1, dense_split_max(cols) + 1):
+    for s in range(1, (dense_split_max(cols) if split_max is None else int(split_max)) + 1):
         bm = bm1 if s == 1 else BM
         items = s * blocks * -(-m // (bm // 2 if two_term else bm))
         t = (-(-items // sms) * sms * (wire / (s * blocks) + DENSE_ITEM_FIXED_BYTES)
