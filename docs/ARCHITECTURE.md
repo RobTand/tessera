@@ -4275,7 +4275,8 @@ index for a `tessera` quant config in neither of its two ways. `_qwen4_mtp_looku
 checkpoint name. It does so only while vLLM builds the `Qwen4ExpMTP` draft under
 method `mtp`, only inside `[num_hidden_layers, num_hidden_layers + mtp_num_hidden_layers)`,
 and only to a name the checkpoint ignores. Only a pass-through Qwen4 draft is
-supported: a Tessera wire declared for a draft layer is refused by name. Every
+supported: a Tessera wire declared for an in-range draft layer, under either its runtime
+or its checkpoint spelling, is refused by name before any ignore is read. Every
 other shifted name refuses as before. Smoke 2 (Flux `f7B3vE7T95h`, `f7B9DqRCEgX`)
 served the pass-through draft beside Tessera bodies, with these names added by
 hand to `ignore`. This change has no served receipt of its own.

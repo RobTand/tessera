@@ -477,13 +477,14 @@ class TesseraConfig(QuantizationConfig):
         while the checkpoint ignores ``mtp.layers.{i}`` (tessera#2738,
         ``weights_mapper.qwen4_mtp_source_prefix``). Fail closed: only inside the
         draft's own construction (vLLM's current config is the ``Qwen4ExpMTP``
-        draft under method ``mtp``), only inside its speculative layer range, only
-        for a name the module itself does not already resolve, and only to a name
-        the checkpoint IGNORES. A Tessera wire declared for a draft layer is
-        refused by name: only a pass-through Qwen4 draft is supported. Anything
-        else returns None and the caller refuses as before.
+        draft under method ``mtp``), only inside its speculative layer range, and
+        only to a name the checkpoint IGNORES (a literal ignore of the runtime
+        name is honoured as written). A Tessera wire declared for an in-range
+        draft layer, under either spelling, is refused by name, before any ignore
+        is read: only a pass-through Qwen4 draft is supported. Anything else
+        returns None and the caller refuses as before.
         """
-        if not prefix.startswith("mtp.layers.") or prefix in self.target_scheme or prefix in self.ignore:
+        if not prefix.startswith("mtp.layers."):
             return None
         from vllm.config import get_current_vllm_config_or_none
         from .weights_mapper import qwen4_mtp_source_prefix
@@ -499,11 +500,15 @@ class TesseraConfig(QuantizationConfig):
             count=getattr(text, "mtp_num_hidden_layers", None))
         if source is None:
             return None
-        if source in self.target_scheme:
+        wired = [name for name in dict.fromkeys((prefix, source)) if name in self.target_scheme]
+        if wired:
             raise ValueError(
                 f"tessera Qwen4 MTP draft module {prefix!r}: the checkpoint declares a Tessera wire "
-                f"for {source!r}, and only a pass-through (ignored) Qwen4 draft is supported")
-        return (source, self.target_scheme, self.ignore) if source in self.ignore else None
+                f"for {wired}, and only a pass-through (ignored) Qwen4 draft is supported")
+        for name in (prefix, source):
+            if name in self.ignore:
+                return name, self.target_scheme, self.ignore
+        return None
 
     def _module_lookup(self, prefix: str) -> tuple[str, dict[str, dict], tuple[str, ...]]:
         """Resolve only the stock GLM MTP draft's model-owned block insertion.

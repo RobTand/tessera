@@ -585,12 +585,31 @@ def test_qwen4_mtp_shift_outside_a_draft_build_refuses(monkeypatch):
             _layer(), "mtp.layers.40.self_attn.qkv_proj")
 
 
-def test_qwen4_mtp_draft_with_a_declared_tessera_wire_is_refused_by_name(monkeypatch):
+@pytest.mark.parametrize("targets, ignore, wired", [
+    (("mtp.layers.0.self_attn.qkv_proj",), (), "mtp.layers.0.self_attn.qkv_proj"),
+    # The runtime spelling declared as a wire must not bypass the pass-through rule.
+    (("mtp.layers.40.self_attn.qkv_proj",), (), "mtp.layers.40.self_attn.qkv_proj"),
+    # A literal ignore of the runtime name must not mask a wire on the checkpoint name.
+    (("mtp.layers.0.self_attn.qkv_proj",), ("mtp.layers.40.self_attn.qkv_proj",),
+     "mtp.layers.0.self_attn.qkv_proj"),
+])
+def test_qwen4_mtp_draft_with_a_declared_tessera_wire_is_refused_by_name(monkeypatch, targets,
+                                                                         ignore, wired):
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     _qwen4_mtp_context(monkeypatch)
-    config = _resolved(_config(targets=("mtp.layers.0.self_attn.qkv_proj",)))
-    with pytest.raises(ValueError, match="only a pass-through"):
+    config = _resolved(_config(targets=targets, ignore=ignore))
+    with pytest.raises(ValueError, match=re.escape(
+            f"'mtp.layers.40.self_attn.qkv_proj': the checkpoint declares a Tessera wire "
+            f"for ['{wired}'], and only a pass-through")):
         config.get_quant_method(_layer(), "mtp.layers.40.self_attn.qkv_proj")
+
+
+def test_qwen4_mtp_literal_runtime_ignore_still_serves_stock(monkeypatch):
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    _qwen4_mtp_context(monkeypatch)
+    config = _resolved(_config(ignore=("mtp.layers.40.self_attn.qkv_proj",)))
+    assert type(config.get_quant_method(
+        _layer(), "mtp.layers.40.self_attn.qkv_proj")).__name__ == "UnquantizedLinearMethod"
 
 
 @pytest.mark.parametrize("build", ["real", "named"])
