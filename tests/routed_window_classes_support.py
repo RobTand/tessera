@@ -37,6 +37,3 @@ def projection(rates=(3, 3, 4, 4), *, family="value", cols=128, rows=128):
 def allow_cpu(monkeypatch):
     monkeypatch.setattr(rf, "fused_routed_window_supported", lambda *args: None)
     monkeypatch.setattr(rf, "_ext", lambda library: object())
-    monkeypatch.setattr(rf, "_make_dispatch_resources", lambda device, kernel: rf._DispatchResources(
-        (object(), object()), object(), (object(), object()),
-        torch.empty(0, dtype=torch.float32, device=device), kernel))

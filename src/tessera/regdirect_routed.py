@@ -4,7 +4,7 @@ The kernel (``serving/csrc/regdirect_routed.cu``) decodes each warp's own MMA
 A fragment from the FRAGMENT-ORDER wire (``tessera.fragment_wire``) and never
 stages a decoded weight in shared memory.  This module owns its launch
 geometry and its scratch; the routing front end (the per-expert class build)
-owns the sorted routes, prefixes and streams.
+owns the sorted routes and prefixes.
 
 The resident SM121 FP8 T2 serving route selects this kernel.
 """

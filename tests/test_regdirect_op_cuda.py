@@ -31,7 +31,7 @@ def test_input_weight_requires_one_route_before_dispatch():
     x = torch.ones(2, 4, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
     planes = [torch.empty(2, 2, 4)] * 9
-    resources = rf._DispatchResources((), None, (), torch.empty(0), None)
+    resources = rf._DispatchResources(torch.empty(0), None)
     key = rf._retain_dispatch_resources(resources)
     with pytest.raises(GrammarError, match="apply_router_weight_on_input is only implemented for topk=1"):
         regdirect_op.routed_regdirect_classes(x, ids, torch.ones_like(ids).float(), None, planes, planes,

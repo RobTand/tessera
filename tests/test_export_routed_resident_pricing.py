@@ -115,9 +115,6 @@ def native_cpu_control(monkeypatch):
     # Compose real CPU tables. Do not execute a CPU serving substitute.
     monkeypatch.setattr(routed_fused, "fused_routed_window_supported", lambda *_args: None)
     monkeypatch.setattr(routed_fused, "_ext", lambda _library: SimpleNamespace())
-    monkeypatch.setattr(routed_fused, "_make_dispatch_resources", lambda _device, kernel: routed_fused._DispatchResources(
-        streams=(object(), object()), ready=object(), finished=(object(), object()),
-        empty=torch.empty(0, dtype=torch.float32), kernel=kernel))
 
 
 def _native_runtime_bytes(family, units, experts, metadata, library):
