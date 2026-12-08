@@ -229,3 +229,67 @@ def test_torch_compiled_receipt_still_requires_m_star():
         receipt,
         compilation_config={"mode": 3, "cudagraph_mode": "FULL_DECODE_ONLY"})
     assert "shape-polymorphic" in " ".join(problems)
+
+
+# --- graph_mode full_replay (tessera#702 B5, B5b) ---
+
+def test_graph_mode_defaults_to_none_and_full_replay_needs_a_graph_only_serve(capsys):
+    assert _args("--compiled", "--compilation-config", GRAPH_ONLY).graph_mode == "none"
+    args = _args("--compiled", "--compilation-config", GRAPH_ONLY, "--graph-mode", "full_replay")
+    assert args.graph_mode == "full_replay"
+    for argv, needle in (
+            ((), "needs --compiled"),
+            (("--compiled",), "needs --compiled with compilation_config mode NONE"),
+            (("--compiled", "--compilation-config", CONFIG), "mode NONE"),
+            (("--compiled", "--compilation-config",
+              '{"mode": "NONE", "cudagraph_mode": "FULL_AND_PIECEWISE"}'), "FULL_DECODE_ONLY")):
+        with pytest.raises(SystemExit) as excinfo:
+            _args(*argv, "--graph-mode", "full_replay")
+        assert excinfo.value.code == 2
+        assert needle in capsys.readouterr().err
+
+
+def test_compiled_attestation_names_what_each_observation_attests():
+    attest = _tool().compiled_attestation
+    graph_only = json.loads(GRAPH_ONLY)
+    assert attest(compiled=False, compilation_config=None) is None
+    assert attest(compiled=True, compilation_config=None) == "routes_only_shapes_unattested"
+    assert attest(compiled=True, compilation_config=graph_only) == "capture_time_shapes_unattested"
+    assert (attest(compiled=True, compilation_config=graph_only, graph_mode="full_replay")
+            == "capture_time_launches_replay_by_graph_receipt")
+
+
+def _graph_only_problems(graph_mode):
+    """The problems a graph-only capture's own concrete records raise under ``graph_mode``."""
+    from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
+
+    tool = _tool()
+    route = next(iter(PAYLOAD_FAMILY_BY_ROUTE))
+    pair = ("tessera::fused_window_dense", "native")
+
+    def record(m):
+        return {"kind": "dense", "policy": f"{route}:resident", "state": "served",
+                "contract": "c", "symbol": pair[0], "decoder": pair[1],
+                "shape": f"M{m}:N4096:K4096"}
+
+    checked = tool.validate_census_observations(
+        phases_by_rank={"prefill": [{"model.proj": record(64)}],
+                        "decode": [{"model.proj": record(1)}]},
+        identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121",
+                     "runtime_image": IMAGE}],
+        refusals_by_rank=[{}], declared={"model.proj": route}, declared_rungs={},
+        phase_plan=tool.census_phase_plan(None), mode="resident", platform="sm_121",
+        runtime_image=IMAGE, execution_mode="compiled", compiled=True,
+        compilation_config=json.loads(GRAPH_ONLY), graph_mode=graph_mode, cells=[],
+        contract_for={route: "c"}, expected=lambda *a: {pair}, symbol_for={route: pair[0]},
+        symbol_base=lambda symbol: symbol, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
+        policy_prefixes=(f"{route}:",))
+    return " ".join(checked["problems"])
+
+
+def test_full_replay_lifts_the_capture_time_refusal_only_under_its_own_graph_mode():
+    """Under graph_mode none a capture states capture time only; under full_replay its
+    launches join full_replay cells and the graph receipt attests the replay."""
+    assert "capture time" in _graph_only_problems("none")
+    assert "capture time" not in _graph_only_problems("full_replay")
+

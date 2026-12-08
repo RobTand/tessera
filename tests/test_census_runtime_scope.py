@@ -157,3 +157,75 @@ def test_cli_records_mode_from_the_flag_that_controls_llm(compiled):
         "present": True, "local_id": "sha256:" + "ab" * 32, "repo_digests": [IMAGE]})))
     assert args.runtime_image == IMAGE
     assert args.execution_mode == ("compiled" if compiled else "eager")
+
+
+# ------------------------------------------------------------------ full_replay (tessera#702 B5)
+
+
+def _full_replay(structure, executes=None, shape="M1:N4096:K4096"):
+    records, kwargs = _case(structure=structure, execution_modes=("compiled",))
+    cell = kwargs["cells"][0]
+    cell["runtime"]["graph_mode"] = "full_replay"
+    if executes is not None:
+        cell["executes"] = executes
+    records["decode"]["model.proj"]["shape"] = shape
+    return records, kwargs
+
+
+def _pairs(symbol, *more):
+    return [{"symbol": s, "decoder": "torch_materialize_stock"} for s in (symbol, *more)]
+
+
+@pytest.mark.parametrize("structure", ["dense", "routed_moe"])
+def test_full_replay_capture_records_join_dense_and_multi_launch_cells(structure):
+    """A graph-only capture records one concrete launch per module, so a compiled full_replay
+    cell -- dense, or routed with more than one published launch -- is checked, not skipped."""
+    records, kwargs = _full_replay(structure)
+    symbol = records["decode"]["model.proj"]["symbol"]
+    kwargs["cells"][0]["executes"] = _pairs(symbol, "another.kernel")
+    block, problems = cell_launch_agreement(records, **kwargs, runtime_image=IMAGE,
+                                            execution_mode="compiled", graph_mode="full_replay")
+    assert problems == [] and block["agrees"] is True
+    assert "unsupported_reason" not in block
+    assert block["runtime"]["graph_mode"] == "full_replay"
+    # The same records under graph_mode none join no full_replay cell.
+    block, _ = cell_launch_agreement(records, **kwargs, runtime_image=IMAGE,
+                                     execution_mode="compiled")
+    assert block["agrees"] is None
+
+
+def test_full_replay_holds_each_capture_shape_to_its_regime():
+    records, kwargs = _full_replay("dense", shape="M2:N4096:K4096")
+    block, problems = cell_launch_agreement(records, **kwargs, runtime_image=IMAGE,
+                                            execution_mode="compiled", graph_mode="full_replay")
+    assert block["agrees"] is False
+    assert len(problems) == 1 and "does not exercise the declared regime decode" in problems[0]
+
+
+def test_full_replay_refuses_a_shape_polymorphic_record():
+    records, kwargs = _full_replay("dense", shape="M*:N4096:K4096")
+    block, problems = cell_launch_agreement(records, **kwargs, runtime_image=IMAGE,
+                                            execution_mode="compiled", graph_mode="full_replay")
+    assert block["agrees"] is False and "canonical" in problems[0]
+
+
+def test_full_replay_combined_pair_stays_unsupported():
+    records, kwargs = _full_replay("routed_moe")
+    records["decode"]["model.proj"]["symbol"] += "+another.kernel"
+    block, problems = cell_launch_agreement(records, **kwargs, runtime_image=IMAGE,
+                                            execution_mode="compiled", graph_mode="full_replay")
+    assert problems == [] and block["agrees"] is None
+    assert block["phases"]["decode"]["unsupported_records"] == 1
+
+
+def test_all_structure_agreement_threads_the_graph_mode():
+    records, kwargs = _full_replay("dense")
+    tool_kwargs = {key: kwargs[key] for key in ("cells", "phase_regimes", "platform",
+                                               "families_by_route")}
+    tool_kwargs.update(declared_rungs={"model.proj": 1024},
+                       record_owners={"decode": {"model.proj": "model.proj"}},
+                       runtime_image=IMAGE, execution_mode="compiled", graph_mode="full_replay")
+    block, problems = _tool().all_structure_agreement(records, **tool_kwargs)
+    assert problems == [] and block["agrees"] is True
+    assert block["runtime"]["graph_mode"] == "full_replay"
+    assert block["structures"]["dense"]["runtime"]["graph_mode"] == "full_replay"

@@ -8542,6 +8542,8 @@ A device-vector receipt qualifies the quantizer at its measured scope. Serving c
 
 Cell lookup resolves an omitted activation ID to the family default and an omitted graph mode to `none`.
 A graph request requires `full_replay`. Nondefault operators and full replay add their names to the cell ID.
+A `full_replay` cell's `executes` comes only from a scoped receipt whose `graph_mode` is `full_replay`.
+Such a receipt is a `--graph-mode full_replay` census (section 5.1.2a). No such cell is published yet.
 Contract v73 publishes the stock NVFP4 T2 override in `stock_activation_overrides` (#2189).
 The table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
 Each entry names the checkpoint's `stock_quant_method`, activation operator, stock target, loader and evidence.
@@ -12236,6 +12238,14 @@ not reproduce itself. The threshold is `index_topk` for GLM-5.3 and `indexer_bud
 read by `sparse_threshold` under the config's own key. Nothing in the rule is GLM-shaped.
 Replay coverage reads owner evidence that the tessera#702 observer writes for every V2-runner
 `CudaGraphManager`, whatever the model. A serve with no class split records `max_seq_len: null`.
+
+**The census of a graph serve.** `tools/tessera_route_census.py --graph-mode full_replay`
+requires `--compiled` with compilation mode NONE and `FULL_DECODE_ONLY`.
+It reads the generation phase at capture, before the first request, because a replay writes no record.
+It threads `graph_mode` through `cell_launch_agreement`. Each record is one concrete launch,
+so it joins `full_replay` cells as an eager record joins eager cells, with its shape held to its regime.
+A combined `a+b` pair stays unsupported. The receipt stamps
+`compiled_attestation: capture_time_launches_replay_by_graph_receipt`: the replay is the graph receipt's claim.
 `src/tessera/graph_equality.py` owns the import-safe authoritative case geometry
 and derives the per-case and total choice counts; the runner exposes its `CASES`
 without startup I/O. The producer validates every summary and raw case against

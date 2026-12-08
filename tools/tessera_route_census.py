@@ -35,7 +35,13 @@ only negative signal a closed-world table has and is not a failure. Compiled
 dense agreement is unsupported: its trace combines launches as ``a+b`` for a
 graph serving every M. A compiled routed-MoE record may agree only when its
 cell and observation name a single launch. Unsupported observations are counted
-as unattested and retain their exact records.
+as unattested and retain their exact records. A CUDA-graph-only serve
+(compilation mode NONE, ``FULL_DECODE_ONLY``) censused with ``--graph-mode
+full_replay`` (tessera#702) is the exception: no trace ran, so every record is
+one concrete launch. Its generation phase is read at capture, before the first
+request, because a replay writes no record. Those launches join
+``full_replay`` cells as eager records join eager cells. The graph receipt
+(``tessera.graph_receipt``) attests the replay.
 
 AND ONE QUESTION THE PER-MODULE CHECK CANNOT ASK.  Everything above is a check
 on AGREEMENT, and agreement is what a void experiment produces: every regime
@@ -1137,7 +1143,7 @@ def _capability_or_none(torch):
 def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
                             declared_rungs, record_owners, families_by_route,
                             runtime_image=None, execution_mode=None, kernel_build=None,
-                            world_size: int = 1):
+                            world_size: int = 1, graph_mode="none"):
     """Check each observed structure against its own cells, using declared owners.
 
     This aggregates existing per-structure checks; it publishes no new cells.
@@ -1156,6 +1162,8 @@ def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
     runtime = {"image": runtime_image, "execution_mode": execution_mode}
     if kernel_build is not None:
         runtime["kernel_build"] = kernel_build
+    if graph_mode != "none":
+        runtime["graph_mode"] = graph_mode
     if world_size != 1:
         runtime["world_size"] = world_size
     blocks, problems = {}, []
@@ -1172,7 +1180,7 @@ def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
                 platform=platform, structure=structure, rungs_by_module=rungs,
                 families_by_route=families_by_route,
                 runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
-                world_size=world_size,
+                world_size=world_size, graph_mode=graph_mode,
                 symbol_alias=census_symbol_base if structure == "routed_moe" else None)
             phases.update(block["phases"])
             verdicts.append(block["agrees"])
@@ -1312,6 +1320,41 @@ def torch_trace_active(*, compiled, compilation_config):
     only. Replay runs no Python.
     """
     return bool(compiled) and not torch_compile_disabled_by_config(compilation_config)
+
+
+#: The cell graph modes a census can attest (``contract.cell_runtime_scope``).
+GRAPH_MODES = ("none", "full_replay")
+#: The one CUDA-graph mode a full_replay census was inspected under (tessera#702): FULL decode
+#: graphs, prefill outside the graph (and, under compilation mode NONE, eager).
+FULL_REPLAY_CUDAGRAPH_MODE = "FULL_DECODE_ONLY"
+
+
+def graph_mode_refusal(graph_mode, *, compiled, compilation_config):
+    """Why this run cannot attest ``graph_mode``, or None.
+
+    ``full_replay`` reads each module's launch at capture, which is a concrete
+    shape only when no Torch trace ran, and it holds the generation phase to
+    the FULL decode graph only under :data:`FULL_REPLAY_CUDAGRAPH_MODE`.
+    """
+    if graph_mode == "none":
+        return None
+    if not compiled or torch_trace_active(compiled=compiled, compilation_config=compilation_config):
+        return "needs --compiled with compilation_config mode NONE (CUDA graphs, no Torch trace)"
+    mode = compilation_config.get("cudagraph_mode")
+    if not isinstance(mode, str) or mode.upper() != FULL_REPLAY_CUDAGRAPH_MODE:
+        return f"needs cudagraph_mode {FULL_REPLAY_CUDAGRAPH_MODE}, got {mode!r}"
+    return None
+
+
+def compiled_attestation(*, compiled, compilation_config, graph_mode="none"):
+    """What a non-eager census attests about the shapes it recorded; None for eager."""
+    if not compiled:
+        return None
+    if torch_trace_active(compiled=compiled, compilation_config=compilation_config):
+        return "routes_only_shapes_unattested"
+    if graph_mode == "full_replay":
+        return "capture_time_launches_replay_by_graph_receipt"
+    return "capture_time_shapes_unattested"
 
 
 def engine_backend_kwargs(args):
@@ -1494,7 +1537,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                                  allow_fallback_decoder=False, expect_modules=None,
                                  required_lanes=(), lane_decoders=None, manifest_lanes=(),
                                  require_decoder=(), draft=None, kernel_build=None, module_schemes=None,
-                                 declared_contracts=None):
+                                 declared_contracts=None, graph_mode="none"):
     """Every check a census makes on what its forwards recorded, without an engine or device.
 
     ``main`` gathers the observations -- per-rank route records per phase,
@@ -1507,6 +1550,9 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     ``compilation_config`` separates the Torch trace from CUDA-graph-only
     capture: only a real trace takes the shape-polymorphic arm, while a
     graph-only run keeps concrete shapes and states capture time only.
+    ``graph_mode`` ``full_replay`` (tessera#702) joins those capture-time
+    launches to ``full_replay`` cells; the caller reads the generation phase at
+    capture (``main``), because a replay writes no record.
     """
     from tessera.metadata import module_activation_contract
     from tessera.serving.dispatch_spec import STRUCTURE_DENSE, launch_pairs
@@ -1653,7 +1699,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 for rank, by_phase in enumerate(record_owner_by_rank)
                 for n, owner in by_phase[phase].items()}
         for phase in phases_by_rank}
-    if compiled and not trace:
+    if compiled and not trace and graph_mode == "none":
         problems.append(
             "cuda-graph-only capture states capture time only: replay runs no Python, "
             "so concrete shapes grant no logical row credit")
@@ -1698,7 +1744,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         declared_rungs=declared_rungs, record_owners=record_owner_world,
         families_by_route=families_by_route,
         runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
-        world_size=agreement_world)
+        world_size=agreement_world, graph_mode=graph_mode)
     if invalid_structure or invalid_topology:
         agreement["agrees"] = False
     problems.extend(agreement_problems)
@@ -1840,6 +1886,13 @@ def parse_args(argv=None, env=None):
                          "It keeps CUDA graphs but disables the Torch trace. "
                          "Its records keep capture shapes. Replay runs no Python. "
                          "The census states capture time only.")
+    ap.add_argument("--graph-mode", choices=GRAPH_MODES, default="none",
+                    help="the cell graph_mode this census attests. none (default): the "
+                         "records join eager or traced cells. full_replay: a CUDA-graph-only "
+                         "serve (--compiled, compilation mode NONE, cudagraph_mode "
+                         f"{FULL_REPLAY_CUDAGRAPH_MODE}); the generation phase is read at "
+                         "capture, before the first request, and joins full_replay cells. "
+                         "Replay is attested by the graph receipt, not here.")
     ap.add_argument("--allow-fallback-decoder", action="store_true",
                     help="accept a module decoded by the pure-torch fallback instead of the "
                          "native span-2 kernel; without it a fallback serve REFUSES, because a "
@@ -1965,6 +2018,10 @@ def parse_args(argv=None, env=None):
         ap.error(f"--runtime-image {args.runtime_image}: {exc}")
     if args.compilation_config is not None and not args.compiled:
         ap.error("--compilation-config requires --compiled (an eager engine has no compilation)")
+    why = graph_mode_refusal(args.graph_mode, compiled=args.compiled,
+                             compilation_config=args.compilation_config)
+    if why:
+        ap.error(f"--graph-mode {args.graph_mode}: {why}")
     # No refusal for mode NONE here: a CUDA-graph-only run loads and measures,
     # and the census below states capture time only (issue #1062). The refusal
     # lives where the bytes are decided, as a problem, never as a parse error.
@@ -2275,6 +2332,11 @@ def _run_census(args, checkpoint):
     # world size 8.  The list is kept whole from here down; the head's element
     # is still what the single-rank receipt publishes, byte for byte.
     phases_by_rank = {}
+    # A FULL replay runs no Python, so a replayed step writes no record: under full_replay the
+    # generation phase is the launches the graphs CAPTURED, read before the first request
+    # overwrites them. Its shapes are then held to the generation step's M like any other.
+    captured_by_rank = (llm.collective_rpc(on_every_rank_model(census))
+                        if args.graph_mode == "full_replay" else None)
     # One forward over M = len(ids) rows, sample one token, stop.
     outs = llm.generate([prompt], SamplingParams(max_tokens=1, temperature=0.0))
     phases_by_rank[batch_phase] = llm.collective_rpc(on_every_rank_model(census))
@@ -2292,7 +2354,8 @@ def _run_census(args, checkpoint):
         if args.draft_routes:
             draft_observer_arms["decode_arm"] = llm.collective_rpc(
                 disarm_draft_forward_observer)
-    phases_by_rank[decode_phase] = llm.collective_rpc(on_every_rank_model(census))
+    phases_by_rank[decode_phase] = (captured_by_rank if captured_by_rank is not None
+                                    else llm.collective_rpc(on_every_rank_model(census)))
     generated = outs[0].outputs[0].text
     if args.draft_routes and args.draft_batch_prompts:
         llm.collective_rpc(arm_draft_forward_observer,
@@ -2344,6 +2407,7 @@ def _run_census(args, checkpoint):
         runtime_image=args.runtime_image, execution_mode=args.execution_mode,
         kernel_build=args.kernel_build,
         compiled=args.compiled, compilation_config=args.compilation_config,
+        graph_mode=args.graph_mode,
         cells=load_serving_contract()["lane_eligibility"]["cells"],
         contract_for=contract_for, expected=_expected, symbol_for=symbol_for,
         symbol_base=moe_route.census_symbol_base,
@@ -2379,11 +2443,9 @@ def _run_census(args, checkpoint):
         # observation (mode NONE) attests capture time only: replay runs no
         # Python, so its shapes state no logical rows.
         "compilation_config": args.compilation_config,
-        "compiled_attestation": (
-            "routes_only_shapes_unattested"
-            if torch_trace_active(compiled=args.compiled,
-                                  compilation_config=args.compilation_config)
-            else ("capture_time_shapes_unattested" if args.compiled else None)),
+        "compiled_attestation": compiled_attestation(
+            compiled=args.compiled, compilation_config=args.compilation_config,
+            graph_mode=args.graph_mode),
         # WHAT THE ENGINE WAS ALLOWED TO SPEND, and whether the KV cache was
         # bounded separately from the fraction that leaves room for it.  A
         # receipt whose budget is inferred from whoever typed the command is
@@ -2448,6 +2510,9 @@ def _run_census(args, checkpoint):
     }
     if args.kernel_build is not None:
         receipt["runtime"]["kernel_build"] = args.kernel_build
+    if args.graph_mode != "none":
+        receipt["runtime"]["graph_mode"] = args.graph_mode
+        receipt["phase_sources"] = {phase_plan["generation_phase"]: "graph_capture"}
     if draft_receipt is not None:
         receipt["draft"] = draft_receipt
     if args.draft_routes:
