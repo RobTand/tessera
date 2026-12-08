@@ -221,14 +221,19 @@ def _run_selected_exporter(tmp_path, site, repo):
     The driver declares the fixture ancestry and miniature output partitions.
     All identity checks, origin checks and receipt sealing use production code.
     """
-    src = _write(tmp_path, {n: w[:HIDDEN, :HIDDEN] for n, w in _checkpoint(1).items()}, _config(1, inter=HIDDEN))
+    src = _write(tmp_path, {
+        n: (w[:32, :32] if ".mlp." in n and not n.startswith(STACK) and not n.endswith(".gate.weight")
+            else w[:HIDDEN, :HIDDEN])
+        for n, w in _checkpoint(1).items()
+    }, _config(1, inter=HIDDEN))
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps({STACK: {"grid": "E4M3", "q256": 768}}))
     out = tmp_path / "out"
     base = _fixture_ancestor(repo)
     driver = tmp_path / "driver.py"
-    sizes = _fixture_output_sizes(mlp_inter=HIDDEN, shared_inter=HIDDEN)
+    sizes = _fixture_output_sizes(hidden=32, mlp_inter=32, shared_inter=32)
     driver.write_text(
+        "from functools import partial\n"
         "from tessera import export_serving as export\n"
         "real = export.authenticate_producer_python\n"
         "export.authenticate_producer_python = "
@@ -240,6 +245,7 @@ def _run_selected_exporter(tmp_path, site, repo):
         "small = copy.deepcopy(live_entry(['Glm5NextForConditionalGeneration']))\n"
         f"small['output_sizes'].update({sizes!r})\n"
         "export.construction_entry = lambda architectures, contract=None: small\n"
+        "export.encode_linear_planes = partial(export.encode_linear_planes, scale_refit=0)\n"
         "export.main()\n")
     done = subprocess.run(
         [sys.executable, str(driver), *_selected_export_argv(src, out, plan_path, q256=256)],
@@ -696,10 +702,13 @@ def test_fresh_dense_slice_matches_independent_encode(dense_slice_baseline, wind
     assert wire == (root / f"unit-{window[0]}.wire").read_bytes()
 
 
-def test_cached_dense_slice_requires_slice_coverage(dense_slice_baseline, tmp_path):
+def test_cached_dense_slice_requires_slice_coverage(dense_slice_baseline, tmp_path, monkeypatch):
     from tessera import cached_unit
 
     root, run, _ = dense_slice_baseline
+    real = export.encode_linear_planes
+    monkeypatch.setattr(export, "encode_linear_planes",
+                        lambda *a, **kw: real(*a, **{**kw, "scale_refit": 0, "refit_metric": None}))
     wire, identity = _produce_dense_slice(root, None)
     filename = "whole.wire"
     (tmp_path / filename).write_bytes(wire)
@@ -783,6 +792,7 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
     from tessera.serving.dense_ownership import Member
 
     out, module, tensors = mixed_dense_checkpoint(tmp_path, monkeypatch)
+    monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     export.main()
     key = module + ".wire_bytes"
     fresh = safetensors_torch.load_file(out / "model.safetensors")[key]
@@ -814,7 +824,7 @@ def test_cached_mixed_dense_partitions(tmp_path, monkeypatch):
 @pytest.mark.parametrize("destination", ["part", "stock-twin", "existing-wire", "existing-twin", "index-wire", "index-twin"])
 def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, destination):
     partition = destination == "part"
-    _declare_fixture_geometry(monkeypatch)
+    _declare_fixture_geometry(monkeypatch, mlp_inter=32)
     tensors = _checkpoint(experts=0)
     src = tmp_path / "source"
     src.mkdir()
@@ -824,13 +834,13 @@ def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, dest
     for i, role in enumerate(("gate_proj", "up_proj"), 1):
         name = f"{root}.{role}.weight"
         shard = f"model-0000{i}-of-00002.safetensors"
-        safetensors_torch.save_file({name: tensors[name]}, str(src / shard))
+        safetensors_torch.save_file({name: tensors[name][:32, :32].contiguous()}, str(src / shard))
         weight_map[name] = shard
     (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     out, twin = tmp_path / "wire", tmp_path / "twin"
     extra = PART_ARGV if partition else ("--stock-twin", str(twin))
-    monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--grid", "E4M3", "--q256", "1024",
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--grid", "E4M3", "--q256", "256",
                                       "--device", "cpu", "--passthrough-unrouted", *extra])
     source_shards = tuple(weight_map.values())
     if destination.startswith(("existing", "index")):
@@ -869,11 +879,11 @@ def test_split_fused_roles_write_only_indexed_shards(tmp_path, monkeypatch, dest
 @pytest.mark.parametrize("contender", ["wire", "stock-twin"])
 def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender):
     tensor = "model.language_model.layers.0.mlp.down_proj.weight"
-    src = _write(tmp_path, {tensor: _checkpoint(experts=0)[tensor]})
-    _declare_fixture_geometry(monkeypatch)
+    src = _write(tmp_path, {tensor: _checkpoint(experts=0)[tensor][:32, :32]})
+    _declare_fixture_geometry(monkeypatch, hidden=32)
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     wire, twin, other = (tmp_path / name for name in ("wire", "twin", "other"))
-    options = ["--grid", "E4M3", "--q256", "1024", "--device", "cpu", "--passthrough-unrouted"]
+    options = ["--grid", "E4M3", "--q256", "256", "--device", "cpu", "--passthrough-unrouted"]
     owner = ["export", str(src), str(wire), "--stock-twin", str(twin), *options]
     second = (["export", str(src), str(wire)] if contender == "wire"
               else ["export", str(src), str(other), "--stock-twin", str(twin)])
@@ -925,8 +935,8 @@ def test_whole_export_claims_both_destinations(tmp_path, monkeypatch, contender)
 @pytest.mark.parametrize("role", ["wire", "stock-twin"])
 def test_export_does_not_inherit_source_role_manifest(tmp_path, monkeypatch, role):
     tensor = "model.language_model.layers.0.mlp.down_proj.weight"
-    src = _write(tmp_path, {tensor: _checkpoint(experts=0)[tensor]})
-    _declare_fixture_geometry(monkeypatch)
+    src = _write(tmp_path, {tensor: _checkpoint(experts=0)[tensor][:32, :32]})
+    _declare_fixture_geometry(monkeypatch, hidden=32)
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
     wire, twin = tmp_path / "wire", tmp_path / "twin"
     destination, own, opposite = (
@@ -934,7 +944,7 @@ def test_export_does_not_inherit_source_role_manifest(tmp_path, monkeypatch, rol
         (twin, export.STOCK_TWIN_MANIFEST_NAME, export.WIRE_MANIFEST_NAME))
     (src / opposite).write_text('{"prior_export": true}')
     monkeypatch.setattr(sys, "argv", ["export", str(src), str(wire), "--stock-twin", str(twin),
-                                      "--grid", "E4M3", "--q256", "1024", "--device", "cpu",
+                                      "--grid", "E4M3", "--q256", "256", "--device", "cpu",
                                       "--passthrough-unrouted"])
     export.main()
     assert (destination / own).is_file()
