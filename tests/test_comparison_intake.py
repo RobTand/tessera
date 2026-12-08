@@ -5,6 +5,10 @@ approved-artifact binding, stale/unbound export refusals before any output,
 serialized-identity consistency, gate consumption of the frozen artifact
 instead of a hardcoded export, runtime same-path substitution refusals, shell
 TS_PIN identifier safety, and the retained historical pathname-only mode.
+
+Source records (#1195): each finding, correction, review and receipt held at
+intake binds the exact repository, full commit, title, body and receipt bytes,
+and the export-exception and historical paths do not bypass that rule.
 """
 from pathlib import Path
 import argparse
@@ -61,7 +65,8 @@ def fixture(tmp_path):
     args = argparse.Namespace(source=str(source), commit=commit, manifest=str(manifest),
                               output=str(tmp_path / 'intake'),
                               reference_arm=str(tmp_path / 'BASE.env'), candidate_arm=str(tmp_path / 'CANDIDATE.env'),
-                              artifact_exception_reason='Explicit reviewed test export/common-source difference')
+                              artifact_exception_reason='Explicit reviewed test export/common-source difference',
+                              repository='RobTand/tessera', records=None, current=None)
     return source, args
 
 
@@ -236,3 +241,160 @@ def test_fieldless_historical_manifest_is_explicit_path_only_not_bad_binding_fal
     manifest.write_text(json.dumps({'identities': {'tessera_artifact': str(source.parent / 'actual-export'),
                                                   'tessera_artifact_binding': {}}}))
     with pytest.raises(ValueError): OWNER.comparison_artifact(manifest, paths, args.commit[:8])
+
+
+KINDS = ('finding', 'correction', 'review', 'receipt')
+TEXT = {'title': 'Held title', 'body': 'Held body'}
+
+
+def amend(source):
+    """Replace the source commit and keep its tree: a rebase with unchanged content."""
+    subprocess.run(['git', '-C', str(source), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test',
+                    'commit', '-q', '--amend', '-m', 'Rebased common source'], check=True)
+    return subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+
+
+def hold(args, kind, commit, current=TEXT, **text):
+    """Bind one record with the owner's grammar and point intake at it and at the current content."""
+    receipt = Path(args.manifest).parent / 'receipt.json'
+    if not receipt.exists(): receipt.write_bytes(b'{"verdict":"pass"}')
+    record = INTAKE.bind_record(kind, kind + '-1', 'RobTand/tessera', commit, text.get('title', TEXT['title']),
+                                text.get('body', TEXT['body']), receipt if kind == 'receipt' else None)
+    return write_records(args, [record], {kind + '-1': {**current, **({'receipt': str(receipt)} if kind == 'receipt' else {})}})
+
+
+def write_records(args, records, current):
+    root = Path(args.manifest).parent
+    (root / 'records.json').write_text(json.dumps(records)); (root / 'current.json').write_text(json.dumps(current))
+    args.records, args.current = str(root / 'records.json'), str(root / 'current.json')
+    return records
+
+
+def refused(args, field, held, current):
+    with pytest.raises(ValueError, match=rf' {field} is not bound to the current source: '
+                                          rf'held {re.escape(held)}, current {re.escape(current)}$'):
+        INTAKE.intake(args)
+    assert not Path(args.output).exists()
+
+
+def test_record_kinds_are_the_four_held_at_intake():
+    assert INTAKE.RECORD_KINDS == KINDS
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_current_source_record_gives_the_export_result(fixture, kind):
+    source, args = fixture
+    unbound = INTAKE.intake(args)
+    files = {p.name: p.read_bytes() for p in Path(args.output).iterdir()}
+    for p in Path(args.output).iterdir(): p.unlink()
+    Path(args.output).rmdir()
+    hold(args, kind, args.commit)
+    assert INTAKE.intake(args) == unbound
+    assert {p.name: p.read_bytes() for p in Path(args.output).iterdir()} == files
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_rebase_refuses_record_held_at_replaced_commit(fixture, kind):
+    source, args = fixture
+    old = args.commit
+    hold(args, kind, old)
+    args.commit = amend(source)
+    refused(args, 'commit', 'RobTand/tessera@' + old, 'RobTand/tessera@' + args.commit)
+
+
+@pytest.mark.parametrize('kind', KINDS)
+def test_restamped_commit_is_not_requalification(fixture, kind):
+    source, args = fixture
+    old = args.commit
+    records = hold(args, kind, old)
+    args.commit = amend(source)
+    records[0]['source']['commit'] = args.commit
+    write_records(args, records, json.loads(Path(args.current).read_text()))
+    refused(args, 'seal', 'RobTand/tessera@' + args.commit, 'RobTand/tessera@' + args.commit)
+
+
+def test_other_repository_refuses(fixture):
+    source, args = fixture
+    record = INTAKE.bind_record('review', 'review-1', 'Other/fork', args.commit, TEXT['title'], TEXT['body'])
+    write_records(args, [record], {'review-1': TEXT})
+    refused(args, 'repository', 'Other/fork@' + args.commit, 'RobTand/tessera@' + args.commit)
+
+
+@pytest.mark.parametrize('field', ['title', 'body'])
+def test_rebase_refuses_stale_title_or_body(fixture, field):
+    source, args = fixture
+    args.commit = amend(source)
+    hold(args, 'finding', args.commit, current={**TEXT, field: 'Rebased ' + field})
+    refused(args, field, 'RobTand/tessera@' + args.commit, 'RobTand/tessera@' + args.commit)
+
+
+def test_rebase_refuses_record_bound_to_the_replaced_receipt(fixture):
+    """The held record names no receipt file: a record restamped onto the old, untouched
+    receipt refuses against the receipt the rebased source regenerated elsewhere."""
+    source, args = fixture
+    args.commit = amend(source)
+    hold(args, 'receipt', args.commit)
+    regenerated = Path(args.manifest).parent / 'rebased-receipt.json'
+    regenerated.write_bytes(b'{"verdict":"pass","rebased":true}')
+    current = json.loads(Path(args.current).read_text())
+    current['receipt-1']['receipt'] = str(regenerated)
+    write_records(args, json.loads(Path(args.records).read_text()), current)
+    refused(args, 'receipt', 'RobTand/tessera@' + args.commit, 'RobTand/tessera@' + args.commit)
+
+
+def test_unchanged_receipt_text_without_current_receipt_refuses(fixture):
+    source, args = fixture
+    records = hold(args, 'receipt', args.commit)
+    write_records(args, records, {'receipt-1': TEXT})
+    refused(args, 'receipt', 'RobTand/tessera@' + args.commit, 'RobTand/tessera@' + args.commit)
+
+
+def _drop(key):
+    return lambda record: {k: v for k, v in record.items() if k != key}
+
+
+@pytest.mark.parametrize('field,change', [
+    ('seal', _drop('seal')),
+    ('source', _drop('source')),
+    ('commit', lambda r: {**r, 'source': {**r['source'], 'commit': r['source']['commit'][:12]}}),
+    ('repository', lambda r: {**r, 'source': {**r['source'], 'repository': ''}}),
+    ('kind', lambda r: {**r, 'kind': 'comment'}),
+    ('receipt', _drop('receipt_sha256')),
+    ('title_sha256', lambda r: {**r, 'title_sha256': 'Held title'}),
+    ('record', lambda r: [r]),
+])
+def test_malformed_binding_refuses_through_the_export_exception_path(fixture, field, change):
+    """The fixture's export differs from the common source, so every intake here takes the
+    reviewed export-exception path; a malformed record must still refuse, never qualify unbound."""
+    source, args = fixture
+    record = INTAKE.bind_record('receipt', 'receipt-1', 'RobTand/tessera', args.commit, TEXT['title'], TEXT['body'],
+                                Path(args.manifest).parent / 'audit.json')
+    write_records(args, [change(record)], {'receipt-1': {**TEXT, 'receipt': str(Path(args.manifest).parent / 'audit.json')}})
+    with pytest.raises(ValueError, match=rf' {field} is not bound to the current source: held .*, '
+                                          rf'current RobTand/tessera@{args.commit}$'):
+        INTAKE.intake(args)
+    assert not Path(args.output).exists()
+
+
+@pytest.mark.parametrize('records', [[], {}, [{'kind': 'finding', 'title': 'Held title', 'body': 'Held body'}], None])
+def test_unbound_records_refuse_without_owner_grammar(fixture, records):
+    """Hand-built records: no fallback to unbound qualification, even with the export exception set.
+    None keeps a valid record and supplies no current content at all."""
+    source, args = fixture
+    if records is None:
+        write_records(args, [INTAKE.bind_record('finding', 'f', 'RobTand/tessera', args.commit, 'T', 'B')], {})
+        args.current = None
+    else:
+        write_records(args, records, {})
+    with pytest.raises(ValueError, match=rf'is not bound to the current source: held .*, '
+                                          rf'current RobTand/tessera@{args.commit}$'):
+        INTAKE.intake(args)
+    assert not Path(args.output).exists()
+
+
+@pytest.mark.parametrize('kind,commit,receipt', [('comment', None, None), ('finding', 'short', None),
+                                                 ('receipt', None, None)])
+def test_bind_refuses_a_record_nothing_can_qualify(fixture, kind, commit, receipt):
+    source, args = fixture
+    with pytest.raises(ValueError, match='cannot bind'):
+        INTAKE.bind_record(kind, 'x', 'RobTand/tessera', commit or args.commit, 'T', 'B', receipt)
