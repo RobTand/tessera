@@ -390,3 +390,23 @@ def test_a_citation_of_an_unequal_or_v1_receipt_is_refused():
     # An eager graph_equality record cites the open gap (prose) and is not read here.
     cell["evidence"]["kl"][0]["execution_modes"] = ["eager"]
     assert compiled_citation_refusals(contract, lambda _: unequal) == {}
+
+
+# ------------------------------------------------------------------ shared arm scope (tessera#1226)
+
+
+@pytest.mark.parametrize("field", gr.SHARED_ARM_SCOPE)
+def test_a_mixed_scope_receipt_is_not_one_measurement(field):
+    """An eager pool measured at another scope does not judge the graph arm: finish and verify
+    read one rule, and only the compilation config may differ between arms."""
+    receipt = _receipt()
+    receipt["eager_pool"][0][field] = 99
+    assert gr.finish(copy.deepcopy(receipt))["verdict"] == "not_equal"
+    why = gr.verify(receipt, _serve())
+    assert "not one measurement" in why and f"differing ['{field}']" in why
+    receipt = _receipt()
+    del receipt["eager_pool"][1][field]
+    assert f"missing ['{field}']" in gr.verify(receipt, _serve())
+    # The compilation config is what separates the arms: it differs by design.
+    assert _receipt()["eager_pool"][0]["compilation_config"] is None
+    assert gr.verify(_receipt(), _serve()) is None

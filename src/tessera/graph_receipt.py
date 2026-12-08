@@ -15,7 +15,9 @@ mode, run the tessera#508 equality set
 top-20 logprobs, batch 1 at prompt lengths 1..2000 and batches 2..8 admitted
 paused, 48 choices per pass, two passes per serve.  A graph choice is a
 MEMBER when its token ids and every top-20 list are bit-identical to the same
-choice of some eager run of the same batch. An arm is ``equal`` when every
+choice of some eager run of the same batch. Every arm, eager or graph, carries
+the same :data:`SHARED_ARM_SCOPE`: only the compilation config separates them,
+or the pool judges another serve (tessera#1226). An arm is ``equal`` when every
 choice is a member and every captured FULL graph descriptor has a successful
 host replay in the same rank, process, owner and capture bound, and no owner
 recorded a replay failure.
@@ -88,6 +90,14 @@ SCHEMA_V1 = "tessera.graph_equals_eager.v1"
 SCOPE_FIELDS = ("image", "model_config_sha256", "tessera_src_sha256", "compilation_config",
                 "speculative_tokens", "max_model_len", "max_num_seqs", "tensor_parallel_size",
                 "fabric")
+
+#: The scope fields each arm record carries itself (:func:`attestation` reads them off the arm).
+ARM_SCOPE_FIELDS = ("compilation_config", "speculative_tokens", "max_model_len", "max_num_seqs",
+                    "tensor_parallel_size")
+#: The arm-local scope every eager and graph arm of one receipt shares: all of it but the
+#: compilation config, which is what separates a graph arm from its eager pool (tessera#1226).
+SHARED_ARM_SCOPE = tuple(f for f in ARM_SCOPE_FIELDS if f != "compilation_config")
+assert set(ARM_SCOPE_FIELDS) <= set(SCOPE_FIELDS)
 
 #: The text-config keys that name a model's sparse-attention selection threshold: GLM-5.3's
 #: indexer ``index_topk`` and Qwen4's QSA ``indexer_budget``.
@@ -172,6 +182,14 @@ def population_refusal(receipt: dict) -> str | None:
     total = receipt.get("equality_set", {}).get("choices_per_pass")
     if type(total) is not int or total != CHOICES_PER_PASS:
         return "equality_set choices_per_pass contradicts the authoritative protocol"
+    first = (eager + graph)[0]
+    for arm in eager + graph:
+        missing = [f for f in SHARED_ARM_SCOPE if f not in arm]
+        differ = [f for f in SHARED_ARM_SCOPE if f not in missing
+                  and canonical(arm[f]) != canonical(first.get(f))]
+        if missing or differ:
+            return (f"arm {arm['name']} is not one measurement with arm {first['name']}: "
+                    f"shared scope missing {missing}, differing {differ}")
     for records, role in ((eager, "eager"), (graph, "graph")):
         for arm in records:
             observed = arm.get("enforce_eager")
@@ -263,10 +281,7 @@ def attestation(receipt: dict, arm: dict) -> dict:
     return {"execution_mode": "compiled", "image": receipt["runtime"]["image"],
             "model_config_sha256": receipt["model"]["config_sha256"],
             "tessera_src_sha256": receipt["tessera"]["src_sha256"],
-            "compilation_config": arm["compilation_config"],
-            "speculative_tokens": arm["speculative_tokens"],
-            "max_model_len": arm["max_model_len"], "max_num_seqs": arm["max_num_seqs"],
-            "tensor_parallel_size": arm["tensor_parallel_size"],
+            **{f: arm[f] for f in ARM_SCOPE_FIELDS},
             "fabric": receipt["runtime"].get("fabric"), "arm": arm["name"]}
 
 
@@ -367,7 +382,7 @@ def _verify(receipt: dict, serve: dict) -> str | None:
             f"{differ}")
 
 
-__all__ = ["FABRICS", "NO_FABRIC", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "SPARSE_THRESHOLD_KEYS",
+__all__ = ["ARM_SCOPE_FIELDS", "FABRICS", "NO_FABRIC", "SHARED_ARM_SCOPE", "SCHEMA", "SCHEMA_V1", "SCOPE_FIELDS", "SPARSE_THRESHOLD_KEYS",
            "arm_equal", "equality_refusal",
            "attestation", "canonical", "fabric_refusal", "finish", "replayed_everything",
            "sparse_threshold", "valid_dispatch_attempt", "verify"]

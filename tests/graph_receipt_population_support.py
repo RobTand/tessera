@@ -194,7 +194,8 @@ def _verifier_receipt():
         "model": {"config_sha256": serve["model_config_sha256"]},
         "tessera": {"src_sha256": serve["tessera_src_sha256"]},
         "equality_set": {"choices_per_pass": total},
-        "eager_pool": [{"name": name, "execution": "eager", "passes": passes(name)} for name in ("e1", "e2")],
+        "eager_pool": [{"name": name, "execution": "eager", "passes": passes(name),
+                        **{f: serve[f] for f in gr.SHARED_ARM_SCOPE}} for name in ("e1", "e2")],
         "arms": [arm],
         "attests": [{**serve, "execution_mode": "compiled", "arm": "g"}],
     }
