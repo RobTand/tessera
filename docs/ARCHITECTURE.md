@@ -13764,6 +13764,12 @@ All forty routed stacks use 256 experts. The packed source stores gate before up
 PLE replicates its key/value projection at layer 1.
 The v80 construction census loaded no weights and executed no forward pass.
 
+Contract v86 records the construction of the Qwen4 MTP draft (`Qwen4ExpMTP`) at TP1 on GB10 (tessera#2747).
+The receipt is [qwen4-35b-a3b-mtp-8bcb.json](measurements/construction/qwen4-35b-a3b-mtp-8bcb.json), on the serve image `8bcb1465` with vLLM `dae9b505a`.
+The draft offers `fc_embedding`, `fc_hidden`, `qkv_proj`, `o_proj`, the shared expert's `gate_up_proj` and `down_proj`, and the 256 routed experts.
+It never offers the router `gate` (`GateLinear`), `shared_expert_gate`, or the six hyper-connection `input_mix_weight` Linears.
+The census loaded no weights and executed no forward pass. It proves construction, not a draft forward or a served draft cell.
+
 Contract v81 qualifies the Qwen4-35B-A3B text body at TP1 on GB10.
 The qualification uses the exact image in the [census scope](measurements/census/qwen4-35b-a3b-v81/scope.json).
 It covers resident weights, eager execution, expert parallelism off, and graph mode `none`.

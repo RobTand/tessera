@@ -960,3 +960,25 @@ def test_mtp_modules_are_judged_by_the_draft_construction_receipt(monkeypatch):
     del entries["Qwen4ExpMTP"]
     verdicts, _ = export.unrouted_modules({"architectures": [QWEN4]}, modules)
     assert verdicts == {module: ("uncensused", "-") for module in modules[1:]}
+
+
+def test_the_published_draft_receipt_offers_the_drafts_linears_and_refuses_its_gates():
+    """The packaged contract's Qwen4ExpMTP entry (tessera#2747) judges the draft modules the
+    exporter forms from a Qwen4 checkpoint: the attention, shared expert, fc and routed stack
+    are offered; the router gate and shared_expert_gate are built without a quant config."""
+    tensors, config = _qwen4_mtp_checkpoint()
+    for gate in ("gate", "shared_expert_gate"):
+        tensors[f"mtp.layers.0.mlp.{gate}.weight"] = torch.zeros(EXPERTS, HIDDEN)
+    modules = {(export.fused_module(name, QWEN4) or (name.removesuffix(".weight"),))[0]
+               for name, tensor in tensors.items()
+               if name.startswith("mtp.") and name.endswith(".weight") and tensor.dim() == 2}
+    stacks = {m["moe"] + ".experts" for m in map(export.PACKED_EXPERT_ND.match,
+                                                  (n + ".weight" for n in tensors)) if m}
+    verdicts, entry = export.unrouted_modules(config, sorted(modules | stacks))
+    assert verdicts == {"mtp.layers.0.mlp.gate": ("never_offered", "mtp.layers.*.mlp.gate"),
+                        "mtp.layers.0.mlp.shared_expert_gate":
+                            ("never_offered", "mtp.layers.*.mlp.shared_expert_gate")}
+    assert entry == export.construction_entry([QWEN4])
+    assert stacks == {"mtp.layers.0.mlp.experts"} and {
+        "mtp.layers.0.self_attn.qkv_proj", "mtp.layers.0.mlp.shared_expert.gate_up_proj",
+        "mtp.fc_hidden"} <= modules
