@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-08T20:24:49Z",
+ "generated": "2026-12-08T21:45:35Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -22108,7 +22108,7 @@
     "title": "Build pq-io-rs with Bazel; reachability of the Python fallbacks"
    },
    "5973": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Ephemeral per-job nvcc JIT builds fail join-stage2 and stage4 raw ELF native_extensions equality gate"
    },
    "5974": {
@@ -22144,7 +22144,7 @@
     "title": "merge queue: merged #5977: Record immutable-runtime native_extensions digest sets across ephemeral JIT Stage 2 arms (#5973)"
    },
    "5981": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Grouped Triton MoE expert block and layer-major sequence batching for Stage 1"
    },
    "5982": {
@@ -22164,7 +22164,7 @@
     "title": "merge queue: merged #5983: Exclude two-term dense E4M3 (e4m3_per_row_unfloored_t2) from decode-once copies (#5982)"
    },
    "5986": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Grouped Triton MoE expert block and layer-major sequence batching for Stage 1"
    },
    "5987": {
@@ -22200,7 +22200,7 @@
     "title": "merge queue: merged #5989: Pool Stage 2 boundaries by topology structural edge class (#5987)"
    },
    "5994": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] bazel_gate.cloud_shard(0, 1) routes single-shard prequeues to self-hosted dl380g10 instead of BuildBuddy Cloud x64, timing out test_pact_checkpoint_catalog"
    },
    "5995": {
@@ -22208,7 +22208,7 @@
     "title": "Stage upload publication on the upload filesystem (#3300)"
    },
    "5996": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Route single-shard amd64 PR gates to BuildBuddy cloud x64 (#5994)"
    },
    "5997": {
@@ -22236,7 +22236,7 @@
     "title": "Align joint prepare ARC prewarm with durable read phases"
    },
    "6000": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Add pinned TESSERA_LOAD_BUILT extension bank mount and builder (#5973)"
    },
    "6001": {
@@ -22260,12 +22260,36 @@
     "title": "[P2] Rebalance //tests:test_full_engine_resource_report_rs 4-way shard split (shard 4 takes 148.5s alone vs 1.7-3s)"
    },
    "6006": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Wire compiled full_replay CUDA-graph plumbing across PACT Stage 2/4 and native validation (#5774)"
+   },
+   "6007": {
+    "state": "OPEN",
+    "title": "[P2] Record validate_native_export Qwen4 engine/tokenizer overrides in serve_scope and shipcard metrics"
+   },
+   "6008": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #5996 on main (1953f90)"
+   },
+   "6009": {
+    "state": "OPEN",
+    "title": "[P2] //tests:test_glm_campaign_streaming times out at 300s moderate limit on self-hosted shard-6 (stale 32.2s in gate_durations.json vs 238.2s actual)"
    },
    "601": {
     "state": "CLOSED",
     "title": "Host-side Tessera campaign launcher imports quantization dependencies before Docker"
+   },
+   "6010": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5996: Route single-shard amd64 PR gates to BuildBuddy cloud x64 (#5994)"
+   },
+   "6011": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5986, #6000: Grouped Triton MoE expert block and layer-major sequence batching for Stage 1 (+1 more)"
+   },
+   "6012": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6006: Wire compiled full_replay CUDA-graph plumbing across PACT Stage 2/4 and native validation (#5774)"
    },
    "602": {
     "state": "CLOSED",
@@ -25110,7 +25134,7 @@
     "title": "[P1] encoder_fixture_id hard-codes trellis_weighting, so a moved export default would not move the identity"
    },
    "1241": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Define and repair NVFP4 direct-consumer support"
    },
    "1242": {
@@ -31666,7 +31690,7 @@
     "title": "fix: key serving-lane JIT build directories on the torch and Python ABI"
    },
    "2717": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "fix: decode NVFP4 direct-consumer weights from the loaded wire (#1241)"
    },
    "2718": {
@@ -31706,11 +31730,11 @@
     "title": "merge queue: merged #2710: Price the unsplit module launch at its own superblock (Refs #2671)"
    },
    "2726": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Support multi-class expert_classes in FusedRoutedE2M1MoE (NVFP4 routed MoE) for within-layer per-expert mixed-rate (+0.716 bpp)"
    },
    "2727": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Replace blind Bresenham fractional column placement with post-LDL D32*W\u00b2 importance-placed adjacent (r, r+1) (+0.14\u20130.17 bpp, zero wire/kernel change)"
    },
    "2728": {
@@ -31746,11 +31770,11 @@
     "title": "[P2] Routed class dispatch costs a launch per class that does not track its work (E2M1, GB10)"
    },
    "2735": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Replace blind Bresenham fractional column placement with post-LDL D_b*W^2 importance placement (#2727)"
    },
    "2736": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Serve more than one expert class on the CUDA routed E2M1 lane"
    },
    "2737": {
@@ -31758,11 +31782,11 @@
     "title": "merge queue: merged #2706: Cut the CUDA routed E2M1 stack's last tile to whole items (-50% Qwen4 gate/up words)"
    },
    "2738": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Qwen4ExpMTP fails to load beside a Tessera body (mtp.layers.{num_hidden_layers+i} ignore-prefix mismatch) + census support"
    },
    "2739": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Resolve the Qwen4ExpMTP draft's shifted layers to their checkpoint ignore names"
    },
    "274": {
@@ -31778,12 +31802,60 @@
     "title": "merge queue: checking #2717 + #2719 together on master (0621d1c)"
    },
    "2742": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2717: fix: decode NVFP4 direct-consumer weights from the loaded wire (#1241)"
+   },
+   "2743": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2735: Replace blind Bresenham fractional column placement with post-LDL D_b*W^2 importance placement (#2727)"
+   },
+   "2744": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2739: [P0] Resolve the Qwen4ExpMTP draft's shifted layers to their checkpoint ignore names"
+   },
+   "2745": {
     "state": "OPEN",
-    "title": "merge queue: checking #2717 on master (0621d1c)"
+    "title": "[P2] graph_impact fanout net count breaks Mergify batching when a new-test PR combines with a zero-net import-swap PR"
+   },
+   "2746": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2736: Serve more than one expert class on the CUDA routed E2M1 lane"
+   },
+   "2747": {
+    "state": "OPEN",
+    "title": "[P1] Support Tessera-quantized Qwen4ExpMTP (mtp.experts -1.3 GB) and shared Tessera lm_head (-0.7 GB)"
+   },
+   "2748": {
+    "state": "OPEN",
+    "title": "[P1] Qwen4 untied embed_tokens (1.017 GB BF16) VRAM reduction: EmbeddingShard quantization + discrete-GPU pinned-host gather"
+   },
+   "2749": {
+    "state": "OPEN",
+    "title": "[P1] Profile and close NVFP4-T2 M=1/M=2 CUDA-graph decode gap vs FP8-T2/BF16 on GB10 (31.84 ms vs 24.64 ms)"
    },
    "275": {
     "state": "CLOSED",
     "title": "Fused A-side static scale: join to the MIN member scale; refuse divergence beyond one bf16 ULP"
+   },
+   "2750": {
+    "state": "OPEN",
+    "title": "merge queue: checking #2719 + #2732 together on master (3946aca)"
+   },
+   "2751": {
+    "state": "OPEN",
+    "title": "merge queue: checking #2728 + #2730 together on master (3946aca), stacked on #2719 and #2732"
+   },
+   "2752": {
+    "state": "OPEN",
+    "title": "[P3] The CUDA E2M1 tied vocabulary keeps its last 512-tuple tile whole (the gather reads whole tiles)"
+   },
+   "2753": {
+    "state": "OPEN",
+    "title": "Share the target lm_head and embed_tokens with the Qwen4ExpMTP draft (#2747 PR 1)"
+   },
+   "2754": {
+    "state": "OPEN",
+    "title": "[P2] native_extensions.when_unavailable cannot say the routed fused libraries' dense identity keeps Triton"
    },
    "276": {
     "state": "CLOSED",
