@@ -460,6 +460,36 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
     assert not (output / "config.json").exists()
 
 
+def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+
+    src, staging = tmp_path / "src", tmp_path / "staging"
+    src.mkdir()
+    staging.mkdir()
+    names = [f"model-{index}.safetensors" for index in range(3)]
+    for index, name in enumerate(names):
+        save_file({"w": torch.full((4,), float(index))}, src / name)
+    digests = {name: hashlib.sha256((src / name).read_bytes()).hexdigest() for name in names}
+    started = {name: threading.Event() for name in names}
+    stage = export_serving.VerifiedShards._stage
+    monkeypatch.setattr(export_serving.VerifiedShards, "_stage",
+                        lambda self, shard: (started[shard].set(), stage(self, shard))[1])
+    verified = export_serving.VerifiedShards(src, staging, digests, dict.fromkeys(names, {"w": (4,)}),
+                                             order=names, ahead_bytes=(src / names[1]).stat().st_size)
+    try:
+        with verified.open(names[0]) as handle:
+            assert started[names[1]].wait(60) and not started[names[2]].is_set()
+            assert handle.get_tensor("w").tolist() == [0.0] * 4
+        save_file({"w": torch.full((4,), 9.0)}, src / names[2])
+        with verified.open(names[1]) as handle:
+            assert handle.get_tensor("w").tolist() == [1.0] * 4
+        with pytest.raises(ValueError, match=f"source shard digest mismatch for {names[2]}"):
+            verified.open(names[2])
+    finally:
+        verified.close()
+
+
 def test_only_one_cached_packer_can_claim_the_output(tmp_path, dense_only):
     src, _, run = dense_only
     bundle = tmp_path / "dense"
