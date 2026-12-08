@@ -559,6 +559,92 @@ def test_a_tessera_head_that_does_not_fit_the_vocabulary_is_refused(draft_runtim
     assert len(r.allocations) == count
 
 
+def _pinned_embed(r, monkeypatch, *, rows=64, cols=8, dtype=torch.float32,
+                  target_device=torch.device("cpu")):
+    from tessera.serving import pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    part = rows // r.world[0]
+    start = r.rank[0] * part
+    stop = min((r.rank[0] + 1) * part, rows)
+    embed = r.Vocab(rows, cols, prefix="target.embed_tokens")
+    del embed.weight
+    embed.num_embeddings_padded = rows
+    embed.num_embeddings_per_partition = part
+    embed.shard_indices = NS(org_vocab_start_index=start, org_vocab_end_index=stop)
+
+    def loader(param, loaded):
+        param.data[: stop - start].copy_(loaded[start:stop])
+
+    discrete = HostMemoryTopology(
+        device="cuda:0", backend="cuda", is_integrated=False,
+        can_map_host_memory=True, discrete_mapped_host=True, reason="verified discrete GPU",
+    )
+    monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: discrete)
+    r.current.model_config = NS(
+        hf_config=NS(tie_word_embeddings=False),
+        hf_text_config=NS(tie_word_embeddings=False),
+    )
+    method = pe.build_pinned_embedding_method(
+        "model.embed_tokens", embed, target_device=target_device,
+    )
+    embed.quant_method = method
+    method.create_weights(embed, cols, [part], cols, rows, dtype, loader)
+    embed.weight.weight_loader(embed.weight, torch.full((rows, cols), 2.0, dtype=dtype))
+    method.process_weights_after_loading(embed)
+    return embed
+
+
+@pytest.mark.parametrize("draft_runtime", [{}, NIGHTLY], indirect=True, ids=["fd4a15126", "nightly"])
+@pytest.mark.parametrize("world, rank", [(1, 0), (2, 1)])
+@pytest.mark.parametrize("use_tessera_head", [False, True], ids=["stock-head", "tessera-head"])
+def test_a_pinned_host_embedding_is_shared_for_glm5_mtp(
+    draft_runtime, monkeypatch, world, rank, use_tessera_head,
+):
+    """P1-3: Glm5NextMTP target<->draft sharing accepts a prepared PinnedHostEmbedding."""
+    r = draft_runtime
+    r.world[0], r.rank[0] = world, rank
+    r.target.model.embed_tokens = _pinned_embed(r, monkeypatch)
+    r.target.lm_head = _tessera_head(r) if use_tessera_head else r.Head(64, 8, prefix="target.lm_head")
+    draft = _load(r, "v2")
+    assert r.snapshots[-1] == 0
+    assert draft.model.embed_tokens is r.target.model.embed_tokens
+    if r.draft_heads:
+        assert draft.lm_head is draft.model.layers["4"].shared_head.head is r.target.lm_head
+
+
+@pytest.mark.parametrize(
+    "broken",
+    ["rows", "columns", "dtype", "unprepared", "retained_weight", "bias", "device_mismatch"],
+)
+def test_a_pinned_host_embedding_that_does_not_fit_the_vocabulary_is_refused(
+    draft_runtime, monkeypatch, broken,
+):
+    r = draft_runtime
+    embed = _pinned_embed(r, monkeypatch)
+    if broken == "rows":
+        embed.pinned_gather.rows = 32
+    elif broken == "columns":
+        embed.pinned_gather.columns = 16
+    elif broken == "dtype":
+        embed.pinned_gather.dtype = torch.bfloat16
+    elif broken == "unprepared":
+        del embed.pinned_gather
+    elif broken == "retained_weight":
+        embed.register_parameter("weight", torch.nn.Parameter(torch.zeros(64, 8), requires_grad=False))
+    elif broken == "bias":
+        embed.bias = torch.nn.Parameter(torch.zeros(64), requires_grad=False)
+    else:
+        embed.pinned_gather.target_device = torch.device("cuda", 0)
+        embed.pinned_gather._gather_weight = NS(device=torch.device("cuda", 0))
+    r.target.model.embed_tokens = embed
+    count = len(r.allocations)
+    expected = "devices disagree" if broken == "device_mismatch" else "Tessera MTP"
+    with pytest.raises(RuntimeError, match=expected):
+        _load(r, "v2")
+    assert len(r.allocations) == count
+
+
 @pytest.mark.parametrize("draft_runtime", [{"patch_sources": False}, {**NIGHTLY, "patch_sources": False}],
                          indirect=True, ids=["fd4a15126", "nightly"])
 def test_unmatched_sources_decline_to_stock_load(draft_runtime, caplog):

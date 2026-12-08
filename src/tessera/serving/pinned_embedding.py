@@ -15,20 +15,24 @@ embedding untouched. Checkpoints declaring Tessera ``embedding_gather``
 """
 from __future__ import annotations
 
-import ctypes
+import contextlib
 import functools
 import inspect
 import mmap
-import sys
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
 from .host_topology import (
+    DL_DEVICE_CPU as _DL_DEVICE_CPU,
+    DL_DEVICE_CUDA as _DL_DEVICE_CUDA,
+    DL_DEVICE_ROCM as _DL_DEVICE_ROCM,
     HOST_REGISTER_PORTABLE_MAPPED,
     HostMemoryTopology,
+    _LIVE_DL_CAPSULES,
     detect_host_topology,
+    dlpack_tensor_from_ptr,
     resolve_mapped_device_pointer,
 )
 
@@ -55,64 +59,7 @@ _EMBEDDING_OWNERS = frozenset((
     ANONYMOUS_EMBEDDING_PREFIX,
 ))
 
-# DLPack ABI (matches torch/include/ATen/dlpack.h).
-_DL_DEVICE_CPU = 1
-_DL_DEVICE_CUDA = 2
-_DL_DEVICE_ROCM = 10
-
-_DLPACK_DTYPES = {
-    torch.bfloat16: (4, 16, 1),  # kDLBfloat
-    torch.float16: (2, 16, 1),   # kDLFloat
-    torch.float32: (2, 32, 1),   # kDLFloat
-}
-
-
-class _DLDevice(ctypes.Structure):
-    _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
-
-
-class _DLDataType(ctypes.Structure):
-    _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
-
-
-class _DLTensor(ctypes.Structure):
-    _fields_ = [
-        ("data", ctypes.c_void_p),
-        ("device", _DLDevice),
-        ("ndim", ctypes.c_int32),
-        ("dtype", _DLDataType),
-        ("shape", ctypes.POINTER(ctypes.c_int64)),
-        ("strides", ctypes.POINTER(ctypes.c_int64)),
-        ("byte_offset", ctypes.c_uint64),
-    ]
-
-
-_DELETER_FUNC = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
-
-
-class _DLManagedTensor(ctypes.Structure):
-    _fields_ = [
-        ("dl_tensor", _DLTensor),
-        ("manager_ctx", ctypes.c_void_p),
-        ("deleter", _DELETER_FUNC),
-    ]
-
-
-_PY_CAPSULE_NEW = ctypes.pythonapi.PyCapsule_New
-_PY_CAPSULE_NEW.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
-_PY_CAPSULE_NEW.restype = ctypes.py_object
-
-#: Live DLPack allocations indexed by ``ctypes.addressof(managed)``.
-_LIVE_DL_CAPSULES: dict[int, tuple[Any, ...]] = {}
-
-
-def _on_dlpack_delete(ptr: int) -> None:
-    if not sys.is_finalizing():
-        _LIVE_DL_CAPSULES.pop(ptr, None)
-
-
-#: Immortal module-level callback so popping ``_LIVE_DL_CAPSULES[ptr]`` never frees an active trampoline.
-_DLPACK_DELETER = _DELETER_FUNC(_on_dlpack_delete)
+_DLPACK_DTYPES = frozenset((torch.bfloat16, torch.float16, torch.float32))
 
 
 def _dlpack_tensor_from_ptr(
@@ -124,35 +71,19 @@ def _dlpack_tensor_from_ptr(
     device_id: int,
     owner: Any,
 ) -> torch.Tensor:
-    """Wrap a pre-allocated contiguous 2-D pointer as a zero-copy PyTorch tensor via DLPack."""
-    if dtype not in _DLPACK_DTYPES:
-        raise ValueError(f"pinned-host embedding does not support dtype {dtype}")
-    code, bits, lanes = _DLPACK_DTYPES[dtype]
-    rows, cols = int(shape[0]), int(shape[1])
-    shape_arr = (ctypes.c_int64 * 2)(rows, cols)
-    strides_arr = (ctypes.c_int64 * 2)(cols, 1)
-
-    managed = _DLManagedTensor()
-    addr = ctypes.addressof(managed)
-    managed.dl_tensor = _DLTensor(
-        data=ctypes.c_void_p(int(data_ptr)),
-        device=_DLDevice(int(device_type), int(device_id)),
-        ndim=2,
-        dtype=_DLDataType(code, bits, lanes),
-        shape=shape_arr,
-        strides=strides_arr,
-        byte_offset=0,
+    return dlpack_tensor_from_ptr(
+        data_ptr, shape, dtype, device_type=device_type, device_id=device_id,
+        owner=owner, torch_module=torch,
     )
-    managed.manager_ctx = None
-    managed.deleter = _DLPACK_DELETER
-    _LIVE_DL_CAPSULES[addr] = (managed, shape_arr, strides_arr, owner)
 
-    capsule = _PY_CAPSULE_NEW(ctypes.byref(managed), b"dltensor", None)
-    try:
-        return torch.utils.dlpack.from_dlpack(capsule)
-    except Exception:
-        _LIVE_DL_CAPSULES.pop(addr, None)
-        raise
+
+def _resolve_target_device(device: Any) -> torch.device:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        if not torch.cuda.is_available():
+            raise RuntimeError("pinned-host embedding requires an active CUDA/ROCm device")
+        return torch.device("cuda", int(torch.cuda.current_device()))
+    return dev
 
 
 class _PinnedHostAllocation:
@@ -217,20 +148,20 @@ def _map_allocation_for_device(
     target_device: torch.device,
     topo: HostMemoryTopology,
 ) -> torch.Tensor:
-    if target_device.type == "cuda":
+    resolved = _resolve_target_device(target_device)
+    if resolved.type == "cuda":
         dev_ptr = alloc.register_mapped(topo.backend, torch.cuda.cudart())
         dl_dev = _DL_DEVICE_ROCM if topo.backend == "hip" else _DL_DEVICE_CUDA
-        dev_id = 0 if target_device.index is None else int(target_device.index)
         return _dlpack_tensor_from_ptr(
             dev_ptr, (alloc.rows, alloc.cols), alloc.dtype,
-            device_type=dl_dev, device_id=dev_id, owner=alloc,
+            device_type=dl_dev, device_id=int(resolved.index), owner=alloc,
         )
-    if target_device.type == "cpu":
+    if resolved.type == "cpu":
         return _dlpack_tensor_from_ptr(
             alloc.host_ptr, (alloc.rows, alloc.cols), alloc.dtype,
             device_type=_DL_DEVICE_CPU, device_id=0, owner=alloc,
         )
-    raise RuntimeError(f"pinned-host embedding cannot map host memory for device {target_device}")
+    raise RuntimeError(f"pinned-host embedding cannot map host memory for device {resolved}")
 
 
 def _require_token_ids(ids: torch.Tensor, rows: int) -> None:
@@ -265,7 +196,7 @@ class PinnedHostEmbedding(torch.nn.Module):
             raise ValueError(f"pinned-host embedding expects a 2-D table, got shape {tuple(weight.shape)}")
         self.rows, self.columns = int(weight.shape[0]), int(weight.shape[1])
         self.dtype = weight.dtype
-        self.target_device = torch.device(target_device)
+        self.target_device = _resolve_target_device(target_device)
         self.topology = topology
         self._allocation: _PinnedHostAllocation | None = None
         self._gather_weight: torch.Tensor | None = None
@@ -274,11 +205,17 @@ class PinnedHostEmbedding(torch.nn.Module):
 
         alloc = _PinnedHostAllocation(self.rows, self.columns, self.dtype)
         mapped = None
+        ctx = (
+            torch.cuda.device(self.target_device)
+            if self.target_device.type == "cuda" and torch.cuda.is_available() and hasattr(torch.cuda, "device")
+            else contextlib.nullcontext()
+        )
         try:
             alloc.host_weight.copy_(weight.detach().to("cpu", non_blocking=False))
-            mapped = _map_allocation_for_device(alloc, self.target_device, topology)
-            probe_id = torch.zeros((1,), dtype=torch.int64, device=self.target_device)
-            observed = F.embedding(probe_id, mapped).to("cpu")
+            with ctx:
+                mapped = _map_allocation_for_device(alloc, self.target_device, topology)
+                probe_id = torch.zeros((1,), dtype=torch.int64, device=self.target_device)
+                observed = F.embedding(probe_id, mapped).to("cpu")
             if not torch.equal(observed, alloc.host_weight[:1]):
                 raise RuntimeError(
                     "pinned-host embedding load self-check failed: mapped device read differs from host table"
@@ -370,6 +307,8 @@ def should_use_pinned_embedding(quant: Any, layer: Any, prefix: str) -> bool:
 
     if not isinstance(layer, VocabParallelEmbedding) or isinstance(layer, ParallelLMHead):
         return False
+    if getattr(layer, "org_vocab_size", None) != getattr(layer, "num_embeddings", None):
+        return False
     if getattr(quant, "_tied_scheme", None):
         return False
     if _has_declared_embedding_shard(quant):
@@ -400,7 +339,12 @@ def build_pinned_embedding_method(
     current = get_current_vllm_config_or_none()
     if not _explicitly_untied(current):
         raise ValueError(f"{prefix}: pinned_host_embedding requires an explicitly untied vocabulary")
-    resolved_device = torch.device(
+    if int(layer.org_vocab_size) != int(layer.num_embeddings):
+        raise ValueError(
+            f"{prefix}: pinned_host_embedding does not support added or LoRA vocabulary "
+            f"(org_vocab_size={layer.org_vocab_size}, num_embeddings={layer.num_embeddings})"
+        )
+    resolved_device = _resolve_target_device(
         target_device if target_device is not None else (_configured_device(current) or "cpu")
     )
     topo = detect_host_topology(resolved_device)
@@ -416,6 +360,10 @@ def build_pinned_embedding_method(
     layer.prefix = prefix
 
     class PinnedHostEmbeddingMethod(QuantizeMethodBase):
+        #: Tell vLLM >= v0.30 ``device_loading_context`` to leave staged CPU
+        #: weights on host before ``process_weights_after_loading`` (0 B load peak).
+        requires_device_loading = False
+
         def create_weights(
             self,
             layer,
@@ -457,6 +405,7 @@ def build_pinned_embedding_method(
             layer.pinned_gather = PinnedHostEmbedding(
                 staged, target_device=resolved_device, topology=topo,
             )
+            del staged
             del layer.weight
 
         def resident_tensors(self, layer):
@@ -503,6 +452,8 @@ def _selected_pinned_target(
     if _has_declared_embedding_shard(quant):
         return None, None
     if _is_mtp_draft_model_config(current) or not _explicitly_untied(current):
+        return None, None
+    if org_num_embeddings is not None and org_num_embeddings != num_embeddings:
         return None, None
     if not detect_host_topology(_configured_device(current)).discrete_mapped_host:
         return None, None

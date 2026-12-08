@@ -260,17 +260,22 @@ def _target_load(config: Any, target: Any, draft_heads: bool = True) -> _DraftLo
     # Only the vocabularies the interface intercepts must fit the placeholder
     # contract; a head stock never constructs in the draft is not ours to check.
     checked = ((embed, VocabParallelEmbedding),) + (((head, ParallelLMHead),) if draft_heads else ())
+    embed_device: torch.device | None = None
     for module, cls in checked:
-        # A head the checkpoint declared is a Tessera module (``head_route``):
-        # stock sharing hands the draft the target's head OBJECT, so what the
-        # placeholder contract needs of it is the same vocabulary geometry,
-        # read off the prepared module instead of a ``weight`` it no longer has.
+        # A head the checkpoint declared is a Tessera module (``head_route``),
+        # and on discrete GPUs the target's untied ``embed_tokens`` may be a
+        # prepared Tessera ``PinnedHostEmbedding``: stock sharing hands the
+        # draft the target's module OBJECT, so what the placeholder contract
+        # needs is the same vocabulary geometry, read off the prepared module
+        # instead of a ``weight`` it no longer has.
         head_device = _tessera_head_device(module) if module is head else None
+        pinned_device = _tessera_pinned_embed_device(module) if module is embed else None
         if type(module) is not cls or not (
                 head_device is not None
+                or pinned_device is not None
                 or type(getattr(module, "quant_method", None)) is UnquantizedEmbeddingMethod):
             raise RuntimeError("Tessera MTP vocabulary sharing requires plain unquantized vocab "
-                               "modules or a declared Tessera head")
+                               "modules, a prepared pinned-host embedding, or a declared Tessera head")
         weight = getattr(module, "weight", None)
         padding = module.padding_size
         padded = -(-hf.vocab_size // padding) * padding
@@ -288,19 +293,52 @@ def _target_load(config: Any, target: Any, draft_heads: bool = True) -> _DraftLo
             if (getattr(module, "bias", None) is not None
                     or head_device.type not in ("cpu", "cuda")):
                 raise RuntimeError("Tessera MTP incompatible target vocabulary dtype/device/layout")
+            module_device = head_device
+        elif pinned_device is not None:
+            pg = module.pinned_gather
+            part = padded // world
+            expected_rows = min((rank + 1) * part, hf.vocab_size) - min(rank * part, hf.vocab_size)
+            if (weight is not None
+                    or pg.rows != expected_rows
+                    or pg.columns != hf.hidden_size):
+                raise RuntimeError("Tessera MTP incompatible target vocabulary shape/TP layout")
+            if (pg.dtype != draft.dtype
+                    or pinned_device.type not in ("cpu", "cuda")
+                    or getattr(module, "bias", None) is not None
+                    or (pg.rows > 0 and (pg._gather_weight is None
+                                         or pg._gather_weight.device != pinned_device))):
+                raise RuntimeError("Tessera MTP incompatible target vocabulary dtype/device/layout")
+            module_device = pinned_device
         elif not isinstance(weight, torch.Tensor) or tuple(weight.shape) != (padded // world, hf.hidden_size):
             raise RuntimeError("Tessera MTP incompatible target vocabulary shape/TP layout")
         elif (weight.layout != torch.strided or not weight.is_contiguous()
                 or weight.dtype != draft.dtype or weight.device.type not in ("cpu", "cuda")
                 or getattr(module, "bias", None) is not None):
             raise RuntimeError("Tessera MTP incompatible target vocabulary dtype/device/layout")
-        if module is head and embed.weight.device != (head_device or weight.device):
+        else:
+            module_device = weight.device
+        if module is embed:
+            embed_device = module_device
+        elif module is head and embed_device != module_device:
             raise RuntimeError("Tessera MTP target vocabulary devices disagree")
     if hf.num_nextn_predict_layers <= 0 or hf.num_hidden_layers < 0:
         raise RuntimeError("Tessera MTP invalid draft layer range")
     return _DraftLoad(embed, head, hf.vocab_size, hf.hidden_size,
                       hf.num_hidden_layers, hf.num_nextn_predict_layers, config.quant_config,
                       draft_heads)
+
+
+def _tessera_pinned_embed_device(module: Any) -> torch.device | None:
+    """Read the target device from a prepared pinned-host embedding module."""
+    method = getattr(module, "quant_method", None)
+    pg = getattr(module, "pinned_gather", None)
+    if (pg is not None
+            and type(method).__module__ == "tessera.serving.pinned_embedding"
+            and type(method).__name__ == "PinnedHostEmbeddingMethod"
+            and type(pg).__module__ == "tessera.serving.pinned_embedding"
+            and getattr(pg, "target_device", None) is not None):
+        return torch.device(pg.target_device)
+    return None
 
 
 def _tessera_head_device(module: Any) -> torch.device | None:

@@ -103,7 +103,11 @@ def storage_observation(model, worker_allocations=None):
     if worker_allocations is not None:
         worker_allocations.update(allocations)
     result = {"unique_resident_bytes": sum(size for _, _, size in allocations)}
-    embed = aliases.get("model.embed_tokens") or aliases.get("language_model.model.embed_tokens")
+    embed = (
+        aliases.get("model.embed_tokens")
+        or aliases.get("language_model.model.embed_tokens")
+        or aliases.get("model.language_model.embed_tokens")
+    )
     head = aliases.get("lm_head") or aliases.get("language_model.lm_head")
     if hasattr(embed, "tied_storage_id"):
         ew.require(head is embed, "tied_vocab lm_head has a different owner")

@@ -171,6 +171,26 @@ def test_dlpack_mapped_view_is_zero_copy_and_releases_owner_on_gc(dtype):
     mm.close()
 
 
+def test_dlpack_surviving_tensor_exits_cleanly_without_atexit_segfault():
+    """Live DLPack tensors still referenced at Py_FinalizeEx must not segfault on exit."""
+    import subprocess
+
+    script = (
+        "import mmap, torch\n"
+        "from tessera.serving.host_topology import DL_DEVICE_CPU, dlpack_tensor_from_ptr\n"
+        "mm = mmap.mmap(-1, 4096)\n"
+        "host = torch.frombuffer(mm, dtype=torch.bfloat16, count=16).reshape(2, 8)\n"
+        "host.fill_(1.25)\n"
+        "leaked_view = dlpack_tensor_from_ptr(\n"
+        "    host.data_ptr(), (2, 8), torch.bfloat16,\n"
+        "    device_type=DL_DEVICE_CPU, device_id=0, owner=(mm, host),\n"
+        ")\n"
+        "assert leaked_view[0, 0].item() == 1.25\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"process exited with {proc.returncode}: {proc.stderr}"
+
+
 def _make_vpe_layer(rank: int, start: int, stop: int, *, tp: int = 1,
                     vocab: int = 96, hidden: int = 64, padded: int = 128):
     class _VPE(torch.nn.Module):
@@ -587,14 +607,259 @@ def test_endpoint_runtime_accounts_zero_vram_and_exact_pinned_host_bytes(monkeyp
     assert res[pinned_key]["sha256"] == expected_sha
 
 
+    # Nested Qwen4 path (model.language_model.embed_tokens) must also be recognized.
+    nested = torch.nn.Module()
+    nested_model = torch.nn.Module()
+    nested_lm = torch.nn.Module()
+    nested_lm.embed_tokens = embed
+    nested_model.language_model = nested_lm
+    nested.model = nested_model
+    nested.lm_head = lm_head
+    nested_obs = storage_observation(nested)
+    assert nested_obs["unique_resident_bytes"] == head_bytes
+    assert nested_obs["pinned_host_embedding"]["owner_id"] == id(embed)
+    assert nested_obs["pinned_host_embedding"]["vram_bytes"] == 0
+    assert nested_obs["pinned_host_embedding"]["pinned_host_bytes"] == 96 * 64 * 2
+
+
+def test_pinned_embedding_resolves_unindexed_cuda_device_for_nonzero_tp_rank(monkeypatch):
+    """P1-1: torch.device('cuda') without an index must resolve current_device() for rank >= 1."""
+    from tessera.serving import pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    _install_fake_vllm(
+        monkeypatch, tie_word_embeddings=False, vocab_size=64, hidden_size=16,
+        device=torch.device("cuda"),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+
+    seen_topo_devices = []
+    discrete_rank1 = HostMemoryTopology(
+        device="cuda:1", backend="cuda", is_integrated=False,
+        can_map_host_memory=True, discrete_mapped_host=True, reason="verified discrete GPU",
+    )
+
+    def spy_detect(dev, *a, **kw):
+        seen_topo_devices.append(dev)
+        return discrete_rank1
+
+    monkeypatch.setattr(pe, "detect_host_topology", spy_detect)
+
+    seen_dlpack = []
+    fake_cudart = SimpleNamespace(
+        cudaHostRegister=lambda ptr, size, flags: 0,
+        cudaHostUnregister=lambda ptr: 0,
+    )
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: fake_cudart)
+    monkeypatch.setattr(pe, "resolve_mapped_device_pointer", lambda ptr, backend: ptr)
+
+    def spy_dlpack(data_ptr, shape, dtype, *, device_type, device_id, owner, **_kw):
+        seen_dlpack.append((device_type, device_id))
+        return torch.frombuffer(owner._mm, dtype=dtype, count=shape[0] * shape[1]).reshape(shape)
+
+    monkeypatch.setattr(pe, "_dlpack_tensor_from_ptr", spy_dlpack)
+
+    layer = _make_vpe_layer(1, 32, 64, tp=2, vocab=64, hidden=16, padded=64)
+    method = pe.build_pinned_embedding_method("language_model.model.embed_tokens", layer)
+    assert seen_topo_devices == [torch.device("cuda", 1)]
+
+    alloc = pe._PinnedHostAllocation(32, 16, torch.bfloat16)
+    try:
+        pe._map_allocation_for_device(alloc, torch.device("cuda"), discrete_rank1)
+    finally:
+        alloc.close()
+    assert seen_dlpack == [(pe._DL_DEVICE_CUDA, 1)]
+
+    # Verify method builds PinnedHostEmbedding targeting cuda:1 (not unindexed cuda or cuda:0).
+    assert method is not None
+
+
+def test_pinned_embedding_method_requires_device_loading_false_and_handles_v028_and_v030_loaders(
+    monkeypatch,
+):
+    """P1-2: declares requires_device_loading=False and survives both v0.30+ and v0.28 loaders."""
+    from tessera.serving import pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    _install_fake_vllm(monkeypatch, tie_word_embeddings=False, vocab_size=64, hidden_size=16, device="cpu")
+    discrete_topo = HostMemoryTopology(
+        device="cuda:0", backend="cuda", is_integrated=False,
+        can_map_host_memory=True, discrete_mapped_host=True, reason="verified discrete GPU",
+    )
+    monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: discrete_topo)
+
+    gen = torch.Generator().manual_seed(41)
+    ref = torch.randn(64, 16, generator=gen, dtype=torch.float32).bfloat16()
+    ids = torch.tensor([0, 17, 63], dtype=torch.int64)
+
+    for honor_flag in (True, False):
+        layer = _make_vpe_layer(0, 0, 64, tp=1, vocab=64, hidden=16, padded=64)
+        method = pe.build_pinned_embedding_method(
+            "language_model.model.embed_tokens", layer, target_device=torch.device("cpu"),
+        )
+        assert getattr(method, "requires_device_loading", None) is False
+        layer.quant_method = method
+        method.create_weights(layer, 16, [64], 16, 64, torch.bfloat16, layer.weight_loader)
+        layer.weight.weight_loader(layer.weight, ref)
+        moved = []
+        if not (honor_flag and getattr(method, "requires_device_loading", True) is False):
+            # Simulate vLLM v0.28 device_loading_context unconditionally copying parameter storage.
+            moved.append(layer.weight.data.clone())
+            layer.weight.data = moved[-1]
+        method.process_weights_after_loading(layer)
+        assert not hasattr(layer, "weight")
+        assert list(method.resident_tensors(layer)) == []
+        assert torch.equal(layer(ids), ref[ids])
+        assert bool(moved) == (not honor_flag)
+
+
+def test_resolve_mapped_device_pointer_and_probe_fail_closed_without_symbol_or_bad_readback(
+    monkeypatch,
+):
+    """P1-4: refuse unverified host_ptr fallback and verify a live 1-row device read in probe."""
+    import ctypes
+    from tessera.serving import host_topology as ht
+
+    # 1. Missing cudaHostGetDevicePointer / hipHostGetDevicePointer in CDLL(None) MUST fail closed.
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_a, **_kw: SimpleNamespace())
+    for backend in ("cuda", "hip"):
+        with pytest.raises(RuntimeError, match="unavailable|refusing"):
+            ht.resolve_mapped_device_pointer(0x100000, backend)
+
+    # 2. Nonzero runtime return code or NULL pointer MUST fail closed.
+    def bad_rc(out_ptr, _host_ptr, _flags):
+        return 304
+
+    def null_ptr(out_ptr, _host_ptr, _flags):
+        out_ptr._obj.value = 0
+        return 0
+
+    for fn in (bad_rc, null_ptr):
+        monkeypatch.setattr(ctypes, "CDLL", lambda *_a, _f=fn, **_kw: SimpleNamespace(
+            cudaHostGetDevicePointer=_f,
+        ))
+        with pytest.raises(RuntimeError, match="failed|refusing"):
+            ht.resolve_mapped_device_pointer(0x100000, "cuda")
+
+    # 3. _probe_mapped_host_memory must execute a live 1-row device read and reject mismatches.
+    unregistered = []
+    fake_cudart = SimpleNamespace(
+        cudaHostRegister=lambda ptr, size, flags: 0,
+        cudaHostUnregister=lambda ptr: unregistered.append(ptr) or 0,
+    )
+    monkeypatch.setattr(ht, "resolve_mapped_device_pointer", lambda ptr, backend: ptr)
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_device():
+            return 0
+
+        @staticmethod
+        def synchronize(_idx=None):
+            return None
+
+    class _FakeTorch:
+        bfloat16 = torch.bfloat16
+        int64 = torch.int64
+        nn = torch.nn
+        cuda = _FakeCuda
+
+        @staticmethod
+        def frombuffer(*args, **kwargs):
+            return torch.frombuffer(*args, **kwargs)
+
+        @staticmethod
+        def tensor(*args, **kwargs):
+            return torch.tensor(*args, **kwargs)
+
+        @staticmethod
+        def zeros(shape, *, dtype=None, device=None):
+            return torch.zeros(shape, dtype=dtype, device="cpu")
+
+        @staticmethod
+        def equal(a, b):
+            return torch.equal(a, b)
+
+    # Corrupt readback (all zeros instead of canary) -> MUST fail closed and still unregister!
+    real_dlpack = ht.dlpack_tensor_from_ptr
+    monkeypatch.setattr(
+        ht, "dlpack_tensor_from_ptr",
+        lambda *_a, **_kw: torch.zeros((1, 8), dtype=torch.bfloat16),
+        raising=False,
+    )
+    ok, reason = ht._probe_mapped_host_memory("cuda", 0, fake_cudart, torch_module=_FakeTorch)
+    assert ok is False
+    assert "readback" in reason.lower() or "canary" in reason.lower() or "mismatch" in reason.lower()
+    assert len(unregistered) == 1
+
+    # Positive control: exact canary readback via real DLPack CPU view succeeds and unregisters cleanly.
+    monkeypatch.setattr(
+        ht, "dlpack_tensor_from_ptr",
+        lambda data_ptr, shape, dtype, *, device_type, device_id, owner, torch_module=None:
+            real_dlpack(data_ptr, shape, dtype, device_type=ht.DL_DEVICE_CPU, device_id=0,
+                        owner=owner, torch_module=torch),
+        raising=False,
+    )
+    ok_good, reason_good = ht._probe_mapped_host_memory("cuda", 0, fake_cudart, torch_module=_FakeTorch)
+    assert ok_good is True, reason_good
+    assert len(unregistered) == 2
+
+
+def test_pinned_embedding_refuses_added_or_lora_vocab(monkeypatch):
+    """P2: added/LoRA vocabularies (org_vocab_size != num_embeddings) must not be pinned."""
+    from tessera.serving import pinned_embedding as pe
+    from tessera.serving.host_topology import HostMemoryTopology
+
+    active, _target, _draft, VocabParallelEmbedding, _Head = _install_fake_vllm(
+        monkeypatch, tie_word_embeddings=False, vocab_size=96, hidden_size=64, device="cuda:0",
+    )
+    discrete_topo = HostMemoryTopology(
+        device="cuda:0", backend="cuda", is_integrated=False,
+        can_map_host_memory=True, discrete_mapped_host=True, reason="verified discrete GPU",
+    )
+    monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: discrete_topo)
+
+    class Config:
+        target_scheme = {}
+        _tied_scheme = None
+
+        def _module_lookup(self, prefix):
+            return prefix, self.target_scheme, ()
+
+    active.quant_config = Config()
+    assert pe._selected_pinned_target(
+        "language_model.model.embed_tokens", 104, 64, 96, Config,
+    ) == (None, None)
+
+    vpe = VocabParallelEmbedding(104, 64, org_num_embeddings=96, prefix="language_model.model.embed_tokens")
+    vpe.org_vocab_size = 96
+    vpe.num_embeddings = 104
+    vpe.embedding_dim = 64
+    vpe.num_embeddings_padded = 128
+    vpe.num_embeddings_per_partition = 128
+    vpe.shard_indices = SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=96)
+
+    assert pe.should_use_pinned_embedding(active.quant_config, vpe, "language_model.model.embed_tokens") is False
+    with pytest.raises(ValueError, match="added|LoRA|org_vocab_size"):
+        pe.build_pinned_embedding_method(
+            "language_model.model.embed_tokens", vpe, target_device=torch.device("cpu"),
+        )
+
+
 def test_cuda_live_topology_and_discrete_uva_graph_replay(monkeypatch):
     if not torch.cuda.is_available():
         pytest.skip("live CUDA/ROCm topology check requires a GPU")
 
     from tessera.serving import pinned_embedding as pe
-    from tessera.serving.host_topology import detect_host_topology
+    from tessera.serving.host_topology import detect_host_topology, reset_topology_cache_for_tests
 
-    topo = detect_host_topology("cuda:0")
+    reset_topology_cache_for_tests()
+    topo = detect_host_topology(torch.device("cuda"))
     props = torch.cuda.get_device_properties(0)
     if getattr(props, "is_integrated", 1):
         # On UMA (e.g. DGX Spark GB10 or Strix Halo), topology MUST fail closed and never spill!
@@ -603,47 +868,62 @@ def test_cuda_live_topology_and_discrete_uva_graph_replay(monkeypatch):
         pytest.skip(f"UMA GPU ({props.name}): correctly stays VRAM-resident")
 
     assert topo.is_integrated is False
-    if not topo.discrete_mapped_host:
-        pytest.skip(f"discrete GPU cannot map host memory: {topo.reason}")
+    assert topo.discrete_mapped_host is True, f"expected verified discrete mapped host: {topo.reason}"
 
-    _install_fake_vllm(monkeypatch, tie_word_embeddings=False, vocab_size=128, hidden_size=256, device="cuda:0")
+    _install_fake_vllm(
+        monkeypatch, tie_word_embeddings=False, vocab_size=128, hidden_size=256,
+        device=torch.device("cuda"),
+    )
     gen = torch.Generator().manual_seed(99)
     ref_cpu = torch.randn(128, 256, generator=gen, dtype=torch.float32).bfloat16()
     ref_gpu = ref_cpu.to("cuda:0")
 
-    torch.cuda.synchronize()
-    vram_before = torch.cuda.memory_allocated()
+    # Test BOTH v0.30+ loader (honors requires_device_loading=False -> 0 B peak & steady VRAM)
+    # AND v0.28 loader (moves parameter to GPU before process_weights_after_loading -> 0 B steady VRAM).
+    for loader_mode in ("v030_honors_flag", "v028_moves_weight"):
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        vram_before = torch.cuda.memory_allocated()
 
-    layer = _make_vpe_layer(0, 0, 128, tp=1, vocab=128, hidden=256, padded=128)
-    method = pe.build_pinned_embedding_method(
-        "language_model.model.embed_tokens", layer, target_device=torch.device("cuda:0"),
-    )
-    layer.quant_method = method
-    method.create_weights(layer, 256, [128], 256, 128, torch.bfloat16, layer.weight_loader)
-    layer.weight.weight_loader(layer.weight, ref_cpu)
-    method.process_weights_after_loading(layer)
+        layer = _make_vpe_layer(0, 0, 128, tp=1, vocab=128, hidden=256, padded=128)
+        method = pe.build_pinned_embedding_method("language_model.model.embed_tokens", layer)
+        assert method.requires_device_loading is False
+        layer.quant_method = method
+        method.create_weights(layer, 256, [128], 256, 128, torch.bfloat16, layer.weight_loader)
+        layer.weight.weight_loader(layer.weight, ref_cpu)
+        if loader_mode == "v028_moves_weight":
+            layer.weight.data = layer.weight.data.to("cuda:0")
+        method.process_weights_after_loading(layer)
 
-    torch.cuda.synchronize()
-    vram_after = torch.cuda.memory_allocated()
-    assert vram_after == vram_before, f"pinned-host embedding allocated {vram_after - vram_before} B VRAM"
+        torch.cuda.synchronize()
+        vram_after = torch.cuda.memory_allocated()
+        vram_peak = torch.cuda.max_memory_allocated()
+        assert vram_after == vram_before, (
+            f"{loader_mode}: steady-state pinned embedding kept {vram_after - vram_before} B VRAM"
+        )
+        if loader_mode == "v030_honors_flag":
+            # Only the 1-row self-check probe_id (8 B) + 1-row output (512 B) may touch VRAM;
+            # full table (65536 B) MUST NEVER be allocated on GPU.
+            assert vram_peak - vram_before < ref_cpu.numel() * ref_cpu.element_size()
+        assert layer.pinned_gather.target_device == torch.device("cuda", 0)
 
-    # Eager parity (M=1, M=2, prefill).
-    for ids in (
-        torch.tensor([5], device="cuda:0", dtype=torch.int32),
-        torch.tensor([5, 127], device="cuda:0", dtype=torch.int32),
-        torch.tensor([[0, 17, 63, 127], [1, 32, 99, 4]], device="cuda:0", dtype=torch.int64),
-    ):
-        assert torch.equal(layer(ids), ref_gpu[ids.long()])
+        # Eager parity (M=1, M=2, prefill).
+        for ids in (
+            torch.tensor([5], device="cuda:0", dtype=torch.int32),
+            torch.tensor([5, 127], device="cuda:0", dtype=torch.int32),
+            torch.tensor([[0, 17, 63, 127], [1, 32, 99, 4]], device="cuda:0", dtype=torch.int64),
+        ):
+            assert torch.equal(layer(ids), ref_gpu[ids.long()])
 
-    # CUDA-graph capture and replay parity (M=2 MTP decode shape, zero host sync).
-    static_ids = torch.tensor([1, 2], device="cuda:0", dtype=torch.int32)
-    # Warmup
-    _ = layer(static_ids)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        static_out = layer(static_ids)
-    for pair in ([0, 127], [42, 7], [19, 19]):
-        static_ids.copy_(torch.tensor(pair, device="cuda:0", dtype=torch.int32))
-        graph.replay()
-        assert torch.equal(static_out, ref_gpu[static_ids.long()])
+        # CUDA-graph capture and replay parity (M=2 MTP decode shape, zero host sync).
+        static_ids = torch.tensor([1, 2], device="cuda:0", dtype=torch.int32)
+        _ = layer(static_ids)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            static_out = layer(static_ids)
+        for pair in ([0, 127], [42, 7], [19, 19]):
+            static_ids.copy_(torch.tensor(pair, device="cuda:0", dtype=torch.int32))
+            graph.replay()
+            assert torch.equal(static_out, ref_gpu[static_ids.long()])
+        del graph, static_out, static_ids, layer, method
