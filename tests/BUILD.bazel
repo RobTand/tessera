@@ -27682,6 +27682,8 @@ ts_py_library(
         "//src/tessera:serving/backend",
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/residency",
         "//src/tessera:serving/scheme",
         "//src/tessera:unit_artifact",
         ":_short_conv",

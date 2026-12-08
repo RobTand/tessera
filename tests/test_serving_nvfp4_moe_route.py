@@ -25,7 +25,8 @@ from _short_conv import assert_profile_output, short_conv
 from window_lut_reference import prepare_reference, window_blob
 from window_pack_reference import cut_tail
 
-from serving_nvfp4_moe_route_support import _classes, _layer, _load_wires, _stack, EXPERTS, HIDDEN, INTER, PARTS, SHARDS
+from serving_nvfp4_moe_route_support import (_classes, _layer, _load_wires, _mixed_stack, _stack, EXPERTS, HIDDEN,
+                                             INTER, PARTS, SHARDS)
 
 
 @pytest.fixture(scope="module")
@@ -224,15 +225,19 @@ def test_cpu_is_not_misrepresented_as_native_serving(stack, runtime):
 
 
 @pytest.mark.parametrize("group", ["w13", "w2"])
-def test_expert_rate_matrix_refuses_different_strides_before_intake(stack, group):
+def test_expert_rate_matrix_must_match_its_storage_classes(stack, group):
     import copy
 
     _wires, scheme, _units = stack
     bad = copy.deepcopy(scheme)
     bad["groups"][group]["q256"] = ([[896, 896], [1024, 1024]] if group == "w13"
                                         else [[896], [1024]])
-    with pytest.raises(ValueError, match="experts disagree on their run tables"):
+    with pytest.raises(ValueError, match="class q256 disagrees with storage-ordered group rungs"):
         validate_tessera_moe_scheme(bad, "mixed-stride")
+    _wires, mixed, _blobs = _mixed_stack()
+    declared = validate_tessera_moe_scheme(mixed, "two-class")
+    assert declared["expert_ids"] == [1, 0]
+    assert [c["q256"]["w2"] for c in declared["expert_classes"]] == [[768], [896]]
 
 
 def test_uniform_expert_rate_matrix_is_not_a_new_refusal(stack):
@@ -278,7 +283,8 @@ def test_plan_rate_guard_keeps_down_rate_independent():
 
     assert e2m1_expert_rate_reason([[896, 896, 512], [896, 896, 512]]) is None
     assert "one tile stride" in e2m1_expert_rate_reason([[896, 768, 512], [896, 768, 512]])
-    assert "one schedule per stack" in e2m1_expert_rate_reason([[896, 896, 512], [896, 896, 896]])
+    assert e2m1_expert_rate_reason([[896, 896, 512], [768, 768, 896]]) is None
+    assert "one tile stride" in e2m1_expert_rate_reason([[896, 896, 512], [768, 896, 512]])
 
 
 @pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
@@ -335,3 +341,82 @@ def test_census_records_both_routed_groups(stack, runtime):
     assert layer.tessera_routed_groups == {
         "w13": {"rows": 2 * INTER, "columns": HIDDEN, "experts": EXPERTS, "members": ["gate_proj", "up_proj"]},
         "w2": {"rows": HIDDEN, "columns": INTER, "experts": EXPERTS, "members": ["down_proj"]}}
+
+
+def _two_class_owner(monkeypatch, two_term):
+    """Load a two-class stack through the real intake and finish the real owner on the CPU.
+
+    Only CUDA admission and the native library load are suppressed."""
+    from tessera import routed_fused_e2m1 as fp4
+    from tessera.metadata import NVFP4_T2
+    from tessera.serving import native_ops
+
+    monkeypatch.setattr(native_ops, "require_window_nvfp4_t2_device", lambda *_: None)
+    monkeypatch.setattr(fp4, "fused_routed_e2m1_supported", lambda *_args: None)
+    monkeypatch.setattr(fp4, "_ext", lambda: None)
+    wires, scheme, blobs = _mixed_stack()
+    if two_term:
+        scheme = dict(scheme, activation_contract=NVFP4_T2)
+    layer = _layer()
+    method = _build(scheme, layer)
+    _load(method, layer, wires)
+    if not two_term:
+        layer.w13_input_global_scale.data.fill_(1)
+        layer.w2_input_global_scale.data.fill_(1)
+    method.process_weights_after_loading(layer)
+    return method, layer, validate_tessera_moe_scheme(scheme, "two-class"), blobs
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_two_class_stack_keeps_each_class_rate_and_cut_tail(runtime, monkeypatch, two_term):
+    """Each storage class reads its own run table, stride and cut tail through views of one allocation."""
+    method, layer, _declared, _blobs = _two_class_owner(monkeypatch, two_term)
+    owner = layer.tessera_routed_fused
+    assert [(c.start, c.end) for c in owner.classes] == [(0, 1), (1, 2)]
+    for c, rate in zip(owner.classes, (6, 7)):       # q768 and q896: 6 and 7 bits per tuple code
+        assert c.tile_words_gate_up == c.tile_words_down == 16 * rate * HIDDEN
+        # INTER rows are 256 tuples: half a tile, cut to whole TAIL_TUPLES items.
+        assert c.rows_p_gate_up == INTER // 2 and c.rows_p_down == HIDDEN // 2
+        for part, bundle in (("gate", owner.gate), ("up", owner.up), ("down", owner.down)):
+            words = getattr(c, part).words
+            assert tuple(words.shape) == (1, (INTER // 2) * rate * HIDDEN // 32)
+            assert words.untyped_storage().data_ptr() == bundle.words_all.untyped_storage().data_ptr()
+            assert getattr(c, part).runs[:, 0].tolist() == [rate]
+    assert owner.dispatch is not None
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_two_class_stack_holds_its_inverse_and_routes_storage_ids(runtime, monkeypatch, two_term):
+    """The route holds the owner and one int32 storage inverse, priced as ``4 * experts``
+    (``test_export_routed_resident_pricing``); router IDs reach the owner in storage order (tessera#2726)."""
+    from tessera.serving.residency import resident_storage_bytes
+
+    method, layer, _declared, _blobs = _two_class_owner(monkeypatch, two_term)
+    held = dict(method.resident_tensors(layer))
+    assert held["tessera_expert_inverse"].tolist() == [1, 0]
+    assert held["tessera_expert_inverse"].dtype == torch.int32
+    assert resident_storage_bytes(held.items()) == layer.tessera_routed_fused.resident_bytes() + 4 * EXPERTS
+
+    method.moe.dp_size = method.moe.pcp_size = 1
+    method.moe.is_sequence_parallel = False
+    monkeypatch.setattr(sys.modules["vllm"], "envs", types.SimpleNamespace(VLLM_MOE_SKIP_PADDING=True),
+                        raising=False)
+    context = types.SimpleNamespace(is_padding=torch.tensor([False, False]))
+    monkeypatch.setitem(sys.modules, "vllm.forward_context", types.SimpleNamespace(
+        is_forward_context_available=lambda: True, get_forward_context=lambda: context))
+    seen = []
+    layer.tessera_routed_fused = lambda x, ids, weights, **kwargs: seen.append(ids) or x
+    ids = torch.tensor([[0, 1], [1, 0]])
+    method.apply(layer, torch.zeros(2, HIDDEN), torch.full((2, 2), 0.5), ids, None, None)
+    assert seen[0].tolist() == [[1, 0], [0, 1]]
+
+
+def test_rdna_refuses_a_two_class_stack_before_intake(runtime, monkeypatch):
+    from tessera.serving import rdna_target
+
+    monkeypatch.setattr(rdna_target, "is_rdna_device", lambda _device: True)
+    wires, scheme, _blobs = _mixed_stack()
+    layer = _layer()
+    method = _build(scheme, layer)
+    with pytest.raises(GrammarError, match="RDNA W4A4 serves one expert class per stack"):
+        _load(method, layer, wires)

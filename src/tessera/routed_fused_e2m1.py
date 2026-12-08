@@ -377,11 +377,113 @@ def _refuse_t2_static_global(field: str, value) -> None:
 
 
 @dataclasses.dataclass(frozen=True)
+class _E2M1Operands:
+    """One projection of one class: views of the stack's planes, and its launch tables."""
+    words: torch.Tensor
+    codes: torch.Tensor
+    init: torch.Tensor
+    has_init: torch.Tensor
+    plane: torch.Tensor
+    lut: torch.Tensor
+    scale: torch.Tensor       # T1: the FP32 epilogue ratio; T2: the weight global
+    runs: torch.Tensor
+    desc: torch.Tensor
+
+
+@dataclasses.dataclass(frozen=True)
+class _E2M1Class:
+    """One contiguous storage class ``[start, end)``: its own rates, strides and cut tail."""
+    start: int
+    end: int
+    gate: _E2M1Operands
+    up: _E2M1Operands
+    down: _E2M1Operands
+    tile_words_gate_up: int
+    tile_words_down: int
+    slot_words_gate_up: int
+    slot_words_down: int
+    rows_p_gate_up: int
+    rows_p_down: int
+
+    def named_tensors(self):
+        for part in ("gate", "up", "down"):
+            for field in dataclasses.fields(_E2M1Operands):
+                yield f"{part}.{field.name}", getattr(getattr(self, part), field.name)
+
+
+def _class_operands(full, view, start, end, scale) -> _E2M1Operands:
+    """Views of the full stack's planes over one class, and the class's own run and chunk tables."""
+    codes = full.codes_all if full.codes_all.shape[0] == 1 else full.codes_all[start:end]
+    runs, desc, _tile, _slot = projection_tables(view)
+    return _E2M1Operands(words_by_expert(view), codes, full.init_all[start:end], full.has_init[start:end],
+                         full.scale_plane_all[start:end], full.scale_lut_all[start:end], scale[start:end],
+                         runs, desc)
+
+
+@dataclasses.dataclass(frozen=True)
+class _E2M1ClassKernel:
+    """The routed class dispatcher's binding: one native launch per class, absolute work units."""
+    two_term_act: bool
+    inter: int
+    hidden: int
+
+    def work_shape(self, mode, tokens, index, parameters):
+        return (BM_T2 if self.two_term_act else BM,
+                self.hidden // BN if mode == 2 else self.inter // HALF_ROWS)
+
+    def prepare_input(self, x, a_scale, rows, family, device):
+        raise GrammarError("the E2M1 owner quantizes its own activations")
+
+    def launch(self, mode, x, a_scale, *, index, start, end, prefix, counter, routing, parameters,
+               bm, work_units, empty_scale, a_row_mode, mul_weight, limit, out):
+        _launch_class(mode, parameters["classes"][index], self.hidden if mode == 2 else self.inter, x, a_scale,
+                      routing.offsets[start:end + 1], prefix[start:end + 1], counter, routing,
+                      two_term_act=self.two_term_act,
+                      a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, out=out,
+                      globals_=parameters["globals"], counters=parameters["executed"])
+
+
+def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, counter, routing, *, two_term_act,
+                  a_row_mode, mul_weight, limit, out, globals_, counters) -> None:
+    """One native launch over class ``c``'s experts on the caller's stream; ``rows`` is the projection's N."""
+    lib = _ext()
+    if mode == 2:
+        p0 = p1 = c.down
+        tile_words, slot_words, rows_p = c.tile_words_down, c.slot_words_down, c.rows_p_down
+    else:
+        p0, p1 = c.gate, c.up
+        tile_words, slot_words, rows_p = c.tile_words_gate_up, c.slot_words_gate_up, c.rows_p_gate_up
+    device = out.device
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if two_term_act:
+        launch, extra = lib.routed_fused_forward_fp4_t2, (globals_, counters)
+        q0, q1 = p0.scale.resolve_neg(), p1.scale.resolve_neg()
+    else:
+        launch, extra, q0, q1 = lib.routed_fused_forward_fp4, (), p0.scale, p1.scale
+    launch(
+        int(mode), xq, sfa, p0.words, p1.words, p0.codes, p1.codes,
+        p0.init, p1.init, p0.has_init, p1.has_init, p0.plane, p1.plane, p0.lut, p1.lut,
+        q0, q1, p0.runs, p1.runs, p0.desc, p1.desc,
+        int(rows), int(tile_words), int(slot_words), int(rows_p),
+        offsets, routing.flat_sorted, routing.rw_sorted, prefix, counter,
+        int(routing.top_k), int(a_row_mode), bool(mul_weight), float(limit),
+        out, _sm_count(index), *extra)
+
+
+@dataclasses.dataclass(frozen=True)
 class FusedRoutedE2M1MoE:
     """The fused routed lane of the E2M1 family (``tessera_routed_fused_e2m1``).
 
-    ``gate``/``up``/``down`` are the loader's e2m1 bundles. When
-    ``two_term_act=False`` (T1), ``gs13`` and ``gs2`` are the layer's static
+    ``gate``/``up``/``down`` are the loader's e2m1 bundles in STORAGE expert
+    order; the caller maps router IDs to storage IDs. ``classes`` holds one
+    entry per contiguous storage class (``expert_classes``): each class reads
+    its own rates, tile stride and cut tail through views of the stack's
+    planes. One class launches as one native call per projection; more than
+    one launch through ``routed_class_dispatch`` on the caller's stream, each
+    over its class's slice of the route prefix with absolute work units, so a
+    captured graph replays them with no host read (tessera#2726).
+
+    When ``two_term_act=False`` (T1), ``gs13`` and ``gs2`` are the layer's static
     A-side globals (``scaled_fp4_quant``'s capacity-over-amax, one per GEMM
     input, as the NVFP4 routed route reduces them), ``ratio_*`` are the
     per-expert epilogues ``weight global / A-side global`` in fp32 (frozen at
@@ -400,21 +502,7 @@ class FusedRoutedE2M1MoE:
     gate: object
     up: object
     down: object
-    words_gate: torch.Tensor
-    words_up: torch.Tensor
-    words_down: torch.Tensor
-    runs_gate: torch.Tensor
-    runs_up: torch.Tensor
-    runs_down: torch.Tensor
-    desc_gate: torch.Tensor
-    desc_up: torch.Tensor
-    desc_down: torch.Tensor
-    tile_words_gate_up: int
-    tile_words_down: int
-    slot_words_gate_up: int
-    slot_words_down: int
-    rows_p_gate_up: int
-    rows_p_down: int
+    classes: tuple
     gs13: "torch.Tensor | None"
     gs2: "torch.Tensor | None"
     ratio_gate: "torch.Tensor | None"
@@ -424,46 +512,75 @@ class FusedRoutedE2M1MoE:
     library: str = "e2m1"
     family: str = "e2m1"
     two_term_act: bool = False
+    dispatch: "object | None" = None
 
     @classmethod
-    def from_bundles(cls, gate, up, down, *, gs13=None, gs2=None, activation: str = "silu",
-                     two_term_act: bool = False) -> "FusedRoutedE2M1MoE":
-        reason = fused_routed_e2m1_supported(gate, up, down)
-        if reason is not None:
-            raise GrammarError(f"the fused E2M1 lane refuses this stack: {reason}")
+    def from_bundles(cls, gate, up, down, *, expert_classes=None, gs13=None, gs2=None,
+                     activation: str = "silu", two_term_act: bool = False) -> "FusedRoutedE2M1MoE":
+        """``expert_classes``: the scheme's storage classes; ``None`` is one class of every expert."""
+        from .expert_classes import normalize_expert_classes, validate_gate_up_schedule
+        from .routed_fused import _profile_schedule, grouped_class_view
+
         if activation != "silu":
             raise GrammarError(f"activation {activation!r} is not served; the fused lane computes silu")
+        e = int(down.experts)
+        if expert_classes is None:
+            views = [(0, e, gate, up, down)]
+        else:
+            if any(int(b.experts) != e for b in (gate, up)):
+                raise GrammarError("gate/up/down expert counts disagree")
+            views = []
+            for desc in normalize_expert_classes(expert_classes, e):
+                start, end = desc["start"], desc["end"]
+                g, u, d = (grouped_class_view(b, start, end) for b in (gate, up, down))
+                validate_gate_up_schedule(*desc["q256"]["w13"], int(g.cols), target=f"class [{start}, {end})")
+                for role, b, q in (("gate", g, desc["q256"]["w13"][0]), ("up", u, desc["q256"]["w13"][1]),
+                                   ("down", d, desc["q256"]["w2"][0])):
+                    _profile_schedule(b, q, role)
+                views.append((start, end, g, u, d))
+        for start, end, g, u, d in views:
+            reason = fused_routed_e2m1_supported(g, u, d)
+            if reason is not None:
+                where = "" if len(views) == 1 else f" class [{start}, {end})"
+                raise GrammarError(f"the fused E2M1 lane refuses this stack{where}: {reason}")
         _ext()
         # Hold equal code tables once (tessera#2560): the kernel reads a
         # [1, 16384] table once per CTA and one table for gate and up.
         gate, up, down = (dataclasses.replace(b, codes_all=c) for b, c in zip(
-            (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)], int(down.experts))))
+            (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)], e)))
         device = down.device
         if two_term_act:
             for field, value in (("gs13", gs13), ("gs2", gs2)):
                 _refuse_t2_static_global(field, value)
             for part, bundle in (("gate", gate), ("up", up), ("down", down)):
                 require_positive_scale(bundle.global_all, f"{part} global_all")
-            g13 = g2 = None
+            g13 = g2 = ratios = None
+            scales = (gate.global_all, up.global_all, down.global_all)
         else:
             g13 = _static_global(gs13, device, "gs13")
             g2 = _static_global(gs2, device, "gs2")
-        runs_gate, desc_gate, tw_gate, sw_gate = projection_tables(gate)
-        runs_up, desc_up, _tw_up, sw_up = projection_tables(up)
-        runs_down, desc_down, tw_down, sw_down = projection_tables(down)
-        return cls(gate=gate, up=up, down=down,
-                   words_gate=words_by_expert(gate), words_up=words_by_expert(up),
-                   words_down=words_by_expert(down),
-                   runs_gate=runs_gate, runs_up=runs_up, runs_down=runs_down,
-                   desc_gate=desc_gate, desc_up=desc_up, desc_down=desc_down,
-                   tile_words_gate_up=tw_gate, tile_words_down=tw_down,
-                   slot_words_gate_up=max(sw_gate, sw_up), slot_words_down=sw_down,
-                   rows_p_gate_up=resident_rows(gate)[0], rows_p_down=resident_rows(down)[0],
-                   gs13=g13, gs2=g2,
-                   ratio_gate=None if two_term_act else static_global_ratio(gate.global_all, g13, "gate"),
-                   ratio_up=None if two_term_act else static_global_ratio(up.global_all, g13, "up"),
-                   ratio_down=None if two_term_act else static_global_ratio(down.global_all, g2, "down"),
-                   activation=activation, two_term_act=two_term_act)
+            ratios = scales = (static_global_ratio(gate.global_all, g13, "gate"),
+                               static_global_ratio(up.global_all, g13, "up"),
+                               static_global_ratio(down.global_all, g2, "down"))
+        classes = []
+        for start, end, g, u, d in views:
+            og, ou, od = (_class_operands(full, view, start, end, scale) for full, view, scale in
+                          zip((gate, up, down), (g, u, d), scales))
+            _rg, _dg, tw_gate, sw_gate = projection_tables(g)
+            _ru, _du, _tw_up, sw_up = projection_tables(u)
+            _rd, _dd, tw_down, sw_down = projection_tables(d)
+            classes.append(_E2M1Class(start, end, og, ou, od, tw_gate, tw_down, max(sw_gate, sw_up), sw_down,
+                                      resident_rows(g)[0], resident_rows(d)[0]))
+        dispatch = None
+        if len(classes) > 1:
+            from .routed_class_dispatch import _make_dispatch_resources
+
+            dispatch = _make_dispatch_resources(device, _E2M1ClassKernel(two_term_act, int(gate.rows), int(down.rows)))
+        return cls(gate=gate, up=up, down=down, classes=tuple(classes), gs13=g13, gs2=g2,
+                   ratio_gate=None if ratios is None else ratios[0],
+                   ratio_up=None if ratios is None else ratios[1],
+                   ratio_down=None if ratios is None else ratios[2],
+                   activation=activation, two_term_act=two_term_act, dispatch=dispatch)
 
     @property
     def experts(self) -> int:
@@ -490,21 +607,20 @@ class FusedRoutedE2M1MoE:
                 value = getattr(bundle, field.name)
                 if isinstance(value, torch.Tensor):
                     yield f"{part}.{field.name}", value
-        for field in dataclasses.fields(self):
-            value = getattr(self, field.name)
-            if isinstance(value, torch.Tensor):
-                yield field.name, value
+        yield from self.named_tables()
 
     def named_tables(self):
         """The tensors this lane holds BEYOND the bundles' own planes."""
-        for part in ("gate", "up", "down"):
-            yield f"routed_fused.runs_{part}", getattr(self, f"runs_{part}")
-            yield f"routed_fused.desc_{part}", getattr(self, f"desc_{part}")
-            if not self.two_term_act:
-                yield f"routed_fused.ratio_{part}", getattr(self, f"ratio_{part}")
+        for i, c in enumerate(self.classes):
+            for name, tensor in c.named_tensors():
+                yield f"routed_fused.class_{i}.{name}", tensor
         if not self.two_term_act:
+            for part in ("gate", "up", "down"):
+                yield f"routed_fused.ratio_{part}", getattr(self, f"ratio_{part}")
             yield "routed_fused.gs13", self.gs13
             yield "routed_fused.gs2", self.gs2
+        if self.dispatch is not None:
+            yield "routed_fused.empty_scale", self.dispatch.empty
 
     def resident_bytes(self) -> int:
         from .serving.residency import resident_storage_bytes
@@ -532,39 +648,22 @@ class FusedRoutedE2M1MoE:
     def _launch(self, mode: int, xq: torch.Tensor, sfa: torch.Tensor, routing: _Routing, *,
                 a_row_mode: int, mul_weight: bool, limit: float, out: torch.Tensor,
                 globals_=None, counters=None) -> None:
-        lib = _ext()
-        if mode == 2:
-            b0 = b1 = self.down
-            w0 = w1 = self.words_down
-            r0 = r1 = self.runs_down
-            d0 = d1 = self.desc_down
-            q0 = q1 = self.ratio_down
-            tile_words, slot_words, rows_p = self.tile_words_down, self.slot_words_down, self.rows_p_down
-        else:
-            b0, b1 = self.gate, self.up
-            w0, w1 = self.words_gate, self.words_up
-            r0, r1 = self.runs_gate, self.runs_up
-            d0, d1 = self.desc_gate, self.desc_up
-            q0, q1 = self.ratio_gate, self.ratio_up
-            tile_words, slot_words, rows_p = self.tile_words_gate_up, self.slot_words_gate_up, self.rows_p_gate_up
-        slot = torch.zeros(1, dtype=torch.int32, device=self.device)
-        index = self.device.index if self.device.index is not None else torch.cuda.current_device()
-        if self.two_term_act:
-            launch = lib.routed_fused_forward_fp4_t2
-            q0, q1 = b0.global_all.resolve_neg(), b1.global_all.resolve_neg()
-            extra = (globals_, counters)
-        else:
-            launch = lib.routed_fused_forward_fp4
-            extra = ()
-        launch(
-            int(mode), xq, sfa, w0, w1, b0.codes_all, b1.codes_all,
-            b0.init_all, b1.init_all, b0.has_init, b1.has_init,
-            b0.scale_plane_all, b1.scale_plane_all, b0.scale_lut_all, b1.scale_lut_all,
-            q0, q1, r0, r1, d0, d1,
-            int(b0.rows), int(tile_words), int(slot_words), int(rows_p),
-            routing.offsets, routing.flat_sorted, routing.rw_sorted, routing.superblocks(BM_T2 if self.two_term_act else BM), slot,
-            int(routing.top_k), int(a_row_mode), bool(mul_weight), float(limit),
-            out, _sm_count(index), *extra)
+        bm = BM_T2 if self.two_term_act else BM
+        options = dict(two_term_act=self.two_term_act, a_row_mode=a_row_mode, mul_weight=mul_weight,
+                       limit=limit, out=out, globals_=globals_, counters=counters)
+        if self.dispatch is None:
+            slot = torch.zeros(1, dtype=torch.int32, device=self.device)
+            _launch_class(mode, self.classes[0], (self.down if mode == 2 else self.gate).rows, xq, sfa,
+                          routing.offsets, routing.superblocks(bm), slot, routing, **options)
+            return
+        from .routed_class_dispatch import dispatch_class_projection
+
+        order = range(len(self.classes))
+        dispatch_class_projection(mode, xq, sfa, routing,
+            parameters={"classes": self.classes, "globals": globals_, "executed": counters},
+            starts=[c.start for c in self.classes], ends=[c.end for c in self.classes], issue_order=order,
+            counters=torch.empty((len(self.classes), 2), dtype=torch.int32, device=self.device),
+            resources=self.dispatch, mul_weight=mul_weight, limit=limit, a_row_mode=a_row_mode, out=out)
 
     def _project(self, mode, x, routing, out, row_mode, weighted, limit, counters):
         """Use the caller's T2 terms or quantize the BF16 columns on this rank."""

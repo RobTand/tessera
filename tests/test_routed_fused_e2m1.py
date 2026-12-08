@@ -306,11 +306,10 @@ def test_every_routed_launch_receives_the_bm_route_superblock_prefix(monkeypatch
     monkeypatch.setattr(fe, "_ext", lambda: Recorder())
     monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I, codes_all=None,
-                             init_all=None, has_init=None, scale_plane_all=None, scale_lut_all=None)
+    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I)
+    operands = fe._E2M1Operands(*(torch.empty(0) for _ in dataclasses.fields(fe._E2M1Operands)))
     fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
-    fields.update(gate=bundle, up=bundle, down=bundle, tile_words_gate_up=1, tile_words_down=1,
-                  slot_words_gate_up=1, slot_words_down=1, rows_p_gate_up=1, rows_p_down=1)
+    fields.update(gate=bundle, up=bundle, down=bundle, classes=(fe._E2M1Class(0, E, *(operands,) * 3, *(1,) * 6),))
     moe = fe.FusedRoutedE2M1MoE(**fields)
     ids = torch.tensor([[0, 3], [3, 1], [3, 3]], dtype=torch.int32)
     routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), E, torch.device("cpu"), (fe.BM,))
@@ -338,11 +337,10 @@ def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monk
     monkeypatch.setattr(fe, "_ext", lambda: Recorder())
     monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I, codes_all=None,
-                             init_all=None, has_init=None, scale_plane_all=None, scale_lut_all=None)
+    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I)
+    operands = fe._E2M1Operands(*(torch.empty(0) for _ in dataclasses.fields(fe._E2M1Operands)))
     fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
-    fields.update(gate=bundle, up=bundle, down=bundle, tile_words_gate_up=1, tile_words_down=1,
-                  slot_words_gate_up=1, slot_words_down=1, rows_p_gate_up=1, rows_p_down=1,
+    fields.update(gate=bundle, up=bundle, down=bundle, classes=(fe._E2M1Class(0, E, *(operands,) * 3, *(1,) * 6),),
                   gs13=torch.tensor(2.0), gs2=torch.tensor(4.0))
     moe = fe.FusedRoutedE2M1MoE(**fields)
     assert not hasattr(moe, "counters")
@@ -603,12 +601,14 @@ def test_a_cut_last_tile_serves_bitwise_as_the_whole_tile(q256, cut):
     x = _x(ids.shape[0], H, "random", q256 + 7)
     cut_moe, whole = (_moe(q256, cut, gs13=_gs(x), tail=tail) for tail in (fe.TAIL_TUPLES, rf.TILE_ROWS))
     code_rows, tile, item = (cut[1] - cut[0] if cut else I) // 2, rf.TILE_ROWS, fe.TAIL_TUPLES
-    assert (cut_moe.rows_p_gate_up, cut_moe.rows_p_down) == (-(-code_rows // item) * item, H // 2)
-    assert (whole.rows_p_gate_up, whole.rows_p_down) == (-(-code_rows // tile) * tile, tile)
-    for name in ("words_gate", "words_up", "words_down"):
-        rows_p = cut_moe.rows_p_down if name == "words_down" else cut_moe.rows_p_gate_up
-        assert getattr(cut_moe, name).shape[1] == rows_p * int(getattr(cut_moe, name[6:]).tile_words[0]) // tile
-        assert getattr(cut_moe, name).shape[1] < getattr(whole, name).shape[1]
+    (cut_c,), (whole_c,) = cut_moe.classes, whole.classes
+    assert (cut_c.rows_p_gate_up, cut_c.rows_p_down) == (-(-code_rows // item) * item, H // 2)
+    assert (whole_c.rows_p_gate_up, whole_c.rows_p_down) == (-(-code_rows // tile) * tile, tile)
+    for name in ("gate", "up", "down"):
+        rows_p = cut_c.rows_p_down if name == "down" else cut_c.rows_p_gate_up
+        words = getattr(cut_c, name).words
+        assert words.shape[1] == rows_p * int(getattr(cut_moe, name).tile_words[0]) // tile
+        assert words.shape[1] < getattr(whole_c, name).words.shape[1]
     pairs = [(cut_moe.gate_up(x, ids, rw), whole.gate_up(x, ids, rw))]
     pairs.append((_mode0(cut_moe, x, ids, rw)[0], _mode0(whole, x, ids, rw)[0]))
     xa = _x(ids.numel(), cut_moe.down.cols, "random", q256 + 8)
@@ -632,7 +632,8 @@ def test_each_e2m1_run_table_against_the_reader(q256):
     moe = fe.FusedRoutedE2M1MoE.from_bundles(*bundles, gs13=gs, gs2=gs)
     role = fe.prepare_dense_role(_unit(blobs[2][0]), gs)
     rate, remainder = divmod(q256, 128)
-    for runs in (moe.runs_gate, moe.runs_up, moe.runs_down, role.runs):
+    (c,) = moe.classes
+    for runs in (c.gate.runs, c.up.runs, c.down.runs, role.runs):
         assert runs[:, (0, 4)].tolist() == [[rate, rate + 1 if remainder else 0]] * len(runs)
 
     flat = torch.tensor([1, 0], device="cuda").repeat(width)
