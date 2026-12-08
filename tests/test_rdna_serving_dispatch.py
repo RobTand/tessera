@@ -608,7 +608,7 @@ def test_native_window_dispatches_to_rdna_and_refuses_ineligible_t2(monkeypatch)
         nw.prepare_dense_native_module(compact1, plan1, family=TESSERA_FP8, device="cpu", two_term=True)
 
 
-def test_a4_fragment_index_validation_caches_across_reconstructed_views_and_refuses_mutation():
+def test_a4_fragment_index_validation_caches_across_reconstructed_views_and_refuses_mutation(monkeypatch):
     from tessera.errors import GrammarError
     from tessera.rdna_fragment_wire_a4 import A4Fragment, repack_a4_unit
     from tessera import rdna_regdirect_a4 as a4
@@ -620,9 +620,9 @@ def test_a4_fragment_index_validation_caches_across_reconstructed_views_and_refu
     # Reconstructing A4Fragment inside a custom op from the same validated planes
     # reuses the load-time index validation without invoking .tolist() host syncs.
     rebuilt = A4Fragment(*frag.planes(), frag.rows, frag.window_bits)
-    assert getattr(rebuilt, "_checked_indices", None) is None
-    assert a4._wire(rebuilt) == (1, 1, 4)
-    assert getattr(rebuilt, "_checked_indices", None) is not None
+    with monkeypatch.context() as warm:
+        warm.setattr(torch.Tensor, "tolist", lambda _: pytest.fail("a rebuilt fragment read indices on the host"))
+        assert a4._wire(rebuilt) == (1, 1, 4)
 
     # Any in-place mutation bumps ._version and fails closed on re-validation.
     rebuilt.kperm[0, 0] = rebuilt.kperm[0, 1]
@@ -1770,6 +1770,31 @@ def test_rdna_dense_module_gathers_from_the_planes_apply_reads(monkeypatch, fami
         _gather_module(family, [stack, stack], 130).gather(ids)
 
 
+@pytest.mark.parametrize("family", ["value", "e4m3"])
+def test_one_role_window_owner_checks_its_copied_index_planes_at_construction(monkeypatch, family):
+    """#2593: a first apply() inside HIP graph capture must find the owned index copies checked."""
+    from tessera.errors import GrammarError
+
+    stack, _, _ = _gather_case(family)
+    reads = []
+    tolist = torch.Tensor.tolist
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda t: reads.append(t) or tolist(t))
+    module = _gather_module(family, [stack], 130)
+    assert len(reads) == 3, "construction must read each owned index copy once"
+    # apply() rebuilds the wire from the owner's tensors in the custom op and checks it before the
+    # extension load, which needs ROCm; the check must not read an owned plane on the host.
+    x = torch.ones((2, 128), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="ROCm"):
+        if family == "value":
+            module.apply(x)
+        else:
+            module.apply(x.to(torch.float8_e4m3fn), torch.ones(2))
+    assert len(reads) == 3, "apply() read an owned index plane on the host"
+    stack.wire.kperm[0, 1] = stack.wire.kperm[0, 0]
+    with pytest.raises(GrammarError, match="kperm"):
+        _gather_module(family, [stack], 130)
+
+
 @pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
 def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
     import io
@@ -2034,22 +2059,30 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
             g2.replay()
             torch.cuda.synchronize()
             assert _same_bits(inf_captured, inf_expect)
+        # First nonempty apply() on a freshly prepared single-role owner directly inside
+        # HIP graph capture (with NO prior eager apply()) must perform zero DtoH syncs (#2593).
+        first_rates = (3,) * 32 + (5,) * 32 + (4,) * 32 + (2,) * 32
         if family == "e2m1":
-            # First nonempty apply() on a freshly prepared single-role A4 owner directly inside
-            # HIP graph capture (with NO prior eager apply()) must perform zero DtoH syncs.
             from tessera.serving.rdna_a4_dispatch import prepare_rdna_a4_dense
 
-            unit = _make_lut_unit(rows, 128, rates=(3,) * 32 + (5,) * 32 + (4,) * 32 + (2,) * 32, seed=93)
-            fresh_a4 = prepare_rdna_a4_dense([("vocab", unit)], device=device, input_global=1.0)
-            x_cap = torch.randn((4, 128), device=device, dtype=torch.bfloat16)
-            torch.cuda.synchronize()
-            g_first_apply = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g_first_apply):
-                cap_apply_out = fresh_a4.apply(x_cap)
-            g_first_apply.replay()
-            torch.cuda.synchronize()
-            eager_apply_out = fresh_a4.apply(x_cap)
-            assert _same_bits(cap_apply_out, eager_apply_out)
+            unit = _make_lut_unit(rows, 128, rates=first_rates, seed=93)
+            fresh = prepare_rdna_a4_dense([("vocab", unit)], device=device, input_global=1.0)
+        else:
+            from tessera.serving.rdna_window_dispatch import prepare_rdna_window_dense
+
+            unit = _make_channel_unit(rows, 128, family=family, rates=first_rates, seed=93)
+            fresh = prepare_rdna_window_dense([("vocab", unit)], family=family, device=device)
+        x_cap = (torch.randn((4, 128), device=device, dtype=torch.bfloat16),)
+        if family == "e4m3":  # a quantized activation, so capture loads no quantizer extension
+            x_cap = (x_cap[0].to(torch.float8_e4m3fn), torch.ones((4,), device=device, dtype=torch.float32))
+        torch.cuda.synchronize()
+        g_first_apply = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_first_apply):
+            cap_apply_out = fresh.apply(*x_cap)
+        g_first_apply.replay()
+        torch.cuda.synchronize()
+        eager_apply_out = fresh.apply(*x_cap)
+        assert _same_bits(cap_apply_out, eager_apply_out)
         # Direct native binding must catch temporary expired storage-alias mutations (after del alias)
         # on both expert_offsets and duplicate kperm, and captured graph replay must zero any invalid
         # column slice rather than leaving unwritten output memory if planes are mutated post-capture.
