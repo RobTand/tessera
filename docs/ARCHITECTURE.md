@@ -8570,6 +8570,8 @@ A device-vector receipt qualifies the quantizer at its measured scope. Serving c
 
 Cell lookup resolves an omitted activation ID to the family default and an omitted graph mode to `none`.
 A graph request requires `full_replay`. Nondefault operators and full replay add their names to the cell ID.
+A `full_replay` cell's `executes` comes only from a scoped receipt whose `graph_mode` is `full_replay`.
+Such a receipt is a `--graph-mode full_replay` census (section 5.1.2a). No such cell is published yet.
 Contract v73 publishes the stock NVFP4 T2 override in `stock_activation_overrides` (#2189).
 The table mirrors `ext.STOCK_ACTIVATION_OVERRIDES`.
 Each entry names the checkpoint's `stock_quant_method`, activation operator, stock target, loader and evidence.
@@ -10470,10 +10472,18 @@ derived from the entries and checked, like `executes`: `route_only` when
 nothing attests quality in the cell's regime, else `kl_lower_bound`, else
 `kl_full_vocab`. Contract v67 (tessera#1152) adds a third kind,
 `graph_equality`, for the decode compiled path. It is not a KL bound.
-The record cites the open graph gap and attests no equality, compiled KL, or compiled scope.
-A CUDA-graph serve replays decode batches, so the kind
-is decode-only and refused elsewhere. It carries no top-K number and never
-raises the grade. On the shipped table every decode cell
+An eager-scoped record cites the open graph gap and attests no equality, compiled KL, or compiled scope.
+It is decode-only and refused elsewhere. A compiled-scoped record (tessera#702) is exactly
+`["compiled"]`, sits in a cell whose `runtime.graph_mode` is `full_replay`, and cites a
+`tessera.graph_equals_eager.v2` JSON receipt. A tree test checks the receipt with `graph_receipt.citation_refusal`.
+The receipt must be `equal` by the rule and measured on the cell's image. Every graph arm must also have replayed
+a target graph of the cell's regime, read by total rows as `regime_of_m` reads them: one token for decode, two or more for batch. A compiled-scoped record is allowed in a decode cell and in a batch cell.
+Under one-step MTP every replayed graph is the M = 1 + k batch step. A compiled `full_replay` batch
+cell therefore covers those replays and the prefill outside the graph in one compiled invocation.
+Neither scope carries a top-K number, and neither raises the grade.
+PRI-11: a cell with compiled scope must carry compiled evidence for its own regime, that is, a
+`kl` entry whose `execution_modes` include `compiled` (`contract.compiled_evidence_refusal`,
+checked after every per-cell rule). On the shipped table every cell is eager, and every decode cell
 is `route_only` and cites the open gap
 (`2026-09-30-glm-nightly-cells-and-graph-equivalence.md`) as one
 `graph_equality` record, and no decode cell claims a compiled KL. Two cells were not `route_only`:
@@ -12213,10 +12223,10 @@ What this does not establish:
 
 Receipt: [the release serve's mode NONE](measurements/2026-10-01-glm-release-serve-mode-none.md).
 
-### 5.1.2a A GLM-5.3 graph serve computes what its eager serve computes
+### 5.1.2a A GLM-5.3 or Qwen4 graph serve computes what its eager serve computes
 
 `src/tessera/serving/glm53_graphs.py` (tessera#702). Every cell, census and KL
-receipt was measured eager, so a Tessera GLM-5.3 CUDA-graph serve must run
+receipt was measured eager, so a Tessera GLM-5.3 or Qwen4 CUDA-graph serve must run
 eager's arithmetic, or be refused. Three measured causes, three remedies:
 
 | Cause | Where | Remedy |
@@ -12239,6 +12249,13 @@ graph and `max_model_len <= 32768` (`persistent_topk`'s sampled and radix
 paths are not split). Anything else refuses. An eager serve, and a graph serve
 at `max_model_len <= index_topk`, need no class split.
 
+Qwen4 (`QWEN4_ARCHITECTURES`, vLLM `dae9b505a`) takes causes 1 and 3 unchanged,
+because `Qwen4ExpModel` is not torch-compiled either. The config hook is registered
+for every Qwen4 name and chains to vLLM's own Qwen4 hook. Cause 2 is a Glm5Next rule only.
+The Qwen4 decode step has no host branch on `max_seq_len`, so a Qwen4 graph serve is one class.
+Its `indexer_budget` (2048) bounds the equality set, and contexts above it are the receipt's screen.
+This analysis comes from the source (audit of 2026-12-04). No graph serve of Qwen4 has run yet.
+
 **The receipt.** `src/tessera/graph_receipt.py` is the one home of the
 `tessera.graph_equals_eager.v2` receipt, its rule and `verify(receipt,
 serve)`. It sits outside `tessera.serving` so a producer (PrismaQuant's
@@ -12246,7 +12263,11 @@ ship-card check) can import it without the serving plugin. An arm is equal
 when every choice of both tessera#508 equality passes is bit-identical to a
 choice from an eager run of the same batch. Each captured FULL descriptor also
 requires a successful replay in the same rank, process, owner, and capture
-bound. `verify` re-applies the rule and matches the serve's
+bound. Every eager and graph arm must also be one measurement: each carries the same
+`SHARED_ARM_SCOPE` (speculative tokens, `max_model_len`, `max_num_seqs`, TP size), and each
+arm's image and Tessera source digest equal the header's (`ARM_HEADER_FIELDS`). Only the
+compilation config separates a graph arm from its eager pool (tessera#1226).
+`verify` re-applies the rule and matches the serve's
 image, model config digest, Tessera source digest, compilation config,
 speculative tokens, `max_model_len`, `max_num_seqs`, TP size and fabric
 exactly; nothing is extrapolated. The fabric (v2, CEO decision
@@ -12254,9 +12275,24 @@ dec-1005-003356-6ba2) is what every rank's NCCL banner reported: `socket` or
 `roce` at TP 2 or more, `none` for a one-rank serve. An all-reduce over
 sockets and one over RoCE are two serves, so a receipt on one attests no card
 on the other. A v1 receipt (no fabric) stays readable, but `verify` refuses it
-for a card. Contexts above `index_topk` are a screen only: there eager does
-not reproduce itself.
+for a card. Contexts above the sparse threshold are a screen only: there eager does
+not reproduce itself. The threshold is `index_topk` for GLM-5.3 and `indexer_budget` for Qwen4,
+read by `sparse_threshold` under the config's own key. Nothing in the rule is GLM-shaped.
+Replay coverage reads owner evidence that the tessera#702 observer writes for every V2-runner
+`CudaGraphManager`, whatever the model. A serve with no class split records `max_seq_len: null`.
 
+**The census of a graph serve.** `tools/tessera_route_census.py --graph-mode full_replay`
+requires `--compiled` with compilation mode NONE and `FULL_DECODE_ONLY`.
+A replay writes no record, and vLLM runs an M1 warm-up forward after capture. So the census records the target's launches inside each FULL capture (`install_capture_census`, TP 1, in-process engine), and the generation phase is the one-request capture at the step's M.
+It threads `graph_mode` through `cell_launch_agreement`. Each record is one concrete launch,
+so it joins `full_replay` cells as an eager record joins eager cells, with its shape held to its regime.
+A combined `a+b` pair stays unsupported. A control request then sends a fresh prompt and generates tokens.
+Every record must still show that prompt's prefill shape. Otherwise a generation step ran Python
+and did not replay, and the census refuses (`replay_control_problems`). The receipt stamps
+`compiled_attestation: capture_time_launches_replay_by_graph_receipt`: the replay is the graph receipt's claim.
+`--speculative-config` without `--draft-routes` censuses the body of a pass-through MTP serve
+(Qwen4's BF16 `Qwen4ExpMTP`) at M = k+1. A Tessera-declared draft target is refused there,
+because it reports no route.
 `src/tessera/graph_equality.py` owns the import-safe authoritative case geometry
 and derives the per-case and total choice counts; the runner exposes its `CASES`
 without startup I/O. The producer validates every summary and raw case against

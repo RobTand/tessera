@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import json
+from pathlib import Path
 
 import pytest
 
@@ -26,6 +28,7 @@ def _arm(name="rGR", members=48, replays=1, class_replays=1, cc=None):
     }
     return {
         "name": name, "execution": "graph", "compilation_config": cc or dict(RELEASE_CC),
+        "image": IMAGE, "src_sha256": "s" * 64,
         "dispatch_attempt": "a" * 32,
         "speculative_tokens": 0,
         "max_model_len": 8448, "max_num_seqs": 8, "tensor_parallel_size": 1,
@@ -309,3 +312,159 @@ def test_a_v1_receipt_stays_readable_but_verifies_no_card():
     assert gr.finish(receipt)["verdict"] == "equal"           # still readable
     why = gr.verify(receipt, _serve())
     assert why is not None and "v1" in why and "fabric" in why
+
+
+# ------------------------------------------------------------------ Qwen4 (tessera#702 A2, A3)
+
+
+@pytest.mark.parametrize("text, expected", [
+    ({"index_topk": 2048}, {"index_topk": 2048}),                       # GLM-5.3
+    ({"indexer_budget": 2048, "indexer_compress_ratio": 4}, {"indexer_budget": 2048}),  # Qwen4
+])
+def test_the_sparse_threshold_is_read_under_the_models_own_key(text, expected):
+    assert gr.sparse_threshold(text) == expected
+
+
+@pytest.mark.parametrize("text", [{}, {"index_topk": None}, {"indexer_budget": 0},
+                                  {"index_topk": 2048, "indexer_budget": 2048}])
+def test_a_config_without_exactly_one_sparse_threshold_is_refused(text):
+    with pytest.raises(ValueError, match="exactly one positive sparse threshold"):
+        gr.sparse_threshold(text)
+
+
+def test_owner_evidence_with_no_class_split_proves_replay():
+    """A Qwen4 serve has no max_seq_len class split, so the observer writes ``max_seq_len: null``
+    for the target's and the MTP drafter's graphs; the rule reads that as full coverage."""
+    m2 = dict(mode="FULL", tokens=2, num_reqs=1, max_seq_len=None, uniform_token_count=2,
+              max_query_len=None, num_active_loras=0, num_ubatches=1)
+    m1 = dict(m2, tokens=1, uniform_token_count=1)
+    owners = {
+        "ModelCudaGraphManager@a": dict(capture_complete=True, capture_error=None, captured=[m2],
+                                        replays=[dict(m2, count=9)], replay_failures=[]),
+        "SpeculatorCudaGraphManager@b": dict(capture_complete=True, capture_error=None,
+                                             captured=[m1], replays=[dict(m1, count=9)],
+                                             replay_failures=[]),
+    }
+    graph = {"processes": [dict(rank=0, emitter_rank=0, pid=7, final=True, attempt="c" * 32,
+                                owner_evidence=owners)]}
+    assert gr.replayed_everything(graph, 1, "c" * 32) is True
+    owners["SpeculatorCudaGraphManager@b"]["replays"] = []
+    assert gr.replayed_everything(graph, 1, "c" * 32) is False
+
+
+# ------------------------------------------------------------------ contract citations (tessera#702 B7)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def compiled_citation_refusals(contract, read):
+    """Every compiled graph_equality record of ``contract`` its receipt does not back.
+
+    ``read(path)`` returns the cited receipt's JSON. The contract validator checks the
+    citation's grammar; the wheel ships no docs, so the receipt is checked here, in the tree:
+    equal by the rule, on the cell's image, with target replays in the cell's regime.
+    """
+    return {(cell["id"], entry["receipt"]): why
+            for cell in contract["lane_eligibility"]["cells"]
+            for entry in cell["evidence"]["kl"]
+            if entry["kind"] == "graph_equality" and "compiled" in entry["execution_modes"]
+            and (why := gr.citation_refusal(read(entry["receipt"]), image=cell["runtime"]["image"],
+                                            regime=cell["regime"]))}
+
+
+def _read_tree(path):
+    return json.loads((ROOT / path).read_text())
+
+
+def test_every_compiled_graph_equality_citation_is_an_equal_v2_receipt():
+    contract = json.loads((ROOT / "src/tessera/serving/runtime_contract.json").read_text())
+    assert compiled_citation_refusals(contract, _read_tree) == {}
+
+
+def _mtp_only(receipt):
+    """The receipt with every graph arm's target replays cut to the M = 2 (batch) graphs."""
+    for arm in receipt["arms"]:
+        for process in arm["graph"]["processes"]:
+            owners = process["owner_evidence"]
+            for key in list(owners):
+                kept = [r for r in owners[key]["captured"] if r["uniform_token_count"] == 2]
+                if not kept:
+                    del owners[key]
+                    continue
+                owners[key]["captured"] = kept
+                owners[key]["replays"] = [r for r in owners[key]["replays"]
+                                          if r["uniform_token_count"] == 2]
+    return gr.finish(receipt)
+
+
+@pytest.mark.parametrize("regime", ["decode", "batch"])
+def test_a_citation_must_match_the_cells_image_and_regime(regime):
+    receipt = _receipt()
+    assert gr.replayed_regimes(receipt["arms"][0]) == {"decode", "batch"}
+    assert gr.citation_refusal(receipt, image=IMAGE, regime=regime) is None
+    other = IMAGE.replace("5be13705", "e813795a")
+    assert "not the cell's" in gr.citation_refusal(receipt, image=other, regime=regime)
+    mtp = _mtp_only(_receipt())
+    assert mtp["verdict"] == "equal" and gr.replayed_regimes(mtp["arms"][0]) == {"batch"}
+    why = gr.citation_refusal(mtp, image=IMAGE, regime=regime)
+    assert why is None if regime == "batch" else "replayed no target decode graph" in why
+
+
+def test_the_replay_regime_is_the_forwards_total_rows():
+    """Four one-token requests are a four-row forward: the batch regime, as regime_of_m reads it,
+    never decode."""
+    arm = _arm()
+    four = dict(mode="FULL", tokens=4, num_reqs=4, max_seq_len=None, uniform_token_count=1,
+                max_query_len=None, num_active_loras=0, num_ubatches=1)
+    for owner in arm["graph"]["processes"][0]["owner_evidence"].values():
+        owner.update(captured=[four], replays=[dict(four, count=3)])
+    assert gr.replayed_regimes(arm) == {"batch"}
+
+
+def test_a_citation_of_an_unequal_or_v1_receipt_is_refused():
+    cell = {"id": "c", "regime": "decode", "runtime": {"image": IMAGE}, "evidence": {"kl": [
+        {"kind": "graph_equality", "execution_modes": ["compiled"], "receipt": "r.json"}]}}
+    contract = {"lane_eligibility": {"cells": [cell]}}
+    assert compiled_citation_refusals(contract, lambda _: _receipt()) == {}
+    unequal = _receipt(_arm(members=47))
+    assert "not equal" in compiled_citation_refusals(contract, lambda _: unequal)[("c", "r.json")]
+    v1 = {**_receipt(), "schema": gr.SCHEMA_V1}
+    assert gr.SCHEMA_V1 in compiled_citation_refusals(contract, lambda _: v1)[("c", "r.json")]
+    # An eager graph_equality record cites the open gap (prose) and is not read here.
+    cell["evidence"]["kl"][0]["execution_modes"] = ["eager"]
+    assert compiled_citation_refusals(contract, lambda _: unequal) == {}
+
+
+# ------------------------------------------------------------------ shared arm scope (tessera#1226)
+
+
+@pytest.mark.parametrize("field", gr.SHARED_ARM_SCOPE)
+def test_a_mixed_scope_receipt_is_not_one_measurement(field):
+    """An eager pool measured at another scope does not judge the graph arm: finish and verify
+    read one rule, and only the compilation config may differ between arms."""
+    receipt = _receipt()
+    receipt["eager_pool"][0][field] = 99
+    assert gr.finish(copy.deepcopy(receipt))["verdict"] == "not_equal"
+    why = gr.verify(receipt, _serve())
+    assert "not one measurement" in why and f"differing ['{field}']" in why
+    receipt = _receipt()
+    del receipt["eager_pool"][1][field]
+    assert f"missing ['{field}']" in gr.verify(receipt, _serve())
+    # The compilation config is what separates the arms: it differs by design.
+    assert _receipt()["eager_pool"][0]["compilation_config"] is None
+    assert gr.verify(_receipt(), _serve()) is None
+
+
+@pytest.mark.parametrize("field, value", [("image", IMAGE.replace("5be13705", "e813795a")),
+                                          ("src_sha256", "t" * 64)])
+def test_an_arm_from_another_image_or_tree_is_not_this_receipts_measurement(field, value):
+    receipt = _receipt()
+    receipt["eager_pool"][1][field] = value
+    assert gr.finish(copy.deepcopy(receipt))["verdict"] == "not_equal"
+    assert f"differing ['{field}']" in gr.verify(receipt, _serve())
+    receipt = _receipt()
+    del receipt["arms"][0][field]
+    assert f"missing ['{field}']" in gr.verify(receipt, _serve())
+    receipt = _receipt()
+    receipt["runtime"]["image"] = None
+    assert "malformed receipt header" in gr.verify(receipt, _serve())

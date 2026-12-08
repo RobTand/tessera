@@ -35,7 +35,18 @@ only negative signal a closed-world table has and is not a failure. Compiled
 dense agreement is unsupported: its trace combines launches as ``a+b`` for a
 graph serving every M. A compiled routed-MoE record may agree only when its
 cell and observation name a single launch. Unsupported observations are counted
-as unattested and retain their exact records.
+as unattested and retain their exact records. A CUDA-graph-only serve
+(compilation mode NONE, ``FULL_DECODE_ONLY``) censused with ``--graph-mode
+full_replay`` (tessera#702) is the exception: no trace ran, so every record is
+one concrete launch. A replay writes no record and vLLM runs an M1 warm-up
+after capture, so the generation phase is the target's launches recorded
+inside its FULL capture at the step's M (``install_capture_census``; TP 1,
+in-process engine). Those launches join
+``full_replay`` cells as eager records join eager cells. A control request
+(a fresh prompt, then generated tokens) must leave every record at its
+prefill shape, or a generation step ran Python and did not replay
+(``replay_control_problems``). The graph receipt (``tessera.graph_receipt``)
+attests the replay itself.
 
 AND ONE QUESTION THE PER-MODULE CHECK CANNOT ASK.  Everything above is a check
 on AGREEMENT, and agreement is what a void experiment produces: every regime
@@ -105,6 +116,10 @@ the draft was not engaged and is refused; an M1 draft call is inconsistent with
 k = 1 and is refused.  The receipt stamps ``decode_regime_served: false``,
 ``num_speculative_tokens`` and ``generation_step_m`` so its scope travels with
 it: the one-row attestation belongs to a census taken without a draft.
+``--speculative-config`` without ``--draft-routes`` censuses the body alone
+under the same plan (tessera#702: Qwen4's MTP draft is BF16 pass-through, with
+no route to observe). A checkpoint that declares a Tessera draft target is
+refused there, because that target reports no route.
 
 Run it inside the serving image with the plugin installed, through
 ``experiments/tessera_plugin_run.sh`` (the same container the KL dumps ran in);
@@ -372,6 +387,31 @@ def draft_worker_inventory(worker, targets):
             "lane_refusals": lane_refusals(draft)}
 
 
+def draft_tessera_modules(worker):
+    """Runs inside the worker: every module of the loaded draft that Tessera serves.
+
+    vLLM ``dae9b505a`` can install the target's ``lm_head`` (and its embedding)
+    on the drafter (``spec_decode/eagle/utils.share_target_lm_head``), so a
+    Tessera target module can run inside a draft whose own weights pass
+    through. Every module Tessera serves holds a Tessera quant method, and
+    only Tessera methods write route records, so the method is the test.
+    """
+    draft = worker.get_draft_model()
+    if draft is None:
+        raise ValueError("the worker has no draft model to inspect")
+    return sorted(name for name, module in draft.named_modules()
+                  if type(getattr(module, "quant_method", None)).__module__.startswith("tessera"))
+
+
+def body_only_draft_problems(names_by_rank):
+    """Why a body-only MTP census cannot attest this serve: its draft runs Tessera modules."""
+    return [f"{'' if len(names_by_rank) == 1 else f'rank {rank} '}the MTP draft runs Tessera "
+            f"module(s) {names[:3]} (a shared target lm_head or embedding, or a declared draft "
+            "target), which a body-only census does not observe; census the draft with "
+            "--draft-routes or pass those modules through"
+            for rank, names in enumerate(names_by_rank) if names]
+
+
 def clear_draft_route_records(worker):
     """Remove only stale route telemetry before a measured draft forward.
 
@@ -530,10 +570,10 @@ def parse_mtp_speculative_config(raw, *, world):
     allowed = {"method", "num_speculative_tokens", "draft_tensor_parallel_size",
                "attention_backend", "kv_cache_dtype", "moe_backend"}
     if not isinstance(value, dict) or set(value) - allowed:
-        raise ValueError("--speculative-config must use only the supported GLM MTP fields")
+        raise ValueError("--speculative-config must use only the supported one-step MTP fields")
     if value.get("method") != "mtp" or type(value.get("num_speculative_tokens")) is not int \
             or value["num_speculative_tokens"] != 1:
-        raise ValueError("draft census requires method mtp and exactly one speculative token")
+        raise ValueError("an MTP census requires method mtp and exactly one speculative token")
     if type(world) is not int or world < 1:
         raise ValueError("draft census needs a positive tensor-parallel world")
     draft_world = value.get("draft_tensor_parallel_size", 1)
@@ -1137,7 +1177,7 @@ def _capability_or_none(torch):
 def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
                             declared_rungs, record_owners, families_by_route,
                             runtime_image=None, execution_mode=None, kernel_build=None,
-                            world_size: int = 1):
+                            world_size: int = 1, graph_mode="none"):
     """Check each observed structure against its own cells, using declared owners.
 
     This aggregates existing per-structure checks; it publishes no new cells.
@@ -1156,6 +1196,8 @@ def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
     runtime = {"image": runtime_image, "execution_mode": execution_mode}
     if kernel_build is not None:
         runtime["kernel_build"] = kernel_build
+    if graph_mode != "none":
+        runtime["graph_mode"] = graph_mode
     if world_size != 1:
         runtime["world_size"] = world_size
     blocks, problems = {}, []
@@ -1172,7 +1214,7 @@ def all_structure_agreement(records_by_phase, *, cells, phase_regimes, platform,
                 platform=platform, structure=structure, rungs_by_module=rungs,
                 families_by_route=families_by_route,
                 runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
-                world_size=world_size,
+                world_size=world_size, graph_mode=graph_mode,
                 symbol_alias=census_symbol_base if structure == "routed_moe" else None)
             phases.update(block["phases"])
             verdicts.append(block["agrees"])
@@ -1312,6 +1354,140 @@ def torch_trace_active(*, compiled, compilation_config):
     only. Replay runs no Python.
     """
     return bool(compiled) and not torch_compile_disabled_by_config(compilation_config)
+
+
+#: The cell graph modes a census can attest (``contract.cell_runtime_scope``).
+GRAPH_MODES = ("none", "full_replay")
+#: The one CUDA-graph mode a full_replay census was inspected under (tessera#702): FULL decode
+#: graphs, prefill outside the graph (and, under compilation mode NONE, eager).
+FULL_REPLAY_CUDAGRAPH_MODE = "FULL_DECODE_ONLY"
+
+
+def graph_mode_refusal(graph_mode, *, compiled, compilation_config):
+    """Why this run cannot attest ``graph_mode``, or None.
+
+    ``full_replay`` reads each module's launch at capture, which is a concrete
+    shape only when no Torch trace ran, and it holds the generation phase to
+    the FULL decode graph only under :data:`FULL_REPLAY_CUDAGRAPH_MODE`.
+    """
+    if graph_mode == "none":
+        return None
+    if not compiled or torch_trace_active(compiled=compiled, compilation_config=compilation_config):
+        return "needs --compiled with compilation_config mode NONE (CUDA graphs, no Torch trace)"
+    mode = compilation_config.get("cudagraph_mode")
+    if not isinstance(mode, str) or mode.upper() != FULL_REPLAY_CUDAGRAPH_MODE:
+        return f"needs cudagraph_mode {FULL_REPLAY_CUDAGRAPH_MODE}, got {mode!r}"
+    return None
+
+
+def install_capture_census(cudagraph_utils, observe=None, fields=None):
+    """Record the target's route records at each FULL capture, keyed by its descriptor.
+
+    A replay writes no record, and vLLM ``dae9b505a`` runs an M1 dummy forward
+    after ``capture_model`` (``gpu_worker``), so the records left when ``LLM()``
+    returns are not the captured launches. The target's
+    ``ModelCudaGraphManager.capture`` names the model; the base capture loop
+    calls each descriptor's ``forward_fn(FULL)`` inside the capture. Only the
+    routes emitted during that call are kept (``telemetry.observe_routes``):
+    a record written before it, such as ``compute_logits``' ``lm_head`` record
+    from startup profiling, is not the captured forward's. Host metadata only.
+    In-process engines only: a worker in another process never sees this patch.
+    Returns ``{(num_tokens, num_reqs): records}``, filled as the engine captures.
+    """
+    if observe is None:
+        from tessera.serving.telemetry import ROUTE_FIELDS, observe_routes
+        observe, fields = observe_routes, ROUTE_FIELDS
+    base, model_manager = cudagraph_utils.CudaGraphManager, cudagraph_utils.ModelCudaGraphManager
+    model_capture, capture = model_manager.capture, base.capture
+    captured, state = {}, {"model": None}
+
+    def capture_target(self, model, *args, **kwargs):
+        state["model"] = model
+        try:
+            return model_capture(self, model, *args, **kwargs)
+        finally:
+            state["model"] = None
+
+    def capture_with_census(self, create_forward_fn, *args, **kwargs):
+        model = state["model"] if isinstance(self, model_manager) else None
+        if model is None:
+            return capture(self, create_forward_fn, *args, **kwargs)
+
+        def create(desc):
+            forward_fn = create_forward_fn(desc)
+
+            def forward(mode):
+                if getattr(mode, "name", None) != "FULL":
+                    return forward_fn(mode)
+                with observe() as events:
+                    out = forward_fn(mode)
+                names = {id(module): name for name, module in model.named_modules()}
+                records = {}
+                for layer, values in events:  # the last emission per module wins
+                    if id(layer) in names and values is not None:
+                        record = {k: v for k, v in values.items() if k in fields}
+                        if hasattr(layer, "tessera_routed_groups"):
+                            record["routed_groups"] = layer.tessera_routed_groups
+                        records[names[id(layer)]] = record
+                captured[(desc.num_tokens, desc.num_reqs)] = records
+                return out
+            return forward
+        return capture(self, create, *args, **kwargs)
+
+    model_manager.capture = capture_target
+    base.capture = capture_with_census
+    return captured
+
+
+def generation_capture(captured, step_m):
+    """The records of the one-request FULL capture at the generation step's M, or raise."""
+    records = captured.get((step_m, 1))
+    if records is None:
+        raise SystemExit(f"full_replay: no FULL capture of one request at M{step_m}; captured "
+                         f"(tokens, requests) {sorted(captured)}")
+    return records
+
+
+def replay_control_problems(records_by_rank, *, prompt_m, generated_tokens):
+    """Why a full_replay census's control request shows that generation did not replay.
+
+    The control is a fresh prompt of ``prompt_m`` tokens that shares no
+    prefix block with the census prompt, then two or more generated tokens.
+    A replayed step runs no Python, so after it every record still holds the
+    control's prefill. A record at any other M ran Python on a generation
+    step, so its graph did not replay, and the capture-time read does not
+    describe that step.
+    """
+    problems = []
+    if type(generated_tokens) is not int or generated_tokens < 2:
+        problems.append(f"replay control generated {generated_tokens!r} token(s); no "
+                        "generation step ran, so no replay was observed")
+    from tessera.serving.scheme import parse_eager_shape
+    for rank, records in enumerate(records_by_rank):
+        tag = "" if len(records_by_rank) == 1 else f"rank {rank} "
+        for name, record in sorted(records.items()):
+            try:
+                m = parse_eager_shape(record.get("shape"))[0]
+            except ValueError as exc:
+                problems.append(f"{tag}replay control: {name} {exc}")
+                continue
+            if m != prompt_m:
+                problems.append(
+                    f"{tag}replay control: {name} last ran Python at M{m}, not the control "
+                    f"prefill M{prompt_m}: a generation step ran Python, so its CUDA graph "
+                    "did not replay")
+    return problems
+
+
+def compiled_attestation(*, compiled, compilation_config, graph_mode="none"):
+    """What a non-eager census attests about the shapes it recorded; None for eager."""
+    if not compiled:
+        return None
+    if torch_trace_active(compiled=compiled, compilation_config=compilation_config):
+        return "routes_only_shapes_unattested"
+    if graph_mode == "full_replay":
+        return "capture_time_launches_replay_by_graph_receipt"
+    return "capture_time_shapes_unattested"
 
 
 def engine_backend_kwargs(args):
@@ -1494,7 +1670,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                                  allow_fallback_decoder=False, expect_modules=None,
                                  required_lanes=(), lane_decoders=None, manifest_lanes=(),
                                  require_decoder=(), draft=None, kernel_build=None, module_schemes=None,
-                                 declared_contracts=None):
+                                 declared_contracts=None, graph_mode="none"):
     """Every check a census makes on what its forwards recorded, without an engine or device.
 
     ``main`` gathers the observations -- per-rank route records per phase,
@@ -1507,6 +1683,9 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     ``compilation_config`` separates the Torch trace from CUDA-graph-only
     capture: only a real trace takes the shape-polymorphic arm, while a
     graph-only run keeps concrete shapes and states capture time only.
+    ``graph_mode`` ``full_replay`` (tessera#702) joins those capture-time
+    launches to ``full_replay`` cells; the caller reads the generation phase at
+    capture (``main``), because a replay writes no record.
     """
     from tessera.metadata import module_activation_contract
     from tessera.serving.dispatch_spec import STRUCTURE_DENSE, launch_pairs
@@ -1653,7 +1832,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 for rank, by_phase in enumerate(record_owner_by_rank)
                 for n, owner in by_phase[phase].items()}
         for phase in phases_by_rank}
-    if compiled and not trace:
+    if compiled and not trace and graph_mode == "none":
         problems.append(
             "cuda-graph-only capture states capture time only: replay runs no Python, "
             "so concrete shapes grant no logical row credit")
@@ -1698,7 +1877,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
         declared_rungs=declared_rungs, record_owners=record_owner_world,
         families_by_route=families_by_route,
         runtime_image=runtime_image, execution_mode=execution_mode, kernel_build=kernel_build,
-        world_size=agreement_world)
+        world_size=agreement_world, graph_mode=graph_mode)
     if invalid_structure or invalid_topology:
         agreement["agrees"] = False
     problems.extend(agreement_problems)
@@ -1840,6 +2019,14 @@ def parse_args(argv=None, env=None):
                          "It keeps CUDA graphs but disables the Torch trace. "
                          "Its records keep capture shapes. Replay runs no Python. "
                          "The census states capture time only.")
+    ap.add_argument("--graph-mode", choices=GRAPH_MODES, default="none",
+                    help="the cell graph_mode this census attests. none (default): the "
+                         "records join eager or traced cells. full_replay: a CUDA-graph-only "
+                         "serve (--compiled, compilation mode NONE, cudagraph_mode "
+                         f"{FULL_REPLAY_CUDAGRAPH_MODE}, TP 1, in-process engine); the "
+                         "generation phase is the target's launches recorded inside its FULL "
+                         "capture at the step's M, and joins full_replay cells. "
+                         "Replay is attested by the graph receipt, not here.")
     ap.add_argument("--allow-fallback-decoder", action="store_true",
                     help="accept a module decoded by the pure-torch fallback instead of the "
                          "native span-2 kernel; without it a fallback serve REFUSES, because a "
@@ -1887,7 +2074,10 @@ def parse_args(argv=None, env=None):
     ap.add_argument("--language-model-only", action="store_true",
                     help="pass stock language_model_only=True; receipt records text-only scope")
     ap.add_argument("--speculative-config", default=None, metavar="JSON",
-                    help="explicit one-step GLM MTP speculative_config JSON; requires --draft-routes")
+                    help="explicit one-step MTP speculative_config JSON. With --draft-routes the "
+                         "GLM draft is censused too; without it the census attests the body "
+                         "only, at M = k+1, and refuses a checkpoint that declares a Tessera "
+                         "draft target (its records would be missing)")
     ap.add_argument("--draft-routes", action="store_true",
                     help="also observe the separate stock Glm5NextMTP draft on every worker")
     ap.add_argument("--draft-batch-prompts", type=int, default=0, metavar="N",
@@ -1923,8 +2113,19 @@ def parse_args(argv=None, env=None):
             ap.error("--draft-batch-prompts must be nonnegative")
         if args.max_num_seqs and args.draft_batch_prompts > args.max_num_seqs:
             ap.error("--draft-batch-prompts exceeds --max-num-seqs")
-    elif args.speculative_config is not None or args.draft_batch_prompts:
-        ap.error("--speculative-config and --draft-batch-prompts require --draft-routes")
+    elif args.draft_batch_prompts:
+        ap.error("--draft-batch-prompts requires --draft-routes")
+    elif args.speculative_config is not None:
+        # A body-only MTP census (tessera#702 A4): the draft is not observed, so its weights
+        # must pass through; a declared draft target has no record and is refused below.
+        try:
+            args.speculative_config = parse_mtp_speculative_config(
+                args.speculative_config, world=args.tensor_parallel_size)
+        except ValueError as exc:
+            ap.error(str(exc))
+        if args.prompt_tokens <= args.speculative_config["num_speculative_tokens"] + 1:
+            ap.error("--prompt-tokens must exceed the k+1 tokens of one MTP generation step, "
+                     "or prefill and generation are the same shape")
     # A byte count, refused where it is typed: a negative budget would reach the
     # engine as a nonsense cap, and a census is two 85-160 s model loads.
     if args.kv_cache_memory_bytes < 0:
@@ -1965,6 +2166,18 @@ def parse_args(argv=None, env=None):
         ap.error(f"--runtime-image {args.runtime_image}: {exc}")
     if args.compilation_config is not None and not args.compiled:
         ap.error("--compilation-config requires --compiled (an eager engine has no compilation)")
+    why = graph_mode_refusal(args.graph_mode, compiled=args.compiled,
+                             compilation_config=args.compilation_config)
+    if not why and args.graph_mode == "full_replay" and args.tensor_parallel_size != 1:
+        why = "records captures in-process, so it needs --tensor-parallel-size 1"
+    if why:
+        ap.error(f"--graph-mode {args.graph_mode}: {why}")
+    if args.speculative_config is not None and torch_trace_active(
+            compiled=args.compiled, compilation_config=args.compilation_config):
+        # The receipt states generation_step_m and decode_regime_served from the plan, and only
+        # a concrete shape proves the generation step ran at that M; a trace records M*.
+        ap.error("an MTP census needs concrete shapes: eager, or --compiled with "
+                 "compilation_config mode NONE (no Torch trace)")
     # No refusal for mode NONE here: a CUDA-graph-only run loads and measures,
     # and the census below states capture time only (issue #1062). The refusal
     # lives where the bytes are decided, as a problem, never as a parse error.
@@ -2211,13 +2424,21 @@ def _run_census(args, checkpoint):
     # topology these kwargs are ``tensor_parallel_size=1`` and nothing else --
     # the engine's own default -- so a command line written before the topology
     # group existed builds the same engine it always did.
+    captured = None
+    if args.graph_mode == "full_replay":
+        if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") != "0":
+            raise SystemExit("full_replay records captures in this process: the engine must run "
+                             "in-process (VLLM_ENABLE_V1_MULTIPROCESSING=0)")
+        from vllm.v1.worker.gpu import cudagraph_utils
+        captured = install_capture_census(cudagraph_utils)
     llm = LLM(model=str(load_path), enforce_eager=not args.compiled, max_model_len=args.max_model_len,
               seed=0, **memory_budget_kwargs(args), **scheduler_kwargs(args),
               **compilation_kwargs(args), **engine_backend_kwargs(args), **engine_scope_kwargs(args),
               **topology_kwargs(args),
-              **({"speculative_config": args.speculative_config} if args.draft_routes else {}))
+              **({"speculative_config": args.speculative_config}
+                 if args.speculative_config is not None else {}))
     _verify_loaded_engine_binding(llm, load_path, Path(args.tokenizer or load_path),
-                                  args.speculative_config if args.draft_routes else None)
+                                  args.speculative_config)
 
     # CHECKPOINT NAMES ARE NOT MODULE NAMES, and this join is made in module
     # space.  ``config_groups`` targets are written in the CHECKPOINT's
@@ -2264,8 +2485,7 @@ def _run_census(args, checkpoint):
     # under the one-step MTP draft there is no one-row forward to ask for, so
     # the generation phase expects k+1 and prefill the prompt (``census_phase_plan``).
     try:
-        phase_plan = census_phase_plan(
-            args.speculative_config if args.draft_routes else None, prompt_tokens=len(ids))
+        phase_plan = census_phase_plan(args.speculative_config, prompt_tokens=len(ids))
     except ValueError as exc:
         raise SystemExit(f"census phase plan: {exc}") from exc
 
@@ -2275,6 +2495,12 @@ def _run_census(args, checkpoint):
     # world size 8.  The list is kept whole from here down; the head's element
     # is still what the single-rank receipt publishes, byte for byte.
     phases_by_rank = {}
+    # A FULL replay runs no Python, so a replayed step writes no record: under full_replay the
+    # generation phase is the launches the target CAPTURED at the generation step's M, recorded
+    # inside the capture (install_capture_census). Its shapes are held to that M like any other.
+    step_m = 1 + (args.speculative_config or {}).get("num_speculative_tokens", 0)
+    captured_by_rank = ([generation_capture(captured, step_m)]
+                        if captured is not None else None)
     # One forward over M = len(ids) rows, sample one token, stop.
     outs = llm.generate([prompt], SamplingParams(max_tokens=1, temperature=0.0))
     phases_by_rank[batch_phase] = llm.collective_rpc(on_every_rank_model(census))
@@ -2292,8 +2518,20 @@ def _run_census(args, checkpoint):
         if args.draft_routes:
             draft_observer_arms["decode_arm"] = llm.collective_rpc(
                 disarm_draft_forward_observer)
-    phases_by_rank[decode_phase] = llm.collective_rpc(on_every_rank_model(census))
+    phases_by_rank[decode_phase] = (captured_by_rank if captured_by_rank is not None
+                                    else llm.collective_rpc(on_every_rank_model(census)))
     generated = outs[0].outputs[0].text
+    control = None
+    if args.graph_mode == "full_replay":
+        # THE CONTROL FOR THE CAPTURE READ. A fresh prompt (rotated by one token, so no prefix
+        # block is shared and its prefill runs in full) and a few generated tokens; afterwards
+        # every record must still hold that prefill, or a generation step ran Python.
+        control_ids = ids[1:] + ids[:1]
+        control_out = llm.generate([{"prompt_token_ids": control_ids}],
+                                   SamplingParams(max_tokens=4, temperature=0.0))
+        control = {"prompt_m": len(control_ids),
+                   "generated_tokens": len(control_out[0].outputs[0].token_ids),
+                   "records_by_rank": llm.collective_rpc(on_every_rank_model(census))}
     if args.draft_routes and args.draft_batch_prompts:
         llm.collective_rpc(arm_draft_forward_observer,
                            args=(list(draft_declared), prefixes))
@@ -2306,6 +2544,8 @@ def _run_census(args, checkpoint):
     # Load facts, so once and after the forwards: which modules' lane refused
     # to prepare, and why.  Same for every phase by construction.
     refusals_by_rank = llm.collective_rpc(on_every_rank_model(lane_refusals))
+    draft_tessera = (llm.collective_rpc(draft_tessera_modules)
+                     if args.speculative_config is not None and not args.draft_routes else None)
     identities = llm.collective_rpc(on_every_rank_model(rank_identity, str(load_path)))
     topo_problems = identity_topology_problems(
         identities, require_world_size=True, platform=served_platform,
@@ -2344,6 +2584,7 @@ def _run_census(args, checkpoint):
         runtime_image=args.runtime_image, execution_mode=args.execution_mode,
         kernel_build=args.kernel_build,
         compiled=args.compiled, compilation_config=args.compilation_config,
+        graph_mode=args.graph_mode,
         cells=load_serving_contract()["lane_eligibility"]["cells"],
         contract_for=contract_for, expected=_expected, symbol_for=symbol_for,
         symbol_base=moe_route.census_symbol_base,
@@ -2360,6 +2601,12 @@ def _run_census(args, checkpoint):
                 "supported_families": {TESSERA_FP8, TESSERA_BF16}}
                if args.draft_routes else None))
     problems.extend(checked["problems"])
+    if draft_tessera is not None:
+        problems.extend(body_only_draft_problems([draft_tessera[i] for i in order]))
+    if control is not None:
+        problems.extend(replay_control_problems(
+            [control["records_by_rank"][i] for i in order],
+            prompt_m=control["prompt_m"], generated_tokens=control["generated_tokens"]))
     histogram, histogram_by_rank = checked["histogram"], checked["histogram_by_rank"]
     record_owner, engagement = checked["record_owner"], checked["lane_engagement"]
     decoder_coverage, agreement = checked["decoder_coverage"], checked["cell_launch_agreement"]
@@ -2379,11 +2626,9 @@ def _run_census(args, checkpoint):
         # observation (mode NONE) attests capture time only: replay runs no
         # Python, so its shapes state no logical rows.
         "compilation_config": args.compilation_config,
-        "compiled_attestation": (
-            "routes_only_shapes_unattested"
-            if torch_trace_active(compiled=args.compiled,
-                                  compilation_config=args.compilation_config)
-            else ("capture_time_shapes_unattested" if args.compiled else None)),
+        "compiled_attestation": compiled_attestation(
+            compiled=args.compiled, compilation_config=args.compilation_config,
+            graph_mode=args.graph_mode),
         # WHAT THE ENGINE WAS ALLOWED TO SPEND, and whether the KV cache was
         # bounded separately from the fraction that leaves room for it.  A
         # receipt whose budget is inferred from whoever typed the command is
@@ -2448,9 +2693,17 @@ def _run_census(args, checkpoint):
     }
     if args.kernel_build is not None:
         receipt["runtime"]["kernel_build"] = args.kernel_build
+    if args.graph_mode != "none":
+        receipt["runtime"]["graph_mode"] = args.graph_mode
+        receipt["phase_sources"] = {phase_plan["generation_phase"]: "graph_capture"}
+        receipt["captured_descriptors"] = [list(key) for key in sorted(captured)]
+        receipt["replay_control"] = {
+            "prompt_m": control["prompt_m"], "generated_tokens": control["generated_tokens"],
+            "shapes": sorted({str(r.get("shape")) for records in control["records_by_rank"]
+                              for r in records.values()})}
     if draft_receipt is not None:
         receipt["draft"] = draft_receipt
-    if args.draft_routes:
+    if args.speculative_config is not None:
         # THE SCOPE TRAVELS WITH THE RECEIPT.  Under the one-step MTP draft no
         # forward is one row, so this census attests the generation step at
         # k+1 on the batch cells and says, as a value, that it served no decode
