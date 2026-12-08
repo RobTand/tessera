@@ -533,3 +533,104 @@ def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypa
     active.model_config = target_model_cfg
     active.quant_config = Config({"language_model.model.layers.0.self_attn.qkv_proj": {"structure": "dense"}})
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
+
+
+def test_qwen4_embedding_gather_with_cached_units_and_partition(tmp_path, monkeypatch):
+    from tessera import cached_unit, serving_parts
+
+    src = tmp_path / "source"
+    src.mkdir()
+    layer0 = "model.language_model.layers.0.mlp.shared_expert.down_proj.weight"
+    layer1 = "model.language_model.layers.1.mlp.shared_expert.down_proj.weight"
+    gen = torch.Generator().manual_seed(2748)
+    w_embed = torch.randn(96, 64, generator=gen).bfloat16()
+    w_head = w_embed.flip([0]).contiguous()
+    w0 = torch.randn(64, 64, generator=gen).bfloat16()
+    w1 = torch.randn(64, 64, generator=gen).bfloat16()
+    save_file(
+        {QWEN4_KEY: w_embed, "lm_head.weight": w_head, layer0: w0, layer1: w1},
+        src / "model.safetensors",
+    )
+    config = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {"hidden_size": 64, "vocab_size": 96, "tie_word_embeddings": False},
+        "tie_word_embeddings": False,
+    }
+    (src / "config.json").write_text(json.dumps(config))
+
+    plan = {
+        layer0: {"grid": "E4M3", "q256": 960},
+        layer1: {"grid": "E4M3", "q256": 960},
+        QWEN4_KEY: {"grid": "E4M3", "q256": 960},
+        "lm_head.weight": "PASSTHROUGH",
+    }
+    sidecar = tmp_path / "plan.json"
+    sidecar.write_text(json.dumps(plan))
+
+    def run_export(out, *extra):
+        monkeypatch.setattr(export_serving, "output_partitions", lambda census, name: [64])
+        monkeypatch.setattr(
+            sys, "argv",
+            ["export", str(src), str(out), "--plan-json", str(sidecar),
+             "--device", "cpu", "--fit-tp-size", "2", *map(str, extra)],
+        )
+        export_serving.main()
+
+    # 1. Fresh baseline export gives the exact reference wires and builds the dense cached-unit bundle.
+    baseline = tmp_path / "baseline"
+    run_export(baseline)
+    base_payload = load_file(baseline / "model.safetensors")
+    base_manifest = json.loads((baseline / "tessera_serving_manifest.json").read_text())
+    assert QWEN4_TARGET + ".wire_bytes" in base_payload
+
+    grid = export_serving.grid_for("E4M3")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    records = {}
+    for idx, (name, weight) in enumerate(((layer0, w0), (layer1, w1))):
+        module = name.removesuffix(".weight")
+        member, = parse_fused(base_payload[module + ".wire_bytes"].numpy().tobytes())
+        filename = f"unit-{idx}.wire"
+        (cache_dir / filename).write_bytes(member.blob)
+        inputs = cached_unit.encoding_input_identity(weight, name, grid, 960, activation=None)
+        identity = dict(inputs, unit=name)
+        records[name] = cached_unit.make_unit_record(member.blob, identity, filename=filename)
+    cache_manifest = cache_dir / "manifest.json"
+    cache_manifest.write_text(json.dumps({
+        "schema": cached_unit.CACHE_SCHEMA,
+        "source": serving_parts.source_identity(src),
+        "units": records,
+    }))
+
+    # Dense roles must be adopted from --cached-units without re-encoding; embed_tokens encodes fresh.
+    monkeypatch.setattr(
+        export_serving, "encode_dense_role",
+        lambda *a, **kw: pytest.fail("cached export must not re-encode dense roles"),
+    )
+
+    # 2. Whole export with --cached-units emits model.language_model.embed_tokens.wire_bytes in one pass.
+    cached_out = tmp_path / "cached_whole"
+    run_export(cached_out, "--cached-units", cache_manifest)
+    cached_payload = load_file(cached_out / "model.safetensors")
+    assert set(cached_payload) == set(base_payload)
+    assert torch.equal(cached_payload[QWEN4_TARGET + ".wire_bytes"], base_payload[QWEN4_TARGET + ".wire_bytes"])
+
+    # 3. Partitioned export (0/2 and 1/2) WITH --cached-units + validate_serving_part + merge_serving_parts.
+    image = "test/image@sha256:" + "a" * 64
+    part0, part1 = tmp_path / "part0", tmp_path / "part1"
+    run_export(part0, "--cached-units", cache_manifest, "--partition", "0/2", "--partition-runtime-image", image)
+    run_export(part1, "--cached-units", cache_manifest, "--partition", "1/2", "--partition-runtime-image", image)
+    serving_parts.validate_serving_part(part0, src, partition=(0, 2))
+    serving_parts.validate_serving_part(part1, src, partition=(1, 2))
+
+    merged = tmp_path / "merged"
+    merged_manifest = serving_parts.merge_serving_parts([part0, part1], merged, src)
+    index = json.loads((merged / "model.safetensors.index.json").read_text())["weight_map"]
+    embed_wire_key = QWEN4_TARGET + ".wire_bytes"
+    assert embed_wire_key in index and QWEN4_KEY not in index
+    merged_embed = load_file(merged / index[embed_wire_key])[embed_wire_key]
+    assert torch.equal(merged_embed, base_payload[embed_wire_key])
+    merged_qconfig = json.loads((merged / "config.json").read_text())["quantization_config"]
+    embed_groups = [g for g in merged_qconfig["config_groups"].values() if QWEN4_TARGET in g["targets"]]
+    assert len(embed_groups) == 1 and embed_groups[0]["scheme"]["structure"] == "embedding_gather"
+    assert merged_manifest["totals"]["per_rank"]["ranks"] == base_manifest["totals"]["per_rank"]["ranks"]
