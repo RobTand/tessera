@@ -1,4 +1,4 @@
-"""GLM-5.3 (Glm5Next) under CUDA graphs: the graph serve computes what the eager serve computes.
+"""GLM-5.3 (Glm5Next) and Qwen4 under CUDA graphs: the graph serve computes what eager computes.
 
 tessera#702 measured three places where a CUDA-graph serve of GLM-5.3 on the
 release image leaves eager's arithmetic, each confirmed by a controlled pair
@@ -42,7 +42,7 @@ release image leaves eager's arithmetic, each confirmed by a controlled pair
    :func:`pin_unpadded_capture_sizes` captures every uniform-decode count where
    the serve named no sizes, from the same hook as cause 1.
 
-:func:`eager_gaps` judges causes 1 and 3 on every Tessera Glm5Next graph serve,
+:func:`eager_gaps` judges causes 1 and 3 on every Tessera Glm5Next or Qwen4 graph serve,
 and refuses one that still has a gap; :func:`branch_plan` decides cause 2.
 
 The class boundaries are every host-side choice on ``max_seq_len`` inside the
@@ -55,6 +55,16 @@ captured decode step, read from the inspected interface:
   more than :data:`PERSISTENT_TOPK_SAMPLED_MIN_ROWS` rows, and its radix path
   ``max_seq_len >`` :data:`PERSISTENT_TOPK_RADIX_THRESHOLD`.  The install
   refuses a serve that could reach either, so neither splits a class here.
+
+QWEN4 (tessera#702, audit of 2026-12-04 against vLLM ``dae9b505a``).
+``Qwen4ExpModel`` has no ``@support_torch_compile`` either, so causes 1 and 3
+apply to it unchanged: :data:`QWEN4_ARCHITECTURES` takes the same operator pin,
+capture-size pin and :func:`eager_gaps` refusal.  Cause 2 does not: its
+captured decode step has no host branch on ``max_seq_len`` (the QSA indexer
+reads a static page-table width in eager and in graph), so :func:`branch_plan`
+stays a Glm5Next rule and a Qwen4 graph serve is one class.  What its
+``indexer_budget`` does above 2048 tokens is a screen of the graph receipt
+(``tessera.graph_receipt``), never a split here.
 
 Both changes are no-ops for an eager serve and for a graph serve whose
 ``max_model_len`` is at most ``index_topk`` (one class, captured where vLLM
@@ -151,9 +161,23 @@ def _graphs_requested(config: Any) -> bool:
     return not getattr(getattr(config, "model_config", None), "enforce_eager", False)
 
 
+#: vLLM's names for Qwen4 (``MODELS_CONFIG_MAP`` and the registry at ``dae9b505a``): the
+#: checkpoint's ``Qwen4MoeForConditionalGeneration`` and the classes it resolves to.
+QWEN4_ARCHITECTURES = frozenset({"Qwen4MoeForConditionalGeneration",
+                                 "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"})
+#: The architectures whose graph serve this module judges (causes 1 and 3).
+GRAPH_ARCHITECTURES = GLM5NEXT_ARCHITECTURES | QWEN4_ARCHITECTURES
+
+
+def _architectures(config: Any) -> set:
+    hf = getattr(getattr(config, "model_config", None), "hf_config", None)
+    return set(getattr(hf, "architectures", None) or ())
+
+
 def _judged(config: Any) -> bool:
     """A Tessera graph serve of an architecture whose graph equivalence this module owns."""
-    return _is_tessera(config) and is_glm5next(config) and _graphs_requested(config)
+    return (_is_tessera(config) and bool(_architectures(config) & GRAPH_ARCHITECTURES)
+            and _graphs_requested(config))
 
 
 def eager_ir_priority(config: Any) -> dict[str, list[str]]:
@@ -177,7 +201,7 @@ def eager_ir_priority(config: Any) -> dict[str, list[str]]:
 
 
 def pin_eager_operators(config: Any, eager_priority=eager_ir_priority) -> list[str]:
-    """Fill the operator fields a Tessera Glm5Next graph serve left unset with eager's.
+    """Fill the operator fields a judged Tessera graph serve left unset with eager's.
 
     Returns what it set, for the log. Must run before vLLM resolves either
     default (``VllmConfig.__post_init__``: ``custom_ops`` gains ``"none"`` or
@@ -206,7 +230,7 @@ def pin_eager_operators(config: Any, eager_priority=eager_ir_priority) -> list[s
 
 
 def pin_unpadded_capture_sizes(config: Any) -> list[int]:
-    """Capture every uniform-decode count where a Tessera Glm5Next graph serve named no sizes.
+    """Capture every uniform-decode count where a judged Tessera graph serve named no sizes.
 
     vLLM's default sizes (``[1, 2, 4, 8, ...]``) replay a decode batch in the
     smallest captured graph that holds it, and a padded replay is another
@@ -230,7 +254,7 @@ def pin_unpadded_capture_sizes(config: Any) -> list[int]:
 
 
 def install_operator_pin() -> bool:
-    """Register :func:`pin_eager_operators` as the Glm5Next ``verify_and_update_config`` hook.
+    """Register :func:`pin_eager_operators` as each judged architecture's config hook.
 
     Called from the plugin's ``register()``, which vLLM runs in
     ``EngineArgs.__post_init__``, before any ``VllmConfig`` is built.  Chains
@@ -241,7 +265,7 @@ def install_operator_pin() -> bool:
     except Exception:  # noqa: BLE001 - no vLLM, or a vLLM without the hook: nothing to pin
         return False
 
-    for arch in sorted(GLM5NEXT_ARCHITECTURES):
+    for arch in sorted(GRAPH_ARCHITECTURES):
         previous = MODELS_CONFIG_MAP.get(arch)
         if getattr(previous, "_tessera_operator_pin", False):
             continue
@@ -290,7 +314,7 @@ def _full_graphs(config: Any) -> bool:
 def eager_gaps(config: Any, breakable: bool) -> list[str]:
     """Why this graph serve would compute other arithmetic than its eager serve, one reason each.
 
-    Judged on every Tessera Glm5Next graph serve, whatever its ``max_model_len``:
+    Judged on every judged Tessera graph serve, whatever its ``max_model_len``:
     the operators vLLM resolved (``op_implementation_gap``, cause 1), a decode
     batch replayed in a larger captured graph (``padded_families``' decode
     families), and breakable piecewise graphs, which run the mixed-batch family
@@ -328,7 +352,7 @@ def branch_plan(config: Any) -> tuple[tuple[int, ...] | None, list[str]]:
     already eager's.  ``(bounds, [])``: install.  ``(bounds, reasons)``:
     refuse, naming each reason.
     """
-    if not (_judged(config) and _full_graphs(config)):
+    if not (_judged(config) and is_glm5next(config) and _full_graphs(config)):
         return None, []
     max_model_len = int(config.model_config.max_model_len)
     thresholds = index_topk_thresholds(config)
@@ -493,13 +517,15 @@ def install_branch_capture(config: Any, breakable=_breakable_enabled) -> bool:
                 if interface is None:
                     reasons.append(why)
         if reasons:
+            glm = is_glm5next(config)
+            hint = (f" (a serve at max_model_len <= index_topk "
+                    f"({min(index_topk_thresholds(config) or {0})}) needs no class split, but its "
+                    "operators and capture sizes are judged all the same)" if glm else "")
             raise RuntimeError(
-                "tessera.glm53_graphs: this Tessera GLM-5.3 CUDA-graph serve would not compute "
-                "what its eager serve computes, and Tessera refuses it: "
+                f"tessera.glm53_graphs: this Tessera {'GLM-5.3' if glm else 'Qwen4'} CUDA-graph "
+                "serve would not compute what its eager serve computes, and Tessera refuses it: "
                 + "; ".join(reasons)
-                + ". Serve --enforce-eager, or remove each difference named here (a serve at "
-                f"max_model_len <= index_topk ({min(index_topk_thresholds(config) or {0})}) "
-                "needs no class split, but its operators and capture sizes are judged all the same).")
+                + f". Serve --enforce-eager, or remove each difference named here{hint}.")
         cudagraph_utils, mamba_hybrid = modules[0], modules[1]
         speculator_graphs = modules[3]
         mamba_hybrid.build_attn_metadata = _record_build(mamba_hybrid.build_attn_metadata)
@@ -537,7 +563,7 @@ def _indexer_topk_check(model: Any) -> None:
                            f"bounds {sorted(bounds)} do not split")
 
 
-__all__ = ["CAPTURED", "GRAPH_MODULES", "PERSISTENT_TOPK_RADIX_THRESHOLD",
+__all__ = ["CAPTURED", "GRAPH_ARCHITECTURES", "GRAPH_MODULES", "QWEN4_ARCHITECTURES", "PERSISTENT_TOPK_RADIX_THRESHOLD",
            "PERSISTENT_TOPK_SAMPLED_MIN_ROWS", "REPLAYS", "branch_plan", "eager_ir_priority",
            "index_topk_thresholds", "install_branch_capture", "install_for_current_config",
            "install_operator_pin", "pin_eager_operators", "pin_unpadded_capture_sizes",

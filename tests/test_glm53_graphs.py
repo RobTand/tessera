@@ -301,3 +301,74 @@ def test_breakable_piecewise_graphs_are_an_eager_gap():
 
 def test_an_unpadded_eager_operator_serve_has_no_gap():
     assert gg.eager_gaps(_config(custom_ops=["all"], priority=EAGER_PRIORITY), breakable=False) == []
+
+
+# ------------------------------------------------------------------ Qwen4 (tessera#702)
+
+QWEN4 = "Qwen4MoeForConditionalGeneration"
+
+
+@pytest.mark.parametrize("arch", sorted(gg.QWEN4_ARCHITECTURES))
+def test_a_qwen4_graph_serve_takes_eagers_operators(arch):
+    """Qwen4Exp is not torch-compiled either, so cause 1 applies: the pin fills eager's ops."""
+    cfg = _config(arch=arch)
+    assert len(gg.pin_eager_operators(cfg, eager_priority=_eager_priority)) == 3
+    assert ge.op_implementation_gap(cfg) is None
+
+
+@pytest.mark.parametrize("spec, sizes", [
+    (None, [1]),
+    (NS(method="mtp", num_speculative_tokens=1, draft_model_config=NS(hf_text_config=NS())), [2]),
+])
+def test_a_qwen4_release_serve_captures_only_its_unpadded_decode_count(spec, sizes):
+    """The release serve runs one sequence: one size, M = 1 + k, so no decode batch is padded."""
+    cfg = _config(arch=QWEN4, spec=spec, max_num_seqs=1, sizes=())
+    cfg.compilation_config.cudagraph_capture_sizes = None
+    assert gg.pin_unpadded_capture_sizes(cfg) == sizes
+    assert ge.padded_token_counts(cfg, cfg.compilation_config.cudagraph_mode) == []
+
+
+def test_a_qwen4_serve_has_no_class_split_at_any_context():
+    """Cause 2 is a Glm5Next rule: no host branch on max_seq_len in the Qwen4 decode step."""
+    assert gg.branch_plan(_config(arch=QWEN4, max_model_len=65536)) == (None, [])
+
+
+def test_a_qwen4_graph_serve_with_other_operators_is_refused_by_name(monkeypatch):
+    monkeypatch.setattr(gg, "_STATE", NS(installed=False, bounds=None, capture_bound=None,
+                                         bound_applied=False, step_max_seq_len=None))
+    cfg = _config(arch=QWEN4, custom_ops=["none"],
+                  priority={"rms_norm": ["native"], "fused_add_rms_norm": ["native"]})
+    with pytest.raises(RuntimeError, match=r"Tessera Qwen4 CUDA-graph serve.*custom_ops resolves"):
+        gg.install_branch_capture(cfg, breakable=lambda: False)
+    padded = _config(arch=QWEN4, sizes=(1, 2, 4, 8), custom_ops=["all"], priority=EAGER_PRIORITY)
+    with pytest.raises(RuntimeError, match=r"\[3, 5, 6, 7\]"):
+        gg.install_branch_capture(padded, breakable=lambda: False)
+    # An eager-operator, unpadded Qwen4 serve installs nothing: one class, stock capture.
+    assert gg.install_branch_capture(_config(arch=QWEN4, max_model_len=65536, custom_ops=["all"],
+                                             priority=EAGER_PRIORITY),
+                                     breakable=lambda: False) is False
+
+
+def test_the_operator_pin_is_registered_for_every_judged_architecture(monkeypatch):
+    """vLLM looks the hook up by its resolved architecture name; every Qwen4 name chains."""
+    import sys
+
+    calls = []
+
+    class Base:
+        @classmethod
+        def verify_and_update_config(cls, vllm_config):
+            calls.append(vllm_config)
+
+    previous = type("Qwen4ExpForConditionalGenerationConfig", (Base,), {})
+    table = {"Qwen4MoeForConditionalGeneration": previous}
+    fake = NS(MODELS_CONFIG_MAP=table, VerifyAndUpdateConfig=Base)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.models.config", fake)
+    assert gg.install_operator_pin() is True
+    assert set(table) == set(gg.GRAPH_ARCHITECTURES)
+    cfg = _config(arch=QWEN4, max_num_seqs=1, sizes=(), priority=EAGER_PRIORITY)
+    cfg.compilation_config.cudagraph_capture_sizes = None
+    table[QWEN4].verify_and_update_config(cfg)
+    assert calls == [cfg]                       # vLLM's own Qwen4 hook still runs first
+    assert cfg.compilation_config.custom_ops == ["all"]
+    assert cfg.compilation_config.cudagraph_capture_sizes == [1]

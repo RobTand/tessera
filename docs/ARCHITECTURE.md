@@ -12183,10 +12183,10 @@ What this does not establish:
 
 Receipt: [the release serve's mode NONE](measurements/2026-10-01-glm-release-serve-mode-none.md).
 
-### 5.1.2a A GLM-5.3 graph serve computes what its eager serve computes
+### 5.1.2a A GLM-5.3 or Qwen4 graph serve computes what its eager serve computes
 
 `src/tessera/serving/glm53_graphs.py` (tessera#702). Every cell, census and KL
-receipt was measured eager, so a Tessera GLM-5.3 CUDA-graph serve must run
+receipt was measured eager, so a Tessera GLM-5.3 or Qwen4 CUDA-graph serve must run
 eager's arithmetic, or be refused. Three measured causes, three remedies:
 
 | Cause | Where | Remedy |
@@ -12208,6 +12208,13 @@ no LoRA, MTP with at most one speculative token, at most 64 decode rows per
 graph and `max_model_len <= 32768` (`persistent_topk`'s sampled and radix
 paths are not split). Anything else refuses. An eager serve, and a graph serve
 at `max_model_len <= index_topk`, need no class split.
+
+Qwen4 (`QWEN4_ARCHITECTURES`, vLLM `dae9b505a`) takes causes 1 and 3 unchanged,
+because `Qwen4ExpModel` is not torch-compiled either. The config hook is registered
+for every Qwen4 name and chains to vLLM's own Qwen4 hook. Cause 2 is a Glm5Next rule only.
+The Qwen4 decode step has no host branch on `max_seq_len`, so a Qwen4 graph serve is one class.
+Its `indexer_budget` (2048) bounds the equality set, and contexts above it are the receipt's screen.
+This analysis comes from the source (audit of 2026-12-04). No graph serve of Qwen4 has run yet.
 
 **The receipt.** `src/tessera/graph_receipt.py` is the one home of the
 `tessera.graph_equals_eager.v2` receipt, its rule and `verify(receipt,
