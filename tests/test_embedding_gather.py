@@ -525,6 +525,11 @@ def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypa
     active.model_config = draft_model_cfg
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix=QWEN4_VLLM_TARGET).arguments[5] is None
+    # Draft guard must also fire on MTP draft architecture even when model_config is a distinct copy.
+    for draft_arch in ("Qwen4ExpMTP", "Glm5NextMTPModel"):
+        active.model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[draft_arch]))
+        assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
+        assert build_vpe(VocabParallelEmbedding, 96, 64, prefix=QWEN4_VLLM_TARGET).arguments[5] is None
     active.model_config = target_model_cfg
     active.quant_config = Config({"language_model.model.layers.0.self_attn.qkv_proj": {"structure": "dense"}})
     assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None

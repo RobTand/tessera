@@ -28,9 +28,13 @@ from .serving_plan import family_for
 from .unit_artifact import parse_unit_metadata, read_unit_artifact
 
 EMBEDDING_WEIGHT = "model.embed_tokens.weight"
-#: Architectures whose input VocabParallelEmbedding is attested in construction
-#: module_inventory without a stock quant_config call and wired selectively via
-#: ``serving.projection_routes._install_embedding``.
+#: Architectures admitted by ``embedding_export`` without a
+#: ``VocabParallelEmbedding`` row in ``runtime_contract.json``'s
+#: ``offered_non_linear`` census, because the architecture's model constructor
+#: omits ``quant_config`` and is wired selectively via
+#: ``serving.projection_routes._install_embedding``. Each entry must match a
+#: committed construction measurement (for Qwen4:
+#: ``docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json``).
 SELECTIVE_EMBEDDING_OWNERS = {
     "Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens",
 }

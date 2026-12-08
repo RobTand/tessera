@@ -17,6 +17,29 @@ from types import MethodType
 from .. import metadata
 from ..structure import STRUCTURE_EMBEDDING
 
+_MTP_DRAFT_ARCHITECTURES = frozenset(("Glm5NextMTPModel", "Qwen4ExpMTP"))
+
+
+def _is_mtp_draft_model_config(vllm_config) -> bool:
+    """Whether ``vllm_config`` is constructing an MTP draft model rather than the target."""
+    model = getattr(vllm_config, "model_config", None)
+    speculative = getattr(vllm_config, "speculative_config", None)
+    draft = getattr(speculative, "draft_model_config", None)
+    if draft is not None and draft is model:
+        return True
+    architectures = getattr(getattr(model, "hf_config", None), "architectures", None)
+    if not isinstance(architectures, (list, tuple)):
+        return False
+    if any(arch in _MTP_DRAFT_ARCHITECTURES for arch in architectures):
+        return True
+    draft_architectures = getattr(getattr(draft, "hf_config", None), "architectures", None)
+    return bool(
+        getattr(speculative, "method", None) == "mtp"
+        and isinstance(draft_architectures, (list, tuple))
+        and draft_architectures
+        and list(architectures) == list(draft_architectures)
+    )
+
 
 def _selected_config(prefix, config_type):
     from vllm.config import get_current_vllm_config_or_none
@@ -38,9 +61,7 @@ def _selected_embedding_target(prefix, num_embeddings, embedding_dim, org_num_em
     if not isinstance(quant, config_type):
         return None, None
     # Never hijack an MTP draft's VocabParallelEmbedding: target sharing owns it.
-    speculative = getattr(current, "speculative_config", None)
-    draft = getattr(speculative, "draft_model_config", None)
-    if draft is not None and draft is getattr(current, "model_config", None):
+    if _is_mtp_draft_model_config(current):
         return None, None
     claimed = getattr(quant, "_tessera_claimed_embeddings", None)
     if claimed is None:
