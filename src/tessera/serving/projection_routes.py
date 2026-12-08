@@ -15,6 +15,7 @@ import inspect
 from types import MethodType
 
 from .. import metadata
+from ..structure import STRUCTURE_EMBEDDING
 
 
 def _selected_config(prefix, config_type):
@@ -28,28 +29,113 @@ def _selected_config(prefix, config_type):
     return quant if lookup in targets else None
 
 
-def install(config_type: type) -> None:
-    """Offer only explicit Tessera targets when a Linear has no quant_config."""
-    from vllm.model_executor.layers.linear import LinearBase
+def _selected_embedding_target(prefix, num_embeddings, embedding_dim, org_num_embeddings,
+                               config_type):
+    from vllm.config import get_current_vllm_config_or_none
 
-    original = LinearBase.__init__
-    if getattr(original, "_tessera_projection_routes", False):
+    current = get_current_vllm_config_or_none()
+    quant = getattr(current, "quant_config", None)
+    if not isinstance(quant, config_type):
+        return None, None
+    # Never hijack an MTP draft's VocabParallelEmbedding: target sharing owns it.
+    speculative = getattr(current, "speculative_config", None)
+    draft = getattr(speculative, "draft_model_config", None)
+    if draft is not None and draft is getattr(current, "model_config", None):
+        return None, None
+    claimed = getattr(quant, "_tessera_claimed_embeddings", None)
+    if claimed is None:
+        claimed = set()
+        setattr(quant, "_tessera_claimed_embeddings", claimed)
+    if prefix:
+        lookup, targets, _ignored = quant._module_lookup(prefix)
+        scheme = targets.get(lookup) if isinstance(targets, dict) else None
+        if isinstance(scheme, dict) and scheme.get("structure") == STRUCTURE_EMBEDDING:
+            claimed.add(lookup)
+            return quant, prefix
+        return None, None
+    # Anonymous VocabParallelEmbedding(vocab_size, hidden_size) with prefix=""
+    # (e.g. Qwen4ExpModel): match only when the config declares one unique
+    # embedding_gather target with exact (rows, columns), and claim it once.
+    target_scheme = getattr(quant, "target_scheme", None)
+    if not isinstance(target_scheme, dict):
+        return None, None
+    candidates = [
+        (name, scheme) for name, scheme in target_scheme.items()
+        if isinstance(scheme, dict) and scheme.get("structure") == STRUCTURE_EMBEDDING
+    ]
+    if len(candidates) != 1:
+        return None, None
+    declared_prefix, scheme = candidates[0]
+    rows = num_embeddings if org_num_embeddings is None else org_num_embeddings
+    if rows != scheme.get("rows") or embedding_dim != scheme.get("columns"):
+        return None, None
+    if declared_prefix in claimed:
+        return None, None
+    claimed.add(declared_prefix)
+    return quant, declared_prefix
+
+
+def _install_embedding(config_type: type) -> None:
+    """Offer explicit embedding_gather targets when VocabParallelEmbedding omits quant_config."""
+    try:
+        from vllm.model_executor.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+            VocabParallelEmbedding,
+        )
+    except ImportError:
+        return
+    original = VocabParallelEmbedding.__init__
+    if getattr(original, "_tessera_embedding_routes", False):
         return
     signature = inspect.signature(original)
-    if not {"quant_config", "prefix"}.issubset(signature.parameters):
-        raise TypeError("LinearBase must declare quant_config and prefix for projection routes")
+    if not {"num_embeddings", "embedding_dim", "quant_config", "prefix"}.issubset(signature.parameters):
+        return
 
     @functools.wraps(original)
     def construct(self, *args, **kwargs):
-        bound = signature.bind(self, *args, **kwargs)
-        if bound.arguments.get("quant_config") is None:
-            quant = _selected_config(bound.arguments.get("prefix", ""), config_type)
-            if quant is not None:
-                bound.arguments["quant_config"] = quant
-        return original(*bound.args, **bound.kwargs)
+        if not isinstance(self, ParallelLMHead):
+            bound = signature.bind(self, *args, **kwargs)
+            if bound.arguments.get("quant_config") is None:
+                quant, resolved_prefix = _selected_embedding_target(
+                    bound.arguments.get("prefix", ""),
+                    bound.arguments.get("num_embeddings"),
+                    bound.arguments.get("embedding_dim"),
+                    bound.arguments.get("org_num_embeddings"),
+                    config_type,
+                )
+                if quant is not None:
+                    bound.arguments["quant_config"] = quant
+                    bound.arguments["prefix"] = resolved_prefix
+            return original(*bound.args, **bound.kwargs)
+        return original(self, *args, **kwargs)
 
-    construct._tessera_projection_routes = True
-    LinearBase.__init__ = construct
+    construct._tessera_embedding_routes = True
+    VocabParallelEmbedding.__init__ = construct
+
+
+def install(config_type: type) -> None:
+    """Offer only explicit Tessera targets when a Linear or input embedding has no quant_config."""
+    from vllm.model_executor.layers.linear import LinearBase
+
+    original = LinearBase.__init__
+    if not getattr(original, "_tessera_projection_routes", False):
+        signature = inspect.signature(original)
+        if not {"quant_config", "prefix"}.issubset(signature.parameters):
+            raise TypeError("LinearBase must declare quant_config and prefix for projection routes")
+
+        @functools.wraps(original)
+        def construct(self, *args, **kwargs):
+            bound = signature.bind(self, *args, **kwargs)
+            if bound.arguments.get("quant_config") is None:
+                quant = _selected_config(bound.arguments.get("prefix", ""), config_type)
+                if quant is not None:
+                    bound.arguments["quant_config"] = quant
+            return original(*bound.args, **bound.kwargs)
+
+        construct._tessera_projection_routes = True
+        LinearBase.__init__ = construct
+
+    _install_embedding(config_type)
 
 
 def _window_weight(bundle, dtype):

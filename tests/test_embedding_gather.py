@@ -31,7 +31,7 @@ def export_vocab(path, monkeypatch, plan, *, options=(), head_rows=96, **fields)
     config.update(fields)
     weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(1337)).bfloat16()
     src, out = path / "source", path / "out"
-    src.mkdir()
+    src.mkdir(parents=True)
     (src / "config.json").write_text(json.dumps(config))
     save_file({KEY: weight, "lm_head.weight": weight.flip([0])[:head_rows]}, src / "model.safetensors")
     sidecar = path / "plan.json"
@@ -333,7 +333,7 @@ def export_qwen4_vocab(path, monkeypatch, plan, *, options=(), head_rows=96, wei
     }
     weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(2748)).bfloat16()
     src, out = path / "source", path / "out"
-    src.mkdir()
+    src.mkdir(parents=True)
     (src / "config.json").write_text(json.dumps(config))
     save_file({weight_key: weight, "lm_head.weight": weight.flip([0])[:head_rows]},
               src / "model.safetensors")

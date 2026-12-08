@@ -15,7 +15,8 @@ from .embedding_layout import EmbeddingLayout
 from .metadata import module_activation_contract, requires_input_global_scale
 from .resident_pricing import FUSED_RATE_MAX, is_rdna_pricing_backend, pricing_backend, rdna_group_rates
 from .structure import STRUCTURE_TIED_VOCAB
-from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_partition, require_tied_vocab,
+from .vocab_geometry import (VOCAB_OWNER as OWNER, embedding_owner, embedding_partition,
+                             is_embedding_weight as is_embedding_weight, require_tied_vocab,
                              require_untied_embedding, require_vocab_keys, tied_partition)
 from .export import _plan_for, _recipe_kwargs, encode_linear, served_recipe
 from .fused import pack_fused
@@ -27,6 +28,12 @@ from .serving_plan import family_for
 from .unit_artifact import parse_unit_metadata, read_unit_artifact
 
 EMBEDDING_WEIGHT = "model.embed_tokens.weight"
+#: Architectures whose input VocabParallelEmbedding is attested in construction
+#: module_inventory without a stock quant_config call and wired selectively via
+#: ``serving.projection_routes._install_embedding``.
+SELECTIVE_EMBEDDING_OWNERS = {
+    "Qwen4MoeForConditionalGeneration": "language_model.model.embed_tokens",
+}
 #: The fused window library family of each CUDA tied vocabulary; its priced library is in the scheme.
 TIED_LIBRARY_FAMILY = {"TESSERA_BF16": "value", "TESSERA_FP8": "e4m3", "TESSERA_NVFP4": "e2m1"}
 
@@ -40,6 +47,8 @@ class EmbeddingPlan:
     operator: str
     backend: str
     native_library: str | None = None
+    weight_name: str = EMBEDDING_WEIGHT
+    owner: str = OWNER
 
 
 def _require_tied_serving(family, rows, columns, rates, backend):
@@ -55,32 +64,38 @@ def _require_tied_serving(family, rows, columns, rates, backend):
         raise ValueError(f"{OWNER}: CUDA tied_vocab cannot serve {rows} rows per rank: {reason}")
 
 
-def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None):
+def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None, weight_name=EMBEDDING_WEIGHT):
     if platform is not None:
         validate_platform_token(platform, "target_platform")
+    owner = embedding_owner(weight_name)
     backend = pricing_backend(platform)
     text = config.get("text_config", config)
     ties = [scope["tie_word_embeddings"] for scope in (config, text) if "tie_word_embeddings" in scope]
     tied = any(v is True for v in ties)
     if tied:
+        if weight_name != EMBEDDING_WEIGHT:
+            raise ValueError(f"{weight_name}: tied_vocab requires {EMBEDDING_WEIGHT}")
         require_tied_vocab(config.get("architectures"), ties)
         require_vocab_keys((key for names in shards.values() for key in names), [EMBEDDING_WEIGHT])
     else:
         entry = construction_entry(config.get("architectures", []))
-        offered, pattern = classify_construction(entry, OWNER) if entry else (None, None)
-        if offered != "offered" or not any(row["class"] == "VocabParallelEmbedding"
-                                           and row["prefix_pattern"] == pattern
-                                           for row in entry.get("offered_non_linear", ())):
+        offered, pattern = classify_construction(entry, owner) if entry else (None, None)
+        native = (offered == "offered"
+                  and any(row["class"] == "VocabParallelEmbedding" and row["prefix_pattern"] == pattern
+                          for row in entry.get("offered_non_linear", ())))
+        selective = (entry is not None
+                     and SELECTIVE_EMBEDDING_OWNERS.get(entry.get("architecture")) == pattern)
+        if not (native or selective):
             raise ValueError("no offered VocabParallelEmbedding in the construction receipt")
-        require_untied_embedding(ties, OWNER)
-    sources = [shard for shard, names in shards.items() if EMBEDDING_WEIGHT in names]
-    if len(sources) != 1 or any(OWNER + ".wire_bytes" in names for names in shards.values()):
+        require_untied_embedding(ties, owner)
+    sources = [shard for shard, names in shards.items() if weight_name in names]
+    if len(sources) != 1 or any(owner + ".wire_bytes" in names for names in shards.values()):
         raise ValueError("expected one source weight and no existing wire_bytes")
     heads = [shard for shard, names in shards.items() if "lm_head.weight" in names]
     if not tied and len(heads) != 1:
         raise ValueError("untied vocabulary requires one independent lm_head.weight")
     with safe_open(str(src / sources[0]), framework="pt") as handle:
-        tensor = handle.get_slice(EMBEDDING_WEIGHT)
+        tensor = handle.get_slice(weight_name)
         shape = tensor.get_shape()
         if tensor.get_dtype() not in (("BF16",) if tied else ("BF16", "F16", "F32")):
             raise ValueError(f"unsupported source dtype {tensor.get_dtype()}")
@@ -94,12 +109,12 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None):
     rows, columns = shape
     grid, q256 = grid_for_name(spec["grid"]), spec["q256"]
     recipe = served_recipe(grid, q256)
-    require_embedding_shape(grid.name, rows, columns, EMBEDDING_WEIGHT)
+    require_embedding_shape(grid.name, rows, columns, weight_name)
     embedding_partition(rows, fit_tp, 0)
-    _refuse_an_unreadable_rung(family_for(grid), grid.name, q256, EMBEDDING_WEIGHT)
+    _refuse_an_unreadable_rung(family_for(grid), grid.name, q256, weight_name)
     rates, _ = _plan_for(grid, q256, columns, recipe.body)
     structure = STRUCTURE_TIED_VOCAB if tied else STRUCTURE_EMBEDDING
-    operator = module_activation_contract(family_for(grid), dict(spec, structure=structure), OWNER)
+    operator = module_activation_contract(family_for(grid), dict(spec, structure=structure), owner)
     library = None
     if tied:
         width, _, _ = tied_partition(rows, fit_tp, 0, grid.name)
@@ -107,15 +122,16 @@ def plan_embedding(src, shards, config, spec, fit_tp, *, platform=None):
         if backend == "cuda":
             if platform is not None and int(platform[3:]) < CUDA_PLUGIN_MIN_CAPABILITY:
                 raise ValueError(
-                    f"{OWNER}: CUDA tied_vocab requires sm_{CUDA_PLUGIN_MIN_CAPABILITY} or later, got {platform!r}"
+                    f"{owner}: CUDA tied_vocab requires sm_{CUDA_PLUGIN_MIN_CAPABILITY} or later, got {platform!r}"
                 )
             library = library_for(TIED_LIBRARY_FAMILY[family_for(grid)], token=platform)
-    return EmbeddingPlan(grid, q256, recipe, structure, operator, backend, library)
+    return EmbeddingPlan(grid, q256, recipe, structure, operator, backend, library,
+                         weight_name=weight_name, owner=owner)
 
 
 def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_scale=None):
     grid, q256, recipe = plan.grid, plan.q256, plan.recipe
-    exported = encode_linear(weight.float(), grid=grid, q256=q256, name=EMBEDDING_WEIGHT,
+    exported = encode_linear(weight.float(), grid=grid, q256=q256, name=plan.weight_name,
                              verify=verify, **_recipe_kwargs(recipe))
     rows, columns = weight.shape
     role = "embed_tokens"
@@ -124,7 +140,7 @@ def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_s
     scheme = dict(structure=plan.structure, family=family_for(grid), grid=grid.name,
                   q256=q256, body=recipe.body.name, plane=recipe.scale_plane.name,
                   rows=rows, columns=columns, roles=[[role, rows]], wire_bytes=len(blob))
-    unit = dict(tensor=EMBEDDING_WEIGHT, role=role, family=scheme["family"], grid=grid.name,
+    unit = dict(tensor=plan.weight_name, role=role, family=scheme["family"], grid=grid.name,
                 q256=q256, rows=rows, cols=columns, wire_bytes=exported.exact_bytes,
                 blob_bytes=len(exported.blob), wire_bpp=float(exported.bpp))
     if plan.structure == STRUCTURE_TIED_VOCAB:
@@ -133,12 +149,12 @@ def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_s
         scheme["activation_contract"] = plan.operator
         if plan.native_library is not None:
             scheme["native_library"] = plan.native_library
-        validate_tessera_scheme(scheme, OWNER)
+        validate_tessera_scheme(scheme, plan.owner)
         if requires_input_global_scale(plan.operator) and plan.backend == "cuda":
             if input_global_scale is None:
-                raise ValueError(f"{OWNER}: a CUDA W4A4 tied_vocab needs its calibrated input_global_scale")
+                raise ValueError(f"{plan.owner}: a CUDA W4A4 tied_vocab needs its calibrated input_global_scale")
             # The CUDA E2M1 role serves weight_global / input_global_scale as one FP32 ratio.
-            static_global_ratio(meta.manifest.scale_plane.global_scale, input_global_scale, OWNER)
+            static_global_ratio(meta.manifest.scale_plane.global_scale, input_global_scale, plan.owner)
         def price(start, stop):
             count = stop - start
             role = dict(rows=count, cols=columns, rates=meta.rates, window_bits=meta.manifest.window_bits,

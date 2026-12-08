@@ -46,5 +46,7 @@ class EmbeddingLayout:
         scales = 4 * (self.stop - self.start)
         if self.meta.manifest.scale_plane.kind == ScalePlaneKind.LUT:
             first, last = self.scale_range()
-            scales = (last + 1) // 2 - first // 2 + 4 * len(self.meta.manifest.scale_plane.table)
+            groups = self.meta.columns // self.meta.manifest.geometry.half_weights
+            scales = ((last + 1) // 2 - first // 2 + 4 * len(self.meta.manifest.scale_plane.table)
+                      + 8 * groups)
         return body + table + scales + (8 + 1) * self.meta.columns

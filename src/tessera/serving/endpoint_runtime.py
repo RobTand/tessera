@@ -97,9 +97,9 @@ def storage_observation(model, worker_allocations=None):
     if worker_allocations is not None:
         worker_allocations.update(allocations)
     result = {"unique_resident_bytes": sum(size for _, _, size in allocations)}
-    embed = aliases.get("model.embed_tokens")
+    embed = aliases.get("model.embed_tokens") or aliases.get("language_model.model.embed_tokens")
+    head = aliases.get("lm_head") or aliases.get("language_model.lm_head")
     if hasattr(embed, "tied_storage_id"):
-        head = aliases.get("lm_head")
         ew.require(head is embed, "tied_vocab lm_head has a different owner")
         storage = storage_identity(embed.prepared.named_tensors())
         ew.require(storage == head.tied_storage_id, "tied_vocab prepared storage changed")
@@ -115,7 +115,7 @@ def storage_observation(model, worker_allocations=None):
         result["tied_vocab"] = {"owner_ids": [id(embed), id(head)], "storage_id": storage,
                                 "unique_resident_bytes": resident_storage_bytes(chain(planes(embed), planes(head))),
                                 "retained_bf16_table_bytes": retained}
-    elif embed is not None and (head := aliases.get("lm_head")) is not None:
+    elif embed is not None and head is not None:
         tables = [(name, layer.weight) for name, layer in (("embedding", embed), ("head", head))
                   if getattr(layer, "weight", None) is not None]
         if len(tables) == 2:

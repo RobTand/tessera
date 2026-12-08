@@ -9,7 +9,7 @@ import re
 from typing import Any, Mapping
 
 from . import SUPPORTED_QUANT_METHODS
-from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE, STRUCTURE_TIED_VOCAB, VOCAB_OWNER
+from .structure import STRUCTURES, STRUCTURE_ROUTED_MOE, STRUCTURE_TIED_VOCAB, is_embedding_weight
 
 METADATA_API_VERSION = "tessera.producer-metadata.v1"
 
@@ -667,7 +667,7 @@ def module_activation_contract(family: str, fields: Mapping, target: str) -> str
         raise ValueError(f"{target}: unknown activation_contract family {family!r}")
     route = ROUTES[family]
     tied = fields.get("structure") == STRUCTURE_TIED_VOCAB
-    vocab_plan = target == VOCAB_OWNER + ".weight" and "structure" not in fields
+    vocab_plan = is_embedding_weight(target) and "structure" not in fields
     choices = route["activation_contracts"]
     default = route["activation_contract"]
     if family == TESSERA_FP8 and (tied or vocab_plan):
