@@ -5,6 +5,7 @@ sequence-parallel forward with the stock forward at even and odd token counts.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import math
 import threading
@@ -12,13 +13,15 @@ from types import SimpleNamespace as NS
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tessera.serving import glm53_prefill as gp
 from tessera.serving.flags import reset_for_tests
 
 
 from glm53_prefill_support import (
-    _hc_expand, _NoCuda, _ops, _run, _stack, _token_linear, H, N, stock_forward, TwoRanks,
+    _hc_contract, _hc_expand, _NoCuda, _ops, _run, _stack, _token_linear, H, N, stock_forward,
+    TwoRanks,
 )
 
 
@@ -184,6 +187,132 @@ def test_mhc_fixture_is_exact_across_token_partitions(tokens):
     for index, actual in enumerate(full):
         expected = torch.cat([result[index] for result in per_token])
         assert torch.equal(actual, expected), (index, (actual - expected).abs().max())
+
+
+def _tensor_arg_sigs(value):
+    if isinstance(value, torch.Tensor):
+        return ((tuple(value.shape), tuple(value.stride()), value.dtype),)
+    if isinstance(value, (tuple, list)):
+        out = ()
+        for item in value:
+            out += _tensor_arg_sigs(item)
+        return out
+    return ()
+
+
+def _is_structural_op(func):
+    if func in (torch.ops.aten.cat.default, torch.ops.aten.stack.default):
+        return True
+    returns = func._schema.returns
+    return bool(returns) and all(
+        ret.alias_info is not None and not ret.alias_info.is_write
+        for ret in returns
+    )
+
+
+def _trace_non_structural_ops(fn):
+    counts = Counter()
+
+    class _Mode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if not _is_structural_op(func):
+                sigs = _tensor_arg_sigs(args) + _tensor_arg_sigs(tuple(kwargs.values()))
+                counts[(str(func), sigs)] += 1
+            return func(*args, **kwargs)
+
+    with _Mode():
+        out = fn()
+    return out, counts
+
+
+@pytest.mark.parametrize("tokens", [8, 7])
+def test_toy_fixture_ops_dispatch_per_token_across_partitions(tokens):
+    """Every toy fixture op must dispatch identical per-token ATen arithmetic across partitions."""
+    ranks = TwoRanks()
+    ranks.local.rank = 0
+    layers = _stack(ranks)
+    dense, moe = layers[0], layers[1]
+    dense.self_attn.o_proj.reduce_results = False
+    dense.mlp.down_proj.reduce_results = False
+    moe.mlp.experts.moe_config.skip_final_all_reduce = True
+
+    gen = torch.Generator().manual_seed(7)
+    hidden = torch.randn(tokens, H, generator=gen, dtype=torch.float64)
+    positions = torch.arange(tokens)
+    residual = _hc_expand(hidden, N)
+    attn_args = (dense.hc_attn_fn, dense.hc_attn_scale, dense.hc_attn_base)
+    attn_kwargs = dict(norm_weight=dense.input_layernorm.weight.data,
+                       norm_eps=dense.input_layernorm.variance_epsilon)
+    post, comb, normed = dense.hc_pre(residual, *attn_args, **attn_kwargs)
+
+    cases = (
+        ("hc_pre", lambda s: dense.hc_pre(residual[s], *attn_args, **attn_kwargs)),
+        ("hc_post", lambda s: (dense.hc_post(normed[s], residual[s], post[s], comb[s]),)),
+        ("hc_fused_post_pre",
+         lambda s: dense.hc_fused_post_pre(normed[s], residual[s], post[s], comb[s],
+                                           *attn_args, **attn_kwargs)),
+        ("hc_contract", lambda s: (_hc_contract(residual[s], N),)),
+        ("self_attn", lambda s: (dense.self_attn(normed[s], positions[s]),)),
+        ("dense_mlp", lambda s: (dense.mlp(normed[s]),)),
+        ("moe_mlp", lambda s: (moe.mlp(normed[s]),)),
+    )
+    half = (tokens + 1) // 2
+    for name, call in cases:
+        full_out, full_ops = _trace_non_structural_ops(lambda call=call: call(slice(None)))
+        halves_out = [call(slice(0, half)), call(slice(half, tokens))]
+        one_out_0, one_ops = _trace_non_structural_ops(lambda call=call: call(slice(0, 1)))
+        per_token_out = [one_out_0] + [call(slice(i, i + 1)) for i in range(1, tokens)]
+
+        for index, actual in enumerate(full_out):
+            from_halves = torch.cat([part[index] for part in halves_out])
+            from_tokens = torch.cat([part[index] for part in per_token_out])
+            assert torch.equal(actual, from_halves), (
+                name, tokens, index, "halves", (actual - from_halves).abs().max(),
+            )
+            assert torch.equal(actual, from_tokens), (
+                name, tokens, index, "per_token", (actual - from_tokens).abs().max(),
+            )
+
+        assert one_ops, (name, tokens)
+        expected_ops = {op: count * tokens for op, count in one_ops.items()}
+        batch_shaped = sorted(set(full_ops) - set(one_ops))
+        assert dict(full_ops) == expected_ops, (
+            f"{name} (tokens={tokens}) dispatched batch-shaped ATen ops: {batch_shaped}"
+        )
+
+
+@pytest.mark.parametrize("op", ["self_attn", "hc_post"])
+def test_toy_fixture_rejects_mismatched_token_counts(op):
+    """Toy fixture ops must fail closed rather than silently truncate mismatched batches."""
+    ranks = TwoRanks()
+    ranks.local.rank = 0
+    layer = _stack(ranks)[0]
+    layer.self_attn.o_proj.reduce_results = False
+
+    gen = torch.Generator().manual_seed(7)
+    hidden = torch.randn(8, H, generator=gen, dtype=torch.float64)
+    if op == "self_attn":
+        with pytest.raises(ValueError):
+            layer.self_attn(hidden, torch.arange(7))
+        with pytest.raises(ValueError):
+            layer.self_attn(hidden[:7], torch.arange(8))
+        return
+
+    residual = _hc_expand(hidden, N)
+    post, comb, normed = layer.hc_pre(
+        residual, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base,
+        norm_weight=layer.input_layernorm.weight.data,
+        norm_eps=layer.input_layernorm.variance_epsilon,
+    )
+    for args in (
+        (normed[:7], residual, post, comb),
+        (normed, residual[:7], post, comb),
+        (normed, residual, post[:7], comb),
+        (normed, residual, post, comb[:7]),
+    ):
+        with pytest.raises(ValueError):
+            layer.hc_post(*args)
 
 
 class _Capturing:
