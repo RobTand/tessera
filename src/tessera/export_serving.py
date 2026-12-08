@@ -141,7 +141,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import copy
 import functools
 import hashlib
@@ -2784,8 +2784,8 @@ def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, sn
     for parent in reversed(parents):
         sync_directory(parent)
     records = {}
-    with tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out) as staging:
-        verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes)
+    with (tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out) as staging,
+          closing(VerifiedShards(args.src, staging, source["files"], inspected_shapes)) as verified):
         for shard, names in sorted(shards.items()):
             selected = roles_by_tensor.keys() & set(names)
             if not selected:
