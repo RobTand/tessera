@@ -52,7 +52,7 @@ from .shard_geometry import require_compact_cut
 from .unit_codec import CompactWire, ParsedMetadata, parse_compact_wire, parse_unit_metadata, served_table_row
 from .window_geometry import require_window_geometry
 from .window_layout import (
-    DENSE_WINDOW_RATE_MAX, TILE_ROWS, WINDOW_GEMM_RATE_MAX, require_window_rates, window_column_runs,
+    DENSE_WINDOW_RATE_MAX, TILE_ROWS, WINDOW_GEMM_RATE_MAX, require_window_rates, tiled_rows, window_column_runs,
 )
 
 __all__ = [
@@ -519,7 +519,7 @@ def _repack_destination(size: int, device, scratch: "dict | None", **staging) ->
 def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
                            cols: "tuple[int, int]", device,
                            scratch: "dict | None" = None, *,
-                           rate_max: int = WINDOW_GEMM_RATE_MAX):
+                           rate_max: int = WINDOW_GEMM_RATE_MAX, tail: int = TILE_ROWS):
     """The window BODY plane in ``kernel_window_gemv``'s tile order.
 
     The same ``Repacked`` ``kernel_window_gemv.repack_window_body`` builds
@@ -538,6 +538,10 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     ``arity`` rows (a tuple at arity 2), so the repack counts codes: the
     returned ``Repacked.rows`` and its 512-row tiles are code rows.  At
     arity 1 the two are the same.
+
+    ``tail`` cuts the last tile to whole ``tail`` code rows
+    (:func:`window_layout.tiled_rows`): a cut tile of ``last`` code rows holds
+    ``last * rate / 32`` words a column, in the same order (tessera#2694).
     """
     from .kernel_window_gemv import Repacked
 
@@ -566,29 +570,39 @@ def _repack_window_compact(metadata: ParsedMetadata, rows: "tuple[int, int]",
     col_starts = torch.tensor(starts, dtype=torch.int64, device=device)
     order = sorted(range(cols_local), key=lambda c: (rates_local[c], c))
     perm = torch.tensor(order, dtype=torch.int32, device=device)
-    rows_p = -(-rows_local // TILE_ROWS) * TILE_ROWS
-    n_tiles = rows_p // TILE_ROWS
+    rows_p = tiled_rows(rows_local, tail)
+    n_tiles = -(-rows_p // TILE_ROWS)
     runs, tile_words = window_column_runs(rates_local)
-    tile_bytes = tile_words * 4
-    flat = _repack_destination(n_tiles * tile_bytes, device, scratch, **_staging_inputs(metadata, scratch))
+    flat = _repack_destination(rows_p * tile_words // TILE_ROWS * 4, device, scratch,
+                               **_staging_inputs(metadata, scratch))
     body = _plane_u8(metadata.chunks[PlaneKind.BODY], device, scratch, "body")
-    if device.type == "cpu":
+    cpu = device.type == "cpu"
+    if cpu:
         from .window_repack_cpu import repack_window_stream_cpu
 
         require_physical(body=body, flat=flat, col_starts=col_starts, perm=perm)
         pack = partial(repack_window_stream_cpu, body.numpy(), col_starts=col_starts.numpy(),
-                       perm=perm.numpy(), out=flat.numpy())
+                       perm=perm.numpy())
     else:
         from . import kernel_wire as kw
 
         pack = partial(kw.window_repack_stream_cuda, body, col_starts=col_starts, perm=perm,
-                       device=device, scratch=scratch, out=flat)
-    for present, col0, count, word0 in runs:
-        # Each rate group writes its own disjoint slice of every tile, in
-        # place; the slices' union is the whole buffer (tessera#724).
-        pack(row0=r0, rows_local=rows_local, rate=present, group_col0=col0,
-             group_byte0=word0 * 4, n_cols=count, n_tiles=n_tiles,
-             chunk_bytes=(TILE_ROWS // 8) * present, tile_bytes=tile_bytes, tile_rows=TILE_ROWS)
+                       device=device, scratch=scratch)
+    # The whole tiles, then a cut last tile of ``last`` rows: a tile of
+    # ``tile_rows`` rows holds ``tile_rows * rate / 32`` words a column.
+    last = rows_p - (n_tiles - 1) * TILE_ROWS
+    whole = n_tiles - (last != TILE_ROWS)
+    for first, tiles, tile_rows in ((0, whole, TILE_ROWS), (whole, n_tiles - whole, last)):
+        tile_bytes = tile_words * tile_rows // TILE_ROWS * 4
+        out = flat[first * tile_words * 4:][:tiles * tile_bytes]
+        skip = first * TILE_ROWS
+        for present, col0, count, word0 in runs if tiles else ():
+            # Each rate group writes its own disjoint slice of every tile, in
+            # place; the slices' union is the whole buffer (tessera#724).
+            pack(row0=r0 + skip, rows_local=rows_local - skip, rate=present, group_col0=col0,
+                 group_byte0=word0 * tile_rows // TILE_ROWS * 4, n_cols=count, n_tiles=tiles,
+                 chunk_bytes=(tile_rows // 8) * present, tile_bytes=tile_bytes, tile_rows=tile_rows,
+                 out=out.numpy() if cpu else out)
     words = flat.view(torch.int32)
     return Repacked(
         words=words, tile_words=tile_words, n_tiles=n_tiles, rows=rows_local,
@@ -701,7 +715,8 @@ class WindowLutUnit:
 
     * ``rep`` -- the body in the documented tile-word layout over CODES: one
       code per ``arity`` weight rows, 512 codes per tile, ``16 * R`` words per
-      column per tile (``_repack_window_compact``);
+      column per tile, the last tile cut to ``tail`` codes
+      (``_repack_window_compact``);
     * ``codes`` -- uint8 ``[2^L]``, the tuple code each window state decodes
       to (high nibble: the tuple's first row, low nibble: its second; an E2M1
       code is the hardware bit pattern);
@@ -741,7 +756,8 @@ class WindowLutUnit:
 
 def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
                                device="cuda",
-                               scratch: "dict | None" = None) -> WindowLutUnit:
+                               scratch: "dict | None" = None,
+                               tail: int = TILE_ROWS) -> WindowLutUnit:
     """A LUT-plane window unit (E2M1x2) -> :class:`WindowLutUnit`.
 
     The cut is validated by :func:`require_compact_cut` (weight rows, whole
@@ -752,6 +768,10 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
     ``scratch`` is the loader's caller-owned transfer dict, as for
     :func:`prepare_window_compact`: ``rep.words`` then views a reusable buffer
     that the next call overwrites, so the caller copies the unit out first.
+
+    ``tail`` is the code rows the last tile is cut to: ``TILE_ROWS`` for the
+    readers of whole tiles, ``routed_fused_e2m1.TAIL_TUPLES`` for the CUDA
+    routed stack (tessera#2694).
     """
     from . import lane_planes as lp
 
@@ -782,7 +802,7 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
         raise GrammarError(f"{c1 - c0} columns is not a whole number of {half}-wide scale groups")
     device = torch.device(device)
     codes = served_table_row(metadata).to(device=device)
-    rep = _repack_window_compact(metadata, (r0, r1), (c0, c1), device, scratch)
+    rep = _repack_window_compact(metadata, (r0, r1), (c0, c1), device, scratch, tail=tail)
     state = _window_cut_state(metadata, r0, c0, c1, device, scratch).to(torch.int32)
     plane = _compact_scale_nibbles(metadata, r0=r0, r1=r1, c0=c0, c1=c1,
                                    device=device, scratch=scratch)

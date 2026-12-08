@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-07T17:46:09Z",
+ "generated": "2026-12-08T19:10:58Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -460,7 +460,7 @@
     "title": "fix(cache): fail closed on activation sidecar corruption"
    },
    "1100": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Joint quanta read undeclared inputs: Stage A prefetch runs past the walk; config.json and index opened from the pool"
    },
    "1101": {
@@ -1092,7 +1092,7 @@
     "title": "Declare Stage A's export waits; stop a test-order leak; host floor at the watchdog's 16 GiB; probe the lease helper for #1073's tests (#1240, #1215, #1158, #1097)"
    },
    "1243": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Bounded CUDA capture holds 2.25x its planned resident-anchor bytes (36.3 MB vs 16.2 MB)"
    },
    "1244": {
@@ -1312,7 +1312,7 @@
     "title": "[P1] Exposed-wait telemetry in every row: consumer wait on loads while the GPU idles, with a derived bound"
    },
    "1293": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] dispatch_joint_quanta refuses fan-out without a pilot receipt whose exposed wait is inside its bound"
    },
    "1294": {
@@ -1320,7 +1320,7 @@
     "title": "[P2] One streaming loader primitive; an architecture test allowlists the 16 existing pools and refuses new ones"
    },
    "1295": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Enforce streaming performance: measure exposed wait, gate fan-out on it, one loader primitive"
    },
    "1296": {
@@ -1636,7 +1636,7 @@
     "title": "[P1] Stream-head campaign rows report durable progress before the journal exists"
    },
    "1366": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Chain-mode Stage B checkpoint-load reads the whole cotangent plane before any GPU work: 161 s at the idle floor, 18% of the row"
    },
    "1367": {
@@ -1644,7 +1644,7 @@
     "title": "[P2] Stage B after_window writes each window's AURA unit checkpoints on the main thread: 22.6 s per row (2.5%)"
    },
    "1368": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Stage B render probes drain the GPU queue on 826 per-scalar syncs: up to 880 ms per probe, about 5.5% of the row (prof-2 decides the severity)"
    },
    "1369": {
@@ -1736,7 +1736,7 @@
     "title": "[P1] Tessera export gate joins source-unit allocations in the recipe namespace; refuses every GLM unit"
    },
    "1389": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Unit-boundary GPU gap in encode_units: 7-11% of R960 wall at the idle floor"
    },
    "139": {
@@ -1816,7 +1816,7 @@
     "title": "[P1] Re-take the Tessera allocator pin that #1390 moved (#1404)"
    },
    "1406": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Research: fused or row-buffered joint-statistics accumulate (not bitwise; 2x-50x on the dominant GPU cost)"
    },
    "1407": {
@@ -2004,7 +2004,7 @@
     "title": "[P3] ARCHITECTURE.md: record Tessera contract v39 (tessera#641) against the v38 pin"
    },
    "1449": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Profile shared capture/source loading before G2 fresh-cell pricing"
    },
    "145": {
@@ -2448,7 +2448,7 @@
     "title": "[P2] Tessera record readers tolerate additive fields (decoupling step 3a)"
    },
    "1549": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Split the Tessera contract refresh from the code pin, principle-14-safe (decoupling step 3b)"
    },
    "155": {
@@ -2688,7 +2688,7 @@
     "title": "PACT allocator mode: exact lower convex hull as the candidate set (#1584)"
    },
    "1602": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Catalog extension re-derives every window: reuse spill capture by probe-identity walls + superset-tolerant journal restore"
    },
    "1603": {
@@ -2956,7 +2956,7 @@
     "title": "Tests fail, not skip, when a stale prismabuild shadows the published one (#1109)"
    },
    "1663": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Exposed-wait telemetry covers Stage B rows only: instrument Stage A and tessera_campaign rows"
    },
    "1664": {
@@ -3048,7 +3048,7 @@
     "title": "[P2] Delegate aura_cost bytes hashes to bytes_sha256hex"
    },
    "1684": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Joint AURA prices on shared/dense units invert rate order; exact menu reductions then drop rungs on 95 of 132 GLM units"
    },
    "1685": {
@@ -3344,7 +3344,7 @@
     "title": "CI cannot install the now-required private Tessera package"
    },
    "1750": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Campaign planner bundles anchor groups by count: w03's 90 dense rows ran ~80 s each for ~10 s of GPU work"
    },
    "1751": {
@@ -3988,7 +3988,7 @@
     "title": "[P2] Capture identity hashes warm sources one file at a time; CaptureMemoryGuard.check is not thread-safe"
    },
    "1896": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Verify the capture source on the streaming read; drop the extra 599 GB hash pass"
    },
    "1897": {
@@ -4136,7 +4136,7 @@
     "title": "CLAUDE.md: add Rob's code design principles (#1927)"
    },
    "1929": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Optimize the whole CPU test suite to run as the pre-merge check on dl380 (measure, speed, prune)"
    },
    "193": {
@@ -4224,7 +4224,7 @@
     "title": "[P1] Retain measured vision and merger per-Linear allocator decisions"
    },
    "1949": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] GLM-5.3: price and emit lm_head as an allocator unit on the full Tessera gamut"
    },
    "195": {
@@ -4284,7 +4284,7 @@
     "title": "P1: include declared visual merger units in cost shard scopes"
    },
    "1962": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Joint AURA prices GLM-5.3's routed A8 activation side about 7x above G3, and its rows cannot show where the price sits"
    },
    "1963": {
@@ -4628,7 +4628,7 @@
     "title": "Add opt-in PACT selection under bytes and a matched baseline time cap"
    },
    "2039": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Attribute and reduce remaining CPU copy cost in projected-unit CUDA qualification"
    },
    "204": {
@@ -5672,7 +5672,7 @@
     "title": "[P3] Pin campaign wire registration end to end, check seed filenames before linking, document roster scope (#2231 follow-up)"
    },
    "2274": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure practical admission of the full-pass projected CUDA reservation"
    },
    "2275": {
@@ -6072,7 +6072,7 @@
     "title": "Integration batch 61: #2341 produced-output queue binding, corrected head 4e8b7f31"
    },
    "2364": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Join canonical performant rung classes to allocator and PACT"
    },
    "2365": {
@@ -6096,7 +6096,7 @@
     "title": "[P1] Reuse E2M1 values in RTN and MXFP4 source decode"
    },
    "237": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Connect joint AURA and prefill-aware selection for overlapping Tessera families"
    },
    "2370": {
@@ -6284,7 +6284,7 @@
     "title": "[P2+] Add day-zero model intake and a new-model runbook"
    },
    "2411": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] D50 repo-owned model-agnostic quality and ship gates"
    },
    "2412": {
@@ -6328,7 +6328,7 @@
     "title": "Add configured ship gates and generic control record replay"
    },
    "2421": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Add T-4 E2M1 classes to the canonical PACT menu"
    },
    "2422": {
@@ -6488,11 +6488,11 @@
     "title": "[P3] Key the direct-consumer activation rule on the profile architecture, not a name suffix"
    },
    "2458": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Publish task-consumable serving runtime witness and public verifier"
    },
    "2459": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Publish immutable Tessera serving-code qualification evidence"
    },
    "246": {
@@ -6500,7 +6500,7 @@
     "title": "Declare exact treatment stacks for paired quantized validation"
    },
    "2460": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Activate the qualified Tessera v3 pin atomically"
    },
    "2461": {
@@ -6744,7 +6744,7 @@
     "title": "[P2] Conformance suite needs tessera serving module on fleet worker"
    },
    "2515": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Supply a BF16 artifact for the PQ #2459 rows 1-4"
    },
    "2516": {
@@ -6812,7 +6812,7 @@
     "title": "Quantize and serve a full mixed trellis-4/8/16 LFM2.5 sanity artifact"
    },
    "2530": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify original layer-45 capture and Stage A/B prices for all 867 units"
    },
    "2531": {
@@ -6968,7 +6968,7 @@
     "title": "[P1] Pre-dispatch packet for 14 Tessera rungs"
    },
    "2566": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Compiled scorer support for batch KL from graph serves"
    },
    "2567": {
@@ -7004,7 +7004,7 @@
     "title": "[P1] Per-block sidecar for routed rows"
    },
    "2574": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Mechanism fix for routed A excess"
    },
    "2575": {
@@ -7012,7 +7012,7 @@
     "title": "[P1] Use measured vision rows and emit pinned names with fail-closed gaps"
    },
    "2576": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] G3 whole-model validation of A and W"
    },
    "2577": {
@@ -7020,7 +7020,7 @@
     "title": "[P1] Decide visual capture rule and non-body wire plan"
    },
    "2578": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Measure vision merger panels on GPU with proof"
    },
    "2579": {
@@ -7036,7 +7036,7 @@
     "title": "[P1] Attention bind plus v4 bridge to body Stage A"
    },
    "2581": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Attention H, PREPARE and Stage B rows with join"
    },
    "2582": {
@@ -7044,7 +7044,7 @@
     "title": "[P1] Allocator offer with closed export"
    },
    "2583": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] G3 test of attention pick"
    },
    "2584": {
@@ -7092,7 +7092,7 @@
     "title": "[P1] Per-block sidecar for routed rows"
    },
    "2594": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Stage B scratch qualification and vendored DSv4 import isolation"
    },
    "2595": {
@@ -7124,11 +7124,11 @@
     "title": "Validate paired joint AURA assignment diagnostics"
    },
    "2600": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Gate PrismaQuant pin updates and producer schema PRs on v12 scope proof"
    },
    "2601": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Refuse mutated capture joins, unmeasured ceilings, and head-mismatched merges"
    },
    "2602": {
@@ -7148,7 +7148,7 @@
     "title": "[P2] Provide runnable PB TR3 procedure on both teachers for masked-tile candidate"
    },
    "2606": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure 2010 close-reread cost on a real capture; price ZFS snapshot path"
    },
    "2607": {
@@ -7392,7 +7392,7 @@
     "title": "[P1] Freeze the seven digest sites into digest_profiles_1301.json before edits"
    },
    "2661": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Re-prepare M5 R1024 inputs under current builders for PQ #1406"
    },
    "2662": {
@@ -7400,7 +7400,7 @@
     "title": "[P1] Add the three exact digest recipes to digests.py"
    },
    "2663": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Route the seven census calls through digests.py and close the gaps in this leaf"
    },
    "2664": {
@@ -7412,15 +7412,15 @@
     "title": "[P1] Route 20 byte-digest calls through bytes_sha256hex"
    },
    "2666": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Fused per-token FP8 QDQ kernel, oracle, and CUDA default path"
    },
    "2667": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] record_function range around hook FP8 activation QDQ"
    },
    "2668": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] fe9730f7 harness before and after profile with Netdata power"
    },
    "2669": {
@@ -7448,11 +7448,11 @@
     "title": "[P2] GLM-5.3 DFlash2 patch set as source"
    },
    "2674": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Build the derived image, serve DFlash2 eager at TP2, record the manifest"
    },
    "2675": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Tessera: refuse dflash CUDA-graph mode by name until a receipt admits it"
    },
    "2676": {
@@ -7784,7 +7784,7 @@
     "title": "[P2] Pre-existing release-gate failures in tests/test_ci_temp_root_1454.py"
    },
    "275": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify Tessera-4/8/16 ladder interpolation on LFM2.5: close or diagnose every LOO surface, include the BF16 family, gate on served KL"
    },
    "2750": {
@@ -7984,15 +7984,15 @@
     "title": "[P1] Complete existing #2562 menu report and legacy-value preservation proof"
    },
    "2795": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Complete the existing GLM L05/L09 replay diagnosis on matched calibration blocks"
    },
    "2796": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Correct the routed A estimator only through a demonstrated mechanism"
    },
    "2797": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Validate corrected A and preserved W on the same 25 G3 windows"
    },
    "2798": {
@@ -8028,7 +8028,7 @@
     "title": "[P1] Make suite measurements account for isolated pytest children"
    },
    "2804": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Establish a current source-bound full-CPU baseline and ranked cost census"
    },
    "2805": {
@@ -8040,7 +8040,7 @@
     "title": "[P1] Perform coverage-qualified pruning and consolidate proven test copies"
    },
    "2807": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Validate whole-CPU xdist safety without weakening isolation or test semantics"
    },
    "2808": {
@@ -8172,7 +8172,7 @@
     "title": "[P1] Complete the existing campaign lane's genuine full-shape pilot acceptance"
    },
    "2837": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Demonstrate matched before-refusal and after-admission using genuine driver receipts"
    },
    "2838": {
@@ -8244,7 +8244,7 @@
     "title": "[P2] Complete compiled and eager serving qualification for the existing scorer"
    },
    "2853": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Deliver authenticated original-draw GLM replay results"
    },
    "2854": {
@@ -8260,7 +8260,7 @@
     "title": "[P2] Expose public PrismaBuild logical-request validation for the PQ caller"
    },
    "2857": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Integrate the existing Tessera API migration and rerun MTP checks"
    },
    "2858": {
@@ -8304,7 +8304,7 @@
     "title": "Correct the routed A estimator only through a demonstrated mechanism"
    },
    "2867": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Integrate the existing fused FP8 QDQ implementation"
    },
    "2868": {
@@ -8320,11 +8320,11 @@
     "title": "Add a contract-readable Tessera menu mode so the campaign stops pricing rungs no reader decodes"
    },
    "2870": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Prepare matched qualification inputs for the existing sealed checkpoint-streaming path"
    },
    "2871": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Complete authorized original-row correctness and checkpoint-load performance qualification"
    },
    "2872": {
@@ -8336,11 +8336,11 @@
     "title": "[P2] Complete the existing MTP eager-versus-FULL comparison for the reconciled layout repair"
    },
    "2874": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Finish the evidence audit of the four large historical rate inversions"
    },
    "2875": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Obtain authenticated source, census and same-draw capture for the permitted non-release fixture"
    },
    "2876": {
@@ -8352,7 +8352,7 @@
     "title": "[P2] Remeasure joint-price uncertainty with more probes on the authenticated non-release input"
    },
    "2878": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Obtain approved content-hashing measurements and determine a defensible storage concurrency policy"
    },
    "2879": {
@@ -8364,7 +8364,7 @@
     "title": "Tessera campaign writes a zero-row cost table and exits 0 when the resolved menu is empty"
    },
    "2880": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Apply and validate one evidence-backed storage-derived head-walk default for both consumers"
    },
    "2881": {
@@ -8376,11 +8376,11 @@
     "title": "[P2] Qualify all five accumulation arms on one real full M5 R1024 statistics window"
    },
    "2883": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Reduce the attributed Stage B capture memory peak without changing equal-batch costs"
    },
    "2884": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Validate original-workload allocation attribution, capture-batch limits and raw cost-file equality"
    },
    "2885": {
@@ -8392,7 +8392,7 @@
     "title": "[P1] Complete the existing frontier owner's shared-profile consumer integration"
    },
    "2887": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Verify complete caller cutover and campaign-authorized retirement with exact-head evidence"
    },
    "2888": {
@@ -8432,15 +8432,15 @@
     "title": "[P1] Supply the authoritative numeric decision for depth-price admission"
    },
    "2896": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Make the M5 R1024 preparation-to-Arm-A route current-main compatible and strictly reference-bound"
    },
    "2897": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Plan and execute explicit census/sample tiers for new routed-stack campaigns"
    },
    "2898": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Produce a fresh strictly admitted M5 R1024 prepared record and verify all 710 Arm-A terms"
    },
    "2899": {
@@ -8456,31 +8456,31 @@
     "title": "Tessera lane cannot allocate routed experts: probe rows are packed stacks, the campaign prices projected per-expert units, and the serving scope has no vocabulary for a projected slice"
    },
    "2900": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Rebuild pooled stack costs correctly as selective measurements arrive"
    },
    "2901": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Drive winner-only encoding and bounded measured-truth repair before joint AURA"
    },
    "2902": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Finish the contract-readable LFM per-group campaign and publish an authenticated cost payload"
    },
    "2903": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Close or diagnose every interpolated surface using repeated real calibration draws"
    },
    "2904": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure a fresh matched routed census and publish reduced-schedule acceptance evidence"
    },
    "2905": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure three-budget interpolation regret with production grouping and exact byte accounting"
    },
    "2906": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Gate the three-budget verdict on served KL and update measurement and architecture together"
    },
    "2907": {
@@ -8492,7 +8492,7 @@
     "title": "[P2] Establish post-render-cache scalar-sync drain gaps and evidence-backed severity"
    },
    "2909": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Batch Stage B observation, diagnostic and candidate scalars at lease seals"
    },
    "291": {
@@ -8500,7 +8500,7 @@
     "title": "tessera_campaign exits 0 with an empty cost table when every unit's menu is empty (attested/readable narrowing) \u2014 must refuse"
    },
    "2910": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Verify representative-row bit identity and measured sync-gap/power improvement"
    },
    "2911": {
@@ -8512,7 +8512,7 @@
     "title": "[P1] Preserve owned-byte replay and ship-gate artifact binding for serving-backed task results"
    },
    "2913": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Recover and make replayable the accepted real-CPU public API proof"
    },
    "2914": {
@@ -8552,15 +8552,15 @@
     "title": "[P2] Retain the external fleetgraph merge-head-binding blocker without duplicating its handoff"
    },
    "2922": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Adopt optional Tessera verified-wire reuse capabilities in joint prepare"
    },
    "2923": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Overlap remaining per-unit identity hashing with admitted prepare reads using the existing engine"
    },
    "2924": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Produce the matched next-prepare profile and reconcile the ranked performance budget"
    },
    "2925": {
@@ -8572,7 +8572,7 @@
     "title": "Measure the authorized A8S L41-L44 R832 confirming arm"
    },
    "2927": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Supply authentic owning-unit evidence through the existing campaign"
    },
    "2928": {
@@ -8580,7 +8580,7 @@
     "title": "[P2] Establish retained allocator attribution for bounded CUDA selected-anchor growth"
    },
    "2929": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Correct the profiled resident-anchor bound and demonstrate bounded CUDA acceptance"
    },
    "293": {
@@ -8600,15 +8600,15 @@
     "title": "[P2] Resolve the #1269 replay-mode prerequisite before selecting the handoff contention fix"
    },
    "2933": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Defer streamed handoff writes out of spill capture passes without changing handoff semantics"
    },
    "2934": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify the selected handoff path on sparklina with matched pass and NVMe measurements"
    },
    "2935": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Complete frozen native-panel reference-quantizer provenance and admission"
    },
    "2936": {
@@ -8616,11 +8616,11 @@
     "title": "[P2] Chain GPU dense encoding and GPU-free intake/pack as separate PB actions"
    },
    "2937": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Make the GLM head an allocator unit with exact same-probe joint AURA prices"
    },
    "2938": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Integrate producer captures and report the first divergent FP4 input, code or scale block"
    },
    "2939": {
@@ -8632,15 +8632,15 @@
     "title": "Validate campaign journal inputs before merging and canonicalize refusal records"
    },
    "2940": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Obtain and interpret a matched refused-cell byte capture without relaxing the gate"
    },
    "2941": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Carry a selected head through Tessera planning and fail-closed export"
    },
    "2942": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Include the selectable head in artifact accounting and enforce the final all-file cap"
    },
    "2943": {
@@ -8648,11 +8648,11 @@
     "title": "[P2] Produce head-inclusive GLM release evidence after runtime and environment prerequisites are available"
    },
    "2944": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Repair the existing qualification harness and make its evidence claims fail closed"
    },
    "2945": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Complete authorized TP2 qualification and assemble the immutable evidence packet with live-v2 equivalence"
    },
    "2946": {
@@ -8668,7 +8668,7 @@
     "title": "[P1] Recover the selected image source and dependency capture"
    },
    "2949": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Make the existing retained catalog backport reproducibly identifiable and closure-verifiable"
    },
    "295": {
@@ -8676,7 +8676,7 @@
     "title": "[P2] Expert projection fallback misses a common routed family in differently ordered stack menus"
    },
    "2950": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Establish a source-bound capture-pass baseline using the existing profiler"
    },
    "2951": {
@@ -8684,15 +8684,15 @@
     "title": "[P2+] Complete capture-bound comparability controls and exact-head parent/D5 handoff"
    },
    "2952": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Pipeline Stage B cotangent D2H with bounded pinned buffers and event-fenced writes"
    },
    "2953": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Eliminate repeated grouped-matmul offset synchronization under a verified replay layout"
    },
    "2954": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Give the spill scratch writer bounded concurrent direct IO without changing placement or integrity"
    },
    "2955": {
@@ -8700,19 +8700,19 @@
     "title": "[P2] Overlap one next unit\u2019s Hessian/input preparation with campaign encoding under bounded ownership"
    },
    "2956": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Reduce spill input-digest kernel launches while preserving the exact digest definition"
    },
    "2957": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure matched serial versus one-ahead boundary gaps and document the attributable delta"
    },
    "2958": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Overlap capture-pass initial boundary-window loading within live admission budgets"
    },
    "2959": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Complete representative two-box production profiling, including carried checksum and publication obligations"
    },
    "296": {
@@ -8720,7 +8720,7 @@
     "title": "[P2] Streamed qualification source manifest accepts unlisted packages that shadow sealed modules"
    },
    "2960": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Pin the campaign-designated price adapter, input identities and caller closure as portable equivalence fixtures"
    },
    "2961": {
@@ -8752,11 +8752,11 @@
     "title": "[P2+] Provide an admitted deployment compatible with the required test tuple"
    },
    "2968": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Make corrected projected-pass admission measurements reproducible"
    },
    "2969": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure representative original-source admission and publish the corrected-bound evidence packet"
    },
    "297": {
@@ -8764,7 +8764,7 @@
     "title": "Fix expert projection fallback across differently ordered stack menus"
    },
    "2970": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Deliver the unchanged genuine W3 producer receipt"
    },
    "2971": {
@@ -8796,7 +8796,7 @@
     "title": "[P1] Blocker: Existing PB1485 supplier and #2152 consumer owners must provide/review\u2026"
    },
    "2978": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Supply a producer-bound BF16 artifact handoff for the existing #2459 gang"
    },
    "2979": {
@@ -8836,15 +8836,15 @@
     "title": "[P2] Resume the existing exact-pin consumer integration after accepted producer publication"
    },
    "2987": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure the bound projection binary against reference arithmetic on GLM Stage B shapes"
    },
    "2988": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Apply the evidence-selected certified backend and demonstrate layer-044 projection admission"
    },
    "2989": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Establish the nonrelease source proof and freeze the joint-validation population"
    },
    "299": {
@@ -8852,19 +8852,19 @@
     "title": "Make the PQ237 source seal refuse what it never enumerated (#296)"
    },
    "2990": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Acquire current canonical captures and measure joint-currency numerical generalization"
    },
    "2991": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Validate sparse anchors and exact-byte allocation regret on measured joint currency"
    },
    "2992": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Assemble a current measured serving-price table and inspect its discrete prefill frontier"
    },
    "2993": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Validate selected whole-model assignments with fixed-teacher quality and end-to-end serving runs"
    },
    "2994": {
@@ -8880,7 +8880,7 @@
     "title": "[P2] Pilot selected-result fixtures ignore refused private queue claims"
    },
    "2997": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Obtain the authoritative PrismaGraph static guard source"
    },
    "2998": {
@@ -8916,7 +8916,7 @@
     "title": "[P2+] Provide the approved immutable image X for GPU qualification"
    },
    "3003": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Provide an admitted allocation for the full-window GPU experiment"
    },
    "3004": {
@@ -9036,7 +9036,7 @@
     "title": "Support declared Docker runtimes for Tessera campaign quanta"
    },
    "3030": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Integrate shared digest owners before completing the serving routes"
    },
    "3031": {
@@ -9056,11 +9056,11 @@
     "title": "[P2] Shared-owner integration must supply independently demonstrated\u2026"
    },
    "3035": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Deliver the integrated consumer implementation and evidence"
    },
    "3036": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Complete the exact shared owner-recipe prerequisite"
    },
    "3037": {
@@ -9088,7 +9088,7 @@
     "title": "[P2] Integrate local digest-call provenance and unresolved dispositions"
    },
    "3042": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Supply exact insertion-order JSON owner recipes"
    },
    "3043": {
@@ -9132,7 +9132,7 @@
     "title": "[P1] Make test_io_engine_sealed_memory.py deterministic: 1 flaky, 0 failing on main (2 release-gate excusals)"
    },
    "3052": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Record and replay the seven digest consumers in the shared golden fixture"
    },
    "3053": {
@@ -9160,7 +9160,7 @@
     "title": "feat(spool): expose per-group export pacing"
    },
    "3059": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Route new PrismaQuant tickets through the shared intake gate"
    },
    "306": {
@@ -10524,7 +10524,7 @@
     "title": "Flux receipts: memory peak, ASCII job ids, health check scoped to eligible ranks"
    },
    "3366": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Diagnose mapped Python identity refusal in BuildBuddy native-results test"
    },
    "3367": {
@@ -10560,7 +10560,7 @@
     "title": "merge queue: merged #3372: chore(ci): remove PrismaBuild text that states current behaviour wrongly"
    },
    "3374": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] P-7: let Stage A/B GPU rows run on plain Flux"
    },
    "3375": {
@@ -10784,11 +10784,11 @@
     "title": "merge queue: merged #3422: feat(pipeline): STOP_AFTER=cost, and skip the unused [2b] render cache"
    },
    "3424": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Stream the stages that load the whole model, so a 600 GB model fits a Spark"
    },
    "3425": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Probe sample slices: exact equality blocked by act/ row draw and global CE mean"
    },
    "3426": {
@@ -17560,7 +17560,7 @@
     "title": "#4928 Test the price fallback for a malformed activation loss"
    },
    "495": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Land the probe-reduction schedule: sample routed stacks, predict 832/1088 by transfer law, encode only the allocated winners"
    },
    "4950": {
@@ -19792,7 +19792,7 @@
     "title": "merge queue: merged #5449: #2982 [P2] Deliver the existing W6 full-model eager TP2 and scoped-smoke manifest"
    },
    "5451": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Supply TL3b CPU prerequisites for MTP and native qualification tests"
    },
    "5452": {
@@ -20464,7 +20464,7 @@
     "title": "[P2] Add adaptive runner count and inline small-selection execution to Remote Bazel gate"
    },
    "5602": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Integrate T=2 multi-term activation contracts (v72/v3 probes, lane eligibility, PACT v2 pricing & allocation)"
    },
    "5603": {
@@ -20576,7 +20576,7 @@
     "title": "Add pact-solve-rs Rust 4D skyline DP solver (#5609)"
    },
    "5628": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Stamp logical tensor IDs in routed Tessera campaign wires"
    },
    "5629": {
@@ -20644,11 +20644,11 @@
     "title": "[P2] Migrate prismaquant/tessera_allocator.py hot solver core to Rust (pq-tessera-allocator-rs)"
    },
    "5643": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate prismaquant/tessera_rate_surface.py rate surface engine to Rust (pq-rate-surface-rs)"
    },
    "5644": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate prismaquant/allocator_candidates.py candidate builder core to Rust (pq-alloc-candidates-rs)"
    },
    "5645": {
@@ -20656,11 +20656,11 @@
     "title": "[P2] Migrate prismaquant/shape_runtime_prices.py price table core to Rust (pq-shape-prices-rs)"
    },
    "5646": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate prismaquant/measured_runtime_prices.py price verification core to Rust (pq-measured-prices-rs)"
    },
    "5647": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate prismaquant/anchored_cost.py anchored cost model to Rust (pq-anchored-cost-rs)"
    },
    "5648": {
@@ -20720,7 +20720,7 @@
     "title": "A route's own JIT kernel extension is inside runtime identity, so no mixed-route native table can be emitted (debt D39, leg a)"
    },
    "5660": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate prismaquant/allocator.py numeric knapsack/Pareto/Kneedle kernels to Rust cdylib (pq-allocator-core-rs)"
    },
    "5661": {
@@ -20728,7 +20728,7 @@
     "title": "[P2] Migrate campaign table & joint-quanta join hot loops to Rust (pq-joint-quanta-rs)"
    },
    "5662": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate prefill_frontier & tessera_route_trace_gate CPU passes to Rust (pq-frontier-trace-rs)"
    },
    "5663": {
@@ -21380,7 +21380,7 @@
     "title": "[P1] Scoped MoE shipcard cannot open: card.build is 7.79 MB for 30,840 roles (Qwen4-35B-A3B)"
    },
    "5809": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Scoped route.census replay reads frozen publish files through /proc/self/fd"
    },
    "581": {
@@ -21460,7 +21460,7 @@
     "title": "[P2] Bind route.trace slot to engine-load checkpoint weights (follow-up to #5807)"
    },
    "5827": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Unpin untied lm_head by default and audit profile pinned_names"
    },
    "5828": {
@@ -21612,7 +21612,7 @@
     "title": "[P1] Content-verified capture source leases (#2010)"
    },
    "5861": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] PACT Stage 2 live measurement rejects ParallelLMHead sampled-row launch geometry"
    },
    "5862": {
@@ -21728,7 +21728,7 @@
     "title": "merge queue: merged #5884: PACT v2 mixed-rate core: dense per-role, routed MoE, rate brackets, and 0 B resident reconciliation"
    },
    "5888": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Intermittent EAGAIN in pq-graph-rs render::tests::v2_failed_publish_preserves_an_in_place_edit_and_the_backup under parallel cargo test"
    },
    "5889": {
@@ -21844,7 +21844,7 @@
     "title": "Batch PACT wire encodes and bundle dense producer shards"
    },
    "5913": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] //tests:test_pact_checkpoint_catalog runs 224s\u2013>300s unsharded and hits moderate 300s timeout on BuildBuddy"
    },
    "5914": {
@@ -21904,7 +21904,7 @@
     "title": "Stage 1 native_teacher: bind load_resident_source_model reads to CaptureSourceAuthentication across chunk 1 and reloads"
    },
    "5927": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Stage 1 B2: closed-form Fisher logit cotangent and a leaner wave-invariant scorer"
    },
    "5928": {
@@ -21912,7 +21912,7 @@
     "title": "merge queue: merged #5924: Stage 1 B2: sequence chunks bounded by spill capacity, async tap spill, wire read-ahead"
    },
    "5929": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Stage 1 multi-chunk reload: head (deferred-logits / graph=False) path retained reloaded teacher after chunk 2 capture"
    },
    "593": {
@@ -21924,48 +21924,304 @@
     "title": "merge queue: merged #5925: Hash Stage 2 arm checkpoints and shared shards in parallel"
    },
    "5931": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Add prismaquant.rust_env manifest loader for pinned Rust engines"
    },
    "5932": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Stage 4 package: take Qwen4 MTP tensors from a second pinned source"
    },
    "5933": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Stage 1 B2: closed-form Fisher logit cotangent and a leaner wave-invariant scorer"
    },
    "5934": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Take the Stage 4 MTP passthrough from a second pinned source"
    },
    "5935": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "CI: stripe amd64 prequeue and gate shards across BuildBuddy Cloud x64 and selfhosted-amd64"
+   },
+   "5936": {
+    "state": "CLOSED",
+    "title": "[P2] Add pq-catalog-rs Rust engine for CheckpointCatalog and canonical strict JSON"
+   },
+   "5937": {
+    "state": "CLOSED",
+    "title": "feat(pq-catalog-rs): Rust engine for CheckpointCatalog and canonical strict JSON"
+   },
+   "5938": {
+    "state": "CLOSED",
+    "title": "Stripe amd64 gate shards across BuildBuddy cloud x64 and selfhosted-amd64"
+   },
+   "5939": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5937: feat(pq-catalog-rs): Rust engine for CheckpointCatalog and canonical strict JSON"
    },
    "594": {
     "state": "CLOSED",
     "title": "Verify prepared renders on COST cache load"
    },
+   "5940": {
+    "state": "CLOSED",
+    "title": "Add prismaquant.rust_env manifest loader for pinned Rust engines"
+   },
+   "5941": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5940: Add prismaquant.rust_env manifest loader for pinned Rust engines"
+   },
+   "5942": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5938: Stripe amd64 gate shards across BuildBuddy cloud x64 and selfhosted-amd64"
+   },
+   "5943": {
+    "state": "CLOSED",
+    "title": "Build the rust/ crates as Bazel targets with rules_rust and crate_universe"
+   },
+   "5944": {
+    "state": "CLOSED",
+    "title": "Allow CPU-only Stage 3 solve and Rust report replay on x86_64"
+   },
+   "5945": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5934: Take the Stage 4 MTP passthrough from a second pinned source"
+   },
+   "5946": {
+    "state": "CLOSED",
+    "title": "[P2+] Layer-major Stage 1 with a streamed teacher and device-measured scratch tiers"
+   },
+   "5947": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5944: Allow CPU-only Stage 3 solve and Rust report replay on x86_64"
+   },
+   "5948": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #5933 on main (31e4e51)"
+   },
+   "5949": {
+    "state": "CLOSED",
+    "title": "Auto-load verified Rust engines by default on x86_64 and aarch64"
+   },
    "595": {
     "state": "CLOSED",
     "title": "[P1] Add identity-bound paired validation for sampled whole-stack proposals"
+   },
+   "5950": {
+    "state": "CLOSED",
+    "title": "Layer-major Stage 1 with a streamed teacher and device-measured scratch tiers"
+   },
+   "5951": {
+    "state": "CLOSED",
+    "title": "Build the rust/crates engines as Bazel targets with rules_rust"
+   },
+   "5952": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5933: Stage 1 B2: closed-form Fisher logit cotangent and a leaner wave-invariant scorer"
+   },
+   "5953": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5951: Build the rust/crates engines as Bazel targets with rules_rust"
+   },
+   "5954": {
+    "state": "CLOSED",
+    "title": "Run the Bazel-built Rust engines in every Python test that reads one"
+   },
+   "5955": {
+    "state": "CLOSED",
+    "title": "Parallelize Stage 1 wire verification in join_stage1 (#5774)"
+   },
+   "5956": {
+    "state": "CLOSED",
+    "title": "[P2] pq-io-rs: Rust byte movement (fused read/copy/shard SHA-256, spill ring), default-on by pin"
+   },
+   "5957": {
+    "state": "CLOSED",
+    "title": "pq-io-rs: Rust byte movement, default-on by per-arch pin (#5956)"
+   },
+   "5958": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5957: pq-io-rs: Rust byte movement, default-on by per-arch pin (#5956)"
+   },
+   "5959": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5955: Parallelize Stage 1 wire verification in join_stage1 (#5774)"
    },
    "596": {
     "state": "CLOSED",
     "title": "Bind diagnostic 16-window joint evaluation to original GLM calibration"
    },
+   "5960": {
+    "state": "CLOSED",
+    "title": "Run the Bazel-built Rust engines in every Python test that reads one"
+   },
+   "5961": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5949: Auto-load verified Rust engines by default on x86_64 and aarch64"
+   },
+   "5962": {
+    "state": "CLOSED",
+    "title": "Thread mounted runtime contract into serving head-owner checks (#5774)"
+   },
+   "5963": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5962: Thread mounted runtime contract into serving head-owner checks (#5774)"
+   },
+   "5964": {
+    "state": "CLOSED",
+    "title": "Run export-arm as an x86_64 host job from a hard-linked body view"
+   },
+   "5965": {
+    "state": "CLOSED",
+    "title": "Match Qwen4 in_proj_qkvz wire role names to Tessera partition_members (#5774)"
+   },
+   "5966": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5965: Match Qwen4 in_proj_qkvz wire role names to Tessera partition_members (#5774)"
+   },
+   "5967": {
+    "state": "CLOSED",
+    "title": "Enable VLLM_ALLOW_INSECURE_SERIALIZATION inside measure_arm for vLLM V1 apply_model (#5774)"
+   },
+   "5968": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5967: Enable VLLM_ALLOW_INSECURE_SERIALIZATION inside measure_arm for vLLM V1 apply_model (#5774)"
+   },
+   "5969": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5964: Run export-arm as an x86_64 host job from a hard-linked body view"
+   },
    "597": {
     "state": "CLOSED",
     "title": "Research proposal adapter for sampled whole-stack joint AURA pilot"
+   },
+   "5970": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5960: Run the Bazel-built Rust engines in every Python test that reads one"
+   },
+   "5971": {
+    "state": "CLOSED",
+    "title": "Build pq-io-rs with Bazel and delete unreachable Python fallbacks"
+   },
+   "5972": {
+    "state": "CLOSED",
+    "title": "Build pq-io-rs with Bazel; reachability of the Python fallbacks"
+   },
+   "5973": {
+    "state": "OPEN",
+    "title": "[P1] Ephemeral per-job nvcc JIT builds fail join-stage2 and stage4 raw ELF native_extensions equality gate"
+   },
+   "5974": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5972: Build pq-io-rs with Bazel; reachability of the Python fallbacks"
+   },
+   "5975": {
+    "state": "OPEN",
+    "title": "Make the Rust engines mandatory on every lane through one fail-closed resolver (3A-1)"
+   },
+   "5976": {
+    "state": "OPEN",
+    "title": "Ship platform wheels that contain the Rust engines (follow-up to 3A-1)"
+   },
+   "5977": {
+    "state": "CLOSED",
+    "title": "Record immutable-runtime native_extensions digest sets across ephemeral JIT Stage 2 arms (#5973)"
+   },
+   "5978": {
+    "state": "OPEN",
+    "title": "[P2] GB10 Stage 1: forward layer-1 stall with the device cotangent slab; 20.4 GB prefetch bound for a ~2 GB layer"
+   },
+   "5979": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5950: Layer-major Stage 1 with a streamed teacher and device-measured scratch tiers"
    },
    "598": {
     "state": "CLOSED",
     "title": "Add paired sampled proposal validation"
    },
+   "5980": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5977: Record immutable-runtime native_extensions digest sets across ephemeral JIT Stage 2 arms (#5973)"
+   },
+   "5981": {
+    "state": "OPEN",
+    "title": "Grouped Triton MoE expert block and layer-major sequence batching for Stage 1"
+   },
+   "5982": {
+    "state": "CLOSED",
+    "title": "[P1] commingling_receipt requires decoded.weight/decoded.scale for two-term dense FP8 (e4m3_per_row_unfloored_t2) which never attaches decode-once copies"
+   },
+   "5983": {
+    "state": "CLOSED",
+    "title": "Exclude two-term dense E4M3 (e4m3_per_row_unfloored_t2) from decode-once copies (#5982)"
+   },
+   "5984": {
+    "state": "OPEN",
+    "title": "[P2] commingling_receipt._resident_inventory treats tessera_e4m3_decode_once=\"unset\" as ON for 1-term dense E4M3 despite post-Dec-1 Tessera default=False"
+   },
+   "5985": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5983: Exclude two-term dense E4M3 (e4m3_per_row_unfloored_t2) from decode-once copies (#5982)"
+   },
+   "5986": {
+    "state": "OPEN",
+    "title": "Grouped Triton MoE expert block and layer-major sequence batching for Stage 1"
+   },
+   "5987": {
+    "state": "CLOSED",
+    "title": "[P1] pact_campaign_receipt.py emits per-layer unique edge IDs (231) instead of structural edge classes (12), creating an impossible 1,386 cross-family boundary matrix and cascading hold failures"
+   },
+   "5988": {
+    "state": "OPEN",
+    "title": "[P2] RDNA/Ampere served A/B verification split from #5602"
+   },
+   "5989": {
+    "state": "CLOSED",
+    "title": "Pool Stage 2 boundaries by topology structural edge class (#5987)"
+   },
    "599": {
     "state": "CLOSED",
     "title": "Propose research-only atomic stacks from sampled joint panel"
+   },
+   "5990": {
+    "state": "OPEN",
+    "title": "PACT v2 receipt/selection fail-closed: decode-once default + conflicting operator structures (#5984, #5916)"
+   },
+   "5991": {
+    "state": "OPEN",
+    "title": "Make the Rust engines mandatory: one fail-closed lookup in rust_engines"
+   },
+   "5992": {
+    "state": "OPEN",
+    "title": "Reconcile unrouted-expert shards with the index; check packed conflicts on every expert (#5895)"
+   },
+   "5993": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #5989: Pool Stage 2 boundaries by topology structural edge class (#5987)"
+   },
+   "5994": {
+    "state": "OPEN",
+    "title": "[P2] bazel_gate.cloud_shard(0, 1) routes single-shard prequeues to self-hosted dl380g10 instead of BuildBuddy Cloud x64, timing out test_pact_checkpoint_catalog"
+   },
+   "5995": {
+    "state": "OPEN",
+    "title": "Stage upload publication on the upload filesystem (#3300)"
+   },
+   "5996": {
+    "state": "OPEN",
+    "title": "Route single-shard amd64 PR gates to BuildBuddy cloud x64 (#5994)"
+   },
+   "5997": {
+    "state": "OPEN",
+    "title": "[P2] Make deterministic: test_verification_runs_in_engine_reader_not_consumer (#3102)"
+   },
+   "5998": {
+    "state": "OPEN",
+    "title": "Isolate the DSv4 shard-schedule test from upstream deepseek_v4 imports (#5878)"
+   },
+   "5999": {
+    "state": "OPEN",
+    "title": "Route serve fingerprint digest sites to the digest owner (#2627)"
    },
    "6": {
     "state": "CLOSED",
@@ -21978,6 +22234,26 @@
    "600": {
     "state": "CLOSED",
     "title": "Align joint prepare ARC prewarm with durable read phases"
+   },
+   "6000": {
+    "state": "OPEN",
+    "title": "Add pinned TESSERA_LOAD_BUILT extension bank mount and builder (#5973)"
+   },
+   "6001": {
+    "state": "OPEN",
+    "title": "Tighten serving_profiles.py call-chain proof against non-Assign and non-Name rebindings (#5889)"
+   },
+   "6002": {
+    "state": "OPEN",
+    "title": "Stage 1 native_teacher: bind source reads to CaptureSourceAuthentication (#5926)"
+   },
+   "6003": {
+    "state": "OPEN",
+    "title": "Add local-completions serving task backend, witness binding, and offline replay (#2911, #2912)"
+   },
+   "6004": {
+    "state": "OPEN",
+    "title": "perf(tessera): eliminate deepcopy, O(N) rate scans, and redundant menu/inventory walks (#3200)"
    },
    "601": {
     "state": "CLOSED",
@@ -22492,7 +22768,7 @@
     "title": "No production entry point binds the served activation quantizer: every fp4 priced path refuses unbound"
    },
    "717": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] 3 of 7 TESSERA_E2M1_K2 cells refuse on a one-code flip of the post-layernorm input (q/k/v_proj)"
    },
    "718": {
@@ -22528,7 +22804,7 @@
     "title": "D37: version the PACT transient charge boundary"
    },
    "725": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] joint prepare: 7.4 h for 198k cells , profile budget and ranked fixes (hashing chunk size, double parse, serial identity binding)"
    },
    "726": {
@@ -23766,7 +24042,7 @@
     "title": "[P1] An ordinary import is not masked by a probe of the same file"
    },
    "1002": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Bound eager and piece-major measurements to 30-minute admitted gangs"
    },
    "1003": {
@@ -23778,7 +24054,7 @@
     "title": "[P2+] D41 staged v2 activation selects an invalid legacy native TCQ table"
    },
    "1005": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify actual mixed rate and dense T4 geometry coverage"
    },
    "1006": {
@@ -23962,7 +24238,7 @@
     "title": "Store the serving image and portable cell keys"
    },
    "1047": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Land the reviewed paired served-KL reducer and its numerical contract"
    },
    "1048": {
@@ -24206,7 +24482,7 @@
     "title": "[P3] GPU validation of the endpoint witness producer"
    },
    "1101": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Complete and publish the qualified T4 performance menu for PQ2364"
    },
    "1102": {
@@ -24366,11 +24642,11 @@
     "title": "[P1] Add routed rows to the #685 baseline consumer"
    },
    "1138": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Record wire manifest, runtime pin, and campaign approval"
    },
    "1139": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Prove TP2 loader smoke on one real wire per shape"
    },
    "114": {
@@ -24378,7 +24654,7 @@
     "title": "The x86 arm of the merged suite exits 1 and publishes no population, so every cross-arch receipt is 'incomplete'"
    },
    "1140": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Measure the 304-row native panel with power and #685 comparison"
    },
    "1141": {
@@ -24386,19 +24662,19 @@
     "title": "[P1] Record GPU gate for tessera#690 and file parked E2M1 issue"
    },
    "1142": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Verify fused E4M3 route census at R1152 and priced pairs"
    },
    "1143": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Cut dense and shared window cost and prove oracle zero"
    },
    "1144": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Publish matched R896 bench rows and dense census cells"
    },
    "1145": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Measure the 2500 tokens-per-second serving target with full receipts"
    },
    "1146": {
@@ -24494,15 +24770,15 @@
     "title": "[P1] Served E2M1x2 reader with byte proof and CPU dry runs"
    },
    "1167": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Recipe-scoped actual-sample quality for served recipes"
    },
    "1168": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] D41 GPU geometry for served dense and route groups"
    },
    "1169": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Canonical publish of recipe quality and geometry with evidence"
    },
    "117": {
@@ -24514,15 +24790,15 @@
     "title": "[P1] Served E2M1x2 reader with byte proof and CPU dry runs"
    },
    "1171": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Validate the endpoint-observer change on the full merged CUDA population"
    },
    "1172": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Full-vocabulary KL for prefill and true decode"
    },
    "1173": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Promotion of measured envelope with contract and docs"
    },
    "1174": {
@@ -24530,23 +24806,23 @@
     "title": "[P2] issuegraph merge train ts-13: 5 accepted fixes"
    },
    "1175": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Resolve coarse power sensor gap"
    },
    "1176": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Pass matched input TR3 on both teachers"
    },
    "1177": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Attest override with per rank eager traces"
    },
    "1178": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Record L8192 c1 rate or miss"
    },
    "1179": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Record before and after NCU and Torch profile"
    },
    "118": {
@@ -24562,7 +24838,7 @@
     "title": "[P1] Distinguish R768 CUDA graph capture from polymorphic compilation"
    },
    "1182": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Enforce benchmark geometry, derived arithmetic bound, and producer cache proof"
    },
    "1183": {
@@ -24574,19 +24850,19 @@
     "title": "[P2] Keep single receipt owner; refuse empty traces, unbound intake, and silent conflict drops"
    },
    "1185": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Trace four prefill costs on pinned image at TP2"
    },
    "1186": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure token-shard mHC probe at TP2"
    },
    "1187": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure KDA conv-split probe at TP2"
    },
    "1188": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure NoPE MLA mask skip and cat skip at TP2"
    },
    "1189": {
@@ -24602,7 +24878,7 @@
     "title": "[P2] SP mHC auto T* is biased low: the startup microbenchmark picks 32 or 512, the served crossover is in (512, 768]"
    },
    "1191": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Make incomplete or failed shard evidence refuse a green receipt"
    },
    "1192": {
@@ -24622,15 +24898,15 @@
     "title": "[P2] Bind finding and review records to current source and content"
    },
    "1196": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Choose the owner of conflict-merge test retention"
    },
    "1197": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] cp.async ring for the f16 library chunk-loop loads, gated to one-run routed launches, with A/B speed gate"
    },
    "1198": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] NCU PC-level sampling of the loop move on the gated ring binary"
    },
    "1199": {
@@ -24662,7 +24938,7 @@
     "title": "Audit owners and fix status of tessera#1184 clauses C2, C3, C4"
    },
    "1204": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Served TP2 shared-add fold arm at 4c0fd6ac (measurement)"
    },
    "1205": {
@@ -24694,11 +24970,11 @@
     "title": "[P2] Full-vocabulary KL for prefill and true decode"
    },
    "1211": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Add the per-rank mask-skip trace audit CLI"
    },
    "1212": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] TP2 two-host serve with per-rank mask-skip traces, audited"
    },
    "1213": {
@@ -24714,7 +24990,7 @@
     "title": "[P1] Capture profiler, NCU and both-Spark Netdata windows; state latency and energy against the FP4 baseline"
    },
    "1216": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Record the measured gain or null result on tessera#875"
    },
    "1217": {
@@ -24754,7 +25030,7 @@
     "title": "[P2] No single sealed image runs the whole strict-CUDA suite: the mla lane needs the 5be13705 nightly, the NoPE graph gates pin c2e75e03"
    },
    "1225": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Choose an approved path for the blocked BF16 TP2 serve"
    },
    "1226": {
@@ -24918,11 +25194,11 @@
     "title": "[P1] Impacted-test selector drops the Python graph when a checkout ancestor is named worktrees"
    },
    "1262": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Resolve the controller effective-source disagreement"
    },
    "1263": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Obtain independent review of the retained implementation"
    },
    "1264": {
@@ -25046,7 +25322,7 @@
     "title": "Restore the piece-major controller's previous SIGTERM handler on every exit"
    },
    "1291": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Isolate concurrent launcher scratch and population outputs"
    },
    "1292": {
@@ -25162,7 +25438,7 @@
     "title": "[P2] Repair both whole-phase readset validators using the supported PrismaBuild SDK"
    },
    "1317": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Resolve the two actual MLA eager/capture runtime failures without duplicating collection work"
    },
    "1318": {
@@ -25178,23 +25454,23 @@
     "title": "serving: census --runtime-image is operator-asserted, verified out of band"
    },
    "1320": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Obtain native encoded-wire census evidence for the six BF16_K1 gamut cases"
    },
    "1321": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Obtain permitted native census evidence for paired E2M1_K2 gamut cases"
    },
    "1322": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Adopt only qualified gamut cells and reconcile all sixteen requested cases with the consumer"
    },
    "1323": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Qualify the existing piece-major routed layout without changing deployment defaults"
    },
    "1324": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Complete qualification and graph support of the existing T8 dense decode-once lane"
    },
    "1325": {
@@ -25202,19 +25478,19 @@
     "title": "[P0] Measure the MNBT4096 serving configuration against the preserved MNBT2048 target"
    },
    "1326": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Qualify the current T4 WINDOW routed serving owner at the eight pure pair widths"
    },
    "1327": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Qualify the current T4 fused dense owner across body projection geometries"
    },
    "1328": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Requalify T16 dense and routed execution on the current raw-value arithmetic"
    },
    "1329": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Bring T16 routed prefill at rates 1-8 within the matched-byte coverage bar"
    },
    "133": {
@@ -25223,39 +25499,39 @@
    },
    "1330": {
     "state": "OPEN",
-    "title": "[P0] Implement fused T16 high-rate routed execution without exceeding native layout limits"
+    "title": "[P3] Implement fused T16 high-rate routed execution without exceeding native layout limits"
    },
    "1331": {
     "state": "OPEN",
-    "title": "[P0] Complete current-arithmetic T16 dense prefill and terminal-rate handling"
+    "title": "[P3] Complete current-arithmetic T16 dense prefill and terminal-rate handling"
    },
    "1332": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Close the remaining T8 routed run-table evidence gaps on current decoder identities"
    },
    "1333": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Qualify loaded attention and indexer projections through the existing selective construction override"
    },
    "1334": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Extend explicitly declared vocab-parallel heads to T16 and T4 without changing allocation policy"
    },
    "1335": {
     "state": "OPEN",
-    "title": "[P0] Implement a native absorbed-MLA BF16 BMM baseline with a guarded plugin consumer"
+    "title": "[P2] Implement a native absorbed-MLA BF16 BMM baseline with a guarded plugin consumer"
    },
    "1336": {
     "state": "OPEN",
-    "title": "[P0] Add compressed-resident absorbed-MLA BMM execution for T8, T16 and T4"
+    "title": "[P2] Add compressed-resident absorbed-MLA BMM execution for T8, T16 and T4"
    },
    "1337": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Implement quantized embedding gather without a permanent dequantized vocabulary copy"
    },
    "1338": {
     "state": "OPEN",
-    "title": "[P0] Qualify explicitly selected vision Linears using the existing export and construction paths"
+    "title": "[P3] Qualify explicitly selected vision Linears using the existing export and construction paths"
    },
    "1339": {
     "state": "CLOSED",
@@ -25270,15 +25546,15 @@
     "title": "[P0] Attest compiled execution for each actually admitted family/structure cell"
    },
    "1341": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Produce the exact-tuple TP2 graph-decode and small-message all-reduce measurement packet"
    },
    "1342": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Finish and qualify the existing register-direct routed mainloop on demanded cells"
    },
    "1343": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Tune small-M split-K selection using the existing legal reduction protocols"
    },
    "1344": {
@@ -25286,19 +25562,19 @@
     "title": "[P0] Add cross-M weight reuse to FP4 prefill on the existing E2M1 kernel"
    },
    "1345": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Fuse demanded routed glue without replacing the current class dispatcher"
    },
    "1346": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Qualify and tune the existing KDA stock-prefill candidate on demanded sequence lengths"
    },
    "1347": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Complete current mHC fused-prefill qualification and integrated energy attribution"
    },
    "1348": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Reconcile the full coverage matrix and measure the exact 2500 tok/s serving target"
    },
    "1349": {
@@ -25314,7 +25590,7 @@
     "title": "Release 69600e7f7aaf37dc8f07886c34a384fdb27d84b4c282db243336355196a8b868"
    },
    "1351": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Identify the admitted GB10 measurement and Netdata execution owner"
    },
    "1352": {
@@ -25322,11 +25598,11 @@
     "title": "Emit owner-specific capture evidence and count only successful replay returns"
    },
    "1353": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Provide host-attested GB10 measurement with reachable Netdata"
    },
    "1354": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Complete the original selected-lane before/after measurement and one controlled limiter experiment"
    },
    "1355": {
@@ -25342,7 +25618,7 @@
     "title": "[P1] Complete terminal-safe mixed-history numerical qualification using the existing acceptance harness"
    },
    "1358": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Refresh the stale routed-MoE export and establish pinned TP2 readiness"
    },
    "1359": {
@@ -25362,11 +25638,11 @@
     "title": "[P1] Reconcile #793 results with actual mixed-allocation and served release gates"
    },
    "1362": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Reconcile PR804's default-off TP2 all-reduce overlap with current prefill ownership and source policy"
    },
    "1363": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Complete the actual TP2 and matched SP-off served acceptance packet for tile overlap"
    },
    "1364": {
@@ -25382,15 +25658,15 @@
     "title": "[P1] Obtain and document one admitted full-artifact native TP2 three-arm measurement"
    },
    "1367": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify and publish the demanded native/platform cells for the source-bound safe image"
    },
    "1368": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Complete campaign acceptance of the safe GLM serving tuple across actual attention paths"
    },
    "1369": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Complete the opcode-aware f16 prefetch decision gate and correct its evidence"
    },
    "137": {
@@ -25406,7 +25682,7 @@
     "title": "[P1] Establish PC-level scoreboard reduction on the qualified f16 ring binary"
    },
    "1372": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Complete measurement-source proof and bind actual quality outputs to their served recipe scope"
    },
    "1373": {
@@ -25442,19 +25718,19 @@
     "title": "export: the streaming index prices total_size on wire regions, not disk"
    },
    "1380": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify the required native eager scopes missing from the candidate contract"
    },
    "1381": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Complete native compiled qualification for the required image-X scopes"
    },
    "1382": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Produce exact-candidate GPU results for the corrected 610 and 611 test population"
    },
    "1383": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Publish one validated runtime contract containing the qualified scope and receipts"
    },
    "1384": {
@@ -25474,11 +25750,11 @@
     "title": "[P1] Record campaign approval and disposition of historical G2 evidence"
    },
    "1388": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Census current-master E2M1 dense scalar fusion without changing pins"
    },
    "1389": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Census current-master BF16 dense epilogue fusion without restoring historical claims"
    },
    "139": {
@@ -25486,7 +25762,7 @@
     "title": "export: the ignore roster's embedding name is wrong for nested layouts"
    },
    "1390": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Approve implementation scope for demonstrated loader or schema limitations"
    },
    "1391": {
@@ -25534,11 +25810,11 @@
     "title": "core: slice_unit writes a shard record mixing two coordinate frames"
    },
    "1400": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Complete selected-candidate captured-input, tie-breaking and packed-wire qualification"
    },
    "1401": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Produce comparable complete-encoder-unit seconds and joules for the qualified candidate"
    },
    "1402": {
@@ -25590,7 +25866,7 @@
     "title": "[P2+] Through existing tessera#1143 custody, authenticate historical\u2026"
    },
    "1413": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Obtain current full-artifact dense, shared and attention evidence"
    },
    "1414": {
@@ -25602,11 +25878,11 @@
     "title": "[P2] Retain the final candidate's full CPU integration receipt"
    },
    "1416": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Authenticate historical routed evidence through the existing #1143 custody workflow"
    },
    "1417": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Prove supported-table routed stages and repeat determinism independently for both TP2 ranks"
    },
    "1418": {
@@ -25630,11 +25906,11 @@
     "title": "[P1] Blocker: Through the existing #1225 owner-decision workflow, obtain Rob's\u2026"
    },
    "1422": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Remove discarded TCQ trellis SSE reductions and host readbacks"
    },
    "1423": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Keep greedy LUT elimination decisions and ordered compaction on the device"
    },
    "1424": {
@@ -25642,7 +25918,7 @@
     "title": "[P2] Fuse LUT/coset reconstruction gathers with supported refit sufficient-statistic reductions"
    },
    "1425": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify the remaining encoder stages with matched GB10 profiles, wires and energy receipts"
    },
    "1426": {
@@ -25678,7 +25954,7 @@
     "title": "[P2+] Rebind the existing BF16 prefetch qualifier to a fresh current-source native pair"
    },
    "1433": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Complete the existing producer witness handoff with task-consumable runtime evidence"
    },
    "1434": {
@@ -25690,7 +25966,7 @@
     "title": "[P2+] Bind an authenticated actual-T16 input bank to the retained two-arm consumer"
    },
    "1436": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Repair and rebase the fused-Viterbi measurement probe so its receipts are trustworthy"
    },
    "1437": {
@@ -25722,7 +25998,7 @@
     "title": "[P2] Consume the existing #1372/W1 owner's current table/hash-bound\u2026"
    },
    "1443": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Complete current full-model compact MoE integration through stock discovery"
    },
    "1444": {
@@ -25730,11 +26006,11 @@
     "title": "Establish PC-level scoreboard reduction on the qualified f16 ring binary"
    },
    "1445": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify full-checkpoint TP2 packed ownership, scale fidelity and stock reduction"
    },
    "1446": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Publish accepted packed-memory accounting from load through TP1/TP2 steady serving"
    },
    "1447": {
@@ -25742,7 +26018,7 @@
     "title": "[P2] Land the isolated BM16/BN32 dense-window GEMM fallback improvement (split from #617)"
    },
    "1448": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure matched compact-versus-expanded FP8 execution cost and useful efficiency"
    },
    "1449": {
@@ -25758,19 +26034,19 @@
     "title": "[P2] Submit only the evidence-qualified envelope through the existing promotion owner"
    },
    "1451": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify the landed empty-RoPE-cat lever on the supported GPU runtime"
    },
    "1452": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Complete matched TP2 TR3, cat-trace and timing/energy evidence for the opt-in arm"
    },
    "1453": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Prepare causal, source-bound evidence collection for routed-owner retirement"
    },
    "1454": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure actual A8SE TP2 retirement effects and retain the joined acceptance receipt"
    },
    "1455": {
@@ -25802,11 +26078,11 @@
     "title": "[P2] Replace SP mHC's isolated startup cost model with qualified serve-table threshold selection"
    },
    "1461": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Populate and qualify the source-bound A8S TP2 crossover table using matched off/force/auto serves"
    },
    "1462": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Record FP4 qualification ownership and reusable receipts"
    },
    "1463": {
@@ -25830,11 +26106,11 @@
     "title": "[P2] Expose the existing LM-head route through an explicit producer scope and machine-readable contract"
    },
    "1468": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Freeze the owner-derived T4 coverage manifest and retained-evidence reuse plan"
    },
    "1469": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Add opt-in native FP4 activation-byte capture at both observation and execution boundaries"
    },
    "147": {
@@ -25842,7 +26118,7 @@
     "title": "core: assorted P3s in wire, decode, container and fused"
    },
    "1470": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Measure the missing corrected-build T4 cells with bounded pilot and receipt-complete GPU quanta"
    },
    "1471": {
@@ -25862,11 +26138,11 @@
     "title": "[P2] Blocker: Through the existing #1167 campaign/evidence owner, provide its\u2026"
    },
    "1475": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Complete source-bound CPU, CUDA and unchanged-kernel qualification of the existing shared-add fold"
    },
    "1476": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Obtain the matched TP2 served fold-on/off acceptance receipts when an admitted serving facility is available"
    },
    "1477": {
@@ -25942,11 +26218,11 @@
     "title": "[P2] Deliver the existing W2 native-eager candidate and current-build qualification manifest"
    },
    "1493": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Deliver the existing W3 compiled candidate and authoritative controlled graph receipts"
    },
    "1494": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Deliver the existing W5 current-source GPU test-population manifest"
    },
    "1495": {
@@ -25978,11 +26254,11 @@
     "title": "tools: the publish trigger is a bare tag match, no ancestry or environment"
    },
    "1500": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Resolve producer-owned completeness delivery through the existing graph-receipt verifier contract"
    },
    "1501": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Obtain the missing exact-scope T8 timing comparisons"
    },
    "1502": {
@@ -25998,7 +26274,7 @@
     "title": "[P2] Through the existing W1/#1151 evidence owner, deliver the\u2026"
    },
    "1505": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Obtain the accepted full-vocabulary compiled-batch receipt"
    },
    "1506": {
@@ -26006,7 +26282,7 @@
     "title": "Guard optional MLA prerequisites before registration tests import them"
    },
    "1507": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Resolve the existing producer verifier's authorized, pin-compatible delivery"
    },
    "1508": {
@@ -26014,7 +26290,7 @@
     "title": "[P2] Provide access to original source inputs and artifact storage"
    },
    "1509": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Provide the pinned two-rank serving facility and retained outputs"
    },
    "151": {
@@ -26038,7 +26314,7 @@
     "title": "Credit successful graph replays to their capture owner"
    },
    "1514": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Supply the current BF16 dense artifact and serving admission"
    },
    "1515": {
@@ -26234,7 +26510,7 @@
     "title": "Emit quality scope from the recipe the D41 producer encoded"
    },
    "1559": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Ready Tessera for TL3"
    },
    "156": {
@@ -26274,7 +26550,7 @@
     "title": "[P2] Make the CPU shape accounting test independent of a host-local PQ checkout"
    },
    "1568": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Publish portable fixtures for the A4 CPU wire proofs"
    },
    "1569": {
@@ -26310,7 +26586,7 @@
     "title": "[P2] Benchmark import probe needs the piece-major helper import root"
    },
    "1576": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Resolve runtime source origins to reduce ordinary PR selections"
    },
    "1577": {
@@ -26698,7 +26974,7 @@
     "title": "[P2] Reduce test reach added by the Flux transport (one-time graph exception in #1661)"
    },
    "1663": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Resolve one-job serving graph and directory-census residuals before merge"
    },
    "1664": {
@@ -27330,7 +27606,7 @@
     "title": "[P2+] Restore standalone file-path loadability of src/tessera/serving_parts.py broken by 0338d50b"
    },
    "1805": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Publish allowable_rungs on TESSERA_E2M1_K2 in runtime_contract.json to unblock PrismaQuant PACT W4A4"
    },
    "1806": {
@@ -28590,7 +28866,7 @@
     "title": "Parse git paths with -z in graph_impact_tessera measure_commit and check (#1822)"
    },
    "2089": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Paired GB10 A/B for R896 down (mode=2) warm kernel latency delta (+2.7%..+7.1%) vs 2026-12-01 R3/R4 baseline"
    },
    "209": {
@@ -28898,7 +29174,7 @@
     "title": "#2156 Ampere sm_86 Wave 4: R2\u2013R5 register-direct support, 152\u2192128 reg occupancy uplift, and sm86 byte audit"
    },
    "2158": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Attribute served output divergence (236/256 vs Wave 6, 135/256 BF16 teacher repeats) and test >=32-row paired forwards for #2035 Wave 7 candidate"
    },
    "2159": {
@@ -29254,7 +29530,7 @@
     "title": "[P1] Add SB156 static tautology guard with complete test-tree coverage (#1235)"
    },
    "2238": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate src/tessera/alphabet.py anchor-forest and blob engine to Rust (tessera-alphabet-rs)"
    },
    "2239": {
@@ -29326,11 +29602,11 @@
     "title": "merge queue: checking #2235 + #2247 + #2228 together on master (5c2a344), stacked on #2212, #2224 and #2215"
    },
    "2254": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate Tessera CI graph/AST/impacted-test scanner to Rust (tessera-graph-rs)"
    },
    "2255": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Migrate Tessera binary wire, codec & trellis core to Rust cdylib (tessera-wire-rs)"
    },
    "2256": {
@@ -30086,7 +30362,7 @@
     "title": "merge queue: merged #2423: [P1] Refs #2405 (Phase A, Contract v80): Qwen4-35B-A3B TP1 construction census & dense owner rules"
    },
    "2425": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qwen4 stacked weight mapping rewrites fused GDN wire names before load"
    },
    "2426": {
@@ -30114,11 +30390,11 @@
     "title": "[P1] Reused whole-export and stock-twin directories can retain an unpriced shard after fusion"
    },
    "2431": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure GB10 B1 worker and client decode time for Tessera and EXL3 on matched tokens"
    },
    "2432": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Account for the 412,876,139-byte difference between Wave 2C weight files and resident model storage"
    },
    "2433": {
@@ -30186,7 +30462,7 @@
     "title": "merge queue: merged #2445: [P2] Refresh tools/ci/full_target_durations.json from run 47305566420 (1,092 targets)"
    },
    "2448": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Generalize export_serving.py untied lm_head export beyond GLM-only and FP8-only"
    },
    "2449": {
@@ -30494,7 +30770,7 @@
     "title": "merge queue: merged #2515: [P2] Add Wave32 RDNA monolithic topk_route_pack and vLLM is_monolithic routing"
    },
    "2517": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] RDNA W4A16/W4A8 never bound-check kperm, rate_offsets and expert_offsets before launch"
    },
    "2518": {
@@ -30823,14 +31099,14 @@
    },
    "2591": {
     "state": "OPEN",
-    "title": "[P2] Bazel evidence drops relative import_module constants without failing closed"
+    "title": "[P3] Bazel evidence drops relative import_module constants without failing closed"
    },
    "2592": {
     "state": "OPEN",
     "title": "[P3] RDNA E2M1 shared table bank aliases caller's unit.codes when already on device"
    },
    "2593": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] One-role RDNA W4A16/W4A8 dense owner does not check its copied index planes before the first apply"
    },
    "2594": {
@@ -30914,7 +31190,7 @@
     "title": "merge queue: checking #2597 on master (47e1091), stacked on #2581"
    },
    "2611": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] fused_frame.parse_fused does not refuse duplicate member role names"
    },
    "2612": {
@@ -31010,7 +31286,7 @@
     "title": "Promote 128-row superblock (BM_WIDE) for unsplit dense E4M3-MMA launches (Fixes #2586)"
    },
    "2633": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] test_cached_producer shard 1 runs at 92-97% of its 300 s Bazel timeout on master"
    },
    "2634": {
@@ -31054,7 +31330,7 @@
     "title": "test(export_serving): cut redundant CPU encodes and shard activation & glm_head tests (Fixes #2585, Fixes #2604)"
    },
    "2643": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] test_kernel_shape_guards leaks a patched evidence module into later xdist tests (test_bazel_build KeyError 'tools/bazel')"
    },
    "2644": {
@@ -31118,7 +31394,7 @@
     "title": "merge queue: merged #2656: Batch encoder scale checks and wire packing across units"
    },
    "2658": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] tools/_flux_gpu_jobspec.py passes --env=FLUX_MEMORY_GIB rejected by Flux F-6 allow-list"
    },
    "2659": {
@@ -31143,7 +31419,7 @@
    },
    "2663": {
     "state": "OPEN",
-    "title": "[P1] wire: at span > 1, pack_body writes label bits for a zero-rate column that unpack_body skips"
+    "title": "[P2] wire: at span > 1, pack_body writes label bits for a zero-rate column that unpack_body skips"
    },
    "2664": {
     "state": "CLOSED",
@@ -31217,9 +31493,89 @@
     "state": "CLOSED",
     "title": "Fail closed on absent evidence in the construction, census, lane-preflight and build-identity gates"
    },
+   "2680": {
+    "state": "CLOSED",
+    "title": "#2255 tessera-wire-rs ABI 3: native BODY unpack/pack and window replay"
+   },
+   "2681": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2680 on master (0cdef1a)"
+   },
+   "2682": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2680: #2255 tessera-wire-rs ABI 3: native BODY unpack/pack and window replay"
+   },
+   "2683": {
+    "state": "CLOSED",
+    "title": "#2255 Load tessera-wire-rs by default, declared in runtime contract v84"
+   },
+   "2684": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2683: #2255 Load tessera-wire-rs by default, declared in runtime contract v84"
+   },
+   "2685": {
+    "state": "OPEN",
+    "title": "[P3] Cached intake takes the Hessian reference lock and re-stats its files once per unit"
+   },
+   "2686": {
+    "state": "OPEN",
+    "title": "[P2] Cached export writes a private copy of every source shard into args.out (71 GB per Qwen4 arm, NFS on the Sparks)"
+   },
+   "2687": {
+    "state": "OPEN",
+    "title": "[P3] A historical producer refuses a direct-path (absolute) cached unit file"
+   },
+   "2688": {
+    "state": "OPEN",
+    "title": "[P3] Cached expert intake is GIL-bound once staging leaves the main thread"
+   },
+   "2689": {
+    "state": "CLOSED",
+    "title": "Cached export: stage source shards ahead, take table digests on workers, read v1 units in place"
+   },
    "269": {
     "state": "CLOSED",
     "title": "[P3] compare-drift cannot tell its expected verdict from its tool failing"
+   },
+   "2690": {
+    "state": "CLOSED",
+    "title": "[P2] Cached export is bound by its main thread and its caller links 31k unit files"
+   },
+   "2691": {
+    "state": "CLOSED",
+    "title": "Cached export: stage source shards ahead, take table digests on workers, read v1 units in place"
+   },
+   "2692": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2691: Cached export: stage source shards ahead, take table digests on workers, read v1 units in place"
+   },
+   "2693": {
+    "state": "CLOSED",
+    "title": "[P1] FP8-T2 (e4m3_per_row_unfloored_t2) exhibits 2.1x non-local prefill full-forward slowdown (+200..+423 ms) with 10-layer lookahead bleed into BF16 on GB10"
+   },
+   "2694": {
+    "state": "OPEN",
+    "title": "[P1] E2M1_K2 pads code_rows to TILE_ROWS=512 (1024-row granularity), wasting 4.0\u201310.7 GB (28\u201334%) VRAM on Qwen4 routed gate+up"
+   },
+   "2695": {
+    "state": "OPEN",
+    "title": "[P2] Metal E2M1 planes hold each projection's last 512-tuple tile whole (Qwen4 gate/up words are 2x)"
+   },
+   "2696": {
+    "state": "OPEN",
+    "title": "[P3] CUDA dense E2M1 roles and the tied-vocabulary gather still hold the last 512-tuple tile whole"
+   },
+   "2697": {
+    "state": "CLOSED",
+    "title": "fix: export FLUX_MEMORY_GIB from the GPU payload, not flux submit --env"
+   },
+   "2698": {
+    "state": "CLOSED",
+    "title": "test: keep the kernel shape-guard reach walk's evidence copy out of sys.modules"
+   },
+   "2699": {
+    "state": "CLOSED",
+    "title": "fix: parse_fused refuses duplicate role names like pack_fused"
    },
    "27": {
     "state": "CLOSED",
@@ -31229,17 +31585,145 @@
     "state": "CLOSED",
     "title": "Enforce explicit plans, cross-shard fused groups, config-bound expert populations, and sealed capture identity in export/merge gates"
    },
+   "2700": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2697: fix: export FLUX_MEMORY_GIB from the GPU payload, not flux submit --env"
+   },
+   "2701": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2698: test: keep the kernel shape-guard reach walk's evidence copy out of sys.modules"
+   },
+   "2702": {
+    "state": "CLOSED",
+    "title": "Bound-check RDNA W4A16/W4A8 index planes; check one-role window owner copies at construction"
+   },
+   "2703": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2699: fix: parse_fused refuses duplicate role names like pack_fused"
+   },
+   "2704": {
+    "state": "OPEN",
+    "title": "[P2] FP4 routed gate/up launch is 7-33% slower on GB10 when a tile's column stride is 256 bytes"
+   },
+   "2705": {
+    "state": "CLOSED",
+    "title": "Launch every routed class on the caller stream (#2693)"
+   },
+   "2706": {
+    "state": "OPEN",
+    "title": "Cut the CUDA routed E2M1 stack's last tile to whole items (-50% Qwen4 gate/up words)"
+   },
+   "2707": {
+    "state": "CLOSED",
+    "title": "test(cached_producer): cut calibrated_wires fixture CPU time (Fixes #2633)"
+   },
+   "2708": {
+    "state": "OPEN",
+    "title": "Qwen4 compiled full_replay qualification plumbing (A1\u2013A4, B5, B5b, B7, B8)"
+   },
+   "2709": {
+    "state": "OPEN",
+    "title": "[P1] test_window_nvfp4_serving_t2 cannot run its GPU forward check where vLLM is installed (fake vllm submodules shadow the real package)"
+   },
    "271": {
     "state": "CLOSED",
     "title": "Fix the impacted-test selector's dropped edges and the merge suite's unbacked green"
+   },
+   "2710": {
+    "state": "OPEN",
+    "title": "Price the unsplit module launch at its own superblock (Refs #2671)"
+   },
+   "2711": {
+    "state": "OPEN",
+    "title": "fix: routed-lane refusals no longer promise the retired compact adapter"
+   },
+   "2712": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2705: Launch every routed class on the caller stream (#2693)"
+   },
+   "2713": {
+    "state": "OPEN",
+    "title": "fix(bazel): resolve literal in-repo pytest.importorskip calls in dependency evidence (#2506)"
+   },
+   "2714": {
+    "state": "CLOSED",
+    "title": "fix: publish portable fixtures for A4 CPU wire proofs (#1568)"
+   },
+   "2715": {
+    "state": "OPEN",
+    "title": "wire: refuse a zero-rate column at span > 1 in pack_body and unpack_body"
+   },
+   "2716": {
+    "state": "OPEN",
+    "title": "fix: key serving-lane JIT build directories on the torch and Python ABI"
+   },
+   "2717": {
+    "state": "OPEN",
+    "title": "fix: decode NVFP4 direct-consumer weights from the loaded wire (#1241)"
+   },
+   "2718": {
+    "state": "OPEN",
+    "title": "Bind intake records to the exact current source (#1195)"
+   },
+   "2719": {
+    "state": "OPEN",
+    "title": "fix: refuse --shared-candidate-pricing before any export output exists"
    },
    "272": {
     "state": "CLOSED",
     "title": "Fail closed in the trailing-refit gates and the KL serving scripts"
    },
+   "2720": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2702 on master (788e17e)"
+   },
+   "2721": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2707: test(cached_producer): cut calibrated_wires fixture CPU time (Fixes #2633)"
+   },
+   "2722": {
+    "state": "OPEN",
+    "title": "Scope nvcc #549-D suppression to cm_nxt copy in advance_micro (#2451)"
+   },
+   "2723": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2714: fix: publish portable fixtures for A4 CPU wire proofs (#1568)"
+   },
+   "2724": {
+    "state": "OPEN",
+    "title": "[P2] routed_fused_window.cu: e2m1 build emits 20 nvcc #177-D unused-declaration warnings"
+   },
+   "2725": {
+    "state": "OPEN",
+    "title": "merge queue: checking #2710 on master (788e17e), stacked on #2702, #2707 and #2714"
+   },
+   "2726": {
+    "state": "OPEN",
+    "title": "[P1] Support multi-class expert_classes in FusedRoutedE2M1MoE (NVFP4 routed MoE) for within-layer per-expert mixed-rate (+0.716 bpp)"
+   },
+   "2727": {
+    "state": "OPEN",
+    "title": "[P1] Replace blind Bresenham fractional column placement with post-LDL D32*W\u00b2 importance-placed adjacent (r, r+1) (+0.14\u20130.17 bpp, zero wire/kernel change)"
+   },
+   "2728": {
+    "state": "OPEN",
+    "title": "Cut CPU work in serving export wiring and receipt tests (Refs #1783)"
+   },
+   "2729": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2702: Bound-check RDNA W4A16/W4A8 index planes; check one-role window owner copies at construction"
+   },
    "273": {
     "state": "CLOSED",
     "title": "Give the S6b 32-weight group rule one home, and enforce it at the writer and the reader"
+   },
+   "2730": {
+    "state": "OPEN",
+    "title": "fix(tests): make all glm53_prefill toy fixture ops strictly per-token (#1668)"
+   },
+   "2731": {
+    "state": "OPEN",
+    "title": "merge queue: checking #2718 on master (00ae281), stacked on #2710"
    },
    "274": {
     "state": "CLOSED",
@@ -31990,7 +32474,7 @@
     "title": "Let one owner serve the H the caller already holds"
    },
    "442": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify full-model compressed MoE serving at TP1 and TP2"
    },
    "443": {
@@ -32182,7 +32666,7 @@
     "title": "Publish what the fp4 activation quantizer emits (contract v25)"
    },
    "486": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Reduce TCQ encoder launches in refitting and LUT gathers"
    },
    "487": {
@@ -32446,7 +32930,7 @@
     "title": "BF16 route's epilogue runs two eager pointwise passes at the memory ceiling, exceeding its own GEMM at every M (P1)"
    },
    "545": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Determine the current scope of the fused dense launch census"
    },
    "546": {
@@ -32766,7 +33250,7 @@
     "title": "Serve the dense BF16 route on the folded weight arithmetic (contract v37)"
    },
    "617": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Improve dense window-GEMM decode bandwidth on SM121"
    },
    "618": {
@@ -32774,7 +33258,7 @@
     "title": "[P1] The route census cannot load a GLM-5.3 checkpoint: no attention backend, KV cache dtype or MoE backend arguments"
    },
    "619": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure and improve fused window-Viterbi throughput on GB10"
    },
    "62": {
@@ -32922,7 +33406,7 @@
     "title": "[P2] Integrate TP2 observer report v3 without placement certification"
    },
    "652": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Measure and optimize G2 best-form Viterbi against GB10 limits"
    },
    "653": {
@@ -33078,11 +33562,11 @@
     "title": "[P0] Supported serving exporter and a Tessera-owned plan schema; no PrismaQuant parsing on the export path"
    },
    "688": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Provide a wire-based per-shape benchmark with dispatched-lane receipts"
    },
    "689": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Attest all routed and dense rungs priced by PrismaQuant"
    },
    "69": {
@@ -33090,7 +33574,7 @@
     "title": "README and schema section 7 still sell the 1a/1b scope (no encoder, no serving, Gridbook owns the decode) after the tree grew all four"
    },
    "690": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Provide fused routed execution beyond q256 1024"
    },
    "691": {
@@ -33106,19 +33590,19 @@
     "title": "Serve the q256-1024 dense and shared window Linears through the fused kernel's dense identity (contract v43)"
    },
    "694": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Support two-run rate tables in fused window kernels"
    },
    "695": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify GLM-5.3 CUDA graphs with a drafter"
    },
    "696": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify a safe GLM runner without the KV block-table overread"
    },
    "697": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Resolve stale KDA state for one-token prompts in stock vLLM"
    },
    "698": {
@@ -33290,7 +33774,7 @@
     "title": "[P1] Add unmeasured census and timing-evidence planning tools"
    },
    "735": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Measure and reduce stock GLM-5.3 prefill copies at TP2"
    },
    "736": {
@@ -33306,7 +33790,7 @@
     "title": "[P1] Add labelled length-framed source identity companions"
    },
    "739": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Reduce global-load stalls in the fused routed chunk loop"
    },
    "74": {
@@ -33358,7 +33842,7 @@
     "title": "The full-H refit earns its keep on the trailing pass: h^1.0 codes + one coupled full-H refit match the GS alternation (screen)"
    },
    "750": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P0] Provide native kernels for every required family, structure, rate and regime"
    },
    "751": {
@@ -33438,7 +33922,7 @@
     "title": "[P3] test_shared_candidate_pricing real-replay case depends on earlier tests' replay-table state"
    },
    "769": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify the loaded MTP draft routes and shared vocabulary lifetime"
    },
    "77": {
@@ -33498,11 +33982,11 @@
     "title": "[P2] Serve R_IN_ONLY routed units: activation-side block Hadamard on the A16 lane (design; gated on the in-domain-H gate result)"
    },
    "782": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Calibrate SP mHC auto selection against the served crossover"
    },
    "783": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Fuse the GLM-5.3 mHC prefill passes"
    },
    "784": {
@@ -33546,7 +34030,7 @@
     "title": "AGENTS.md: add Rob's code design principles (#791)"
    },
    "793": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Remove the two-rate timing regression without losing single-rate gains"
    },
    "794": {
@@ -33558,7 +34042,7 @@
     "title": "[P2] CPU reference window Viterbi is memory-bound on avoidable copies: ~70% of a 1398 s CPU test"
    },
    "796": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify the zero-width RoPE query-copy removal"
    },
    "797": {
@@ -33570,7 +34054,7 @@
     "title": "Run the CPU window Viterbi without its per-step copies, bit-exact (#795)"
    },
    "799": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify the opt-in MoE shared-add fold"
    },
    "8": {
@@ -33594,7 +34078,7 @@
     "title": "[merge after served TR3 gate] glm53_prefill: mHC token tiles at the full batch's split (#783)"
    },
    "803": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify TP2 all-reduce overlap with mHC tiles"
    },
    "804": {
@@ -33634,7 +34118,7 @@
     "title": "fix(selector): track helper source execution (blocked #808 draft)"
    },
    "812": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Qualify an opt-in bitwise sparse-MLA masked-tile prefill override"
    },
    "813": {
@@ -33830,7 +34314,7 @@
     "title": "Bound, input-linked validated shape-time observation for the PQ consumer (#688 follow-up)"
    },
    "857": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Compile and qualify opt-in paired-K32 routed E4M3 MMA prefill schedule"
    },
    "858": {
@@ -33882,7 +34366,7 @@
     "title": "Add opt-in R4 piece-major placement for routed E4M3 MMA"
    },
    "869": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Retire compact-only routed metadata after successful native selection"
    },
    "87": {
@@ -33906,11 +34390,11 @@
     "title": "Expose expert projection as public installed producer API and CLI"
    },
    "874": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Qualify the default-off BF16 routed activation prefetch on current source"
    },
    "875": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Qualify default-off FP4 activation prefetch against its own baseline"
    },
    "876": {
@@ -34190,7 +34674,7 @@
     "title": "[P3] A GPU-arm --gpu-cache-dir on NFS fails the JIT-baton and native-identity tests"
    },
    "938": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Provide an image that covers the full strict-CUDA test population"
    },
    "939": {
@@ -34218,7 +34702,7 @@
     "title": "[P0] Contain the TP2 graph control in finite local measurement ranks"
    },
    "944": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2+] Complete authenticated producer-wrapper caller migration and smoke proof"
    },
    "945": {

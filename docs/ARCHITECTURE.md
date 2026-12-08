@@ -692,6 +692,12 @@ Raw grid, permutation and offset planes have no retained native charge.
 Stack inverse maps and class counters use separate inventory allocations, once per stack.
 The byte accountant reads scalar entry widths and needs no tensor runtime.
 Native layouts and the compact loader use `window_geometry.TILE_ROWS` for row padding.
+The CUDA routed E2M1 stack is the one exception (tessera#2694). `nvfp4_moe_route` calls `compact_prep.prepare_window_lut_compact` with `tail=routed_fused_e2m1.TAIL_TUPLES` (128 tuples, `fp4::TAIL_TUPLES`).
+Each projection then holds whole 512-tuple tiles and a last tile cut to whole 128-tuple items (`window_layout.tiled_rows`).
+In the cut tile, each column holds `2 * rate` words per 64-tuple piece.
+`resident_pricing.routed_window_unit_resident_bytes` prices this extent for `TESSERA_NVFP4` (the leaf restates the item as `E2M1_TAIL_TUPLES`).
+An RDNA intake, Metal, dense E2M1 roles and the tied-vocabulary gather keep whole tiles. The wire does not change.
+Qwen4-35B-A3B's 512-row gate and up hold 256 tuples, so their words are half of the whole-tile layout.
 `resident_pricing.NATIVE_WINDOW_BITS` sets the 14-bit window for the planner and native dense and routed prices.
 This width matches `routed_fused.WINDOW_BITS` and `kernel_roster.WINDOW_BITS_SUPPORTED`, which the roster reads from `window_gemv.cu`.
 Native pricing rejects other widths for BF16, FP8 and NVFP4 dense units, routed units and fused tables.
@@ -8633,6 +8639,10 @@ T2 requires finite positive weight globals and refuses static activation scales.
 
 The native dense and routed entries derive the exact word slot from K and the tile word count.
 Each expert's word slice must hold every padded tile. A tile contains 512 BF16/E4M3 weight rows or 1,024 E2M1 weight rows.
+The E2M1 routed launch also takes `rows_p`, the tuples that each expert's words hold. `routed_fused_e2m1.resident_rows` reads it from the word count.
+`rows_p` must be a multiple of 128, hold the rows, and be at most their whole tiles.
+A cut last tile multiplies each column's word offset by its piece count over 8. The history word of a tile's first piece comes from the whole tile before it.
+The dense E2M1 launch reads whole tiles.
 Each kernel specialization requests shared memory on the device that executes it.
 All operands share that device. Vector loads and stores require aligned pointers, including 16-byte alignment for the run tables.
 Writable buffers must have disjoint contents.

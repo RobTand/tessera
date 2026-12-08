@@ -493,8 +493,12 @@ def prepare_grouped_window_gemm_from_soa(
 
     if bool((total_words < 0).any()):
         raise GrammarError("total_words must be non-negative for every expert")
-    if bool(((tile_words <= 0) | (tile_words > total_words)).any()):
-        raise GrammarError("tile_words must be positive and fit within total_words for every expert")
+    # An E2M1 stack's last tile can be cut (tessera#2694), so it can hold fewer
+    # words than one whole tile; its lane reads the extent from total_words.
+    least = torch.ones_like(tile_words) if e2m1 else tile_words
+    if bool(((tile_words <= 0) | (least > total_words)).any()):
+        raise GrammarError("tile_words must be positive and " + ("total_words positive" if e2m1 else
+                           "fit within total_words") + " for every expert")
     if words_all.ndim == 1:
         # Compare boundaries with a 64-bit prefix sum, including the final end.
         ends = total_words.cumsum(0, dtype=torch.int64)
