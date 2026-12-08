@@ -12246,6 +12246,9 @@ It threads `graph_mode` through `cell_launch_agreement`. Each record is one conc
 so it joins `full_replay` cells as an eager record joins eager cells, with its shape held to its regime.
 A combined `a+b` pair stays unsupported. The receipt stamps
 `compiled_attestation: capture_time_launches_replay_by_graph_receipt`: the replay is the graph receipt's claim.
+`--speculative-config` without `--draft-routes` censuses the body of a pass-through MTP serve
+(Qwen4's BF16 `Qwen4ExpMTP`) at M = k+1. A Tessera-declared draft target is refused there,
+because it reports no route.
 `src/tessera/graph_equality.py` owns the import-safe authoritative case geometry
 and derives the per-case and total choice counts; the runner exposes its `CASES`
 without startup I/O. The producer validates every summary and raw case against

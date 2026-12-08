@@ -111,6 +111,10 @@ the draft was not engaged and is refused; an M1 draft call is inconsistent with
 k = 1 and is refused.  The receipt stamps ``decode_regime_served: false``,
 ``num_speculative_tokens`` and ``generation_step_m`` so its scope travels with
 it: the one-row attestation belongs to a census taken without a draft.
+``--speculative-config`` without ``--draft-routes`` censuses the body alone
+under the same plan (tessera#702: Qwen4's MTP draft is BF16 pass-through, with
+no route to observe). A checkpoint that declares a Tessera draft target is
+refused there, because that target reports no route.
 
 Run it inside the serving image with the plugin installed, through
 ``experiments/tessera_plugin_run.sh`` (the same container the KL dumps ran in);
@@ -536,10 +540,10 @@ def parse_mtp_speculative_config(raw, *, world):
     allowed = {"method", "num_speculative_tokens", "draft_tensor_parallel_size",
                "attention_backend", "kv_cache_dtype", "moe_backend"}
     if not isinstance(value, dict) or set(value) - allowed:
-        raise ValueError("--speculative-config must use only the supported GLM MTP fields")
+        raise ValueError("--speculative-config must use only the supported one-step MTP fields")
     if value.get("method") != "mtp" or type(value.get("num_speculative_tokens")) is not int \
             or value["num_speculative_tokens"] != 1:
-        raise ValueError("draft census requires method mtp and exactly one speculative token")
+        raise ValueError("an MTP census requires method mtp and exactly one speculative token")
     if type(world) is not int or world < 1:
         raise ValueError("draft census needs a positive tensor-parallel world")
     draft_world = value.get("draft_tensor_parallel_size", 1)
@@ -1940,7 +1944,10 @@ def parse_args(argv=None, env=None):
     ap.add_argument("--language-model-only", action="store_true",
                     help="pass stock language_model_only=True; receipt records text-only scope")
     ap.add_argument("--speculative-config", default=None, metavar="JSON",
-                    help="explicit one-step GLM MTP speculative_config JSON; requires --draft-routes")
+                    help="explicit one-step MTP speculative_config JSON. With --draft-routes the "
+                         "GLM draft is censused too; without it the census attests the body "
+                         "only, at M = k+1, and refuses a checkpoint that declares a Tessera "
+                         "draft target (its records would be missing)")
     ap.add_argument("--draft-routes", action="store_true",
                     help="also observe the separate stock Glm5NextMTP draft on every worker")
     ap.add_argument("--draft-batch-prompts", type=int, default=0, metavar="N",
@@ -1976,8 +1983,19 @@ def parse_args(argv=None, env=None):
             ap.error("--draft-batch-prompts must be nonnegative")
         if args.max_num_seqs and args.draft_batch_prompts > args.max_num_seqs:
             ap.error("--draft-batch-prompts exceeds --max-num-seqs")
-    elif args.speculative_config is not None or args.draft_batch_prompts:
-        ap.error("--speculative-config and --draft-batch-prompts require --draft-routes")
+    elif args.draft_batch_prompts:
+        ap.error("--draft-batch-prompts requires --draft-routes")
+    elif args.speculative_config is not None:
+        # A body-only MTP census (tessera#702 A4): the draft is not observed, so its weights
+        # must pass through; a declared draft target has no record and is refused below.
+        try:
+            args.speculative_config = parse_mtp_speculative_config(
+                args.speculative_config, world=args.tensor_parallel_size)
+        except ValueError as exc:
+            ap.error(str(exc))
+        if args.prompt_tokens <= args.speculative_config["num_speculative_tokens"] + 1:
+            ap.error("--prompt-tokens must exceed the k+1 tokens of one MTP generation step, "
+                     "or prefill and generation are the same shape")
     # A byte count, refused where it is typed: a negative budget would reach the
     # engine as a nonsense cap, and a census is two 85-160 s model loads.
     if args.kv_cache_memory_bytes < 0:
@@ -2272,9 +2290,10 @@ def _run_census(args, checkpoint):
               seed=0, **memory_budget_kwargs(args), **scheduler_kwargs(args),
               **compilation_kwargs(args), **engine_backend_kwargs(args), **engine_scope_kwargs(args),
               **topology_kwargs(args),
-              **({"speculative_config": args.speculative_config} if args.draft_routes else {}))
+              **({"speculative_config": args.speculative_config}
+                 if args.speculative_config is not None else {}))
     _verify_loaded_engine_binding(llm, load_path, Path(args.tokenizer or load_path),
-                                  args.speculative_config if args.draft_routes else None)
+                                  args.speculative_config)
 
     # CHECKPOINT NAMES ARE NOT MODULE NAMES, and this join is made in module
     # space.  ``config_groups`` targets are written in the CHECKPOINT's
@@ -2321,8 +2340,7 @@ def _run_census(args, checkpoint):
     # under the one-step MTP draft there is no one-row forward to ask for, so
     # the generation phase expects k+1 and prefill the prompt (``census_phase_plan``).
     try:
-        phase_plan = census_phase_plan(
-            args.speculative_config if args.draft_routes else None, prompt_tokens=len(ids))
+        phase_plan = census_phase_plan(args.speculative_config, prompt_tokens=len(ids))
     except ValueError as exc:
         raise SystemExit(f"census phase plan: {exc}") from exc
 
@@ -2515,7 +2533,7 @@ def _run_census(args, checkpoint):
         receipt["phase_sources"] = {phase_plan["generation_phase"]: "graph_capture"}
     if draft_receipt is not None:
         receipt["draft"] = draft_receipt
-    if args.draft_routes:
+    if args.speculative_config is not None:
         # THE SCOPE TRAVELS WITH THE RECEIPT.  Under the one-step MTP draft no
         # forward is one row, so this census attests the generation step at
         # k+1 on the batch cells and says, as a value, that it served no decode

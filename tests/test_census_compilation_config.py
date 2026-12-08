@@ -233,6 +233,9 @@ def test_torch_compiled_receipt_still_requires_m_star():
 
 # --- graph_mode full_replay (tessera#702 B5, B5b) ---
 
+MTP = '{"method": "mtp", "num_speculative_tokens": 1}'
+
+
 def test_graph_mode_defaults_to_none_and_full_replay_needs_a_graph_only_serve(capsys):
     assert _args("--compiled", "--compilation-config", GRAPH_ONLY).graph_mode == "none"
     args = _args("--compiled", "--compilation-config", GRAPH_ONLY, "--graph-mode", "full_replay")
@@ -259,7 +262,23 @@ def test_compiled_attestation_names_what_each_observation_attests():
             == "capture_time_launches_replay_by_graph_receipt")
 
 
-def _graph_only_problems(graph_mode):
+def test_a_body_only_mtp_census_parses_without_draft_routes(capsys):
+    """Qwen4's MTP draft is BF16 pass-through: no draft routes to observe, M = k+1 = 2."""
+    args = _args("--compiled", "--compilation-config", GRAPH_ONLY, "--graph-mode", "full_replay",
+                 "--speculative-config", MTP, "--prompt-tokens", "64")
+    assert args.speculative_config == {"method": "mtp", "num_speculative_tokens": 1}
+    assert args.draft_routes is False
+    plan = _tool().census_phase_plan(args.speculative_config, prompt_tokens=64)
+    assert plan["expected_m"] == {"prefill": 64, "decode": 2}
+    for argv, needle in ((("--speculative-config", '{"method": "ngram"}'), "method mtp"),
+                         (("--speculative-config", MTP, "--prompt-tokens", "2"), "k+1"),
+                         (("--draft-batch-prompts", "2"), "requires --draft-routes")):
+        with pytest.raises(SystemExit):
+            _args(*argv)
+        assert needle in capsys.readouterr().err
+
+
+def _graph_only_problems(graph_mode, extra_declared=()):
     """The problems a graph-only capture's own concrete records raise under ``graph_mode``."""
     from tessera.serving.contract import PAYLOAD_FAMILY_BY_ROUTE
 
@@ -277,7 +296,8 @@ def _graph_only_problems(graph_mode):
                         "decode": [{"model.proj": record(1)}]},
         identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121",
                      "runtime_image": IMAGE}],
-        refusals_by_rank=[{}], declared={"model.proj": route}, declared_rungs={},
+        refusals_by_rank=[{}], declared={"model.proj": route, **dict.fromkeys(extra_declared, route)},
+        declared_rungs={},
         phase_plan=tool.census_phase_plan(None), mode="resident", platform="sm_121",
         runtime_image=IMAGE, execution_mode="compiled", compiled=True,
         compilation_config=json.loads(GRAPH_ONLY), graph_mode=graph_mode, cells=[],
@@ -293,3 +313,8 @@ def test_full_replay_lifts_the_capture_time_refusal_only_under_its_own_graph_mod
     assert "capture time" in _graph_only_problems("none")
     assert "capture time" not in _graph_only_problems("full_replay")
 
+
+def test_a_body_only_mtp_census_refuses_a_declared_draft_target():
+    """A body-only census observes no draft, so a Tessera draft target cannot pass silently."""
+    assert "report no route" not in _graph_only_problems("full_replay")
+    assert "report no route" in _graph_only_problems("full_replay", ("mtp.layers.0.proj",))
