@@ -622,8 +622,11 @@ def test_glm_per_rank_pricing_matches_the_measured_load_bench():
 @pytest.mark.parametrize("q256", [448, 896, 1024])
 @pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("tables", ["one", "per_expert"])
-def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_size, tables):
-    """Priced == served for TESSERA_NVFP4 routed MoE: gs13 and gs2 (+8 B), no counter table."""
+@pytest.mark.parametrize("class_count", [1, 2])
+def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_size, tables, class_count):
+    """Priced == served for TESSERA_NVFP4 routed MoE: gs13 and gs2 (+8 B), no counter table.
+    Two classes (tessera#2726) keep each expert's own rate and cut tail and add the int32
+    storage inverse the route holds."""
     from fractions import Fraction
     from tessera import routed_fused_e2m1 as fp4
     from tessera.compact_prep import WindowLutUnit
@@ -631,13 +634,17 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
     from tessera.serving import nvfp4_moe_route
 
     hidden, inter, experts = 512, 512, 2
+    rungs = (q256, q256) if class_count == 1 else tuple(sorted((q256, 640)))
+    classes = [{"start": s, "end": s + 1, "q256": {"w13": [q, q], "w2": [q]}} for s, q in enumerate(rungs)]
+    if class_count == 1:
+        classes = [{"start": 0, "end": experts, "q256": classes[0]["q256"]}]
     layouts = []
     cuts, codes = {}, {}
     for group, projections in MOE_GROUP_PROJECTIONS.items():
         rows, cols = (inter, hidden) if group == "w13" else (hidden, inter)
-        rates = bresenham_rate_schedule(Fraction(q256, 128), cols, cap=8)
         for projection in projections:
             for expert in range(experts):
+                rates = bresenham_rate_schedule(Fraction(rungs[expert], 128), cols, cap=8)
                 codes[group, projection, expert] = _table_row("e2m1", tables, group, projection, expert)
                 full = {"group": group, "projection": projection, "expert": expert, "rows": rows,
                         "cols": cols, "rates": rates, "window_bits": WINDOW_BITS,
@@ -645,12 +652,16 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
                 layouts.append(full)
                 cuts[group, projection, expert] = export.routed_unit_rank_cut(full, tp_size, 0)
 
-    axes = {group: WindowUnitAxis(experts, roles, family="e2m1")
+    # The CUDA intake's layout: the last tile cut to whole items (tessera#2694).
+    reps = {key: cut_tail(pack_bitstream(torch.zeros((cut["rows"] // 2, cut["cols"]), dtype=torch.int64),
+                                         cut["rates"]), fp4.TAIL_TUPLES) for key, cut in cuts.items()}
+    sizes = {group: {projection: [(reps[group, projection, e].words.numel(), reps[group, projection, e].runs.shape[0])
+                                  for e in range(experts)] for projection in roles}
+             for group, roles in MOE_GROUP_PROJECTIONS.items()}
+    axes = {group: WindowUnitAxis(experts, roles, family="e2m1", word_runs=sizes[group] if class_count > 1 else None)
             for group, roles in MOE_GROUP_PROJECTIONS.items()}
     for (group, projection, expert), cut in cuts.items():
-        rows, cols, rates = cut["rows"], cut["cols"], cut["rates"]
-        # The CUDA intake's layout: the last tile cut to whole items (tessera#2694).
-        rep = cut_tail(pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), rates), fp4.TAIL_TUPLES)
+        rows, cols, rep = cut["rows"], cut["cols"], reps[group, projection, expert]
         unit = WindowLutUnit(
             rep=rep, codes=codes[group, projection, expert],
             scale_plane=torch.zeros(rows * cols // 32, dtype=torch.uint8),
@@ -659,14 +670,15 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
             initial_state=torch.zeros(cols, dtype=torch.int32), row_offset=0)
         axes[group].put(projection, expert, unit)
 
-    classes = [{"start": 0, "end": experts, "q256": {"w13": [q256, q256], "w2": [q256]}}]
     bundles = nvfp4_moe_route._window_bundles(axes, experts, classes)
     # Only CUDA admission and native compiler loading are suppressed; the real
     # FusedRoutedE2M1MoE constructor builds the retained CPU tables and scales.
     monkeypatch.setattr(fp4, "fused_routed_e2m1_supported", lambda *_args: None)
     monkeypatch.setattr(fp4, "_ext", lambda: None)
     owner = fp4.FusedRoutedE2M1MoE.from_bundles(
-        bundles.gate, bundles.up, bundles.down, gs13=2.0, gs2=4.0)
+        bundles.gate, bundles.up, bundles.down, expert_classes=classes, gs13=2.0, gs2=4.0)
+    assert len(owner.classes) == class_count
+    inverse = 4 * experts if class_count > 1 else 0   # the route's int32 storage inverse
     held = 1 if tables == "one" else experts      # gate, up and down read one [held, 2^14] tensor
     actual = _distinct_storage_bytes([tensor for _name, tensor in owner.named_tensors()])
     assert actual == owner.resident_bytes()
@@ -682,20 +694,22 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
               for cut in cuts.values())
         + 8  # gs13 and gs2 static input scales only
         + held * (1 << WINDOW_BITS)  # the code tables, each held once
+        + inverse
     )
     assert tuple(owner.gate.codes_all.shape) == (held, 1 << WINDOW_BITS)
     assert owner.gate.codes_all is owner.up.codes_all is owner.down.codes_all
     assert priced[1] == expected_tables
-    assert sum(priced) == actual
+    assert sum(priced) == actual + inverse
     from tessera.metadata import NVFP4_T2
+    scales = {t.untyped_storage().data_ptr()
+              for t in (owner.gs13, owner.gs2, owner.ratio_gate, owner.ratio_up, owner.ratio_down)}
     weight_storage = _distinct_storage_bytes([
-        tensor for name, tensor in owner.named_tensors()
-        if name not in ("gs13", "gs2") and not name.startswith("ratio_")])
+        tensor for _name, tensor in owner.named_tensors() if tensor.untyped_storage().data_ptr() not in scales])
     t2 = export.routed_stack_resident_bytes(
         "TESSERA_NVFP4", experts, layouts, expert_classes=classes, native_library=None,
         activation_contract=NVFP4_T2, tp_size=tp_size, tp_rank=0)
     assert t2[0] == priced[0]
-    assert sum(t2) == weight_storage == actual - 4 * (2 + 3 * experts)
+    assert sum(t2) - inverse == weight_storage == actual - 4 * (2 + 3 * experts)
 
 
 def test_a_manifest_priced_per_expert_table_is_repriced_from_its_wires(exported):

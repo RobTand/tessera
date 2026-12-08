@@ -807,13 +807,10 @@ def test_an_nvfp4_stack_pairs_logical_input_scales_with_storage_wires(
         tmp_path, monkeypatch, cpu_trellis_patch):
     """Under a non-identity expert permutation (storage_expert != expert), each
     storage-indexed wire carries its logical expert's donor input_global_scale
-    beside it and in the manifest."""
-    from tessera.serving import scheme as serving_scheme
-
+    beside it and in the manifest. The two rates are two storage classes
+    (tessera#2726), planned and priced by the real rate rule."""
     monkeypatch.setattr(*cpu_trellis_patch)
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
-    monkeypatch.setattr(serving_scheme, "e2m1_expert_rate_reason", lambda _rungs: None)
-    monkeypatch.setattr(export, "_e2m1_stack_resident_bytes", lambda *_args, **_kwargs: (0, 0))
     plan = {STACK: {
         "grid": "E2M1x2",
         "q256": 896,

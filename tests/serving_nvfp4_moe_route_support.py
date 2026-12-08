@@ -41,6 +41,28 @@ def _stack(q256=896):
     return wires, declared, units
 
 
+def _mixed_stack(rungs=(768, 896)):
+    """Two storage classes (tessera#2726): storage expert ``s`` is original
+    expert ``EXPERTS - 1 - s`` at ``rungs[s]``, so the rung matrices and wires
+    are in storage order and ``expert_ids`` is not the identity."""
+    wires, blobs = {}, {}
+    for storage, q256 in enumerate(rungs):
+        for index, (shard, part) in enumerate(zip(SHARDS, PARTS)):
+            blob = window_blob(q256, seed=storage * 7 + index, name=part,
+                               global_scale=float(2 ** (storage * 3 + index)))
+            blobs[storage, part] = blob
+            wires[storage, shard] = pack_fused([(part, 512, blob)])
+    _wires, declared, _units = _stack(rungs[0])
+    declared["expert_ids"] = list(reversed(range(EXPERTS)))
+    declared["expert_classes"] = [{"start": s, "end": s + 1, "q256": {"w13": [q, q], "w2": [q]}}
+                                  for s, q in enumerate(rungs)]
+    declared["groups"]["w13"].update(q256=[[q, q] for q in rungs], wire_stride=max(
+        len(wires[e, s]) for e in range(EXPERTS) for s in SHARDS[:2]))
+    declared["groups"]["w2"].update(q256=[[q] for q in rungs], wire_stride=max(
+        len(wires[e, "w2"]) for e in range(EXPERTS)))
+    return wires, declared, blobs
+
+
 def _layer(tp_size=1, tp_rank=0):
     layer = torch.nn.Module()
     layer.moe_config = types.SimpleNamespace(

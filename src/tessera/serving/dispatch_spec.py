@@ -146,11 +146,11 @@ def e2m1_expert_rate_reason(rungs) -> "str | None":
 
     The caller validates dimensions and positive rungs first.
     A row holds down, gate/up, or gate/up/down in that order.
+    Experts may differ: equal rows form one storage class, and each class
+    launches with its own schedule (tessera#2726).
     Column permutations remain each projection and expert's own data.
     """
-    if any(row != rungs[0] for row in rungs[1:]):
-        return "experts disagree on their run tables; the lane reads one schedule per stack"
-    if len(rungs[0]) >= MOE_GROUP_ROLES["w13"] and rungs[0][0] != rungs[0][1]:
+    if any(len(row) >= MOE_GROUP_ROLES["w13"] and row[0] != row[1] for row in rungs):
         return "the gate/up launch reads one tile stride for both; gate and up need the same q256"
     return None
 
