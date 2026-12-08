@@ -82,6 +82,17 @@ def test_index_plane_shapes_are_refused_before_a_read(family, plane, shape, host
     assert not host_reads
 
 
+@pytest.mark.parametrize("change", [{"seeds": (2, 1)}, {"seeds": (1, 2)}, {"rows": 0}, {"rows": -64}])
+def test_w4a8_seed_geometry_must_match_the_index_planes(change, host_reads):
+    from tessera import rdna_regdirect
+
+    wire, _ = _stack("W4A8")
+    seeds = wire.seeds.new_zeros(change.get("seeds", (1, 1)) + wire.seeds.shape[2:])
+    with pytest.raises(GrammarError):
+        rdna_regdirect._weights(replace(wire, seeds=seeds, rows=change.get("rows", ROWS)), torch.zeros(1 << BITS, dtype=torch.uint8))
+    assert not host_reads
+
+
 @pytest.mark.parametrize("family", FAMILIES)
 def test_rebuilt_wire_on_the_same_planes_reads_no_index_on_the_host(family, host_reads):
     wire, validate = _stack(family)
