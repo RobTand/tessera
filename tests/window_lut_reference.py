@@ -1,8 +1,8 @@
 """Test-only serialized WINDOW fixtures and independent materializing preparation.
 
-The production compact packer remains CUDA-only. This helper reconstructs
-verified planes and uses the documented bitstream word packer, not a mock
-forward or a production CPU fallback.
+This helper reconstructs verified planes and uses the documented bitstream
+word packer, independent of the production repack (``compact_prep`` runs it
+on CUDA and on the CPU, tessera#2567), and not a mock forward.
 """
 from __future__ import annotations
 
