@@ -65,22 +65,6 @@ def exported(tmp_path, monkeypatch, request):
     return out
 
 
-def cuda_tied_pairs(spec):
-    """The (gather, projection) launch pairs a CUDA tied vocabulary publishes for its scheme."""
-    from tessera.serving import native_window as nw
-    from tessera.serving.scheme import FUSED_WINDOW_DENSE_E2M1_SYMBOL
-    from tessera.serving.telemetry import DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1
-
-    library = spec["native_library"]
-    if library == "e2m1":
-        return (("tessera::fused_window_gather_e2m1", "native_fused_window_gather_e2m1"),
-                (FUSED_WINDOW_DENSE_E2M1_SYMBOL, DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1))
-    projection = ((nw.FUSED_WINDOW_DENSE_T2_SYMBOL, nw.FUSED_WINDOW_DENSE_T2_LIBRARY_DECODER[library])
-                  if spec["activation_contract"] == "e4m3_per_row_unfloored_t2"
-                  else (nw.FUSED_WINDOW_DENSE_SYMBOL, nw.FUSED_WINDOW_DENSE_LIBRARY_DECODER[library]))
-    return ("tessera::fused_window_gather", "native_fused_window_gather_" + library), projection
-
-
 @pytest.mark.parametrize("exported", [(i, p) for p in ("gfx1201", "sm_121") for i in range(len(CHOICES) + 1)],
                          indirect=True)
 def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
@@ -91,6 +75,7 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
     from tessera.serving.backend import probed_platform_token
     from tessera.serving.rdna_target import is_rdna_device
     from tessera.serving.storage import storage_identity
+    from tessera.serving.tied_vocab import cuda_tied_pairs
 
     side = json.loads((exported / "config.json").read_text())["quantization_config"]
     payload = load_file(exported / "model.safetensors")
@@ -240,7 +225,8 @@ def test_lfm_tie_and_load(exported, runtime_modules, monkeypatch):
                 audit_routes(records, {embed: (OWNER, spec)}, events[0][1]["platform"], routes)
             if not rdna:
                 # tools/tessera_served_kl audits RDNA routes only (#2558); read the CUDA pairs off the tables.
-                gather, projection = cuda_tied_pairs(spec)
+                gather, projection = cuda_tied_pairs(
+                    spec["native_library"], two_term=spec["activation_contract"] == "e4m3_per_row_unfloored_t2")
                 assert (embed.prepared.gather_pair, embed.prepared.launch_pair) == (gather, projection)
                 expected = {("tied_vocab_gather", *gather)}
                 if device.type == "cuda":
