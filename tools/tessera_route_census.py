@@ -38,8 +38,10 @@ cell and observation name a single launch. Unsupported observations are counted
 as unattested and retain their exact records. A CUDA-graph-only serve
 (compilation mode NONE, ``FULL_DECODE_ONLY``) censused with ``--graph-mode
 full_replay`` (tessera#702) is the exception: no trace ran, so every record is
-one concrete launch. Its generation phase is read at capture, before the first
-request, because a replay writes no record. Those launches join
+one concrete launch. A replay writes no record and vLLM runs an M1 warm-up
+after capture, so the generation phase is the target's launches recorded
+inside its FULL capture at the step's M (``install_capture_census``; TP 1,
+in-process engine). Those launches join
 ``full_replay`` cells as eager records join eager cells. A control request
 (a fresh prompt, then generated tokens) must leave every record at its
 prefill shape, or a generation step ran Python and did not replay
@@ -1353,6 +1355,60 @@ def graph_mode_refusal(graph_mode, *, compiled, compilation_config):
     return None
 
 
+def install_capture_census(cudagraph_utils, read=None):
+    """Record the target's route records at each FULL capture, keyed by its descriptor.
+
+    A replay writes no record, and vLLM ``dae9b505a`` runs an M1 dummy forward
+    after ``capture_model`` (``gpu_worker``), so the records left when ``LLM()``
+    returns are not the captured launches. The target's
+    ``ModelCudaGraphManager.capture`` names the model; the base capture loop
+    calls each descriptor's ``forward_fn(FULL)`` inside the capture, and the
+    records are read right after it. Host attributes only. In-process engines
+    only: a worker in another process never sees this patch.
+    Returns ``{(num_tokens, num_reqs): records}``, filled as the engine captures.
+    """
+    read = census if read is None else read
+    base, model_manager = cudagraph_utils.CudaGraphManager, cudagraph_utils.ModelCudaGraphManager
+    model_capture, capture = model_manager.capture, base.capture
+    captured, state = {}, {"model": None}
+
+    def capture_target(self, model, *args, **kwargs):
+        state["model"] = model
+        try:
+            return model_capture(self, model, *args, **kwargs)
+        finally:
+            state["model"] = None
+
+    def capture_with_census(self, create_forward_fn, *args, **kwargs):
+        model = state["model"] if isinstance(self, model_manager) else None
+        if model is None:
+            return capture(self, create_forward_fn, *args, **kwargs)
+
+        def create(desc):
+            forward_fn = create_forward_fn(desc)
+
+            def forward(mode):
+                out = forward_fn(mode)
+                if getattr(mode, "name", None) == "FULL":
+                    captured[(desc.num_tokens, desc.num_reqs)] = read(model)
+                return out
+            return forward
+        return capture(self, create, *args, **kwargs)
+
+    model_manager.capture = capture_target
+    base.capture = capture_with_census
+    return captured
+
+
+def generation_capture(captured, step_m):
+    """The records of the one-request FULL capture at the generation step's M, or raise."""
+    records = captured.get((step_m, 1))
+    if records is None:
+        raise SystemExit(f"full_replay: no FULL capture of one request at M{step_m}; captured "
+                         f"(tokens, requests) {sorted(captured)}")
+    return records
+
+
 def replay_control_problems(records_by_rank, *, prompt_m, generated_tokens):
     """Why a full_replay census's control request shows that generation did not replay.
 
@@ -1928,8 +1984,9 @@ def parse_args(argv=None, env=None):
                     help="the cell graph_mode this census attests. none (default): the "
                          "records join eager or traced cells. full_replay: a CUDA-graph-only "
                          "serve (--compiled, compilation mode NONE, cudagraph_mode "
-                         f"{FULL_REPLAY_CUDAGRAPH_MODE}); the generation phase is read at "
-                         "capture, before the first request, and joins full_replay cells. "
+                         f"{FULL_REPLAY_CUDAGRAPH_MODE}, TP 1, in-process engine); the "
+                         "generation phase is the target's launches recorded inside its FULL "
+                         "capture at the step's M, and joins full_replay cells. "
                          "Replay is attested by the graph receipt, not here.")
     ap.add_argument("--allow-fallback-decoder", action="store_true",
                     help="accept a module decoded by the pure-torch fallback instead of the "
@@ -2072,6 +2129,8 @@ def parse_args(argv=None, env=None):
         ap.error("--compilation-config requires --compiled (an eager engine has no compilation)")
     why = graph_mode_refusal(args.graph_mode, compiled=args.compiled,
                              compilation_config=args.compilation_config)
+    if not why and args.graph_mode == "full_replay" and args.tensor_parallel_size != 1:
+        why = "records captures in-process, so it needs --tensor-parallel-size 1"
     if why:
         ap.error(f"--graph-mode {args.graph_mode}: {why}")
     # No refusal for mode NONE here: a CUDA-graph-only run loads and measures,
@@ -2320,6 +2379,13 @@ def _run_census(args, checkpoint):
     # topology these kwargs are ``tensor_parallel_size=1`` and nothing else --
     # the engine's own default -- so a command line written before the topology
     # group existed builds the same engine it always did.
+    captured = None
+    if args.graph_mode == "full_replay":
+        if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") != "0":
+            raise SystemExit("full_replay records captures in this process: the engine must run "
+                             "in-process (VLLM_ENABLE_V1_MULTIPROCESSING=0)")
+        from vllm.v1.worker.gpu import cudagraph_utils
+        captured = install_capture_census(cudagraph_utils)
     llm = LLM(model=str(load_path), enforce_eager=not args.compiled, max_model_len=args.max_model_len,
               seed=0, **memory_budget_kwargs(args), **scheduler_kwargs(args),
               **compilation_kwargs(args), **engine_backend_kwargs(args), **engine_scope_kwargs(args),
@@ -2385,10 +2451,11 @@ def _run_census(args, checkpoint):
     # is still what the single-rank receipt publishes, byte for byte.
     phases_by_rank = {}
     # A FULL replay runs no Python, so a replayed step writes no record: under full_replay the
-    # generation phase is the launches the graphs CAPTURED, read before the first request
-    # overwrites them. Its shapes are then held to the generation step's M like any other.
-    captured_by_rank = (llm.collective_rpc(on_every_rank_model(census))
-                        if args.graph_mode == "full_replay" else None)
+    # generation phase is the launches the target CAPTURED at the generation step's M, recorded
+    # inside the capture (install_capture_census). Its shapes are held to that M like any other.
+    step_m = 1 + (args.speculative_config or {}).get("num_speculative_tokens", 0)
+    captured_by_rank = ([generation_capture(captured, step_m)]
+                        if captured is not None else None)
     # One forward over M = len(ids) rows, sample one token, stop.
     outs = llm.generate([prompt], SamplingParams(max_tokens=1, temperature=0.0))
     phases_by_rank[batch_phase] = llm.collective_rpc(on_every_rank_model(census))
@@ -2580,6 +2647,7 @@ def _run_census(args, checkpoint):
     if args.graph_mode != "none":
         receipt["runtime"]["graph_mode"] = args.graph_mode
         receipt["phase_sources"] = {phase_plan["generation_phase"]: "graph_capture"}
+        receipt["captured_descriptors"] = [list(key) for key in sorted(captured)]
         receipt["replay_control"] = {
             "prompt_m": control["prompt_m"], "generated_tokens": control["generated_tokens"],
             "shapes": sorted({str(r.get("shape")) for records in control["records_by_rank"]

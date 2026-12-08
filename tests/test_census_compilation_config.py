@@ -17,6 +17,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace as NS
 
 import pytest
 
@@ -333,3 +334,56 @@ def test_the_replay_control_refuses_a_generation_step_that_ran_python():
                                   generated_tokens=4)[0]
     two = control([prefill, {"a": {"shape": "M2:N8:K8"}}], prompt_m=63, generated_tokens=4)
     assert two and two[0].startswith("rank 1 replay control: a last ran Python at M2")
+
+
+def _toy_cudagraph_utils():
+    """vLLM dae9b505a's capture shape: warm-up, then forward_fn(FULL) inside the capture, per
+    descriptor; ModelCudaGraphManager reaches the base loop through super()."""
+    full, none = NS(name="FULL"), NS(name="NONE")
+
+    class CudaGraphManager:
+        def __init__(self, descs):
+            self.descs = descs
+
+        def capture(self, create_forward_fn):
+            for desc in self.descs:
+                create_forward_fn(desc)(none)        # warm-up
+                create_forward_fn(desc)(full)        # the capture
+
+    class ModelCudaGraphManager(CudaGraphManager):
+        def capture(self, model):
+            def create(desc):
+                return lambda mode: model.forward(desc.num_tokens)
+            super().capture(create)
+
+    return NS(CudaGraphManager=CudaGraphManager, ModelCudaGraphManager=ModelCudaGraphManager)
+
+
+def test_full_replay_records_each_full_capture_before_the_post_capture_warmup():
+    """vLLM dae9b505a runs an M1 dummy forward after capture_model; the generation phase must be
+    the M2 capture, not whatever ran last."""
+    tool = _tool()
+    utils = _toy_cudagraph_utils()
+
+    class Model:
+        shape = None
+
+        def forward(self, m):
+            self.shape = f"M{m}:N8:K8"
+
+    captured = tool.install_capture_census(utils, read=lambda model: {"p": {"shape": model.shape}})
+    model = Model()
+    utils.ModelCudaGraphManager([NS(num_tokens=2, num_reqs=1)]).capture(model)
+    utils.CudaGraphManager([NS(num_tokens=9, num_reqs=1)]).capture(lambda d: lambda m: None)
+    model.forward(1)                                  # the post-capture dummy run
+    assert captured == {(2, 1): {"p": {"shape": "M2:N8:K8"}}}
+    assert tool.generation_capture(captured, 2) == {"p": {"shape": "M2:N8:K8"}}
+    with pytest.raises(SystemExit, match="no FULL capture of one request at M1"):
+        tool.generation_capture(captured, 1)
+
+
+def test_full_replay_needs_one_rank(capsys):
+    with pytest.raises(SystemExit):
+        _args("--compiled", "--compilation-config", GRAPH_ONLY, "--graph-mode", "full_replay",
+              "--tensor-parallel-size", "2")
+    assert "--tensor-parallel-size 1" in capsys.readouterr().err

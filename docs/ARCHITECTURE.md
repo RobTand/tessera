@@ -12251,7 +12251,7 @@ Replay coverage reads owner evidence that the tessera#702 observer writes for ev
 
 **The census of a graph serve.** `tools/tessera_route_census.py --graph-mode full_replay`
 requires `--compiled` with compilation mode NONE and `FULL_DECODE_ONLY`.
-It reads the generation phase at capture, before the first request, because a replay writes no record.
+A replay writes no record, and vLLM runs an M1 warm-up forward after capture. So the census records the target's launches inside each FULL capture (`install_capture_census`, TP 1, in-process engine), and the generation phase is the one-request capture at the step's M.
 It threads `graph_mode` through `cell_launch_agreement`. Each record is one concrete launch,
 so it joins `full_replay` cells as an eager record joins eager cells, with its shape held to its regime.
 A combined `a+b` pair stays unsupported. A control request then sends a fresh prompt and generates tokens.
