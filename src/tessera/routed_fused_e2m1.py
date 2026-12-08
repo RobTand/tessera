@@ -441,14 +441,18 @@ class _E2M1ClassKernel:
                bm, work_units, empty_scale, a_row_mode, mul_weight, limit, out):
         _launch_class(mode, parameters["classes"][index], self.hidden if mode == 2 else self.inter, x, a_scale,
                       routing.offsets[start:end + 1], prefix[start:end + 1], counter, routing,
-                      two_term_act=self.two_term_act,
+                      two_term_act=self.two_term_act, pdl=index != parameters["lead"],
                       a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, out=out,
                       globals_=parameters["globals"], counters=parameters["executed"])
 
 
 def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, counter, routing, *, two_term_act,
-                  a_row_mode, mul_weight, limit, out, globals_, counters) -> None:
-    """One native launch over class ``c``'s experts on the caller's stream; ``rows`` is the projection's N."""
+                  a_row_mode, mul_weight, limit, out, globals_, counters, pdl=False) -> None:
+    """One native launch over class ``c``'s experts on the caller's stream; ``rows`` is the projection's N.
+
+    ``pdl``: launch as a programmatic dependent of the previous class launch, so
+    it starts on the SMs that launch leaves idle (tessera#2734). Class launches
+    read only inputs written before the first one and write disjoint route rows."""
     lib = _ext()
     if mode == 2:
         p0 = p1 = c.down
@@ -470,7 +474,7 @@ def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, coun
         int(rows), int(tile_words), int(slot_words), int(rows_p),
         offsets, routing.flat_sorted, routing.rw_sorted, prefix, counter,
         int(routing.top_k), int(a_row_mode), bool(mul_weight), float(limit),
-        out, _sm_count(index), *extra)
+        out, _sm_count(index), bool(pdl), *extra)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -669,7 +673,7 @@ class FusedRoutedE2M1MoE:
 
         order = range(len(self.classes))
         dispatch_class_projection(mode, xq, sfa, routing,
-            parameters={"classes": self.classes, "globals": globals_, "executed": counters},
+            parameters={"classes": self.classes, "globals": globals_, "executed": counters, "lead": order[0]},
             starts=[c.start for c in self.classes], ends=[c.end for c in self.classes], issue_order=order,
             counters=torch.empty((len(self.classes), 2), dtype=torch.int32, device=self.device),
             resources=self.dispatch, mul_weight=mul_weight, limit=limit, a_row_mode=a_row_mode, out=out)

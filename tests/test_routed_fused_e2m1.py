@@ -361,6 +361,40 @@ def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monk
         assert slot.device == moe.device and int(slot.item()) == 0
 
 
+def test_class_launches_after_the_lead_are_programmatic_dependents(monkeypatch):
+    """Each class launch after the lead starts as a programmatic dependent of the one before it,
+    so its CTAs take the SMs the previous class leaves idle (tessera#2734); one class launches
+    plainly. A CPU control of the launch boundary: a recording library stands in for the native call."""
+    import dataclasses
+    from types import SimpleNamespace
+    from tessera.routed_class_dispatch import _make_dispatch_resources
+
+    seen = []
+
+    class Recorder:
+        def routed_fused_forward_fp4(self, *args):
+            seen.append(args)
+
+    monkeypatch.setattr(fe, "_ext", lambda: Recorder())
+    monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I)
+    operands = fe._E2M1Operands(*(torch.zeros(E) for _ in dataclasses.fields(fe._E2M1Operands)))
+    def owner(bounds):
+        classes = tuple(fe._E2M1Class(s, e, *(operands,) * 3, *(1,) * 6) for s, e in bounds)
+        fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
+        fields.update(gate=bundle, up=bundle, down=bundle, classes=classes, dispatch=None if len(classes) == 1 else
+                      _make_dispatch_resources(torch.device("cpu"), fe._E2M1ClassKernel(False, I, H)))
+        return fe.FusedRoutedE2M1MoE(**fields)
+    ids = torch.tensor([[0, 3], [3, 1], [2, 2]], dtype=torch.int32)
+    routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), E, torch.device("cpu"), (fe.BM,))
+    out = torch.empty(0)
+    for bounds, want in ((((0, E),), [False]), (((0, 1), (1, 3), (3, E)), [False, True, True])):
+        seen.clear()
+        owner(bounds)._launch(0, out, out, routing, a_row_mode=0, mul_weight=False, limit=float("inf"), out=out)
+        assert [call[36] for call in seen] == want, bounds
+
+
 def _bundle(blobs, part, tail=fe.TAIL_TUPLES, **cut):
     """The routed intake's stack; ``tail`` is the code rows its last tile is cut to."""
     from tessera.native_window_moe import WindowUnitAxis
@@ -983,6 +1017,8 @@ def _raw_window(library, *, routed, m=4, split=1):
         else:
             args.update(k_split=split, partial=zeros((split, m, n) if split > 1 else 0, torch.float32))
         args.update(out=torch.full((m, n), float("nan"), dtype=torch.bfloat16), grid=1)
+        if fp4 and routed:
+            args["pdl"] = False
         if not fp4:
             args["bm"] = rf.BM
     name = ("routed_fused_forward" if routed else "dense_forward") + ("_fp4" if fp4 else "")
@@ -1175,12 +1211,21 @@ int cudaFuncSetAttribute(void(*)(), int, int) { ++calls[device]; return 0; }
 #define C10_CUDA_KERNEL_LAUNCH_CHECK()
 int launch_smem_bytes(int, int, int, bool, bool = false) { return 65536; }
 int smem_bytes(int, int, bool = false) { return 65536; }
+// The programmatic dependent launch path (tessera#2734).
+constexpr int THREADS = 384;
+struct dim3 { dim3(int = 1) {} };
+enum { cudaLaunchAttributeProgrammaticStreamSerialization = 1 };
+struct cudaLaunchAttribute { int id; struct { int programmaticStreamSerializationAllowed; } val; };
+struct cudaLaunchConfig_t { dim3 gridDim, blockDim; int dynamicSmemBytes; cudaStream_t stream;
+                            cudaLaunchAttribute* attrs; int numAttrs; };
+template <class... A> int cudaLaunchKernelEx(const cudaLaunchConfig_t*, void(*)(), A&&...) { return 0; }
 """ + ceil_blocks + "\n" + launchers + r"""
 int main() {
     for (int d : {0, 1, 0, 1}) {
         device = d;
         launch_variant<false,0,false,false,4,false,64,false>({8}, 1, 0);
         launch_pair<0,false,false,4,false>({8}, 1, 0);
+        launch_pair<0,false,false,4,false>({8}, 1, 0, false, true);
         for (int group : {2, 1})
             launch_variant<false,2,true,false,4,false,64,false>({8, 128, group}, 1, 0);
     }

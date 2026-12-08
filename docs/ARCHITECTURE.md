@@ -10122,7 +10122,15 @@ launch with a zeroed counter. More than one class launches through
 `routed_class_dispatch.dispatch_class_projection` on the caller's stream.
 Each class gets its slice of the route offsets and prefix, and a counter that
 the device sets from the live prefix. There is no host read, and graph capture
-records each class launch. The route holds an int32 original-to-storage inverse
+records each class launch. The dispatcher sets every counter before the first
+class launch. Each class launch after the first is a programmatic dependent
+launch (`cudaLaunchAttributeProgrammaticStreamSerialization`). The routed kernel
+issues `griddepcontrol.launch_dependents` at its start, so a class starts on
+the SMs the previous class leaves idle (tessera#2734). This is safe because
+class launches read only inputs written before the first one and write
+disjoint route rows. A normal launch after them still waits for all of them,
+which a GB10 probe checked over 2000 eager and 1000 graph iterations. The
+route holds an int32 original-to-storage inverse
 only when there is more than one class. It remaps the router IDs once for each
 invocation, and the resident price adds `4 * experts` bytes for the inverse.
 RDNA W4A4 refuses a stack of more than one class at intake.

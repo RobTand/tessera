@@ -2917,6 +2917,11 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_fp4_kernel(const Para
     static_assert(!DENSE || MODE == 2, "the dense case is the single-projection (down) mode");
     static_assert(!SPLIT || DENSE, "a K split is a dense scheduling device");
     static_assert(launch_decodes(MODE, RL, TWO), "only the pairs the launch decodes are instantiated");
+    // A routed class launch reads only inputs written before the first class
+    // launch and writes its own route rows, so the next class may start now
+    // (programmatic dependent launch, tessera#2734). A launch made without
+    // the attribute is unaffected, and a normal launch still waits for all.
+    if constexpr (!DENSE) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     using L = Layout<MODE>;
     constexpr bool PREFETCH_A = A_PREFETCH > 0 && !DENSE && !TWO;
     constexpr int SW = pair_slot_words(RL, TWO);
@@ -3578,26 +3583,42 @@ __global__ void dense_reduce_t2(Params p) {
 }
 
 template <int MODE, bool DENSE, bool SPLIT, int RL, bool TWO>
-void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms = false) {
+void launch_pair(const Params& p, int grid, cudaStream_t stream, bool two_terms = false, bool pdl = false) {
     const int smem = smem_bytes(MODE, p.slot_words, p.gate_up_shared);
     auto submit = [&](auto terms) {
         constexpr bool t2 = decltype(terms)::value;
+        auto kernel = routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>;
         // Opt in at the two-table size, as the LUT launcher does.
         opt_in_smem<routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2>>(smem_bytes(MODE, p.slot_words));
-        routed_fused_fp4_kernel<MODE, DENSE, SPLIT, RL, TWO, t2><<<grid, THREADS, smem, stream>>>(p);
+        if (!pdl) {
+            kernel<<<grid, THREADS, smem, stream>>>(p);
+            return;
+        }
+        // Start while the previous class launch runs (tessera#2734).
+        cudaLaunchAttribute attribute{};
+        attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attribute.val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t config{};
+        config.gridDim = dim3(grid);
+        config.blockDim = dim3(THREADS);
+        config.dynamicSmemBytes = smem;
+        config.stream = stream;
+        config.attrs = &attribute;
+        config.numAttrs = 1;
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, p));
     };
     if (two_terms) submit(std::true_type{}); else submit(std::false_type{});
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <int MODE, bool DENSE = false, bool SPLIT = false, bool T2 = false>
-void launch(const Params& p, int grid, cudaStream_t stream) {
+void launch(const Params& p, int grid, cudaStream_t stream, bool pdl = false) {
     const PairKey k = pair_of(p.tile_words, p.K);
     switch (k.two ? RATE_MAX + k.r_lo : k.r_lo) {
 #define TESSERA_ROUTED_FUSED_FP4_PAIR(R, T)                                                    \
         case (T ? RATE_MAX : 0) + R:                                                           \
             if constexpr (launch_decodes(MODE, R, T)) {                                        \
-                launch_pair<MODE, DENSE, SPLIT, R, T>(p, grid, stream, T2);                        \
+                launch_pair<MODE, DENSE, SPLIT, R, T>(p, grid, stream, T2, pdl);                   \
                 return;                                                                        \
             }                                                                                  \
             break;
@@ -4358,7 +4379,7 @@ void routed_fused_forward_fp4(
     torch::Tensor offsets, torch::Tensor flat_sorted, torch::Tensor rw_sorted,
     torch::Tensor item_off, torch::Tensor counter,
     int64_t top_k, int64_t a_row_mode, bool mul_weight, double limit,
-    torch::Tensor out, int64_t grid, Extra... extra) {
+    torch::Tensor out, int64_t grid, bool pdl, Extra... extra) {
     constexpr bool T2 = sizeof...(Extra) != 0;
     fp4::TermInputs terms{extra...};
     auto hi = terms.first(x, "packed");
@@ -4449,9 +4470,9 @@ void routed_fused_forward_fp4(
     const c10::cuda::CUDAGuard guard(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int g = (int)grid;
-    if (mode == 0) fp4::launch<0, false, false, T2>(p, g, stream);
-    else if (mode == 1) fp4::launch<1, false, false, T2>(p, g, stream);
-    else fp4::launch<2, false, false, T2>(p, g, stream);
+    if (mode == 0) fp4::launch<0, false, false, T2>(p, g, stream, pdl);
+    else if (mode == 1) fp4::launch<1, false, false, T2>(p, g, stream, pdl);
+    else fp4::launch<2, false, false, T2>(p, g, stream, pdl);
 }
 
 // The E2M1 family's dense launch: one role of a dense Linear (E = 1, route m
