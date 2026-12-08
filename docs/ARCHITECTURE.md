@@ -4,7 +4,6 @@
 
 An object plan entry for an untied `model.embed_tokens.weight` selects a vocabulary gather.
 The exporter requires an offered `VocabParallelEmbedding` in the construction census and an explicitly untied head with the same vocabulary and hidden dimensions.
-It refuses `--shared-candidate-pricing` for a quantized embedding before it writes the checkpoint.
 The Qwen3 receipt covers this input. Without a quantized entry, the exporter copies the source embedding.
 The sidecar declares `embedding_gather` and one `embed_tokens` role in a standard fused container.
 
@@ -3639,7 +3638,9 @@ PrismaQuant adoption is deferred to a later reviewed pin. CPU source-framing
 receipts are not GPU, numerical or serving qualification.
 
 Re-stamped 2026-09-30 for opt-in shared-candidate resident pricing (Refs #567).
-Whole-artifact exports may add `shared_candidate_resident_pricing` v1 with
+The exporter now refuses `--shared-candidate-pricing` at argument parsing, before any output exists:
+no export lane emits replay groups (#2243), and the pricing producer in `serving_parts` is library-only.
+A whole-artifact manifest that carries it may add `shared_candidate_resident_pricing` v1 with
 explicit trellis groups, module membership, exact int64 component layouts and
 private bytes. Legacy per-module prices and totals are unchanged. Dense startup
 observation/check v2 binds actual live storages to this process/rank/device and

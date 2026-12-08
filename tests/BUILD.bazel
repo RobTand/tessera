@@ -3559,6 +3559,7 @@ ts_py_library(
         "test_serving_t4_window_admission.py",
         "test_serving_tp_axes.py",
         "test_serving_window.py",
+        "test_shared_candidate_preflight.py",
         "test_shared_candidate_pricing.py",
         "test_shipped_checkpoint_minor7.py",
         "test_short_conv_profile.py",
@@ -12826,6 +12827,7 @@ ts_py_library(
         "test_serving_t4_window_admission.py",
         "test_serving_tp_axes.py",
         "test_serving_window.py",
+        "test_shared_candidate_preflight.py",
         "test_shared_candidate_pricing.py",
         "test_shipped_checkpoint_minor7.py",
         "test_short_conv_profile.py",
@@ -28303,6 +28305,47 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/window",
+    ],
+)
+
+ts_py_test(
+    name = "test_shared_candidate_preflight",
+    path = "tests/test_shared_candidate_preflight.py",
+    library = ":test_shared_candidate_preflight_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_shared_candidate_preflight.bytes",
+    path = "tests/test_shared_candidate_preflight.py",
+    library = ":test_shared_candidate_preflight_lib",
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_shared_candidate_preflight_lib",
+    srcs = [
+        "test_shared_candidate_preflight.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:export_serving",
     ],
 )
 
