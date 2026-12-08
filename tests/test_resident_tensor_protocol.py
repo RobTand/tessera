@@ -164,7 +164,7 @@ def test_native_dense_role_declares_actual_tensor_fields_without_copying():
     assert all(named[name] is value for name, value in tensors.items())
 
 
-def test_routed_native_owner_includes_bundles_tables_and_static_scales():
+def test_routed_native_owner_includes_bundles_tables_and_static_scales(monkeypatch):
     from tessera.serving import nvfp4_moe_route, residency
     from tessera import routed_fused_e2m1 as native
     from serving_nvfp4_moe_route_support import _stack
@@ -182,18 +182,12 @@ def test_routed_native_owner_includes_bundles_tables_and_static_scales():
         axes[group].put(member.name, expert, prepare_reference(
             parse_compact_wire(member.blob, device="cpu")))
     bundles = nvfp4_moe_route._window_bundles(axes, 2, scheme["expert_classes"])
-    values = {}
-    for part in ("gate", "up", "down"):
-        bundle = getattr(bundles, part)
-        runs, desc, tile_words, slot_words = native.projection_tables(bundle)
-        values.update({part: bundle, f"words_{part}": bundle.words_all,
-                       f"runs_{part}": runs, f"desc_{part}": desc,
-                       f"ratio_{part}": bundle.global_all / 2.0})
-        suffix = "down" if part == "down" else "gate_up"
-        values[f"tile_words_{suffix}"] = tile_words
-        values[f"slot_words_{suffix}"] = slot_words
-        values[f"rows_p_{suffix}"] = native.resident_rows(bundle)[0]
-    owner = FusedRoutedE2M1MoE(**values, gs13=torch.tensor(2.0), gs2=torch.tensor(2.0))
+    # Only CUDA admission and the native library load are suppressed; the real
+    # constructor builds the retained class tables and scales on the CPU.
+    monkeypatch.setattr(native, "fused_routed_e2m1_supported", lambda *_args: None)
+    monkeypatch.setattr(native, "_ext", lambda: None)
+    owner = FusedRoutedE2M1MoE.from_bundles(bundles.gate, bundles.up, bundles.down,
+                                            expert_classes=scheme["expert_classes"], gs13=2.0, gs2=2.0)
     assert not hasattr(owner, "counters")
     assert "routed_fused.counters" not in dict(owner.named_tables())
     layer = torch.nn.Module()
@@ -208,6 +202,9 @@ def test_routed_native_owner_includes_bundles_tables_and_static_scales():
                 tensor = getattr(value, part_field.name)
                 if isinstance(tensor, torch.Tensor):
                     assert named[f"tessera_routed_fused.{field.name}.{part_field.name}"] is tensor
+    for i, c in enumerate(owner.classes):
+        for name, tensor in c.named_tensors():
+            assert named[f"tessera_routed_fused.classes.{i}.{name}"] is tensor
     assert owner.resident_bytes() == resident_storage_bytes(named.items())
     # Aliased expert-word views have one backing allocation, not two charges.
     assert owner.resident_bytes() < sum(t.untyped_storage().nbytes() for t in named.values())

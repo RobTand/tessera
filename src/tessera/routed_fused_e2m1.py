@@ -406,9 +406,11 @@ class _E2M1Class:
     rows_p_down: int
 
     def named_tensors(self):
+        """The run and chunk tables this class owns; its other operands view tensors the
+        owner declares (bundle planes, shared codes, ratios), so they are not named twice."""
         for part in ("gate", "up", "down"):
-            for field in dataclasses.fields(_E2M1Operands):
-                yield f"{part}.{field.name}", getattr(getattr(self, part), field.name)
+            for field in ("runs", "desc"):
+                yield f"{part}.{field}", getattr(getattr(self, part), field)
 
 
 def _class_operands(full, view, start, end, scale) -> "tuple[_E2M1Operands, int, int]":
@@ -599,14 +601,22 @@ class FusedRoutedE2M1MoE:
         return ROUTED_FUSED_WINDOW_E2M1_SYMBOL, DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1
 
     def named_tensors(self):
-        """The retained native inputs, launch tables, and static activation scales."""
+        """The retained native inputs, each class's launch tables, and the static activation scales."""
         for part in ("gate", "up", "down"):
             bundle = getattr(self, part)
             for field in dataclasses.fields(bundle):
                 value = getattr(bundle, field.name)
                 if isinstance(value, torch.Tensor):
                     yield f"{part}.{field.name}", value
-        yield from self.named_tables()
+        for field in dataclasses.fields(self):
+            value = getattr(self, field.name)
+            if isinstance(value, torch.Tensor):
+                yield field.name, value
+        for i, c in enumerate(self.classes):
+            for name, tensor in c.named_tensors():
+                yield f"classes.{i}.{name}", tensor
+        if self.dispatch is not None:
+            yield "dispatch.empty", self.dispatch.empty
 
     def named_tables(self):
         """The tensors this lane holds BEYOND the bundles' own planes."""
