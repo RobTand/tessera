@@ -122,22 +122,28 @@ def test_speculative_config_is_explicit_mtp_one_step_and_same_tp_world():
 
 
 def test_draft_inventory_reads_only_the_draft_and_returns_no_model(monkeypatch):
+    """The census runs on the draft alone; the target is read only for the identity of the
+    shared vocabulary modules (tessera#2747)."""
     draft = Glm5NextMTP()
-    target = object()
+    target = SimpleNamespace(modules=lambda: iter(()))
+    censused = []
+
     class Worker:
         def get_model(self):
-            raise AssertionError("draft inventory touched target")
+            return target
 
         def get_draft_model(self):
             return draft
 
-    monkeypatch.setattr(census, "census", lambda model: {"draft": {"state": "served"}})
+    monkeypatch.setattr(census, "census",
+                        lambda model: censused.append(model) or {"draft": {"state": "served"}})
     monkeypatch.setattr(census, "rank_identity", lambda model: {"rank": 0, "world_size": 1})
     monkeypatch.setattr(census, "lane_refusals", lambda model: {})
     source = "model.language_model.layers.45.mlp.experts"
     result = census.draft_worker_inventory(Worker(), [source])
     assert result["name_mapping"] == {source: "model.layers.45.mtp_block.mlp.experts"}
     assert result["records"] == {"draft": {"state": "served"}}
+    assert censused == [draft]
     assert result["identity"] == {"rank": 0, "world_size": 1}
     assert target not in result.values() and draft not in result.values()
 
@@ -251,7 +257,7 @@ def test_draft_native_coverage_requires_bf16_and_fp8_decoders():
     decoder = {"TESSERA_BF16": "native_window_moe_compact_bf16",
                "TESSERA_FP8": "native_window_moe_compact"}
     get = lambda families: census.required_draft_native_decoders(
-        families, native_decoder=decoder.__getitem__,
+        families, native_decoder=lambda family, *_: decoder[family],
         supported_families=set(decoder))
     assert get({"mtp": mapping["bf16"]}) == ["native_window_moe_compact_bf16"]
     assert get({"mtp": mapping["fp8"]}) == ["native_window_moe_compact"]
@@ -279,7 +285,8 @@ def _forward_observer_fixture(monkeypatch):
             return m
 
     draft = Draft()
-    worker = SimpleNamespace(get_draft_model=lambda: draft)
+    worker = SimpleNamespace(get_draft_model=lambda: draft,
+                             get_model=lambda: SimpleNamespace(modules=lambda: iter(())))
     monkeypatch.setattr(census, "draft_declared_in_module_space",
                         lambda model, targets: {"source": "mtp"})
     monkeypatch.setattr(census, "census", lambda model: dict(model.route_records))
@@ -347,6 +354,7 @@ def _qwen4_module(monkeypatch):
 
 class Qwen4ExpMTP:
     __module__ = "vllm.models.qwen4_exp.nvidia.mtp"
+    config = SimpleNamespace(num_hidden_layers=40, mtp_num_hidden_layers=1)
 
     def named_modules(self):
         yield "", self
@@ -391,3 +399,62 @@ def test_qwen4_partition_splits_the_draft_by_its_checkpoint_names():
     assert census.partition_mtp_targets(
         glm, {"model.language_model.layers.44.x": 1, "model.language_model.layers.45.x": 2}) == (
         {"model.language_model.layers.44.x": 1}, {"model.language_model.layers.45.x": 2})
+
+
+def test_qwen4_runtime_spelled_declarations_map_to_the_same_draft_module(monkeypatch):
+    """The serving config accepts mtp.layers.{num_hidden_layers + i}; the census normalizes it
+    to the checkpoint's draft index, and both spellings of one module are refused."""
+    _qwen4_module(monkeypatch)
+    assert census.draft_declared_in_module_space(Qwen4ExpMTP(), ["mtp.layers.40.mlp.experts"]) == {
+        "mtp.layers.40.mlp.experts": "model.layers.0.mlp.experts"}
+    with pytest.raises(ValueError, match="same Qwen4ExpMTP module 'model.layers.0.mlp.experts'"):
+        census.draft_declared_in_module_space(
+            Qwen4ExpMTP(), ["mtp.layers.0.mlp.experts", "mtp.layers.40.mlp.experts"])
+    config = {"architectures": ["Qwen4MoeForConditionalGeneration"],
+              "text_config": {"num_hidden_layers": 40, "mtp_num_hidden_layers": 1}}
+    body = "model.language_model.layers.39.mlp.experts"
+    assert census.partition_mtp_targets(config, {body: 1, "mtp.layers.40.mlp.experts": 2})[1] == {
+        "mtp.layers.40.mlp.experts": 2}
+    for outside in ("mtp.layers.41.mlp.experts", "mtp.layers.39.mlp.experts"):
+        with pytest.raises(ValueError, match="outside the draft's 1 layer"):
+            census.partition_mtp_targets(config, {body: 1, outside: 2})
+
+
+def test_a_shared_target_vocabulary_record_is_not_a_draft_record(monkeypatch):
+    """The target head and embedding installed in the draft write the target's records; only those
+    exact slots, and only when they are the target's objects, leave the draft's inventory."""
+    _qwen4_module(monkeypatch)
+    head, embed, experts = SimpleNamespace(), SimpleNamespace(), SimpleNamespace()
+    draft = Qwen4ExpMTP()
+    draft.named_modules = lambda: iter([("", draft), ("lm_head", head),
+                                        ("model.embed_tokens", embed),
+                                        ("model.layers.0.mlp.experts", experts)])
+    record = {"state": "served"}
+    monkeypatch.setattr(census, "census", lambda model: {
+        "lm_head": record, "model.embed_tokens": record, "model.layers.0.mlp.experts": record})
+    monkeypatch.setattr(census, "rank_identity", lambda model: {"rank": 0, "world_size": 1})
+    monkeypatch.setattr(census, "lane_refusals", lambda model: {})
+    shared = SimpleNamespace(get_draft_model=lambda: draft,
+                             get_model=lambda: SimpleNamespace(modules=lambda: iter((head, embed))))
+    result = census.draft_worker_inventory(shared, ["mtp.layers.0.mlp.experts"])
+    assert set(result["records"]) == {"model.layers.0.mlp.experts"}
+    own = SimpleNamespace(get_draft_model=lambda: draft,
+                          get_model=lambda: SimpleNamespace(modules=lambda: iter((experts,))))
+    assert set(census.draft_worker_inventory(own, ["mtp.layers.0.mlp.experts"])["records"]) == {
+        "lm_head", "model.embed_tokens", "model.layers.0.mlp.experts"}
+
+
+def test_an_e2m1_t2_draft_requires_its_dense_and_routed_native_decoders():
+    families = {"model.layers.0.self_attn.qkv_proj": "TESSERA_NVFP4",
+                "model.layers.0.mlp.experts": "TESSERA_NVFP4"}
+    structures = {"model.layers.0.self_attn.qkv_proj": "dense",
+                  "model.layers.0.mlp.experts": "routed_moe"}
+    contracts = dict.fromkeys(families, "e2m1_group16_ue4m3_dynamic_t2")
+    decoder = lambda family, structure, operator: census.draft_native_decoder(
+        family, structure, operator, platform="sm_121")
+    assert census.required_draft_native_decoders(
+        families, native_decoder=decoder, supported_families={"TESSERA_NVFP4"},
+        structures=structures, contracts=contracts) == [
+        "native_fused_window_dense_e2m1_t2", "native_routed_fused_window_e2m1_t2"]
+    with pytest.raises(ValueError, match="no single native decoder"):
+        decoder("TESSERA_NVFP4", "routed_moe", "e4m3_per_row_unfloored_t2")

@@ -618,6 +618,7 @@ def test_a_quantized_qwen4_mtp_expert_stack_builds_at_the_draft_module(monkeypat
     (("mtp.layers.0.self_attn.qkv_proj", "mtp.layers.40.self_attn.qkv_proj"), ()),
     (("mtp.layers.0.self_attn.qkv_proj",), ("mtp.layers.40.self_attn.qkv_proj",)),
     (("mtp.layers.40.self_attn.qkv_proj",), ("mtp.layers.0.self_attn.qkv_proj",)),
+    ((TARGET,), ("mtp.layers.0.self_attn.qkv_proj", "mtp.layers.40.self_attn.qkv_proj")),
 ])
 def test_a_qwen4_mtp_draft_layer_with_two_declarations_is_refused_by_name(monkeypatch, targets,
                                                                            ignore):
