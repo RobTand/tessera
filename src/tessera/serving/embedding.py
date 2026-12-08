@@ -75,6 +75,8 @@ class EmbeddingShard(torch.nn.Module):
             keep("nibbles", torch.frombuffer(bytearray(raw), dtype=torch.uint8))
             keep("scales", scales_from_lut(torch.arange(len(scale.table)), meta.scale_lut,
                                           float(scale.global_scale)))
+            groups = self.columns // self.half
+            keep("group_offsets", torch.arange(groups, dtype=torch.int64) + self.nibble_offset)
 
     def forward(self, ids):
         require_token_ids(ids, self.rows)
@@ -87,8 +89,8 @@ class EmbeddingShard(torch.nn.Module):
             values = self.table[:, 0][states] * self.scales[rows]
         else:
             values = self.table[states, (rows + self.phase) % self.arity]
-            groups = self.columns // self.half
-            positions = rows * groups + torch.arange(groups, device=ids.device) + self.nibble_offset
+            groups = self.group_offsets.numel()
+            positions = rows * groups + self.group_offsets
             scales = self.scales[_nibble_at(self.nibbles, positions)]
             values = (values.reshape(-1, groups, self.half) * scales.unsqueeze(-1))
         return values.reshape(*ids.shape, self.columns).to(self.dtype)

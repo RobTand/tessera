@@ -37,3 +37,15 @@ ROUTED_UNIT_ASSIGNMENT = {
 
 STRUCTURE_TIED_VOCAB = "tied_vocab"
 VOCAB_OWNER = "model.embed_tokens"
+EMBEDDING_OWNERS = (VOCAB_OWNER, "model.language_model.embed_tokens")
+EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
+
+
+def is_embedding_weight(name: str) -> bool:
+    return name in EMBEDDING_WEIGHTS
+
+
+def embedding_owner(name: str) -> str:
+    if not is_embedding_weight(name):
+        raise ValueError(f"{name}: expected an input embedding weight in {EMBEDDING_WEIGHTS}")
+    return name.removesuffix(".weight")

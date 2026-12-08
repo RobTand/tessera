@@ -2,20 +2,21 @@
 
 ## Quantized input embeddings
 
-An object plan entry for an untied `model.embed_tokens.weight` selects a vocabulary gather.
-The exporter requires an offered `VocabParallelEmbedding` in the construction census and an explicitly untied head with the same vocabulary and hidden dimensions.
-The Qwen3 receipt covers this input. Without a quantized entry, the exporter copies the source embedding.
+An object plan entry for an untied `model.embed_tokens.weight` or nested `model.language_model.embed_tokens.weight` selects a vocabulary gather (`structure.EMBEDDING_WEIGHTS`).
+The exporter admits the target when either `runtime_contract.json`'s construction census records an offered `VocabParallelEmbedding` (Qwen3) or the architecture and owner pattern match `embedding_export.SELECTIVE_EMBEDDING_OWNERS` (currently `Qwen4MoeForConditionalGeneration` -> `language_model.model.embed_tokens`, backed by the committed construction measurement `docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json` rather than an `offered_non_linear` census row, and wired selectively via `serving.projection_routes._install_embedding` when the model constructor omits `quant_config`, claim-once for anonymous `prefix=""` and excluding `ParallelLMHead` and MTP draft construction). In both cases the exporter requires an explicitly untied head with the same vocabulary and hidden dimensions.
+It refuses duplicate embedding targets before it writes the checkpoint.
+Without a quantized entry, the exporter copies the source embedding.
 The sidecar declares `embedding_gather` and one `embed_tokens` role in a standard fused container.
 
 Each rank keeps the bits for its original vocabulary rows and the WINDOW history at its cut.
-Each lookup reads the window ending at the requested tuple. T4 selects the row within the E2M1 pair and applies the LUT16 group scale.
+Each lookup reads the window ending at the requested tuple. T4 selects the row within the E2M1 pair and applies the LUT16 group scale using a pre-registered `group_offsets` buffer (priced in `EmbeddingLayout.resident_bytes`, avoiding per-call `torch.arange` allocation during CUDA-graph capture).
 T8 and T16 apply the channel scale. The reader checks the BODY bit count, the LUT scale count and each index in a short LUT before taking a rank slice.
 The gather casts the result to the embedding output dtype.
 vLLM masks nonlocal IDs and reduces rank outputs. The loader's forward hook checks the global range and resolves lazy-negative ID views before the compiled mask reads them. Padding has no wire rows.
 
 The manifest counts the serialized container and each rank's resident tensor bytes. Pricing rounds the vocabulary up to a multiple of 64 and divides it evenly across TP ranks.
 Before allocation, the loader checks the live model's tie setting, padded vocabulary size, partition width and original row interval.
-Resident tensors hold the packed columns, bit offsets, rates, lookup values and scales.
+Resident tensors hold the packed columns, bit offsets, rates, lookup values, scales, and (for LUT16) `group_offsets`.
 The endpoint receipt lists each buffer on a populated rank. A padding-only rank holds zero gather bytes.
 The stock twin stores the dequantized embedding under its original weight name.
 Gather has its own route record. The census checks declared structure against observed kind before launch lookup or fallback for body and MTP draft records.

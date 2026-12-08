@@ -1,6 +1,10 @@
 """Vocabulary ownership shared by export pricing and the embedding loader."""
 from .grammar import vocab_parallel_rows
-from .structure import VOCAB_OWNER
+from .structure import (EMBEDDING_OWNERS as EMBEDDING_OWNERS,
+                        EMBEDDING_WEIGHTS as EMBEDDING_WEIGHTS,
+                        VOCAB_OWNER as VOCAB_OWNER,
+                        embedding_owner as embedding_owner,
+                        is_embedding_weight as is_embedding_weight)
 
 
 def require_untied_embedding(ties, target):
