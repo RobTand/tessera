@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from tessera import compact_prep
+from tessera.routed_fused_e2m1 import TAIL_TUPLES
 from tessera.unit_artifact import parse_compact_wire
 from tessera.errors import GrammarError
 from tessera.native_window_moe import WindowUnitAxis
@@ -22,6 +23,7 @@ from tessera.serving.scheme import validate_tessera_moe_scheme
 
 from _short_conv import assert_profile_output, short_conv
 from window_lut_reference import prepare_reference, window_blob
+from window_pack_reference import cut_tail
 
 from serving_nvfp4_moe_route_support import _classes, _layer, _load_wires, _stack, EXPERTS, HIDDEN, INTER, PARTS, SHARDS
 
@@ -99,7 +101,8 @@ def test_axes_finish_keeps_allocations_and_drops_temporary_unit_storage(stack, r
     assert bundles.gate.words_all is axis_words
     for expert in range(EXPERTS):
         original = units[expert, "gate_proj"]
-        assert torch.equal(bundles.gate.words_all[expert], original.rep.words)
+        # The CUDA intake cuts the last tile to whole items (tessera#2694).
+        assert torch.equal(bundles.gate.words_all[expert], cut_tail(original.rep, TAIL_TUPLES).words)
         assert bundles.gate.words_all.untyped_storage().data_ptr() != original.rep.words.untyped_storage().data_ptr()
         assert torch.equal(bundles.gate.scale_plane_all[expert], original.scale_plane)
     assert axes["w13"].resident_bytes() == 0

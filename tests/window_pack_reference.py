@@ -15,6 +15,7 @@ them here (and check this packer agrees with ``repack_window_body`` wherever
 that implementation can run).
 """
 
+import dataclasses
 import sys
 from pathlib import Path
 
@@ -73,3 +74,16 @@ def pack_bitstream(body, rates, tile_rows=TILE_ROWS):
     runs_t = torch.tensor(runs, dtype=torch.int32).reshape(-1, 4)
     return kg.Repacked(words=words, tile_words=word0, n_tiles=n_tiles, rows=rows, cols=cols,
                        rows_p=rows_p, perm=perm, runs=runs_t, rates=rates)
+
+
+def cut_tail(rep, tail):
+    """``rep`` with its last tile cut to whole ``tail`` rows (tessera#2694):
+    the whole tiles, then each column's first ``tail * rate / 32`` words of
+    the last whole tile, in the run table's column order."""
+    rows_p = -(-rep.rows // tail) * tail
+    last = rows_p - (rep.n_tiles - 1) * TILE_ROWS
+    split = (rep.n_tiles - 1) * rep.tile_words
+    final = rep.words[split:]
+    columns = [final[w0 + j * (TILE_ROWS // 32) * rate:][:last * rate // 32]
+               for rate, _col0, n, w0 in rep.runs.tolist() for j in range(n)]
+    return dataclasses.replace(rep, words=torch.cat([rep.words[:split], *columns]), rows_p=rows_p)

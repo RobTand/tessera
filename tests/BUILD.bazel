@@ -3142,6 +3142,7 @@ ts_py_library(
         "test_doc_alphabet_70.py",
         "test_doc_route_71.py",
         "test_doc_scope_69.py",
+        "test_e2m1_routed_tail.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
         "test_embedding_gather.py",
@@ -6492,6 +6493,50 @@ ts_py_library(
         "//src/tessera:manifest",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
+    name = "test_e2m1_routed_tail",
+    path = "tests/test_e2m1_routed_tail.py",
+    library = ":test_e2m1_routed_tail_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_e2m1_routed_tail.bytes",
+    path = "tests/test_e2m1_routed_tail.py",
+    library = ":test_e2m1_routed_tail_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_e2m1_routed_tail_lib",
+    srcs = [
+        "test_e2m1_routed_tail.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:compact_prep",
+        "//src/tessera:native_window_moe",
+        "//src/tessera:resident_pricing",
+        "//src/tessera:routed_fused_e2m1",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/rdna_target",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:window_layout",
+        ":serving_nvfp4_moe_route_support",
+        ":window_lut_reference",
     ],
 )
 
@@ -12361,6 +12406,7 @@ ts_py_library(
         "test_doc_alphabet_70.py",
         "test_doc_route_71.py",
         "test_doc_scope_69.py",
+        "test_e2m1_routed_tail.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
         "test_embedding_gather.py",
@@ -27593,6 +27639,7 @@ ts_py_library(
         ":serving_nvfp4_moe_route_support",
         ":window_lut_reference",
         ":window_nvfp4_serving_support",
+        ":window_pack_reference",
     ],
 )
 
@@ -34332,6 +34379,7 @@ ts_py_library(
         "//src/tessera:manifest",
         "//src/tessera:slicing",
         "//src/tessera:unit_artifact",
+        "//src/tessera:window_layout",
         ":window_pack_reference",
     ],
 )

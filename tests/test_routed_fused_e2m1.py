@@ -363,13 +363,14 @@ def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monk
         assert slot.device == moe.device and int(slot.item()) == 0
 
 
-def _bundle(blobs, part, **cut):
+def _bundle(blobs, part, tail=fe.TAIL_TUPLES, **cut):
+    """The routed intake's stack; ``tail`` is the code rows its last tile is cut to."""
     from tessera.native_window_moe import WindowUnitAxis
     from tessera.window_gemm_grouped import prepare_grouped_window_gemm_from_soa
 
     axis = WindowUnitAxis(len(blobs), [part], family="e2m1")
     for e, b in enumerate(blobs):
-        axis.put(part, e, _unit(b, **cut))
+        axis.put(part, e, _unit(b, tail=tail, **cut))
     s = axis.finish()[part]
     return prepare_grouped_window_gemm_from_soa(
         words_all=s["words"], table_all=s["table"], codes_all=s["codes"], native_all=s["native"],
@@ -389,17 +390,17 @@ def _blobs(q256):
 
 
 @functools.lru_cache(maxsize=None)
-def _stack(q256, cut=None):
+def _stack(q256, cut=None, tail=fe.TAIL_TUPLES):
     """(gate, up, down bundles, per-expert float64 reference weights).  With
     ``cut`` it is a TP rank's shard: gate/up rows and down columns ``cut``
     (the down reference is then not built)."""
     gb, ub, db = _blobs(q256)
     if cut is None:
-        return ((_bundle(gb, "gate_proj"), _bundle(ub, "up_proj"), _bundle(db, "down_proj")),
+        return ((_bundle(gb, "gate_proj", tail), _bundle(ub, "up_proj", tail), _bundle(db, "down_proj", tail)),
                 ([_ref_weight(b, None) for b in gb], [_ref_weight(b, None) for b in ub],
                  [_ref_weight(b, None) for b in db]))
-    return ((_bundle(gb, "gate_proj", rows=cut), _bundle(ub, "up_proj", rows=cut),
-             _bundle(db, "down_proj", cols=cut)), None)
+    return ((_bundle(gb, "gate_proj", tail, rows=cut), _bundle(ub, "up_proj", tail, rows=cut),
+             _bundle(db, "down_proj", tail, cols=cut)), None)
 
 
 def _routing(seed):
@@ -445,8 +446,8 @@ def _check(got, ref, bound, exact, what):
     assert result["ok"], f"{what}: {result}"
 
 
-def _moe(q256, cut=None, gs13=1.0, gs2=1.0):
-    (gate, up, down), _ = _stack(q256, cut)
+def _moe(q256, cut=None, gs13=1.0, gs2=1.0, tail=fe.TAIL_TUPLES):
+    (gate, up, down), _ = _stack(q256, cut, tail)
     return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, gs13=gs13, gs2=gs2)
 
 
@@ -586,6 +587,34 @@ def _mode0(moe, x, ids, rw, limit=float("inf")):
     act = torch.empty((routing.routes, moe.down.cols), dtype=torch.bfloat16, device="cuda")
     moe._launch(0, xq, sfa, routing, a_row_mode=0, mul_weight=False, limit=limit, out=act)
     return act, routing
+
+
+@gpu
+@pytest.mark.parametrize("q256", Q256)
+@pytest.mark.parametrize("cut", [None, (I // 2, I)])
+def test_a_cut_last_tile_serves_bitwise_as_the_whole_tile(q256, cut):
+    """tessera#2694: the routed stack's last tile cut to whole 128-tuple items
+    (gate/up 640 of 1024 tuples, down 256 of 512; a TP2 rank's gate/up 320,
+    entered mid-stream) holds fewer words and serves every launch bit for bit
+    as the whole-tile layout of the same wires: gate/up route-preserved (mode
+    1) and with the SwiGLU epilogue (mode 0), and down (mode 2)."""
+    ids, rw = _routing(q256 + 7)
+    x = _x(ids.shape[0], H, "random", q256 + 7)
+    cut_moe, whole = (_moe(q256, cut, gs13=_gs(x), tail=tail) for tail in (fe.TAIL_TUPLES, rf.TILE_ROWS))
+    code_rows, tile, item = (cut[1] - cut[0] if cut else I) // 2, rf.TILE_ROWS, fe.TAIL_TUPLES
+    assert (cut_moe.rows_p_gate_up, cut_moe.rows_p_down) == (-(-code_rows // item) * item, H // 2)
+    assert (whole.rows_p_gate_up, whole.rows_p_down) == (-(-code_rows // tile) * tile, tile)
+    for name in ("words_gate", "words_up", "words_down"):
+        rows_p = cut_moe.rows_p_down if name == "words_down" else cut_moe.rows_p_gate_up
+        assert getattr(cut_moe, name).shape[1] == rows_p * int(getattr(cut_moe, name[6:]).tile_words[0]) // tile
+        assert getattr(cut_moe, name).shape[1] < getattr(whole, name).shape[1]
+    pairs = [(cut_moe.gate_up(x, ids, rw), whole.gate_up(x, ids, rw))]
+    pairs.append((_mode0(cut_moe, x, ids, rw)[0], _mode0(whole, x, ids, rw)[0]))
+    xa = _x(ids.numel(), cut_moe.down.cols, "random", q256 + 8)
+    pairs.append((cut_moe.down_routes(xa, ids, rw), whole.down_routes(xa, ids, rw)))
+    torch.cuda.synchronize()
+    for mode, (got, want) in zip((1, 0, 2), pairs):
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), f"mode {mode} q256={q256} cut={cut}"
 
 
 @gpu

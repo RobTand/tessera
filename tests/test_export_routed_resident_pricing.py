@@ -25,7 +25,7 @@ from tessera.expert_classes import build_expert_metadata, inverse_expert_ids
 from tessera.grammar import bresenham_rate_schedule, root_from_q256
 from tessera.serving.scheme import MOE_GROUPS, MOE_GROUP_PROJECTIONS
 from tessera.window_geometry import TILE_ROWS
-from window_pack_reference import pack_bitstream
+from window_pack_reference import cut_tail, pack_bitstream
 
 export = importlib.import_module("tessera.export_serving")
 WINDOW_BITS = routed_fused.WINDOW_BITS
@@ -652,7 +652,8 @@ def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_siz
             for group, roles in MOE_GROUP_PROJECTIONS.items()}
     for (group, projection, expert), cut in cuts.items():
         rows, cols, rates = cut["rows"], cut["cols"], cut["rates"]
-        rep = pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), rates)
+        # The CUDA intake's layout: the last tile cut to whole items (tessera#2694).
+        rep = cut_tail(pack_bitstream(torch.zeros((rows // 2, cols), dtype=torch.int64), rates), fp4.TAIL_TUPLES)
         unit = WindowLutUnit(
             rep=rep, codes=codes[group, projection, expert],
             scale_plane=torch.zeros(rows * cols // 32, dtype=torch.uint8),
@@ -1019,7 +1020,7 @@ def test_written_wires_match_native_owner_across_all_libraries_shared_and_distin
         axes = {group: WindowUnitAxis(experts, roles, family="e2m1")
                 for group, roles in MOE_GROUP_PROJECTIONS.items()}
         for (group, part, expert), wire in parsed.items():
-            axes[group].put(part, expert, prepare_window_lut_compact(wire, device="cpu"))
+            axes[group].put(part, expert, prepare_window_lut_compact(wire, device="cpu", tail=fp4.TAIL_TUPLES))
         bundles = nvfp4_moe_route._window_bundles(axes, experts, record["expert_classes"])
         monkeypatch.setattr(fp4, "fused_routed_e2m1_supported", lambda *_args: None)
         monkeypatch.setattr(fp4, "_ext", lambda: None)

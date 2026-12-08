@@ -58,7 +58,8 @@ def _bundles(projections, rate, cut=None):
     roles = (("w13", "gate_proj"), ("w13", "up_proj"), ("w2", "down_proj"))
     for (group, part), blobs in zip(roles, projections, strict=True):
         for e, blob in enumerate(blobs):
-            axes[group].put(part, e, _unit(blob, **{"cols" if group == "w2" else "rows": cut}))
+            axes[group].put(part, e, _unit(blob, tail=window.TAIL_TUPLES,
+                                           **{"cols" if group == "w2" else "rows": cut}))
     bundles = _window_bundles(axes, experts, [{"start": 0, "end": experts, "q256": {"w13": [rate, rate], "w2": [rate]}}])
     return bundles.gate, bundles.up, bundles.down
 
