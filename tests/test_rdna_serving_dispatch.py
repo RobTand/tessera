@@ -2072,14 +2072,16 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
 
             unit = _make_channel_unit(rows, 128, family=family, rates=first_rates, seed=93)
             fresh = prepare_rdna_window_dense([("vocab", unit)], family=family, device=device)
-        x_cap = torch.randn((4, 128), device=device, dtype=torch.bfloat16)
+        x_cap = (torch.randn((4, 128), device=device, dtype=torch.bfloat16),)
+        if family == "e4m3":  # a quantized activation, so capture loads no quantizer extension
+            x_cap = (x_cap[0].to(torch.float8_e4m3fn), torch.ones((4,), device=device, dtype=torch.float32))
         torch.cuda.synchronize()
         g_first_apply = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_first_apply):
-            cap_apply_out = fresh.apply(x_cap)
+            cap_apply_out = fresh.apply(*x_cap)
         g_first_apply.replay()
         torch.cuda.synchronize()
-        eager_apply_out = fresh.apply(x_cap)
+        eager_apply_out = fresh.apply(*x_cap)
         assert _same_bits(cap_apply_out, eager_apply_out)
         # Direct native binding must catch temporary expired storage-alias mutations (after del alias)
         # on both expert_offsets and duplicate kperm, and captured graph replay must zero any invalid
