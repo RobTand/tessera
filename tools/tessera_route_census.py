@@ -469,9 +469,9 @@ def draft_tessera_modules(worker):
     draft = worker.get_draft_model()
     if draft is None:
         raise ValueError("the worker has no draft model to inspect")
-    target = {id(module) for module in worker.get_model().modules()}
+    shared = shared_vocabulary_slots(worker, draft)
     return sorted(name for name, module in draft.named_modules()
-                  if not (id(module) in target and name in ("lm_head", "model.embed_tokens"))
+                  if name not in shared
                   and type(getattr(module, "quant_method", None)).__module__.startswith("tessera"))
 
 
