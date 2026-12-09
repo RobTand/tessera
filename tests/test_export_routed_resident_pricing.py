@@ -452,7 +452,9 @@ def _export(tmp_path_factory, request, target, library):
             monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
             monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
             moe_write._export(tmp_path_factory.mktemp("routed-pricing"), monkeypatch,
-                              tensors, {STACK: {"grid": "E4M3", "q256": 1024}}, "--device", "cpu",
+                              tensors, {STACK: {"grid": "E4M3", "q256": 1024}, **{
+                                  f"model.language_model.layers.0.mlp.{p}.weight": "PASSTHROUGH"
+                                  for p in ("gate_proj", "up_proj", "down_proj")}}, "--device", "cpu",
                               "--fit-tp-size", str(FIT_TP), *(["--target-platform", target] if target else []),
                               config=config).rename(out)
     manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
