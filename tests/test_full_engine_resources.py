@@ -2,10 +2,18 @@
 import copy
 import hashlib
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from experiments.full_engine_cuda_domains import analyze_memory_api_arguments
+from experiments.full_engine_native_owners import checkpoint_site_owners
+from experiments.full_engine_snapshot_codec import (
+    CanonicalHistoryPrefix, SnapshotFramePool, canonical_snapshot_digest,
+    compact_capture, expand_capture,
+)
 
 
 @pytest.fixture
@@ -747,3 +755,266 @@ def test_a_comparison_of_two_other_captures_is_refused(capture):
     assert any("names captures" in issue for issue in result["issues"]), result["issues"]
     assert result["schema"] == "tessera.full_engine_raw_resource_ledger.v1"
     assert result["owner_views"] is None
+
+
+# --- checkpoint site owners ---
+
+
+@pytest.fixture
+def witness():
+    frame = {"filename": "fixture.py", "line": 12, "name": "allocate_workspace"}
+    evidence = {"rule": {"schema": "tessera.native_allocation_site_owner_rule.v1", "category": "shared",
+        "rule_id": "fixture", "required_source_files": {"fixture.py": {"sha256": "a" * 64}},
+        "required_mapped_library": {"path": "fixture.so", "bytes": 20, "sha256": "b" * 64},
+        "required_allocation_frames_in_order": [frame], "evidence_kind": "exact allocation site",
+        "assignment_dependence": "unresolved"}, "sources": {"fixture.py": {"sha256": "a" * 64}},
+        "mapped_libraries": {"fixture.so": {"bytes": 20, "sha256": "b" * 64}}}
+    cp = {"segments": [{"device": 0, "blocks": [{"state": "active_allocated", "address": 100, "requested_size": 32}]}]}
+    live = {100: {"allocate_index": 0, "allocation_id": "0:100:2", "bytes": 32, "free_requested_index": None}}
+    return cp, live, [{"frames": [dict(frame)]}], evidence
+
+
+def test_site_rule_uses_actual_live_generation_size(witness):
+    owners = checkpoint_site_owners(*witness, 0)
+    assert len(owners) == 1 and owners[0]["bytes"] == 32
+    assert owners[0]["native_binding"] == {"rule_id": "fixture", "allocation_id": "0:100:2", "native_getter_observed": False}
+
+
+@pytest.mark.parametrize("defect", ["source", "library", "frame", "freed", "inactive", "size", "reused"])
+def test_site_rule_rejects_identity_lifetime_and_stack_changes(witness, defect):
+    cp, live, history, evidence = copy.deepcopy(witness)
+    if defect == "source":
+        evidence["sources"]["fixture.py"]["sha256"] = "c" * 64
+    elif defect == "library":
+        evidence["mapped_libraries"] = {}
+    elif defect == "frame":
+        history[0]["frames"][0]["line"] = 13
+    elif defect == "freed":
+        live[100]["free_requested_index"] = 1
+    elif defect == "inactive":
+        cp["segments"][0]["blocks"][0]["state"] = "active_awaiting_free"
+    elif defect == "size":
+        cp["segments"][0]["blocks"][0]["requested_size"] = 31
+    elif defect == "reused":
+        history.append({"frames": []}); live[100]["allocate_index"] = 1
+    if defect in {"source", "library"}:
+        with pytest.raises(ValueError):
+            checkpoint_site_owners(cp, live, history, evidence, 0)
+    else:
+        assert checkpoint_site_owners(cp, live, history, evidence, 0) == []
+
+
+# --- pure CPU exact-encoding tests; no GPU or complete-memory qualification ---
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def test_history_row_reuse_preserves_exact_json_hashes_and_actual_revisions():
+    encoder = CanonicalHistoryPrefix()
+    first = {"action": "alloc", "time_us": 1, "frames": [{"name": "µ\\\"", "line": 2}]}
+    versions = [[], [first], [copy.deepcopy(first)], [copy.deepcopy(first), {"action": "snapshot"}]]
+    versions += [[{**first, "time_us": value}, {"action": "snapshot"}]
+                 for value in (2, 2.0, True)]
+    versions += [[{"action": "alloc", "value": -0.0, "frames": [1]}],
+                 [{"action": "alloc", "value": 0.0, "frames": [1.0]}], []]
+    observations = []
+    for version in versions:
+        observation = encoder.observe(version)
+        canonical = encoded(version)
+        assert observation["history_prefix_sha256"] == hashlib.sha256(canonical).hexdigest()
+        assert observation["serialized_history_prefix_bytes"] == len(canonical)
+        observations.append(observation)
+    assert observations[2]["encoded_rows"] == 0
+    assert observations[2]["reused_rows"] == 1
+    assert observations[3]["encoded_rows"] == 1
+    assert observations[3]["reused_rows"] == 1
+    assert all(observations[index]["encoded_rows"] == 1 for index in (4, 5, 6, 8))
+    assert observations[-1]["retained_encoded_row_bytes"] == 0
+    assert observations[-1]["peak_retained_encoded_row_bytes"] > 0
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+def test_reuse_never_hides_invalid_numbers(value):
+    encoder = CanonicalHistoryPrefix()
+    encoder.observe([{"time_us": 1}])
+    with pytest.raises(ValueError):
+        encoder.observe([{"time_us": value}])
+
+
+def test_row_chunks_share_interned_frame_bytes_across_returned_snapshots():
+    pool = SnapshotFramePool()
+    encoder = CanonicalHistoryPrefix(pool)
+    trace = [{"time_us": index, "frames": [{"name": "same long stack " * 100, "line": 2}]}
+             for index in range(20)]
+    first = encoder.observe(trace)
+    assert len(pool.entries) == 1
+    assert len({id(row["frames"]) for row in trace}) == 1
+    next_trace = copy.deepcopy(trace)
+    next_trace[0]["time_us"] = 100
+    second = encoder.observe(next_trace)
+    assert second["encoded_rows"] == 1 and second["reused_rows"] == 19
+    assert len(pool.entries) == 1
+    assert next_trace[0]["frames"] is trace[0]["frames"]
+    assert first["retained_encoded_row_bytes"] > 10 * first["unique_frame_encoded_bytes"]
+
+
+def test_compact_capture_round_trip_and_ledger_refusals_match_exactly():
+    from pathlib import Path
+    from experiments.full_engine_resources import analyze_engine_resource_ledger
+    original = json.loads((Path(__file__).parent / "fixtures/full_engine_resource_ledger.json").read_text())
+    wire = compact_capture(original)
+    restored = expand_capture(json.loads(encoded(wire)))
+    assert encoded(restored) == encoded(original)
+    assert canonical_snapshot_digest(restored) == hashlib.sha256(encoded(original)).hexdigest()
+    assert analyze_engine_resource_ledger(wire) == analyze_engine_resource_ledger(original)
+
+
+def test_compaction_writes_repeated_stack_values_once():
+    frames = [{"filename": "source.py", "name": "long stack " * 100, "line": 1}]
+    raw = {"schema": "tessera.full_engine_resource_capture.v1",
+           "torch_snapshot": {"device_traces": [[{"frames": copy.deepcopy(frames)} for _ in range(20)]]},
+           "checkpoints": [{"segments": [{"blocks": [{"frames": copy.deepcopy(frames)}]}]} for _ in range(20)]}
+    wire = compact_capture(raw)
+    assert len(wire["frame_dictionary"]) == 1
+    assert len(encoded(wire)) < len(encoded(raw)) / 10
+    assert encoded(expand_capture(wire)) == encoded(raw)
+
+
+@pytest.mark.parametrize("defect", ["hash", "index", "boolean_index", "collision", "missing_table", "malformed_entry"])
+def test_compact_frame_damage_is_rejected(defect):
+    raw = {"schema": "tessera.full_engine_resource_capture.v1", "value": {"frames": [{"line": 1}]}}
+    wire = compact_capture(raw)
+    if defect == "hash":
+        wire["frame_dictionary"][0]["value"][0]["line"] = 2
+    elif defect == "index":
+        wire["value"]["frames_ref"] = 10
+    elif defect == "boolean_index":
+        wire["value"]["frames_ref"] = False
+    elif defect == "collision":
+        wire["value"]["frames"] = []
+    elif defect == "missing_table":
+        wire.pop("frame_dictionary")
+    else:
+        wire["frame_dictionary"][0]["extra"] = 1
+    with pytest.raises(ValueError):
+        expand_capture(wire)
+
+
+@pytest.mark.parametrize("value", [None, True, 1, 1.0, -0.0, "µ\n", (1, 2),
+                                  {"frames": [{"name": "µ", "line": 1}], "nested": [False, {"a": 0.5}]},
+                                  {"frames": []}, {"a": -0.0, "frames": []},
+                                  {"z": [True, 1.0, "µ"], "frames": [{"name": "a"}]},
+                                  {"z": None, "frames": [{"name": "a"}], "a": (1, -0.0)},
+                                  {"frames": [{"name": "a"}], "nested": {"frames": []}},
+                                  {"empty": {}, "list": [], "tuple": ()}])
+def test_streamed_canonical_digest_matches_standard_json(value):
+    assert canonical_snapshot_digest(value) == hashlib.sha256(encoded(value)).hexdigest()
+
+
+# --- synthetic callback controls; actual CUPTI callback qualification is separate ---
+
+
+@pytest.fixture
+def trace():
+    apis, arguments = [], []
+    calls = [("cudaHostAlloc", {"host_address": 4096, "bytes": 64, "flags": 2}),
+             ("cudaHostGetDevicePointer", {"host_address": 4112, "device_address": 8208, "flags": 0}),
+             ("cudaFree", {"device_address": 0}), ("cudaFreeHost", {"host_address": 4096})]
+    for index, (name, fields) in enumerate(calls, 1):
+        apis.append({"name": name + "_v3020", "process_id": 10, "correlation_id": index,
+                     "start_ns": index * 20 - 10, "end_ns": index * 20, "return_value": 0})
+        # Callback timestamp may be outside the measured API body interval.
+        arguments.append({"name": name, "process_id": 10, "correlation_id": index,
+                          "callback_id": index, "site": "exit", "timestamp_ns": index * 20 + 1,
+                          "return_value": 0, **fields})
+    common = {"process_id": 10, "memory_kind": 2, "device_id": 0, "context_id": 1,
+              "pool_type": 0, "async": False, "address": 4096, "bytes": 64, "source": "fixture.so"}
+    return {"process_id": 10, "start_ns": 1, "end_ns": 100,
+        "argument_schema": "tessera.cuda_memory_api_arguments.v1", "api_events": apis,
+        "api_argument_events": arguments,
+        "configuration": [{"operation": "subscribe_arguments", "code": 0},
+                          {"operation": "unsubscribe_arguments", "code": 0}]
+                         + [{"operation": f"enable_argument_callback_{i}", "code": 0} for i in range(1, 5)],
+        "memory_events": [{**common, "correlation_id": 1, "timestamp_ns": 15, "operation": "allocate"},
+                          {**common, "correlation_id": 4, "timestamp_ns": 75, "operation": "free"}]}
+
+
+def test_pointer_arguments_bind_pinned_lifetime_mapping_and_null_free(trace):
+    result = analyze_memory_api_arguments(trace)
+    assert result["status"] == "observed", result
+    assert result["handled_api_keys"] == ["10:1", "10:2", "10:3", "10:4"]
+    assert result["host_allocations"][0]["freed_ns"] == 75
+    mapping = result["host_mappings"][0]
+    assert (mapping["host_address"], mapping["device_address"], mapping["bytes_from_queried_offset"]) == (4112, 8208, 48)
+    assert result["null_device_frees"][0]["device_address"] == 0
+
+
+@pytest.mark.parametrize("defect", ["missing_callback", "missing_host_pair", "wrong_mapping", "nonnull_free",
+                                    "failed_free", "wrong_allocation_size", "map_after_free"])
+def test_missing_or_conflicting_ownership_is_not_exempted(trace, defect):
+    if defect == "missing_callback":
+        trace["api_argument_events"].pop(2)
+    elif defect == "missing_host_pair":
+        trace["memory_events"] = []
+    elif defect == "wrong_mapping":
+        trace["api_argument_events"][1]["host_address"] = 9999
+    elif defect == "nonnull_free":
+        trace["api_argument_events"][2]["device_address"] = 1234
+    elif defect == "failed_free":
+        trace["api_argument_events"][2]["return_value"] = 1
+        trace["api_events"][2]["return_value"] = 1
+    elif defect == "wrong_allocation_size":
+        trace["api_argument_events"][0]["bytes"] = 63
+    elif defect == "map_after_free":
+        trace["api_events"][1].update(start_ns=80, end_ns=85)
+        trace["api_argument_events"][1]["timestamp_ns"] = 86
+    result = analyze_memory_api_arguments(trace)
+    assert result["status"] == "observed" and result["issues"]
+    assert result["issues"]
+    assert len(result["handled_api_keys"]) < 4
+
+
+@pytest.mark.parametrize("defect", ["duplicate", "foreign", "disabled", "return_mismatch", "boolean_null"])
+def test_ambiguous_callback_identity_fails_closed(trace, defect):
+    if defect == "duplicate":
+        trace["api_argument_events"].append(copy.deepcopy(trace["api_argument_events"][0]))
+    elif defect == "foreign":
+        trace["api_argument_events"][0]["process_id"] = 11
+    elif defect == "disabled":
+        trace["api_argument_events"][0]["callback_id"] = 999
+    elif defect == "return_mismatch":
+        trace["api_argument_events"][0]["return_value"] = 1
+    elif defect == "boolean_null":
+        trace["api_argument_events"][2]["device_address"] = False
+    with pytest.raises(ValueError):
+        analyze_memory_api_arguments(trace)
+
+
+def test_old_capture_has_no_argument_based_exemptions(trace):
+    trace.pop("argument_schema")
+    result = analyze_memory_api_arguments(trace)
+    assert result["status"] == "unavailable"
+    assert result["handled_api_keys"] == []
+
+
+def test_host_and_cuda_aliases_join_one_lifetime_at_checkpoint(trace):
+    from experiments.full_engine_cuda_domains import match_host_owner
+    from experiments.full_engine_resources import _checkpoint_owners
+    domains = analyze_memory_api_arguments(trace)
+    def owner(name, kind, address):
+        return {"owner_id": name, "category": "shared", "provenance": "fixture pointer view",
+                "device_type": kind, "device_id": 0 if kind == "cuda" else None,
+                "address": address, "bytes": 16, "storage_offset_bytes": 0, "view_extent_bytes": 16}
+    cpu, cuda = owner("cpu", "cpu", 4112), owner("cuda", "cuda", 8208)
+    cp = {"owners": [cpu, cuda], "cupti_timestamp_ns": 50, "label": "mapped", "trace_index": 1}
+    issues = []
+    result = _checkpoint_owners(cp, {}, 0, issues, domains)
+    assert issues == []
+    assert result["unique_pinned_host_backing_bytes"] == 64
+    assert result["pinned_host_storages"][0]["owners"] == ["cpu", "cuda"]
+    assert match_host_owner(cuda, 30, domains, 0) is None
+    assert match_host_owner(cuda, 75, domains, 0) is None
+    assert match_host_owner({**cuda, "bytes": 49}, 50, domains, 0) is None
+    assert match_host_owner(cuda, 50, domains, 1) is None

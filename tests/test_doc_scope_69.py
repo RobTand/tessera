@@ -77,3 +77,47 @@ def test_gridbook_container_comment_does_not_claim_sole_consumer():
     """ContainerClass.GRIDBOOK is a legacy lane name, not the only consumer."""
     text = (SRC / "manifest.py").read_text(encoding="utf-8")
     assert "the only consumer of Tessera bytes" not in text
+
+
+# --- route_for_grid's docstring must name the shipped BF16 route (#71) ---
+# Issue #9 ("BF16 has a wire and no serving route") is closed: ``TESSERA_BF16``
+# is a ``ROUTES`` entry and ``route_for_grid("BF16")`` returns it, feeding the
+# export gate. The docstring still said the route does not exist, which is the
+# opposite of the shipped behavior.
+
+
+def test_route_for_grid_docstring_names_the_shipped_bf16_route():
+    """BF16 resolves through ROUTES; the docstring must not call it routeless."""
+    from tessera.serving.scheme import ROUTES, route_for_grid
+
+    assert route_for_grid("BF16") == "TESSERA_BF16"
+    assert "BF16" in ROUTES["TESSERA_BF16"]["grids"]
+    doc = route_for_grid.__doc__ or ""
+    assert "whose route does not" not in doc
+    assert not any(
+        "BF16" in line and "no decoder" in line for line in doc.splitlines()
+    ), "docstring still lists BF16 as a grid with no decoder"
+    assert "TESSERA_BF16" in doc
+
+
+# --- schema section 3 must price the ALPHABET element at the normative 8 (#70) ---
+# Section 3 is the normative element table, but it priced ALPHABET/DESCENDANT
+# at "8, or 16 on a grid wider than a byte", while section 1e and the code keep
+# ``NORMATIVE_ELEMENT_BITS[ALPHABET]`` at 8: a two-byte grid code is two
+# elements, and a producer following section 3 gets ``PlaneLayoutError``.
+
+
+def test_schema_section3_alphabet_row_matches_normative_width():
+    """Section 3 is the normative element table: ALPHABET is 8 bits per element."""
+    from tessera.planes import NORMATIVE_ELEMENT_BITS, PlaneKind
+
+    assert NORMATIVE_ELEMENT_BITS[PlaneKind.ALPHABET] == 8
+    assert NORMATIVE_ELEMENT_BITS[PlaneKind.DESCENDANT] == 8
+    doc = (ROOT / "docs/schema/prismaquant.tessera.v1.md").read_text(encoding="utf-8")
+    section3 = doc.split("## 3. Plane element units", 1)[1].split("## 3b.", 1)[0]
+    row = next(
+        line for line in section3.splitlines()
+        if "ALPHABET" in line and "DESCENDANT" in line
+    )
+    assert "or 16" not in row, f"row prices a 16-bit element the code refuses: {row!r}"
+    assert re.search(r"\b8\b", row), f"row states no 8-bit width: {row!r}"

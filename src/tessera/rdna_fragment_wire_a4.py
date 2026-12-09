@@ -187,9 +187,6 @@ def _physical_tables(stack, tables, device, table_experts, tables_per_expert):
                for i, row in enumerate(rows) for j, t in enumerate(row)):
             raise GrammarError("shared tables differ from WindowLutUnit.codes")
         return tables
-    if et == pt == 1:
-        table = rows[0][0].reshape(1, 1, -1).contiguous().to(device)
-        return table if table.untyped_storage().nbytes() == table.nbytes else table.clone()
     return torch.stack([torch.stack([t.to(device) for t in row]) for row in rows])
 
 

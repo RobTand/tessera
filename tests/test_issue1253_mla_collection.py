@@ -128,6 +128,19 @@ def _collect(tmp_path, symbol, mode, consumer):
     return json.loads(rows[0])
 
 
+@pytest.mark.parametrize("symbol", ["HiSparseMLAIndexGroup", "FlashInferMLASparseSM120Impl"])
+def test_the_unfixed_guard_aborts_collection(tmp_path, symbol):
+    """The reproduction reads no consumer, so it runs once per symbol."""
+    # Reproduce the original import failure without requiring Git history in a
+    # fleet snapshot. This frozen boundary has only the old backend guard.
+    original = _collect(tmp_path / "unfixed", symbol, "missing",
+                        "fixtures/mla_runtime_original_imports.py")
+    assert original["status"] != 0 and not original["skips"], original
+    assert original["missing"] in "\n".join(original["errors"]), original
+    print(f"Unfixed guard {symbol}: status={original['status']}\n"
+          + "\n".join(original["errors"]))
+
+
 @pytest.mark.parametrize("consumer,expected_count", [
     ("test_serving_mla_mask_runtime_gpu.py", 4),
     ("test_serving_mla_mask_registration.py", 25),
@@ -143,15 +156,6 @@ def test_runtime_collection_handles_partial_vllm(tmp_path, symbol, consumer, exp
         dict(scope=False, layer_preserved=True, restored=True),
         dict(scope=False, layer_preserved=True, restored=True),
     ], supported
-
-    # Reproduce the original import failure without requiring Git history in a
-    # fleet snapshot. This frozen boundary has only the old backend guard.
-    original = _collect(tmp_path / "unfixed", symbol, "missing",
-                        "fixtures/mla_runtime_original_imports.py")
-    assert original["status"] != 0 and not original["skips"], original
-    assert original["missing"] in "\n".join(original["errors"]), original
-    print(f"Unfixed guard {symbol}: status={original['status']}\n"
-          + "\n".join(original["errors"]))
 
     missing = _collect(tmp_path, symbol, "missing", consumer)
     assert missing["status"] == 0, (
