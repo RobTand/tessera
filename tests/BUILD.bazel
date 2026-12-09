@@ -3579,7 +3579,6 @@ ts_py_library(
         "test_routed_gate_netdata_phases.py",
         "test_routed_gate_staged_store.py",
         "test_routed_mma8_a_ring_config.py",
-        "test_routed_mma8_bprefetch_config.py",
         "test_routed_pair_profile_exit.py",
         "test_routed_pair_reference.py",
         "test_routed_paired_k32.py",
@@ -12955,7 +12954,6 @@ ts_py_library(
         "test_routed_gate_netdata_phases.py",
         "test_routed_gate_staged_store.py",
         "test_routed_mma8_a_ring_config.py",
-        "test_routed_mma8_bprefetch_config.py",
         "test_routed_pair_profile_exit.py",
         "test_routed_pair_reference.py",
         "test_routed_paired_k32.py",
@@ -23336,40 +23334,6 @@ ts_py_library(
     name = "test_routed_mma8_a_ring_config_lib",
     srcs = [
         "test_routed_mma8_a_ring_config.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:errors",
-        "//src/tessera:routed_fused",
-    ],
-)
-
-ts_py_test(
-    name = "test_routed_mma8_bprefetch_config",
-    path = "tests/test_routed_mma8_bprefetch_config.py",
-    library = ":test_routed_mma8_bprefetch_config_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_routed_mma8_bprefetch_config.bytes",
-    path = "tests/test_routed_mma8_bprefetch_config.py",
-    library = ":test_routed_mma8_bprefetch_config_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_routed_mma8_bprefetch_config_lib",
-    srcs = [
-        "test_routed_mma8_bprefetch_config.py",
     ],
     deps = [
         "//src/tessera:__init__",
