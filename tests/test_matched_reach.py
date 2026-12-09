@@ -211,3 +211,24 @@ def test_bf16_search_builds_only_the_midpoint_table(monkeypatch, cached_source):
     monkeypatch.setattr(matched_reach, "window_table_reach", table)
     cell = matched_reach.matched_ratio(BF16_GRID, width, target, base_sigma=SIGMA)
     assert [call.kwargs["sigma"] for call in table.call_args_list] == [cell["ratio"] * SIGMA]
+
+
+def test_the_grid_peak_is_matched_up_to_hi(cached_source):
+    """A target at the grid's peak has a matched arm (tessera#2842).
+
+    No ratio reaches past the peak, so the ratios that realise it run to
+    ``hi`` and a search for the first ratio past it has nothing to find.
+    E4M3 clamps early (issue #84): at sigma 64, ratio 8 asks for about 1800
+    and gets 448.  A target above the peak, and a target below it that
+    ``hi`` reaches but does not pass, are still refused.
+    """
+    from tessera.alphabet import E4M3_GRID
+
+    peak = encode._grid_peak(E4M3_GRID)
+    cell = matched_reach.matched_ratio(E4M3_GRID, 12, peak, base_sigma=64.0)
+    assert cell["realised"] == peak and cell["interval"][1] == 8.0
+    assert matched_reach.realised_reach(E4M3_GRID, 12, cell["interval"][0] * 64.0) == peak
+    with pytest.raises(ValueError, match="Increase the upper bound"):
+        matched_reach.matched_ratio(E4M3_GRID, 12, 2 * peak, base_sigma=64.0)
+    with pytest.raises(ValueError, match="Increase the upper bound"):
+        matched_reach.matched_ratio(BF16_GRID, 14, 4.0, base_sigma=SIGMA, hi=1.0)

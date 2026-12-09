@@ -139,3 +139,19 @@ def test_resident_rows_reads_a_cut_or_a_whole_layout(tuples):
 def test_resident_rows_refuses_a_layout_the_launch_cannot_read(tuples):
     rows_p, why = fe.resident_rows(_layout(tuples))
     assert rows_p is None and f"whole {ITEM}-tuple items" in why
+
+
+@pytest.mark.parametrize("byte, refused", [(0, False), (126, False), (127, True), (128, True), (255, True)])
+def test_the_routed_launch_reads_lut_bytes_0_to_126_only(monkeypatch, byte, refused):
+    """The routed gather reads a LUT byte as signed E4M3 and the MMA reads it
+    as UE4M3: the two agree on bytes 0..126 only (tessera#2842).  The stack
+    is admitted on CUDA metadata over CPU tensors; a byte past 126 in one
+    expert's table is refused by name."""
+    gate, up, down = (SimpleNamespace(**vars(b), device=torch.device("cuda"))
+                      for b in _intake_bundles(monkeypatch, rdna=False))
+    monkeypatch.setattr(fe, "smem_reason", lambda *args: None)
+    up.scale_lut_all = up.scale_lut_all.clone()
+    up.scale_lut_all[EXPERTS - 1, 3] = byte
+    why = fe.fused_routed_e2m1_supported(gate, up, down)
+    assert (why is not None) is refused, why
+    assert not refused or (why.startswith("up ") and "0..126" in why), why
