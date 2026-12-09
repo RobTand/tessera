@@ -3664,7 +3664,6 @@ ts_py_library(
         "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
-        "test_source_profiles.py",
         "test_sp_collective_guard.py",
         "test_sp_tile_overlap.py",
         "test_span2_start_state.py",
@@ -13030,7 +13029,6 @@ ts_py_library(
         "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
-        "test_source_profiles.py",
         "test_sp_collective_guard.py",
         "test_sp_tile_overlap.py",
         "test_span2_start_state.py",
@@ -28355,6 +28353,8 @@ ts_py_test(
     library = ":test_serving_source_identity_lib",
     data = [
         "//:files/docs/measurements/numerics",
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
     ],
     lane = "torch",
     args = [
@@ -28369,6 +28369,8 @@ ts_py_test(
     library = ":test_serving_source_identity_lib",
     data = [
         "//:files/docs/measurements/numerics",
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
     ],
     lane = "bytes",
     args = [
@@ -28387,6 +28389,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:cached_unit",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/source_identity",
@@ -28942,49 +28945,6 @@ ts_py_library(
         "//src/tessera:checkpoint_identity",
         "//src/tessera:serving_parts",
         "//src/tessera:source_digest_cache",
-    ],
-)
-
-ts_py_test(
-    name = "test_source_profiles",
-    path = "tests/test_source_profiles.py",
-    library = ":test_source_profiles_lib",
-    data = [
-        "//src/tessera:identity.py",
-        "//src/tessera:projection.py",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_source_profiles.bytes",
-    path = "tests/test_source_profiles.py",
-    library = ":test_source_profiles_lib",
-    data = [
-        "//src/tessera:identity.py",
-        "//src/tessera:projection.py",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_source_profiles_lib",
-    srcs = [
-        "test_source_profiles.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:cached_unit",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/source_identity",
     ],
 )
 
