@@ -1258,6 +1258,22 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
 
 
 
+def _embedding_gather_bytes_by_rank(shard, wire, tp):
+    """Each rank's resident bytes of an embedding_gather, priced from its written container."""
+    from safetensors import safe_open
+
+    from .embedding_layout import EmbeddingLayout
+    from .fused_frame import parse_fused
+    from .unit_codec import parse_unit_metadata
+    from .vocab_geometry import embedding_partition
+
+    with safe_open(str(shard), framework="np") as handle:
+        member, = parse_fused(handle.get_tensor(wire).tobytes())
+    meta = parse_unit_metadata(member.blob)
+    return [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, rank)[1:]).resident_bytes()
+            for rank in range(tp)]
+
+
 def _merged_batch_widths(loaded) -> dict | None:
     """The whole run's joined-encode width histogram, or None when any part lacks one."""
     if not all("encode_batch_observed" in row[3] for row in loaded):
@@ -1446,21 +1462,23 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                          if mod.get("structure") in ("embedding_gather", "tied_vocab")]
         if len(embed_modules) > 1:
             raise ValueError(f"multiple embedding modules across partitions: {[n for n, _ in embed_modules]}")
-        if embed_modules:
-            embedding_structure = embed_modules[0][1]["structure"]
-            embedding_bytes_by_rank = embed_modules[0][1]["resident_bytes_by_rank"]
-            part_embed = [sum(block["ranks"][r]["items"].get(embedding_structure + "_bytes", 0) for block in fit)
-                          for r in range(tp)]
-            if part_embed != list(embedding_bytes_by_rank):
-                raise ValueError(
-                    f"partition per_rank {embedding_structure}_bytes {part_embed} disagrees with "
-                    f"manifest resident_bytes_by_rank {list(embedding_bytes_by_rank)}")
-        else:
-            embedding_structure = "embedding_gather"
-            embedding_bytes_by_rank = ()
+        name, module = embed_modules[0] if embed_modules else (None, {})
+        embedding_structure = module.get("structure", "embedding_gather")
+        embedding_bytes_by_rank = list(module.get("resident_bytes_by_rank", ()))
+        if module.get("structure") == "embedding_gather":
+            wire = f"{name}.wire_bytes"
+            priced = _embedding_gather_bytes_by_rank(dict(map(reversed, copies))[weight_map[wire]], wire, tp)
+            if priced != embedding_bytes_by_rank:
+                raise ValueError(f"{name}: manifest resident_bytes_by_rank {embedding_bytes_by_rank} "
+                                 f"disagrees with the wire ({priced})")
+        # Only the part that wrote the embedding module claims its bytes, and exactly them.
+        for row, block in zip(loaded, fit):
             for key in ("embedding_gather_bytes", "tied_vocab_bytes"):
-                if any(block["ranks"][r]["items"].get(key, 0) for block in fit for r in range(tp)):
-                    raise ValueError(f"partition per_rank claims {key} with no embedding module in manifest")
+                claims = [rank["items"].get(key, 0) for rank in block["ranks"]]
+                owns = name in row[3]["modules"] and key == f"{embedding_structure}_bytes"
+                if claims != (embedding_bytes_by_rank if owns else [0] * tp):
+                    raise ValueError(f"partition {row[0]}: per_rank {key} {claims} disagrees with the "
+                                     f"embedding module's resident_bytes_by_rank {embedding_bytes_by_rank}")
         manifest["totals"]["per_rank"] = per_rank_fit_items(
             tp_size=tp, routed_bytes_by_rank=routed, mtp_duplicate_bytes=duplicate,
             mtp_layers=draft, dense_static_scale_bytes=dense_static_scale_bytes(modules, backend=merge_backend),

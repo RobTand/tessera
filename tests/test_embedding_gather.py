@@ -634,3 +634,36 @@ def test_qwen4_embedding_gather_with_cached_units_and_partition(tmp_path, monkey
     embed_groups = [g for g in merged_qconfig["config_groups"].values() if QWEN4_TARGET in g["targets"]]
     assert len(embed_groups) == 1 and embed_groups[0]["scheme"]["structure"] == "embedding_gather"
     assert merged_manifest["totals"]["per_rank"]["ranks"] == base_manifest["totals"]["per_rank"]["ranks"]
+
+    # 4. The merge prices the embedding from its wire, and only the part that wrote it claims its bytes.
+    owner, other = (part0, part1) if QWEN4_TARGET in json.loads(
+        (part0 / "tessera_serving_manifest.json").read_text())["modules"] else (part1, part0)
+
+    def forge(edits, match):
+        originals = {part: (part / "tessera_serving_manifest.json").read_text() for part in (owner, other)}
+        try:
+            for part, edit in edits.items():
+                document = json.loads(originals[part])
+                edit(document)
+                (part / "tessera_serving_manifest.json").write_text(json.dumps(document))
+            with pytest.raises(ValueError, match=match):
+                serving_parts.merge_serving_parts([part0, part1], tmp_path / "forged", src)
+            assert not (tmp_path / "forged").exists()
+        finally:
+            for part, text in originals.items():
+                (part / "tessera_serving_manifest.json").write_text(text)
+
+    def claims(document):
+        return document["totals"]["per_rank"]["ranks"][0]["items"]
+
+    def overstate(document):  # module and claim agree with each other, not with the wire
+        document["modules"][QWEN4_TARGET]["resident_bytes_by_rank"][0] += 1
+        claims(document)["embedding_gather_bytes"] += 1
+
+    def move_claim(delta):
+        return lambda document: claims(document).update(
+            embedding_gather_bytes=claims(document).get("embedding_gather_bytes", 0) + delta)
+
+    forge({owner: overstate}, "disagrees with the wire")
+    forge({owner: move_claim(-8), other: move_claim(8)}, "per_rank embedding_gather_bytes")
+    forge({other: lambda document: claims(document).update(tied_vocab_bytes=4)}, "per_rank tied_vocab_bytes")
