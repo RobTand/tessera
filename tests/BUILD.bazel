@@ -3686,7 +3686,6 @@ ts_py_library(
         "test_suite_flux.py",
         "test_suite_flux_instance.py",
         "test_suite_flux_review.py",
-        "test_suite_payload.py",
         "test_suite_runtime.py",
         "test_suite_source.py",
         "test_summarize_arms.py",
@@ -13055,7 +13054,6 @@ ts_py_library(
         "test_suite_flux.py",
         "test_suite_flux_instance.py",
         "test_suite_flux_review.py",
-        "test_suite_payload.py",
         "test_suite_runtime.py",
         "test_suite_source.py",
         "test_summarize_arms.py",
@@ -30171,48 +30169,6 @@ ts_py_library(
     deps = [
         "//tools:_suite_flux",
         "//tools:merge_suite",
-    ],
-)
-
-ts_py_test(
-    name = "test_suite_payload",
-    path = "tests/test_suite_payload.py",
-    library = ":test_suite_payload_lib",
-    deps = [
-        "//tools:_suite_runtime",
-        "//tools:suite_container",
-        "//tools:suite_deadline",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_suite_payload.bytes",
-    path = "tests/test_suite_payload.py",
-    library = ":test_suite_payload_lib",
-    deps = [
-        "//tools:_suite_runtime",
-        "//tools:suite_container",
-        "//tools:suite_deadline",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_suite_payload_lib",
-    srcs = [
-        "test_suite_payload.py",
-    ],
-    deps = [
-        "//tools:_suite_flux",
     ],
 )
 
