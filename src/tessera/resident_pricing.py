@@ -318,9 +318,9 @@ def rdna_routed_stack_resident_bytes(
 
 #: The column rates the fused routed and tied-vocabulary window launches read.
 FUSED_RATE_MAX = 8
-#: The CUDA routed E2M1 stack's last tile holds whole items of this many
-#: tuples, restated from ``routed_fused_e2m1.TAIL_TUPLES`` for this leaf
-#: (pinned equal by ``tests/test_e2m1_routed_tail.py``; tessera#2694).
+#: The last tile of a CUDA routed E2M1 stack or dense role holds whole items
+#: of this many tuples, restated from ``routed_fused_e2m1.TAIL_TUPLES`` for
+#: this leaf (pinned equal by ``tests/test_e2m1_routed_tail.py``; tessera#2694).
 E2M1_TAIL_TUPLES = 128
 
 

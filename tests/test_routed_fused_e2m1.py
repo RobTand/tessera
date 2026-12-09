@@ -853,7 +853,7 @@ def test_dense_forward_against_the_decode(m, kind):
 @pytest.mark.parametrize("rows", [32, 128, 384])
 def test_dense_rows_that_end_inside_a_block(rows, kind):
     """A projection whose rows end inside the last 256-row block: the launch
-    decodes the whole block from the wire's padded tile, and every row it
+    decodes the whole block from the role's words, and every row it
     writes is the projection's own -- the rest of ``out`` and of the next
     row's columns are untouched (``out`` is a column slice of a wider
     buffer, filled with a sentinel)."""
@@ -908,6 +908,34 @@ def test_a_dense_row_cut_is_the_whole_units_rows(cut):
             got = fe.dense_forward(part, x, k_split=k_split)
             torch.cuda.synchronize()
             assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (cut, kind, k_split)
+
+
+@gpu
+@pytest.mark.parametrize("q256", Q256)
+@pytest.mark.parametrize("rows, cut", [(32, None), (288, None), (512, None), (1280, None), (1280, (512, 1088))])
+def test_a_cut_dense_role_serves_bitwise_as_the_whole_role(rows, cut, q256):
+    """tessera#2696: a dense role whose last tile is cut to whole 128-tuple
+    items (a rank's rows 512..1088 entered mid-stream from a carried state)
+    holds fewer words and serves T1 and T2, unsplit and at the cap, bit for
+    bit as the whole-tile role of the same wire."""
+    blob = _encode(rows, H, q256, 9100 + rows + q256)
+    extent = {} if cut is None else {"rows": cut}
+    held = (rows if cut is None else cut[1] - cut[0]) // 2
+    x = _x(100, H, "random", rows + q256)
+    gs = _gs(x)
+    units = [_unit(blob, tail=tail, **extent) for tail in (fe.TAIL_TUPLES, rf.TILE_ROWS)]
+    for unit, tail in zip(units, (fe.TAIL_TUPLES, rf.TILE_ROWS)):
+        assert unit.rep.rows_p == -(-held // tail) * tail
+    t1 = [fe.prepare_dense_role(unit, gs) for unit in units]
+    t2 = [fe.prepare_dense_role_t2(unit) for unit in units]
+    assert t1[0].words.numel() * rf.TILE_ROWS == units[0].rep.rows_p * t1[0].tile_words
+    assert [int(role.has_init[0]) for role in t1] == [int(cut is not None)] * 2
+    for k_split in (1, fe.dense_split_max(H)):
+        pairs = [[fe.dense_forward(role, x, k_split=k_split) for role in t1],
+                 [fe.dense_forward_t2(role, x, k_split=k_split) for role in t2]]
+        torch.cuda.synchronize()
+        for name, (got, want) in zip(("T1", "T2"), pairs):
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16)), (name, rows, cut, q256, k_split)
 
 
 @gpu

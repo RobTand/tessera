@@ -771,7 +771,7 @@ def prepare_window_lut_compact(wire: CompactWire, *, rows=None, cols=None,
 
     ``tail`` is the code rows the last tile is cut to: ``TILE_ROWS`` for the
     readers of whole tiles, ``routed_fused_e2m1.TAIL_TUPLES`` for the CUDA
-    routed stack (tessera#2694).
+    routed stack and dense role (``routed_fused_e2m1.e2m1_tail``; tessera#2694).
     """
     from . import lane_planes as lp
 

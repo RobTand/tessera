@@ -2506,7 +2506,6 @@ ts_py_library(
         ":serving/short_conv_profile",
         ":serving/telemetry",
         ":window_gemm_grouped",
-        ":window_layout",
     ],
 )
 
