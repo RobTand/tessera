@@ -109,7 +109,6 @@
       "tests/test_grid_space_continuity.py": 0.817,
       "tests/test_hardware_byte_grid.py": 0.030000000000000006,
       "tests/test_identity.py": 0.0,
-      "tests/test_ig790_row_scripts.py": 40.098,
       "tests/test_inductor_determinism_knob.py": 0.007,
       "tests/test_issue1253_mla_collection.py": 5.837000000000001,
       "tests/test_issue_refs.py": 0.209,
@@ -386,7 +385,6 @@
       "tests/test_hardware_byte_grid.py": 0.04300000000000001,
       "tests/test_hessian_reference_collection.py": 0.091,
       "tests/test_hessian_resident_binding.py": 1.094,
-      "tests/test_ig790_row_scripts.py": 40.031,
       "tests/test_inductor_determinism_knob.py": 117.491,
       "tests/test_issue56_column_groups.py": 0.5140000000000001,
       "tests/test_jit_build_lock_600.py": 0.29200000000000004,
@@ -1308,8 +1306,7 @@
   "node_seconds": {
     "torch": {
       "tests/test_inductor_determinism_knob.py": {
-        "test_knob_summary_names_the_post_compile_reset": 0.006,
-        "test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did": 235.644
+        "test_knob_summary_names_the_post_compile_reset": 0.006
       },
       "tests/test_window_viterbi_cpu.py": {
         "test_cpu_inputs_keep_their_device_under_a_meta_default[auto-False-1]": 0.038,
