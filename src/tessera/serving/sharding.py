@@ -44,8 +44,8 @@ whose shard would in fact pack -- because a group whose ranks disagree about
 whether a module exists hangs on its first collective rather than failing.
 
 WHAT IS ATTESTED, AND WHAT IS ONLY ATTEMPTED.  ``runtime_contract.json``'s
-``tensor_parallel.units[].max_world_size`` is 2 for every family since v29,
-each unit naming the world-size receipt that covers it: two two-rank serves of
+``tensor_parallel.units[].max_world_size`` is per family, and above 1 only
+where the unit names the world-size receipt that covers it: two two-rank serves of
 the GLM-5.3-Flash stub, a route trace per rank, and a KL against a single-rank
 arm (tessera#514), graded ``route_only``.  That KL's A4 excess over the BF16
 control (4.26x at the median) is re-drawn quantization noise, not added error:
@@ -289,8 +289,8 @@ def require_a_cuttable_artifact(prefix: str, world: int, config: "Optional[dict]
     do not change.
 
     Whatever this gate says, a world size is ATTESTED only up to the
-    contract's ``max_world_size``: 2 for every family since v29, on the receipt
-    each unit names.  Above that it is ATTEMPTED.
+    contract's per-family ``max_world_size``, above 1 only on the receipt the
+    unit names.  Above that it is ATTEMPTED.
     """
     if int(world) <= 1:
         return
