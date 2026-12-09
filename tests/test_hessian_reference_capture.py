@@ -291,7 +291,7 @@ with ReferenceHessians(sys.argv[1], canonical_capture=tuple(sys.argv[3:])) as ow
     pytest.param({'inputs': torch.empty(0, 5)}, 'geometry', id='input-width'),
     pytest.param({'inputs': torch.empty(0, 4, dtype=torch.float64)}, 'precision', id='input-dtype'),
     pytest.param({'inputs': torch.ones(1, 4)[:0]}, 'storage', id='input-storage'),
-    pytest.param({'hessian': torch.zeros(3, 3)}, 'geometry', id='hessian-shape'),
+    pytest.param({'hessian': torch.zeros(3, 3)}, 'Hessian geometry exceeds the declared byte bound', id='hessian-shape'),
 ])
 def test_zero_count_expert_refuses_invalid_capture(zero_count, resident, edit, match):
     handoff, _, H, _, _ = zero_count(**edit)

@@ -40,12 +40,12 @@ def build_reference(tmp_path, canonical_capture=CANONICAL_CAPTURE, H=None, *, un
     H = {'a': torch.eye(4)*3, 'b': torch.eye(4)*7} if H is None else H
     if (unit_a or census_a) and 'a' not in H:
         raise ValueError(f'unit_a and census_a change unit a, which is not in {sorted(H)}')
+    shapes = {name: [h.shape[0], h.shape[0]] for name, h in H.items()}
     units = {name: dict(inputs=torch.ones(2, hessian.shape[0]), hessian=hessian,
                         name=name, source=source, count=count, max_abs=1.0)
              for name, hessian in H.items()}
     units.get('a', {}).update(unit_a or {})
     H = {name: unit['hessian'] for name, unit in units.items()}
-    shapes = {name: [h.shape[0], h.shape[0]] for name, h in H.items()}
     counts = {name: unit['count'] for name, unit in units.items()}
     rows = {name: dict(unit, **(census_a or {})) if name == 'a' else unit for name, unit in units.items()}
     root = tmp_path if flat else tmp_path/'capture'
