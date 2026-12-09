@@ -22259,10 +22259,6 @@ ts_py_library(
         "//experiments:window_viterbi_scan_unroll_sweep.py",
         "//experiments:window_viterbi_two_step.py",
     ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:moe_execution",
-    ],
 )
 
 ts_py_test(
