@@ -456,9 +456,12 @@ __global__ void __launch_bounds__(kThreads) tcq_viterbi_general_kernel(const __g
 #pragma unroll 1
         for (int oo = 0; oo < SPAN; ++oo) {
             const Step<ARITY, HAS_W> st(a, int64_t(sup) * SPAN + oo, col);
-            // A lane with no point holds (+inf, INT_MAX), which every point beats.
+            // A lane starts at (+inf, 0), as the hot kernel does: a point beats
+            // it below +inf, an all-+inf minimum is point 0 in every reduction
+            // order, and a NaN metric, which never wins, leaves a real point
+            // for the traceback (tessera#2878).
             float me = INFINITY;
-            int mp = INT_MAX;
+            int mp = 0;
             const int P = a.P;
             const int J = a.J;
             const int sub = tid >> 6;

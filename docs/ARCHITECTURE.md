@@ -8143,7 +8143,8 @@ lock (`tests/test_cuda_ext_cache_key.py`, tessera#2527).
 
 Every index-returning minimum keeps the lowest index on an exact tie, `+inf`
 included, and the kernels write the winning cost per column, so `sse` is
-torch's sum as before.
+torch's sum as before. A general-kernel lane starts at `(+inf, 0)`, as the
+hot kernel does, so a NaN metric leaves a real point for the traceback.
 Every TCQ path ORs a non-finite winning cost into the batch's `nonfinite`
 flag with no host read. `encode_units` makes that flag for every body kind
 and raises `NonFiniteWindowCost` (tessera#2878). The contract is unchanged: the anchors, body field and
