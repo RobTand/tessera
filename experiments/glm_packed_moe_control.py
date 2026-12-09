@@ -191,7 +191,7 @@ def run(args, request, outer):
     else:
         quant = quant_cls.from_config(quant_dict)
     if tp_size == 1:
-        model,mapped,config = census.build_model(request['bounded_config'],'meta',512,quant_config=quant)
+        model,mapped,config,_ = census.build_model(request['bounded_config'],'meta',512,quant_config=quant)
     else:
         from experiments.glm_packed_tp2_control import build_model
         model,mapped,config = build_model(request['bounded_config'],'meta',512,quant_config=quant,

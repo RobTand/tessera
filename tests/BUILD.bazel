@@ -3172,6 +3172,7 @@ ts_py_library(
         "test_calculator.py",
         "test_capture_role.py",
         "test_cell_evidence.py",
+        "test_census_build_model_callers.py",
         "test_census_cell_agreement.py",
         "test_census_compilation_config.py",
         "test_census_engagement.py",
@@ -4172,6 +4173,43 @@ ts_py_library(
         ":csrc/check_rdna_wmma_arith",
         ":glm_nightly_cells",
         ":withdrawn_cells",
+    ],
+)
+
+ts_py_test(
+    name = "test_census_build_model_callers",
+    path = "tests/test_census_build_model_callers.py",
+    library = ":test_census_build_model_callers_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_census_build_model_callers.bytes",
+    path = "tests/test_census_build_model_callers.py",
+    library = ":test_census_build_model_callers_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_census_build_model_callers_lib",
+    srcs = [
+        "test_census_build_model_callers.py",
+    ],
+    data = [
+        "//experiments:glm_native_construction.py",
+        "//experiments:glm_packed_moe_control.py",
+        "//experiments:glm_repeated_expert_control.py",
+    ],
+    deps = [
+        "//tools:tessera_construction_census",
     ],
 )
 
@@ -12457,6 +12495,7 @@ ts_py_library(
         "test_calculator.py",
         "test_capture_role.py",
         "test_cell_evidence.py",
+        "test_census_build_model_callers.py",
         "test_census_cell_agreement.py",
         "test_census_compilation_config.py",
         "test_census_engagement.py",

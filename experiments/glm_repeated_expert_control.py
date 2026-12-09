@@ -98,7 +98,7 @@ def consume(args, request, control):
     quant = TesseraConfig.from_config(quant_dict)
     # First use the actual complete model factory for mapper/config setup. Then
     # instantiate its actual MoE class alone on CUDA, avoiding unrelated weights.
-    model, mapped_quant, config = census.build_model(request['bounded_config'], 'meta', 512, quant_config=quant)
+    model, mapped_quant, config, _ = census.build_model(request['bounded_config'], 'meta', 512, quant_config=quant)
     assert target in mapped_quant.target_scheme
     moe_type = type(model.get_submodule(baseline['owners'][0]['name'].rsplit('.experts.', 1)[0]))
     assert moe_type.__name__ == 'Glm5NextMoE'
