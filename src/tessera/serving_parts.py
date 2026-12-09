@@ -516,6 +516,22 @@ def mtp_draft_layers(config) -> int:
     return next((int(text[field]) for field in MTP_DRAFT_LAYER_FIELDS if text.get(field) is not None), 0)
 
 
+def merged_mtp_draft_layers(config, recorded) -> int:
+    """The draft depth a merge publishes: the one value every part recorded.
+
+    An exporter before tessera#2747 read only ``num_nextn_predict_layers``, so its
+    Qwen4 part records 0 draft layers (and priced no duplicate). That writer's
+    value is accepted beside today's; parts that disagree, or a value neither
+    writer derives from this config, are refused.
+    """
+    legacy = int(config.get("text_config", config).get("num_nextn_predict_layers") or 0)
+    values = set(recorded)
+    if len(values) != 1 or not values <= {mtp_draft_layers(config), legacy}:
+        raise ValueError(f"partition per_rank pricing records MTP draft depths {sorted(values)}; "
+                         f"this source declares {mtp_draft_layers(config)}")
+    return values.pop()
+
+
 #: Architectures whose stock MTP draft load binds the target's own ``embed_tokens`` and
 #: ``lm_head`` modules, so the served draft holds no vocabulary duplicate (tessera#2747).
 #: vLLM dae9b505a ``load_eagle_model`` shares both at PP=1 (``maybe_share_target_embed``,
@@ -1407,11 +1423,11 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     fit = [row[3]["totals"].get("per_rank") for row in loaded]
     if any(block is not None for block in fit):
         tp = identity["options"]["fit_tp_size"]
-        draft = mtp_draft_layers(source_config)
+        draft = merged_mtp_draft_layers(source_config, [b["mtp_draft_layers"] for b in fit if b is not None])
         routed = [0] * tp
         duplicate = 0
         for block in fit:
-            if (block is None or block["tp_size"] != tp or block["mtp_draft_layers"] != draft
+            if (block is None or block["tp_size"] != tp
                     or [row["rank"] for row in block["ranks"]] != list(range(tp))):
                 raise ValueError("partition per_rank pricing differs from the export geometry")
             for rank, row in enumerate(block["ranks"]):

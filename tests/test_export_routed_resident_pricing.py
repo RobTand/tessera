@@ -1123,3 +1123,18 @@ def test_the_mtp_draft_depth_is_read_under_either_architectures_name(text, layer
 def test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one(config, priced):
     """tessera#2747: the Qwen4 stock draft binds the target's embed_tokens and lm_head."""
     assert serving_parts.mtp_draft_duplicates_vocabulary(config) is priced
+
+
+def test_a_merge_accepts_a_pre_2747_qwen4_part_and_refuses_disagreeing_parts():
+    """Astra R1 P1-1 on #2770: an older exporter's Qwen4 part records 0 draft layers."""
+    qwen4 = {"architectures": ["Qwen4MoeForConditionalGeneration"],
+             "text_config": {"mtp_num_hidden_layers": 1}}
+    assert serving_parts.merged_mtp_draft_layers(qwen4, [0, 0]) == 0      # the old writer
+    assert serving_parts.merged_mtp_draft_layers(qwen4, [1, 1]) == 1      # today's writer
+    for recorded in ([0, 1], [2, 2]):
+        with pytest.raises(ValueError, match="MTP draft depths"):
+            serving_parts.merged_mtp_draft_layers(qwen4, recorded)
+    glm = {"text_config": {"num_nextn_predict_layers": 1}}
+    assert serving_parts.merged_mtp_draft_layers(glm, [1]) == 1
+    with pytest.raises(ValueError, match="MTP draft depths"):
+        serving_parts.merged_mtp_draft_layers(glm, [0])
