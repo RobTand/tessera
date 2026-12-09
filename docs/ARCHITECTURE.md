@@ -13364,6 +13364,8 @@ or launched programs. Both graph engines measure `data_only_reach` as a sparse
 subset of each test's full reach. The gate excludes those files at the entry
 caller check. Test selection, fanout, reach budgets and peer coverage use full reach.
 The gate exempts that fanout and reach growth and reports the promoted sources.
+Existing-source fanout counts the test-to-source pairs of the tests in both base and head.
+A new test is judged only by its reach budget, so a merge-queue batch gets the verdicts of its parts (#2745).
 
 The initial PR runner and each selected shard use one Bazel command
 for their assigned tests and build targets. Bazel builds explicitly named manual

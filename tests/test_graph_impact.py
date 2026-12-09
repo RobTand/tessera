@@ -275,10 +275,12 @@ def test_fanout_is_judged_as_a_count_of_test_to_source_pairs(tessera):
     assert fanout({'tests/test_a.py': {'tools/old.py'}, 'tests/test_b.py': {'tools/hub.py'}}) == []
     assert 'tools/hub.py +1' in ' '.join(fanout({'tests/test_a.py': {'tools/old.py'}, 'tests/test_b.py': {'tools/hub.py'},
                                                  'tests/test_gone.py': {'tools/hub.py'}}))
-    # A new test counts in the total: a -> old moves to the hub while new test c takes old.
+    # A new test is judged by its reach budget alone: a -> old moving to the hub
+    # is the same verdict with or without new test c taking old, so a merge-queue
+    # batch of that move and an unrelated new test is judged as its parts are (#2745).
     base = graph({'tests/test_a.py': {'tools/old.py'}, 'tests/test_b.py': {'tools/hub.py'}})
-    assert 'tools/hub.py +1' in ' '.join(fanout({'tests/test_a.py': {'tools/hub.py'}, 'tests/test_b.py': {'tools/hub.py'},
-                                                 'tests/test_c.py': {'tools/old.py'}}))
+    moved = {'tests/test_a.py': {'tools/hub.py'}, 'tests/test_b.py': {'tools/hub.py'}}
+    assert fanout(moved) == fanout({**moved, 'tests/test_c.py': {'tools/old.py', 'tools/hub.py'}}) == []
 
 _PROMOTION = ('serving/route', 'src/staged')
 

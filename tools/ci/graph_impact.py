@@ -523,14 +523,15 @@ def _errors(base, head, baseline, change, changed_tests, allowlist, record_gains
         return errors
     old_tests = set(base['reach']) & head['reach'].keys()
     # Fanout is judged as a count: the test -> existing source pairs of every
-    # base test against those of every head test, so an edge that moves to
-    # another source while others go is not growth. Growth is attributed to
-    # the tests that remain; a new test alone is judged by its reach budget.
+    # base test against those of the tests that remain, so an edge that moves to
+    # another source while others go is not growth. A new test is judged only by
+    # its reach budget, so adding one cannot change another change's verdict and
+    # a merge-queue batch is judged as its parts are (tessera#2745).
     fanout_growth, affected_tests, net = {}, set(), 0
     for source in (base['loc'].keys() & head['loc'].keys()) - change.promoted.keys():
         previous = {t for t in base['reach'] if source in base['reach'][t]}
         current = {t for t in old_tests if source in head['reach'][t]}
-        net += sum(source in reach for reach in head['reach'].values()) - len(previous)
+        net += len(current) - len(previous)
         if len(current) > len(previous):
             fanout_growth[source] = len(current) - len(previous)
             affected_tests |= current - previous
