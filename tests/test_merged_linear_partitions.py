@@ -183,8 +183,17 @@ def test_the_validator_accepts_an_attested_table_and_refuses_one_a_gate_could_mi
 torch = pytest.importorskip("torch")
 from safetensors import safe_open  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
+from export_moe_write_support import _cpu_trellis_memo  # noqa: E402
 
 exporter = importlib.import_module("tessera.export_serving")
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoized_cpu_trellis():
+    """Reuse the CPU solver's own states and ``nonfinite`` for identical trellis inputs."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(*_cpu_trellis_memo())
+        yield
+
 
 LAYER = "model.layers.0."
 IN_PROJ_TENSOR = LAYER + "conv.in_proj.weight"
