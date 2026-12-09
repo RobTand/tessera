@@ -69,9 +69,12 @@ def dispatch_class_projection(mode, x, a_scale, routing, *, parameters, starts,
     grouping spans is a separate dispatcher decision, not a kernel fallback.
     No side stream, event or host lock: on GB10, work queued on blocked side
     streams slowed the dense kernels on the caller stream up to 2.9x (tessera#2693).
+    Every span's counter is set before the first launch, so the span launches
+    follow one another on the stream with nothing between them (tessera#2734).
     """
     kernel = resources.kernel
     projection = 1 if mode == 2 else 0
+    spans = []
     for c in issue_order:
         # A binding may request a different prefix width for a later span.
         bm, work_units = kernel.work_shape(mode, routing.tokens, c, parameters)
@@ -79,6 +82,8 @@ def dispatch_class_projection(mode, x, a_scale, routing, *, parameters, starts,
         counter = None if counters is None else counters[c, projection:projection + 1]
         if counter is not None:
             initialize_class_counter(counter, prefix, starts[c], work_units)
+        spans.append((c, bm, work_units, prefix, counter))
+    for c, bm, work_units, prefix, counter in spans:
         kernel.launch(mode, x, a_scale, index=c, start=starts[c], end=ends[c],
             prefix=prefix, counter=counter, routing=routing, parameters=parameters,
             bm=bm, work_units=work_units, empty_scale=resources.empty,

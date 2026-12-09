@@ -132,10 +132,19 @@ int cudaFuncSetAttribute(void(*)(), int, int bytes) { opted.push_back(bytes); re
 #define C10_CUDA_KERNEL_LAUNCH_CHECK()
 int launch_smem_bytes(int, int, int, bool, bool shared = false) { return 90000 - (shared ? 32768 : 0); }
 int smem_bytes(int, int, bool shared = false) { return 60000 - (shared ? 16384 : 0); }
+// The programmatic dependent launch path (tessera#2734) launches at the same size.
+constexpr int THREADS = 384;
+struct dim3 { dim3(int = 1) {} };
+enum { cudaLaunchAttributeProgrammaticStreamSerialization = 1 };
+struct cudaLaunchAttribute { int id; struct { int programmaticStreamSerializationAllowed; } val; };
+struct cudaLaunchConfig_t { dim3 gridDim, blockDim; int dynamicSmemBytes; cudaStream_t stream;
+                            cudaLaunchAttribute* attrs; int numAttrs; };
+template <class... A> int cudaLaunchKernelEx(const cudaLaunchConfig_t* c, void(*)(), A&&...) {
+    launched.push_back(c->dynamicSmemBytes); return 0; }
 """ + source[ceil_start:source.index("\n}", ceil_start) + 2] + "\n" + launchers + r"""
 int main() {
     for (int shared : {1, 0}) launch_variant<false,0,false,false,4,false,64,false>({8, 0, 0, shared}, 1, 0);
-    for (int shared : {1, 0}) launch_pair<0,false,false,4,false>({8, 0, 0, shared}, 1, 0);
+    for (int shared : {1, 0}) launch_pair<0,false,false,4,false>({8, 0, 0, shared}, 1, 0, false, bool(shared));
     for (int v : opted) std::printf("o%d ", v);
     for (int v : launched) std::printf("l%d ", v);
 }
@@ -255,6 +264,55 @@ def test_a_library_built_before_the_shared_table_layout_is_refused_at_load(monke
         fe._check_library(SimpleNamespace(SHARED_TABLE_LAYOUT=0), 0)
     with pytest.raises(GrammarError, match="was built with BM=None"):
         fe._check_library(SimpleNamespace(SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT), 0)
+
+
+def test_a_library_built_before_the_routed_pdl_flag_is_refused_at_load():
+    """A retained library built before tessera#2734 takes no programmatic-dependent-launch
+    flag, so its first routed forward would fail on the extra argument; it is refused by
+    name when it loads."""
+    from types import SimpleNamespace
+
+    from tessera.errors import GrammarError
+
+    current = dict(fe.library_abi(0), SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT)
+    fe._check_library(SimpleNamespace(**current), 0)          # the current library loads
+    before = {k: v for k, v in current.items() if k != "ROUTED_PDL"}
+    with pytest.raises(GrammarError, match="ROUTED_PDL=None.*Rebuild"):
+        fe._check_library(SimpleNamespace(**before), 0)
+
+
+def test_two_term_scales_are_resolved_once_when_the_owner_is_built(monkeypatch):
+    """A lazily negated weight global is materialized once, when the owner is built, so no
+    resolve kernel precedes a launch of the class chain (tessera#2734): every launch reads
+    the owner's own resolved scale."""
+    import dataclasses
+
+    seen = []
+
+    class Recorder:
+        def routed_fused_forward_fp4_t2(self, *args):
+            seen.append(args)
+
+    monkeypatch.setattr(fe, "fused_routed_e2m1_supported", lambda *_args: None)
+    monkeypatch.setattr(fe, "_ext", lambda: Recorder())
+    monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    bundles = _e2m1_bundles()
+    lazy = [dataclasses.replace(b, global_all=(-b.global_all)._neg_view()) for b in (bundles.gate, bundles.up, bundles.down)]
+    assert all(b.global_all.is_neg() for b in lazy)
+    owner = fe.FusedRoutedE2M1MoE.from_bundles(*lazy, two_term_act=True)
+    assert not any(b.global_all.is_neg() for b in (owner.gate, owner.up, owner.down))
+    assert torch.equal(owner.gate.global_all, bundles.gate.global_all)
+    ids = torch.tensor([[0, 1]], dtype=torch.int32)
+    routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), 2, torch.device("cpu"), (fe.BM_T2,))
+    out = torch.empty(0)
+    for mode in (0, 2):
+        owner._launch(mode, out, out, routing, a_row_mode=0, mul_weight=False, limit=float("inf"), out=out,
+                      globals_=out, counters=None)
+    (c,) = owner.classes
+    assert [(call[15] is p.scale, call[16] is p.scale) for call, p in zip(seen, (c.gate, c.down))] == [
+        (True, False), (True, True)]
+    assert seen[0][16] is c.up.scale
 
 
 def _e2m1_bundles(experts=2, rows=512, cols=512, rates=(4,) * 512):
