@@ -98,6 +98,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "activation_operators",
+    srcs = [
+        "activation_operators.py",
+    ],
+)
+
+ts_py_library(
     name = "activation_source",
     srcs = [
         "activation_source.py",
@@ -649,9 +656,11 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":errors",
         ":fragment_rates",
         ":resident_pricing",
+        ":structure",
     ],
 )
 
@@ -1033,6 +1042,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":structure",
     ],
 )
@@ -2356,6 +2366,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":alphabet",
         ":compact_prep",
         ":decode",
@@ -2364,7 +2375,6 @@ ts_py_library(
         ":fragment_geometry",
         ":grammar",
         ":kernel_window_gemv",
-        ":metadata",
         ":moe_execution",
         ":moe_layout",
         ":native_window_moe",
@@ -2719,6 +2729,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":errors",
         ":expert_classes",
         ":fused",

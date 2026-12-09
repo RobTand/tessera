@@ -8689,8 +8689,11 @@ Legacy FP8 computes its row scale over the K columns on each TP rank.
 Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
 Each active row receives both terms. A K-sharded implementation needs the full-row peak
 for each term, including values on remote ranks. No such collective exists, so
-`scheme.require_full_activation_k` refuses a T2 operator on K-sharded input. A routed
-`down` is K-sharded at every TP above one. The export's `--fit-tp-size` asks the same
+`activation_operators.require_full_activation_k` refuses a T2 operator on K-sharded input. A routed
+`down` is K-sharded at every TP above one. The routed FP8 T2 loader asks this rule
+once, for CUDA and RDNA, before it checks the stack geometry, and
+`fragment_geometry.require_routed_stack` asks it for a `tp_size` above one. No second
+TP1 refusal exists (tessera#2803). The export's `--fit-tp-size` asks the same
 rule of each routed stack in `check_native_class_geometry` and refuses with the loader's
 message, so no export prices a per-rank fit that the loader refuses (tessera#2406).
 NVFP4 returns packed low-nibble-first

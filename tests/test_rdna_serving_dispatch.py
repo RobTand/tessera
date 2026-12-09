@@ -631,23 +631,52 @@ def test_a4_fragment_index_validation_caches_across_reconstructed_views_and_refu
         a4._wire(rebuilt2)
 
 
-def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_tp2_and_fractional():
+def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_fractional():
     from tessera.errors import GrammarError
     from tessera.serving import moe_route
 
     classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
-    moe_route._require_rdna_routed_t2_stack(64, 64, classes, 1)
+    moe_route._require_rdna_routed_t2_stack(64, 64, classes)
 
-    with pytest.raises(GrammarError, match="TP1"):
-        moe_route._require_rdna_routed_t2_stack(64, 64, classes, 2)
     with pytest.raises(GrammarError, match="multiples? of 16"):
-        moe_route._require_rdna_routed_t2_stack(72, 64, classes, 1)
+        moe_route._require_rdna_routed_t2_stack(72, 64, classes)
     bad_frac = [{"start": 0, "end": 2, "q256": {"w13": [896, 896], "w2": [1024]}}]
     with pytest.raises(GrammarError, match="16-column group"):
-        moe_route._require_rdna_routed_t2_stack(64, 64, bad_frac, 1)
+        moe_route._require_rdna_routed_t2_stack(64, 64, bad_frac)
     bad_hi = [{"start": 0, "end": 2, "q256": {"w13": [2304, 2304], "w2": [1024]}}]
     with pytest.raises(GrammarError, match="1\\.\\.8"):
-        moe_route._require_rdna_routed_t2_stack(64, 64, bad_hi, 1)
+        moe_route._require_rdna_routed_t2_stack(64, 64, bad_hi)
+
+
+@pytest.mark.parametrize("hip", [None, "7.1.0"], ids=["cuda", "hip"])
+def test_routed_fp8_t2_loader_refuses_tp2_with_the_full_k_rule(monkeypatch, hip):
+    """#2803: both routed FP8 T2 loaders refuse a K-sharded ``down`` with the
+    shared rule's ValueError, scoped to the layer prefix, as the NVFP4 routed
+    route and the export's ``--fit-tp-size`` do."""
+    from tessera.metadata import FP8_T2
+    from tessera.serving import moe_route
+    from tessera.serving.glm53_shared_fold import FLAG
+    from tessera.serving.scheme import MODE_RESIDENT, require_full_activation_k
+
+    monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(moe_route, "_require_regdirect_device", lambda device, prefix: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    monkeypatch.delenv(moe_route.ENV_PIECE_MAJOR, raising=False)
+    classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
+    declared = {"hidden_size": 256, "intermediate_size": 256, "expert_classes": classes}
+
+    def check(tp_size):
+        parallel = SimpleNamespace(tp_size=tp_size, use_ep=False, enable_eplb=False)
+        moe = SimpleNamespace(device=None, moe_parallel_config=parallel)
+        moe_route._require_regdirect_stack(declared, "m.experts", MODE_RESIDENT, moe, None)
+
+    check(1)
+    with pytest.raises(ValueError) as want:
+        require_full_activation_k("m.experts", FP8_T2, True)
+    with pytest.raises(ValueError) as got:
+        check(2)
+    assert type(got.value) is ValueError
+    assert str(got.value) == str(want.value)
 
 
 def test_rdna_quant_loader_uses_disjoint_declared_prefixes_and_refuses_unknown(monkeypatch, tmp_path):
