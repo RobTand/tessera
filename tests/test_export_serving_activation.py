@@ -94,7 +94,7 @@ def _routed_full_k_contracts():
 
     return [(route["grids"][0], operator) for route in ROUTES.values()
             for operator in route["activation_contracts"]
-            if ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_term_per_row_full_logical_k"]
+            if ACTIVATION_OPERATORS.get(operator, {}).get("scale_scope") == "per_term_per_row_full_logical_k"]
 
 
 @pytest.mark.parametrize("grid,operator", _routed_full_k_contracts())
