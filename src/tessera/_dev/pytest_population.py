@@ -60,21 +60,10 @@ def has_test_failures(population):
     return any(type(counts.get(key)) is int and counts[key] > 0 for key in FAILURE_COUNTS)
 
 
-def require_population(population):
-    if not is_controller(population):
-        raise ValueError("expected a pytest controller population")
-    require_counts(population)
-    return population
-
-
-def is_controller(population):
-    return (isinstance(population, dict) and population.get("role") == "population"
-            and population.get("schema") in SURFACE_SCHEMAS)
-
-
 def decode_controller(raw):
     population = json.loads(raw)
-    if not is_controller(population):
+    if not (isinstance(population, dict) and population.get("role") == "population"
+            and population.get("schema") in SURFACE_SCHEMAS):
         raise ValueError("expected a pytest controller population")
     return population
 
