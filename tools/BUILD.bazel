@@ -254,8 +254,11 @@ ts_py_library(
     srcs = [
         "ci/gate_policy.py",
     ],
+    data = [
+        "ci/gate_budget.json",
+    ],
     deps = [
-        ":ci/gate_run",
+        ":ci/gate_budget",
         ":ci/gate_select",
     ],
 )
@@ -272,22 +275,6 @@ ts_py_library(
     ],
     deps = [
         ":ci/gate_evidence",
-    ],
-)
-
-ts_py_library(
-    name = "ci/gate_run",
-    srcs = [
-        "ci/gate_run.py",
-    ],
-    data = [
-        "ci/gate_budget.json",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:_dev/__init__",
-        "//src/tessera:_dev/pytest_population",
-        ":ci/gate_budget",
     ],
 )
 

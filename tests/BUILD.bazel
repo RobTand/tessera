@@ -2282,9 +2282,6 @@ ts_py_test(
         "//tools/bazel:requirements.py",
     ],
     deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-        "//tools:ci/gate_collect",
         "//tools:ci/gate_select",
     ],
     lane = "torch",
@@ -2304,9 +2301,6 @@ ts_py_test(
         "//tools/bazel:requirements.py",
     ],
     deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-        "//tools:ci/gate_collect",
         "//tools:ci/gate_select",
     ],
     lane = "bytes",
@@ -2337,7 +2331,6 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//tools:ci/bazel_parity",
-        "//tools:ci/gate_run",
         ":accounting_source_support",
         ":conftest",
     ],
@@ -2412,9 +2405,6 @@ ts_py_test(
         "//tools/bazel:requirements.py",
     ],
     deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-        "//tools:ci/gate_collect",
         "//tools:ci/graph_impact",
         "//tools:ci/graph_impact_tessera",
     ],
@@ -2435,9 +2425,6 @@ ts_py_test(
         "//tools/bazel:requirements.py",
     ],
     deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-        "//tools:ci/gate_collect",
         "//tools:ci/graph_impact",
         "//tools:ci/graph_impact_tessera",
     ],
@@ -2484,7 +2471,7 @@ ts_py_library(
         "//tools:ci/bazel_parity",
         "//tools:ci/check_no_secret_leak",
         "//tools:ci/full_shard_plan",
-        "//tools:ci/gate_run",
+        "//tools:ci/gate_budget",
         "//tools:ci/gate_select",
         "//tools:ci/remote_gate",
         ":conftest",
@@ -8947,10 +8934,6 @@ ts_py_test(
     name = "test_gate_contract",
     path = "tests/test_gate_contract.py",
     library = ":test_gate_contract_lib",
-    deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -8962,10 +8945,6 @@ ts_py_test(
     name = "test_gate_contract.bytes",
     path = "tests/test_gate_contract.py",
     library = ":test_gate_contract_lib",
-    deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -8988,7 +8967,7 @@ ts_py_library(
         "//tools:ci/gate_actions",
         "//tools:ci/gate_collect",
         "//tools:ci/gate_evidence",
-        "//tools:ci/gate_run",
+        "//tools:ci/gate_policy",
         ":conftest",
         ":test_matched_reach_lib",
     ],
@@ -9030,11 +9009,6 @@ ts_py_test(
     name = "test_gate_fail_closed",
     path = "tests/test_gate_fail_closed.py",
     library = ":test_gate_fail_closed_lib",
-    deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-        "//tools:ci/gate_collect",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9046,11 +9020,6 @@ ts_py_test(
     name = "test_gate_fail_closed.bytes",
     path = "tests/test_gate_fail_closed.py",
     library = ":test_gate_fail_closed_lib",
-    deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-        "//tools:ci/gate_collect",
-    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9069,7 +9038,7 @@ ts_py_library(
     ],
     deps = [
         "//tools:ci/gate_actions",
-        "//tools:ci/gate_run",
+        "//tools:ci/gate_policy",
         "//tools:ci/gate_select",
     ],
 )
@@ -9114,10 +9083,6 @@ ts_py_test(
     name = "test_gate_quarantine",
     path = "tests/test_gate_quarantine.py",
     library = ":test_gate_quarantine_lib",
-    deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -9129,10 +9094,6 @@ ts_py_test(
     name = "test_gate_quarantine.bytes",
     path = "tests/test_gate_quarantine.py",
     library = ":test_gate_quarantine_lib",
-    deps = [
-        "//tools:check_wheel",
-        "//tools:ci/gate_boundary",
-    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",

@@ -17,7 +17,7 @@ def policy_at(root, monkeypatch):
     policy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(policy)
     monkeypatch.setattr(policy, 'ROOT', root)
-    monkeypatch.setattr(policy.gate_run, '_budget_policy', lambda *args: None)
+    monkeypatch.setattr(policy, 'budget_policy', lambda *args: None)
     return policy
 
 
