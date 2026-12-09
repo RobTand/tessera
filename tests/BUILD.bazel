@@ -2856,10 +2856,10 @@ ts_py_test(
     library = ":test_bench_routed_load_nvfp4_lib",
     lane = "torch",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_bench_routed_load_nvfp4.py::test_a_layer_streams_with_a_bounded_read_ahead\":318,\"tests/test_bench_routed_load_nvfp4.py::test_the_helpers_read_a_parts_directory\":434}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
     shard_count = 1,
-    timeout = "eternal",
+    timeout = "long",
 )
 
 ts_py_test(
@@ -2868,9 +2868,9 @@ ts_py_test(
     library = ":test_bench_routed_load_nvfp4_lib",
     lane = "bytes",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_bench_routed_load_nvfp4.py::test_a_layer_streams_with_a_bounded_read_ahead\":318,\"tests/test_bench_routed_load_nvfp4.py::test_the_helpers_read_a_parts_directory\":434}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
-    timeout = "eternal",
+    timeout = "moderate",
 )
 
 ts_py_library(

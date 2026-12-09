@@ -227,8 +227,6 @@
     "tests/test_audit_byte_baseline.py::test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[False]": 520,
     "tests/test_audit_byte_baseline.py::test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes[True]": 522,
     "tests/test_audit_byte_baseline.py::test_projection_matrix_reaches_padding_and_all_direct_buffer_dtypes": 290,
-    "tests/test_bench_routed_load_nvfp4.py::test_a_layer_streams_with_a_bounded_read_ahead": 318,
-    "tests/test_bench_routed_load_nvfp4.py::test_the_helpers_read_a_parts_directory": 434,
     "tests/test_export_plan_cache.py::test_a_second_pass_over_many_shapes_recomputes_nothing": 278,
     "tests/test_export_routed_resident_pricing.py::test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum[runtime]": 161,
     "tests/test_export_routed_resident_pricing.py::test_routed_stack_bytes_are_the_native_owner_allocation[reference]": 231,
