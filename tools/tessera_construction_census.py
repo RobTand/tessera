@@ -46,6 +46,16 @@ usage (inside the pinned serving image)::
 
 The directory needs only ``config.json`` (plus whatever the tokenizer loader
 wants); no weights are read.  Run it once per (architecture, image).
+
+``--draft-mtp`` censuses the MTP DRAFT the same checkpoint serves under
+``{"method": "mtp", "num_speculative_tokens": 1}`` (tessera#2747): it builds the
+draft model class the speculative config resolves (``Qwen4ExpMTP`` for Qwen4)
+as stock ``load_eagle_model`` does, with the target's config and the draft's
+model config, and stamps the DRAFT architecture, so the receipt becomes that
+architecture's ``construction`` entry. The draft asks its own module's
+``get_draft_quant_config`` for a quant config, which reads the checkpoint, so
+the probe is handed to that binding for the build; a draft module without one
+is refused, because the probe would never be asked.
 """
 from __future__ import annotations
 
@@ -218,8 +228,13 @@ def _probe_config_class():
 
 
 def build_model(model_path: str, device: str, max_model_len: int, *, quant_config=None,
-                trust_remote_code=True, language_model_only=False, **engine_options):
-    """Construct through the stock loader, with a probe or explicit quant config."""
+                trust_remote_code=True, language_model_only=False, draft_mtp=False,
+                **engine_options):
+    """Construct through the stock loader, with a probe or explicit quant config.
+
+    Returns ``(model, probe, vllm_config, model_config)``; ``model_config`` is
+    the draft's under ``draft_mtp``, else the target's.
+    """
     import torch
     from vllm.config import set_current_vllm_config
     from vllm.distributed import (init_distributed_environment,
@@ -232,6 +247,8 @@ def build_model(model_path: str, device: str, max_model_len: int, *, quant_confi
         model=model_path, load_format="dummy", enforce_eager=True,
         max_model_len=max_model_len, trust_remote_code=trust_remote_code,
         **({"language_model_only": True} if language_model_only else {}),
+        **({"speculative_config": {"method": "mtp", "num_speculative_tokens": 1}}
+           if draft_mtp else {}),
         **engine_options, enable_prefix_caching=False,
         # A census is about module NAMES, and TP would cut them per rank.
         tensor_parallel_size=1,
@@ -246,10 +263,39 @@ def build_model(model_path: str, device: str, max_model_len: int, *, quant_confi
             world_size=1, rank=0, local_rank=0,
             distributed_init_method=f"tcp://127.0.0.1:{_free_port()}", backend="gloo")
         initialize_model_parallel(1, 1)
+        model_config = vllm_config.model_config
+        if draft_mtp:
+            return _build_mtp_draft(vllm_config, probe, device, set_default_torch_dtype)
         with set_default_torch_dtype(vllm_config.model_config.dtype):
             with torch.device(device):
                 model = initialize_model(vllm_config=vllm_config)
-    return model, probe, vllm_config
+    return model, probe, vllm_config, model_config
+
+
+def _build_mtp_draft(vllm_config, probe, device, set_default_torch_dtype):
+    """Build the MTP draft as stock ``load_eagle_model`` does, with the probe as its quant config."""
+    import sys
+
+    import torch
+    from vllm.model_executor.model_loader.utils import get_model_architecture, initialize_model
+
+    speculative = vllm_config.speculative_config
+    if hasattr(speculative, "apply_draft_overrides"):
+        vllm_config = speculative.apply_draft_overrides(vllm_config)
+    draft_config = speculative.draft_model_config
+    draft_class, _ = get_model_architecture(draft_config)
+    module = sys.modules[draft_class.__module__]
+    if not hasattr(module, "get_draft_quant_config"):
+        raise ValueError(f"{draft_class.__module__} builds its draft without get_draft_quant_config; "
+                         "the probe would never be asked, so this census refuses")
+    original = module.get_draft_quant_config
+    module.get_draft_quant_config = lambda _config: probe
+    try:
+        with set_default_torch_dtype(draft_config.dtype), torch.device(device):
+            model = initialize_model(vllm_config=vllm_config, model_config=draft_config)
+    finally:
+        module.get_draft_quant_config = original
+    return model, probe, vllm_config, draft_config
 
 
 def _output_sizes(module) -> list[int]:
@@ -432,8 +478,8 @@ def runtime_stamp(runtime_image: str, *, vllm_commit=None, kernel_build=None, te
     return stamp
 
 
-def model_stamp(vllm_config, model_path: str) -> dict:
-    hf = vllm_config.model_config.hf_config
+def model_stamp(model_config, model_path: str) -> dict:
+    hf = model_config.hf_config
     text = getattr(hf, "text_config", hf)
     def get(name):
         value = getattr(text, name, None)
@@ -711,6 +757,9 @@ def main() -> int:
                     help="construct actual small vLLM Linears on the CPU in dry-run mode")
     ap.add_argument("--trust-remote-code", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--language-model-only", action="store_true")
+    ap.add_argument("--draft-mtp", action="store_true",
+                    help="census the one-step MTP draft this checkpoint serves, stamped with the "
+                         "draft architecture (stock view only)")
     for key in ENGINE_OPTIONS:
         ap.add_argument("--" + key.replace("_", "-"), type=json.loads if key == "engram_config" else str)
     for key, env in PROVENANCE_ENV.items():
@@ -729,6 +778,9 @@ def main() -> int:
         ap.error("--selection-json requires model construction")
     if args.linear_checks and not args.dry_run:
         ap.error("--linear-checks requires --dry-run")
+    if args.draft_mtp and (args.dry_run or args.selection_json or args.with_selection
+                           or args.selection_from):
+        ap.error("--draft-mtp records the stock view of a constructed draft only")
     if (args.with_selection or args.selection_from) and not args.module_table:
         ap.error("selected construction requires --module-table")
     if args.dry_run:
@@ -769,9 +821,10 @@ def main() -> int:
         quant = _observed_config_class().from_config(declaration)
         selection = {"quantization_config": declaration}
     try:
-        model, probe, vllm_config = build_model(
+        model, probe, vllm_config, model_config = build_model(
             args.model, args.device, args.max_model_len, quant_config=quant,
-            trust_remote_code=args.trust_remote_code, language_model_only=args.language_model_only, **engine_options)
+            trust_remote_code=args.trust_remote_code, language_model_only=args.language_model_only,
+            draft_mtp=args.draft_mtp, **engine_options)
         body = census(model, probe)
         if selection is not None:
             if args.selection_json:
@@ -794,8 +847,9 @@ def main() -> int:
         "taken": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "seconds": round(time.time() - started, 1),
         "runtime": stamp,
-        "model": {**model_stamp(vllm_config, args.model), "trust_remote_code": args.trust_remote_code,
-                  "language_model_only": args.language_model_only, "engine_options": engine_options},
+        "model": {**model_stamp(model_config, args.model), "trust_remote_code": args.trust_remote_code,
+                  "language_model_only": args.language_model_only, "engine_options": engine_options,
+                  **({"draft": "mtp"} if args.draft_mtp else {})},
         "model_class": f"{model_class.__module__}.{model_class.__name__}",
         "construction_device": args.device,
         # The two tables vLLM hands a quant config so it can match a fused

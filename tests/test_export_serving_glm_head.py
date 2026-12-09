@@ -539,7 +539,8 @@ def test_selected_head_wire_matches_the_plan_and_reader(
     assert totals["passthrough_bytes"] == sum(w.nbytes for w in tensors.values())
     rank, = totals["per_rank"]["ranks"]
     assert rank["items"]["dense_static_input_scale_bytes"] == sum(files[index[key]][key].nbytes for key in sidecars)
-    assert rank["items"]["mtp_draft_embed_head_duplicate_bytes"] == head.nbytes + tensors[EMBED].nbytes
+    assert rank["items"]["mtp_draft_embed_head_duplicate_bytes"] == (
+        head.nbytes + tensors[EMBED].nbytes if export.mtp_draft_duplicates_vocabulary(source) else 0)
     if grid == "BF16":
         assert "quantization_config" not in json.loads((twin / "config.json").read_text())
         weight = load_file(str(twin / "head.safetensors"))[name]

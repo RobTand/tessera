@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 85,
+ "contract_version": 86,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -7539,6 +7539,199 @@
      }
     ],
     "receipt": "docs/measurements/construction/qwen3-0.6b.json"
+   },
+   {
+    "architecture": "Qwen4ExpMTP",
+    "runtime": {
+     "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+     "image_id": "973d8c3000346d1d1dcf7bb89199d17140180a45c761ee9ec8af0f9af71613e1",
+     "vllm": "0.1.dev1+gdae9b505a",
+     "vllm_commit": "dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14",
+     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+     "tessera_commit": "805e147c19442d6e681acebc9b1d9deb965d3f8a"
+    },
+    "model": {
+     "model_type": "qwen4_exp_mtp",
+     "num_hidden_layers": 40,
+     "layer_types": [
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention",
+      "linear_attention",
+      "linear_attention",
+      "linear_attention",
+      "indexed_attention"
+     ],
+     "mlp_layer_types": null
+    },
+    "supports_quant": false,
+    "hf_to_vllm_mapper_unstacked": {},
+    "offered": [
+     "mtp.fc_embedding",
+     "mtp.fc_hidden",
+     "mtp.layers.*.mlp.shared_expert.down_proj",
+     "mtp.layers.*.mlp.shared_expert.gate_up_proj",
+     "mtp.layers.*.self_attn.o_proj",
+     "mtp.layers.*.self_attn.qkv_proj"
+    ],
+    "never_offered": [
+     {
+      "prefix_pattern": "mtp.hyper_connection_mixer.input_mix_weight_down",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "mtp.hyper_connection_mixer.input_mix_weight_up",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "mtp.layers.*.attn_hyper_connection.input_mix_weight_down_block_inject",
+      "class": "MergedColumnParallelLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "mtp.layers.*.attn_hyper_connection.input_mix_weight_up",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "mtp.layers.*.mlp.gate",
+      "class": "GateLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "mtp.layers.*.mlp.shared_expert_gate",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "mtp.layers.*.mlp_hyper_connection.input_mix_weight_down_block_inject",
+      "class": "MergedColumnParallelLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     },
+     {
+      "prefix_pattern": "mtp.layers.*.mlp_hyper_connection.input_mix_weight_up",
+      "class": "ReplicatedLinear",
+      "quant_method": "UnquantizedLinearMethod"
+     }
+    ],
+    "offered_non_linear": [
+     {
+      "prefix_pattern": "mtp.layers.*.mlp.experts",
+      "class": "RoutedExperts",
+      "instances": [
+       {
+        "prefix": "mtp.layers.40.mlp.experts",
+        "module_name": "model.layers.0.mlp.experts.routed_experts",
+        "class_module": "vllm.model_executor.layers.fused_moe.routed_experts",
+        "quant_method_class": "vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method.UnquantizedFusedMoEMethod",
+        "parameter_shapes": {
+         "w13_weight": [
+          256,
+          1024,
+          2048
+         ],
+         "w2_weight": [
+          256,
+          2048,
+          512
+         ]
+        },
+        "parameter_dtypes": {
+         "w13_weight": "torch.bfloat16",
+         "w2_weight": "torch.bfloat16"
+        }
+       }
+      ]
+     }
+    ],
+    "output_sizes": {
+     "mtp.fc_embedding": [
+      2048
+     ],
+     "mtp.fc_hidden": [
+      2048
+     ],
+     "mtp.hyper_connection_mixer.input_mix_weight_down": [
+      256
+     ],
+     "mtp.hyper_connection_mixer.input_mix_weight_up": [
+      8192
+     ],
+     "mtp.layers.*.attn_hyper_connection.input_mix_weight_down_block_inject": [
+      256,
+      4,
+      12
+     ],
+     "mtp.layers.*.attn_hyper_connection.input_mix_weight_up": [
+      8192
+     ],
+     "mtp.layers.*.mlp.gate": [
+      256
+     ],
+     "mtp.layers.*.mlp.shared_expert.down_proj": [
+      2048
+     ],
+     "mtp.layers.*.mlp.shared_expert.gate_up_proj": [
+      512,
+      512
+     ],
+     "mtp.layers.*.mlp.shared_expert_gate": [
+      1
+     ],
+     "mtp.layers.*.mlp_hyper_connection.input_mix_weight_down_block_inject": [
+      256,
+      4,
+      12
+     ],
+     "mtp.layers.*.mlp_hyper_connection.input_mix_weight_up": [
+      8192
+     ],
+     "mtp.layers.*.self_attn.o_proj": [
+      2048
+     ],
+     "mtp.layers.*.self_attn.qkv_proj": [
+      8192,
+      512,
+      512,
+      640
+     ]
+    },
+    "receipt": "docs/measurements/construction/qwen4-35b-a3b-mtp-8bcb.json"
    },
    {
     "architecture": "Qwen4MoeForConditionalGeneration",
@@ -16218,6 +16411,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 86,
+   "date": "2026-12-09",
+   "change": "Publish the Qwen4 MTP draft construction census (tessera#2747): a new construction entry for architecture Qwen4ExpMTP, the draft class vLLM dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14 builds for a Qwen4MoeForConditionalGeneration checkpoint under {\"method\": \"mtp\", \"num_speculative_tokens\": 1}. Image sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799, kernel build legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130, Tessera source 805e147c19442d6e681acebc9b1d9deb965d3f8a. The census (tools/tessera_construction_census.py --draft-mtp, stock view, meta device) builds the draft as load_eagle_model does and hands the probe to the draft module's own get_draft_quant_config, because that binding reads the checkpoint and not the installed quant config. Offered: mtp.fc_embedding, mtp.fc_hidden, the draft layer's self_attn.qkv_proj and o_proj, shared_expert.gate_up_proj and down_proj, and the routed experts (RoutedExperts, 256 experts). Never offered: the router gate (GateLinear), shared_expert_gate, and the six hyper-connection input_mix_weight Linears. The export gate judges a mtp.* module by this entry, never by the body's. The receipt records weights_loaded=false and forward_executed=false: it proves construction, not a draft forward or a served draft cell."
+  },
   {
    "contract_version": 85,
    "date": "2026-12-08",

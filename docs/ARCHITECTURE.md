@@ -4332,8 +4332,25 @@ name, and none refuses as before. The builder, the loader and the route record k
 runtime prefix. With `--draft-routes`, the route census also observes a stock `Qwen4ExpMTP`
 draft. `partition_qwen4_mtp_targets` takes the `mtp.*` declarations inside
 `mtp_num_hidden_layers` as the draft's. The draft's own `_remap_mtp_weight_name` maps each
-one to its draft module (`model.layers.{i}.*`). No quantized Qwen4 draft has been exported
-or served yet.
+one to its draft module (`model.layers.{i}.*`). The exporter below can write such a draft
+wire, but no quantized Qwen4 draft has been exported or served yet.
+
+The exporter encodes a Qwen4 MTP draft tensor (`mtp.*`) only when the plan selects it (tessera#2747).
+A plan that names no draft module keeps the draft at source precision and in `ignore`, as before.
+One selected member admits its whole fused group (`fused_module`), so a group never splits between a wire and the source.
+A packed or 2D expert tensor is selected by its stack key `<moe>.experts`, as the plan keys every stack.
+The draft is outside `BODY_LAYER`, so a `--layers` smoke bound always stops before it, and a plan that gives it a rung under such a bound is refused.
+The construction gate judges an `mtp.*` module by the construction entry of the draft architecture (`Qwen4ExpMTP`), never by the body's entry.
+Without that entry the module is `uncensused`.
+A draft layer at or past the configured depth (`mtp_num_hidden_layers`) is `absent`, because the receipt normalises the index but the runtime builds only layers below the depth.
+The geometry gate reads a draft module's output partitions from the same draft entry (`attested_partitions`).
+That receipt is the stock view, where QSA fuses the indexer's `index_qk_proj` into `qkv_proj` as its last partition. vLLM fuses only when both get one quant method (`qsa.py` `fuse_indexer_projection`).
+So a Tessera draft `qkv_proj` of q/k/v beside a source-precision indexer takes the stock partitions without that last one. A selected draft indexer has no module in the fused build and is refused as `absent`.
+`tools/tessera_construction_census.py --draft-mtp` records that entry.
+It builds the draft as stock `load_eagle_model` does, under `{"method": "mtp", "num_speculative_tokens": 1}`.
+The draft module's own `get_draft_quant_config` reads the checkpoint, not the installed quant config, so the census gives the probe to that binding.
+A draft module without that binding is refused, because the probe would never be called.
+The flag records the stock view only.
 
 Re-stamped 2026-12-08 for the Qwen4ExpMTP draft vocabularies (tessera#2747).
 At vLLM `dae9b505a` the draft builds its own unquantized `lm_head` and prefix-less `embed_tokens`.
@@ -13692,6 +13709,14 @@ For GLM and Qwen4, `lm_head.weight` maps to `language_model.lm_head.weight`.
 The exporter writes `language_model.lm_head.wire_bytes` and uses the runtime owner in `config_groups`.
 The manifest records the source name, shape, grid, rung, and container bytes.
 MTP draft accounting uses the source precision size.
+`serving_parts.mtp_draft_layers` reads the draft depth for the embed/head duplicate allowance at export and merge.
+It reads Qwen4's `mtp_num_hidden_layers`, then GLM's `num_nextn_predict_layers` (tessera#2747).
+Before, it read only the GLM field, so a Qwen4 MTP export priced no draft and no allowance.
+The allowance is 0 by rule for an architecture whose stock draft binds the target's own `embed_tokens` and `lm_head` (`serving_parts.MTP_DRAFT_SHARES_TARGET_VOCABULARY`: Qwen4).
+vLLM `dae9b505a` `load_eagle_model` shares both at PP=1. Live Flux runs `f7CNtJoXZ1H` and `f7CTSMa4avK` read both as the target's objects, with 1.600 GiB of drafter-only bytes.
+That 0 assumes the default speculative config. A serve with `draft_lm_head_quantization` (fp8 or nvfp4) installs a separate quantized head copy (`quantized_lm_head_copy`), which the fit does not price.
+GLM keeps the conservative #645 allowance.
+A merge publishes the one draft depth all parts recorded (`serving_parts.merged_mtp_draft_layers`). A pre-#2747 Qwen4 part records 0, and that writer's value is accepted. Parts that disagree are refused.
 
 Export, part validation, and merge require explicit `tie_word_embeddings: false` and one shard for the selected source weight.
 All three reject other source keys that map to the selected head's parameters.
@@ -13788,6 +13813,12 @@ For receipts with explicit targets, the dense and routed construction checks req
 All forty routed stacks use 256 experts. The packed source stores gate before up along the output axis.
 PLE replicates its key/value projection at layer 1.
 The v80 construction census loaded no weights and executed no forward pass.
+
+Contract v86 records the construction of the Qwen4 MTP draft (`Qwen4ExpMTP`) at TP1 on GB10 (tessera#2747).
+The receipt is [qwen4-35b-a3b-mtp-8bcb.json](measurements/construction/qwen4-35b-a3b-mtp-8bcb.json), on the serve image `8bcb1465` with vLLM `dae9b505a`.
+The draft offers `fc_embedding`, `fc_hidden`, `qkv_proj`, `o_proj`, the shared expert's `gate_up_proj` and `down_proj`, and the 256 routed experts.
+It never offers the router `gate` (`GateLinear`), `shared_expert_gate`, or the six hyper-connection `input_mix_weight` Linears.
+The census loaded no weights and executed no forward pass. It proves construction, not a draft forward or a served draft cell.
 
 Contract v81 qualifies the Qwen4-35B-A3B text body at TP1 on GB10.
 The qualification uses the exact image in the [census scope](measurements/census/qwen4-35b-a3b-v81/scope.json).

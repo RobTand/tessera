@@ -178,13 +178,13 @@ def main():
         'runtime_cell_promoted': False, 'tp_size': 1, 'ep_size': 1}
     exit_code = 0
     try:
-        model, used_quant, config = census.build_model(request['bounded_config'], 'meta', 512,
-                                                      quant_config=quant)
+        model, used_quant, config, model_config = census.build_model(request['bounded_config'], 'meta', 512,
+                                                                    quant_config=quant)
         rows = owners(model)
         verify_owners(rows, text)
         record.update(status='constructed_on_meta', owners=rows,
             model_class=type(model).__module__ + '.' + type(model).__qualname__,
-            model=census.model_stamp(config, request['bounded_config']),
+            model=census.model_stamp(model_config, request['bounded_config']),
             packed_modules_mapping=getattr(type(model), 'packed_modules_mapping', None),
             hf_to_vllm_mapper_unstacked=census._weights_mapper_table(type(model)),
             supports_quant=census._supports_quant(type(model)))
