@@ -6,8 +6,10 @@ Every kernel is generated as a Python string and compiled by ``mx.fast.metal_ker
 
 Wire facts the kernels use (``metal_reference`` is the oracle):
 
-* A column chunk of tile ``t`` is ``16 * rate`` words at ``t * tile_words + base``.  A code
-  row's ``rate`` bits are MSB first and never leave the chunk.
+* A column chunk of tile ``t`` is ``hr / 32 * rate`` words at ``t * tile_words + base * hr / 512``,
+  where tile ``t`` holds ``hr = min(512, rows_p - 512 t)`` code rows: every tile is whole but
+  the last, which ``rows_p`` may cut (tessera#2695).  A code row's ``rate`` bits are MSB first
+  and never leave the chunk.
 * The state of code row ``i`` is the last ``WB`` bits of ``prefix || chunk[0 : (i + 1) * rate)``.
   ``prefix`` is the cut's ``initial_state`` in tile 0 and the previous tile's chunk otherwise.
 * Table values: BF16 is bf16 bits; E4M3 is the byte widened to exact ``half`` bits (the NaN
@@ -48,7 +50,7 @@ ACT = {mx.float16: "half", mx.bfloat16: "bfloat", mx.float32: "float"}
 _CT_BYTES = {"float": 4, "uint": 4, "int": 4, "atomic_uint": 4, "half": 2, "bfloat": 2, "ushort": 2,
              "uchar": 1}
 #: the kernels' integer scalars, read from one ``int32`` array (Metal binds at most 31 buffers)
-DIMS = ("n_experts", "k_slots", "M", "K", "rows", "code_rows", "n_rb",
+DIMS = ("n_experts", "k_slots", "M", "K", "rows", "code_rows", "rows_p", "n_rb",
         "g_tstride", "u_tstride", "tstride", "g_splane_n", "u_splane_n", "splane_n", "g_hc", "u_hc", "hc")
 
 _BASE = "#include <metal_stdlib>\nusing namespace metal;\n"
@@ -66,11 +68,12 @@ static inline uint tk_bits(WP words, ulong w0, uint s, uint n) {
 }
 """),
     (("tk_window",), r"""
-// The window after the first e bits of tile t's chunk (cw: its first word, p: the permuted column).
+// The window after the first e bits of tile t's chunk (cw: its first word, cp: the whole chunk of
+// tile t - 1, p: the permuted column).
 template <int WB, int TR, typename WP, typename IP>
-static inline uint tk_window(WP words, ulong cw, ulong tw, uint t, uint r, uint e, IP init, uint p) {
+static inline uint tk_window(WP words, ulong cw, ulong cp, uint t, uint r, uint e, IP init, uint p) {
     if (e >= uint(WB)) return tk_bits(words, cw, e - uint(WB), uint(WB));
-    const uint prev = t == 0u ? uint(init[p]) : tk_bits(words, cw - tw, uint(TR) * r - uint(WB), uint(WB));
+    const uint prev = t == 0u ? uint(init[p]) : tk_bits(words, cp, uint(TR) * r - uint(WB), uint(WB));
     return e == 0u ? prev : (((prev << e) | tk_bits(words, cw, 0u, e)) & ((1u << WB) - 1u));
 }
 """),
@@ -185,19 +188,27 @@ def _rate_body(P: str, r: int, rb: int, wb: int, aligned: bool, step) -> str:
     return f"{{ {loads} {realign}\n            uint st;{rows} }}"
 
 
+def _chunk(P: str, wbase: str, tr: int) -> str:
+    """``{P}cw``, the column's chunk in tile ``t`` (``hr`` code rows), and ``{P}cp``, its whole chunk in tile ``t - 1``."""
+    return f"""
+        const uint {P}cb = cmv.x >> {RATE_BITS}u;
+        const ulong {P}tb = {wbase}ulong(t) * {P}tw;
+        const ulong {P}cp = {P}tb - {P}tw + ulong({P}cb);
+        const ulong {P}cw = {P}tb + ulong(({P}cb >> 4u) * (min({tr}u, uint(rows_p) - t * {tr}u) >> 5u));"""
+
+
 def _setup(P: str, fam: int, wb: int, tr: int, aligned: bool) -> str:
     """Per column: chunk word, block word, the state before the block, the E2M1 scale row."""
     mask = (1 << wb) - 1
     if aligned:
-        st0 = (f"const uint {P}raw0 = {P}words[e0 != 0u ? {P}wi - 1u : (t != 0u ? {P}cw - {P}tw + {tr // 32}u * r - 1u : {P}cw)];\n"
+        st0 = (f"const uint {P}raw0 = {P}words[e0 != 0u ? {P}wi - 1u : (t != 0u ? {P}cp + {tr // 32}u * r - 1u : {P}cw)];\n"
                f"        const uint {P}st0 = (e0 == 0u && t == 0u ? uint({P}pi[p]) : {P}raw0) & {mask}u;")
     else:
-        st0 = (f"const uint {P}st0 = tk_window<{wb}, {tr}>({P}words, {P}cw, {P}tw, t, r, e0, {P}pi, p);\n"
+        st0 = (f"const uint {P}st0 = tk_window<{wb}, {tr}>({P}words, {P}cw, {P}cp, t, r, e0, {P}pi, p);\n"
                f"        const uint {P}ph = e0 & 31u;")
     scale = (f"\n        const auto {P}sp = {P}spl + ulong(col / uint({P}hc)) * ulong(code_rows) + ulong(i0);"
              if fam == FAM_E2M1 else "")
-    return f"""
-        const ulong {P}cw = {P}wbase + ulong(t) * {P}tw + ulong(cmv.x >> {RATE_BITS}u);
+    return _chunk(P, f"{P}wbase + ", tr) + f"""
         const ulong {P}wi = {P}cw + ulong(e0 >> 5);
         {st0}{scale}"""
 
@@ -281,9 +292,8 @@ def gather_kernel(fam: int, wb: int, tr: int, ar: int) -> Kernel:
     const uint i = uint(id) / {ar}u;
     const uint t = i / {tr}u, loc = i % {tr}u;
     const uint r = cmv.x & {_RATE_MASK}u;
-    const ulong tw = emeta[1];
-    const ulong cw = ulong(t) * tw + ulong(cmv.x >> {RATE_BITS}u);
-    const uint st = tk_window<{wb}, {tr}>(words, cw, tw, t, r, (loc + 1u) * r, pinit, p);
+    const ulong tw = emeta[1];{_chunk('', '', tr)}
+    const uint st = tk_window<{wb}, {tr}>(words, cw, cp, t, r, (loc + 1u) * r, pinit, p);
     {_GATHER_VALUE[fam]}
     out[o] = OT(w);
     """
@@ -737,10 +747,11 @@ CHUNK_RB, CHUNK_KS = 8, 8
 
 @functools.lru_cache(maxsize=None)
 def chunk_decode_kernel(fam: int, bt: str, wb: int, tr: int, ar: int, rmax: int) -> Kernel:
-    """``Bc[K, n_rows] = W[row0 : row0 + n_rows, perm].T`` for whole tiles from code row ``code0``.
+    """``Bc[K, n_rows] = W[row0 : row0 + n_rows, perm].T`` for the tiles from code row ``code0``.
 
-    A simdgroup is one permuted column and a lane ``CHUNK_RB`` code rows.  Grid
-    ``(n_code / (32 CHUNK_RB) * 32 CHUNK_KS, ceil(K / CHUNK_KS))``.
+    A simdgroup is one permuted column and a lane ``CHUNK_RB`` code rows; a lane past the chunk's
+    ``n_rows`` (a cut last tile) decodes nothing.  Grid
+    ``(ceil(n_code / (32 CHUNK_RB)) * 32 CHUNK_KS, ceil(K / CHUNK_KS))``.
     """
     rb = CHUNK_RB
     cases = "".join(f"\n          case {r}: " + _rate_body("", r, rb, wb, False, lambda j: _b_store("", fam, bt, "Bc", j))
@@ -755,6 +766,7 @@ def chunk_decode_kernel(fam: int, bt: str, wb: int, tr: int, ar: int, rmax: int)
     if (p >= uint(K)) return;
     {_proj_pointers("", fam, lut=lut, rse=False)}
     const uint il = (threadgroup_position_in_grid.x * 32u + lane) * {rb}u;
+    if (il * {ar}u >= uint(n_rows)) return;
     const uint i0 = uint(code0) + il;
     const uint t = i0 / {tr}u, loc0 = i0 % {tr}u;
     const uint2 cmv = cm[p];
