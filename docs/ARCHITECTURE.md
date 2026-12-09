@@ -13967,7 +13967,8 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 - The upload refuses values that the GPU would flush to zero (FTZ): a `row_scale` in `(0, 2^-126)` and an E2M1 block scale `fl32(e4m3 * global_scale)` in `(0, 2^-125)`.
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
 - Dense dispatch (`dense_path`):
-  - The GEMV serves `M <= 4`, and every `M` when `K % 32 != 0`.
+  - The GEMV serves `M <= 4`, `M <= 8` (two activation tiles) on a unit with `rows` and `cols` both at least `GEMV_WIDE` = 2048, and every `M` when `K % 32 != 0`.
+    In the serving regime, both arm orders and all three families, the GEMV saved 2 to 30 % of the P1 time at `M = 5` to 8 on every dependent chain whose units were all that wide (2048 x 2048, 8192 x 2048, 4096 x 4096, 14336 x 4096). P1 won or tied at 512 and 1024 rows and at 4096 x 1024, 1536 rows split by family (the rule keeps P1 there), and at `M = 12` P1 won every chain but one. The in-hold A/B is in `docs/measurements/2026-12-09-metal-dense-gemv-wide.md`.
   - P1 serves the rest: the tiles (the last one possibly cut) are decoded into a device chunk, then a `matmul2d` runs.
   - The dense P2 path (decode B into threadgroup memory per K step) is gone. In the regime `mlx-lm` serves (one `mx.eval` per forward over a dependent chain of distinct layers: `generate_step`'s `mx.async_eval` per token and `mx.eval` per prefill chunk), P1 beat P2 in every measured cell from `M = 5` to 24, at 512 to 8192 rows and in all three families. The earlier P2 wins were at 4 calls per `mx.eval` over independent copies, a regime `mlx-lm` does not run. The in-hold A/B is in `docs/measurements/2026-12-09-metal-dense-serving-regime.md`.
 - Routed dispatch (`routed_plan`):

@@ -250,6 +250,16 @@ def test_every_dense_path_serves_any_m(dense, path, m):
     assert ok, worst
 
 
+@pytest.mark.parametrize("rows,cols,two_tiles", [(mo.GEMV_WIDE, mo.GEMV_WIDE, "gemv"),
+                                                 (mo.GEMV_WIDE, mo.GEMV_WIDE // 2, "p1"),
+                                                 (mo.GEMV_WIDE // 2, mo.GEMV_WIDE, "p1")])
+def test_a_wide_unit_keeps_the_gemv_for_two_activation_tiles(rows, cols, two_tiles):
+    planes, bank = sy.synth_planes("TESSERA_BF16_K1", rows, cols, 1024, initial_state=False)
+    arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
+    assert [mo.dense_path(arrs, m) for m in range(1, 2 * mo.MT_MAX + 2)] == \
+        ["gemv"] * mo.MT_MAX + [two_tiles] * mo.MT_MAX + ["p1"]
+
+
 @pytest.mark.parametrize("cfg", [mk.DecodeCfg(32, 1, 1, 4), mk.DecodeCfg(16, 1, 4, 2), mk.DecodeCfg(4, 2, 8, 1),
                                  mk.DecodeCfg(8, 4, 2, 2)])
 def test_gemv_schedules_hold_their_own_bound(dense, cfg):
