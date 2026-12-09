@@ -5314,9 +5314,6 @@ ts_py_test(
     name = "test_collection_probe",
     path = "tests/test_collection_probe.py",
     library = ":test_collection_probe_lib",
-    deps = [
-        "//src/tessera:identity",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5328,9 +5325,6 @@ ts_py_test(
     name = "test_collection_probe.bytes",
     path = "tests/test_collection_probe.py",
     library = ":test_collection_probe_lib",
-    deps = [
-        "//src/tessera:identity",
-    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5345,10 +5339,6 @@ ts_py_library(
     ],
     deps = [
         ":conftest",
-        ":test_forest_grid_roster_lib",
-        ":test_hardware_byte_grid_lib",
-        ":test_pq2459_fixture_export_lib",
-        ":test_serving_native_extensions_lib",
     ],
 )
 
@@ -15050,7 +15040,6 @@ ts_py_test(
     path = "tests/test_merge_suite.py",
     library = ":test_merge_suite_lib",
     deps = [
-        "//src/tessera:identity",
         "//tools:_suite_runtime",
         "//tools:suite_container",
     ],
@@ -15066,7 +15055,6 @@ ts_py_test(
     path = "tests/test_merge_suite.py",
     library = ":test_merge_suite_lib",
     deps = [
-        "//src/tessera:identity",
         "//tools:_suite_runtime",
         "//tools:suite_container",
     ],
