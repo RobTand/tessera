@@ -1345,6 +1345,12 @@ def body_layer(name: str) -> int | None:
     raise SystemExit(f"{name} is not a body tensor or an independently plannable weight")
 
 
+def passthrough_layers(names) -> list:
+    """The body layers these tensors sit in, in order, then ``"mtp"`` for the MTP draft."""
+    layers = {body_layer(name) for name in names}
+    return sorted(layers - {None}) + (["mtp"] if None in layers else [])
+
+
 def _beyond_layers(name: str, layer: int | None, layers: int) -> bool:
     """Whether a ``--layers`` smoke bound stops before this tensor's layer (the MTP draft: always)."""
     return layer >= layers if layer is not None else bool(MTP_TENSOR.match(name))
@@ -3411,8 +3417,8 @@ def _main(resources):
     routed_passthrough = {n: shape for n, shape in routed_shapes.items()
                           if ROUTED_EXPERT_2D.match(n).group("moe") + ".experts" not in stack_plan}
     if routed_passthrough:
-        layers = sorted({body_layer(n) for n in routed_passthrough})
-        print(f"  {len(routed_passthrough)} routed expert tensors across layers {layers} stay "
+        print(f"  {len(routed_passthrough)} routed expert tensors across layers "
+              f"{passthrough_layers(routed_passthrough)} stay "
               f"BF16 and are named in ignore (no plan entry names their stack); "
               f"e.g. {sorted(routed_passthrough)[0]}", flush=True)
     # An EXPLICIT quantized plan entry is an obligation (#211): the merge path

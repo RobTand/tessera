@@ -982,3 +982,11 @@ def test_the_published_draft_receipt_offers_the_drafts_linears_and_refuses_its_g
     assert stacks == {"mtp.layers.0.mlp.experts"} and {
         "mtp.layers.0.self_attn.qkv_proj", "mtp.layers.0.mlp.shared_expert.gate_up_proj",
         "mtp.fc_hidden"} <= modules
+
+
+def test_a_passthrough_draft_stack_is_listed_after_the_body_layers():
+    """Astra R1 P1-2 on #2770: sorting the draft's None beside int layers raised TypeError."""
+    names = ["model.language_model.layers.3.mlp.experts.0.down_proj.weight",
+             "mtp.layers.0.mlp.experts.0.down_proj.weight",
+             "model.language_model.layers.1.mlp.experts.0.down_proj.weight"]
+    assert export.passthrough_layers(names) == [1, 3, "mtp"]
