@@ -409,3 +409,35 @@ def test_t2_dense_admission(monkeypatch):
     with pytest.raises(ValueError, match="sm_121.*sm_120") as caught:
         native_ops.require_window_nvfp4_t2_device(torch.device("cuda:1"), "projection")
     assert NVFP4_T2 in str(caught.value)
+
+
+@pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
+def test_each_dense_role_launches_at_the_modelled_k_split(monkeypatch, two_term):
+    """At decode a dense role of a few 256-row blocks unsplit runs on a few of the 48
+    SMs; each role launches at routed_fused_e2m1.dense_k_split (tessera#2749)."""
+    from tessera import routed_fused_e2m1 as fe
+    from tessera.serving import nvfp4_quant
+
+    monkeypatch.setattr(fe, "_sm_count", lambda index: 48)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    seen = []
+
+    def forward(role, *quantized, k_split=1, out):
+        seen.append((role.rows, k_split))
+
+    monkeypatch.setattr(route, "dense_forward_quantized_t2", forward)
+    monkeypatch.setattr(route, "dense_forward_quantized", forward)
+    monkeypatch.setattr(nvfp4_quant, "quantize_nvfp4_multi_term_cuda", lambda x, terms: ())
+    monkeypatch.setattr(route, "a4_quantize_activation", lambda x, gs: ())
+    cols, rows = 2048, [512, 2048]          # shared gate rows, then a role of 8 blocks
+    words = [torch.zeros(1, dtype=torch.int32) for _ in rows]
+    init = [torch.zeros(1, cols, dtype=torch.int32) for _ in rows]
+    tile_words = [16 * 7 * cols] * len(rows)  # q896: rate 7 in every column
+    # Static T1 superblocks hold 64 rows of x, two-term ones 32, so T1 still splits a
+    # 2-block role at M = 512.
+    for m, want in ((1, [(512, 16), (2048, 6)]), (512, [(512, 1 if two_term else 2), (2048, 1)])):
+        seen.clear()
+        route._project(torch.zeros(m, cols, dtype=torch.bfloat16), None if two_term else torch.tensor(1.0),
+                       rows, tile_words, [1, 1], words, words, init, words, words, words,
+                       [torch.ones(1)] * len(rows), words, words)
+        assert seen == want, (m, seen)

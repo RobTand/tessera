@@ -64,8 +64,9 @@ def test_t2_dense_serving_bytes_and_replay(monkeypatch, roles, tp):
         refs = window.prepare_dense_roles(units, None if t2 else 4., two_term_act=t2)
         forward = window.dense_forward_t2 if t2 else window.dense_forward
 
-        def reference(x):
-            products = [forward(role, x)[:, n * (tp - 1):n * tp] for role, n in zip(refs, sizes)]
+        def reference(x):  # each role at the split its served rank-local launch takes (tessera#2749)
+            products = [forward(role, x, k_split=window.dense_k_split(x.shape[0], served))[:, n * (tp - 1):n * tp]
+                        for role, n, served in zip(refs, sizes, layer.tessera_a4_roles)]
             return torch.cat(products, dim=-1)
 
         pair = (("tessera::fused_window_dense_e2m1_t2", "native_fused_window_dense_e2m1_t2") if t2 else
