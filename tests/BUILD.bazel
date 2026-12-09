@@ -30934,6 +30934,7 @@ ts_py_library(
         "//src/tessera:serving_parts",
         "//src/tessera:two_term_fp8",
         "//src/tessera:unit_artifact",
+        ":export_moe_write_support",
         ":export_serving_support",
         ":fused_bound",
         ":serving_fp8_route_support",
