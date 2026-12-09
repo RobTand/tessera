@@ -9,8 +9,9 @@ FALLBACK = [
     'tools/ci/full_shard_plan.py', 'tests/conftest.py',
 ]
 
-# bazel-diff can select the rules whose declared test inputs changed.
-IMPACT_INPUTS = ['tools/bazel/test_inputs.bzl']
+# Tables that only set attributes of the rules that load them: bazel-diff selects
+# the rules whose declared test inputs or bytes-lane tags changed.
+IMPACT_INPUTS = ['tools/bazel/test_inputs.bzl', 'tools/bazel/bytes_lane.bzl']
 
 
 def fallback_files(changed):

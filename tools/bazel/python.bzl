@@ -7,6 +7,7 @@ module or test shares, so the generated files hold only per-module evidence.
 load("@rules_python//python:py_library.bzl", "py_library")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@ts_pip//:requirements.bzl", "requirement")
+load("//tools/bazel:bytes_lane.bzl", "BYTES_UNCOLLECTABLE")
 load("//tools/bazel:lanes.bzl", "BYTES_PACKAGES", "CONFTEST", "TORCH_PACKAGES")
 load("//tools/bazel:nonhermetic.bzl", "nonhermetic")
 load("//tools/bazel:test_inputs.bzl", "TEST_INPUTS")
@@ -45,6 +46,9 @@ def ts_py_test(name, path, library, lane, args = [], tags = [], deps = [], data 
     """
     extra = TEST_INPUTS.get("//%s:%s" % (native.package_name(), name.removesuffix(".bytes")))
     extra_tags, exec_properties, env = nonhermetic(name)
+    if lane == "bytes" and path in BYTES_UNCOLLECTABLE:
+        # Out of the gate like a gpu target: it would start a sandbox to collect nothing.
+        extra_tags = extra_tags + ["manual", "bytes-uncollectable"]
     py_test(
         name = name,
         main = "//tools/bazel:python_runner.py",
