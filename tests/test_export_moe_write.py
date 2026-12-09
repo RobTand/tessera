@@ -107,12 +107,9 @@ def _research_input(tmp_path, tp=2):
 cpu_trellis_patch = pytest.fixture(scope="module")(_cpu_trellis_memo)
 
 
-@pytest.mark.parametrize("partition", [False, True])
-def test_research_export_preserves_wires_and_snapshots_execution(
-        tmp_path, monkeypatch, partition, cpu_trellis_patch):
-    monkeypatch.setattr(*cpu_trellis_patch)
-    ordinary = tmp_path / "ordinary"; ordinary.mkdir()
-    selected = tmp_path / "selected"; selected.mkdir()
+@pytest.fixture(scope="module")
+def research_control(tmp_path_factory, cpu_trellis_patch):
+    """The ordinary export that both research paths must reproduce byte for byte."""
     generator = torch.Generator().manual_seed(23)
     tensors = {f"{STACK}.0.{projection}.weight": torch.randn(128, 128, generator=generator)
                for projection in ("gate_proj", "up_proj", "down_proj")}
@@ -120,8 +117,21 @@ def test_research_export_preserves_wires_and_snapshots_execution(
     config = _config()
     config["text_config"].update(n_routed_experts=1, hidden_size=128, moe_intermediate_size=128)
     plan = {STACK: {"grid": "E4M3", "q256": 896}}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(*cpu_trellis_patch)
+        monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
+        before = _export(tmp_path_factory.mktemp("ordinary"), monkeypatch, tensors, plan, "--device", "cpu",
+                         config=config)
+    return tensors, config, plan, before
+
+
+@pytest.mark.parametrize("partition", [False, True])
+def test_research_export_preserves_wires_and_snapshots_execution(
+        tmp_path, monkeypatch, partition, cpu_trellis_patch, research_control):
+    monkeypatch.setattr(*cpu_trellis_patch)
+    tensors, config, plan, before = research_control
+    selected = tmp_path / "selected"; selected.mkdir()
     monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
-    before = _export(ordinary, monkeypatch, tensors, plan, "--device", "cpu", config=config)
     path, block, text = _research_input(selected)
     real_encode = export.encode_linear_planes
     def replace(*args, **kwargs):
