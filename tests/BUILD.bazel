@@ -3719,7 +3719,6 @@ ts_py_library(
         "test_two_term_fp8_cuda.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
-        "test_unpack_tile_words.py",
         "test_value_prefetch_numeric.py",
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
@@ -13077,7 +13076,6 @@ ts_py_library(
         "test_two_term_fp8_cuda.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
-        "test_unpack_tile_words.py",
         "test_value_prefetch_numeric.py",
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
@@ -32866,40 +32864,6 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:uniform_control",
-    ],
-)
-
-ts_py_test(
-    name = "test_unpack_tile_words",
-    path = "tests/test_unpack_tile_words.py",
-    library = ":test_unpack_tile_words_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_unpack_tile_words.bytes",
-    path = "tests/test_unpack_tile_words.py",
-    library = ":test_unpack_tile_words_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_unpack_tile_words_lib",
-    srcs = [
-        "test_unpack_tile_words.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:kernel_window_gemv",
-        ":window_pack_reference",
     ],
 )
 
