@@ -20598,6 +20598,7 @@ ts_py_library(
     data = [
         "//:docs/measurements/census/qwen4-35b-a3b-v81/scope.json",
         "//:docs/measurements/census/qwen4-35b-a3b-v83/scope.json",
+        "//:docs/measurements/census/qwen4-35b-a3b-v87/scope.json",
         "//experiments:results/glm53_img_n_v70_config.json",
         "//experiments:results/glm53_img_n_v70_tp2_census.json",
         "//experiments:results/glm53_r768_stub_base_config.json",
