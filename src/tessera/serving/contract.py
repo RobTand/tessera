@@ -3280,14 +3280,18 @@ _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
     "activation_contract": operator,
     "regimes": regimes,
     "residencies": ("resident",),
-    "image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799",
+    "image": f"192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:{digest}",
     "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
     "execution_modes": ("eager",),
     "graph_mode": "none",
-    "rungs_q256": rungs,
+    "rungs_q256": (tuple(range(256, 1025, 64)) if version == 87 and arm == "e2m1-t2-ladder"
+                   and structure == "routed_moe" else rungs),
     "pair": (symbol, decoder),
-    "receipt": f"docs/measurements/census/qwen4-35b-a3b-v83/{arm}/census.json",
-} for arm, family, operator, structure, regimes, rungs, symbol, decoder in _QWEN4_TP1_V83_LAUNCHES)
+    "receipt": f"docs/measurements/census/qwen4-35b-a3b-v{version}/{arm}/census.json",
+} for version, digest in (
+    (83, "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"),
+    (87, "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"),
+) for arm, family, operator, structure, regimes, rungs, symbol, decoder in _QWEN4_TP1_V83_LAUNCHES)
 
 
 def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:

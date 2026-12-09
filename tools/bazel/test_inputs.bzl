@@ -20,7 +20,7 @@ _EVIDENCE_REASON = "The test runs tools/bazel/evidence.py, which imports tessera
 _QWEN4_V81_ROOT = "//:docs/measurements/census/qwen4-35b-a3b-v81"
 _QWEN4_V81_FILES = ["census.json", "census-trace.json", "config.json", "smoke.json", "prefix-logits.json"]
 _QWEN4_V83_ROOT = "//:docs/measurements/census/qwen4-35b-a3b-v83"
-_QWEN4_V83_ARMS = ["bf16-ladder", "e4m3-t2-ladder", "e2m1-t2-ladder"]
+_QWEN4_LADDER_ARMS = ["bf16-ladder", "e4m3-t2-ladder", "e2m1-t2-ladder"]
 _QWEN4_V83_HEAD_ARMS = ["bf16-lm-head", "e4m3-t2-lm-head", "e2m1-t2-lm-head"]
 
 TEST_INPUTS = {
@@ -62,7 +62,7 @@ TEST_INPUTS = {
     "//tests:test_qwen4_v83_replay": struct(
         data = [
             "%s/%s/%s" % (_QWEN4_V83_ROOT, arm, file)
-            for arm in _QWEN4_V83_ARMS
+            for arm in _QWEN4_LADDER_ARMS
             for file in ("census.json", "census-trace.json", "config.json")
         ] + [
             "%s/%s/%s" % (_QWEN4_V83_ROOT, arm, file)
@@ -71,17 +71,26 @@ TEST_INPUTS = {
         ],
         reason = "The test reads the v83 multi-rung census arms and ParallelLMHead receipts named by the v83 scope manifest.",
     ),
+    "//tests:test_qwen4_v87_replay": struct(
+        data = [
+            "//:files/docs/measurements/census/qwen4-35b-a3b-v87",
+            "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
+            "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
+        ],
+        reason = "The scope names the ladder, ParallelLMHead, and construction receipt files at run time.",
+    ),
     "//tests:test_route_census_module_space": struct(
         data = [
             "%s/row-%d/%s" % (_QWEN4_V81_ROOT, row, file)
             for row in range(1, 8)
             for file in ("census.json", "config.json")
         ] + [
-            "%s/%s/%s" % (_QWEN4_V83_ROOT, arm, file)
-            for arm in _QWEN4_V83_ARMS
+            "//:docs/measurements/census/qwen4-35b-a3b-v%d/%s/%s" % (version, arm, file)
+            for version in (83, 87)
+            for arm in _QWEN4_LADDER_ARMS
             for file in ("census.json", "config.json")
         ],
-        reason = "The test reads census and config paths from the Qwen4 v81 scope rows and v83 multi-rung ladder arms.",
+        reason = "The test reads census and config paths from the Qwen4 v81 scope rows and v83 and v87 multi-rung ladder arms.",
     ),
     "//tests:test_projection": struct(
         data = ["//tests:data/legacy/bf16-1024-window-channel-256c.tessera"],

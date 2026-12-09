@@ -1,0 +1,116 @@
+{
+  "schema": "tessera.v83_lm_head_live_serve.v1",
+  "arm": "e2m1-t2-lm-head",
+  "tessera_commit": "16ac8ab3fa37432ceb1ef8036ac04f2f72f33b55",
+  "serving_image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d",
+  "load_seconds": 191.66,
+  "manifest_head_bytes": 238412344,
+  "live_cuda_bytes": 238412344,
+  "post_forward_delta_bytes": 0,
+  "residency_before": {
+    "lm_head_class": "ParallelLMHead",
+    "lm_head_quant_method": "TesseraNvfp4LinearMethod",
+    "lm_head_unique_cuda_bytes": 238412344,
+    "lm_head_storages": 9
+  },
+  "residency_after": {
+    "lm_head_class": "ParallelLMHead",
+    "lm_head_quant_method": "TesseraNvfp4LinearMethod",
+    "lm_head_unique_cuda_bytes": 238412344,
+    "lm_head_storages": 9
+  },
+  "decode_tokens": [
+    350,
+    1186,
+    220,
+    16
+  ],
+  "decode_records": [
+    {
+      "kind": "dense",
+      "policy": "TESSERA_NVFP4:resident",
+      "symbol": "tessera::fused_window_dense_e2m1_t2",
+      "tile_m": 0,
+      "shape": "M1:N248320:K2048",
+      "contract": "e2m1_group16_ue4m3_dynamic_t2",
+      "num_terms": 2,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e2m1_t2",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense_e2m1_t2"
+    },
+    {
+      "kind": "dense",
+      "policy": "TESSERA_NVFP4:resident",
+      "symbol": "tessera::fused_window_dense_e2m1_t2",
+      "tile_m": 0,
+      "shape": "M1:N248320:K2048",
+      "contract": "e2m1_group16_ue4m3_dynamic_t2",
+      "num_terms": 2,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e2m1_t2",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense_e2m1_t2"
+    },
+    {
+      "kind": "dense",
+      "policy": "TESSERA_NVFP4:resident",
+      "symbol": "tessera::fused_window_dense_e2m1_t2",
+      "tile_m": 0,
+      "shape": "M1:N248320:K2048",
+      "contract": "e2m1_group16_ue4m3_dynamic_t2",
+      "num_terms": 2,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e2m1_t2",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense_e2m1_t2"
+    },
+    {
+      "kind": "dense",
+      "policy": "TESSERA_NVFP4:resident",
+      "symbol": "tessera::fused_window_dense_e2m1_t2",
+      "tile_m": 0,
+      "shape": "M1:N248320:K2048",
+      "contract": "e2m1_group16_ue4m3_dynamic_t2",
+      "num_terms": 2,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e2m1_t2",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense_e2m1_t2"
+    }
+  ],
+  "batch_tokens": [
+    [
+      57487
+    ],
+    [
+      123
+    ],
+    [
+      123
+    ],
+    [
+      114
+    ]
+  ],
+  "batch_records": [
+    {
+      "kind": "dense",
+      "policy": "TESSERA_NVFP4:resident",
+      "symbol": "tessera::fused_window_dense_e2m1_t2",
+      "tile_m": 0,
+      "shape": "M4:N248320:K2048",
+      "contract": "e2m1_group16_ue4m3_dynamic_t2",
+      "num_terms": 2,
+      "state": "served",
+      "reason": null,
+      "decoder": "native_fused_window_dense_e2m1_t2",
+      "platform": "sm_121",
+      "kernel_schedule": "tessera::fused_window_dense_e2m1_t2"
+    }
+  ]
+}
