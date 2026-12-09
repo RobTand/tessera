@@ -7,12 +7,20 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from export_moe_write_support import _cpu_trellis_memo
 from _tied_vocab import CHOICES, CONFIG, CUDA_CONFIG, KEY, OWNER, SCALE, WIRE, cpu_repack, fp8_logits, source
 from serving_dispatch_support import runtime_modules
 from tessera import embedding_export, export_serving
 from tessera.fused import parse_fused
 from tessera.serving import lane
 from tessera.unit_artifact import read_unit_artifact
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoized_cpu_trellis():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(*_cpu_trellis_memo())
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)
