@@ -89,6 +89,43 @@ def test_routed_fp8_t2_export_admission(monkeypatch):
         export.project_expert_plan(shapes, config, {stack: choice})
 
 
+def _routed_full_k_contracts():
+    from tessera.metadata import ROUTES
+
+    return [(route["grids"][0], operator) for route in ROUTES.values()
+            for operator in route["activation_contracts"]
+            if ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_term_per_row_full_logical_k"]
+
+
+@pytest.mark.parametrize("grid,operator", _routed_full_k_contracts())
+def test_fit_tp_refuses_the_routed_stack_the_loader_refuses(grid, operator):
+    """#2406: a routed ``down`` is K-sharded at any TP above one, and the
+    loader refuses a full-logical-K operator there.  ``--fit-tp-size`` must
+    refuse the same stack with the loader's own sentence, or the export
+    prices a per-rank fit that no rank can serve."""
+    from tessera.serving.scheme import require_full_activation_k
+
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (256, 256) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
+    record = export.project_expert_plan(
+        shapes, config, {stack: {"grid": grid, "q256": 1024, "activation_contract": operator}})["stacks"][stack]
+    export.check_native_class_geometry(record, fit_tp_size=1)
+    with pytest.raises(ValueError) as loader:
+        require_full_activation_k(stack, operator, True)
+    with pytest.raises(SystemExit) as writer:
+        export.check_native_class_geometry(record, fit_tp_size=2)
+    assert str(writer.value) == str(loader.value)
+
+
+def test_an_unquantized_activation_has_no_full_k_scale():
+    """BF16 routes quantize no activation, so no K cut can need a collective;
+    the writer asks the rule of every routed stack, BF16 included."""
+    from tessera.serving.scheme import require_full_activation_k
+
+    assert require_full_activation_k("model.layers.0.mlp.experts", BF16_ACTIVATION_CONTRACT, True) is None
+
+
 def test_attestation_reads_only_the_platforms_an_export_is_priced_for():
     """A cell on another platform attests nothing for this export.
 
