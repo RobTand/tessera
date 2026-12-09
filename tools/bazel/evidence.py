@@ -6,8 +6,10 @@ evidence keep only what the code does:
 
 - **Imports** are import statements anywhere in a file (inside functions too),
   ``pytest_plugins`` entries, literal ``import_module``/``__import__``/
-  ``run_module`` names, and imports inside embedded Python snippets
-  (``python -c``, a script a test writes). A package's function-level imports
+  ``run_module``/``pytest.importorskip`` names (including
+  ``map(pytest.importorskip, (...))``), and imports inside embedded Python
+  snippets (``python -c``, a script a test writes). A package's function-level
+  imports
   are edges of the modules that hold the package (``import a``, ``from a
   import f``), not of its submodules: importing a.b runs a's body, never a's
   functions.
@@ -54,6 +56,7 @@ CONTRACT = SERVING + 'runtime_contract.json'
 LOCAL_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"\n]+)"', re.MULTILINE)
 IMPORT_LINE = re.compile(r'^\s*(import\s+[A-Za-z_][\w.]*|from\s+[A-Za-z_.][\w.]*\s+import\s+[\w*(])')
 NAME_IMPORTERS = frozenset({'import_module', '__import__', 'run_module'})
+LITERAL_IMPORTERS = NAME_IMPORTERS | frozenset({'importorskip'})
 MODULE_NAME = re.compile(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*')
 SCRIPT_IMPORT = re.compile(r'(?:^|[\s;"\'(])(?:from\s+([A-Za-z_][\w.]*)\s+import\s+([\w, ]+)|import\s+([A-Za-z_][\w., ]*))')
 SCRIPT_PATH = re.compile(r'[\w./-]*[\w-]\.(?:sh|py|json|txt|toml)\b')
@@ -186,21 +189,44 @@ def statement_imports(tree, path):
     return names
 
 
-def callee(call):
-    function = call.func
-    if isinstance(function, ast.Attribute):
-        return function.attr
-    if isinstance(function, ast.Name):
-        return function.id
+def _callee_name(node):
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Name):
+        return node.id
     return ''
 
 
+def callee(call):
+    return _callee_name(call.func)
+
+
+def _importer_name_arg(call, name):
+    if call.args:
+        return call.args[0]
+    if name == 'importorskip':
+        return next((keyword.value for keyword in call.keywords if keyword.arg == 'modname'), None)
+    return None
+
+
 def named_imports(tree):
-    """Literal names passed to import_module, __import__ or runpy.run_module."""
-    return {call.args[0].value for call in walk(tree)
-            if isinstance(call, ast.Call) and callee(call) in NAME_IMPORTERS and call.args
-            and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)
-            and MODULE_NAME.fullmatch(call.args[0].value)}
+    """Literal names passed to import_module, __import__, runpy.run_module or pytest.importorskip."""
+    names = set()
+    for call in walk(tree):
+        if not isinstance(call, ast.Call):
+            continue
+        name = callee(call)
+        if name in LITERAL_IMPORTERS:
+            arg = _importer_name_arg(call, name)
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and MODULE_NAME.fullmatch(arg.value):
+                names.add(arg.value)
+        elif (isinstance(call.func, ast.Name) and call.func.id == 'map'
+              and len(call.args) == 2 and _callee_name(call.args[0]) in LITERAL_IMPORTERS
+              and isinstance(call.args[1], LITERAL_ITERABLES)):
+            for item in call.args[1].elts:
+                if isinstance(item, ast.Constant) and isinstance(item.value, str) and MODULE_NAME.fullmatch(item.value):
+                    names.add(item.value)
+    return names
 
 
 def snippet_imports(nodes, path):
