@@ -86,7 +86,7 @@ container removal and no cleanup errors. `fresh-resume.stdout` reports a green
 GPU population and names `resumed.receipt.json`. This is a one-test transport
 canary, not qualification of the CUDA-gated surface.
 
-The sections below describe the hosted gate this replaced. Its populations, budgets and quarantine rules carry over into the Bazel runner (`tools/bazel/python_runner.py`); its scheduling does not.
+The populations, budgets and quarantine rules below come from the hosted gate that Bazel replaced. They carry over into the Bazel runner (`tools/bazel/python_runner.py`).
 
 ## CPU populations
 
@@ -94,56 +94,35 @@ Both lanes start with the selected test files. The bytes lane has no torch.
 `tests/conftest.py` reports files it cannot collect because their third-party
 dependencies are absent. It also proves byte-layer imports, the empty-denylist
 refusal, the shrink-only boundary allowlist, and the built wheel and sdist.
-The torch lane must report torch and zero uncollected modules. Both the runner
-and final aggregator enforce this, and setup asserts a CPU torch installation.
-The final summary quotes skip and uncollected counts, device details, CUDA
-allocation counts and verbatim skip reasons for each lane.
+The torch lane must report torch and zero uncollected modules. The runner
+enforces this, and setup asserts a CPU torch installation.
 The torch lane installs CPU torch 2.11.0 and Triton 3.8.0 from pinned
 requirements. Triton is needed to import native owners for CPU metadata tests;
-it does not make these runs CUDA qualification. Both set `CUDA_VISIBLE_DEVICES`
-to the empty string, disable pytest plugin autoload
-(`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`), and explicitly load `pytest_timeout`,
-`xdist.plugin`, and `gate_collect`. They use four xdist workers,
-`--dist loadgroup`, and one native thread per worker, within inherited CPU
-affinity. The collector groups connected consumers of module-scoped fixtures
-(within each file) and explicit `xdist_group` marks into components, so each
-shared fixture builds once while independent fixture groups can run on separate
-workers. Cases without module fixtures or group marks can share all workers.
-Files enter the scheduler longest first; `--no-loadscope-reorder` preserves
-that duration order instead of sorting files by their test counts.
+it does not make these runs CUDA qualification. The runner sets
+`CUDA_VISIBLE_DEVICES` to the empty string and one native math thread
+(`tools/bazel/runtime.py`). It disables pytest plugin autoload
+(`PYTEST_DISABLE_PLUGIN_AUTOLOAD=1`) and loads `gate_collect` and
+`pytest_timeout`. Each target runs one file. The collector groups connected
+consumers of module-scoped fixtures (within each file) and explicit
+`xdist_group` marks into components, so each shared fixture builds once, and
+it gives whole components to the target's Bazel shards ([bazel.md](bazel.md)).
 
-Every shard uploads JUnit, a verdict, and `--surface-json` output. Each shard
-writes its population outside the checkout to keep the measured source clean.
+Every target writes its `--surface-json` population outside the checkout to
+keep the measured source clean, and records each node's outcome and skip
+reasons in `test.outputs/inventory.json`.
 The population reports device presence, CUDA allocations, uncollected modules,
 and verbatim skip reasons. CUDA-gated tests skip on these runners. A CPU pass
 does not prove the CUDA population. The Flux GPU arm described above is not yet
 qualified. Until it is, the CUDA-gated surface has no qualified route.
 
-## Scheduling and verdicts
+## Timing tables
 
-The partition and retry code is adapted from PrismaBuild's hosted gate.
-`GATE_SHARDS` is the single per-lane shard setting, four. Full runs
-therefore use eight test jobs across `ubuntu-24.04` and `ubuntu-24.04-arm`.
-Hosted scheduling estimates use the larger architecture median per-file sum
-from both architecture assignments of retained file and grouped scheduling
-trials, excluding quarantined nodes. The optimized matched-reach fixture uses
-its hosted cached-fixture measurements. The earlier PrismaBuild estimate remains
-recorded as provenance.
-The master-merged trial refreshes observed file sums from hosted JUnit;
-unobserved files retain their prior measured estimates.
-`tools/ci/gate_refresh.py --manifest MANIFEST.json` replays this bootstrap
-refresh from retained artifacts. Growth is allowed only while the gate policy
-is absent at the PR base; subsequent budget changes must only tighten.
-The partition sorts files by recorded duration, then path, and assigns each
-to the least-loaded shard. Unknown files use the known p90, or one second for
-an empty inventory. Small PR selections use one shard per lane.
-
-The aggregate checks that every selected file belongs to exactly one shard in
-each lane. Verdicts must match the plan's base SHA, head SHA, population, mode,
-lane, and assignment. Exit 0 passes, 1 is a final test or budget failure, and
-75 means no verdict. A separate retry job reruns only missing verdicts, once.
-A later pass never erases an earlier failure. A full gate refuses an empty
-CPU population; an empty PR selection records that no tests were selected.
+`tools/ci/gate_durations.json` gives each test file's time in each lane, and node times for sharded files. The generator reads them to set shard counts, timeout classes and shard balance ([bazel.md](bazel.md)).
+`tools/ci/gate_refresh.py --manifest MANIFEST.json` refreshes the files that a manifest names from Bazel `test.xml` files. The manifest gives the tested commit and, for each `test.xml`, its BuildBuddy invocation, test label and shard.
+A file's lane time is its largest summed JUnit time over the runs, with every shard included. Quarantined nodes are left out. Node times come from sharded runs only.
+The tool refuses a run that is missing a shard, that has a failed case, or whose cases belong to another file. It records the commit, invocations, shards and `test.xml` digests under `bazel_source`.
+Files that no manifest names keep their earlier hosted estimates and the provenance of those estimates.
+The tool does not change budgets: `tools/ci/gate_policy.py` refuses budget growth.
 
 ## Per-test budgets and quarantine
 
