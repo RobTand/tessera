@@ -3574,7 +3574,6 @@ ts_py_library(
         "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
         "test_routed_gate_direct_vllm.py",
-        "test_routed_gate_framing.py",
         "test_routed_gate_native_artifact.py",
         "test_routed_gate_netdata_phases.py",
         "test_routed_gate_staged_store.py",
@@ -12949,7 +12948,6 @@ ts_py_library(
         "test_routed_fused_e2m1_t2.py",
         "test_routed_fused_window.py",
         "test_routed_gate_direct_vllm.py",
-        "test_routed_gate_framing.py",
         "test_routed_gate_native_artifact.py",
         "test_routed_gate_netdata_phases.py",
         "test_routed_gate_staged_store.py",
@@ -23115,43 +23113,11 @@ ts_py_library(
     ],
     deps = [
         "//experiments:t8r_speed/declared_inputs",
-        ":declared_inputs_support",
-        ":routed_gate_staged_store_support",
-    ],
-)
-
-ts_py_test(
-    name = "test_routed_gate_framing",
-    path = "tests/test_routed_gate_framing.py",
-    library = ":test_routed_gate_framing_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_routed_gate_framing.bytes",
-    path = "tests/test_routed_gate_framing.py",
-    library = ":test_routed_gate_framing_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_routed_gate_framing_lib",
-    srcs = [
-        "test_routed_gate_framing.py",
-    ],
-    deps = [
-        "//experiments:t8r_speed/declared_inputs",
         "//src/tessera:__init__",
         "//src/tessera:errors",
-        "//src/tessera:fused",
+        "//src/tessera:fused_frame",
+        ":declared_inputs_support",
+        ":routed_gate_staged_store_support",
     ],
 )
 
