@@ -19,6 +19,7 @@ Run tools/bazel/generate.sh after adding a module, test, import or fixture.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections import defaultdict
 import json
 import math
@@ -30,8 +31,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evidence import (CONTRACT, HANDWRITTEN, PACKAGES, ROOT, Evidence, is_test, is_test_side,  # noqa: E402
-                      package_of, repository_files)
+from evidence import (CONTRACT, HANDWRITTEN, PACKAGES, ROOT, Evidence, callee,  # noqa: E402
+                      import_names, is_module, is_test, is_test_side, package_of, repository_files)
 from graph import CONFTEST, Graph, strongly_connected  # noqa: E402
 import graph_rs  # noqa: E402
 from shard_count import component_limit  # noqa: E402
@@ -221,6 +222,70 @@ def generate(root=ROOT, files=None):
     return rendered
 
 
+BYTES_LANE = 'tools/bazel/bytes_lane.bzl'
+
+
+def bytes_uncollectable(root, files):
+    """{test file: why} for the test files that cannot collect a test in the bytes lane.
+
+    A file is listed only when module-level code it always runs imports, or
+    passes to a module-level importorskip, a package that only the torch lane
+    installs: in the file itself, or through module-level imports in every
+    repository module a name can resolve to and in that module's package
+    __init__ files. A name resolves only through the roots on every test's
+    sys.path (the repository, src/ and tests/), never through a directory one
+    test adds, and a top-level name of the standard library or of a bytes-lane
+    package resolves to nothing. An import under if, try, with or def proves
+    nothing, and neither does a name that resolves nowhere, so such a file
+    keeps its target.
+    """
+    lanes = {lane: {name.lower().replace('-', '_') for name in names} for lane, names in lane_packages(root).items()}
+    torch_only, installed = lanes['torch'] - lanes['bytes'], set(sys.stdlib_module_names) | lanes['bytes']
+    aliases = defaultdict(set)
+    for path in filter(is_module, files):
+        parts = path.removesuffix('.py').removesuffix('/__init__').split('/')
+        for name in {'.'.join(parts), *(['.'.join(parts[1:])] if parts[0] in ('src', 'tests') else [])} - {''}:
+            aliases[name].add(path)
+    file_set, found = set(files), {}
+
+    def needs(path):
+        if path not in found:
+            found[path] = None  # an import cycle proves nothing
+            parts = path.split('/')
+            inits = ['/'.join(parts[:end]) + '/__init__.py' for end in range(1, len(parts))]
+            found[path] = next(filter(None, (needs(init) for init in inits if init in file_set)), None) or own(path)
+        return found[path]
+
+    def own(path):
+        for node in ast.parse((root / path).read_text()).body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for name in sorted(import_names(node, path)):
+                    if name.split('.', 1)[0] in torch_only:
+                        return f'imports {name}'
+                    targets = set() if name.split('.', 1)[0] in installed else aliases.get(name, set()) - {path}
+                    if targets and all(needs(target) for target in sorted(targets)):
+                        return f'imports {name}, which {needs(min(targets))}'
+            elif isinstance(node, (ast.Expr, ast.Assign)) and isinstance(node.value, ast.Call) \
+                    and callee(node.value) == 'importorskip':
+                call = node.value
+                name = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == 'modname'), None)
+                if isinstance(name, ast.Constant) and isinstance(name.value, str) \
+                        and name.value.split('.', 1)[0] in torch_only:
+                    return f'skips without {name.value}'
+        return None
+
+    return {path: reason for path in sorted(files) if is_test(path) and (reason := needs(path))}
+
+
+def render_bytes_lane(table):
+    lines = [HEADER, '"""Test files that cannot collect a test in the bytes lane, with the import that',
+             'needs a torch-lane package (build_files.bytes_uncollectable). Their `.bytes`',
+             'target is `manual`: it would start a sandbox to collect nothing."""\n',
+             'BYTES_UNCOLLECTABLE = {', *(f'    {json.dumps(path)}: {json.dumps(why)},' for path, why in table.items()),
+             '}']
+    return '\n'.join(lines) + '\n'
+
+
 def render_lanes(packages, conftest):
     lines = [HEADER, '"""The pip packages each hosted gate lane installs, and the shared conftest."""\n']
     for lane in LANES:
@@ -288,6 +353,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         generated = generate(args.root)
+        # Python reads the table whichever engine wrote the BUILD files.
+        generated[BYTES_LANE] = render_bytes_lane(bytes_uncollectable(args.root, repository_files(args.root)))
     except GenerationError as error:
         sys.exit(f'Cannot generate BUILD files: {error}')
     outputs = {str(output_path(args.root, key).relative_to(args.root)): text
