@@ -601,11 +601,11 @@ def _b_scale(fam: int, P: str) -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def nax_kernel(kind: str, item: str, fams: tuple, a_ct: str, tm: int, tn: int, wb: int, tr: int, ar: int,
+def nax_kernel(kind: str, fams: tuple, a_ct: str, tm: int, tn: int, wb: int, tr: int, ar: int,
                rmax: int, lockstep: bool) -> Kernel:
     """One (work item = M tile of an expert's pairs, N tile of ``tn`` weight rows) per threadgroup of 4 simdgroups.
 
-    Grid ``(ceil(rows / tn) * 128, n_items)``.  The work items are the route kernel's buckets (``item`` sorted);
+    Grid ``(ceil(rows / tn) * 128, n_items)``.  The work items are the route kernel's buckets (sorted);
     bucket ``n_experts`` (ids out of range) writes NaN rows and reads nothing.
     """
     tn_code = tn // ar
@@ -724,10 +724,10 @@ def nax_kernel(kind: str, item: str, fams: tuple, a_ct: str, tm: int, tn: int, w
     }}
     """
     src = f"\n    {_dims(body)}{body}"
-    inputs = ["x", *_ITEM_INPUTS[item]]
+    inputs = ["x", *_ITEM_INPUTS["sorted"]]
     for P, f in zip(prefixes, fams):
         inputs += _proj_inputs(P, f, lut_name)
-    name = (f"tk_nax_{kind}_{item}_{'_'.join(FAM_NAME[f] for f in fams)}_{a_ct}_tm{tm}_tn{tn}_wb{wb}_ar{ar}"
+    name = (f"tk_nax_{kind}_sorted_{'_'.join(FAM_NAME[f] for f in fams)}_{a_ct}_tm{tm}_tn{tn}_wb{wb}_ar{ar}"
             f"_r{rmax}_ls{int(lockstep)}")
     return _kernel(name, src, inputs + ["dims"], nax=True)
 

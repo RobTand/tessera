@@ -391,14 +391,14 @@ def metal_dense_gemv(arrs: MetalArrays, x2: mx.array, out_dtype, cfg: "mk.Decode
     return _decode("linear", "dense", (arrs,), cfg, x2, {}, -(-m // cfg.mt), m, out_dtype, M=m)
 
 
-def _nax(kind: str, item: str, projs, x2: mx.array, routing: dict, n_items: int, n_out: int, out_dtype,
+def _nax(kind: str, projs, x2: mx.array, routing: dict, n_items: int, n_out: int, out_dtype,
          tm: int, tn: int, lockstep: bool = False, **dims) -> mx.array:
     first = projs[0]
     if first.cols % mk.KT:
         raise GrammarError(f"NAX reads K in steps of {mk.KT}; K = {first.cols}")
     first.require_item(tn // first.arity, f"NAX tn {tn}")
     prefixes = ("g_", "u_") if kind == "gate_up" else ("",)
-    kern = mk.nax_kernel(kind, item, tuple(p.fam for p in projs), mk.ACT[x2.dtype], tm, tn, first.window_bits,
+    kern = mk.nax_kernel(kind, tuple(p.fam for p in projs), mk.ACT[x2.dtype], tm, tn, first.window_bits,
                          TILE_ROWS, first.arity, max(p.rate_max for p in projs), lockstep)
     bound = {"x": x2, **routing}
     named = dict(K=first.cols, rows=first.rows, code_rows=first.code_rows, rows_p=first.rows_p, **dims)
@@ -534,9 +534,9 @@ def metal_routed_swiglu(ra: MetalRoutedArrays, x: mx.array, inds: mx.array, out_
         seg, tiles, order = _route(flat, ra.n_experts, (plan.tm,))
         routing = {"tile_off": tiles[plan.tm], "seg_off": seg, "order": order}
         n_items = n_items_bound(n_pairs, ra.n_experts, plan.tm)
-        h = _nax("gate_up", "sorted", (ra.gate, ra.up), x2, routing, n_items, n_pairs, mx.float32, plan.tm, plan.tn,
+        h = _nax("gate_up", (ra.gate, ra.up), x2, routing, n_items, n_pairs, mx.float32, plan.tm, plan.tn,
                  ra.lockstep, **dims)
-        y = _nax("linear", "sorted", (ra.down,), h, routing, n_items, n_pairs, out_dtype, plan.tm, plan.tn, **dims)
+        y = _nax("linear", (ra.down,), h, routing, n_items, n_pairs, out_dtype, plan.tm, plan.tn, **dims)
     return y.reshape(*lead, k, ra.down.rows)
 
 

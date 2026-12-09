@@ -356,7 +356,7 @@ def test_an_over_budget_threadgroup_schedule_is_refused_by_name():
     with pytest.raises(ValueError, match=r"tk_linear_dense_bf16_rb32_mt16_s8_g4.*threadgroup memory exceed the 32768 B"):
         mk.decode_kernel("linear", "dense", (mk.FAM_BF16,), mk.DecodeCfg(32, 16, 8, 4), 14, 512, 1, 4, False)
     with pytest.raises(ValueError, match=r"tk_nax_linear_sorted_bf16_float_tm128_tn256.*exceed the 32768 B"):
-        mk.nax_kernel("linear", "sorted", (mk.FAM_BF16,), "float", 128, 256, 14, 512, 1, 4, False)
+        mk.nax_kernel("linear", (mk.FAM_BF16,), "float", 128, 256, 14, 512, 1, 4, False)
     assert mk.threadgroup_bytes("threadgroup float a[16];\n threadgroup uchar b[8];") == 72
     with pytest.raises(ValueError, match="matched"):
         mk.threadgroup_bytes("threadgroup float a[4][4];")
