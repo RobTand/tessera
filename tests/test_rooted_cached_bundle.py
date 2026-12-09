@@ -89,7 +89,7 @@ def mixed_producer_inputs(tmp_path_factory):
     packages = {seal: {'path': str(package), 'sha256': seal} for package, seal in sealed.values()}
     weight = torch.randn(DIM, DIM, generator=torch.Generator().manual_seed(74)).bfloat16()
     blob = encode_linear(weight.float(), grid=E4M3_GRID, q256=1024,
-                         name='TESSERA_E4M3_K1_R1024', verify=False).blob
+                         name='TESSERA_E4M3_K1_R1024', verify=False, scale_refit=0).blob
     dense = {f'model.layers.0.feed_forward.{role}.weight': weight for role in ('w1', 'w3', 'w2')}
     tensors = {**dense, **{f'{STACK}.0.{role}.weight': weight for role in ('w1', 'w3', 'w2')}}
     save_file({name: value.clone() for name, value in tensors.items()}, str(source / 'model.safetensors'))
