@@ -19,6 +19,7 @@ pub const SERVING: &str = "src/tessera/serving/";
 pub const CSRC: &str = "src/tessera/serving/csrc/";
 pub const CONTRACT: &str = "src/tessera/serving/runtime_contract.json";
 const NAME_IMPORTERS: [&str; 3] = ["import_module", "__import__", "run_module"];
+const LITERAL_IMPORTERS: [&str; 4] = ["import_module", "__import__", "run_module", "importorskip"];
 const LAUNCHERS: &[&str] = &[
     "run",
     "Popen",
@@ -242,15 +243,19 @@ pub fn read_text(path: &std::path::Path, replace: bool) -> Result<String> {
     })
 }
 
-fn callee(tree: &Tree, call: Id) -> &str {
-    let K::Call { func, .. } = tree.k(call) else {
-        return "";
-    };
-    match tree.k(*func) {
+fn callee_name(tree: &Tree, node: Id) -> &str {
+    match tree.k(node) {
         K::Attribute { attr, .. } => attr,
         K::Name { id, .. } => id,
         _ => "",
     }
+}
+
+fn callee(tree: &Tree, call: Id) -> &str {
+    let K::Call { func, .. } = tree.k(call) else {
+        return "";
+    };
+    callee_name(tree, *func)
 }
 
 /// Whether `ast.unparse(func)` ends with "path.join".
@@ -388,19 +393,52 @@ fn statement_imports(tree: &Tree, nodes: &[Id], path: &str) -> Set {
 }
 
 fn named_imports(tree: &Tree, nodes: &[Id]) -> Set {
-    nodes
-        .iter()
-        .filter_map(|&call| {
-            let K::Call { args, .. } = tree.k(call) else {
-                return None;
-            };
-            if !NAME_IMPORTERS.contains(&callee(tree, call)) {
-                return None;
+    let mut names = Set::default();
+    for &call in nodes {
+        let K::Call {
+            func,
+            args,
+            keywords,
+        } = tree.k(call)
+        else {
+            continue;
+        };
+        let name = callee_name(tree, *func);
+        if LITERAL_IMPORTERS.contains(&name) {
+            let arg = args.first().copied().or_else(|| {
+                (name == "importorskip").then(|| {
+                    keywords.iter().find_map(|&kw| match tree.k(kw) {
+                        K::Keyword { arg, value } if arg.as_deref() == Some("modname") => {
+                            Some(*value)
+                        }
+                        _ => None,
+                    })
+                })?
+            });
+            if let Some(arg) = arg
+                && let Some(value) = tree.str_const(arg)
+                && MODULE_NAME.is_match(value)
+            {
+                names.insert(value.to_string());
             }
-            let value = tree.str_const(*args.first()?)?;
-            MODULE_NAME.is_match(value).then(|| value.to_string())
-        })
-        .collect()
+        } else if tree.name_id(*func) == Some("map")
+            && args.len() == 2
+            && LITERAL_IMPORTERS.contains(&callee_name(tree, args[0]))
+        {
+            let elts = match tree.k(args[1]) {
+                K::Tuple { elts, .. } | K::List { elts, .. } | K::Set { elts } => elts.as_slice(),
+                _ => &[],
+            };
+            for &item in elts {
+                if let Some(value) = tree.str_const(item)
+                    && MODULE_NAME.is_match(value)
+                {
+                    names.insert(value.to_string());
+                }
+            }
+        }
+    }
+    names
 }
 
 fn parse_snippets(text: &str) -> Vec<Tree> {
