@@ -19,7 +19,7 @@ The workflow replaces `Mergifyio/gha-mergify-ci` and removes `scopes-upload`, wh
 - **Bazel.** It starts `tools/ci/bazel_gate.py` on a Remote Bazel runner through `tools/ci/remote_gate.py`.
   - bazel-diff v70.0.2 selects the impacted targets.
   - A change to Bazel's own inputs (`MODULE.bazel`, its lock, `.bazelrc`, the root `BUILD.bazel`, `tools/bazel/**`), to `tests/conftest.py`, to `gate.yml` or to the gate scripts tests everything.
-    For `tools/bazel/test_inputs.bzl`, bazel-diff selects the rules whose inputs changed. A change to the full shard planner selects every test.
+    For `tools/bazel/test_inputs.bzl` and `tools/bazel/bytes_lane.bzl`, bazel-diff selects the rules whose inputs or tags changed; an edit that changes no rule hash tests everything. A change to the full shard planner selects every test.
   - A Python file no target holds fails the gate: the BUILD files are stale. Any other file no target reads selects nothing.
   - Detection that can't establish what to test fails the gate; it never passes empty.
   - The initial PR runner and each selected shard combine their assigned tests and build targets with `bazel test --build_tests_only=false --test_tag_filters=-manual`. Bazel builds explicitly named manual tests and excludes them from execution. A nonzero exit fails the gate even if every selected test reports `PASSED`. The failure message lists the requested build targets. If the selection contains only build targets, the gate runs `bazel build`.
