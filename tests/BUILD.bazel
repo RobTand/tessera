@@ -3437,7 +3437,6 @@ ts_py_library(
         "test_moe_execution.py",
         "test_moe_greedy_smoke_pair_containers.py",
         "test_moe_greedy_smoke_rule.py",
-        "test_moe_wire_layout.py",
         "test_moe_wire_weight_error_controls.py",
         "test_mtp_draft_lifetime.py",
         "test_mtp_draft_shards.py",
@@ -3681,7 +3680,6 @@ ts_py_library(
         "test_step4_route_qualification.py",
         "test_stock.py",
         "test_stock_declared_format.py",
-        "test_stock_input_scale_join.py",
         "test_stock_interface.py",
         "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
@@ -8191,7 +8189,9 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
         "//src/tessera:control",
+        "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:fused",
         "//src/tessera:moe_execution",
@@ -12813,7 +12813,6 @@ ts_py_library(
         "test_moe_execution.py",
         "test_moe_greedy_smoke_pair_containers.py",
         "test_moe_greedy_smoke_rule.py",
-        "test_moe_wire_layout.py",
         "test_moe_wire_weight_error_controls.py",
         "test_mtp_draft_lifetime.py",
         "test_mtp_draft_shards.py",
@@ -13055,7 +13054,6 @@ ts_py_library(
         "test_step4_route_qualification.py",
         "test_stock.py",
         "test_stock_declared_format.py",
-        "test_stock_input_scale_join.py",
         "test_stock_interface.py",
         "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
@@ -16076,43 +16074,6 @@ ts_py_library(
     deps = [
         "//experiments:moe_greedy_smoke",
         "//src/tessera:serving/contract",
-    ],
-)
-
-ts_py_test(
-    name = "test_moe_wire_layout",
-    path = "tests/test_moe_wire_layout.py",
-    library = ":test_moe_wire_layout_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_moe_wire_layout.bytes",
-    path = "tests/test_moe_wire_layout.py",
-    library = ":test_moe_wire_layout_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_moe_wire_layout_lib",
-    srcs = [
-        "test_moe_wire_layout.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:alphabet",
-        "//src/tessera:errors",
-        "//src/tessera:export",
-        "//src/tessera:fused",
-        "//src/tessera:moe_layout",
     ],
 )
 
@@ -29963,41 +29924,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_stock_input_scale_join",
-    path = "tests/test_stock_input_scale_join.py",
-    library = ":test_stock_input_scale_join_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_stock_input_scale_join.bytes",
-    path = "tests/test_stock_input_scale_join.py",
-    library = ":test_stock_input_scale_join_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_stock_input_scale_join_lib",
-    srcs = [
-        "test_stock_input_scale_join.py",
-    ],
-    deps = [
-        "//experiments:export_stock_compressed",
-        "//src/tessera:__init__",
-        "//src/tessera:errors",
-        "//src/tessera:fused",
-    ],
-)
-
-ts_py_test(
     name = "test_stock_interface",
     path = "tests/test_stock_interface.py",
     library = ":test_stock_interface_lib",
@@ -30115,6 +30041,10 @@ ts_py_library(
     ],
     deps = [
         "//experiments:export_stock_compressed",
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:fused",
     ],
 )
 

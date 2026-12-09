@@ -396,14 +396,43 @@ def test_the_prefill_gemm_copies_a_strided_activation_and_is_off_the_served_path
         "tessera_gemm's docstring must say a non-contiguous x is copied")
 
 
-@pytest.mark.parametrize("reader", ["dequant", "sliced", "wide", "gemm"])
-def test_packed_fields_at_the_last_byte(reader):
+LAST_BYTE_READERS = ("dequant", "sliced", "wide", "gemm")
+
+
+@pytest.fixture(scope="module")
+def last_byte_failures():
+    import json
     import subprocess
 
-    # Interpreter mode affects the Triton module for the lifetime of the process.
-    subprocess.run([sys.executable, "-c",
-                    "import runpy, sys; runpy.run_path(sys.argv[1])['_check_last_byte'](sys.argv[2])",
-                    __file__, reader], env={**os.environ, "TRITON_INTERPRET": "1"}, check=True)
+    # Interpreter mode affects the Triton module for the lifetime of the process,
+    # so one interpreted process checks every reader and reports each one.
+    out = subprocess.run([sys.executable, "-c",
+                          "import json, runpy, sys; print(json.dumps("
+                          "runpy.run_path(sys.argv[1])['_check_last_bytes'](sys.argv[2:])))",
+                          __file__, *LAST_BYTE_READERS], env={**os.environ, "TRITON_INTERPRET": "1"},
+                         check=True, stdout=subprocess.PIPE, text=True).stdout
+    return json.loads(out.splitlines()[-1])
+
+
+@pytest.mark.parametrize("reader", LAST_BYTE_READERS)
+def test_packed_fields_at_the_last_byte(reader, last_byte_failures):
+    assert last_byte_failures[reader] is None, last_byte_failures[reader]
+
+
+def _check_last_bytes(readers):
+    """``reader -> None`` or its failure; each reader runs on the unwrapped load."""
+    from triton.runtime.interpreter import _interpreter
+
+    failures, load = {}, _interpreter.load
+    for reader in readers:
+        try:
+            _check_last_byte(reader)
+            failures[reader] = None
+        except Exception as exc:
+            failures[reader] = f"{type(exc).__name__}: {exc}"
+        finally:
+            _interpreter.load = load
+    return failures
 
 
 def _check_last_byte(reader):
