@@ -8208,8 +8208,9 @@ exact `int`), checks CUDA sign bounds over `set(rates)` on that exact-`int`
 path, and keeps fallback sign checks lazy behind the CUDA dispatch conditions
 (`target.type == "cuda"`, `widest <= 8`, `span == 1`). `wire.pack_body` and
 `wire.unpack_body` both call `grammar.require_span_rates`, which refuses a
-rate that is a bool or has no `__index__`, such as `2.0` (numpy cut it to
-`int64`; tessera#2666), and a zero-rate column at `span > 1` (its label bits
+rate that `operator.index` refuses, such as `2.0` or a float tensor element
+(numpy cut it to `int64`; tessera#2666), or a bool of any dtype, and a
+zero-rate column at `span > 1`, in one pass over the rates (its label bits
 would be written but not read, shifting every later column; tessera#2663). Wire bytes,
 `encoder_fixture_id()`, `runtime_contract.json`, and the `src/tessera/` import
 graph (`U 13.2% → 13.2%`, `SCC max 1 → 1`) are unchanged. On GB10 (`sm_121a`,

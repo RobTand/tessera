@@ -29,7 +29,7 @@ from fractions import Fraction
 from functools import lru_cache
 from itertools import repeat
 import math
-from operator import is_
+from operator import index, is_
 
 from .errors import GrammarError
 
@@ -608,14 +608,25 @@ def require_span_rates(rates, span: int) -> None:
     ``field_widths(0, span)`` still spends a label bit on every non-first
     position, while a zero-rate column is read as storing nothing; the reader
     would then decode every later column from the wrong bit offset.  The
-    writer and the reader both call this, so the two cannot disagree.
+    writer and the reader both call this, so the two cannot disagree.  One
+    pass, so a one-shot iterable is checked whole.
     """
-    if not all(hasattr(kind, "__index__") and kind is not bool for kind in set(map(type, rates))):
-        raise TypeError(f"a BODY rate is an integer, not a bool or a float: rates {tuple(rates)}")
-    if span > 1 and any(rate == 0 for rate in rates):
+    values = rates if _is_exact_int_seq(rates) else tuple(map(_body_rate, rates))
+    if span > 1 and 0 in values:
         raise GrammarError(
-            f"zero-rate column at span {span} in rates {tuple(rates)}: a span above 1 stores label bits for it"
+            f"zero-rate column at span {span} in rates {tuple(values)}: a span above 1 stores label bits for it"
         )
+
+
+def _body_rate(rate) -> int:
+    """``rate`` as an ``int``.  ``operator.index``, not the type's ``__index__``
+    attribute: a tensor or an array has the attribute whatever its dtype."""
+    if type(rate) is bool or str(getattr(rate, "dtype", "")) in ("bool", "torch.bool"):
+        raise TypeError(f"a BODY rate is an integer, not a bool: {rate!r}")
+    try:
+        return index(rate)
+    except TypeError:
+        raise TypeError(f"a BODY rate is an integer, not {rate!r}") from None
 
 
 def require_column_groups(cols: int, half: int) -> None:
