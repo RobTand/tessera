@@ -9,9 +9,11 @@ prefix".  The first three are alphabet properties and are tested here.
 from __future__ import annotations
 
 import itertools
+from math import erf, sqrt
 
 import pytest
 
+from tessera import alphabet
 from tessera.alphabet import (
     E2M1_VALUES,
     GAUSSIAN_SOURCE,
@@ -189,3 +191,29 @@ def test_derived_anchors_beat_the_reviewed_fixture_at_matched_scale():
     # meaningful comparator rather than an arbitrary tuple.
     order = value_order()
     assert tuple(order.index(c) for c in fixture) == (0, 2, 4, 6, 8, 10, 12, 15)
+
+
+def _bisection_ppf(p):
+    """The original 64-step bisection over [-8, 8], verbatim: the oracle the cached source must match."""
+    lo, hi = -8.0, 8.0
+    for _ in range(64):
+        mid = (lo + hi) / 2
+        if 0.5 * (1 + erf(mid / sqrt(2))) < p:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 16, 17, 1 << 12, 1 << 14])
+def test_gaussian_source_is_the_bisection_bit_for_bit(count):
+    """Cache and early stop move no bit, signed zeros included."""
+    alphabet._gaussian_unit_source.cache_clear()
+    unit = [_bisection_ppf((index + 0.5) / count) for index in range(count)]
+    with alphabet.use_alphabet_engine(None):
+        for sigma in (0.0, -0.0, 1.0, 0.5, 1.25, 1.7, -1.0, -1.5, 1):
+            got = GAUSSIAN_SOURCE(count, sigma)
+            assert type(got) is tuple
+            assert [x.hex() for x in got] == [(sigma * x).hex() for x in unit], (count, sigma)
+        info = alphabet._gaussian_unit_source.cache_info()
+    assert (info.misses, info.hits) == (1, 8)
