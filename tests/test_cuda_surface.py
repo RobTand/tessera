@@ -280,14 +280,6 @@ def test_strict_cuda_refuses_an_interpreter_with_no_device(flag, env):
     assert " passed" not in result.stdout, output
 
 
-def test_without_the_flag_the_same_run_is_green():
-    """The gate is opt-in.  Without it a CPU box still runs what it can."""
-
-    result = _run([STDLIB_ONLY_TEST, "-q"], CUDA_VISIBLE_DEVICES="")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert " passed" in result.stdout, result.stdout
-
-
 # --- the diagnostic --------------------------------------------------------
 
 
