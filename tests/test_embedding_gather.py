@@ -634,6 +634,12 @@ def test_qwen4_embedding_gather_with_cached_units_and_partition(tmp_path, monkey
     embed_groups = [g for g in merged_qconfig["config_groups"].values() if QWEN4_TARGET in g["targets"]]
     assert len(embed_groups) == 1 and embed_groups[0]["scheme"]["structure"] == "embedding_gather"
     assert merged_manifest["totals"]["per_rank"]["ranks"] == base_manifest["totals"]["per_rank"]["ranks"]
+    # The merged checkpoint says what the whole cached export says.
+    whole_config = json.loads((cached_out / "config.json").read_text())
+    assert json.loads((merged / "config.json").read_text()) == whole_config
+    assert sorted(merged_qconfig["ignore"]) == sorted(whole_config["quantization_config"]["ignore"])
+    whole_manifest = json.loads((cached_out / "tessera_serving_manifest.json").read_text())
+    assert merged_manifest["modules"] == whole_manifest["modules"]
 
     # 4. The merge prices the embedding from its wire, and only the part that wrote it claims its bytes.
     owner, other = (part0, part1) if QWEN4_TARGET in json.loads(
