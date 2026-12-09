@@ -30,7 +30,7 @@ def _register_cuda_fp4_op():
     return vllm_stubbed
 
 
-def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_scale=1.0):
+def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_scale=1.0, options=()):
     """Export a source tied vocabulary for TP2 at ``platform``; return the source and output directories."""
     src, out = tmp_path / "source", tmp_path / "out"
     src.mkdir()
@@ -41,7 +41,7 @@ def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_s
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({KEY: spec}))
     args = ["export", str(src), str(out), "--device", "cpu", "--layers", "0", "--fit-tp-size", "2",
-            "--allow-unserveable", "--target-platform", platform, "--plan-json", str(plan)]
+            "--allow-unserveable", "--target-platform", platform, "--plan-json", str(plan), *options]
     if spec["grid"] == "E2M1x2":
         scales = tmp_path / "scale.safetensors"
         save_file({OWNER + ".input_global_scale": torch.tensor(scale)}, scales)
@@ -51,6 +51,17 @@ def export_checkpoint(tmp_path, monkeypatch, spec, platform, scale=1.0, weight_s
     monkeypatch.setattr(sys, "argv", args)
     export_serving.main()
     return src, out
+
+
+@pytest.mark.parametrize("options", [
+    ("--partition", "0/2", "--partition-runtime-image", "unused"),
+    ("--cached-units", "unused/manifest.json"),
+    ("--require-lane", "unused"),
+])
+def test_tied_vocab_refuses_split_and_cached_exports(tmp_path, monkeypatch, options):
+    with pytest.raises(SystemExit, match="tied_vocab does not support --partition, --cached-units or --require-lane"):
+        export_checkpoint(tmp_path, monkeypatch, CHOICES[0], "gfx1201", options=options)
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.fixture
