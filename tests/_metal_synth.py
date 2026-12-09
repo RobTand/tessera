@@ -56,10 +56,13 @@ def add_table(bank: mp.MetalTableBank, row: np.ndarray) -> str:
 
 def synth_planes(family: str, rows: int, cols: int, q256: int, seed: int = 0, *, rates=None,
                  initial_state: bool = True, nan_codes: bool = False, bank: "mp.MetalTableBank | None" = None,
-                 table_seed: "int | None" = None, layout_seed: "int | None" = None, row_scale: float = 0.01):
+                 table_seed: "int | None" = None, layout_seed: "int | None" = None, row_scale: float = 0.01,
+                 cut: "bool | None" = None):
     """``(planes, bank)`` of a random ``rows x cols`` unit on the wire of ``family``.
 
     ``layout_seed`` fixes the column rates and permutation, so two units with one seed are in lockstep.
+    ``cut``: the last tile cut (:func:`cut_tail`); by default as ``metal_planes`` prepares the family,
+    an E2M1 unit cut and a CHANNEL unit whole.  The words are the same either way.
     """
     rng = np.random.default_rng(seed)
     lrng = np.random.default_rng(seed if layout_seed is None else layout_seed + 10 ** 6)
@@ -90,19 +93,35 @@ def synth_planes(family: str, rows: int, cols: int, q256: int, seed: int = 0, *,
         rows_p=n_tiles * TILE_ROWS, perm=mp._frozen(perm), runs=mp._frozen(np.array(runs, np.int32)),
         initial_state=mp._frozen(init), row_offset=0, table_key=key, **scales)
     mp.validate_metal_planes(planes, bank)
-    return planes, bank
+    return (cut_tail(planes, bank) if (ar == 2 if cut is None else cut) else planes), bank
 
 
 def with_words(planes, words: np.ndarray):
     return dataclasses.replace(planes, words=mp._frozen(words))
 
 
+def cut_tail(planes, bank: mp.MetalTableBank):
+    """``planes`` with the last tile cut to whole ``TAIL_ROWS // arity`` code rows: of each column's
+    chunk in that tile, only the first ``held / 32 * rate`` words stay (tessera#2695)."""
+    tail = mp.TAIL_ROWS // planes.arity
+    rows_p = -(-planes.code_rows // tail) * tail
+    held = rows_p - (planes.n_tiles - 1) * TILE_ROWS
+    start = (planes.n_tiles - 1) * planes.tile_words
+    last = planes.words[start:]
+    chunks = [last[w0 + j * 16 * rate:][:held // 32 * rate] for rate, _, n, w0 in planes.runs.tolist() for j in range(n)]
+    out = dataclasses.replace(planes, rows_p=rows_p, words=mp._frozen(np.concatenate([planes.words[:start], *chunks])))
+    mp.validate_metal_planes(out, bank)
+    return out
+
+
 def synth_routed(family: str, n_experts: int, hidden: int, inter: int, q256, seed: int = 0, *,
-                 per_expert_tables: bool = False, lockstep: bool = True, strata: "tuple | None" = None):
+                 per_expert_tables: bool = False, lockstep: bool = True, strata: "tuple | None" = None,
+                 cut: "bool | None" = None):
     """``(stack, bank)``: a routed layer of random experts.
 
     ``q256``: one rung, or ``(gate, up, down)`` (w13 != w2).  ``strata``: one rung per expert (every
-    projection).  ``lockstep``: gate and up share every expert's rates and permutation.
+    projection).  ``lockstep``: gate and up share every expert's rates and permutation.  ``cut``: as
+    :func:`synth_planes`.
     """
     q = (q256,) * 3 if isinstance(q256, int) else tuple(q256)
     bank = mp.MetalTableBank()
@@ -115,7 +134,7 @@ def synth_routed(family: str, n_experts: int, hidden: int, inter: int, q256, see
             layout = seed * 7919 + e * 31 + (0 if lockstep else p) if p < 2 else None
             planes, _ = synth_planes(family, rows, cols, rung, seed=seed * 100003 + p * 1009 + e, bank=bank,
                                      table_seed=1000 * p + e + 1 if per_expert_tables else 0, layout_seed=layout,
-                                     initial_state=False)
+                                     initial_state=False, cut=cut)
             experts.append(planes)
         per_proj.append(experts)
     keys = [[pl.table_key for pl in experts] for experts in per_proj]
