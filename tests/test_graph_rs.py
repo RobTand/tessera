@@ -406,6 +406,10 @@ def _edge_tree(root):
         'src/tessera/serving/csrc/k.cu': '#include "k.cuh"\n',
         'src/tessera/serving/csrc/k.cuh': '',
         'src/tessera/pkg/helper.py': '',
+        # A relative importer name with a computed package names every module it can end (#2591).
+        'src/tessera/pkg/relative_parts.py': ('from importlib import import_module\n'
+                                              'import_module(".helper", __name__ + "_parts")\n'
+                                              'import_module("..pkg.thing", __name__ + "_parts")\n'),
         'tools/helper.py': 'print(1)\r\nimport tessera.pkg.thing\r\n',
         'tools/run.sh': 'python -c "import tessera.pkg.sibling" tools/helper.py\n',
         'data/table.json': '{}', 'data/a.json': '{}', 'data/real': '',
@@ -431,6 +435,17 @@ def test_rust_matches_python_on_syntax_edge_cases(tools, rust, tmp_path, monkeyp
     assert facts['scripts'] == {path: [sorted(modules), sorted(named)]
                                 for path, (modules, named) in oracle.scripts.items()}
 
+
+
+def test_rust_refuses_a_relative_importer_name_that_ends_no_module_as_python_does(tools, rust, tmp_path,
+                                                                                   monkeypatch):
+    files = _edge_tree(tmp_path)
+    (tmp_path / 'src/tessera/pkg/edge.py').write_text('from importlib import import_module\n'
+                                                     'import_module(".no_such_part", __name__)\n')
+    with pytest.raises(tools.graph_rs.GraphRsError, match=r'src/tessera/pkg/edge\.py imports "\.no_such_part"'):
+        tools.graph_rs.run(rust, 'measure', tmp_path, files)
+    with pytest.raises(ValueError, match=r"src/tessera/pkg/edge\.py imports '\.no_such_part'"):
+        _python(monkeypatch, lambda: tools.graph_impact_tessera.measure_tree(tmp_path, files))
 
 def test_rust_parses_this_tree_as_cpython_does(tools, rust):
     files = tools.evidence.repository_files(ROOT)
