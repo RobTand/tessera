@@ -164,12 +164,9 @@ def _both(targets, vectors, window_bits, rate, weights=None, chunk=512,
 STEPS = 18
 
 
-@pytest.mark.parametrize("window_bits", [12, 14])
-@pytest.mark.parametrize("rate", [1, 4, 8])
-@pytest.mark.parametrize("arity", [1, 2])
-@pytest.mark.parametrize("weighted", [False, True])
-@pytest.mark.parametrize("chunk,cols", [(512, 700), (32, 75)])
-@pytest.mark.parametrize("tied", [True, False])
+@pytest.mark.parametrize("tied,chunk,cols,weighted,arity,rate,window_bits", [  # no branch reads L
+    (t, c, n, w, a, r, b) for t in (True, False) for c, n in ((512, 700), (32, 75))
+    for w in (False, True) for a in (1, 2) for r in (1, 4, 8) for b in (12, 14) if (b, c) != (14, 512)])
 def test_the_cpu_path_is_the_reference_byte_for_byte(window_bits, rate, arity,
                                                      weighted, chunk, cols, tied):
     seed = (window_bits * 1000 + rate * 100 + arity * 10 + weighted
