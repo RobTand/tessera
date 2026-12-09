@@ -394,7 +394,7 @@ def _routed_bound(x, ids, stack, bank, plan):
     return out
 
 
-@pytest.mark.parametrize("t", [1, 4, 8, 16])
+@pytest.mark.parametrize("t", [1, 4, 6, 8, 16])
 @pytest.mark.parametrize("kind", list(STACKS))
 @pytest.mark.parametrize("family", fx.FAMILIES)
 def test_routed_swiglu_matches_the_oracle(family, kind, t):
@@ -403,8 +403,7 @@ def test_routed_swiglu_matches_the_oracle(family, kind, t):
     ra = mo.upload_metal_routed_stack(stack, tables)
     assert ra.lockstep == (kind != "not_lockstep")
     plan = mo.routed_plan(ra, t, K_SLOTS)
-    m_e = 1 if t == 1 else -(-t * K_SLOTS // E)
-    assert plan.path == ("decode" if m_e < mo.ME_STAR else "nax")
+    assert plan.path == ("nax" if t * K_SLOTS > mo.NAX_ABOVE[ra.gate.fam] * E else "decode")
     rng = np.random.default_rng(t)
     ids = np.stack([rng.choice(E, K_SLOTS, replace=False) for _ in range(t)]).astype(np.int32)
     x = rng.standard_normal((t, HIDDEN)).astype(np.float16)
@@ -588,7 +587,7 @@ def _dispatch_roster(family):
              for d in (mx.float32, mx.bfloat16) for i in ([0, 1], mx.array(np.array([0, 1], np.uint32)))]
     p1_m = mo.P1_M_MIN[arrs.fam]
     dense_ms = sorted({1, 2, mo.GEMV_M_MAX, mo.GEMV_M_MAX + 1, 20, p1_m, max(p1_m, 192)})
-    routed_ts = (1, E // K_SLOTS, (mo.ME_STAR - 1) * E // K_SLOTS, mo.ME_STAR * E // K_SLOTS,
+    routed_ts = (1, E // K_SLOTS, 3 * E // (2 * K_SLOTS), 2 * E // K_SLOTS, 3 * E // K_SLOTS,
                  (mo.NAX_TM_SMALL_MAX + 2) * E // K_SLOTS)
     routed = []
     for kind in ("lockstep", "not_lockstep"):
