@@ -3270,6 +3270,7 @@ ts_py_library(
         "test_jit_build_lock_600.py",
         "test_kda_bank_verifier.py",
         "test_kda_probe_driver.py",
+        "test_kda_probe_durability.py",
         "test_kda_probe_gate.py",
         "test_kernel.py",
         "test_kernel_a4.py",
@@ -11615,6 +11616,7 @@ ts_py_library(
         "test_jit_build_lock_600.py",
         "test_kda_bank_verifier.py",
         "test_kda_probe_driver.py",
+        "test_kda_probe_durability.py",
         "test_kda_probe_gate.py",
         "test_kernel.py",
         "test_kernel_a4.py",
@@ -12240,13 +12242,48 @@ ts_py_library(
         "test_kda_probe_driver.py",
     ],
     deps = [
-        "//experiments:kda/conv_progress",
         "//src/tessera:__init__",
         "//src/tessera:_dev/__init__",
         "//src/tessera:_dev/durable_progress",
         ":kda_probe_driver_support",
         ":kda_probe_durability_support",
         ":kda_probe_gate_support",
+    ],
+)
+
+ts_py_test(
+    name = "test_kda_probe_durability",
+    path = "tests/test_kda_probe_durability.py",
+    library = ":test_kda_probe_durability_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_kda_probe_durability.bytes",
+    path = "tests/test_kda_probe_durability.py",
+    library = ":test_kda_probe_durability_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_kda_probe_durability_lib",
+    srcs = [
+        "test_kda_probe_durability.py",
+    ],
+    deps = [
+        "//experiments:kda/conv_progress",
+        "//src/tessera:__init__",
+        "//src/tessera:_dev/__init__",
+        "//src/tessera:_dev/durable_progress",
+        ":kda_probe_durability_support",
     ],
 )
 
