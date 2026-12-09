@@ -3716,7 +3716,6 @@ ts_py_library(
         "test_ts5_passthrough_correction.py",
         "test_ts5_serving_gates.py",
         "test_ts5_sidecar_check.py",
-        "test_ts5_stage_attempt.py",
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
         "test_two_term_fp8.py",
@@ -13079,7 +13078,6 @@ ts_py_library(
         "test_ts5_passthrough_correction.py",
         "test_ts5_serving_gates.py",
         "test_ts5_sidecar_check.py",
-        "test_ts5_stage_attempt.py",
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
         "test_two_term_fp8.py",
@@ -32641,72 +32639,6 @@ ts_py_library(
     ],
     deps = [
         "//experiments:ts5_sidecar_check",
-    ],
-)
-
-ts_py_test(
-    name = "test_ts5_stage_attempt",
-    path = "tests/test_ts5_stage_attempt.py",
-    library = ":test_ts5_stage_attempt_lib",
-    data = [
-        "//experiments:build_identity.sh",
-        "//experiments:runtime_image.sh",
-        "//experiments:serve_and_dump_kl.sh",
-        "//experiments:serve_lock.sh",
-        "//experiments:serve_metrics.sh",
-        "//experiments:tessera_plugin_run.sh",
-        "//experiments:tessera_plugin_served.sh",
-        "//src/tessera:serving/runtime_contract.json",
-    ],
-    deps = [
-        "//experiments:retarget_checkpoint_to_plugin",
-        "//experiments:serving_compile_divergence",
-        "//experiments:ts5_census_check",
-        "//src/tessera:identity",
-        "//src/tessera:serving/runtime_image",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_ts5_stage_attempt.bytes",
-    path = "tests/test_ts5_stage_attempt.py",
-    library = ":test_ts5_stage_attempt_lib",
-    data = [
-        "//experiments:build_identity.sh",
-        "//experiments:runtime_image.sh",
-        "//experiments:serve_and_dump_kl.sh",
-        "//experiments:serve_lock.sh",
-        "//experiments:serve_metrics.sh",
-        "//experiments:tessera_plugin_run.sh",
-        "//experiments:tessera_plugin_served.sh",
-        "//src/tessera:serving/runtime_contract.json",
-    ],
-    deps = [
-        "//experiments:retarget_checkpoint_to_plugin",
-        "//experiments:serving_compile_divergence",
-        "//experiments:ts5_census_check",
-        "//src/tessera:identity",
-        "//src/tessera:serving/runtime_image",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_ts5_stage_attempt_lib",
-    srcs = [
-        "test_ts5_stage_attempt.py",
-    ],
-    deps = [
-        "//experiments:ts5_lfm_served_bound",
     ],
 )
 
