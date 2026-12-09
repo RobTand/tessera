@@ -1314,7 +1314,7 @@ def _capability_or_none(torch):
     reader has always looked at, and it is allowed to be absent.
     """
     try:
-        return list(torch.cuda.get_device_capability(0))
+        return list(torch.cuda.get_device_capability(torch.cuda.current_device()))
     except Exception:  # noqa: BLE001 -- a receipt field never breaks a receipt
         return []
 
