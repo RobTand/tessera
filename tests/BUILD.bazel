@@ -3685,7 +3685,6 @@ ts_py_library(
         "test_suite_deadline.py",
         "test_suite_flux.py",
         "test_suite_flux_instance.py",
-        "test_suite_runtime.py",
         "test_suite_source.py",
         "test_summarize_arms.py",
         "test_t4_coverage.py",
@@ -13052,7 +13051,6 @@ ts_py_library(
         "test_suite_deadline.py",
         "test_suite_flux.py",
         "test_suite_flux_instance.py",
-        "test_suite_runtime.py",
         "test_suite_source.py",
         "test_summarize_arms.py",
         "test_t4_coverage.py",
@@ -29994,6 +29992,7 @@ ts_py_library(
         "//src/tessera:_dev/suite_source",
         "//tools:_suite_container",
         "//tools:_suite_flux",
+        "//tools:_suite_runtime",
         "//tools:merge_suite",
         "//tools:suite_container",
         "//tools:suite_deadline",
@@ -30124,38 +30123,6 @@ ts_py_library(
         "//tools:_suite_flux",
         ":box_artifacts",
         ":suite_flux_fixtures",
-    ],
-)
-
-ts_py_test(
-    name = "test_suite_runtime",
-    path = "tests/test_suite_runtime.py",
-    library = ":test_suite_runtime_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_suite_runtime.bytes",
-    path = "tests/test_suite_runtime.py",
-    library = ":test_suite_runtime_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_suite_runtime_lib",
-    srcs = [
-        "test_suite_runtime.py",
-    ],
-    deps = [
-        "//tools:_suite_runtime",
     ],
 )
 
