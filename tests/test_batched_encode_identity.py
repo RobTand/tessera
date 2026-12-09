@@ -669,7 +669,7 @@ def test_four_refits_share_host_reads_and_write_each_blob(monkeypatch, grid, pla
                 counts["CHANNEL"] += 1
             elif frame.f_code.co_name == "_run_lut_fits":
                 counts["LUT"] += 1
-            elif frame.f_code.co_name in ("_pack_scales_mx", "_mx_alphabet", "_run_mx_checks",
+            elif frame.f_code.co_name in ("_pack_scales_mx", "_mx_alphabet", "_run_finite_checks",
                                            "_encode_unit_steps") and plane == "MX":
                 counts["MX"] += 1
             return call(t, *args, **kwargs)

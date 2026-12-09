@@ -51,6 +51,8 @@ __all__ = [
 
 #: fp16's largest finite value; a stored row word may not exceed it.
 _FP16_MAX = 65504.0
+#: The exponent field of an fp32 word: alone, it is the value's binade.
+_FP32_EXPONENT = 0x7F800000
 
 
 @lru_cache(maxsize=32)
@@ -209,7 +211,7 @@ def _channel_globals(scales):
     globals_ = [2.0 ** math.floor(math.log2(m)) if math.isfinite(m) else 1.0 for m, _ in picked]
     for unit, ((_, top), g) in enumerate(zip(picked, globals_)):
         if _FP16_MAX * g < top < math.inf:
-            loud = int((positive[unit] & (scales[unit] > _FP16_MAX * g)).sum())
+            loud = int((positive[unit] & (scales[unit].double() > _FP16_MAX * g)).sum())
             raise GrammarError(
                 f"{loud} of {scales.shape[1]} row scales are above fp16's range over a "
                 f"global of {g}; the largest is {top} and the largest word is {_FP16_MAX * g}"
@@ -330,13 +332,18 @@ def _initial_targets(work, sigma, reach):
     if not sigma > 0:
         raise GrammarError(f"the channel source sigma must be positive, got {sigma}")
     w = work.float()
-    rms = w.pow(2).mean(dim=1).sqrt()
+    amax = w.abs().amax(dim=1)
+    # An fp32 square overflows above 1.8e19, and the ``+inf`` rms sent a finite
+    # row to the ``2^-14`` floor.  A row of 2.0 or louder is squared at its own
+    # binade instead.  A power of two scales exactly, so a row whose squares
+    # fit keeps its bits, and a row below 2.0 is divided by 1.0 (tessera#2856).
+    binade = (amax.view(torch.int32) & _FP32_EXPONENT).view(torch.float32).clamp_min(1.0)
+    rms = (w / binade[:, None]).pow(2).mean(dim=1).sqrt() * binade
     row_sigma = torch.full_like(rms, float(sigma))
     floor = over = None
     if reach is not None:
         if not reach > 0:
             raise GrammarError(f"the body's reach must be positive grid units, got {reach}")
-        amax = w.abs().amax(dim=1)
         # A row's largest weight in grid units is ``amax / rms * sigma``; past
         # the reach the row starts at ``reach * rms / amax`` instead.
         over = amax * float(sigma) > float(reach) * rms
