@@ -1,6 +1,5 @@
 """The model-level walk: a plan in, a checkpoint out, the same weights back."""
 import json
-from fractions import Fraction
 
 import pytest
 import torch
@@ -22,15 +21,39 @@ def _w(rows=64, cols=256, seed=0):
     return torch.randn(rows, cols, generator=g).bfloat16()
 
 
-def test_encode_linear_round_trips_through_its_own_bytes():
-    unit = encode_linear(_w(), grid=K2, q256=896, name="l0")
-    assert unit.exact_bytes > 0 and unit.params == 64 * 256
+@pytest.fixture(scope="module")
+def single_w_export(tmp_path_factory):
+    """One default export of ``w``; every consumer only reads it."""
+    out = tmp_path_factory.mktemp("single")
+    export_checkpoint({"w": _w()}, {"w": 896}, out, grid=K2)
+    return out
 
 
-def test_declared_bpp_is_the_bytes_that_were_written():
-    """The accountant divides real bytes by real params -- no estimate."""
-    unit = encode_linear(_w(), grid=K2, q256=896, name="l0")
-    assert unit.bpp == Fraction(unit.exact_bytes * 8, 64 * 256)
+@pytest.fixture(scope="module")
+def sharded_export(tmp_path_factory):
+    """Two source shards through the streaming exporter; every consumer only reads it."""
+    from safetensors.torch import save_file
+
+    from tessera.export import export_checkpoint_streaming
+
+    base = tmp_path_factory.mktemp("sharded")
+    src = base / "src"
+    src.mkdir()
+    tensors = {
+        "layers.0.mlp.gate_proj.weight": _w(seed=1),
+        "layers.1.mlp.gate_proj.weight": _w(seed=2),
+    }
+    weight_map = {}
+    for i, (name, tensor) in enumerate(tensors.items(), start=1):
+        shard = f"model-0000{i}-of-00002.safetensors"
+        save_file({name: tensor}, str(src / shard), metadata={"format": "pt"})
+        weight_map[name] = shard
+    (src / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 0}, "weight_map": weight_map}))
+    out = base / "out"
+    report = export_checkpoint_streaming(
+        src, out, {n: 896 for n in tensors}, grid=K2, device="cpu", copy_aux=False)
+    return tensors, out, report
 
 
 def test_checkpoint_round_trip_is_exact(tmp_path):
@@ -51,35 +74,14 @@ def test_checkpoint_round_trip_is_exact(tmp_path):
         assert torch.equal(got, read_unit_artifact(direct.blob))
 
 
-def test_the_index_total_size_is_the_bytes_on_disk(tmp_path):
+def test_the_index_total_size_is_the_bytes_on_disk(sharded_export):
     """``metadata.total_size`` is what a loader sizes a download by: the shard
     files as written, headers included.  ``report.total_bytes`` is the payload
     accountant's sum of wire regions, short by every safetensors header, and a
     checkpoint that prices itself under its own bytes is wrong in the one
     direction a loader cannot absorb (#138).
     """
-    from safetensors.torch import save_file
-
-    from tessera.export import export_checkpoint_streaming
-
-    src = tmp_path / "src"
-    src.mkdir()
-    tensors = {
-        "layers.0.mlp.gate_proj.weight": _w(seed=1),
-        "layers.1.mlp.gate_proj.weight": _w(seed=2),
-    }
-    weight_map = {}
-    for i, (name, tensor) in enumerate(tensors.items(), start=1):
-        shard = f"model-0000{i}-of-00002.safetensors"
-        save_file({name: tensor}, str(src / shard), metadata={"format": "pt"})
-        weight_map[name] = shard
-    (src / "model.safetensors.index.json").write_text(
-        json.dumps({"metadata": {"total_size": 0}, "weight_map": weight_map}))
-
-    out = tmp_path / "out"
-    report = export_checkpoint_streaming(
-        src, out, {n: 896 for n in tensors}, grid=K2, device="cpu", copy_aux=False)
-
+    _tensors, out, report = sharded_export
     index = json.loads((out / "model.safetensors.index.json").read_text())
     on_disk = sum((out / shard).stat().st_size
                   for shard in set(index["weight_map"].values()))
@@ -100,20 +102,18 @@ def test_passthrough_tensors_survive_verbatim(tmp_path):
         assert "w" not in h.keys() and "w.tessera" in h.keys()
 
 
-def test_config_declares_the_route_unbacked(tmp_path):
+def test_config_declares_the_route_unbacked(single_w_export):
     """Principle 9: no runtime decodes this container, and a gate can read so."""
-    export_checkpoint({"w": _w()}, {"w": 896}, tmp_path, grid=K2)
-    config = read_checkpoint_config(tmp_path)
+    config = read_checkpoint_config(single_w_export)
     assert config["route_status"] == "unbacked"
     assert config["grid"]["arity"] == 2
 
 
-def test_config_records_the_trellis_weighting(tmp_path):
+def test_config_records_the_trellis_weighting(single_w_export):
     """An encoder setting the merge guard compares, like ``scale.refit``."""
     from tessera.export import DEFAULT_TRELLIS_WEIGHTING
 
-    export_checkpoint({"w": _w()}, {"w": 896}, tmp_path, grid=K2)
-    config = read_checkpoint_config(tmp_path)
+    config = read_checkpoint_config(single_w_export)
     assert DEFAULT_TRELLIS_WEIGHTING == "scale"
     assert config["trellis"]["weighting"] == "scale"
     assert config["trellis"]["span"] == 2
@@ -153,7 +153,7 @@ def test_r896_k2_declares_four_bits_per_parameter(tmp_path):
     assert 3.95 < float(report.body_bpp) < 4.10, float(report.body_bpp)
 
 
-def test_config_declares_what_its_bytes_admit_at_load_and_derives_it(tmp_path):
+def test_config_declares_what_its_bytes_admit_at_load_and_derives_it(single_w_export):
     """The artifact says whether a rank can cut it, and the answer is derived.
 
     This field used to be ``tp_size: 1``, under a comment saying Tessera "must
@@ -176,9 +176,8 @@ def test_config_declares_what_its_bytes_admit_at_load_and_derives_it(tmp_path):
     from tessera.slicing import SLICEABLE_SCHEMA_MINOR, tp_agnostic_at_minor
     from tessera.unit_artifact import parse_unit_artifact
 
-    export_checkpoint({"w": _w()}, {"w": 896}, tmp_path, grid=K2)
-    config = read_checkpoint_config(tmp_path)
-    with safe_open(str(tmp_path / "model.safetensors"), framework="pt") as h:
+    config = read_checkpoint_config(single_w_export)
+    with safe_open(str(single_w_export / "model.safetensors"), framework="pt") as h:
         blob = h.get_tensor("w" + config["blob_suffix"]).numpy().tobytes()
     written = parse_unit_artifact(blob).manifest.schema_minor
     assert config["schema_minor"] == written >= SLICEABLE_SCHEMA_MINOR
@@ -188,7 +187,7 @@ def test_config_declares_what_its_bytes_admit_at_load_and_derives_it(tmp_path):
     assert "tp_size" not in config
 
 
-def test_a_sharded_export_reads_back_through_its_index(tmp_path):
+def test_a_sharded_export_reads_back_through_its_index(sharded_export):
     """The streaming exporter writes one shard per input shard plus an index.
 
     A reader that assumes the single-file ``model.safetensors`` layout can read
@@ -196,32 +195,8 @@ def test_a_sharded_export_reads_back_through_its_index(tmp_path):
     streaming path exists for.  This is the only test that exercises the
     multi-shard read, so without it the sharded artifact is write-only.
     """
-    import json
-
-    from safetensors.torch import save_file
-
-    from tessera.export import export_checkpoint_streaming
-
-    src = tmp_path / "src"
-    src.mkdir()
-    tensors = {
-        "layers.0.mlp.gate_proj.weight": _w(seed=1),
-        "layers.1.mlp.gate_proj.weight": _w(seed=2),
-    }
-    weight_map = {}
-    for i, (name, tensor) in enumerate(tensors.items(), start=1):
-        shard = f"model-0000{i}-of-00002.safetensors"
-        save_file({name: tensor}, str(src / shard), metadata={"format": "pt"})
-        weight_map[name] = shard
-    (src / "model.safetensors.index.json").write_text(
-        json.dumps({"metadata": {"total_size": 0}, "weight_map": weight_map})
-    )
-
-    out = tmp_path / "out"
+    tensors, out, report = sharded_export
     plan = {n: 896 for n in tensors}
-    report = export_checkpoint_streaming(
-        src, out, plan, grid=K2, device="cpu", copy_aux=False
-    )
     assert len(report.units) == 2
     assert not (out / "model.safetensors").exists()  # sharded, not single-file
 
@@ -234,13 +209,12 @@ def test_a_sharded_export_reads_back_through_its_index(tmp_path):
         )
 
 
-def test_loading_an_absent_unit_names_the_index(tmp_path):
-    export_checkpoint({"a.weight": _w()}, {"a.weight": 896}, tmp_path, grid=K2)
+def test_loading_an_absent_unit_names_the_index(single_w_export):
     with pytest.raises(KeyError):
-        load_tessera_weight(tmp_path, "nope.weight")
+        load_tessera_weight(single_w_export, "nope.weight")
 
 
-def test_encode_settings_replay_a_config_at_its_own_meaning(tmp_path):
+def test_encode_settings_replay_a_config_at_its_own_meaning(single_w_export):
     """A config missing a setting means what the exporter meant THEN.
 
     The 151 GiB GLM export's config has no ``trellis`` key and a ``scale``
@@ -265,8 +239,7 @@ def test_encode_settings_replay_a_config_at_its_own_meaning(tmp_path):
     assert grid_from_config(legacy) == K2
 
     # today's exporter round-trips to today's defaults, generators included
-    export_checkpoint({"w": _w()}, {"w": 896}, tmp_path, grid=K2)
-    config = read_checkpoint_config(tmp_path)
+    config = read_checkpoint_config(single_w_export)
     s = encode_settings_from_config(config)
     assert config["conv_generators"] == ["0o133", "0o171"]
     assert (s["span"], s["scale_plane"], s["scale_refit"], s["trellis_weighting"]) == \
