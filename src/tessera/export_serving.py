@@ -185,7 +185,7 @@ from tessera.serving.contract import (  # noqa: E402
     format_entry, load_serving_contract, mapped_head_owner, offered_head_owners, output_partitions,
     require_head_source_names, require_stock_target_names)
 from tessera.errors import GrammarError
-from tessera.embedding_export import EMBEDDING_WEIGHT, OWNER as EMBEDDING_OWNER, encode_embedding, plan_embedding
+from tessera.embedding_export import encode_embedding, is_embedding_weight, plan_embedding
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
                               module_activation_contract, requires_input_global_scale, routed_native_library)
 from tessera.serving.dense_ownership import (  # noqa: E402
@@ -3143,19 +3143,23 @@ def _main(resources):
         inspected_shapes=inspected_shapes, head_owners=selected_heads)
     source_tensor_names = {name for names in shards.values() for name in names}
     embedding = None
-    if EMBEDDING_WEIGHT in selected_names:
-        choice = plan_snapshot.entries[EMBEDDING_WEIGHT]
+    selected_embeddings = [name for name in sorted(selected_names) if is_embedding_weight(name)]
+    if len(selected_embeddings) > 1:
+        raise SystemExit(f"multiple embedding targets selected: {selected_embeddings}")
+    embedding_weight = selected_embeddings[0] if selected_embeddings else None
+    if embedding_weight is not None:
+        choice = plan_snapshot.entries[embedding_weight]
         if isinstance(choice, dict):
             if dense_phase:
-                raise SystemExit(f"{EMBEDDING_WEIGHT}: embedding_gather does not support the dense handoff")
+                raise SystemExit(f"{embedding_weight}: embedding_gather does not support the dense handoff")
             if args.partition or args.cached_units or required_lanes:
-                raise SystemExit(f"{EMBEDDING_WEIGHT}: embedding_gather does not support --partition, "
+                raise SystemExit(f"{embedding_weight}: embedding_gather does not support --partition, "
                                  "--cached-units or --require-lane")
             try:
                 embedding = plan_embedding(args.src, shards, src_config, choice, args.fit_tp_size,
-                                           platform=args.target_platform)
+                                           platform=args.target_platform, weight_name=embedding_weight)
             except (ValueError, GrammarError) as exc:
-                raise SystemExit(f"{EMBEDDING_WEIGHT}: {exc}") from exc
+                raise SystemExit(f"{embedding_weight}: {exc}") from exc
     if not (shapes or expert_shapes or routed_shapes or selected_names):
         raise SystemExit(
             f"no body weight tensors found under {args.src}. BODY_LAYER matches "
@@ -3182,7 +3186,7 @@ def _main(resources):
         for name, spec in plan_snapshot.entries.items():
             if name in stock_heads and name in source_tensor_names:
                 continue
-            if name == EMBEDDING_WEIGHT and name in source_tensor_names:
+            if embedding_weight is not None and name == embedding_weight and name in source_tensor_names:
                 continue
             if spec in ("BF16", "PASSTHROUGH"):
                 # The bare string is PASSTHROUGH -- copy the source tensor,
@@ -3722,7 +3726,7 @@ def _main(resources):
     input_scales, input_scales_sha256 = read_input_scales(args.input_scales, omitted=omitted_scales)
     embedding_scale = None
     if embedding and embedding.structure == "tied_vocab" and requires_input_global_scale(embedding.operator):
-        key = EMBEDDING_OWNER + ".input_global_scale"
+        key = embedding.owner + ".input_global_scale"
         if key not in input_scales:
             raise SystemExit(f"--input-scales lacks {key}")
         embedding_scale = shared_input_global_scale([input_scales[key]], [key])
@@ -4131,14 +4135,14 @@ def _main(resources):
                                or name.endswith("embed_tokens.weight"))
                 if vocab_table and tensor.dim() == 2:
                     vocab_tensors[name] = (*tensor.shape, tensor.element_size())
-                if name == EMBEDDING_WEIGHT and embedding is not None:
+                if embedding is not None and name == embedding.weight_name:
                     module = module_of(name)
                     try:
                         blob, scheme, record, reference = encode_embedding(
                             tensor.to(args.device), embedding, verify=not args.no_verify,
                             fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale)
                     except GrammarError as exc:
-                        raise SystemExit(f"{EMBEDDING_WEIGHT}: {exc}") from exc
+                        raise SystemExit(f"{embedding.weight_name}: {exc}") from exc
                     shard_payload[module + ".wire_bytes"] = blob
                     if embedding_scale is not None:
                         shard_payload[module + ".trellis_input_global_scale"] = torch.tensor(embedding_scale, dtype=torch.float32)
@@ -4633,7 +4637,7 @@ def _main(resources):
         mtp_layers=mtp_layers,
         dense_static_scale_bytes=dense_static_scale_bytes(module_records, backend=pricing_backend),
         embedding_structure=embedding.structure if embedding else "embedding_gather",
-        embedding_bytes_by_rank=(module_records[module_of(EMBEDDING_WEIGHT)]["resident_bytes_by_rank"]
+        embedding_bytes_by_rank=(module_records[embedding.owner]["resident_bytes_by_rank"]
                                  if embedding is not None else ()))
     params = totals["quantized_params"]
     families = sorted({m["family"] for m in module_records.values()})

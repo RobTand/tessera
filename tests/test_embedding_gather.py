@@ -31,7 +31,7 @@ def export_vocab(path, monkeypatch, plan, *, options=(), head_rows=96, **fields)
     config.update(fields)
     weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(1337)).bfloat16()
     src, out = path / "source", path / "out"
-    src.mkdir()
+    src.mkdir(parents=True)
     (src / "config.json").write_text(json.dumps(config))
     save_file({KEY: weight, "lm_head.weight": weight.flip([0])[:head_rows]}, src / "model.safetensors")
     sidecar = path / "plan.json"
@@ -313,3 +313,223 @@ def test_dense_handoff_refuses_quantized_embedding(tmp_path, monkeypatch, option
         export_vocab(tmp_path, monkeypatch, {KEY: {"grid": "E4M3", "q256": 960},
                                              "lm_head.weight": "PASSTHROUGH"}, options=options)
     assert not (tmp_path / "out").exists()
+
+
+QWEN4_TARGET = "model.language_model.embed_tokens"
+QWEN4_KEY = QWEN4_TARGET + ".weight"
+QWEN4_VLLM_TARGET = "language_model.model.embed_tokens"
+
+
+def export_qwen4_vocab(path, monkeypatch, plan, *, options=(), head_rows=96, weight_key=QWEN4_KEY):
+    config = {
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "tie_word_embeddings": False,
+        "text_config": {
+            "vocab_size": 96,
+            "hidden_size": 64,
+            "tie_word_embeddings": False,
+            "mtp_use_dedicated_embeddings": False,
+        },
+    }
+    weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(2748)).bfloat16()
+    src, out = path / "source", path / "out"
+    src.mkdir(parents=True)
+    (src / "config.json").write_text(json.dumps(config))
+    save_file({weight_key: weight, "lm_head.weight": weight.flip([0])[:head_rows]},
+              src / "model.safetensors")
+    sidecar = path / "plan.json"
+    sidecar.write_text(json.dumps(plan))
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--plan-json", str(sidecar),
+                                     "--layers", "0", "--device", "cpu", "--fit-tp-size", "2", *options])
+    export_serving.main()
+    return out
+
+
+class _Qwen4Mapper:
+    def apply_list(self, names):
+        out = []
+        for name in names:
+            if name.startswith("model.language_model."):
+                out.append("language_model.model." + name.removeprefix("model.language_model."))
+            elif name.startswith("lm_head."):
+                out.append("language_model." + name)
+            else:
+                out.append(name)
+        return out
+
+
+@pytest.mark.parametrize(("grid", "q256"), [("E4M3", 960), ("E2M1x2", 896)])
+def test_qwen4_nested_embedding_export_mapper_and_shared_mtp_replay(
+        tmp_path, monkeypatch, grid, q256, resident_config):
+    from tessera.serving.embedding import prepare_embedding
+    from tessera.serving.endpoint_runtime import storage_observation
+
+    out = export_qwen4_vocab(
+        tmp_path, monkeypatch,
+        {QWEN4_KEY: {"grid": grid, "q256": q256}, "lm_head.weight": "PASSTHROUGH"},
+    )
+    payload = load_file(out / "model.safetensors")
+    assert set(payload) == {QWEN4_TARGET + ".wire_bytes", "lm_head.weight"}
+    config = json.loads((out / "config.json").read_text())["quantization_config"]
+    group, = config["config_groups"].values()
+    scheme = group["scheme"]
+    assert group["targets"] == [QWEN4_TARGET] and scheme["structure"] == "embedding_gather"
+
+    blob = payload[QWEN4_TARGET + ".wire_bytes"].numpy().tobytes()
+    member, = parse_fused(blob)
+    reference = read_unit_artifact(member.blob).bfloat16()
+    totals = json.loads((out / "tessera_serving_manifest.json").read_text())["totals"]
+    shard = prepare_embedding(blob, scheme, QWEN4_VLLM_TARGET, 0, 96, "cpu", torch.bfloat16)
+    actual = sum(t.untyped_storage().nbytes() for t in shard.buffers())
+    assert actual == totals["resident_mode_bytes"]
+
+    if grid == "E2M1x2":
+        assert hasattr(shard, "group_offsets")
+        real_arange = torch.arange
+        monkeypatch.setattr(torch, "arange", lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("E2M1x2 EmbeddingShard.forward must not allocate torch.arange per call")))
+        try:
+            for ids in (torch.tensor([7], dtype=torch.int32),
+                        torch.tensor([7, 42], dtype=torch.int32),
+                        torch.tensor([[0, 31, 95], [12, 64, 1]], dtype=torch.int64)):
+                assert torch.equal(shard(ids), reference[ids.long()])
+        finally:
+            monkeypatch.setattr(torch, "arange", real_arange)
+
+    dispatch = resident_config.from_config(config)
+    dispatch.apply_vllm_mapper(_Qwen4Mapper())
+    assert QWEN4_VLLM_TARGET in dispatch.target_scheme
+
+    rank = make_rank(0, 0, 96, tp=1, padded=128)
+    method = rank.quant_method = dispatch.get_quant_method(rank, QWEN4_VLLM_TARGET)
+    method.create_weights(rank, 64, [128], 64, 128, torch.bfloat16, torch.Tensor.copy_)
+    rank.wire_bytes.weight_loader(rank.wire_bytes, payload[QWEN4_TARGET + ".wire_bytes"])
+    method.process_weights_after_loading(rank)
+    assert not list(rank.parameters()) and not hasattr(rank, "weight")
+
+    # Shared target <-> Qwen4ExpMTP drafter module reference (M=1, M=2, prefill, empty).
+    draft_model = SimpleNamespace(embed_tokens=rank)
+    for ids in (
+        torch.tensor([5], dtype=torch.int32),
+        torch.tensor([5, 95], dtype=torch.int32),
+        torch.tensor([[0, 17, 63], [95, 32, 1]], dtype=torch.int64),
+        torch.empty((0,), dtype=torch.int32),
+    ):
+        expected = reference[ids.long()]
+        assert torch.equal(rank(ids), expected)
+        assert torch.equal(draft_model.embed_tokens(ids), expected)
+
+    model = torch.nn.Module()
+    lm = torch.nn.Module()
+    inner = torch.nn.Module()
+    inner.embed_tokens = rank
+    lm.model = inner
+    lm.lm_head = torch.nn.Linear(64, 96, bias=False)
+    model.language_model = lm
+    obs = storage_observation(model)
+    assert obs["unique_resident_bytes"] >= actual
+
+
+def test_qwen4_wrong_or_duplicate_embedding_keys_refused_before_write(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit, match="VocabParallelEmbedding"):
+        export_qwen4_vocab(
+            tmp_path / "flat_key", monkeypatch,
+            {KEY: {"grid": "E4M3", "q256": 960}, "lm_head.weight": "PASSTHROUGH"},
+            weight_key=KEY,
+        )
+    assert not (tmp_path / "flat_key" / "out").exists()
+
+    with pytest.raises(SystemExit, match="multiple embedding"):
+        export_qwen4_vocab(
+            tmp_path / "dup_key", monkeypatch,
+            {KEY: {"grid": "E4M3", "q256": 960},
+             QWEN4_KEY: {"grid": "E4M3", "q256": 960},
+             "lm_head.weight": "PASSTHROUGH"},
+        )
+    assert not (tmp_path / "dup_key" / "out").exists()
+
+
+@pytest.mark.parametrize("call_style", ["keyword", "positional"])
+def test_projection_routes_selectively_injects_vocab_parallel_embedding(monkeypatch, call_style):
+    import types
+    from tessera.serving import projection_routes
+
+    class LinearBase:
+        def __init__(self, input_size, output_size, bias=True, params_dtype=None,
+                     quant_config=None, prefix=""):
+            self.arguments = (input_size, output_size, bias, params_dtype, quant_config, prefix)
+
+    class VocabParallelEmbedding:
+        def __init__(self, num_embeddings, embedding_dim, params_dtype=None,
+                     org_num_embeddings=None, padding_size=64, quant_config=None, prefix=""):
+            self.arguments = (num_embeddings, embedding_dim, params_dtype,
+                              org_num_embeddings, padding_size, quant_config, prefix)
+
+    class ParallelLMHead(VocabParallelEmbedding):
+        pass
+
+    for name in ("vllm", "vllm.model_executor", "vllm.model_executor.layers",
+                 "vllm.model_executor.layers.linear",
+                 "vllm.model_executor.layers.vocab_parallel_embedding"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules["vllm.model_executor.layers.linear"].LinearBase = LinearBase
+    vpe_mod = sys.modules["vllm.model_executor.layers.vocab_parallel_embedding"]
+    vpe_mod.VocabParallelEmbedding = VocabParallelEmbedding
+    vpe_mod.ParallelLMHead = ParallelLMHead
+
+    scheme = {"structure": "embedding_gather", "rows": 96, "columns": 64}
+
+    class Config:
+        def __init__(self, schemes):
+            self.target_scheme = dict(schemes)
+
+        def _module_lookup(self, prefix):
+            return prefix, self.target_scheme, ()
+
+    target_model_cfg = SimpleNamespace(name="target")
+    draft_model_cfg = SimpleNamespace(name="draft")
+    spec_cfg = SimpleNamespace(method="mtp", draft_model_config=draft_model_cfg)
+    active = SimpleNamespace(quant_config=None, model_config=target_model_cfg, speculative_config=spec_cfg)
+    monkeypatch.setitem(sys.modules, "vllm.config", SimpleNamespace(get_current_vllm_config_or_none=lambda: active))
+
+    projection_routes.install(Config)
+    wrapped = VocabParallelEmbedding.__init__
+    projection_routes.install(Config)
+    assert VocabParallelEmbedding.__init__ is wrapped
+
+    def build_vpe(cls, rows, cols, *, quant_config=None, prefix=""):
+        if call_style == "positional":
+            return cls(rows, cols, torch.bfloat16, None, 64, quant_config, prefix)
+        return cls(rows, cols, params_dtype=torch.bfloat16, quant_config=quant_config, prefix=prefix)
+
+    # 1. Named prefix without quant_config -> injected.
+    cfg_named = Config({QWEN4_VLLM_TARGET: scheme})
+    active.quant_config = cfg_named
+    layer = build_vpe(VocabParallelEmbedding, 96, 64, prefix=QWEN4_VLLM_TARGET)
+    assert layer.arguments[5] is cfg_named and layer.arguments[6] == QWEN4_VLLM_TARGET
+
+    # 2. Anonymous prefix="" matching (rows, cols) -> injected once (claim-once), second stays None.
+    cfg_anon = Config({QWEN4_VLLM_TARGET: scheme})
+    active.quant_config = cfg_anon
+    first = build_vpe(VocabParallelEmbedding, 96, 64, prefix="")
+    assert first.arguments[5] is cfg_anon and first.arguments[6] == QWEN4_VLLM_TARGET
+    second = build_vpe(VocabParallelEmbedding, 96, 64, prefix="")
+    assert second.arguments[5] is None and second.arguments[6] == ""
+
+    # 3. Non-matching shape, ParallelLMHead, MTP draft, and non-embedding config -> never injected.
+    cfg_guard = Config({QWEN4_VLLM_TARGET: scheme})
+    active.quant_config = cfg_guard
+    assert build_vpe(VocabParallelEmbedding, 128, 64, prefix="").arguments[5] is None
+    assert build_vpe(ParallelLMHead, 96, 64, prefix="").arguments[5] is None
+    assert build_vpe(ParallelLMHead, 96, 64, prefix=QWEN4_VLLM_TARGET).arguments[5] is None
+    active.model_config = draft_model_cfg
+    assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
+    assert build_vpe(VocabParallelEmbedding, 96, 64, prefix=QWEN4_VLLM_TARGET).arguments[5] is None
+    # Draft guard must also fire on MTP draft architecture even when model_config is a distinct copy.
+    for draft_arch in ("Qwen4ExpMTP", "Glm5NextMTPModel"):
+        active.model_config = SimpleNamespace(hf_config=SimpleNamespace(architectures=[draft_arch]))
+        assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None
+        assert build_vpe(VocabParallelEmbedding, 96, 64, prefix=QWEN4_VLLM_TARGET).arguments[5] is None
+    active.model_config = target_model_cfg
+    active.quant_config = Config({"language_model.model.layers.0.self_attn.qkv_proj": {"structure": "dense"}})
+    assert build_vpe(VocabParallelEmbedding, 96, 64, prefix="").arguments[5] is None

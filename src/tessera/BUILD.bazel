@@ -2565,6 +2565,7 @@ ts_py_library(
         ":metadata",
         ":serving/__init__",
         ":serving/e4m3_prefill",
+        ":structure",
         ":unit_codec",
     ],
 )
