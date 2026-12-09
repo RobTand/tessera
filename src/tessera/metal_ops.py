@@ -25,7 +25,7 @@ import numpy as np
 from . import metal_kernels as mk
 from .errors import GrammarError
 from .metal_planes import (
-    MetalPlanes, MetalRoutedStack, MetalTableBank, validate_metal_planes, validate_metal_routed_stack,
+    TAIL_ROWS, MetalPlanes, MetalRoutedStack, MetalTableBank, validate_metal_planes, validate_metal_routed_stack,
 )
 from .metal_reference import bf16_int16_to_float32, e4m3fn_to_float32
 from .window_layout import TILE_ROWS
@@ -127,6 +127,7 @@ class MetalArrays:
     rows: int
     cols: int
     code_rows: int
+    rows_p: int              # the code rows the words hold (a cut last tile ends below the next 512)
     n_experts: int
     words: mx.array          # uint32, every expert (+ mk.PAD_WORDS zero words)
     emeta: mx.array          # uint64 [E, 2]: first word, tile_words
@@ -152,6 +153,12 @@ class MetalArrays:
 
     def dims(self, P: str = "") -> dict:
         return {f"{P}tstride": self.tstride, f"{P}splane_n": self.splane_n, f"{P}hc": self.half}
+
+    def require_item(self, item: int, what: str) -> None:
+        """A kernel that reads ``item`` code rows at a time reads none past the rows the words hold."""
+        if -(-self.code_rows // item) * item > self.rows_p:
+            raise GrammarError(f"{what}: items of {item} code rows over {self.code_rows} rows pass the "
+                               f"{self.rows_p} rows the words hold")
 
     @property
     def perm(self) -> mx.array:
@@ -211,7 +218,7 @@ def _arrays(experts: "tuple[MetalPlanes, ...]", words: np.ndarray, offsets: np.n
     rows = np.stack([tables.bank.get(k) for k in keys])
     return MetalArrays(
         fam=fam, arity=first.arity, window_bits=first.window_bits, rate_max=rate_max, rows=first.rows,
-        cols=first.cols, code_rows=first.code_rows, n_experts=len(experts),
+        cols=first.cols, code_rows=first.code_rows, rows_p=first.rows_p, n_experts=len(experts),
         words=_upload("words", np.concatenate([words.view(np.uint32), np.zeros(mk.PAD_WORDS, np.uint32)]), np.uint32),
         emeta=_upload("emeta", np.stack([offsets[:-1], [p.tile_words for p in experts]], axis=1), np.uint64),
         cmeta=_upload("cmeta", np.stack([_cmeta(p) for p in experts]), np.uint32),
@@ -323,7 +330,8 @@ def metal_gather_rows(arrs: MetalArrays, ids, out_dtype=mx.float32) -> mx.array:
     if n == 0:
         return mx.zeros((0, arrs.cols), out_dtype)
     kern = mk.gather_kernel(arrs.fam, arrs.window_bits, TILE_ROWS, arrs.arity)
-    return kern({"ids": dev, **arrs.bind(), "dims": _dims(K=arrs.cols, rows=arrs.rows, **arrs.dims())},
+    return kern({"ids": dev, **arrs.bind(), "dims": _dims(K=arrs.cols, rows=arrs.rows, rows_p=arrs.rows_p,
+                                                         **arrs.dims())},
                 template=[("OT", out_dtype)], grid=(-(-arrs.cols // _GATHER_TG) * _GATHER_TG, n, 1),
                 threadgroup=(_GATHER_TG, 1, 1), output_shapes=[(n, arrs.cols)], output_dtypes=[out_dtype])[0]
 
@@ -354,12 +362,13 @@ def dense_path(arrs: MetalArrays, m: int) -> str:
 def _decode(kind: str, item: str, projs, cfg: mk.DecodeCfg, x2: mx.array, routing: dict, n_items: int,
             n_out: int, out_dtype, lockstep: bool = False, **dims) -> mx.array:
     first = projs[0]
+    first.require_item(cfg.rb, f"decode {cfg.tag()}")
     prefixes = ("g_", "u_") if kind == "gate_up" else ("",)
     kern = mk.decode_kernel(kind, item, tuple(p.fam for p in projs), cfg, first.window_bits, TILE_ROWS,
                             first.arity, max(p.rate_max for p in projs), lockstep)
     n_rb = -(-first.code_rows // (cfg.g * cfg.rb))
     bound = {"x": x2, **routing}
-    named = dict(K=first.cols, rows=first.rows, code_rows=first.code_rows, n_rb=n_rb, **dims)
+    named = dict(K=first.cols, rows=first.rows, code_rows=first.code_rows, rows_p=first.rows_p, n_rb=n_rb, **dims)
     for P, p in zip(prefixes, projs):
         bound.update(p.bind(P))
         named.update(p.dims(P))
@@ -380,11 +389,12 @@ def _nax(kind: str, item: str, projs, x2: mx.array, routing: dict, n_items: int,
     first = projs[0]
     if first.cols % mk.KT:
         raise GrammarError(f"NAX reads K in steps of {mk.KT}; K = {first.cols}")
+    first.require_item(tn // first.arity, f"NAX tn {tn}")
     prefixes = ("g_", "u_") if kind == "gate_up" else ("",)
     kern = mk.nax_kernel(kind, item, tuple(p.fam for p in projs), mk.ACT[x2.dtype], tm, tn, first.window_bits,
                          TILE_ROWS, first.arity, max(p.rate_max for p in projs), lockstep)
     bound = {"x": x2, **routing}
-    named = dict(K=first.cols, rows=first.rows, code_rows=first.code_rows, **dims)
+    named = dict(K=first.cols, rows=first.rows, code_rows=first.code_rows, rows_p=first.rows_p, **dims)
     for P, p in zip(prefixes, projs):
         bound.update(p.bind(P))
         named.update(p.dims(P))
@@ -398,7 +408,8 @@ def p2_tm(m: int) -> int:
     return min(64, max(16, _pow2(m)))
 
 
-def metal_dense_fused(arrs: MetalArrays, x2: mx.array, out_dtype, tm: "int | None" = None, tn: int = 128) -> mx.array:
+def metal_dense_fused(arrs: MetalArrays, x2: mx.array, out_dtype, tm: "int | None" = None,
+                      tn: int = TAIL_ROWS) -> mx.array:
     """Path P2: per K step, decode B and gather A into threadgroup memory, then matmul2d; nothing decoded leaves the core."""
     m = x2.shape[0]
     tm = tm or p2_tm(m)
@@ -406,7 +417,7 @@ def metal_dense_fused(arrs: MetalArrays, x2: mx.array, out_dtype, tm: "int | Non
 
 
 def metal_dense_prefill(arrs: MetalArrays, x2: mx.array, out_dtype, chunk_bytes: "int | None" = None) -> mx.array:
-    """Path P1: decode whole tiles into a ``[K, n]`` device chunk, matmul2d it, scale, store; chunk by chunk."""
+    """Path P1: decode tiles into a ``[K, n]`` device chunk, matmul2d it, scale, store; chunk by chunk."""
     m, k = x2.shape
     if k % mk.KT:
         raise GrammarError(f"P1 reads K in steps of {mk.KT}; K = {k}")
@@ -416,19 +427,20 @@ def metal_dense_prefill(arrs: MetalArrays, x2: mx.array, out_dtype, chunk_bytes:
     tile_rows = TILE_ROWS * arrs.arity
     n_tiles_all = -(-arrs.code_rows // TILE_ROWS)
     tiles = max(1, (chunk_bytes or CHUNK_BYTES[elem]) // (k * elem * tile_rows))
-    tm, tn = (32 if m <= 32 else 64), 128
+    tm, tn = (32 if m <= 32 else 64), TAIL_ROWS
+    arrs.require_item(tn // arrs.arity, f"P1 tn {tn}")
     xp = mx.take(x2, arrs.perm, axis=1)
     xp = mx.contiguous(mx.pad(xp, [(0, -m % tm), (0, 0)]) if m % tm else xp)
     decode = mk.chunk_decode_kernel(arrs.fam, bt, arrs.window_bits, TILE_ROWS, arrs.arity, arrs.rate_max)
     nax = mk.chunk_nax_kernel(arrs.fam, a_ct, bt, tm, tn)
-    dims = _dims(K=k, rows=arrs.rows, code_rows=arrs.code_rows, **arrs.dims())
+    dims = _dims(K=k, rows=arrs.rows, code_rows=arrs.code_rows, rows_p=arrs.rows_p, **arrs.dims())
     b_dtype = {"fp8": mx.uint8, "half": mx.float16, "bfloat": mx.bfloat16}[bt]
     outs = []
     for t0 in range(0, n_tiles_all, tiles):
-        n_tiles = min(tiles, n_tiles_all - t0)
-        n_rows, row0 = n_tiles * tile_rows, t0 * tile_rows
+        n_code = min(tiles * TILE_ROWS, arrs.rows_p - t0 * TILE_ROWS)
+        n_rows, row0 = n_code * arrs.arity, t0 * tile_rows
         bc = decode({**arrs.bind(), "code0": t0 * TILE_ROWS, "n_rows": n_rows, "dims": dims},
-                    grid=(n_tiles * TILE_ROWS // (32 * mk.CHUNK_RB) * 32 * mk.CHUNK_KS, -(-k // mk.CHUNK_KS), 1),
+                    grid=(-(-n_code // (32 * mk.CHUNK_RB)) * 32 * mk.CHUNK_KS, -(-k // mk.CHUNK_KS), 1),
                     threadgroup=(32 * mk.CHUNK_KS, 1, 1), output_shapes=[(k, n_rows)], output_dtypes=[b_dtype])[0]
         n_out = min(n_rows, arrs.rows - row0)
         outs.append(nax({"xp": xp, "Bc": bc, **arrs.bind(), "M": m, "Mp": xp.shape[0], "K": k, "n_rows": n_rows,
@@ -466,7 +478,7 @@ class RoutedPlan:
     gate_up: "mk.DecodeCfg | None" = None
     down: "mk.DecodeCfg | None" = None
     tm: int = 0
-    tn: int = 128
+    tn: int = TAIL_ROWS
 
 
 def routed_plan(ra: MetalRoutedArrays, t: int, k: int) -> RoutedPlan:

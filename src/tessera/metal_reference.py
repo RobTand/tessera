@@ -80,13 +80,16 @@ def _col_runs(planes: MetalPlanes):
 def _stream_bits(planes: MetalPlanes, base: int, rate: int, code: np.ndarray) -> np.ndarray:
     """``rate`` bits per entry of ``code`` (code row indices), MSB-first, from the column at ``base``.
 
-    Tile ``t`` of the column is ``16 * rate`` words at ``t * tile_words + base``; a code
-    row's bits never leave its tile, so the index splits into a tile and a bit offset.
+    Tile ``t`` holds ``held = min(512, rows_p - 512 t)`` code rows (only the last can be cut), and
+    its chunk of the column is ``held / 32 * rate`` words at ``t * tile_words + base * held / 512``;
+    a code row's bits never leave its tile, so the index splits into a tile and a bit offset.
     """
     tile, within = code // TILE_ROWS, (code % TILE_ROWS) * rate
-    first = (planes.words[tile * planes.tile_words + base + (within >> 5)].astype(np.uint32)).astype(np.uint64)
-    last_word = np.minimum((within + rate - 1) >> 5, (TILE_ROWS // 32) * rate - 1)
-    second = planes.words[tile * planes.tile_words + base + last_word].astype(np.uint32).astype(np.uint64)
+    held = np.minimum(TILE_ROWS, planes.rows_p - tile * TILE_ROWS)
+    chunk = tile * planes.tile_words + base * held // TILE_ROWS
+    first = (planes.words[chunk + (within >> 5)].astype(np.uint32)).astype(np.uint64)
+    last_word = np.minimum((within + rate - 1) >> 5, held // 32 * rate - 1)
+    second = planes.words[chunk + last_word].astype(np.uint32).astype(np.uint64)
     pair = (first << np.uint64(32)) | np.where(last_word > within >> 5, second, np.uint64(0))
     shift = (_ROW_BITS - (within & 31) - rate).astype(np.uint64)
     return ((pair >> shift) & np.uint64((1 << rate) - 1)).astype(np.int64)

@@ -320,8 +320,7 @@ def live_bytes(ra, experts: int) -> int:
     """Live bytes of ``experts`` distinct experts' words (excluding tile padding), column metadata and scales."""
     per = 0.0
     for p in (ra.gate, ra.up, ra.down):
-        n_tiles = math.ceil(p.code_rows / mo.TILE_ROWS)
-        live_frac = p.code_rows / (n_tiles * mo.TILE_ROWS)
+        live_frac = p.code_rows / p.rows_p
         per += ((p.words.nbytes - 4 * mk.PAD_WORDS) / p.n_experts) * live_frac + 12 * p.cols + (
             4 * p.rows if p.rs is not None else p.splane_n)
     return int(experts * per)
