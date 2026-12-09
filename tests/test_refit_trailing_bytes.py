@@ -23,11 +23,14 @@ verdict at all (tessera#269).  Zero is the matched pair, three is the computed
 NOT-matched verdict, one is the tool failing.
 """
 
+import io
 import json
 import re
 import subprocess
 import sys
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import pytest
 import torch
@@ -90,19 +93,41 @@ def make_pair(tmp_path, *, mutate=None, both=None, wire_b_bytes=4096):
     return tmp_path / "a", tmp_path / "b"
 
 
+def tool_argv(tmp_path, a: Path, b: Path, *, wire: bool = True) -> list:
+    argv = [str(TOOL), str(a), str(b), "--out", str(tmp_path / "bytes.json")]
+    return argv + (["--wire-a", str(a), "--wire-b", str(b)] if wire else [])
+
+
 def run_tool(tmp_path, a: Path, b: Path, *, wire: bool = True):
+    """``main()`` in this process: ``(returned code or raised exception, receipt, stdout)``.
+
+    The process boundary itself is proven once, by the subprocess in
+    ``test_the_not_matched_verdict_is_not_the_tool_failing``.
+    """
+    stdout = io.StringIO()
+    with mock.patch.object(sys, "argv", tool_argv(tmp_path, a, b, wire=wire)), redirect_stdout(stdout):
+        try:
+            result = tool_module().main()
+        except (Exception, SystemExit) as raised:
+            result = raised
     out = tmp_path / "bytes.json"
-    argv = [sys.executable, str(TOOL), str(a), str(b), "--out", str(out)]
-    if wire:
-        argv += ["--wire-a", str(a), "--wire-b", str(b)]
-    proc = subprocess.run(argv, capture_output=True, text=True)
-    record = json.loads(out.read_text()) if out.exists() else None
-    return proc, record
+    return result, json.loads(out.read_text()) if out.exists() else None, stdout.getvalue()
+
+
+def assert_tool_failed(result, record):
+    """No verdict: ``main()`` raised rather than returned, and wrote no receipt.
+
+    The interpreter exits ``EXIT_TOOL_FAILED`` (1) for an uncaught exception and
+    for ``SystemExit(message)``; a returned code is always a verdict.
+    """
+    assert isinstance(result, Exception) or (
+        isinstance(result, SystemExit) and isinstance(result.code, str)), result
+    assert record is None, "a run that reached no verdict wrote a receipt"
 
 
 def test_a_scale_only_pair_is_the_matched_pair(tmp_path):
-    proc, record = run_tool(tmp_path, *make_pair(tmp_path))
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    code, record, stdout = run_tool(tmp_path, *make_pair(tmp_path))
+    assert code == 0, stdout
     assert record["verdict"] == "the matched pair"
 
 
@@ -113,11 +138,11 @@ def test_a_moved_passthrough_weight_is_not_the_matched_pair(tmp_path):
         b["model.embed_tokens.weight"] = torch.full(
             (4, 4), 2.0, dtype=torch.bfloat16)
 
-    proc, record = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_weight))
-    assert proc.returncode != 0, proc.stdout
+    code, record, stdout = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_weight))
+    assert code != 0, stdout
     assert record["verdict"] == "NOT the matched pair"
     assert record["immutable_changed"][".weight"] == ["model.embed_tokens.weight"]
-    assert "model.embed_tokens.weight" in proc.stdout
+    assert "model.embed_tokens.weight" in stdout
 
 
 def test_a_moved_activation_scale_is_not_the_matched_pair(tmp_path):
@@ -126,8 +151,8 @@ def test_a_moved_activation_scale_is_not_the_matched_pair(tmp_path):
     def touch_input_scale(b):
         b[f"{UNIT}.input_global_scale"] = torch.tensor([0.25])
 
-    proc, record = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_input_scale))
-    assert proc.returncode != 0, proc.stdout
+    code, record, stdout = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_input_scale))
+    assert code != 0, stdout
     assert record["verdict"] == "NOT the matched pair"
     assert record["immutable_changed"][".input_global_scale"] == [
         f"{UNIT}.input_global_scale"]
@@ -139,8 +164,8 @@ def test_the_weight_global_scale_may_move_with_the_plane(tmp_path):
     def touch_weight_global(b):
         b[f"{UNIT}.weight_global_scale"] = torch.tensor([2.5])
 
-    proc, record = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_weight_global))
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    code, record, stdout = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_weight_global))
+    assert code == 0, stdout
     assert record["verdict"] == "the matched pair"
 
 
@@ -149,8 +174,8 @@ def test_moved_codes_are_still_refused(tmp_path):
         b[f"{UNIT}.weight_packed"] = torch.arange(
             1, 17, dtype=torch.int32).reshape(4, 4)
 
-    proc, record = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_codes))
-    assert proc.returncode != 0, proc.stdout
+    code, record, stdout = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_codes))
+    assert code != 0, stdout
     assert record["codes_identical_on_every_unit"] is False
 
 
@@ -158,14 +183,14 @@ def test_a_plane_that_did_not_move_is_still_refused(tmp_path):
     def revert_plane(b):
         b[f"{UNIT}.weight_scale"] = torch.ones(4, 1, dtype=torch.float32)
 
-    proc, record = run_tool(tmp_path, *make_pair(tmp_path, mutate=revert_plane))
-    assert proc.returncode != 0, proc.stdout
+    code, record, stdout = run_tool(tmp_path, *make_pair(tmp_path, mutate=revert_plane))
+    assert code != 0, stdout
     assert record["the_plane_moved"] is False
 
 
 def test_a_moved_wire_length_is_still_refused(tmp_path):
-    proc, record = run_tool(tmp_path, *make_pair(tmp_path, wire_b_bytes=4097))
-    assert proc.returncode != 0, proc.stdout
+    code, record, stdout = run_tool(tmp_path, *make_pair(tmp_path, wire_b_bytes=4097))
+    assert code != 0, stdout
     assert record["wire"]["wire_bytes_equal"] is False
 
 
@@ -177,7 +202,9 @@ def test_the_not_matched_verdict_is_not_the_tool_failing(tmp_path):
         b[f"{UNIT}.weight_packed"] = torch.arange(
             1, 17, dtype=torch.int32).reshape(4, 4)
 
-    proc, record = run_tool(tmp_path, *make_pair(tmp_path, mutate=touch_codes))
+    proc = subprocess.run([sys.executable, *tool_argv(tmp_path, *make_pair(tmp_path, mutate=touch_codes))],
+                          capture_output=True, text=True)
+    record = json.loads((tmp_path / "bytes.json").read_text())
     assert record["verdict"] == "NOT the matched pair"
     assert proc.returncode != 1, \
         "the computed verdict shares its status with the tool failing"
@@ -190,10 +217,7 @@ def test_a_missing_manifest_is_the_tool_failing_not_a_verdict(tmp_path):
     reaches no verdict at all, so it must not be reported as one."""
     a, b = make_pair(tmp_path)
     (a / "tessera_serving_manifest.json").unlink()
-    proc, record = run_tool(tmp_path, a, b)
-    assert proc.returncode == tool_module().EXIT_TOOL_FAILED, (
-        proc.stdout + proc.stderr)
-    assert record is None, "a failed run wrote a receipt"
+    assert_tool_failed(*run_tool(tmp_path, a, b)[:2])
 
 
 def test_an_export_with_no_tensors_is_the_tool_failing_not_a_verdict(tmp_path):
@@ -202,12 +226,10 @@ def test_an_export_with_no_tensors_is_the_tool_failing_not_a_verdict(tmp_path):
     which is exactly the reading ``compare-drift`` accepts, so an absent
     ``$INCUMBENT`` would have certified a drift receipt built from nothing."""
     _, b = make_pair(tmp_path)
-    proc, record = run_tool(tmp_path, tmp_path / "not-exported", b, wire=False)
-    assert "no *.safetensors" in proc.stderr, \
-        f"nothing was compared and the tool returned {proc.returncode} anyway"
-    assert record is None, "a run that compared nothing wrote a receipt"
-    assert proc.returncode == tool_module().EXIT_TOOL_FAILED, (
-        proc.stdout + proc.stderr)
+    result, record, _ = run_tool(tmp_path, tmp_path / "not-exported", b, wire=False)
+    assert "no *.safetensors" in str(result), \
+        f"nothing was compared and the tool returned {result!r} anyway"
+    assert_tool_failed(result, record)
 
 
 def test_a_moved_bias_does_not_certify_the_matched_pair(tmp_path):
@@ -222,15 +244,13 @@ def test_a_moved_bias_does_not_certify_the_matched_pair(tmp_path):
     def move_bias(b):
         b[f"{UNIT}.bias"] = torch.full((4,), 5.0)
 
-    proc, record = run_tool(
+    result, record, stdout = run_tool(
         tmp_path, *make_pair(tmp_path, both=carry_bias, mutate=move_bias))
-    assert "matched pair" not in proc.stdout, (
+    assert "matched pair" not in stdout, (
         "a pair carrying a tensor no policy governs was decided anyway "
-        f"(exit {proc.returncode})")
-    assert f"{UNIT}.bias" in proc.stderr, proc.stderr
-    assert record is None, "a refused pair wrote a receipt"
-    assert proc.returncode == tool_module().EXIT_TOOL_FAILED, (
-        proc.stdout + proc.stderr)
+        f"({result!r})")
+    assert f"{UNIT}.bias" in str(result), result
+    assert_tool_failed(result, record)
 
 
 def test_an_unpoliced_suffix_refuses_by_name_even_when_it_is_identical(
@@ -241,15 +261,14 @@ def test_an_unpoliced_suffix_refuses_by_name_even_when_it_is_identical(
     def carry_kv_scale(side):
         side[f"{UNIT}.k_scale"] = torch.tensor([1.0])
 
-    proc, record = run_tool(
+    result, record, _ = run_tool(
         tmp_path, *make_pair(tmp_path, both=carry_kv_scale))
     assert record is None, (
         "a tensor no policy governs was ignored and the pair decided anyway "
-        f"(exit {proc.returncode})")
-    assert f"{UNIT}.k_scale" in proc.stderr, proc.stderr
-    assert "the verdict cannot see" in proc.stderr, proc.stderr
-    assert proc.returncode == tool_module().EXIT_TOOL_FAILED, (
-        proc.stdout + proc.stderr)
+        f"({result!r})")
+    assert f"{UNIT}.k_scale" in str(result), result
+    assert "the verdict cannot see" in str(result), result
+    assert_tool_failed(result, record)
 
 
 def test_the_exit_codes_are_named_once_and_the_shell_reads_the_same_numbers():

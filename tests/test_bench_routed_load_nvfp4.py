@@ -48,18 +48,17 @@ def restore_vllm_modules():
 
 
 def _encode(rows, cols, name, seed):
+    generator = torch.Generator().manual_seed(seed)
+    if not CUDA:  # The CPU cases read each wire as uint8 bytes and decode none.
+        return bytes(torch.randint(0, 256, (rows * cols // 2,), generator=generator).tolist())
     export, alphabet, fused = map(pytest.importorskip, ("tessera.export", "tessera.alphabet", "tessera.fused"))
     grid = alphabet.tuple_grid(alphabet.E2M1_GRID, 2)
     recipe = export.served_recipe(grid, Q256, "routed_moe")
-    weight = torch.randn(rows, cols, generator=torch.Generator().manual_seed(seed)) * 0.02
-    if CUDA:
-        weight = weight.cuda()
     exported, _unit, _forests = export.encode_linear_planes(
-        weight.contiguous(), grid=grid, q256=Q256, name=name, verify=False,
-        body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
+        (torch.randn(rows, cols, generator=generator) * 0.02).cuda(), grid=grid, q256=Q256,
+        name=name, verify=False, body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
         window_bits=recipe.window_bits, window_seed=recipe.window_seed,
-        window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma,
-        **({} if CUDA else {"scale_refit": 0}))
+        window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma)
     return fused.pack_fused([(name, rows, exported.blob)])
 
 

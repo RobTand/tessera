@@ -609,7 +609,8 @@ def _a8_unit(rows, cols, name, seed, q256=1024):
     generator = torch.Generator().manual_seed(seed)
     weight = (torch.randn(rows, cols, generator=generator) * 0.02).contiguous()
     exported, _unit, _forests = export.encode_linear_planes(
-        weight, grid=alphabet.E4M3_GRID, q256=q256, name=name, verify=False)
+        weight, grid=alphabet.E4M3_GRID, q256=q256, name=name, verify=False,
+        **({} if torch.cuda.is_available() else {"scale_refit": 0}))
     return exported.blob
 
 

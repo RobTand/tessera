@@ -8,7 +8,10 @@ the modules ``lib.rs`` declares, so a new module cannot escape the digest.
 """
 
 import hashlib
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 from tessera import native_wire
@@ -51,3 +54,33 @@ def test_each_pin_names_a_normalized_library_path_and_a_digest():
         assert path.startswith("/") and all(p not in ("", ".", "..") for p in parts), machine
         assert parts[-1] == "libtessera_wire_rs.so" and machine in parts, machine
         assert re.fullmatch(r"[0-9a-f]{64}", pin) and pin != "0" * 64, machine
+
+
+#: macOS as ``native_wire`` meets it: ``os`` has no ``memfd_create`` and libc's dlsym fails.
+_NO_MEMFD = r"""
+import ctypes, os
+os.__dict__.pop("memfd_create", None)
+_cdll = ctypes.CDLL
+class _Libc:
+    def __init__(self, lib):
+        self._lib = lib
+    def __getattr__(self, name):
+        if name == "memfd_create":
+            raise AttributeError("dlsym(RTLD_DEFAULT, memfd_create): symbol not found")
+        return getattr(self._lib, name)
+ctypes.CDLL = lambda name, *a, **k: _Libc(_cdll(name, *a, **k)) if name is None else _cdll(name, *a, **k)
+from tessera import native_wire
+try:
+    native_wire.load("/nonexistent/libtessera_wire_rs.so", "0" * 64)
+except native_wire.WireEngineError as exc:
+    assert "memfd_create" in str(exc), exc
+else:
+    raise SystemExit("load did not refuse")
+"""
+
+
+def test_a_platform_without_memfd_create_imports_and_refuses_a_load_by_name():
+    """#2780: the import must not need ``memfd_create``; only a load does, and it says so."""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    proc = subprocess.run([sys.executable, "-c", _NO_MEMFD], env=env, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr

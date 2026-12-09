@@ -39,6 +39,7 @@ _spec = importlib.util.spec_from_file_location(
 matched_reach = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(matched_reach)
 
+from tessera import encode  # noqa: E402
 from tessera.alphabet import BF16_GRID  # noqa: E402
 from tessera.export import BF16_CHANNEL_SIGMA as SIGMA  # noqa: E402
 
@@ -57,11 +58,21 @@ def _cached_gaussian_source(source):
     return scaled
 
 
+# The unpatched source, captured before any fixture patches it, so the
+# bit-for-bit test below never compares the cache with itself.
+ORIGINAL_SOURCE = encode.GAUSSIAN_SOURCE
+CACHED_SOURCE = _cached_gaussian_source(ORIGINAL_SOURCE)
+
+
+@pytest.fixture
+def cached_source(monkeypatch):
+    monkeypatch.setattr(encode, "GAUSSIAN_SOURCE", CACHED_SOURCE)
+
+
 @pytest.fixture(scope="module")
 def grid():
-    from tessera import encode
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(encode, 'GAUSSIAN_SOURCE', _cached_gaussian_source(encode.GAUSSIAN_SOURCE))
+        patch.setattr(encode, "GAUSSIAN_SOURCE", CACHED_SOURCE)
         return matched_reach.reach_grid(BF16_GRID, WIDTHS, base_sigma=SIGMA)
 
 
@@ -85,7 +96,7 @@ def test_diagonal_is_the_shipped_ratio(grid):
 
 
 @pytest.mark.xdist_group(name="test_matched_reach")
-def test_every_cell_lands_on_its_target_exactly(grid):
+def test_every_cell_lands_on_its_target_exactly(grid, cached_source):
     """The built table's realised reach equals the target, to the bit."""
     for (L, target_L), cell in grid["cells"].items():
         got = matched_reach.realised_reach(BF16_GRID, L, cell["ratio"] * SIGMA)
@@ -94,7 +105,7 @@ def test_every_cell_lands_on_its_target_exactly(grid):
 
 
 @pytest.mark.xdist_group(name="test_matched_reach")
-def test_the_naive_division_misses(grid):
+def test_the_naive_division_misses(grid, cached_source):
     """Why this module exists: ``target / own`` is not the matched ratio.
 
     The reach is the *snapped* outermost quantile, so it is a step function
@@ -112,7 +123,7 @@ def test_the_naive_division_misses(grid):
     assert misses, "the naive division hits every cell; the bisection is ceremony"
 
 
-def test_unreachable_target_raises():
+def test_unreachable_target_raises(cached_source):
     """A near miss is refused, not returned."""
     with pytest.raises(ValueError):
         matched_reach.matched_ratio(BF16_GRID, 14, 3.6800001,
@@ -130,7 +141,7 @@ def test_interval_is_narrow_enough_to_retype(grid):
         assert cell["interval"][0] <= cell["ratio"] <= cell["interval"][1]
 
 
-def test_the_diagnostic_reads_the_table_the_encoder_builds():
+def test_the_diagnostic_reads_the_table_the_encoder_builds(cached_source):
     """The reach helper and the BF16 encode share every table argument.
 
     ``rows_over_reach`` is computed from the same helper on both sides of a
@@ -185,14 +196,13 @@ def test_grid_quantile_cache_calls_inverse_cdf_once_per_count():
 
 @pytest.mark.parametrize('count', [1 << width for width in WIDTHS])
 def test_grid_quantile_cache_matches_encoder_source_bit_for_bit(count):
-    from tessera.encode import GAUSSIAN_SOURCE
-    cached = _cached_gaussian_source(GAUSSIAN_SOURCE)
+    assert ORIGINAL_SOURCE is not CACHED_SOURCE
     for sigma in (.125 * SIGMA, SIGMA, 8.0 * SIGMA):
-        assert tuple(value.hex() for value in cached(count, sigma)) == tuple(
-            value.hex() for value in GAUSSIAN_SOURCE(count, sigma))
+        assert tuple(value.hex() for value in CACHED_SOURCE(count, sigma)) == tuple(
+            value.hex() for value in ORIGINAL_SOURCE(count, sigma))
 
 
-def test_bf16_search_builds_only_the_midpoint_table(monkeypatch):
+def test_bf16_search_builds_only_the_midpoint_table(monkeypatch, cached_source):
     from unittest.mock import Mock
 
     width = WIDTHS[0]

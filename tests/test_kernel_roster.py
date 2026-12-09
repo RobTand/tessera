@@ -139,10 +139,11 @@ def test_the_python_roster_is_the_parse_of_the_kernel_source():
 
 
 def test_the_parsed_source_is_the_source_the_loader_builds():
-    """The file parsed and the file handed to ``cpp_extension.load`` are one
-    constant, so the roster cannot be read off a copy that does not build."""
+    """The file parsed and the file handed to ``cpp_extension.load`` come from
+    one constant, so the roster cannot be read off a copy that does not build.
+    ``test_serving_backend`` shows that a HIP build gets a byte copy of it."""
     module = (ROOT / "src" / "tessera" / "kernel_window_gemv.py").read_text(encoding="utf-8")
-    assert "sources=[WINDOW_GEMV_SOURCE]" in module
+    assert "source = WINDOW_GEMV_SOURCE" in module
     assert "from .kernel_roster import" in module
 
 
