@@ -446,15 +446,16 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
     check_eq("route_leader", rt::route_leader(0b10110110u), 7);
     check_eq("route_leader lane 31", rt::route_leader(0x80000001u), 31);
     // Fused top-k plan, E=32 top_k=4: 4 W bins + 6 routes bytes, one wave per token up to 32,
-    // and the split path from the first token count whose keys and weights leave no cursor row.
+    // and the split path from 33 tokens, where a wave would route two (#2588). E=255 scans 8 cursor
+    // chunks per wave, so 10 waves (80 steps) still fuse and 11 do not.
     static_assert(rt::topk_route_lds_bytes(1, 4, 33) == 156 && rt::topk_route_lds_bytes(32, 128, 33) == 4992 &&
                   rt::topk_route_lds_bytes(32, 4096, 33) == 28800);
     static_assert(rt::topk_route_waves(0, 0, 33) == 1 && rt::topk_route_waves(1, 4, 33) == 1 &&
                   rt::topk_route_waves(4, 16, 33) == 4 && rt::topk_route_waves(32, 128, 33) == 32 &&
-                  rt::topk_route_waves(1024, 4096, 33) == 32);
-    static_assert(rt::topk_route_waves(2725, 10900, 33) == 1 && rt::topk_route_waves(2726, 10904, 33) == 0);
+                  rt::topk_route_waves(33, 132, 33) == 0 && rt::topk_route_waves(1024, 4096, 33) == 0);
     static_assert(rt::topk_route_waves(1, 1, rt::route_lds_words) == 0 && rt::topk_route_waves(1, 1, 1) == 0 &&
-                  rt::topk_route_waves(1, 16, 8192) == 1);
+                  rt::topk_route_waves(1, 16, 2560) == 1 && rt::topk_route_waves(1, 16, 2561) == 0 &&
+                  rt::topk_route_waves(10, 80, 256) == 10 && rt::topk_route_waves(11, 88, 256) == 0);
     for (int bins : {2, 33, 257, 4097, rt::route_lds_words})
         for (int64_t tokens : {int64_t(0), int64_t(1), int64_t(5), int64_t(33), int64_t(2725), int64_t(1) << 20})
             for (int top_k : {1, 4, 16}) {
@@ -463,8 +464,11 @@ extern "C" int rdna_launch_checks(char* out, size_t cap) {
                 const bool fits = rt::topk_route_lds_bytes(waves, routes, bins) <= rt::route_lds_bytes;
                 check_eq("topk_route_waves fits", waves == 0 || (fits && waves <= rt::route_max_waves &&
                                                                  waves <= (tokens > 1 ? tokens : 1)), 1);
-                check_eq("topk_route_waves most", waves == rt::route_max_waves || waves == (tokens > 1 ? tokens : 1) ||
-                         rt::topk_route_lds_bytes(waves + 1, routes, bins) > rt::route_lds_bytes, 1);
+                const int64_t one_each = tokens > 1 ? tokens : 1;
+                check_eq("topk_route_waves one token per wave", waves == 0 || waves == one_each, 1);
+                check_eq("topk_route_waves fused when one token per wave fits", waves != 0 ||
+                         one_each > rt::route_max_waves || one_each * ((bins + 31) / 32) > rt::topk_fused_scan_steps ||
+                         rt::topk_route_lds_bytes(int(one_each), routes, bins) > rt::route_lds_bytes, 1);
             }
     if (out && cap && used < cap) out[used] = '\0';
     return failures;
