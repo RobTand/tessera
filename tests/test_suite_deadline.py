@@ -156,7 +156,8 @@ def test_lifecycle_grace_clock_does_not_capture_another_owners_sleep(monkeypatch
         if signum == signal.SIGKILL:
             # Force the interleaving seen with the route trace's 1s flusher,
             # without racing a daemon thread or changing the process clock.
-            time.sleep(1.0)
+            # A real global sleep of zero is still another owner's call.
+            time.sleep(0)
             other_sleeps.append(1.0)
 
     monkeypatch.setattr(suite_deadline, "_signal_group", signal_group_with_other_owner)
