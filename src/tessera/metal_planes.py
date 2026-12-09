@@ -30,13 +30,17 @@ from .serving.contract import cached_serving_contract
 from .serving.dispatch_spec import MOE_SHARD_PROJECTIONS
 from .table_plan import routed_table_plan
 from .unit_codec import parse_compact_wire, served_table_row, served_table_sha256
-from .window_layout import TILE_ROWS, WINDOW_GEMM_RATE_MAX
+from .window_layout import TILE_ROWS, WINDOW_GEMM_RATE_MAX, tiled_rows
 from .wire_recipes import WireRecipe
 
 #: The routed projections, in the one order a stack stores them.
 ROUTED_PROJECTIONS = tuple(MOE_SHARD_PROJECTIONS.values())
 ALIGN = 16
 _WORD_ALIGN = ALIGN // 4
+#: The weight rows a Metal kernel reads at a time, at most: the NAX and P1 tile (``metal_ops`` ``tn``).
+#: A unit's last tile may be cut to whole ``TAIL_ROWS // arity`` code rows, and an E2M1 unit's is
+#: (tessera#2695), so every kernel reads the cut tile in whole items.
+TAIL_ROWS = 128
 
 
 def is_apple_silicon() -> bool:
@@ -185,7 +189,7 @@ class MetalPlanes:
     rows: int
     cols: int
     code_rows: int
-    words: np.ndarray            # int32 [n_tiles * tile_words], the tile-word BODY
+    words: np.ndarray            # int32 [rows_p * tile_words / 512], the tile-word BODY (the last tile may be cut)
     tile_words: int
     n_tiles: int
     rows_p: int
@@ -233,7 +237,7 @@ class MetalRoutedProjection:
 
     @property
     def pad_words(self) -> "tuple[int, ...]":
-        """The zero words after each expert's own (none today: ``tile_words`` is a multiple of 16)."""
+        """The zero words after each expert's own (a cut last tile can leave two)."""
         return tuple(int(stop - start) - planes.words.size
                      for planes, start, stop in zip(self.experts, self.word_offsets, self.word_offsets[1:]))
 
@@ -334,10 +338,13 @@ def validate_metal_planes(planes: MetalPlanes, bank: MetalTableBank) -> None:
     if _int("code_rows", planes.code_rows) != code_rows:
         raise GrammarError(f"code_rows {planes.code_rows}, expected rows // arity = {code_rows}")
     tile_words, n_tiles, rows_p = (_int(n, getattr(planes, n), 1) for n in ("tile_words", "n_tiles", "rows_p"))
-    if rows_p != n_tiles * TILE_ROWS or not 0 <= rows_p - code_rows < TILE_ROWS:
-        raise GrammarError(f"rows_p {rows_p}: {n_tiles} tiles of {TILE_ROWS} must hold the {code_rows} codes in the last tile")
+    tail = TAIL_ROWS // arity
+    if (rows_p % tail or not tiled_rows(code_rows, tail) <= rows_p <= tiled_rows(code_rows)
+            or n_tiles != -(-rows_p // TILE_ROWS)):
+        raise GrammarError(f"rows_p {rows_p}: {n_tiles} tiles of {TILE_ROWS}, the last whole or cut to whole "
+                           f"{tail}-row items, must hold the {code_rows} codes")
     _int("row_offset", planes.row_offset, 0)
-    _array("words", planes.words, np.int32, 1, (n_tiles * tile_words,))
+    _array("words", planes.words, np.int32, 1, (rows_p * tile_words // TILE_ROWS,))
     perm = _array("perm", planes.perm, np.int32, 1, (cols,))
     if not np.array_equal(np.sort(perm), np.arange(cols)):
         raise GrammarError(f"perm: not a permutation of 0..{cols - 1}")
@@ -410,8 +417,8 @@ def validate_metal_routed_stack(stack: MetalRoutedStack, bank: MetalTableBank) -
                 raise GrammarError(
                     f"{name}.experts[{e}]: rate {int(planes.runs[-1, 0])} exceeds routed "
                     f"WINDOW_GEMM_RATE_MAX {WINDOW_GEMM_RATE_MAX}")
-            if (planes.rows, planes.cols, planes.family) != (first.rows, first.cols, first.family):
-                raise GrammarError(f"{name}.experts[{e}]: rows/cols/family differ from expert 0")
+            if (planes.rows, planes.cols, planes.family, planes.rows_p) != (first.rows, first.cols, first.family, first.rows_p):
+                raise GrammarError(f"{name}.experts[{e}]: rows/cols/family/rows_p differ from expert 0")
     gate, up, down = (p.experts[0] for p in stack.projections)
     if len({gate.family, up.family, down.family}) != 1:
         raise GrammarError(f"gate {gate.family}, up {up.family}, down {down.family}: a routed stack's "
@@ -420,6 +427,8 @@ def validate_metal_routed_stack(stack: MetalRoutedStack, bank: MetalTableBank) -
         raise GrammarError(
             f"gate {gate.rows}x{gate.cols}, up {up.rows}x{up.cols}, down {down.rows}x{down.cols}: "
             "gate and up are [intermediate, hidden] and down is [hidden, intermediate]")
+    if gate.rows_p != up.rows_p:
+        raise GrammarError(f"gate rows_p {gate.rows_p}, up rows_p {up.rows_p}: one gate/up launch reads one extent")
     keys = [[planes.table_key for planes in proj.experts] for proj in stack.projections]
     if len(stack.table_plan) != len(keys) or len(stack.table_keys) != len(keys):
         raise GrammarError(f"table_plan and table_keys each hold one entry per projection ({len(keys)})")
@@ -498,7 +507,8 @@ def _planes_of(wire, bank: MetalTableBank, rows, cols, rate_max, name: str) -> M
         rep, scales = unit.rep, dict(row_scale=_frozen(unit.scale.numpy()))
         n_rows, arity = rep.rows, 1
     else:
-        unit = prepare_window_lut_compact(wire, rows=rows, cols=cols, device="cpu")
+        unit = prepare_window_lut_compact(wire, rows=rows, cols=cols, device="cpu",
+                                          tail=TAIL_ROWS // int(metadata.grid.arity))
         rep = unit.rep
         if int(rep.runs[-1, 0]) > rate_max:
             raise GrammarError(f"{name}: a column carries rate {int(rep.runs[-1, 0])}, above rate_max {rate_max}")

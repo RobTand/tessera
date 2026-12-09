@@ -720,7 +720,7 @@ The CUDA E2M1 routed stacks and dense roles are the exception (tessera#2694, #26
 Each projection then holds whole 512-tuple tiles and a last tile cut to whole 128-tuple items (`window_layout.tiled_rows`).
 In the cut tile, each column holds `2 * rate` words per 64-tuple piece.
 `resident_pricing.routed_window_unit_resident_bytes` and `serving_parts.dense_resident_bytes_resident_mode` price this extent for `TESSERA_NVFP4` (the leaf restates the item as `E2M1_TAIL_TUPLES`).
-An RDNA intake, Metal and the E2M1 tied vocabulary keep whole tiles. `rdna_target.rdna_unit_refusal` refuses a cut unit by name. The tied vocabulary's gather reads whole tiles, and its price keeps them (#2752). The wire does not change.
+Metal cuts its E2M1 units too, to its own item (tessera#2695, below). An RDNA intake and the E2M1 tied vocabulary keep whole tiles. `rdna_target.rdna_unit_refusal` refuses a cut unit by name. The tied vocabulary's gather reads whole tiles, and its price keeps them (#2752). The wire does not change.
 Qwen4-35B-A3B's 512-row gate and up hold 256 tuples, so their words are half of the whole-tile layout.
 `resident_pricing.NATIVE_WINDOW_BITS` sets the 14-bit window for the planner and native dense and routed prices.
 This width matches `routed_fused.WINDOW_BITS` and `kernel_roster.WINDOW_BITS_SUPPORTED`, which the roster reads from `window_gemv.cu`.
@@ -13889,6 +13889,10 @@ The planes are the bytes of the CPU preparers, not a new quantization.
 `prepare_metal_unit`, `prepare_metal_fused`, `prepare_metal_routed` and `prepare_metal_tied_vocab` read the wire with `parse_compact_wire` / `parse_compact_expert`.
 They prepare it with `prepare_window_compact` or `prepare_window_lut_compact` on `device="cpu"`.
 `MetalPlanes.words` is `Repacked.words` byte for byte. The scales, the permutation, the run table and the incoming window state are those preparers' fields.
+An E2M1 (LUT) unit is prepared with `tail=TAIL_ROWS // arity` (tessera#2695): whole 512-code tiles, then a last tile cut to whole 64-tuple items. A CHANNEL unit keeps whole tiles.
+`TAIL_ROWS` (128 weight rows) is the widest row item that a Metal kernel reads, the NAX and P1 tile (`metal_ops` `tn`), so every kernel reads the cut tile in whole items.
+`validate_metal_planes` accepts a last tile that is whole or cut to whole `TAIL_ROWS // arity` code rows, and words of `rows_p * tile_words / 512`.
+Qwen4-35B-A3B's routed gate and up hold 256 tuples, so their Metal words are half of the whole-tile layout.
 A wire is served only if its `(grid, body, span, plane, window_bits)` is in a `tessera_wire` format of the serving contract (`served_metal_formats`), and its post-decode transforms are refused by `lane_planes.require_no_post_decode_transforms`.
 The default rate bound is the contract's `max_rate` for the family; a routed stack uses `WINDOW_GEMM_RATE_MAX`.
 `validate_metal_planes` also ties `code_arity` and `run_tables` to the family's contract entry, and `validate_metal_routed_stack` enforces `WINDOW_GEMM_RATE_MAX`.
@@ -13935,6 +13939,8 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 - `metal_kernels` imports only the standard library and `mlx.core`. It holds every kernel as MSL 4.1 text in Python strings, and `mx.fast.metal_kernel` compiles that text. The repository holds no `.metal` file.
   Before a source compiles, `_kernel` adds up every `threadgroup` array that the source declares. A source above 32,768 B (the M5 Pro's `maxThreadgroupMemoryLength`) is refused with its kernel name.
 - `metal_ops` uploads planes once. Each buffer is checked for its exact dtype and for 16-byte alignment, and words get `PAD_WORDS` zero words after them.
+  Every kernel reads `rows_p` (in `DIMS`). Tile `t` holds `hr = min(512, rows_p - 512 t)` code rows, and a column's chunk in it is `hr / 32 * rate` words at `t * tile_words + base * hr / 512`. The window prefix comes from the whole chunk of tile `t - 1`.
+  `MetalArrays.require_item` refuses, by name, a GEMV `rb`, a NAX `tn` or a P1 `tn` whose items would read past `rows_p`. A P1 lane past the chunk's rows decodes nothing.
   A dense unit is a projection of one expert, so dense and routed units use one upload, one GEMV body and one NAX body.
   E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
 - The upload refuses values that the GPU would flush to zero (FTZ): a `row_scale` in `(0, 2^-126)` and an E2M1 block scale `fl32(e4m3 * global_scale)` in `(0, 2^-125)`.
@@ -13942,7 +13948,7 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 - Dense dispatch (`dense_path`):
   - The GEMV serves `M <= 4`, and every `M` when `K % 32 != 0`.
   - P2 serves `4 < M < P1_M_MIN` (BF16 and E4M3 24, E2M1 32): each K step decodes B into threadgroup memory, then a `matmul2d` runs.
-  - P1 serves the rest: whole tiles are decoded into a device chunk, then a `matmul2d` runs.
+  - P1 serves the rest: the tiles (the last one possibly cut) are decoded into a device chunk, then a `matmul2d` runs.
   - `P1_M_MIN` is, per family, the least measured `M` from which P1 is no slower than P2 on the six units timed (512, 2048, 7168, 8192 and 128000 rows at `K = 2048`, and 2048 rows at `K = 7168`). Below it, P2 wins on some of them: by up to 1.6x on the 2048-row unit (E4M3, M = 8), by 7 % at `K = 7168` (BF16, M = 12), and by 3.6 % on the 512-row unit (E2M1, M = 24). The in-hold A/B is in `docs/measurements/2026-12-07-metal-m5pro-perf.md`.
 - Routed dispatch (`routed_plan`):
   - The GEMV path serves the call while `M_e = ceil(T k / E) < 3` (and when `K % 32 != 0`, `mt` capped at `MT_MAX`). At `T == 1` it keeps router order.
