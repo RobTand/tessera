@@ -1253,7 +1253,14 @@ def _pack_scales(
     require_scale_groups(cols, group)
     groups = weights.reshape(rows, -1, group).reshape(-1, group)
     halves = weights.reshape(rows, -1, half).reshape(-1, half)
-    amax_group = groups.abs().amax(dim=1).clamp_min(1e-30)
+    # An all-zero group takes the quietest nonzero group's amax.  Its own is
+    # ``1e-30``, about 97 binades under its neighbours, and no E4M3 plane holds
+    # that span (``wire.nvfp4_scale_bytes``).  A unit with no nonzero group
+    # keeps ``1e-30``.  A zero half needs no substitute: its ratio is below 1,
+    # so the mantissa clamp gives ``d = 0, m = 0`` (tessera#2841).
+    amax_group = groups.abs().amax(dim=1)
+    quiet = amax_group.masked_fill(amax_group == 0, torch.inf).min().nan_to_num(posinf=0.0)
+    amax_group = amax_group.clamp_min(quiet).clamp_min(1e-30)
     amax_half = halves.abs().amax(dim=1).clamp_min(1e-30)
 
     # Base: the po2 that puts the group's amax at the top of the payload grid's
