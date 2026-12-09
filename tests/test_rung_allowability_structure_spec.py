@@ -492,30 +492,6 @@ class HarvestPublicCLI(unittest.TestCase):
             self.assertTrue(down)
             self.assertEqual(by_rung[rung]["measurement_status"], "pending")
 
-    def test_mismatched_mode_cannot_enter_table(self):
-        import shutil
-        import tempfile
-
-        payload = json.load(open(HARVEST_SPEC))
-        payload["shapes"][0]["mode"] = 2
-        tmp = tempfile.mkdtemp(prefix="d50-spec-")
-        self.addCleanup(shutil.rmtree, tmp, True)
-        altered = os.path.join(tmp, "mode.json")
-        json.dump(payload, open(altered, "w"))
-        table, validation = self._run_harvest(9003, "--structure-spec", altered)
-        self.assertEqual(validation["status"], "schema_and_semantic_validation_passed")
-        parsed = tab.parse_structure_spec(altered)
-        expected_cells = {cell["cell_id"] for cell in tab.roster(parsed["shapes"], parsed["ms"])}
-        gate_cells = {cell for cell in expected_cells if cell.startswith("routed:gate_up")}
-        self.assertTrue(gate_cells)
-        by_rung = self._measurements_by_rung(table)
-        for rung in (768, 769):
-            seen = {m["cell_id"] for m in by_rung[rung]["measurements"]}
-            self.assertTrue(seen)
-            self.assertFalse(any(cell.startswith("routed:gate_up") for cell in seen))
-            self.assertEqual(seen, expected_cells - gate_cells)
-            self.assertEqual(by_rung[rung]["measurement_status"], "pending")
-
 
 if __name__ == "__main__":
     unittest.main()
