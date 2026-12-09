@@ -609,7 +609,7 @@ def build_library(module: str, source_module: str, compile_fn):
             "process's torch is not a CUDA build")
     root = os.environ.get("TORCH_EXTENSIONS_DIR") or os.path.expanduser("~/tmp/torch-ext-routed-fused")
     token = platform_token(torch=torch)
-    build = os.path.join(root, f"{module}_{token}") + serving_ext.GUARDED_BUILD_SUFFIX
+    build = os.path.join(root, serving_ext.guarded_build_name(f"{module}_{token}"))
     pin_build_arch(token, torch)
     verbose = bool(os.environ.get("TESSERA_ROUTED_FUSED_VERBOSE"))
     try:

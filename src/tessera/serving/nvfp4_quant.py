@@ -26,7 +26,7 @@ def _load(token):
     suffix = "" if token == "sm_121" else "_sm120"
     name = f"{STOCK_NVFP4_MODULE_NAME}{suffix}"
     ext.refuse_build(name)
-    build = _get_build_directory(name + ext.GUARDED_BUILD_SUFFIX, verbose=False)
+    build = _get_build_directory(ext.guarded_build_name(name), verbose=False)
     with ext.jit_build_directory(build) as workspace:
         return load(name, [native_source_path(STOCK_NVFP4_MODULE_NAME)], build_directory=workspace,
                     extra_cuda_cflags=["-O3", "--fmad=false",

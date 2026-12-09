@@ -4414,6 +4414,15 @@ directories atomically and compile their own copies. Only a successful build
 clears its marker. Retries use a fresh directory if a marker remains. Test
 harnesses can remove their cache root after all workers exit.
 
+Every serving-lane JIT build directory is named by `serving.ext.guarded_build_name`:
+the library and platform, `abi_tag()` (the sanitized `torch.__version__` and
+the Python major.minor), then `GUARDED_BUILD_SUFFIX`. torch adds its own
+`py{major}{minor}_cu{XY}` only when `TORCH_EXTENSIONS_DIR` is unset, and Flux
+sets it. Thus installs with another torch or Python never share a build
+directory (tessera#2590, `tests/test_serving_jit_build_dir.py`). Module names,
+`NATIVE_EXTENSIONS` and the contract do not change. Each existing cache
+rebuilds once.
+
 The mHC and multi-term NVFP4 loaders reserve their output paths before linking (tessera#2205).
 When a caller supplies an mHC build directory, the loader creates its guard and workspaces inside that directory.
 The mHC loader checks the path that the compiler returns against the library path in its reserved workspace.

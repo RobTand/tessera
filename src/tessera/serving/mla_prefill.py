@@ -103,7 +103,7 @@ class MlaPrefillBuild:
         self.retained_manifest_sha256 = retained_manifest_sha256
         if build_directory is None:
             from torch.utils.cpp_extension import _get_build_directory
-            build_directory = _get_build_directory('tessera_mla_prefill', verbose=False)
+            build_directory = _get_build_directory(f'tessera_mla_prefill_{ext.abi_tag()}', verbose=False)
         self.build_directory = str(Path(build_directory).resolve())
         self.nvcc, self.nvcc_version = resolve_toolchain()
         self.source = Path(ext.native_source_path(MODULE_PREFIX))

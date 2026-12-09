@@ -656,7 +656,7 @@ def test_rdna_quant_loader_uses_disjoint_declared_prefixes_and_refuses_unknown(m
     from tessera.serving import ext
 
     calls = []
-    build_dir = tmp_path / f"rdna{rdna_quant.GUARDED_BUILD_SUFFIX}"
+    build_dir = tmp_path / f"rdna{ext.GUARDED_BUILD_SUFFIX}"
     build_dir.mkdir()
     monkeypatch.setattr(cpp_extension, "_get_build_directory", lambda *a, **k: str(build_dir))
     monkeypatch.setattr(cpp_extension, "load", lambda **kw: calls.append(kw) or SimpleNamespace(**kw))
