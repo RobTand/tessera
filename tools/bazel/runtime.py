@@ -1,4 +1,4 @@
-"""Give a remote test the environment the hosted gate gives a shard."""
+"""Give a remote test the gate environment: no CUDA device, one math thread, no credentials."""
 import importlib.util
 import os
 from pathlib import Path
@@ -6,7 +6,7 @@ import sys
 import tempfile
 import venv
 
-# .github/workflows/gate.yml and tools/ci/gate_run.py set these for every shard.
+# Every gate test runs with these.
 GATE_ENVIRONMENT = {
     'CUDA_VISIBLE_DEVICES': '',
     'OMP_NUM_THREADS': '1',
@@ -75,7 +75,7 @@ def gate_environment(environ, root, scratch):
     tree = installed_tree('prismaquant')
     if tree and not environment.get('TESSERA_PRISMAQUANT_DIR'):
         environment['TESSERA_PRISMAQUANT_DIR'] = tree
-    # gate_run puts tools/ci first; the gate workflow adds src.
+    # gate_collect and the gate helpers in tools/ci first, then src.
     environment['PYTHONPATH'] = os.pathsep.join([str(root / 'tools/ci'), str(root / 'src')])
     return environment
 

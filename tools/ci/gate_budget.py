@@ -1,4 +1,4 @@
-"""The per-test budget rules that the hosted gate and the Bazel runner share.
+"""The per-test budget rules of the Bazel runner and the gate policy job.
 
 This module names no gate table, so the Bazel runner that imports it carries
 no table as data: a budget change reruns only the test whose --budget slice

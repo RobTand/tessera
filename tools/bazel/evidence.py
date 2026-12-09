@@ -58,6 +58,8 @@ IMPORT_LINE = re.compile(r'^\s*(import\s+[A-Za-z_][\w.]*|from\s+[A-Za-z_.][\w.]*
 NAME_IMPORTERS = frozenset({'import_module', '__import__', 'run_module'})
 LITERAL_IMPORTERS = NAME_IMPORTERS | frozenset({'importorskip'})
 MODULE_NAME = re.compile(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*')
+# A literal importer argument, which may be relative: import_module('.x', package).
+IMPORTED_NAME = re.compile(r'\.*' + MODULE_NAME.pattern)
 SCRIPT_IMPORT = re.compile(r'(?:^|[\s;"\'(])(?:from\s+([A-Za-z_][\w.]*)\s+import\s+([\w, ]+)|import\s+([A-Za-z_][\w., ]*))')
 SCRIPT_PATH = re.compile(r'[\w./-]*[\w-]\.(?:sh|py|json|txt|toml)\b')
 MODULE_FILE = re.compile(r'[\w][\w.+-]*')
@@ -218,13 +220,13 @@ def named_imports(tree):
         name = callee(call)
         if name in LITERAL_IMPORTERS:
             arg = _importer_name_arg(call, name)
-            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and MODULE_NAME.fullmatch(arg.value):
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and IMPORTED_NAME.fullmatch(arg.value):
                 names.add(arg.value)
         elif (isinstance(call.func, ast.Name) and call.func.id == 'map'
               and len(call.args) == 2 and _callee_name(call.args[0]) in LITERAL_IMPORTERS
               and isinstance(call.args[1], LITERAL_ITERABLES)):
             for item in call.args[1].elts:
-                if isinstance(item, ast.Constant) and isinstance(item.value, str) and MODULE_NAME.fullmatch(item.value):
+                if isinstance(item, ast.Constant) and isinstance(item.value, str) and IMPORTED_NAME.fullmatch(item.value):
                     names.add(item.value)
     return names
 
@@ -234,7 +236,10 @@ def snippet_imports(nodes, path):
     for node in nodes:
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and 'import ' in node.value:
             for snippet in parse_snippets(node.value):
-                names |= statement_imports(snippet, path) | named_imports(snippet)
+                # A string has no package to resolve a relative importer name
+                # against: it may be a test's fixture source (#2591).
+                names |= statement_imports(snippet, path) | {
+                    name for name in named_imports(snippet) if not name.startswith('.')}
     return names
 
 
@@ -519,7 +524,7 @@ class Evidence:
         # tessera._dev.source_dependencies also follows a base that arrives
         # through a parameter with a default (`root / "src" / "tessera"`).
         try:
-            found, _, _ = sd.file_imports(tree, absolute, self.root)
+            found, _, _ = sd.file_imports(tree, absolute, self.root, scanner=scanner)
         except (OSError, ValueError, TypeError, RecursionError):
             found = set()
         for value in found:
@@ -752,7 +757,14 @@ class Evidence:
         module itself. Its importer holds the last of these, and when that is a
         package (`import a`, `from a import f`) it may call the package's
         functions, so it needs what they import. A submodule's importer does
-        not: importing a.b runs a's module body, never a's functions."""
+        not: importing a.b runs a's module body, never a's functions.
+
+        A relative name such as import_module('.x', package) can name, when the
+        package is computed, every module whose name ends in .x (#2591)."""
+        if name.startswith('.'):
+            suffix = name.lstrip('.')
+            return set().union(set(), *(self.imported(key, seen) for key in self.aliases
+                                        if key == suffix or key.endswith('.' + suffix)))
         parts = name.split('.')
         found, held = set(), set()
         for end in range(1, len(parts) + 1):
@@ -768,7 +780,12 @@ class Evidence:
         """Modules `path` needs as libraries: what it imports, and for a test
         module the modules it names by path (it runs or loads them)."""
         facts = self.facts[path]
-        modules = set().union(set(), *(self.imported(name) for name in facts.names - facts.deferred))
+        modules = set()
+        for name in facts.names - facts.deferred:
+            found = self.imported(name)
+            if name.startswith('.') and not found:
+                raise ValueError(f'{path} imports {name!r}, and no repository module name ends in it (#2591)')
+            modules |= found
         if facts.dynamic:
             tables = facts.tabled.union(*(self.facts[module].tabled for module in modules))
             modules |= set().union(set(), *(self.imported(name) for name in tables))
