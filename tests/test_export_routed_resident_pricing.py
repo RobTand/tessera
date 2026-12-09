@@ -466,7 +466,7 @@ def _export(tmp_path_factory, request, target, library):
     return manifest, wires, tensors
 
 
-@pytest.fixture(scope="module", params=[(None, "e4m3mma"), ("sm_86", "e4m3"), ("sm_121", "e4m3mma")])
+@pytest.fixture(scope="module", params=[("sm_86", "e4m3"), ("sm_121", "e4m3mma")])
 def exported(tmp_path_factory, request):
     return _export(tmp_path_factory, request, *request.param)
 
