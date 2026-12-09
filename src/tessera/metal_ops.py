@@ -3,7 +3,7 @@
 Uploads ``metal_planes`` objects as ``mx.array`` planes and launches ``metal_kernels``.  The upload
 checks every boundary invariant once: exact dtypes, C-contiguity, 16-byte alignment, pad words
 and the FTZ scope.  So a launch checks only the activations and the ids.  A dense unit is a
-projection of one expert: one upload, one GEMV body and one NAX body serve dense and routed units.
+projection of one expert: one upload and one GEMV body serve dense and routed units.
 
 FTZ scope.  The GPU flushes FP32 subnormals to zero; ``metal_reference`` keeps them.  The upload
 refuses a ``row_scale`` in ``(0, 2^-126)`` and an E2M1 block scale ``fl32(e4m3 * global_scale)``
@@ -34,11 +34,15 @@ from .window_layout import TILE_ROWS
 ALIGN = 16
 FP32_TINY = float(np.finfo(np.float32).tiny)
 FP16_MAX = float(np.finfo(np.float16).max)
-#: dense dispatch: the GEMV serves M <= MT_MAX (and K off the NAX grain), P1 the rest.  Measured in the regime mlx-lm
-#: serves (one mx.eval per forward over a dependent chain of distinct layers, docs/measurements/
-#: 2026-12-09-metal-dense-serving-regime.md): P1 beats P2 in every cell from M = 5 to 24, on every unit and family
+#: dense dispatch: the GEMV serves M <= MT_MAX (wide units below) and K off the NAX grain, P1 the rest.  Measured in
+#: the regime mlx-lm serves (one mx.eval per forward over a dependent chain of distinct layers, docs/measurements/
+#: 2026-12-09-metal-dense-serving-regime.md): P1 beats P2 in every cell from M = 5 to 24, on every unit and family.
+#: A unit at least GEMV_WIDE rows and cols keeps the GEMV for two activation tiles (M <= 2 MT_MAX): in both arm orders
+#: and all three families it saves 2 to 30 % of the P1 time at M = 5 to 8 on every chain whose units are all that
+#: wide.  P1 wins or ties at 512 and 1024 rows and at 4096 x 1024, and 1536 rows splits by family
+#: (docs/measurements/2026-12-09-metal-dense-gemv-wide.md).
 LANE_ACC, MT_MAX, RB_MAX = 64, 4, 32
-GEMV_M_MAX = MT_MAX
+GEMV_M_MAX, GEMV_WIDE = MT_MAX, 2048
 #: routed crossover: grouped NAX serves a call whose expected pairs per expert ``T k / E`` pass the family's value,
 #: the decode path the rest (NAX tm 16 up to M_e = ceil(T k / E) = 16, tm 32 above).  In-hold A/B on Qwen4 and
 #: LFM2.5, both arm orders, 4 and all calls per eval (docs/measurements/2026-12-09-metal-routed-crossover.md): E4M3
@@ -340,7 +344,7 @@ def metal_gather_rows(arrs: MetalArrays, ids, out_dtype=mx.float32) -> mx.array:
 
 
 # ---------------------------------------------------------------------------
-# dense: the GEMV for M <= GEMV_M_MAX, P1 above
+# dense: the GEMV for M <= GEMV_M_MAX (2 GEMV_M_MAX on a wide unit), P1 above
 # ---------------------------------------------------------------------------
 
 
@@ -356,8 +360,10 @@ def gemv_cfg(arity: int, m: int) -> mk.DecodeCfg:
 
 
 def dense_path(arrs: MetalArrays, m: int) -> str:
-    """``gemv`` for M <= GEMV_M_MAX (or K off the NAX grain), else ``p1``."""
-    return "gemv" if m <= GEMV_M_MAX or arrs.cols % mk.KT else "p1"
+    """``gemv`` for M <= GEMV_M_MAX, 2 GEMV_M_MAX on a unit at least GEMV_WIDE rows and cols (or K off the NAX
+    grain), else ``p1``."""
+    wide = min(arrs.rows, arrs.cols) >= GEMV_WIDE
+    return "gemv" if m <= GEMV_M_MAX << wide or arrs.cols % mk.KT else "p1"
 
 
 def _decode(kind: str, item: str, projs, cfg: mk.DecodeCfg, x2: mx.array, routing: dict, n_items: int,
@@ -385,14 +391,14 @@ def metal_dense_gemv(arrs: MetalArrays, x2: mx.array, out_dtype, cfg: "mk.Decode
     return _decode("linear", "dense", (arrs,), cfg, x2, {}, -(-m // cfg.mt), m, out_dtype, M=m)
 
 
-def _nax(kind: str, item: str, projs, x2: mx.array, routing: dict, n_items: int, n_out: int, out_dtype,
+def _nax(kind: str, projs, x2: mx.array, routing: dict, n_items: int, n_out: int, out_dtype,
          tm: int, tn: int, lockstep: bool = False, **dims) -> mx.array:
     first = projs[0]
     if first.cols % mk.KT:
         raise GrammarError(f"NAX reads K in steps of {mk.KT}; K = {first.cols}")
     first.require_item(tn // first.arity, f"NAX tn {tn}")
     prefixes = ("g_", "u_") if kind == "gate_up" else ("",)
-    kern = mk.nax_kernel(kind, item, tuple(p.fam for p in projs), mk.ACT[x2.dtype], tm, tn, first.window_bits,
+    kern = mk.nax_kernel(kind, tuple(p.fam for p in projs), mk.ACT[x2.dtype], tm, tn, first.window_bits,
                          TILE_ROWS, first.arity, max(p.rate_max for p in projs), lockstep)
     bound = {"x": x2, **routing}
     named = dict(K=first.cols, rows=first.rows, code_rows=first.code_rows, rows_p=first.rows_p, **dims)
@@ -528,9 +534,9 @@ def metal_routed_swiglu(ra: MetalRoutedArrays, x: mx.array, inds: mx.array, out_
         seg, tiles, order = _route(flat, ra.n_experts, (plan.tm,))
         routing = {"tile_off": tiles[plan.tm], "seg_off": seg, "order": order}
         n_items = n_items_bound(n_pairs, ra.n_experts, plan.tm)
-        h = _nax("gate_up", "sorted", (ra.gate, ra.up), x2, routing, n_items, n_pairs, mx.float32, plan.tm, plan.tn,
+        h = _nax("gate_up", (ra.gate, ra.up), x2, routing, n_items, n_pairs, mx.float32, plan.tm, plan.tn,
                  ra.lockstep, **dims)
-        y = _nax("linear", "sorted", (ra.down,), h, routing, n_items, n_pairs, out_dtype, plan.tm, plan.tn, **dims)
+        y = _nax("linear", (ra.down,), h, routing, n_items, n_pairs, out_dtype, plan.tm, plan.tn, **dims)
     return y.reshape(*lead, k, ra.down.rows)
 
 
