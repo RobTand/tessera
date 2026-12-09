@@ -998,3 +998,138 @@ def test_cuda_gather_refuses_misplaced_operands(tmp_path, monkeypatch, choice):
         op(ids, args[0].cpu(), *args[1:])
     with pytest.raises(ValueError, match="on cpu"):
         op(ids.cpu(), *args)
+
+
+@pytest.mark.parametrize("case", [
+    ("TESSERA_FP8", "E4M3", 1024, "fp8_per_token_dynamic", "e4m3mma", 16, 128, False, "fused", "cuda"),
+    ("TESSERA_FP8", "E4M3", 1088, "e4m3_per_row_unfloored_t2", "e4m3mma", 16, 128, True, "fused", "cuda"),
+    ("TESSERA_FP8", "E4M3", 1024, "fp8_per_token_dynamic", "e4m3", 16, 128, False, "fused", "cuda"),
+    ("TESSERA_FP8", "E4M3", 1088, "e4m3_per_row_unfloored_t2", "e4m3", 16, 128, True, "fused", "cuda"),
+    ("TESSERA_BF16", "BF16", 1024, "bf16_unquantized", "value", 16, 128, False, "fused", "cuda"),
+    ("TESSERA_BF16", "BF16", 2304, "bf16_unquantized", "value", 16, 128, False, "fused", "cuda"),
+    ("TESSERA_BF16", "BF16", 896, "bf16_unquantized", "value", 16, 128, False, "fused", "cuda"),
+    # LANE_TRITON: ineligible column width (< 128) on CUDA
+    ("TESSERA_FP8", "E4M3", 1024, "fp8_per_token_dynamic", None, 16, 64, False, "triton", "cuda"),
+    ("TESSERA_BF16", "BF16", 1024, "bf16_unquantized", None, 16, 64, False, "triton", "cuda"),
+    # LANE_TRITON: RDNA fallback on alternating-rate 16x128 wire (would be fused on CUDA)
+    ("TESSERA_FP8", "E4M3", 896, "fp8_per_token_dynamic", None, 16, 128, False, "triton", "gfx1201"),
+    ("TESSERA_BF16", "BF16", 896, "bf16_unquantized", None, 16, 128, False, "triton", "gfx1201"),
+], ids=[
+    "fp8-t1-e4m3mma", "fp8-t2-e4m3mma", "fp8-t1-e4m3", "fp8-t2-e4m3",
+    "bf16-r4-value", "bf16-r9-value", "bf16-two-run-value",
+    "fp8-triton-narrow", "bf16-triton-narrow",
+    "fp8-rdna-triton-fallback", "bf16-rdna-triton-fallback",
+])
+def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
+    """Core Principle 1 proof (#2257): real encoded dense wires prepared through
+    prepare_dense_native_module retire Triton-only planes on LANE_FUSED and match
+    serving_parts.dense_resident_bytes_resident_mode to 0 B across e4m3mma, e4m3,
+    value (including rates > 8 and two-run), T1/T2, and LANE_TRITON fallbacks."""
+    from tessera import compact_prep, routed_fused as rf
+    from tessera.alphabet import BF16_GRID, E4M3_GRID
+    from tessera.export import served_recipe
+    from tessera.fused import pack_fused
+    from tessera.planes import PlaneKind
+    from tessera.serving import native_ops, rdna_target
+    from tessera.serving.native_window import LANE_FUSED, LANE_TRITON, prepare_dense_native_module
+    from tessera.serving.residency import resident_storage_bytes
+    from tessera.serving.scheme import parse_compact_blob_for_scheme
+    from tessera.serving.sharding import plan_shard
+    from tessera.serving_parts import dense_resident_bytes_resident_mode
+    from tessera.window_geometry import TILE_ROWS
+    from window_pack_reference import pack_bitstream
+
+    family, grid_name, q256, contract, library, rows, cols, two_term, expected_lane, backend = case
+    grid = E4M3_GRID if grid_name == "E4M3" else BF16_GRID
+    recipe = served_recipe(grid, q256, "dense")
+    gen = torch.Generator().manual_seed(2257 + q256 + rows + cols)
+    roles_spec = [("gate_proj", rows), ("up_proj", rows)]
+    blobs = []
+    for role_name, role_rows in roles_spec:
+        w = torch.randn(role_rows, cols, generator=gen) * 0.02
+        unit = encode_linear(
+            w, grid=grid, q256=q256, name=role_name, verify=False,
+            body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
+            window_bits=recipe.window_bits, window_seed=recipe.window_seed,
+            window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma,
+        )
+        blobs.append((role_name, role_rows, unit.blob))
+    blob = pack_fused(blobs)
+    scheme = {
+        "family": family, "grid": grid.name, "body": recipe.body.name, "plane": recipe.scale_plane.name,
+        "q256": q256, "rows": 2 * rows, "columns": cols, "wire_bytes": len(blob),
+        "roles": [[n, r] for n, r in roles_spec], "activation_contract": contract,
+    }
+
+    def repack(meta, row_cut, col_cut, device, scratch=None, **kwargs):
+        rate_bits = "".join(f"{b:08b}" for b in meta.chunks[PlaneKind.BODY])
+        n = meta.rows // meta.grid.arity
+        start, stop = (r // meta.grid.arity for r in row_cut)
+        data, bit = [], 0
+        for rate in meta.rates:
+            data.append([int(rate_bits[bit + i * rate:bit + (i + 1) * rate], 2) for i in range(start, stop)])
+            bit += n * rate
+        return pack_bitstream(torch.tensor(data).T, meta.rates)
+
+    on_rdna = backend.startswith("gfx")
+    monkeypatch.setattr(compact_prep, "_repack_window_compact", repack)
+    monkeypatch.setattr(native_ops, "require_native_fp8_quant", lambda *a: None)
+    monkeypatch.setattr(rdna_target, "is_rdna_device", lambda *a: on_rdna)
+    monkeypatch.setattr(rf, "_ext", lambda _lib: None)
+    monkeypatch.setattr(rf, "smem_reason", lambda *a: None)
+    if library is not None:
+        monkeypatch.setattr(rf, "library_for_device", lambda *_a, **_kw: library)
+    real_supported = rf.fused_dense_window_supported
+
+    def cpu_supported(bundle, **kw):
+        # Exercise every real shape, rate, run-pair and table check on CPU; only bypass CUDA device check.
+        proxy = types.SimpleNamespace(**vars(bundle), device=torch.device("cuda"))
+        return real_supported(proxy, **kw)
+
+    monkeypatch.setattr(rf, "fused_dense_window_supported", cpu_supported)
+    monkeypatch.delenv(rf.ENV_TOGGLE_DENSE, raising=False)
+
+    compact = parse_compact_blob_for_scheme(blob, scheme, "audit.dense", device="cpu")
+    plan = plan_shard(
+        "audit.dense", roles=roles_spec, columns=cols,
+        out_partitions=[r for _, r in roles_spec], in_size=cols,
+        tp_rank=0, tp_size=1, input_size=cols, output_size=2 * rows,
+    )
+    prepared = prepare_dense_native_module(compact, plan, family=family, device="cpu", two_term=two_term)
+    assert prepared.lane == expected_lane
+
+    named = dict(prepared.named_tensors())
+    assert resident_storage_bytes(named.items()) == prepared.packed_bytes()
+    retired = {"table", "codes", "native", "runs", "perm"}
+    if expected_lane == LANE_FUSED:
+        assert not any(k.split(".")[-1] in retired for k in named)
+        assert all(f"roles.{i}.fused_table16" in named for i in range(len(roles_spec)))
+    else:
+        assert not any(k.split(".")[-1].startswith("fused_") for k in named)
+
+    route_scale = prepared.row_scale()
+    actual = resident_storage_bytes([*named.items(), ("route_scale", route_scale)])
+    assert actual == prepared.packed_bytes() + route_scale.numel() * route_scale.element_size()
+    layouts = [
+        {"rows": rows, "cols": cols, "rates": facts.rates, "window_bits": 14, "tile_rows": TILE_ROWS}
+        for facts in prepared.layout_facts()
+    ]
+    priced = dense_resident_bytes_resident_mode(
+        family, 2 * rows, cols, native_roles=layouts, backend=backend,
+        activation_contract=contract, native_library=library,
+    )
+    assert priced == actual
+
+    # On fused-eligible one-term CUDA modules, also verify TESSERA_DENSE_FUSED=0 -> LANE_TRITON parity.
+    if expected_lane == LANE_FUSED and not two_term:
+        monkeypatch.setenv(rf.ENV_TOGGLE_DENSE, "0")
+        triton_mod = prepare_dense_native_module(compact, plan, family=family, device="cpu", two_term=False)
+        assert triton_mod.lane == LANE_TRITON
+        triton_named = dict(triton_mod.named_tensors())
+        assert not any(k.split(".")[-1].startswith("fused_") for k in triton_named)
+        triton_actual = resident_storage_bytes([*triton_named.items(), ("route_scale", triton_mod.row_scale())])
+        triton_priced = dense_resident_bytes_resident_mode(
+            family, 2 * rows, cols, native_roles=layouts, backend="cuda",
+            activation_contract=contract, lane="triton",
+        )
+        assert triton_priced == triton_actual

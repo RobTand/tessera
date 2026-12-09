@@ -282,8 +282,9 @@ class PreparedDenseNativeModule:
     """One vLLM dense module's roles, prepared once and served packed.
 
     A module is one or more roles (q/k/v, gate/up) cut to this rank by the
-    layer's ``ShardPlan``; each role is one ``PreparedWindowGemm`` over the
-    rank-local window unit.  ``apply`` runs them and concatenates on the row
+    layer's ``ShardPlan``; each role holds a ``FusedDenseWindowRole`` on
+    ``LANE_FUSED`` (retiring Triton-only planes) or a ``PreparedWindowGemm``
+    on ``LANE_TRITON``.  ``apply`` runs them and concatenates on the row
     axis, which is the arrangement the merged Linear expects.
     """
 
@@ -296,29 +297,39 @@ class PreparedDenseNativeModule:
         if two_term and (family != "e4m3" or lane != LANE_FUSED):
             raise ValueError("two-term dense FP8 requires the fused E4M3 lane")
         self.__two_term = two_term
-        self.__roles = tuple(roles)
+        raw_roles = tuple(roles)
         # Both dense custom ops carry legacy words without a layout argument.
         # Admit that invariant while roles still carry their immutable tags.
         from ..kernel_window_gemv import require_legacy_word_layout
-        for role in self.__roles:
+        for role in raw_roles:
             require_legacy_word_layout(getattr(role.bundle, "word_layout", "legacy"),
                                        "the native dense custom-op owner")
         self.__rows = int(rows)
         self.__columns = int(columns)
         self.__device = device
         self.__family = str(family)
-        if sum(role.rows for role in self.__roles) != self.__rows:
+        if sum(role.rows for role in raw_roles) != self.__rows:
             raise ValueError("prepared native roles do not stack to the module's rows")
-        if any(role.bundle.cols != self.__columns for role in self.__roles):
+        if any(role.bundle.cols != self.__columns for role in raw_roles):
             raise ValueError("every role of a module shares its input width")
         if lane not in DENSE_LANES:
             raise ValueError(f"unknown dense lane {lane!r}; one of {sorted(DENSE_LANES)}")
         fused = tuple(fused_roles) if fused_roles is not None else ()
         if (lane == LANE_FUSED) != bool(fused):
             raise ValueError("the fused lane carries one prepared kernel role per module role")
-        if fused and (len(fused) != len(self.__roles)
-                      or any(f.rows != r.rows for f, r in zip(fused, self.__roles))):
+        if fused and (len(fused) != len(raw_roles)
+                      or any(f.rows != r.rows for f, r in zip(fused, raw_roles))):
             raise ValueError("the fused roles do not match the module's roles row for row")
+        if lane == LANE_FUSED:
+            # Retire Triton-only planes (table, codes, native, runs, perm) once
+            # FusedDenseWindowRole owns words, init, wscale and its launch tables.
+            self.__roles = tuple(
+                _NativeRole(name=role.name, rows=int(role.rows), bundle=fused_role,
+                            facts=getattr(role, "facts", None))
+                for role, fused_role in zip(raw_roles, fused)
+            )
+        else:
+            self.__roles = raw_roles
         self.__lane = lane
         self.__fused = fused
         self.__lane_reason = lane_reason
@@ -399,21 +410,27 @@ class PreparedDenseNativeModule:
     def role_names(self): return tuple(role.name for role in self.__roles)
     @property
     def role_bundles(self):
-        """Each role's frozen ``PreparedWindowGemm``, in row order (read-only)."""
+        """Each role's frozen ``FusedDenseWindowRole`` (on ``LANE_FUSED``) or
+        ``PreparedWindowGemm`` (on ``LANE_TRITON``), in row order (read-only)."""
         return tuple(role.bundle for role in self.__roles)
+    @property
+    def fused_roles(self):
+        """Each role's frozen ``FusedDenseWindowRole`` on ``LANE_FUSED``, else ``()``."""
+        return self.__fused
 
     def layout_facts(self):
         """Each role's lightweight layout facts, in row order.
 
         Provenance and tests read these (the wire's rates, the repack's padded
         rows, the cut's row offset and whether it carries history); a serve
-        reads the bundles.  They are ints and bools on purpose: the compact
-        ``WindowGemvUnit`` that produced a bundle also holds its GEMV item
-        tables and its UNPERMUTED start state, and keeping it here would
+        reads the prepared roles.  They are ints and bools on purpose: the
+        compact ``WindowGemvUnit`` that produced a bundle also holds its GEMV
+        item tables and its UNPERMUTED start state, and keeping it here would
         retain storage the bundle does not count (Astra residency review).
-        The start state itself stays reachable through
-        ``bundle.init_perm``/``bundle.perm``, which the kernel needs and
-        ``packed_bytes`` counts.
+        The start state itself stays reachable through ``fused.init`` on
+        ``LANE_FUSED`` (which retires Triton-only ``table``/``codes``/``native``
+        /``runs``/``perm``) or ``bundle.init_perm``/``bundle.perm`` on
+        ``LANE_TRITON``, which the kernel needs and ``packed_bytes`` counts.
         """
         return tuple(role.facts for role in self.__roles)
 
@@ -425,6 +442,8 @@ class PreparedDenseNativeModule:
         and the retained reference checks.  The served GEMM applies it on the
         fp32 accumulator after the dot.
         """
+        if self.__lane == LANE_FUSED:
+            return torch.cat([f.wscale.reshape(-1) for f in self.__fused]).contiguous()
         return torch.cat([role.bundle.scale for role in self.__roles]).contiguous()
 
     def apply(self, x: torch.Tensor, a_scale: "torch.Tensor | None" = None) -> torch.Tensor:
@@ -487,17 +506,18 @@ class PreparedDenseNativeModule:
         buffers. Resource observers use these names beneath the owning Linear;
         exposing them does not change module loading or device movement.
         """
-        for index, role in enumerate(self.__roles):
-            for name in ("words", "table", "codes", "native", "scale", "runs",
-                         "init_perm", "perm"):
-                yield f"roles.{index}.{name}", getattr(role.bundle, name)
-        # The fused lane's own storage beyond the bundles, per role: the composed
-        # 16-bit table (32 KB), the has_init flag, the run pair and the 32-column
-        # block descriptors (FusedDenseWindowRole.named_tables); its words, start
-        # state and row scale are views of the bundle tensors already yielded.
-        for index, fused in enumerate(self.__fused):
-            for name, tensor in fused.named_tables():
-                yield f"roles.{index}.{name}", tensor
+        if self.__lane == LANE_FUSED:
+            # On LANE_FUSED, Triton-only planes (table, codes, native, runs,
+            # perm) are retired; each FusedDenseWindowRole yields its exact
+            # retained kernel inputs once (no double-counted views).
+            for index, fused in enumerate(self.__fused):
+                for name, tensor in fused.named_tensors():
+                    yield f"roles.{index}.{name}", tensor
+        else:
+            for index, role in enumerate(self.__roles):
+                for name in ("words", "table", "codes", "native", "scale", "runs",
+                             "init_perm", "perm"):
+                    yield f"roles.{index}.{name}", getattr(role.bundle, name)
         # The decode-once copy, when the route attached one: one E4M3 byte per
         # weight and the fp32 row scale it is served with (tessera#931).
         if self.__decoded is not None:
@@ -533,7 +553,7 @@ class _RoleFacts:
 class _NativeRole:
     name: str
     rows: int
-    bundle: object                     # window_gemm.PreparedWindowGemm (import kept lazy)
+    bundle: object                     # FusedDenseWindowRole on LANE_FUSED; PreparedWindowGemm on LANE_TRITON
     facts: _RoleFacts
 
 

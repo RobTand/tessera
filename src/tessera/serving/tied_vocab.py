@@ -195,8 +195,7 @@ class FusedVocabulary:
         return cuda_tied_pairs(self.role.library, two_term=self.two_term)[1]
 
     def named_tensors(self):
-        r = self.role
-        yield from (("words", r.words), ("init", r.init), ("wscale", r.wscale), *r.named_tables())
+        yield from self.role.named_tensors()
 
     def packed_bytes(self):
         return sum(t.numel() * t.element_size() for _, t in self.named_tensors())

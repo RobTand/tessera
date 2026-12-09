@@ -514,3 +514,101 @@ print(json.dumps(report))
     res = subprocess.run([sys.executable, "-I", "-S", "-c", code], text=True, capture_output=True)
     assert res.returncode == 0, res.stderr
     assert json.loads(res.stdout)["fits"] is True
+
+
+@pytest.mark.parametrize("family,native_library,elem_bytes", [
+    ("TESSERA_FP8", "e4m3mma", 1),
+    ("TESSERA_FP8", "e4m3", 2),
+    ("TESSERA_BF16", "value", 2),
+])
+def test_native_dense_fused_prices_library_table_width_and_refuses_omission(
+        planner, family, native_library, elem_bytes):
+    from pathlib import Path
+    from tessera.serving_parts import NATIVE_WINDOW_BITS
+    from tessera.window_geometry import TILE_ROWS
+
+    cols = 256
+    storage = {"kind": "dense_window", "family": family, "rates": [4] * cols,
+               "window_bits": NATIVE_WINDOW_BITS, "tile_rows": TILE_ROWS,
+               "native_library": native_library}
+    # Sharded on axis 0 across 2 ranks: 64 rows x 256 cols per rank -> LANE_FUSED.
+    per_rank = (
+        64 * 4                              # route row_scale / scale_b
+        + TILE_ROWS * cols * 4 // 8         # words
+        + 64 * 4 + cols * 4 + 4             # wscale, init, fused_has_init
+        + 32 + (cols // 32) * 12 * 4        # fused_runs, fused_bdesc
+        + (1 << NATIVE_WINDOW_BITS) * elem_bytes
+    )
+    placement = plan(allocation("dense", ranks=(0, 1), shard_axis=0, storage=storage),
+                     capacities=(per_rank, per_rank))
+    report = planner.plan_residency(spec(dense=([128, cols], "bfloat16")), placement)
+    assert [r["peak_bytes"] for r in report["ranks"]] == [per_rank] * 2
+
+    # Omitting native_library on a fused-eligible CUDA dense_window fails closed.
+    missing = {k: v for k, v in storage.items() if k != "native_library"}
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(spec(dense=([128, cols], "bfloat16")),
+                               plan(allocation("dense", storage=missing), capacities=(per_rank * 2,)))
+    reason = caught.value.report["reasons"][0]
+    assert reason["code"] == "invalid_storage"
+    assert reason["field"].endswith(".native_library")
+
+    # Explicit lane="triton" models TESSERA_DENSE_FUSED=0 without requiring native_library.
+    triton_storage = {**missing, "lane": "triton"}
+    triton_table = (1 << NATIVE_WINDOW_BITS) * (2 if family == "TESSERA_BF16" else 1) + (
+        256 if family == "TESSERA_FP8" else 0)
+    expected_triton = 64 * 4 + TILE_ROWS * cols * 4 // 8 + triton_table + 64 * 4 + 16 + cols * 8
+    triton_report = planner.plan_residency(
+        spec(dense=([128, cols], "bfloat16")),
+        plan(allocation("dense", ranks=(0, 1), shard_axis=0, storage=triton_storage),
+             capacities=(expected_triton, expected_triton)),
+    )
+    assert [r["peak_bytes"] for r in triton_report["ranks"]] == [expected_triton] * 2
+
+    # Column-sharding 256 -> 64 cols per rank drops below 128 cols: auto falls back to LANE_TRITON,
+    # whereas forced lane="fused" refuses by name on .lane.
+    col_triton = 128 * 4 + TILE_ROWS * 64 * 4 // 8 + triton_table + 128 * 4 + 16 + 64 * 8
+    col_report = planner.plan_residency(
+        spec(dense=([128, cols], "bfloat16")),
+        plan(allocation("dense", ranks=(0, 1, 2, 3), shard_axis=1, storage=storage),
+             capacities=(col_triton,) * 4),
+    )
+    assert [r["peak_bytes"] for r in col_report["ranks"]] == [col_triton] * 4
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(
+            spec(dense=([128, cols], "bfloat16")),
+            plan(allocation("dense", ranks=(0, 1, 2, 3), shard_axis=1,
+                            storage={**storage, "lane": "fused"}),
+                 capacities=(col_triton * 2,) * 4),
+        )
+    assert caught.value.report["reasons"][0]["field"].endswith(".lane")
+
+    # Wrong-family native_library and bad lane refuse by field name.
+    bad_lib = "value" if family == "TESSERA_FP8" else "e4m3mma"
+    with pytest.raises(planner.ResidencyRefusal) as caught:
+        planner.plan_residency(
+            spec(dense=([128, cols], "bfloat16")),
+            plan(allocation("dense", storage={**storage, "native_library": bad_lib}),
+                 capacities=(per_rank * 2,)),
+        )
+    assert caught.value.report["reasons"][0]["field"].endswith(".native_library")
+
+    # Stdlib-only execution under -I -S (no torch import).
+    payload = json.dumps([
+        spec(dense=([128, cols], "bfloat16")),
+        plan(allocation("dense", ranks=(0, 1), shard_axis=0, storage=storage),
+             capacities=(per_rank, per_rank)),
+    ])
+    source = str(Path(__file__).resolve().parents[1] / "src")
+    code = f"""
+import json, sys
+sys.path.insert(0, {source!r})
+from tessera.residency_plan import plan_residency
+structure, placement = json.loads({payload!r})
+report = plan_residency(structure, placement)
+assert 'torch' not in sys.modules
+print(json.dumps(report))
+"""
+    proc = subprocess.run([sys.executable, "-I", "-S", "-c", code], text=True, capture_output=True)
+    assert proc.returncode == 0, proc.stderr
+    assert [r["peak_bytes"] for r in json.loads(proc.stdout)["ranks"]] == [per_rank] * 2

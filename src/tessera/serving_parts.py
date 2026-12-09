@@ -27,11 +27,15 @@ if __package__:
         source_part_identity, source_roster_identity, tensor_names, unique_json_pairs,
         write_serving_manifest)
     from .resident_pricing import (
-        NATIVE_WINDOW_BITS, RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS,
-        ROUTED_FUSED_BLOCK_COLS, ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits,
-        is_rdna_pricing_backend, lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates,
-        rdna_regdirect_stack_bytes, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
-        FUSED_RATE_MAX, require_resident_pricing_backend, routed_fused_table_bytes, routed_window_unit_resident_bytes)
+        DENSE_BF16_RATE_MAX, DENSE_FUSED_LIBRARIES, DENSE_NATIVE_LANES, FUSED_DENSE_MIN_COLS,
+        FUSED_DENSE_ROW_QUANTUM, FUSED_RATE_MAX, NATIVE_TILE_ROWS, NATIVE_WINDOW_BITS,
+        RDNA_PRICING_PLATFORMS, RDNA_TILE_ROWS, ROUTED_FUSED_BDESC_INTS, ROUTED_FUSED_BLOCK_COLS,
+        ROUTED_FUSED_RUN_PAIR_INTS, _require_native_window_bits, dense_fused_role_refusal,
+        dense_fused_role_resident_bytes, dense_fused_roles_eligible,
+        dense_triton_role_resident_bytes, fused_table_element_bytes, is_rdna_pricing_backend,
+        lut_launch_bytes, rdna_dense_resident_bytes, rdna_group_rates, rdna_regdirect_stack_bytes,
+        rdna_roles_eligible, rdna_routed_stack_resident_bytes, require_resident_pricing_backend,
+        routed_fused_table_bytes, routed_window_unit_resident_bytes)
     from .metadata import (
         FP8_T2, SUPPORTED_QUANT_METHODS, activation_quant_method, fp4_predicate_record,
         manifest_role_source, module_activation_contract, require_manifest_roles,
@@ -289,7 +293,8 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                                      *, trellis_table_bytes: int = 0,
                                      native_roles=None, decoder: str = "native",
                                      backend: str = "cuda", activation_contract: str | None = None,
-                                     tied_vocab: bool = False, native_library: str | None = None) -> int:
+                                     tied_vocab: bool = False, native_library: str | None = None,
+                                     lane: str | None = None) -> int:
     """Persistent tensors of the selected dense decoder, including row scales.
 
     A tied vocabulary (``tied_vocab``) keeps one fused role per shard and no route row scale:
@@ -297,9 +302,16 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     on E2M1 the wire's weight global for its gather.
 
     Native window roles carry their verified wire rates/window width and the
-    runtime tile geometry. Count each fused role separately: padding, tables,
-    permutations and run tables are owned per role. The route retains a second
-    concatenated fp32 row-scale buffer beside the frozen bundles.
+    runtime tile geometry. Count each role separately: on CUDA ``LANE_FUSED``
+    (admitted BF16/FP8 modules, or explicitly ``lane="fused"``), each role retains
+    only ``FusedDenseWindowRole``'s packed words, row scale, permuted init state,
+    ``fused_has_init``, ``fused_runs``, ``fused_bdesc``, and ``fused_table16`` at
+    ``native_library``'s width (1 B/entry for ``e4m3mma``, 2 B/entry for ``e4m3``
+    or ``value``; missing or invalid ``native_library`` fails closed) while
+    retiring Triton-only ``table``/``codes``/``native``/``runs``/``perm``.  Roles
+    refused by ``LANE_FUSED`` (or with ``lane="triton"`` or RDNA Triton fallback)
+    price ``PreparedWindowGemm`` on ``LANE_TRITON``.  The route retains a second
+    concatenated fp32 row-scale buffer beside the frozen module.
 
     The old expanded tensor formula is available only for an explicitly named
     reference decoder; missing native layout must never silently price it.
@@ -307,18 +319,31 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
     require_resident_pricing_backend(backend, allow_rdna=True)
     if family not in ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4"):
         raise ValueError(f"no resident-mode accounting for family {family!r}")
+    if lane is not None and (type(lane) is not str or lane not in DENSE_NATIVE_LANES):
+        raise ValueError(f"unknown dense native lane {lane!r}; expected one of {DENSE_NATIVE_LANES}")
     scale_bytes = static_input_scale_bytes(family, activation_contract, "tied_vocab" if tied_vocab else None)
-    if is_rdna_pricing_backend(backend):
+    on_rdna = is_rdna_pricing_backend(backend)
+    if on_rdna:
         if decoder != "native":
             raise ValueError(f"RDNA dense resident accounting supports decoder='native', got {decoder!r}")
         if trellis_table_bytes:
             raise ValueError("RDNA register-direct roles retain no TCQ trellis tables")
+        if lane == "fused":
+            raise ValueError(f"RDNA backend {backend!r} does not serve CUDA LANE_FUSED")
+        if native_library is not None:
+            raise ValueError(
+                f"RDNA backend {backend!r} prices no CUDA native_library, got {native_library!r}"
+            )
         # Matches serving.native_window.prepare_dense_native_module: one-term
         # BF16/FP8 dense modules whose wire fails RDNA K=16 group-rate eligibility
         # fall back to LANE_TRITON (PreparedDenseNativeModule, TILE_ROWS=512),
         # whereas two-term FP8 and W4A4 fail closed on RDNA.
         if not (family in ("TESSERA_BF16", "TESSERA_FP8") and activation_contract != FP8_T2
                 and native_roles and not rdna_roles_eligible(native_roles)):
+            if lane == "triton":
+                raise ValueError(
+                    f"RDNA backend {backend!r} serves eligible roles via register-direct, not lane='triton'"
+                )
             return rdna_dense_resident_bytes(
                 family, rows, cols, native_roles, backend=backend, activation_contract=activation_contract,
                 tied_vocab=tied_vocab,
@@ -331,6 +356,8 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
                     f"(PreparedDenseNativeModule), got {tile!r}"
                 )
     if family == "TESSERA_NVFP4":
+        if lane is not None:
+            raise ValueError("dense lane selection applies only to TESSERA_BF16 and TESSERA_FP8")
         if decoder == "torch_window":
             return rows * cols // 2 + rows * cols // 16 + scale_bytes + trellis_table_bytes
         if decoder != "native" or not native_roles:
@@ -366,21 +393,25 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
             raise ValueError("native E2M1 WINDOW role rows do not cover the fused module")
         return total
     if tied_vocab:
-        libraries = ("value",) if family == "TESSERA_BF16" else ("e4m3mma", "e4m3")
-        if decoder != "native" or not native_roles or native_library not in libraries:
+        if lane == "triton":
+            raise ValueError("a CUDA tied vocabulary serves only LANE_FUSED, not 'triton'")
+        libraries = DENSE_FUSED_LIBRARIES[family]
+        if decoder != "native" or not native_roles or type(native_library) is not str or native_library not in libraries:
             raise ValueError(f"a CUDA tied vocabulary needs native roles and native_library in {libraries}, "
                              f"got {native_library!r}")
-        element = 1 if native_library == "e4m3mma" else 2
+        element = fused_table_element_bytes(family, native_library)
         return sum(routed_window_unit_resident_bytes(family, r["rows"], r["cols"], r["rates"], backend=backend,
                                                      window_bits=r["window_bits"], tile_rows=r["tile_rows"])
                    + lut_launch_bytes(r["window_bits"], r["cols"], element, backend) for r in native_roles)
     if decoder == "torch_window":
+        if lane is not None:
+            raise ValueError("dense lane selection applies only to decoder='native'")
         return rows * cols * (2 if family == "TESSERA_BF16" else 1) + rows * 4
     if decoder != "native":
         raise ValueError(f"unknown dense resident decoder {decoder!r}")
     if not native_roles:
         raise ValueError("native dense resident accounting requires per-role layout")
-    total, role_rows = rows * 4, 0
+    parsed_roles, role_rows = [], 0
     for role in native_roles:
         count, width = int(role["rows"]), int(role["cols"])
         rates = tuple(int(rate) for rate in role["rates"])
@@ -390,15 +421,49 @@ def dense_resident_bytes_resident_mode(family: str, rows: int, cols: int,
         bits = _require_native_window_bits(role["window_bits"], "invalid native dense window layout")
         if any(rate < 1 or rate > NATIVE_DENSE_WINDOW_RATE_MAX for rate in rates):
             raise ValueError("invalid native dense window layout")
-        padded = -(-count // tile) * tile
-        words = padded * sum(rates) // 8
-        tables = (1 << bits) * (2 if family == "TESSERA_BF16" else 1)
-        if family == "TESSERA_FP8":
-            tables += 256
-        total += words + tables + count * 4 + len(set(rates)) * 16 + width * 8
+        parsed_roles.append((count, width, rates, bits, tile))
         role_rows += count
     if role_rows != rows:
         raise ValueError("native dense role rows do not cover the fused module")
+    if native_library is not None:
+        fused_table_element_bytes(family, native_library)
+    if on_rdna:
+        resolved_lane = "triton"
+    else:
+        refusal = next(
+            (reason for count, width, rates, bits, tile in parsed_roles
+             if (reason := dense_fused_role_refusal(
+                 family, count, width, rates, window_bits=bits, tile_rows=tile)) is not None),
+            None,
+        )
+        if lane == "fused":
+            if refusal is not None:
+                raise ValueError(f"LANE_FUSED dense {family} refuses role: {refusal}")
+            resolved_lane = "fused"
+        elif lane == "triton":
+            if activation_contract == FP8_T2:
+                raise ValueError(f"{FP8_T2} requires LANE_FUSED, not 'triton'")
+            resolved_lane = "triton"
+        elif refusal is None:
+            resolved_lane = "fused"
+        else:
+            if activation_contract == FP8_T2:
+                raise ValueError(f"{FP8_T2} requires LANE_FUSED: {refusal}")
+            resolved_lane = "triton"
+    total = rows * 4
+    if resolved_lane == "fused":
+        # Fail closed when native_library is omitted rather than guessing table width.
+        fused_table_element_bytes(family, native_library)
+        for count, width, rates, bits, tile in parsed_roles:
+            total += dense_fused_role_resident_bytes(
+                family, count, width, rates, window_bits=bits, tile_rows=tile,
+                native_library=native_library, backend=backend,
+            )
+    else:
+        for count, width, rates, bits, tile in parsed_roles:
+            total += dense_triton_role_resident_bytes(
+                family, count, width, rates, window_bits=bits, tile_rows=tile,
+            )
     return total
 
 

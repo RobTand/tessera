@@ -1638,21 +1638,23 @@ def compose_dense_table(bundle, library: str) -> torch.Tensor:
 class FusedDenseWindowRole:
     """One role's kernel inputs, frozen at preparation.
 
-    ``words``/``init``/``wscale`` are views of the bundle's own tensors (no new
-    storage); ``table16`` is the composed table the role's library reads (the
-    16-bit table, 32 KB, or on the E4M3 instruction the uint8 E4M3 bytes,
-    16 KB; new storage, counted by the module's residency accounting) --
-    its dtype names the library (:attr:`library`); ``has_init`` is the one
-    int32 flag the kernel reads per expert; ``runs`` is the run pair (int32
-    ``[1, 8]``) and ``bdesc`` the block descriptors (int32 ``[1, K / 32,
-    BDESC_INTS]``, 1.5 bytes per column) the kernel maps its lane groups with;
-    ``tile_words`` is the wire's words per 512-row tile, from the run pair.
+    Sole retained tensor owner on ``LANE_FUSED`` (Triton-only planes ``table``,
+    ``codes``, ``native``, ``runs`` and ``perm`` are retired once this role is
+    built): ``words``/``init``/``wscale`` carry the packed stream, permuted
+    start state and per-row fp32 scale; ``table16`` is the composed table the
+    role's library reads (the 16-bit table, 32 KB, or on the E4M3 instruction
+    the uint8 E4M3 bytes, 16 KB) -- its dtype names the library (:attr:`library`);
+    ``has_init`` is the one int32 flag the kernel reads per expert; ``runs`` is
+    the run pair (int32 ``[1, 8]``) and ``bdesc`` the block descriptors (int32
+    ``[1, K / 32, BDESC_INTS]``, 1.5 bytes per column) the kernel maps its lane
+    groups with; ``tile_words`` is the wire's words per 512-row tile, from the
+    run pair.
     """
     family: str
     rows: int
     cols: int
     words: torch.Tensor       # int32 [1, W]
-    table16: torch.Tensor     # int16 [1, 2^L]
+    table16: torch.Tensor     # int16 [1, 2^L] or uint8 [1, 2^L] (e4m3mma)
     init: torch.Tensor        # int32 [1, K]
     has_init: torch.Tensor    # int32 [1]
     wscale: torch.Tensor      # fp32 [1, N]
@@ -1666,6 +1668,11 @@ class FusedDenseWindowRole:
         return self.family == "e4m3"
 
     @property
+    def scale(self) -> torch.Tensor:
+        """Per-row fp32 scale ``[rows]`` (view of ``wscale``)."""
+        return self.wscale.reshape(-1)
+
+    @property
     def library(self) -> str:
         """The :data:`LIBRARIES` key this role launches: the table's dtype says
         which (uint8 bytes are the E4M3 instruction's), so a role rebuilt from
@@ -1675,11 +1682,31 @@ class FusedDenseWindowRole:
             return "e4m3mma"
         return self.family
 
+    def with_unit_scale(self) -> "FusedDenseWindowRole":
+        """This role with a unit fp32 row scale, for exact identity-matrix decoding."""
+        return dataclasses.replace(self, wscale=torch.ones_like(self.wscale))
+
+    def __call__(self, x: torch.Tensor, a_scale: "torch.Tensor | None" = None,
+                 out: "torch.Tensor | None" = None) -> torch.Tensor:
+        m = int(x.shape[0])
+        y = torch.empty((m, self.rows), dtype=torch.bfloat16, device=x.device) if out is None else out
+        if m == 0:
+            return y
+        counter = torch.zeros(1, dtype=torch.int32, device=x.device)
+        dense_forward(self, x, a_scale, y, counter, zeroed=True)
+        return y
+
     def named_tables(self):
         yield "fused_table16", self.table16
         yield "fused_has_init", self.has_init
         yield "fused_runs", self.runs
         yield "fused_bdesc", self.bdesc
+
+    def named_tensors(self):
+        yield "words", self.words
+        yield "init", self.init
+        yield "wscale", self.wscale
+        yield from self.named_tables()
 
 
 def prepare_dense_role(bundle, *, two_term: bool = False, prequantized: bool = False) -> FusedDenseWindowRole:

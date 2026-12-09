@@ -1215,3 +1215,152 @@ def test_rdna_triton_fallback_refuses_non_512_tile_rows():
                 ) == parts.dense_resident_bytes_resident_mode(
                     family, 64, len(rates), native_roles=[good_role], backend="cuda",
                 )
+
+
+def test_dense_fused_pricing_constants_match_owners():
+    """Pin resident_pricing leaf constants equal to their normative owners (Core Principle 3)."""
+    from tessera import resident_pricing, window_geometry, window_layout
+    from tessera.serving import dispatch_spec
+
+    assert resident_pricing.NATIVE_TILE_ROWS == window_geometry.TILE_ROWS
+    assert resident_pricing.FUSED_DENSE_MIN_COLS == dispatch_spec.FUSED_WINDOW_MIN_COLUMNS
+    assert resident_pricing.FUSED_DENSE_ROW_QUANTUM == dispatch_spec.FUSED_DENSE_ROW_QUANTUM
+    assert resident_pricing.DENSE_BF16_RATE_MAX == window_layout.DENSE_WINDOW_RATE_MAX
+    assert resident_pricing.DENSE_BF16_RATE_MAX == window_layout.DENSE_RATE_MAX["value"]
+    assert resident_pricing.FUSED_RATE_MAX == window_layout.DENSE_RATE_MAX["e4m3"]
+
+
+def test_dense_fused_lanes_match_native_window():
+    """Pin resident_pricing.DENSE_NATIVE_LANES equal to native_window.DENSE_LANES (torch lane)."""
+    pytest.importorskip("torch")
+    from tessera import resident_pricing
+    from tessera.serving import native_window
+
+    assert set(resident_pricing.DENSE_NATIVE_LANES) == set(native_window.DENSE_LANES)
+
+
+@pytest.mark.parametrize("family,library,elem_bytes,rates", [
+    ("TESSERA_FP8", "e4m3mma", 1, [4] * 256),
+    ("TESSERA_FP8", "e4m3", 2, [4] * 256),
+    ("TESSERA_FP8", "e4m3mma", 1, [3, 4] * 128),
+    ("TESSERA_FP8", "e4m3", 2, [3, 4] * 128),
+    ("TESSERA_BF16", "value", 2, [4] * 256),
+    ("TESSERA_BF16", "value", 2, [9] * 128),
+    ("TESSERA_BF16", "value", 2, [13, 14] * 64),
+])
+def test_dense_fused_pricing_exact_formula_and_triton_delta(family, library, elem_bytes, rates):
+    cols = len(rates)
+    rows = 128
+    role = {"rows": rows, "cols": cols, "rates": rates, "window_bits": 14, "tile_rows": 512}
+    padded = 512
+    words = padded * sum(rates) // 8
+    expected_fused = (
+        rows * 4                                    # route row_scale / scale_b buffer
+        + words                                     # packed words
+        + rows * 4                                  # role wscale
+        + cols * 4                                  # role init
+        + 4                                         # fused_has_init
+        + 32                                        # fused_runs
+        + (cols // 32) * 12 * 4                     # fused_bdesc
+        + (1 << 14) * elem_bytes                    # fused_table16
+    )
+    assert parts.dense_resident_bytes_resident_mode(
+        family, rows, cols, native_roles=[role], native_library=library,
+    ) == expected_fused
+    assert parts.dense_resident_bytes_resident_mode(
+        family, rows, cols, native_roles=[role], native_library=library, lane="fused",
+    ) == expected_fused
+    if family == "TESSERA_FP8":
+        assert parts.dense_resident_bytes_resident_mode(
+            family, rows, cols, native_roles=[role], native_library=library,
+            activation_contract=FP8_T2,
+        ) == expected_fused
+
+    # Explicit LANE_TRITON keeps Triton-only planes (table / codes+native, runs, perm).
+    n_runs = len(set(rates))
+    triton_tables = (1 << 14) * (2 if family == "TESSERA_BF16" else 1) + (256 if family == "TESSERA_FP8" else 0)
+    expected_triton = rows * 4 + words + triton_tables + rows * 4 + n_runs * 16 + cols * 8
+    assert parts.dense_resident_bytes_resident_mode(
+        family, rows, cols, native_roles=[role], lane="triton",
+    ) == expected_triton
+    # Exact per-role delta between LANE_FUSED (retired Triton planes) and LANE_TRITON.
+    fused_extra = (1 << 14) * elem_bytes + 4 + 32 + (cols // 32) * 12 * 4
+    triton_retired = triton_tables + n_runs * 16 + cols * 4
+    assert expected_fused - expected_triton == fused_extra - triton_retired
+
+
+def test_dense_fused_pricing_fails_closed_on_missing_or_invalid_library_and_lane():
+    fused_role = {"rows": 128, "cols": 256, "rates": [4] * 256, "window_bits": 14, "tile_rows": 512}
+    triton_only_role = {"rows": 64, "cols": 64, "rates": [4] * 64, "window_bits": 14, "tile_rows": 512}
+
+    # Missing native_library on fused-eligible CUDA dense modules fails closed (no table-width guess).
+    for family in ("TESSERA_FP8", "TESSERA_BF16"):
+        with pytest.raises(ValueError, match="native_library"):
+            parts.dense_resident_bytes_resident_mode(family, 128, 256, native_roles=[fused_role])
+        with pytest.raises(ValueError, match="native_library"):
+            parts.dense_resident_bytes_resident_mode(family, 128, 256, native_roles=[fused_role], lane="fused")
+
+    # Wrong-family, unknown, or non-exact-str native_library fails closed on both lanes.
+    for family, bad_lib in (
+        ("TESSERA_FP8", "value"),
+        ("TESSERA_FP8", "unknown"),
+        ("TESSERA_FP8", UserString("e4m3mma")),
+        ("TESSERA_FP8", _StrSub("e4m3mma")),
+        ("TESSERA_BF16", "e4m3mma"),
+        ("TESSERA_BF16", "e4m3"),
+        ("TESSERA_BF16", _StrSub("value")),
+    ):
+        for role, rows, cols, lane in ((fused_role, 128, 256, None), (triton_only_role, 64, 64, None),
+                                       (fused_role, 128, 256, "triton")):
+            with pytest.raises(ValueError, match="native_library"):
+                parts.dense_resident_bytes_resident_mode(
+                    family, rows, cols, native_roles=[role], native_library=bad_lib, lane=lane,
+                )
+
+    # Unknown lane fails closed.
+    for bad_lane in ("unknown", "", True, UserString("fused"), _StrSub("fused")):
+        with pytest.raises(ValueError, match="lane"):
+            parts.dense_resident_bytes_resident_mode(
+                "TESSERA_FP8", 128, 256, native_roles=[fused_role], native_library="e4m3mma", lane=bad_lane,
+            )
+
+    # lane="fused" on ineligible shapes/rates fails closed by reason.
+    for family, lib, role in (
+        ("TESSERA_FP8", "e4m3mma", triton_only_role),
+        ("TESSERA_FP8", "e4m3mma", {"rows": 62, "cols": 256, "rates": [4] * 256, "window_bits": 14, "tile_rows": 512}),
+        ("TESSERA_FP8", "e4m3mma", {"rows": 128, "cols": 256, "rates": [9] * 256, "window_bits": 14, "tile_rows": 512}),
+        ("TESSERA_FP8", "e4m3mma", {"rows": 128, "cols": 256, "rates": [2, 4] * 128, "window_bits": 14, "tile_rows": 512}),
+        ("TESSERA_BF16", "value", {"rows": 128, "cols": 128, "rates": [2, 3, 4, 3] * 32, "window_bits": 14, "tile_rows": 512}),
+    ):
+        with pytest.raises(ValueError, match="LANE_FUSED"):
+            parts.dense_resident_bytes_resident_mode(
+                family, role["rows"], role["cols"], native_roles=[role], native_library=lib, lane="fused",
+            )
+
+    # Two-term dense FP8 requires LANE_FUSED: refuses lane="triton" and refuses ineligible shapes.
+    with pytest.raises(ValueError, match="LANE_FUSED"):
+        parts.dense_resident_bytes_resident_mode(
+            "TESSERA_FP8", 128, 256, native_roles=[fused_role], activation_contract=FP8_T2, lane="triton",
+        )
+    with pytest.raises(ValueError, match="LANE_FUSED"):
+        parts.dense_resident_bytes_resident_mode(
+            "TESSERA_FP8", 64, 64, native_roles=[triton_only_role],
+            activation_contract=FP8_T2, native_library="e4m3mma",
+        )
+
+    # RDNA backend refuses CUDA lane="fused" and CUDA native_library, and prices
+    # RDNA-ineligible 128x256 alternating rates as LANE_TRITON (never CUDA LANE_FUSED).
+    alt_128x256 = {"rows": 128, "cols": 256, "rates": [3, 4] * 128, "window_bits": 14, "tile_rows": 512}
+    with pytest.raises(ValueError, match="LANE_FUSED"):
+        parts.dense_resident_bytes_resident_mode(
+            "TESSERA_FP8", 128, 256, native_roles=[alt_128x256], backend="gfx1201", lane="fused",
+        )
+    with pytest.raises(ValueError, match="native_library"):
+        parts.dense_resident_bytes_resident_mode(
+            "TESSERA_FP8", 128, 256, native_roles=[alt_128x256], backend="gfx1201", native_library="e4m3mma",
+        )
+    assert parts.dense_resident_bytes_resident_mode(
+        "TESSERA_FP8", 128, 256, native_roles=[alt_128x256], backend="gfx1201",
+    ) == parts.dense_resident_bytes_resident_mode(
+        "TESSERA_FP8", 128, 256, native_roles=[alt_128x256], backend="cuda", lane="triton",
+    )

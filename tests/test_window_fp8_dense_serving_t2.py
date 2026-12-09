@@ -78,29 +78,26 @@ def test_served_roles_replay_and_storage(monkeypatch, library, roles, tp):
         method, layer = load_layer(dict(scheme, activation_contract=operator), blob, tp)
         native = layer.tessera_native
         held = [*method.resident_tensors(layer), *layer.named_buffers(), *layer.named_parameters()]
-        extras = [(name, t) for name, t in held if name.split(".")[-1].startswith("fused_")]
+        retired = {"table", "codes", "native", "runs", "perm"}
+        assert not any(name.split(".")[-1] in retired for name, _ in held)
         layouts = [dict(rows=n // tp, cols=256, rates=[4] * 256, tile_rows=512, window_bits=14)
                    for _, n in roles]
         price = dense_resident_bytes_resident_mode(scheme["family"], native.rows, 256,
-                                                   native_roles=layouts, activation_contract=operator)
-        fused_bytes = resident_storage_bytes(extras)
-        assert fused_bytes == len(roles) * ((16420 if library == "e4m3mma" else 32804) + 384)
-        assert resident_storage_bytes((name, t) for name, t in held
-                                      if not name.split(".")[-1].startswith("fused_")) == price
+                                                   native_roles=layouts, activation_contract=operator,
+                                                   native_library=library)
         total = resident_storage_bytes(held)
-        assert total == price + fused_bytes
+        assert total == price
+        assert total == native.packed_bytes() + native.rows * 4
         measured.append((total, native.packed_bytes()))
-        print(library, roles, tp, operator, "manifest", price, "fused", fused_bytes, "resident/packed", measured[-1])
+        print(library, roles, tp, operator, "manifest", price, "resident/packed", measured[-1])
     assert measured[0] == measured[1]
     assert native.lane == "fused"
     with pytest.raises(ValueError, match="two.term"):
         native.attach_decoded(None)
     with pytest.raises(ValueError, match="a_scale"):
         native.apply(torch.zeros(1, 256, device="cuda"), torch.ones(1, device="cuda"))
-    for bundle in native.role_bundles:
-        assert bundle.quantizer is None
     print("vLLM T1 quantizer registered:", callable(getattr(torch.ops._C, "dynamic_per_token_scaled_fp8_quant", None)))
-    direct = [rf.prepare_dense_role(b, two_term=True) for b in native.role_bundles]
+    direct = list(native.fused_roles)
     gen = torch.Generator().manual_seed(75)
 
     def reference(x):
