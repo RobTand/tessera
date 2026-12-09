@@ -663,8 +663,11 @@ An already fused QKVZ or BA parameter keeps its checkpoint name and carries no c
 The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
-A cached export reads each source shard from a private copy that it hashes during the copy.
-The shards after the current one that fit in `--cached-intake-window-bytes` stage on a pool while the export uses the current shard.
+A cached export copies no source shard (#2686).
+It opens each shard once, hashes it through that descriptor, and gives safetensors the descriptor's `/dev/fd` path, so a rename over the source path cannot change the bytes it reads.
+The reference is not immutable: after the shard's last read, the export refuses a source path whose device, inode, size, mtime or ctime moved since the hash.
+A write in the same clock tick as the change before the hash is the gap that `SourceDigestCache.fingerprint` also accepts.
+The shards after the current one that fit in `--cached-intake-window-bytes` hash on a pool while the export uses the current shard.
 A failed stage is never kept: the shard stages again when it is opened, and the intake opens a shard it could not open again at that shard's first unit.
 A `tessera.cached_units.v1` record names its wire as a leaf next to the manifest or as a normalized absolute path.
 The bundle opens the wire one path component at a time from `/` with `O_NOFOLLOW`.
