@@ -186,9 +186,19 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     assert (bundle / ".manifest.json.partial").is_file()
     assert not (bundle / "manifest.json").exists()
     interrupted = bundle.rename(tmp_path / "interrupted")
-    producer = _run("produce", src, bundle, plan, "--encode-dense-only",
-                    *calibration, *digest_cache)
-    assert producer.returncode == 0, producer.stdout + producer.stderr
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected exporter phase")
+
+    # The pack below stays a separate process: it reads this producer's bundle and digest cache.
+    with monkeypatch.context() as producer:
+        for name in ("CachedExpertIntake", "packed_expert_weight", "pack_fused", "save_serving_shard"):
+            producer.setattr(export_serving, name, unexpected)
+        producer.setattr(export_serving, "encode_linear_planes",
+                         partial(export_serving.encode_linear_planes, scale_refit=0))
+        producer.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
+        producer.setattr(sys, "argv", ["export", *_args(src, bundle, plan, "--encode-dense-only",
+                                                         *calibration, *digest_cache)])
+        export_serving.main()
     manifest_path = bundle / "manifest.json"
     original_manifest = manifest_path.read_text()
     records = _read(manifest_path)["units"]
