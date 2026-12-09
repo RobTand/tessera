@@ -13960,9 +13960,9 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
   - P1 serves the rest: the tiles (the last one possibly cut) are decoded into a device chunk, then a `matmul2d` runs.
   - `P1_M_MIN` is, per family, the least measured `M` from which P1 is no slower than P2 on the six units timed (512, 2048, 7168, 8192 and 128000 rows at `K = 2048`, and 2048 rows at `K = 7168`). Below it, P2 wins on some of them: by up to 1.6x on the 2048-row unit (E4M3, M = 8), by 7 % at `K = 7168` (BF16, M = 12), and by 3.6 % on the 512-row unit (E2M1, M = 24). The in-hold A/B is in `docs/measurements/2026-12-07-metal-m5pro-perf.md`.
 - Routed dispatch (`routed_plan`):
-  - The GEMV path serves the call while `M_e = ceil(T k / E) < 3` (and when `K % 32 != 0`, `mt` capped at `MT_MAX`). At `T == 1` it keeps router order.
-  - Grouped NAX serves `M_e >= 3`, after a one-threadgroup GPU route kernel puts the pairs into buckets by expert.
-  - All three families keep `ME_STAR = 3`: at `M_e = 2`, E4M3's `s 2, g 4` decode beats NAX at both band bottoms (6.9–17.7 %) while NAX wins the tops (12.2–15.2 %); E2M1 splits by model at `M_e = 2`; BF16 splits by calls per `mx.eval` at `M_e = 3`.
+  - The GEMV path serves the call while the expected pairs per expert `T k / E` do not pass the family's `NAX_ABOVE` (and when `K % 32 != 0`), with `M_e = ceil(T k / E)` pairs per work item and `mt` capped at `MT_MAX`. At `T == 1` it keeps router order.
+  - Grouped NAX serves the rest, after a one-threadgroup GPU route kernel puts the pairs into buckets by expert.
+  - `NAX_ABOVE` is 3/2 for E4M3 and 2 for BF16 and E2M1 (2 is the integer `M_e >= 3` of before). E4M3 NAX wins every measured cell from `T k / E = 7/4` (Qwen4 −13 to −21 %, LFM2.5 −5 to −16 %) and loses LFM2.5 at 3/2. E2M1 above 3/2 loses LFM2.5 at all calls per `mx.eval`, and BF16 splits by calls per `mx.eval` above 2. The in-hold A/B is in `docs/measurements/2026-12-09-metal-routed-crossover.md`.
   - The gate/up GEMV holds 32 (BF16) or 16 (E4M3, E2M1) weight rows per lane over two accumulator sets, at `s 2, g 4` for E4M3 and `s 4, g 2` otherwise. Down holds 32 at `s 1, g 4`.
   - `h` stays FP32 between gate/up and down.
 - No path reads device ids back to the host. A kernel reads each id at its own integer dtype and compares it as a 64-bit value. An id outside the range gives a NaN row and reads no plane. Out-of-range host ids passed to `gather_rows` are refused by name; routed indices must be an integer `mx.array`.
