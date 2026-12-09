@@ -490,7 +490,7 @@ def test_a_joined_batch_reads_each_tensor_once_and_hands_it_back_to_the_loop():
 
 @pytest.fixture(scope="module")
 def joined_reference(tmp_path_factory):
-    hidden, inter, q256 = 128, 192, 896
+    hidden, inter, q256 = 64, 128, 896
     config = _config()
     config["text_config"].update(hidden_size=hidden, moe_intermediate_size=inter)
     generator = torch.Generator().manual_seed(11)
