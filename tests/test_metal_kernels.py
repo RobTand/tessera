@@ -290,6 +290,34 @@ def test_dense_is_bitwise_deterministic(dense):
         assert np.array_equal(_bits(np.array(a)), _bits(np.array(b)))
 
 
+@pytest.mark.parametrize("rows", [200, 1100])
+@pytest.mark.parametrize("family", fx.FAMILIES)
+def test_a_cut_last_tile_gives_every_dense_path_the_whole_tiles_bits(family, rows):
+    """tessera#2695: the same words with the last tile cut give gather and every dense path the same bits."""
+    whole, bank = sy.synth_planes(family, rows, 64, fx.rung(family, "mixed"), seed=rows, cut=False)
+    cut = sy.cut_tail(whole, bank)
+    assert cut.rows_p < whole.rows_p and cut.words.size < whole.words.size
+    tables = mo.upload_metal_table_bank(bank)
+    a, b = (mo.upload_metal_planes(p, tables) for p in (whole, cut))
+    ids = np.arange(rows)
+    assert np.array_equal(_bits(np.array(mo.metal_gather_rows(a, ids))), _bits(np.array(mo.metal_gather_rows(b, ids))))
+    for path, m in (("gemv", 1), ("gemv", 4), ("p2", 8), ("p1", 40)):
+        x = mx.array(np.random.default_rng(m).standard_normal((m, 64)).astype(np.float16))
+        ya, yb = (np.array(PATHS[path](arrs, x, mx.float32)) for arrs in (a, b))
+        assert np.array_equal(_bits(ya), _bits(yb)), path
+
+
+def test_a_kernel_item_past_the_rows_the_words_hold_is_refused_by_name():
+    planes, bank = sy.synth_planes("TESSERA_E2M1_K2", 1100, 64, fx.rung("TESSERA_E2M1_K2", "mixed"))
+    arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
+    assert (arrs.code_rows, arrs.rows_p) == (550, 576)
+    x = mx.zeros((8, 64), mx.float16)
+    with pytest.raises(GrammarError, match="decode rb128_mt1_s1_g1: items of 128 code rows"):
+        mo.metal_dense_gemv(arrs, x[:1], mx.float32, mk.DecodeCfg(128, 1, 1, 1))
+    with pytest.raises(GrammarError, match="NAX tn 256: items of 128 code rows"):
+        mo.metal_dense_fused(arrs, x, mx.float32, tn=256)
+
+
 @pytest.mark.parametrize("mutate", ["word", "table"])
 def test_a_mutated_plane_fails_parity(mutate):
     """Negative control: the bound catches one flipped word or a perturbed table row."""
@@ -386,6 +414,22 @@ def test_routed_swiglu_matches_the_oracle(family, kind, t):
     assert ok, worst
     again = mo.metal_routed_swiglu(ra, mx.array(x), mx.array(ids), mx.float32)
     assert np.array_equal(_bits(np.array(y)), _bits(np.array(again))), "two routings, two answers"
+
+
+@pytest.mark.parametrize("t", [1, 4, 16])
+@pytest.mark.parametrize("family", fx.FAMILIES)
+def test_a_cut_routed_stack_gives_the_whole_stacks_bits(family, t):
+    """tessera#2695: decode (direct and sorted) and NAX read a stack whose units' last tiles are cut
+    to the same bits as the whole stack."""
+    q256 = fx.rung(family, "mixed")
+    (whole, wbank), (cut, cbank) = (sy.synth_routed(family, E, HIDDEN, INTER, q256, seed=5, cut=c) for c in (False, True))
+    assert all(c.words.size < w.words.size for c, w in zip(cut.projections, whole.projections))
+    rng = np.random.default_rng(t)
+    ids = np.stack([rng.choice(E, K_SLOTS, replace=False) for _ in range(t)]).astype(np.int32)
+    x = mx.array(rng.standard_normal((t, HIDDEN)).astype(np.float16))
+    ys = [np.array(mo.metal_routed_swiglu(mo.upload_metal_routed_stack(s, mo.upload_metal_table_bank(b)), x,
+                                          mx.array(ids), mx.float32)) for s, b in ((whole, wbank), (cut, cbank))]
+    assert np.array_equal(_bits(ys[0]), _bits(ys[1]))
 
 
 @pytest.mark.parametrize("dtype", ["bfloat16", "float32"])

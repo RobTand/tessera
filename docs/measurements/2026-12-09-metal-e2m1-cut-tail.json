@@ -1,0 +1,2174 @@
+{
+ "schema": "tessera.metal-2695-receipts/1",
+ "note": "M5 Pro (roberts.macbook.pro.lan) receipts for tessera#2695; ab_cut: whole vs cut Qwen4 routed layer at the final head; kernel_overhead: master vs head (A) vs the folded 32-bit addressing (C, now the head) on whole planes, ABCCBA order",
+ "ab_cut_final": {
+  "F1": {
+   "schema": "tessera.metal-2695-ab/1",
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "3b6f0de1cad5f84c97d86d3de3bbce7c257bd1404e005d5d255aec3fce6efe64",
+     "src/tessera/metal_ops.py": "d3f92637c7b7ca0cfe892b71caf0a664fcb65b6a6980fafdce72dd5006fa820f",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "1cd840a4df7c99c39bf1244d7aedc5e1d375c27084f8e8df2b7202bc893e7579",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "31f717fcc799ebcad58380cfeb64784545f07260",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:25:29Z",
+    "finished_utc": "2026-12-09T03:25:59Z"
+   },
+   "family": "TESSERA_E2M1_K2",
+   "q256": 896,
+   "spec": {
+    "experts": 256,
+    "k": 8,
+    "hidden": 2048,
+    "inter": 512
+   },
+   "layers_per_arm": 2,
+   "memory": {
+    "whole": {
+     "rows_p": {
+      "gate": 512,
+      "up": 512,
+      "down": 1024
+     },
+     "words_bytes": {
+      "gate": 234881024,
+      "up": 234881024,
+      "down": 117440512
+     },
+     "metal_resident_bytes_layer0": 621852696,
+     "mlx_active_bytes_per_layer": [
+      626752512,
+      626752512
+     ]
+    },
+    "cut": {
+     "rows_p": {
+      "gate": 256,
+      "up": 256,
+      "down": 1024
+     },
+     "words_bytes": {
+      "gate": 117440512,
+      "up": 117440512,
+      "down": 117440512
+     },
+     "metal_resident_bytes_layer0": 386971672,
+     "mlx_active_bytes_per_layer": [
+      391871488,
+      391871488
+     ]
+    }
+   },
+   "parity": {
+    "oracle_worst_over_bound_cut": 8.124377826438181e-06,
+    "T1_whole_eq_cut_bits": true,
+    "T8_whole_eq_cut_bits": true,
+    "T64_whole_eq_cut_bits": true,
+    "T512_whole_eq_cut_bits": true
+   },
+   "blocks": {
+    "qwen4 T1 g4": {
+     "gate": {
+      "block": "qwen4 T1 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 182.08448980456322,
+       "us_min": 182.00752108694158,
+       "us_max": 309.30512164357225,
+       "calls_per_rep": 288,
+       "calls_per_eval": 4
+      },
+      "cut": {
+       "us_median": 178.28281270340085,
+       "us_min": 177.4162781657651,
+       "us_max": 189.4429686217336,
+       "calls_per_rep": 320,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T1 g32": {
+     "gate": {
+      "block": "qwen4 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 131.04913111116426,
+       "us_min": 130.86484371645687,
+       "us_max": 156.55920215067454,
+       "calls_per_rep": 480,
+       "calls_per_eval": 32
+      },
+      "cut": {
+       "us_median": 127.1266269213811,
+       "us_min": 126.81990438068169,
+       "us_max": 127.98364264199336,
+       "calls_per_rep": 512,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T8 g4": {
+     "gate": {
+      "block": "qwen4 T8 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 1033.1220701118582,
+       "us_min": 1031.2835311196977,
+       "us_max": 1034.3125004510512,
+       "calls_per_rep": 128,
+       "calls_per_eval": 4
+      },
+      "cut": {
+       "us_median": 1013.4710310012451,
+       "us_min": 1011.2887348441291,
+       "us_max": 1013.8053357877652,
+       "calls_per_rep": 128,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T8 g32": {
+     "gate": {
+      "block": "qwen4 T8 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 1013.2148442304849,
+       "us_min": 1007.9605102267426,
+       "us_max": 1016.542969106619,
+       "calls_per_rep": 96,
+       "calls_per_eval": 32
+      },
+      "cut": {
+       "us_median": 998.0963538206804,
+       "us_min": 993.7070317391772,
+       "us_max": 1001.8758645552832,
+       "calls_per_rep": 96,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T64 g4": {
+     "gate": {
+      "block": "qwen4 T64 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 6426.368468964938,
+       "us_min": 6416.54556238791,
+       "us_max": 6538.0325650039595,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      },
+      "cut": {
+       "us_median": 6322.872373857535,
+       "us_min": 6316.1028738250025,
+       "us_max": 6482.636716100387,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T64 g32": {
+     "gate": {
+      "block": "qwen4 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 6454.113281506579,
+       "us_min": 6375.419281539507,
+       "us_max": 6577.877597010229,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      },
+      "cut": {
+       "us_median": 6283.220063778572,
+       "us_min": 6268.744811677607,
+       "us_max": 6408.69530980126,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T512 g4": {
+     "gate": {
+      "block": "qwen4 T512 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 10201.858061918756,
+       "us_min": 10187.02993678744,
+       "us_max": 10217.110684607178,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      },
+      "cut": {
+       "us_median": 10289.644527802011,
+       "us_min": 10283.136718499009,
+       "us_max": 11137.430999951903,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "nax"
+    },
+    "qwen4 T512 g32": {
+     "gate": {
+      "block": "qwen4 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 11575.12890495127,
+       "us_min": 11501.848937768955,
+       "us_max": 11710.080751072383,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      },
+      "cut": {
+       "us_median": 11669.394531054422,
+       "us_min": 11607.180967985187,
+       "us_max": 13373.648434935603,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "nax"
+    }
+   },
+   "order": [
+    "whole",
+    "cut"
+   ]
+  },
+  "R1": {
+   "schema": "tessera.metal-2695-ab/1",
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "3b6f0de1cad5f84c97d86d3de3bbce7c257bd1404e005d5d255aec3fce6efe64",
+     "src/tessera/metal_ops.py": "d3f92637c7b7ca0cfe892b71caf0a664fcb65b6a6980fafdce72dd5006fa820f",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "1cd840a4df7c99c39bf1244d7aedc5e1d375c27084f8e8df2b7202bc893e7579",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "31f717fcc799ebcad58380cfeb64784545f07260",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:26:00Z",
+    "finished_utc": "2026-12-09T03:26:29Z"
+   },
+   "family": "TESSERA_E2M1_K2",
+   "q256": 896,
+   "spec": {
+    "experts": 256,
+    "k": 8,
+    "hidden": 2048,
+    "inter": 512
+   },
+   "layers_per_arm": 2,
+   "memory": {
+    "cut": {
+     "rows_p": {
+      "gate": 256,
+      "up": 256,
+      "down": 1024
+     },
+     "words_bytes": {
+      "gate": 117440512,
+      "up": 117440512,
+      "down": 117440512
+     },
+     "metal_resident_bytes_layer0": 386971672,
+     "mlx_active_bytes_per_layer": [
+      391871488,
+      391871488
+     ]
+    },
+    "whole": {
+     "rows_p": {
+      "gate": 512,
+      "up": 512,
+      "down": 1024
+     },
+     "words_bytes": {
+      "gate": 234881024,
+      "up": 234881024,
+      "down": 117440512
+     },
+     "metal_resident_bytes_layer0": 621852696,
+     "mlx_active_bytes_per_layer": [
+      626752512,
+      626752512
+     ]
+    }
+   },
+   "parity": {
+    "oracle_worst_over_bound_cut": 8.124377826438181e-06,
+    "T1_whole_eq_cut_bits": true,
+    "T8_whole_eq_cut_bits": true,
+    "T64_whole_eq_cut_bits": true,
+    "T512_whole_eq_cut_bits": true
+   },
+   "blocks": {
+    "qwen4 T1 g4": {
+     "gate": {
+      "block": "qwen4 T1 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 180.21267331075958,
+       "us_min": 179.46773611280756,
+       "us_max": 299.94878504011365,
+       "calls_per_rep": 288,
+       "calls_per_eval": 4
+      },
+      "whole": {
+       "us_median": 184.42491313584873,
+       "us_min": 184.20876707144393,
+       "us_max": 191.56871874454535,
+       "calls_per_rep": 288,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T1 g32": {
+     "gate": {
+      "block": "qwen4 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 128.21524517046504,
+       "us_min": 128.14212739333294,
+       "us_max": 200.5152236961294,
+       "calls_per_rep": 416,
+       "calls_per_eval": 32
+      },
+      "whole": {
+       "us_median": 132.5162760016004,
+       "us_min": 132.18598178355023,
+       "us_max": 135.7727863554222,
+       "calls_per_rep": 384,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T8 g4": {
+     "gate": {
+      "block": "qwen4 T8 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 1009.2473967233673,
+       "us_min": 1008.4969580930192,
+       "us_max": 1012.4088536637526,
+       "calls_per_rep": 96,
+       "calls_per_eval": 4
+      },
+      "whole": {
+       "us_median": 1032.8389798814896,
+       "us_min": 1028.6206658444523,
+       "us_max": 1033.6714379567031,
+       "calls_per_rep": 96,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T8 g32": {
+     "gate": {
+      "block": "qwen4 T8 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 1003.3927925784762,
+       "us_min": 999.7795107968461,
+       "us_max": 1005.2178852978006,
+       "calls_per_rep": 96,
+       "calls_per_eval": 32
+      },
+      "whole": {
+       "us_median": 1016.8632810139873,
+       "us_min": 1009.8055524091858,
+       "us_max": 1021.2786449604512,
+       "calls_per_rep": 96,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T64 g4": {
+     "gate": {
+      "block": "qwen4 T64 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 6368.885406118352,
+       "us_min": 6317.040373687632,
+       "us_max": 6426.322906918358,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      },
+      "whole": {
+       "us_median": 6435.899751522811,
+       "us_min": 6427.928372431779,
+       "us_max": 6489.826810138766,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T64 g32": {
+     "gate": {
+      "block": "qwen4 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 6279.506502323784,
+       "us_min": 6272.822905884823,
+       "us_max": 6383.968750014901,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      },
+      "whole": {
+       "us_median": 6387.548186467029,
+       "us_min": 6382.7890626271255,
+       "us_max": 6552.5794379937,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T512 g4": {
+     "gate": {
+      "block": "qwen4 T512 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 10285.990905686049,
+       "us_min": 10280.22918762872,
+       "us_max": 11117.76693869615,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      },
+      "whole": {
+       "us_median": 10187.235686316853,
+       "us_min": 10185.415343585191,
+       "us_max": 10597.89974897285,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "nax"
+    },
+    "qwen4 T512 g32": {
+     "gate": {
+      "block": "qwen4 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 11637.85547032603,
+       "us_min": 11630.028657236835,
+       "us_max": 11809.01431143866,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      },
+      "whole": {
+       "us_median": 11566.665343707427,
+       "us_min": 11527.088561706478,
+       "us_max": 11687.777343468042,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "nax"
+    }
+   },
+   "order": [
+    "cut",
+    "whole"
+   ]
+  },
+  "F2": {
+   "schema": "tessera.metal-2695-ab/1",
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "3b6f0de1cad5f84c97d86d3de3bbce7c257bd1404e005d5d255aec3fce6efe64",
+     "src/tessera/metal_ops.py": "d3f92637c7b7ca0cfe892b71caf0a664fcb65b6a6980fafdce72dd5006fa820f",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "1cd840a4df7c99c39bf1244d7aedc5e1d375c27084f8e8df2b7202bc893e7579",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "31f717fcc799ebcad58380cfeb64784545f07260",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:26:30Z",
+    "finished_utc": "2026-12-09T03:26:59Z"
+   },
+   "family": "TESSERA_E2M1_K2",
+   "q256": 896,
+   "spec": {
+    "experts": 256,
+    "k": 8,
+    "hidden": 2048,
+    "inter": 512
+   },
+   "layers_per_arm": 2,
+   "memory": {
+    "whole": {
+     "rows_p": {
+      "gate": 512,
+      "up": 512,
+      "down": 1024
+     },
+     "words_bytes": {
+      "gate": 234881024,
+      "up": 234881024,
+      "down": 117440512
+     },
+     "metal_resident_bytes_layer0": 621852696,
+     "mlx_active_bytes_per_layer": [
+      626752512,
+      626752512
+     ]
+    },
+    "cut": {
+     "rows_p": {
+      "gate": 256,
+      "up": 256,
+      "down": 1024
+     },
+     "words_bytes": {
+      "gate": 117440512,
+      "up": 117440512,
+      "down": 117440512
+     },
+     "metal_resident_bytes_layer0": 386971672,
+     "mlx_active_bytes_per_layer": [
+      391871488,
+      391871488
+     ]
+    }
+   },
+   "parity": {
+    "oracle_worst_over_bound_cut": 8.124377826438181e-06,
+    "T1_whole_eq_cut_bits": true,
+    "T8_whole_eq_cut_bits": true,
+    "T64_whole_eq_cut_bits": true,
+    "T512_whole_eq_cut_bits": true
+   },
+   "blocks": {
+    "qwen4 T1 g4": {
+     "gate": {
+      "block": "qwen4 T1 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 184.76822919587397,
+       "us_min": 182.7146980859753,
+       "us_max": 256.70022902583395,
+       "calls_per_rep": 288,
+       "calls_per_eval": 4
+      },
+      "cut": {
+       "us_median": 179.4123716535978,
+       "us_min": 177.8391935658874,
+       "us_max": 185.8546875155298,
+       "calls_per_rep": 320,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T1 g32": {
+     "gate": {
+      "block": "qwen4 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 132.4619318920133,
+       "us_min": 132.20894663176938,
+       "us_max": 153.52328302790687,
+       "calls_per_rep": 544,
+       "calls_per_eval": 32
+      },
+      "cut": {
+       "us_median": 128.21826180697826,
+       "us_min": 128.13989269488957,
+       "us_max": 128.9754218305461,
+       "calls_per_rep": 512,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T8 g4": {
+     "gate": {
+      "block": "qwen4 T8 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 1034.4565938188073,
+       "us_min": 1033.8020826263044,
+       "us_max": 1037.9435831661492,
+       "calls_per_rep": 96,
+       "calls_per_eval": 4
+      },
+      "cut": {
+       "us_median": 1016.0361334783374,
+       "us_min": 1013.0553437193157,
+       "us_max": 1017.4436874876847,
+       "calls_per_rep": 128,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T8 g32": {
+     "gate": {
+      "block": "qwen4 T8 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 1012.8229162849796,
+       "us_min": 1007.5047709203016,
+       "us_max": 1020.1571143018857,
+       "calls_per_rep": 96,
+       "calls_per_eval": 32
+      },
+      "cut": {
+       "us_median": 997.612405626569,
+       "us_min": 995.2777703195654,
+       "us_max": 1002.8190105610217,
+       "calls_per_rep": 96,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T64 g4": {
+     "gate": {
+      "block": "qwen4 T64 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 6428.648437577067,
+       "us_min": 6419.5742197625805,
+       "us_max": 6435.36978168413,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      },
+      "cut": {
+       "us_median": 6335.197907901602,
+       "us_min": 6327.738283289364,
+       "us_max": 6347.751281282399,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T64 g32": {
+     "gate": {
+      "block": "qwen4 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 6397.609373379964,
+       "us_min": 6385.4270592855755,
+       "us_max": 6504.609376861481,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      },
+      "cut": {
+       "us_median": 6287.3073111404665,
+       "us_min": 6282.053374889074,
+       "us_max": 6424.377592338715,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T512 g4": {
+     "gate": {
+      "block": "qwen4 T512 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 10210.606778855436,
+       "us_min": 10208.002593572019,
+       "us_max": 10636.412749590818,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      },
+      "cut": {
+       "us_median": 10313.524719094858,
+       "us_min": 10308.38671795209,
+       "us_max": 10715.562497352948,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "nax"
+    },
+    "qwen4 T512 g32": {
+     "gate": {
+      "block": "qwen4 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "whole": {
+       "us_median": 11541.71484449762,
+       "us_min": 11507.388029713184,
+       "us_max": 11570.734375709435,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      },
+      "cut": {
+       "us_median": 11669.458312098868,
+       "us_min": 11601.859376241919,
+       "us_max": 13431.595059955725,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "nax"
+    }
+   },
+   "order": [
+    "whole",
+    "cut"
+   ]
+  },
+  "R2": {
+   "schema": "tessera.metal-2695-ab/1",
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "3b6f0de1cad5f84c97d86d3de3bbce7c257bd1404e005d5d255aec3fce6efe64",
+     "src/tessera/metal_ops.py": "d3f92637c7b7ca0cfe892b71caf0a664fcb65b6a6980fafdce72dd5006fa820f",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "1cd840a4df7c99c39bf1244d7aedc5e1d375c27084f8e8df2b7202bc893e7579",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "31f717fcc799ebcad58380cfeb64784545f07260",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:27:00Z",
+    "finished_utc": "2026-12-09T03:27:29Z"
+   },
+   "family": "TESSERA_E2M1_K2",
+   "q256": 896,
+   "spec": {
+    "experts": 256,
+    "k": 8,
+    "hidden": 2048,
+    "inter": 512
+   },
+   "layers_per_arm": 2,
+   "memory": {
+    "cut": {
+     "rows_p": {
+      "gate": 256,
+      "up": 256,
+      "down": 1024
+     },
+     "words_bytes": {
+      "gate": 117440512,
+      "up": 117440512,
+      "down": 117440512
+     },
+     "metal_resident_bytes_layer0": 386971672,
+     "mlx_active_bytes_per_layer": [
+      391871488,
+      391871488
+     ]
+    },
+    "whole": {
+     "rows_p": {
+      "gate": 512,
+      "up": 512,
+      "down": 1024
+     },
+     "words_bytes": {
+      "gate": 234881024,
+      "up": 234881024,
+      "down": 117440512
+     },
+     "metal_resident_bytes_layer0": 621852696,
+     "mlx_active_bytes_per_layer": [
+      626752512,
+      626752512
+     ]
+    }
+   },
+   "parity": {
+    "oracle_worst_over_bound_cut": 8.124377826438181e-06,
+    "T1_whole_eq_cut_bits": true,
+    "T8_whole_eq_cut_bits": true,
+    "T64_whole_eq_cut_bits": true,
+    "T512_whole_eq_cut_bits": true
+   },
+   "blocks": {
+    "qwen4 T1 g4": {
+     "gate": {
+      "block": "qwen4 T1 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 180.96752910423675,
+       "us_min": 180.43644331555697,
+       "us_max": 183.02897069588653,
+       "calls_per_rep": 512,
+       "calls_per_eval": 4
+      },
+      "whole": {
+       "us_median": 184.93550733717925,
+       "us_min": 184.63802210616822,
+       "us_max": 189.10738435806707,
+       "calls_per_rep": 544,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T1 g32": {
+     "gate": {
+      "block": "qwen4 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 128.32457386221822,
+       "us_min": 128.25875852616844,
+       "us_max": 216.57208807565357,
+       "calls_per_rep": 352,
+       "calls_per_eval": 32
+      },
+      "whole": {
+       "us_median": 132.25260508162054,
+       "us_min": 132.14950277787548,
+       "us_max": 139.14524143646386,
+       "calls_per_rep": 352,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T8 g4": {
+     "gate": {
+      "block": "qwen4 T8 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 1014.1948854046252,
+       "us_min": 1008.6145836491294,
+       "us_max": 1016.7686559725553,
+       "calls_per_rep": 96,
+       "calls_per_eval": 4
+      },
+      "whole": {
+       "us_median": 1034.5924480740603,
+       "us_min": 1031.6627607001767,
+       "us_max": 1035.702687659068,
+       "calls_per_rep": 96,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T8 g32": {
+     "gate": {
+      "block": "qwen4 T8 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 1004.0512194488354,
+       "us_min": 998.5577295689534,
+       "us_max": 1009.4123329812039,
+       "calls_per_rep": 96,
+       "calls_per_eval": 32
+      },
+      "whole": {
+       "us_median": 1018.9657186856493,
+       "us_min": 1013.9440103860882,
+       "us_max": 1021.218750490031,
+       "calls_per_rep": 96,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T64 g4": {
+     "gate": {
+      "block": "qwen4 T64 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 6351.736967189936,
+       "us_min": 6338.9661263499875,
+       "us_max": 6390.592436218867,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      },
+      "whole": {
+       "us_median": 6548.046876559965,
+       "us_min": 6484.744815679733,
+       "us_max": 6579.670593055198,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T64 g32": {
+     "gate": {
+      "block": "qwen4 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 6383.908843417885,
+       "us_min": 6308.3033746806905,
+       "us_max": 6454.4609376753215,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      },
+      "whole": {
+       "us_median": 6431.585938116768,
+       "us_min": 6412.209626432741,
+       "us_max": 6563.255188666517,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "decode"
+    },
+    "qwen4 T512 g4": {
+     "gate": {
+      "block": "qwen4 T512 g4",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 10300.122405169532,
+       "us_min": 10288.210934959352,
+       "us_max": 10315.848936443217,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      },
+      "whole": {
+       "us_median": 10204.414062172873,
+       "us_min": 10185.483093664516,
+       "us_max": 10265.576809615595,
+       "calls_per_rep": 32,
+       "calls_per_eval": 4
+      }
+     },
+     "plan": "nax"
+    },
+    "qwen4 T512 g32": {
+     "gate": {
+      "block": "qwen4 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "cut": {
+       "us_median": 11624.932314589387,
+       "us_min": 11607.613283558749,
+       "us_max": 11708.101563272066,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      },
+      "whole": {
+       "us_median": 11538.106780790258,
+       "us_min": 11493.916656036163,
+       "us_max": 11550.364561117021,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "plan": "nax"
+    }
+   },
+   "order": [
+    "cut",
+    "whole"
+   ]
+  }
+ },
+ "kernel_overhead_abccba": {
+  "A1": {
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "81700572e697bbbebc03e8a30c3d472e710d498cb1c396e9e8f080a751ef68cb",
+     "src/tessera/metal_ops.py": "d3f92637c7b7ca0cfe892b71caf0a664fcb65b6a6980fafdce72dd5006fa820f",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "1cd840a4df7c99c39bf1244d7aedc5e1d375c27084f8e8df2b7202bc893e7579",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "4072a3563894d504c14506461bc2b8ad086aada7",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:20:54Z",
+    "finished_utc": "2026-12-09T03:21:08Z"
+   },
+   "blocks": {
+    "TESSERA_E2M1_K2 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 133.61918983998925,
+       "us_min": 132.7246587047389,
+       "us_max": 156.50580770362959,
+       "calls_per_rep": 416,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "9cce82f8af5662a7379aad9592b15dd83bf78a9d681115d1088fa406ad53d32c"
+    },
+    "TESSERA_E2M1_K2 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 6419.546873075888,
+       "us_min": 6406.46093597752,
+       "us_max": 6537.089844641741,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "8c496d77afda6680b5c69e20008abea8b45e6c1573c3da169833c75f0e96e5bd"
+    },
+    "TESSERA_E2M1_K2 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 11571.308594284346,
+       "us_min": 11563.955718884245,
+       "us_max": 11623.381502431585,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "f883db889dc58a848eb143b4097f420c32c30765cd220d211198b7e6ac802966"
+    },
+    "TESSERA_E4M3_K1 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 130.09446014290336,
+       "us_min": 129.32717899357985,
+       "us_max": 179.33499144750056,
+       "calls_per_rep": 352,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "ad11f557904c8cf719c43af2dfc99d99377bdb5bfd4723f0eeff7d3835d037a0"
+    },
+    "TESSERA_E4M3_K1 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 5767.563812696608,
+       "us_min": 5649.184873618651,
+       "us_max": 6008.601561916294,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "b1a9aa9f80bf4e9f4983347784316b885f4bbed1d4c9bf00a2ddfb89b3814e81"
+    },
+    "TESSERA_E4M3_K1 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 10896.187501202803,
+       "us_min": 10399.274749943288,
+       "us_max": 11078.295563493157,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "79ff62f9907086d149b8fc7dd2724755603fbc5c7c3a737db40903724940772f"
+    }
+   }
+  },
+  "B1": {
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "5c909dee440b9618b2b7453fb44c924ddd1f933287edb81b0d1cd95a73389781",
+     "src/tessera/metal_ops.py": "fa3acc47b65fe49761162a5a1ca6155e477228c8adfa6c01dbfbc8e00d524b17",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "129d2de69a4dfda2903f33f991ff86d89fd39f11f88b2fe4ca5c180a0085e420",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "redA: d4cc54645 src + c16bd260b43b9f9c1bf79949ca0236f35288672a tests",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:21:09Z",
+    "finished_utc": "2026-12-09T03:21:24Z"
+   },
+   "blocks": {
+    "TESSERA_E2M1_K2 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 131.12658026719663,
+       "us_min": 130.5105090848104,
+       "us_max": 146.83416962465606,
+       "calls_per_rep": 448,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "9cce82f8af5662a7379aad9592b15dd83bf78a9d681115d1088fa406ad53d32c"
+    },
+    "TESSERA_E2M1_K2 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 6361.108062264975,
+       "us_min": 6342.687498545274,
+       "us_max": 6377.382815117016,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "8c496d77afda6680b5c69e20008abea8b45e6c1573c3da169833c75f0e96e5bd"
+    },
+    "TESSERA_E2M1_K2 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 11530.860687344102,
+       "us_min": 11500.04165538121,
+       "us_max": 11572.063784115016,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "f883db889dc58a848eb143b4097f420c32c30765cd220d211198b7e6ac802966"
+    },
+    "TESSERA_E4M3_K1 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 128.8513267354574,
+       "us_min": 127.99266187357716,
+       "us_max": 188.87369614359076,
+       "calls_per_rep": 352,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "ad11f557904c8cf719c43af2dfc99d99377bdb5bfd4723f0eeff7d3835d037a0"
+    },
+    "TESSERA_E4M3_K1 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 5678.921876096865,
+       "us_min": 5649.785158311715,
+       "us_max": 6013.16278334707,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "b1a9aa9f80bf4e9f4983347784316b885f4bbed1d4c9bf00a2ddfb89b3814e81"
+    },
+    "TESSERA_E4M3_K1 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 10904.32681303355,
+       "us_min": 10460.537781909807,
+       "us_max": 10941.544249362778,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "79ff62f9907086d149b8fc7dd2724755603fbc5c7c3a737db40903724940772f"
+    }
+   }
+  },
+  "C1": {
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "3b6f0de1cad5f84c97d86d3de3bbce7c257bd1404e005d5d255aec3fce6efe64",
+     "src/tessera/metal_ops.py": "d3f92637c7b7ca0cfe892b71caf0a664fcb65b6a6980fafdce72dd5006fa820f",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "1cd840a4df7c99c39bf1244d7aedc5e1d375c27084f8e8df2b7202bc893e7579",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "v2: 4072a3563894d504c14506461bc2b8ad086aada7 + working metal_kernels.py 3b6f0de1cad5f84c",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:21:24Z",
+    "finished_utc": "2026-12-09T03:21:42Z"
+   },
+   "blocks": {
+    "TESSERA_E2M1_K2 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 131.76264967894116,
+       "us_min": 131.6442521783756,
+       "us_max": 133.28757371969652,
+       "calls_per_rep": 448,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "9cce82f8af5662a7379aad9592b15dd83bf78a9d681115d1088fa406ad53d32c"
+    },
+    "TESSERA_E2M1_K2 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 6394.924501364585,
+       "us_min": 6363.62500154064,
+       "us_max": 6438.033844460733,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "8c496d77afda6680b5c69e20008abea8b45e6c1573c3da169833c75f0e96e5bd"
+    },
+    "TESSERA_E2M1_K2 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 11538.981747435173,
+       "us_min": 11510.903626913205,
+       "us_max": 11593.593750149012,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "f883db889dc58a848eb143b4097f420c32c30765cd220d211198b7e6ac802966"
+    },
+    "TESSERA_E4M3_K1 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 129.69233700589808,
+       "us_min": 129.61030344221007,
+       "us_max": 130.71810047092316,
+       "calls_per_rep": 448,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "ad11f557904c8cf719c43af2dfc99d99377bdb5bfd4723f0eeff7d3835d037a0"
+    },
+    "TESSERA_E4M3_K1 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 5631.907562928973,
+       "us_min": 5588.346342847217,
+       "us_max": 5764.769528468605,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "b1a9aa9f80bf4e9f4983347784316b885f4bbed1d4c9bf00a2ddfb89b3814e81"
+    },
+    "TESSERA_E4M3_K1 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 10632.766938215354,
+       "us_min": 10409.923157567391,
+       "us_max": 10807.520840899087,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "79ff62f9907086d149b8fc7dd2724755603fbc5c7c3a737db40903724940772f"
+    }
+   }
+  },
+  "C2": {
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "3b6f0de1cad5f84c97d86d3de3bbce7c257bd1404e005d5d255aec3fce6efe64",
+     "src/tessera/metal_ops.py": "d3f92637c7b7ca0cfe892b71caf0a664fcb65b6a6980fafdce72dd5006fa820f",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "1cd840a4df7c99c39bf1244d7aedc5e1d375c27084f8e8df2b7202bc893e7579",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "v2: 4072a3563894d504c14506461bc2b8ad086aada7 + working metal_kernels.py 3b6f0de1cad5f84c",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:21:43Z",
+    "finished_utc": "2026-12-09T03:21:57Z"
+   },
+   "blocks": {
+    "TESSERA_E2M1_K2 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 132.86187004268868,
+       "us_min": 132.73654440126847,
+       "us_max": 169.3989819007887,
+       "calls_per_rep": 384,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "9cce82f8af5662a7379aad9592b15dd83bf78a9d681115d1088fa406ad53d32c"
+    },
+    "TESSERA_E2M1_K2 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 6377.8502808418125,
+       "us_min": 6365.453122270992,
+       "us_max": 6408.187498891493,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "8c496d77afda6680b5c69e20008abea8b45e6c1573c3da169833c75f0e96e5bd"
+    },
+    "TESSERA_E2M1_K2 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 11538.63150102552,
+       "us_min": 11494.841153762536,
+       "us_max": 11579.664063901873,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "f883db889dc58a848eb143b4097f420c32c30765cd220d211198b7e6ac802966"
+    },
+    "TESSERA_E4M3_K1 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 130.04794031572104,
+       "us_min": 129.722772809063,
+       "us_max": 165.86718761986546,
+       "calls_per_rep": 352,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "ad11f557904c8cf719c43af2dfc99d99377bdb5bfd4723f0eeff7d3835d037a0"
+    },
+    "TESSERA_E4M3_K1 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 5956.040375167504,
+       "us_min": 5747.399751271587,
+       "us_max": 6068.2799376081675,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "b1a9aa9f80bf4e9f4983347784316b885f4bbed1d4c9bf00a2ddfb89b3814e81"
+    },
+    "TESSERA_E4M3_K1 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 10800.839841976995,
+       "us_min": 10307.874999853084,
+       "us_max": 10843.480467883637,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "79ff62f9907086d149b8fc7dd2724755603fbc5c7c3a737db40903724940772f"
+    }
+   }
+  },
+  "B2": {
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "5c909dee440b9618b2b7453fb44c924ddd1f933287edb81b0d1cd95a73389781",
+     "src/tessera/metal_ops.py": "fa3acc47b65fe49761162a5a1ca6155e477228c8adfa6c01dbfbc8e00d524b17",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "129d2de69a4dfda2903f33f991ff86d89fd39f11f88b2fe4ca5c180a0085e420",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "redA: d4cc54645 src + c16bd260b43b9f9c1bf79949ca0236f35288672a tests",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:21:58Z",
+    "finished_utc": "2026-12-09T03:22:12Z"
+   },
+   "blocks": {
+    "TESSERA_E2M1_K2 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 96.81,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 132.00731252884276,
+       "us_min": 131.483875100877,
+       "us_max": 153.46915153294012,
+       "calls_per_rep": 416,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "9cce82f8af5662a7379aad9592b15dd83bf78a9d681115d1088fa406ad53d32c"
+    },
+    "TESSERA_E2M1_K2 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 6385.559907357674,
+       "us_min": 6355.10546999285,
+       "us_max": 6576.1757832660805,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "8c496d77afda6680b5c69e20008abea8b45e6c1573c3da169833c75f0e96e5bd"
+    },
+    "TESSERA_E2M1_K2 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 11554.628905287245,
+       "us_min": 11527.554685017094,
+       "us_max": 11763.346374209505,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "f883db889dc58a848eb143b4097f420c32c30765cd220d211198b7e6ac802966"
+    },
+    "TESSERA_E4M3_K1 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 129.73517536570748,
+       "us_min": 128.67638221135937,
+       "us_max": 157.67477900506213,
+       "calls_per_rep": 416,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "ad11f557904c8cf719c43af2dfc99d99377bdb5bfd4723f0eeff7d3835d037a0"
+    },
+    "TESSERA_E4M3_K1 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 5868.049498531036,
+       "us_min": 5617.593749775551,
+       "us_max": 6032.748719007941,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "b1a9aa9f80bf4e9f4983347784316b885f4bbed1d4c9bf00a2ddfb89b3814e81"
+    },
+    "TESSERA_E4M3_K1 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 10867.274719203124,
+       "us_min": 10529.209655942395,
+       "us_max": 10896.881500229938,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "79ff62f9907086d149b8fc7dd2724755603fbc5c7c3a737db40903724940772f"
+    }
+   }
+  },
+  "A2": {
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "81700572e697bbbebc03e8a30c3d472e710d498cb1c396e9e8f080a751ef68cb",
+     "src/tessera/metal_ops.py": "d3f92637c7b7ca0cfe892b71caf0a664fcb65b6a6980fafdce72dd5006fa820f",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "1cd840a4df7c99c39bf1244d7aedc5e1d375c27084f8e8df2b7202bc893e7579",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "4072a3563894d504c14506461bc2b8ad086aada7",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T03:22:13Z",
+    "finished_utc": "2026-12-09T03:22:28Z"
+   },
+   "blocks": {
+    "TESSERA_E2M1_K2 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 133.4562307769934,
+       "us_min": 132.96354098621615,
+       "us_max": 154.01292078492517,
+       "calls_per_rep": 416,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "9cce82f8af5662a7379aad9592b15dd83bf78a9d681115d1088fa406ad53d32c"
+    },
+    "TESSERA_E2M1_K2 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 6427.937500120606,
+       "us_min": 6404.652343917405,
+       "us_max": 6576.0950310504995,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "8c496d77afda6680b5c69e20008abea8b45e6c1573c3da169833c75f0e96e5bd"
+    },
+    "TESSERA_E2M1_K2 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 11581.007809581934,
+       "us_min": 11571.717437618645,
+       "us_max": 11803.360655903816,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "f883db889dc58a848eb143b4097f420c32c30765cd220d211198b7e6ac802966"
+    },
+    "TESSERA_E4M3_K1 T1 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T1 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 132.03785264132813,
+       "us_min": 131.53376130503602,
+       "us_max": 134.82310246867462,
+       "calls_per_rep": 448,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "ad11f557904c8cf719c43af2dfc99d99377bdb5bfd4723f0eeff7d3835d037a0"
+    },
+    "TESSERA_E4M3_K1 T64 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T64 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 6034.272126271389,
+       "us_min": 5904.555997403804,
+       "us_max": 6078.507813072065,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "b1a9aa9f80bf4e9f4983347784316b885f4bbed1d4c9bf00a2ddfb89b3814e81"
+    },
+    "TESSERA_E4M3_K1 T512 g32": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 T512 g32",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "tree": {
+       "us_median": 10737.924501881935,
+       "us_min": 10488.785155757796,
+       "us_max": 10922.230467258487,
+       "calls_per_rep": 32,
+       "calls_per_eval": 32
+      }
+     },
+     "y_sha256_first_call": "79ff62f9907086d149b8fc7dd2724755603fbc5c7c3a737db40903724940772f"
+    }
+   }
+  }
+ },
+ "scripts_sha256": {
+  "ab_cut.py": "7e70d91dbf9835d7897eae06562ef0abd1c8949a0f46872c3deebe35235950b8",
+  "ab_kern.py": "e50a3456bc7d94b50f302b634a72a84f445147833421542027b5f678fd58e875"
+ }
+}
