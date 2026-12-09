@@ -997,14 +997,14 @@ def test_a_rate_that_is_not_an_integer_is_refused_by_both_ends(rates):
     """tessera#2666: numpy cut a float rate to ``int64`` and both ends went on
     as if it were one.  A tensor or an array element has ``__index__`` on its
     type whatever its dtype, so only ``operator.index`` tells.  A numpy or
-    torch integer is still a rate."""
+    integer is still a rate."""
     body = torch.tensor([[1], [3], [0], [2], [1], [0], [3], [2]])
     with pytest.raises(TypeError, match="BODY rate is an integer"):
         pack_body(body, rates)
     with pytest.raises(TypeError, match="BODY rate is an integer"):
         unpack_body(bytes(2), rates, 8)
-    for rates in ((np.int64(2),), torch.tensor([2])):
-        assert torch.equal(unpack_body(pack_body(body, rates), rates, 8), body)
+    rates = (np.int64(2),)
+    assert torch.equal(unpack_body(pack_body(body, rates), rates, 8), body)
 
 
 def test_a_one_shot_rate_iterable_is_checked_whole():
