@@ -57,7 +57,7 @@ def _encode_cpu(q256, rows=32, cols=64, seed=0):
     torch.manual_seed(seed)
     w = torch.randn(rows, cols) * 0.02
     exported, unit, forests = export.encode_linear_planes(
-        w, grid=alphabet.BF16_GRID, q256=q256, name="unit", verify=False)
+        w, grid=alphabet.BF16_GRID, q256=q256, name="unit", verify=False, **({} if CUDA else {"scale_refit": 0}))
     return exported, unit, forests
 
 
@@ -150,7 +150,7 @@ def test_a_shard_start_state_is_not_eligible():
     fused, export, decode, alphabet = _tessera()
     weight = torch.randn(32, 96) * 0.02
     exported, _unit, _forests = export.encode_linear_planes(
-        weight, grid=alphabet.BF16_GRID, q256=512, name="unit", verify=False)
+        weight, grid=alphabet.BF16_GRID, q256=512, name="unit", verify=False, **({} if CUDA else {"scale_refit": 0}))
     parsed = parse_unit_artifact(exported.blob, device="cpu")
     assert route.gemv_eligible_for_unit(parsed)
     shard = slice_unit(parsed, rows=(8, 24))
