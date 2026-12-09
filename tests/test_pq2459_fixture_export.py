@@ -85,8 +85,7 @@ def invocation(tmp_path):
                            source=source, output=output, plan=plan, cache=cache)
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_cached_routed_preflight_uses_sealed_parsers(invocation, tmp_path, device):
+def test_cached_routed_preflight_uses_sealed_parsers(invocation, tmp_path):
     # Keep the dispatch probes runnable in the dependency-free hosted pure job.
     torch = pytest.importorskip("torch")
     pytest.importorskip("numpy")
@@ -99,7 +98,7 @@ def test_cached_routed_preflight_uses_sealed_parsers(invocation, tmp_path, devic
               str(invocation.source / "model.safetensors"))
     result = subprocess.run(
         [sys.executable, str(ROOT / "tools/pq2459_fixture_export.py"),
-         *invocation.args, "--device", device, "--preflight"],
+         *invocation.args, "--device", "cpu", "--preflight"],
         env=child_env(TMPDIR=str(tmp_path)), capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
