@@ -734,3 +734,249 @@ def test_recognized_draft_interface_names_the_class_module_and_rename(draft_runt
         assert lifetime.recognized_draft_interface() is None
     else:
         assert lifetime.recognized_draft_interface() == expected[draft_runtime.interface]
+
+
+# ------------------------------------------------------------------ Qwen4ExpMTP (tessera#2747)
+
+QWEN4_MODULES = ("vllm.models.qwen4_exp.nvidia.mtp",
+                 "vllm.v1.worker.gpu.spec_decode.mtp.speculator",
+                 "vllm.v1.worker.gpu.spec_decode.eagle.utils",
+                 "vllm.models.qwen4_exp.nvidia.low_latency_gemm",
+                 "vllm.model_executor.model_loader.base_loader",
+                 "vllm.model_executor.model_loader.utils")
+
+
+def _qwen4_remap(name):
+    """vLLM dae9b505a ``models/qwen4_exp/nvidia/mtp.py::_remap_mtp_weight_name``, verbatim."""
+    for checkpoint_prefix in ("model.language_model.", "language_model."):
+        if name.startswith(checkpoint_prefix):
+            name = name.removeprefix(checkpoint_prefix)
+            break
+    if name.startswith("embed_tokens."):
+        name = f"model.{name}"
+    if name.startswith("model.mtp."):
+        name = name.removeprefix("model.")
+    if name.startswith("mtp.shared_head.head."):
+        return name.replace("mtp.shared_head.head.", "lm_head.", 1)
+    if name.startswith("model.shared_head.head."):
+        return name.replace("model.shared_head.head.", "lm_head.", 1)
+    if name.startswith("shared_head.head."):
+        return name.replace("shared_head.head.", "lm_head.", 1)
+    if name.startswith("model.lm_head."):
+        return name.removeprefix("model.")
+    if name.startswith("mtp."):
+        return name.replace("mtp.", "model.", 1)
+    if name.startswith("model.embed_tokens.") or name.startswith("lm_head."):
+        return name
+    return None
+
+
+@pytest.fixture
+def qwen4_runtime(request, monkeypatch, runtime_modules):
+    """The inspected dae9b505a boundaries: the draft builds its own head and prefix-less
+    embedding, loads checkpoint names through its own rule, and stock load_eagle_model
+    installs the target embedding and then the target head (PP=1, no has_own_* flags)."""
+    from tessera.serving import lane
+    from tessera.serving.config import TesseraConfig
+
+    params = getattr(request, "param", {})
+    lane.reset_for_tests()
+    monkeypatch.setenv("TESSERA_SERVE_MODE", "resident")
+    allocations = []
+
+    class Vocab(torch.nn.Module):
+        def __init__(self, num_embeddings, embedding_dim, params_dtype=None, quant_config=None,
+                     prefix=""):
+            super().__init__()
+            self.num_embeddings = self.org_vocab_size = num_embeddings
+            self.embedding_dim = embedding_dim
+            self.tp_size, self.tp_rank = 1, 0
+            self.weight = torch.nn.Parameter(torch.zeros(num_embeddings, embedding_dim),
+                                             requires_grad=False)
+            allocations.append(prefix)
+
+    class Head(Vocab):
+        pass
+
+    modules = {}
+    for name in QWEN4_MODULES:
+        parts = name.split(".")
+        for i in range(2, len(parts)):
+            parent = ".".join(parts[:i])
+            if parent not in sys.modules:
+                monkeypatch.setitem(sys.modules, parent, types.ModuleType(parent))
+        modules[name] = types.ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, modules[name])
+    vocab_module = sys.modules["vllm.model_executor.layers.vocab_parallel_embedding"]
+    monkeypatch.setattr(vocab_module, "VocabParallelEmbedding", Vocab)
+    monkeypatch.setattr(vocab_module, "ParallelLMHead", Head)
+    qwen4 = modules["vllm.models.qwen4_exp.nvidia.mtp"]
+    qwen4.VocabParallelEmbedding, qwen4.ParallelLMHead = Vocab, Head
+    qwen4._remap_mtp_weight_name = _qwen4_remap
+
+    class Predictor(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = qwen4.VocabParallelEmbedding(64, 8)
+            layer = torch.nn.Module()
+            layer.fc = torch.nn.Parameter(torch.zeros(8), requires_grad=False)
+            self.layers = torch.nn.ModuleList([layer])
+
+    class Qwen4ExpMTP(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = Predictor()
+            self.lm_head = qwen4.ParallelLMHead(64, 8, prefix="lm_head")
+
+        def load_weights(self, weights):
+            params = dict(self.named_parameters())
+            for name, weight in weights:
+                mapped = qwen4._remap_mtp_weight_name(name)
+                if mapped is not None:
+                    seen.append(name)
+                    params[mapped].data.copy_(weight)   # a name with no parameter raises
+            return set(seen)
+
+    qwen4.Qwen4ExpMTP = Qwen4ExpMTP
+    seen, extra, break_share = [], [], [False, False]   # [head, embedding]
+    checkpoint = [("lm_head.weight", torch.full((64, 8), 3.0)),
+                  ("model.language_model.embed_tokens.weight", torch.full((64, 8), 2.0)),
+                  ("model.language_model.layers.0.mlp.gate.weight", torch.zeros(1)),
+                  ("mtp.layers.0.fc", torch.full((8,), 7.0))]
+
+    target = torch.nn.Module()
+    target.model = torch.nn.Module()
+    target.model.embed_tokens = Vocab(64, 8, prefix="target.embed_tokens")
+    target.lm_head = Head(64, 8, prefix="target.lm_head")
+
+    class MTPSpeculator:
+        def __init__(self):
+            self.vllm_config = current
+
+        def load_draft_model(self, target_model, target_attn_layer_names):
+            draft = qwen4.Qwen4ExpMTP()
+            draft.load_weights(checkpoint + extra)
+            if not break_share[1]:                       # stock maybe_share_target_embed
+                del draft.model.embed_tokens
+                draft.model.embed_tokens = target_model.model.embed_tokens
+            if not break_share[0]:                       # stock share_target_lm_head
+                del draft.lm_head
+                draft.lm_head = target_model.lm_head
+            return draft
+
+    modules["vllm.v1.worker.gpu.spec_decode.mtp.speculator"].MTPSpeculator = MTPSpeculator
+    config = TesseraConfig({}, (), {})
+    text = NS(vocab_size=64, hidden_size=8, tie_word_embeddings=False,
+              mtp_use_dedicated_embeddings=params.get("dedicated", False))
+    current = NS(speculative_config=NS(method="mtp", draft_model_config=NS(
+        hf_config=NS(architectures=["Qwen4ExpMTP"]), hf_text_config=text)),
+        quant_config=config, lora_config=None)
+    monkeypatch.setattr(sys.modules["vllm.config"], "get_current_vllm_config_or_none",
+                        lambda: current)
+    distributed = sys.modules["vllm.distributed"]
+    monkeypatch.setattr(distributed, "get_pp_group", lambda: NS(world_size=1), raising=False)
+    monkeypatch.setattr(distributed, "get_tensor_model_parallel_rank", lambda: 0, raising=False)
+    monkeypatch.setattr(distributed, "get_tensor_model_parallel_world_size", lambda: 1)
+    lifetime = importlib.import_module("tessera.serving.mtp_draft_lifetime")
+    if hasattr(lifetime, "_QWEN4_RESOLVED"):
+        monkeypatch.setattr(lifetime, "_QWEN4_RESOLVED", [None, None])
+    if params.get("patch_sources", True):
+        # The fixture models the inspected interface, not an installed image.
+        monkeypatch.setattr(lifetime, "require_source_digest", lambda *args: None)
+    config.get_quant_method(torch.nn.Module(), "target.attention")   # the production install
+
+    def load():
+        seen.clear()
+        speculator = MTPSpeculator()
+        return type(speculator).load_draft_model(speculator, target, set())
+
+    yield NS(load=load, target=target, allocations=allocations, seen=seen, extra=extra,
+             break_share=break_share, lifetime=lifetime)
+    lane.reset_for_tests()
+
+
+def test_qwen4_draft_binds_the_target_head_and_embedding_and_allocates_neither(qwen4_runtime):
+    r = qwen4_runtime
+    draft = r.load()
+    assert draft.lm_head is r.target.lm_head
+    assert draft.model.embed_tokens is r.target.model.embed_tokens
+    assert [p for p in r.allocations if not p.startswith("target.")] == []
+    assert torch.equal(draft.model.layers[0].fc, torch.full((8,), 7.0))
+    assert r.seen == ["mtp.layers.0.fc"]                 # no vocabulary tensor was read
+    assert r.lifetime._LOAD.get() is None
+
+
+def test_qwen4_shares_tessera_vocabularies_without_reading_their_weights(qwen4_runtime):
+    """A Tessera head or embedding holds no ``weight``; the share binds the modules."""
+    r = qwen4_runtime
+    del r.target.model.embed_tokens.weight
+    del r.target.lm_head.weight
+    draft = r.load()
+    assert draft.model.embed_tokens is r.target.model.embed_tokens
+    assert draft.lm_head is r.target.lm_head
+
+
+@pytest.mark.parametrize("qwen4_runtime", [{"dedicated": True}], indirect=True)
+def test_qwen4_dedicated_draft_embeddings_load_the_stock_way(qwen4_runtime):
+    r = qwen4_runtime
+    r.load()
+    assert "" in r.allocations and "lm_head" in r.allocations
+    assert "model.language_model.embed_tokens.weight" in r.seen
+
+
+@pytest.mark.parametrize("name", ["mtp.embed_tokens.weight",
+                                  "model.language_model.mtp.embed_tokens.weight",
+                                  "model.language_model.mtp.embed_tokens.wire_bytes",
+                                  "language_model.mtp.embed_tokens.weight"])
+def test_qwen4_a_dedicated_draft_embedding_tensor_is_refused(qwen4_runtime, name):
+    """However the checkpoint wraps it: the draft strips the wrapper before its own rules."""
+    r = qwen4_runtime
+    r.extra.append((name, torch.zeros(64, 8)))
+    with pytest.raises(RuntimeError, match=f"dedicated draft embedding {name!r}"):
+        r.load()
+    assert r.lifetime._LOAD.get() is None
+
+
+@pytest.mark.parametrize("name", ["model.language_model.embed_tokens.wire_bytes",
+                                  "language_model.lm_head.wire_bytes"])
+def test_qwen4_a_tessera_target_vocabulary_wire_is_skipped_not_loaded(qwen4_runtime, name):
+    """A Tessera embedding's or head's own tensors are the target's; the draft's unquantized
+    modules have no parameter for them (stock AutoWeightsLoader would refuse the name)."""
+    r = qwen4_runtime
+    r.extra.append((name, torch.zeros(4)))
+    draft = r.load()
+    assert draft.model.embed_tokens is r.target.model.embed_tokens
+    assert draft.lm_head is r.target.lm_head
+    assert name not in r.seen
+
+
+@pytest.mark.parametrize("slot", [0, 1], ids=["lm_head", "embed_tokens"])
+def test_qwen4_a_vocabulary_stock_did_not_share_is_refused(qwen4_runtime, slot):
+    """This module binds nothing: a slot stock left as a placeholder fails the load."""
+    r = qwen4_runtime
+    r.break_share[slot] = True
+    with pytest.raises(RuntimeError, match="did not replace both vocabulary placeholders"):
+        r.load()
+    assert r.lifetime._LOAD.get() is None
+
+
+def test_qwen4_a_target_vocabulary_that_does_not_fit_is_refused_before_the_draft(qwen4_runtime):
+    r = qwen4_runtime
+    r.target.model.embed_tokens.num_embeddings = 32
+    with pytest.raises(RuntimeError, match="does not fit the draft's construction"):
+        r.load()
+    assert [p for p in r.allocations if not p.startswith("target.")] == []
+
+
+@pytest.mark.parametrize("qwen4_runtime", [{"patch_sources": False}], indirect=True)
+def test_qwen4_unmatched_sources_load_the_stock_way(qwen4_runtime):
+    qwen4_runtime.load()
+    assert "" in qwen4_runtime.allocations and "lm_head" in qwen4_runtime.allocations
+
+
+def test_qwen4_interface_pins_every_touched_module():
+    from tessera.serving import mtp_draft_lifetime as lifetime
+
+    assert len(lifetime._QWEN4_MODULES) == len(lifetime._QWEN4_DIGESTS)
+    assert set(QWEN4_MODULES) <= set(lifetime._QWEN4_MODULES)
+    assert all(len(d) == 64 and int(d, 16) >= 0 for d in lifetime._QWEN4_DIGESTS)
