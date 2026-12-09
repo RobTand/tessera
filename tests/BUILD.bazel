@@ -2324,6 +2324,7 @@ ts_py_library(
     data = [
         "//tools/bazel:build_files.py",
         "//tools/bazel:lanes.bzl",
+        "//tools/bazel:python.bzl",
         "//tools/bazel:requirements.py",
         "//tools/bazel:requirements.txt",
         "//tools/bazel:runtime.py",

@@ -3,7 +3,7 @@
 pytest runs from the repository root with tests/conftest.py, pyproject.toml,
 the gate's environment, its collection plugin, its node-level quarantine and
 its per-test timeouts. The per-test budgets in tools/ci/gate_budget.json apply
-with gate_run's tolerance. Each Bazel shard runs whole fixture groups. After the run,
+with the tolerance in tools/ci/gate_budget.py. Each Bazel shard runs whole fixture groups. After the run,
 test.outputs/inventory.json records each node's outcome for parity, and the
 file's seconds; test.outputs/tl3b_outcomes.json records the native pytest
 outcomes envelope (prismaquant.tl3b_outcomes.v1) for TL3b. Per-test time
@@ -289,11 +289,11 @@ def write_junit_error(junit, path):
 
 
 def budget(root, argument):
-    """gate_run and this file's slice of tools/ci/gate_budget.json, which
+    """gate_budget and this file's slice of tools/ci/gate_budget.json, which
     tools/bazel/build_files.py passes as --budget."""
     sys.path.insert(0, str(root / 'tools/ci'))
-    import gate_run
-    return gate_run, gate_run._budget_limits(json.loads(argument))
+    import gate_budget
+    return gate_budget, gate_budget._budget_limits(json.loads(argument))
 
 
 def main():
@@ -313,13 +313,13 @@ def main():
     public_junit.parent.mkdir(parents=True, exist_ok=True)
     junit = scratch / 'junit.xml'
     surface = scratch / 'surface.json'
-    gate_run, config = budget(root, budget_argument)
+    rules, config = budget(root, budget_argument)
     configure_attempt(environment, scratch)
     environment['GATE_ASSIGNED_FILES'] = json.dumps([path])
     environment['GATE_DESELECT'] = json.dumps(deselect)
     environment['GATE_TEST_TIMEOUTS'] = json.dumps({
-        node: limit * gate_run.BUDGET_ENFORCEMENT_TOLERANCE for node, limit in config['slow'].items()
-        if node.split('::', 1)[0] == path and limit * gate_run.BUDGET_ENFORCEMENT_TOLERANCE > PYTEST_TIMEOUT_SECONDS})
+        node: limit * rules.BUDGET_ENFORCEMENT_TOLERANCE for node, limit in config['slow'].items()
+        if node.split('::', 1)[0] == path and limit * rules.BUDGET_ENFORCEMENT_TOLERANCE > PYTEST_TIMEOUT_SECONDS})
     environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     pytest_options = ['-p', 'gate_collect', '-p', 'pytest_timeout']
     snapshot = None
@@ -419,13 +419,13 @@ def main():
         warnings = []
         if any(outcome != 'skipped' for outcome in nodes.values()):
             try:
-                timings = gate_run._budget_timings(junit, [path], config, require_all=False)
+                timings = rules._budget_timings(junit, [path], config, require_all=False)
             except ValueError as error:
                 print(f'no per-test timings for {path}: {error}', file=sys.stderr)
                 return 1
             warnings = timings
             if warnings:
-                gate_run._write_budget_warnings(junit, warnings)
+                rules._write_budget_warnings(junit, warnings)
                 (outputs / 'budget_warnings.json').write_text(json.dumps({'warnings': warnings}))
 
         if status == 0:
