@@ -770,6 +770,71 @@ def test_the_scale_base_domain_is_exactly_the_scalar_codecs():
             )
 
 
+@pytest.mark.parametrize("half", [0, 1])
+def test_an_s6b_word_that_composes_the_reserved_binade_is_refused(half):
+    """tessera#2840: ``(E, d=1)`` is the binade of ``(E + 1, d=0)``, so base
+    0xFE with a set delta bit composes the reserved word and
+    ``scales_from_planes`` reads ``2**128``: ``inf`` in fp32, behind a gate
+    that looked at the base byte alone.  ``(0xFE, d=0)`` is ``2**127`` and
+    stays legal at every mantissa.  Refused at write and at read, on either
+    half of the group."""
+    from tessera import unit_codec
+    from tessera.errors import ScaleCodecError
+
+    _, unit = _unit(diagonals=False)
+    group = 5
+    unit.scale_base[group] = 254
+    unit.scale_refine[2 * group : 2 * group + 2] = 7
+    assert bool(torch.isfinite(scales_from_planes(unit.scale_base, unit.scale_refine)).all())
+    _, _, legal = build_unit_artifact(unit, "top-binade", FORESTS, 640, CODE, fixture_id=None)
+    unit_codec.parse_unit_metadata(legal)
+
+    unit.scale_refine[2 * group + half] = 8
+    decoded = scales_from_planes(unit.scale_base, unit.scale_refine)
+    assert torch.isinf(decoded).nonzero().flatten().tolist() == [2 * group + half]
+    refused = f"SCALE_REFINE.*first at group {group}"
+    with pytest.raises(ScaleCodecError, match=refused):
+        build_unit_artifact(unit, "past-the-top", FORESTS, 640, CODE, fixture_id=None)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(unit_codec, "require_legal_scale_base", lambda *args, **kwargs: None)
+        _, _, blob = build_unit_artifact(unit, "past-the-top", FORESTS, 640, CODE, fixture_id=None)
+    with pytest.raises(ScaleCodecError, match=refused):
+        read_unit_artifact(blob)
+    with pytest.raises(ScaleCodecError, match=refused):
+        unit_codec.parse_unit_metadata(blob)
+
+
+def test_the_s6b_pair_gate_reads_each_plane_form_and_a_missing_word_as_zero():
+    """The writer holds one nibble per element and the reader holds the packed
+    plane, where ``pack_uniform`` puts the even half in the high nibble.  A
+    refinement prefix carries no word for its last halves, and those sit at
+    ``d = 0``.  The count of halves per group is the caller's geometry."""
+    from tessera.errors import ScaleCodecError
+    from tessera.wire import require_legal_scale_base
+
+    base = torch.tensor([127, 254, 254], dtype=torch.uint8)
+
+    def forms(refine):
+        return (base, refine), (pack_uniform(base, 8), pack_uniform(refine, 4))
+
+    for half in (2, 3, 4, 5):
+        # ``d = 1`` under base 127 and ``d = 0`` under 0xFE are both legal.
+        refine = torch.tensor([15, 15, 7, 7, 7, 7], dtype=torch.uint8)
+        for base_form, refine_form in forms(refine):
+            require_legal_scale_base(base_form, "test", refine_form)
+        refine[half] = 15
+        for base_form, refine_form in forms(refine):
+            with pytest.raises(ScaleCodecError, match=f"1 group.s., first at group {half // 2}"):
+                require_legal_scale_base(base_form, "test", refine_form)
+    # ``refine`` sets the delta bit of half 5; a four-word prefix has no word there.
+    for base_form, refine_form in forms(refine[:4]):
+        require_legal_scale_base(base_form, "test", refine_form)
+    # Three halves per group: halves 3..5 belong to group 1.
+    thirds = torch.tensor([8, 8, 8, 0, 0, 8], dtype=torch.uint8)
+    with pytest.raises(ScaleCodecError, match="first at group 1"):
+        require_legal_scale_base(base[:2], "test", thirds, 3)
+    require_legal_scale_base(base[:2], "test", thirds[:5], 3)
+
 def test_the_diagonal_planes_are_little_endian_by_the_format_not_by_the_host():
     """``pack_fp16``/``unpack_fp16`` document "little-endian" and wrote the
     host's order.  Every box this has run on is little-endian, so the pin is

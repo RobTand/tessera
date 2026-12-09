@@ -725,7 +725,12 @@ def unpack_fp16(data: bytes, count: int, device=None) -> torch.Tensor:
     return torch.from_numpy(array).to(device or "cpu")
 
 
-def require_legal_scale_base(scale_base: torch.Tensor | bytes, where: str) -> None:
+def require_legal_scale_base(
+    scale_base: torch.Tensor | bytes,
+    where: str,
+    scale_refine: torch.Tensor | bytes = b"",
+    halves: int = 2,
+) -> None:
     """§6b's reserved base word, refused on the packed and tensor paths.
 
     The scalar codec has always refused it -- ``fp8.e8m0_decode`` names 0xFF
@@ -738,19 +743,36 @@ def require_legal_scale_base(scale_base: torch.Tensor | bytes, where: str) -> No
     this, so the word is refused where the bytes are decided *and* where bytes
     already on disk are accepted; the legal domain is the scalar codec's, not
     a restatement of it.
+
+    An S6b half composes the word ``E + d`` (``scales_from_planes``), so the
+    rule reads that word: ``(0xFE, d=1)`` is the binade of 0xFF and also
+    decodes to ``2**128`` (tessera#2840).  ``scale_refine`` is the unit's
+    nibbles or the packed plane, ``halves`` per group; a half with no word (a
+    refinement prefix, an MX plane) has ``d = 0``.
     """
     if isinstance(scale_base, bytes):
-        if E8M0_NAN_BYTE not in scale_base:
+        if E8M0_NAN_BYTE not in scale_base and not (
+            scale_refine and E8M0_NAN_BYTE - 1 in scale_base
+        ):
             return
-        scale_base = torch.frombuffer(bytearray(scale_base), dtype=torch.uint8)
+        scale_base = unpack_uniform(scale_base, len(scale_base), 8)
+        scale_refine = unpack_uniform(scale_refine, 2 * len(scale_refine), 4)
     elif scale_base.numel() == 0:
         return
-    reserved = scale_base == E8M0_NAN_BYTE
+    word = scale_base.reshape(-1).to(torch.int16)
+    if len(scale_refine):
+        word = torch.repeat_interleave(word, halves)
+        delta = (scale_refine.reshape(-1)[: word.numel()].to(word) >> 3) & 1
+        word[: delta.numel()] += delta
+    else:
+        halves = 1
+    reserved = (word >= E8M0_NAN_BYTE).reshape(-1, halves).any(dim=1)
     if bool(reserved.any()):
         raise ScaleCodecError(
-            f"{where}: SCALE_BASE carries the reserved E8M0 NaN word "
-            f"{E8M0_NAN_BYTE:#04x} at {int(reserved.sum())} group(s), first "
-            f"at group {int(reserved.nonzero()[0])}. E8M0's 0xFF has no "
+            f"{where}: SCALE_BASE carries, or composes with a SCALE_REFINE "
+            f"delta bit, the reserved E8M0 NaN word {E8M0_NAN_BYTE:#04x} at "
+            f"{int(reserved.sum())} group(s), first at group "
+            f"{int(reserved.nonzero()[0])}. E8M0's 0xFF has no "
             "exponent and no composed scale (fp8.e8m0_decode); "
             "scales_from_planes would read it as 2**128 and reconstruct "
             "nonfinite weights"

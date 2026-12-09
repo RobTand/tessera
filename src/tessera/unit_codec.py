@@ -614,7 +614,8 @@ def prepare_unit(
     # nothing else, and a reserved word that reaches the wire decodes to
     # nonfinite weights, not to an error (tessera#208).  A CHANNEL or LUT
     # unit's empty plane passes trivially.
-    require_legal_scale_base(unit.scale_base, f"unit {unit_id!r}")
+    require_legal_scale_base(
+        unit.scale_base, f"unit {unit_id!r}", unit.scale_refine, unit.group // unit.half)
     payloads = {
         PlaneKind.ALPHABET: alphabet,
         PlaneKind.DESCENDANT: descendant,
@@ -1218,7 +1219,9 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
             release_counts = release_quota(manifest.plane(PlaneKind.RELEASE).element_count, cols, superblock)
         require_release_counts(release_counts, rows, cols, superblock)
     _check_scale_plane_shape(plane.kind, elements, geometry)
-    require_legal_scale_base(chunks.get(PlaneKind.SCALE_BASE, b""), "artifact SCALE_BASE plane")
+    require_legal_scale_base(
+        chunks.get(PlaneKind.SCALE_BASE, b""), "artifact SCALE_BASE plane",
+        chunks.get(PlaneKind.SCALE_REFINE, b""), geometry.group_weights // geometry.half_weights)
     diagonals = _read_diagonals(plane, chunks, rows, cols)
     if plane.kind is ScalePlaneKind.LUT and len(plane.table) < 16:
         if any(max(byte >> 4, byte & 15) >= len(plane.table)

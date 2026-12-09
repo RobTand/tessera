@@ -5784,7 +5784,9 @@ when Triton is absent or any value is out of range); `wire.pack_uniform` and
 `wire.unpack_uniform` handle 4- and 8-bit standard integer CUDA planes on-device;
 zero-width `wire.unpack_levels` allocates directly on the target device after
 packed-slack validation; `wire.require_legal_scale_base` short-circuits on empty
-tensors; `decode` caches pure-Python shift-register checks, rate-column slices/
+tensors, and at write and at read it refuses an S6b half whose `E + d` reaches
+the reserved E8M0 word, so `(0xFE, d=1)` is refused as `0xFF` is (tessera#2840);
+`decode` caches pure-Python shift-register checks, rate-column slices/
 indices, forest block tables, and replay tables (`_replay_tables_ready`, also
 used by `kernel` and `lane_planes` CUDA consumers) with CUDA event and
 `record_stream` tracking, shares super-symbol geometry validation through
