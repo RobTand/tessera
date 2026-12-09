@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tessera import kernel_window_gemv as kg    # noqa: E402
 from tessera import window_gemm as wg           # noqa: E402
 from tessera.errors import GrammarError         # noqa: E402
+from tessera.window_geometry import TILE_ROWS   # noqa: E402
 
 import window_pack_reference as wpr             # noqa: E402
 
@@ -950,3 +951,147 @@ def test_dense_negative_view(field, m):
     with pytest.raises(GrammarError, match=rf"^{field} .*negative view"):
         p(x._neg_view() if field == "x" else x, out=out._neg_view() if field == "out" else out)
     assert torch.all(out == 1)
+
+
+# The documented state recipe behind ``window_gemm``'s in-kernel decode,
+# checked on CPU against the definition -- a test like any other, run through
+# PB (CPU pool), not a local screen.
+#
+# ``window_gemm`` decodes a state as a windowed bit gather: the last ``L`` bits
+# of the MSB-first code stream ending at ``q = (row + 1) * rate``, where the
+# first tile's opening is zero-padded and later tiles read the previous tile's
+# last word of the same run.  This file is that recipe transcribed for torch
+# int64 and held against ``reference_states`` -- the defined state machine --
+# for the rates the pinned packer admits and across the 512-row tile boundary.
+# It does not import the Triton module: the GPU tests own the kernel itself.
+
+TILE = TILE_ROWS
+
+
+def extract(rep, rows, cols):
+    """The kernel's recipe, one step at a time, in int64."""
+    states = torch.zeros(rows, cols, dtype=torch.int64)
+    words = rep.words.to(torch.int64) & 0xFFFFFFFF
+    total = words.numel()
+    for rate, col0, ncols, word0 in rep.runs.tolist():
+        rate, col0, ncols, word0 = int(rate), int(col0), int(ncols), int(word0)
+        chunk = 16 * rate
+        base = torch.arange(ncols, dtype=torch.int64) * chunk + word0
+        for g in range(rep.n_tiles):
+            t = torch.arange(TILE, dtype=torch.int64)
+            q = (t + 1) * rate
+            length = torch.minimum(q + g * TILE * rate, torch.tensor(L, dtype=torch.int64))
+            qb = q - L
+            neg = qb < 0
+            wi = torch.where(neg, torch.full_like(qb, -1), qb >> 5)
+            d0 = torch.where(neg, -rep.tile_words + chunk - 1, wi)
+            d1 = wi + 1
+            shift = 64 - q + 32 * wi
+            tb = g * rep.tile_words + base
+            idx0 = tb[:, None] + d0[None, :]           # [ncols, TILE]
+            idx1 = tb[:, None] + d1[None, :]
+            zero = torch.zeros((), dtype=torch.int64)
+            ok0 = (idx0 >= 0) & (idx0 < total)
+            ok1 = (idx1 >= 0) & (idx1 < total)
+            w0 = torch.where(ok0, words[idx0.clamp(0, total - 1)], zero)
+            w1 = torch.where(ok1, words[idx1.clamp(0, total - 1)], zero)
+            combined = (w0 << 32) | w1
+            st = (combined >> shift[None, :]) & ((1 << length) - 1)[None, :]
+            rows_g = min(TILE, rows - g * TILE)
+            orig = rep.perm[col0:col0 + ncols].to(torch.int64)
+            states[g * TILE:g * TILE + rows_g][:, orig] = st[:, :rows_g].t()
+    return states
+
+
+def _check(rows, cols, rates, seed):
+    body = _body(rows, cols, rates, seed)
+    ref = kg.reference_states(body, rates, L)
+    rep = kg.repack_window_body(body, rates)
+    got = extract(rep, rows, cols)
+    assert torch.equal(ref, got), f"rows={rows} rates={sorted(set(rates))} seed={seed}"
+
+
+def test_recipe_matches_the_definition_single_rate():
+    for rate in (1, 2, 4):
+        _check(600, 24, (rate,) * 24, seed=10 + rate)
+
+
+def test_recipe_matches_the_definition_mixed_rates():
+    rates = tuple(1 if c % 5 == 0 else (2 if c % 3 else 4) for c in range(32))
+    _check(1024, 32, rates, seed=5)
+
+
+def test_recipe_crosses_the_tile_lookback():
+    """Rows past 512 read the previous tile's last word of the same run."""
+    rates = tuple(2 if c % 4 == 0 else 4 for c in range(16))
+    _check(768, 16, rates, seed=7)
+    _check(1536, 16, rates, seed=8)
+
+
+# ``kernel_window_gemv.unpack_tile_words`` is the exact inverse of the tile-order repack.
+#
+# A consumer that holds only the resident words (the routed class build's bundles) reads the
+# codes back in original column order: through the documented layout for every rate 1..14,
+# through ``repack_window_body`` and through the piece-major regrouping.
+
+def _column_body(rows, rates, seed):
+    g = torch.Generator().manual_seed(seed)
+    return torch.stack([torch.randint(0, 1 << r, (rows,), generator=g) for r in rates], 1)
+
+
+@pytest.mark.parametrize("rows", [512, 700, 1024])
+@pytest.mark.parametrize("rates", [(3,) * 8, (4, 3) * 6, tuple(range(1, 15)) * 2, (7, 5, 6, 3, 14)])
+def test_unpack_inverts_the_documented_layout(rows, rates):
+    body = _column_body(rows, rates, rows + len(rates))
+    rep = wpr.pack_bitstream(body, rates)
+    assert torch.equal(kg.unpack_tile_words(rep), body.to(torch.int32))
+
+
+def test_uint8_refuses_a_nine_bit_run_with_an_empty_schedule():
+    rep = wpr.pack_bitstream(torch.tensor([[511]]), (9,))
+    rep.rates = ()
+    assert kg.unpack_tile_words(rep, dtype=torch.int32).item() == 511
+    with pytest.raises(kg.GrammarError, match="uint8 for rates up to 8"):
+        kg.unpack_tile_words(rep, dtype=torch.uint8)
+
+
+def test_unpack_inverts_repack_window_body_and_piece_major():
+    rates = (4,) * 64
+    body = _column_body(1024, rates, 9)
+    rep = kg.repack_window_body(body, rates)
+    assert torch.equal(kg.unpack_tile_words(rep), body.to(torch.int32))
+    relaid = rep.with_word_layout(kg.WORD_LAYOUT_PIECE_MAJOR)
+    assert not torch.equal(relaid.words, rep.words)
+    assert torch.equal(kg.unpack_tile_words(relaid), body.to(torch.int32))
+    mixed = (1, 2, 4) * 8
+    body = _column_body(512, mixed, 10)
+    assert torch.equal(kg.unpack_tile_words(kg.repack_window_body(body, mixed)), body.to(torch.int32))
+
+
+@pytest.mark.parametrize("rates,layout", [
+    ((4,) * 256, kg.WORD_LAYOUT_PIECE_MAJOR),
+    ((5,) * 256, kg.WORD_LAYOUT_LEGACY),
+    ((6, 4, 5, 6) * 64, kg.WORD_LAYOUT_LEGACY),
+])
+def test_unpack_bounds_temporary_storage(rates, layout):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    body = _column_body(8193, rates, 2538)
+    rep = wpr.pack_bitstream(body, rates).with_word_layout(layout)
+
+    class AllocationSize(TorchDispatchMode):
+        largest = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            result = func(*args, **(kwargs or {}))
+            if isinstance(result, torch.Tensor):
+                self.largest = max(self.largest, result.untyped_storage().nbytes())
+            return result
+
+    with AllocationSize() as storage:
+        actual = kg.unpack_tile_words(rep)
+    assert torch.equal(actual, body.int())
+    assert storage.largest <= 32 * 1024**2
+    compact = kg.unpack_tile_words(rep, device="cpu", dtype=torch.uint8)
+    assert compact.dtype == torch.uint8
+    assert torch.equal(compact, body.byte())
