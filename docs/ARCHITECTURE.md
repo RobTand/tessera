@@ -112,7 +112,8 @@ A checkpoint that declares Tessera `embedding_gather` (`EmbeddingShard`) always 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
 The gfx1151 target is compile-only.
 On gfx1151, `tests/test_rdna_window.py` checks the public operations against the `gfx1151.wmma.ones_complement.v1` bound.
-On gfx1201, the test requires bit parity.
+The standalone driver `tests/csrc/test_rdna_window.hip` applies the same bound to its projections and to its E2M1 cancellation probe ([issue 2460](https://github.com/RobTand/tessera/issues/2460)).
+On gfx1201, both require bit parity.
 There are no gfx1151 performance measurements.
 Its Python entry points cover dense projections, routed gate/up, SwiGLU, routed down and both token sums.
 `token_sum` runs a grid-stride 128-thread kernel and clamps its X grid to `min(MaxGridDimX, UINT32_MAX / 128)` (`33,554,431`) via `sum_grid_x`.
@@ -1496,7 +1497,9 @@ model on Strix Halo. Signed BF16 products can leave an FP32 residual when they c
 The register-direct and window tests share the oracle in `tests/csrc/rdna_wmma_bounds.h`.
 The Python helper `tests/_rdna_wmma_bounds.py` compiles and loads the C export in `tests/csrc/rdna_wmma_bounds.cpp`.
 The oracle bounds signed cancellation before row scaling and BF16 rounding using the longest WMMA chain.
-The native HIP harnesses and the Python FP8 checks pass the slice count.
+The register-direct HIP harnesses and the Python FP8 checks pass the slice count.
+The window checks, Python and HIP, pass one slice: a chain over every K group.
+An element without cancellation or a -0 product gets an empty band and must match exactly.
 The Python BF16 and window tests use the `splits=1` envelope (`S <= G` keeps `t(S) <= t(1)`).
 A negative-zero product can move each endpoint by one FP32 value when the product mass is nonzero; same-sign `gfx1151` results without a `-0` product stay exact.
 Tests require exact results on `gfx1201` and exact dumped table words on both targets.
