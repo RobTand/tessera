@@ -22,7 +22,7 @@ from tessera import hessian_capture
 from tessera.hessian_capture import ReferenceHessians, capture_sha256_from_units
 from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import POLICY, SCHEMA, build_reference, reference, write_json
+from hessian_reference_support import POLICY, PROVENANCE, SCHEMA, build_reference, reference, write_json
 from hessian_resident_binding_support import bound_source, counted, encode_kwargs
 
 
@@ -45,6 +45,25 @@ def test_public_reader_binds_commitments_without_loading_h_then_verifies_access(
     assert source.hessians.receipt()['verified_units']==['a']
     assert source.hessians.receipt()['live_payloads']==0
     source.hessians.close()
+
+
+def test_build_reference_writes_any_roster_geometry_provenance_and_count(tmp_path):
+    """#2577: the one reference writer takes any unit names and widths."""
+    H = {'q_proj': torch.eye(4)*3, 'down_proj': torch.eye(8)*5}
+    _, payload, _, _, manifest = build_reference(tmp_path/'plain', H=H)
+    assert manifest['identity']['units'] == {'q_proj': [4, 4], 'down_proj': [8, 8]}
+    assert payload['counts'] == {'q_proj': 8, 'down_proj': 8}
+    provenance = dict(PROVENANCE, model='other', fit_tokens=16)
+    custom = build_reference(tmp_path/'custom', H=H, provenance=provenance, count=5)[1]
+    source = ActivationSource.from_capture(tmp_path/'custom'/'hessian_capture.references.json',
+                                           canonical_capture=CANONICAL_CAPTURE)
+    assert source.capture_sha256() == custom['capture_sha256'] != payload['capture_sha256']
+    with source.hessians as owner:
+        assert owner.counts == {'q_proj': 5, 'down_proj': 5}
+        for name, hessian in H.items():
+            torch.testing.assert_close(owner[name], hessian, rtol=0, atol=0)
+    with pytest.raises(ValueError, match='unit_a and census_a change unit a'):
+        build_reference(tmp_path/'refused', H=H, census_a=dict(count=0))
 
 
 @pytest.fixture
