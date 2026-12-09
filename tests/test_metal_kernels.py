@@ -591,7 +591,7 @@ def test_switch_glu_and_embedding_hold_no_weights_and_count_calls():
 
 def _dispatch_roster(family):
     """One call per kernel variant the dispatch can emit for ``family`` at its units' rate ceiling, at each
-    activation dtype: dense (GEMV mt 1 / 2 / 4, P2 tm 16 / 32 / 64, P1), gather, and routed (direct;
+    activation dtype: dense (GEMV mt 1 / 2 / 4, P1), gather, and routed (direct;
     sorted mt 1 / 2 / 4, which a K % 32 != 0 stack reaches; NAX tm 16 / 32; lockstep and not) with int32
     and uint32 ids.  For BF16, also every widened rate ceiling 9..14 of the contract's run tables on each dense
     path and gather (float16)."""

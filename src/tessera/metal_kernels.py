@@ -576,7 +576,7 @@ def route_kernel(n_experts: int, mts: "tuple[int, ...]") -> Kernel:
 
 
 # ---------------------------------------------------------------------------
-# NAX (P2, grouped prefill): per K step decode B and gather A into threadgroup memory, then matmul2d
+# NAX (grouped prefill): per K step decode B and gather A into threadgroup memory, then matmul2d
 # ---------------------------------------------------------------------------
 
 
