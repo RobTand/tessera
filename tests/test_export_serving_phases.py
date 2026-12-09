@@ -460,15 +460,29 @@ def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_on
     assert not (output / "config.json").exists()
 
 
+def test_cached_export_reads_the_source_shard_itself(tmp_path, monkeypatch, dense_only):
+    src, _, run = dense_only
+    source = os.stat(src / "model.safetensors")
+    opened = []
+    open_shard = export_serving.safe_open
+
+    def observed(path, **kwargs):
+        opened.append((os.stat(path).st_dev, os.stat(path).st_ino))
+        return open_shard(path, **kwargs)
+
+    monkeypatch.setattr(export_serving, "safe_open", observed)
+    run(tmp_path / "dense", "--encode-dense-only")
+    assert opened and set(opened) == {(source.st_dev, source.st_ino)}
+
+
 def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
-    """``count`` one-tensor shards, a staging spy, and a full disk for each stage named in ``fail_first``."""
+    """``count`` one-tensor shards, a staging spy, and a read error for each stage named in ``fail_first``."""
     import errno
     import hashlib
     import threading
 
-    src, staging = tmp_path / "src", tmp_path / "staging"
+    src = tmp_path / "src"
     src.mkdir()
-    staging.mkdir()
     names = [f"model-{index}.safetensors" for index in range(count)]
     for index, name in enumerate(names):
         save_file({"w": torch.full((4,), float(index))}, src / name)
@@ -481,21 +495,45 @@ def _source_shards(tmp_path, monkeypatch, count=3, fail_first=()):
         started.get(shard, threading.Event()).set()
         if shard in failing:
             failing.remove(shard)
-            raise OSError(errno.ENOSPC, "No space left on device")
+            raise OSError(errno.EIO, "Input/output error")
         return stage(self, shard)
 
     monkeypatch.setattr(export_serving.VerifiedShards, "_stage", observed)
-    return src, staging, names, digests, started
+    return src, names, digests, started
 
 
-def _verified(src, staging, names, digests, ahead_bytes, order=None):
-    return export_serving.VerifiedShards(src, staging, digests, dict.fromkeys(names, {"w": (4,)}),
+def _verified(src, names, digests, ahead_bytes, order=None):
+    return export_serving.VerifiedShards(src, digests, dict.fromkeys(names, {"w": (4,)}),
                                          order=names if order is None else order, ahead_bytes=ahead_bytes)
 
 
+@pytest.mark.parametrize("change", ["in_place", "rename"])
+def test_a_source_that_moves_after_its_hash_is_refused(tmp_path, monkeypatch, change):
+    src, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=1)
+    shard = src / names[0]
+    os.utime(shard, ns=(10**18, 10**18))  # an old mtime, so a later write cannot share its clock tick
+    verified = _verified(src, names, digests, 0)
+    try:
+        with verified.open(names[0]) as handle:
+            if change == "in_place":
+                with shard.open("r+b") as source:
+                    source.seek(-1, os.SEEK_END)
+                    last = source.read(1)[0]
+                    source.seek(-1, os.SEEK_END)
+                    source.write(bytes([last ^ 1]))
+            else:
+                save_file({"w": torch.full((4,), 9.0)}, tmp_path / "replacement.safetensors")
+                (tmp_path / "replacement.safetensors").replace(shard)
+                assert handle.get_tensor("w").tolist() == [0.0] * 4
+        with pytest.raises(ValueError, match=f"source changed during export: {shard}"):
+            verified.discard(names[0])
+    finally:
+        verified.close()
+
+
 def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
-    src, staging, names, digests, started = _source_shards(tmp_path, monkeypatch)
-    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size)
+    src, names, digests, started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, names, digests, (src / names[1]).stat().st_size)
     try:
         with verified.open(names[0]) as handle:
             assert started[names[1]].wait(60) and not started[names[2]].is_set()
@@ -510,8 +548,8 @@ def test_the_next_shards_stage_while_one_is_in_use(tmp_path, monkeypatch):
 
 
 def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
-    src, staging, names, digests, _started = _source_shards(tmp_path, monkeypatch)
-    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size - 1)
+    src, names, digests, _started = _source_shards(tmp_path, monkeypatch)
+    verified = _verified(src, names, digests, (src / names[1]).stat().st_size - 1)
     submit, submitted = verified._pool.submit, []
     verified._pool.submit = lambda stage, shard: (submitted.append(shard), submit(stage, shard))[1]
     try:
@@ -523,15 +561,15 @@ def test_staging_ahead_stays_in_its_window(tmp_path, monkeypatch):
 
 
 def test_a_failed_stage_is_never_kept(tmp_path, monkeypatch):
-    # The stage ahead and the first open both meet a full disk; the open after
-    # the space is freed stages the shard.
-    src, staging, names, digests, started = _source_shards(
+    # The stage ahead and the first open both meet a read error; the open after
+    # it stages the shard.
+    src, names, digests, started = _source_shards(
         tmp_path, monkeypatch, fail_first=["model-1.safetensors"] * 2)
-    verified = _verified(src, staging, names, digests, (src / names[1]).stat().st_size)
+    verified = _verified(src, names, digests, (src / names[1]).stat().st_size)
     try:
         verified.open(names[0]).__exit__(None, None, None)
         assert started[names[1]].wait(60)
-        with pytest.raises(OSError, match="No space left"):
+        with pytest.raises(OSError, match="Input/output error"):
             verified.open(names[1])
         with verified.open(names[1]) as handle:
             assert handle.get_tensor("w").tolist() == [1.0] * 4
@@ -540,9 +578,9 @@ def test_a_failed_stage_is_never_kept(tmp_path, monkeypatch):
 
 
 def test_a_missing_shard_refuses_at_its_own_open(tmp_path, monkeypatch):
-    src, staging, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=2)
+    src, names, digests, _started = _source_shards(tmp_path, monkeypatch, count=2)
     order = [names[0], "model-gone.safetensors", names[1]]
-    verified = _verified(src, staging, names, digests, 1 << 30, order=order)
+    verified = _verified(src, names, digests, 1 << 30, order=order)
     try:
         with verified.open(names[0]) as handle:
             assert handle.get_tensor("w").tolist() == [0.0] * 4
