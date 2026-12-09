@@ -40,23 +40,71 @@ def prior_identity():
         yield foreign
 
 
+#: The first build's CPU window solves, keyed by every input the solver reads.
+_BASELINE_SOLVES = {}
+
+
+def _solve_key(tuples, wrows, table, *scalars):
+    return tuple(None if t is None else (t.dtype, tuple(t.shape), t.detach().numpy().tobytes())
+                 for t in (tuples, wrows, table)) + scalars
+
+
 @pytest.fixture(scope="module", autouse=True)
 def fixture_blobs(prior_identity):
-    """Give this module its own memo and retain the blobs from its first build."""
+    """Give this module its own memo and retain the blobs and solves from its first build."""
+    import tessera.encode as enc
+
     blobs = {}
-    build_blob = ei._fixture_blob
+    build_blob, solve = ei._fixture_blob, enc._viterbi_window_cpu
 
     def record_blob(case):
         blob = build_blob(case)
         blobs[case.label] = (case, blob)
         return blob
 
+    def record_solve(tuples, wrows, table, bits, rate, cols, chunk, want_sse=True, nonfinite=None):
+        scalars = bits, rate, cols, chunk, want_sse
+        flag = torch.zeros((), dtype=torch.bool, device=tuples.device)
+        try:
+            states, sse = solve(tuples, wrows, table, *scalars, flag)
+        finally:
+            if nonfinite is not None:
+                nonfinite.logical_or_(flag)
+        _BASELINE_SOLVES[_solve_key(tuples, wrows, table, *scalars)] = states.clone(), sse, flag
+        return states, sse
+
     with pytest.MonkeyPatch.context() as memo_patch:
         memo_patch.setattr(ei, "_MEMO", [])
         with pytest.MonkeyPatch.context() as blob_patch:
             blob_patch.setattr(ei, "_fixture_blob", record_blob)
+            blob_patch.setattr(enc, "_viterbi_window_cpu", record_solve)
             ei.encoder_fixture_id()
         yield blobs
+
+
+@pytest.fixture
+def replay_baseline_solves(monkeypatch, fixture_blobs):
+    """Replay a first-build CPU window solve whose inputs are byte-identical.
+
+    The solver is a pure function of the keyed inputs, so a hit is what it
+    would return; a miss runs it.  Only tests asserting that the identity
+    MOVED use this, and a hit can only pull a rebuild toward the baseline.
+    """
+    import tessera.encode as enc
+
+    solve = enc._viterbi_window_cpu
+
+    def replay(tuples, wrows, table, bits, rate, cols, chunk, want_sse=True, nonfinite=None):
+        scalars = bits, rate, cols, chunk, want_sse
+        hit = _BASELINE_SOLVES.get(_solve_key(tuples, wrows, table, *scalars))
+        if hit is None:
+            return solve(tuples, wrows, table, *scalars, nonfinite)
+        states, sse, flag = hit
+        if nonfinite is not None:
+            nonfinite.logical_or_(flag)
+        return states.clone(), sse
+
+    monkeypatch.setattr(enc, "_viterbi_window_cpu", replay)
 
 
 @pytest.fixture(scope="module")
@@ -96,7 +144,7 @@ def test_identity_ignores_a_foreign_memo(identity, prior_identity):
 # --------------------------------------------------------------------------
 
 
-def test_the_identity_moves_when_the_encoder_moves(identity, monkeypatch):
+def test_the_identity_moves_when_the_encoder_moves(identity, monkeypatch, replay_baseline_solves):
     """Perturb what the encoder *does* and the digest follows, with nothing
     declared anywhere.
 
@@ -118,7 +166,7 @@ def test_the_identity_moves_when_the_encoder_moves(identity, monkeypatch):
     assert ei.encoder_fixture_id() != identity
 
 
-def test_the_identity_moves_with_the_export_trellis_default(identity, monkeypatch):
+def test_the_identity_moves_with_the_export_trellis_default(identity, monkeypatch, replay_baseline_solves):
     """Issue #1240: ordinary fixtures inherit the effective export default.
 
     Python binds keyword defaults at definition time. Patch the signature's
@@ -142,7 +190,7 @@ def test_the_identity_moves_with_the_export_trellis_default(identity, monkeypatc
 
 
 def test_identity_sees_upward_landing_of_an_unraised_boundary(
-        identity, monkeypatch):
+        identity, monkeypatch, replay_baseline_solves):
     """Issue #116: the fixture reaches #115's exact residual branch.
 
     Arm B changes only an unraised CHANNEL row whose nearest fp16 word landed
@@ -270,7 +318,7 @@ def test_a_compatibility_witness_contributes_exactly_when_its_bytes_moved(
     assert identity == hashlib.sha256(ei._DOMAIN + payload).digest()
 
 
-def test_the_identity_sees_the_s6b_scale_plane(identity, monkeypatch):
+def test_the_identity_sees_the_s6b_scale_plane(identity, monkeypatch, replay_baseline_solves):
     """tessera#143: the plane no recipe selects and every reader still decodes.
 
     ``encode._refit_scales`` is the ``else`` arm of the refit -- the CHANNEL and
@@ -358,7 +406,7 @@ def test_no_fixture_covers_a_structure_nothing_ships():
     assert not (covered - ei.shipping_structures())
 
 
-def test_the_identity_sees_the_segment_2a_diagonals(identity, monkeypatch):
+def test_the_identity_sees_the_segment_2a_diagonals(identity, monkeypatch, replay_baseline_solves):
     """tessera#143: the DIAG planes' *other* producer.
 
     The CHANNEL cases fill DIAG_SV with a row scale; ``fit_diagonals`` fits the
@@ -392,7 +440,7 @@ def test_the_identity_sees_the_segment_2a_diagonals(identity, monkeypatch):
     assert moved != identity
 
 
-def test_the_identity_sees_the_completion_axis(identity, monkeypatch):
+def test_the_identity_sees_the_completion_axis(identity, monkeypatch, replay_baseline_solves):
     """tessera#143: the second rate axis's only decision.
 
     ``_completion_choice`` runs on every TCQ column group, but at
@@ -427,7 +475,7 @@ def test_the_identity_sees_the_completion_axis(identity, monkeypatch):
     assert moved != identity
 
 
-def test_the_identity_sees_the_release_placement(identity, monkeypatch):
+def test_the_identity_sees_the_release_placement(identity, monkeypatch, replay_baseline_solves):
     """tessera#143: the plane the exporter has no keyword for.
 
     ``encode._canonical_release_order`` runs only when ``released_positions``
@@ -516,7 +564,7 @@ def test_the_release_fixture_actually_places_releases(written_planes):
     assert PlaneKind.RELEASE in written_planes[case.label]
 
 
-def test_the_identity_sees_the_shard_state_replay(identity, monkeypatch):
+def test_the_identity_sees_the_shard_state_replay(identity, monkeypatch, replay_baseline_solves):
     """tessera#143: the second byte-producing path.
 
     ``slicing._initial_state`` replays the trellis register a shard's first row
@@ -771,7 +819,7 @@ def test_a_presence_flag_that_is_not_a_bool_is_refused(manifest_inputs):
         Manifest.decode(patched, SCHEMA_MINOR)
 
 
-def test_identity_sees_refit_improvements_below_the_rounded_loss_ulp(identity, monkeypatch):
+def test_identity_sees_refit_improvements_below_the_rounded_loss_ulp(identity, monkeypatch, replay_baseline_solves):
     import tessera.scale_channel as sc
 
     current = sc.refit_channel_scale
@@ -818,7 +866,7 @@ def test_the_served_a4_witness_encodes_the_served_wire():
     assert witness.compatibility_baseline == baseline
 
 
-def test_the_identity_sees_a_served_a4_l14_table_change(identity, monkeypatch):
+def test_the_identity_sees_a_served_a4_l14_table_change(identity, monkeypatch, replay_baseline_solves):
     """Issue #1840. Rotate only the E2M1x2 L14 table before the encoder uses it."""
     import tessera.encode as enc
 
