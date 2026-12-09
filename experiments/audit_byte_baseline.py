@@ -310,6 +310,10 @@ class LayoutCase(NamedTuple):
         it with ``slicing.slice_unit``, the way a rank does at load.  A row cut
         is what puts the INITIAL_STATE plane on the wire, and the column cut
         alongside it makes the block scale planes restrict too.
+    ``zero``
+        ``((r0, r1), (c0, c1))``: the weights of this window are zero.  A
+        window that covers one 32-weight scale group is the only source of an
+        all-zero group: ``randn`` makes none.
 
     Columns are chosen to share ``_plan_for``'s memo with an existing row (512
     for the E2M1 rows, 256 for the E4M3 one), so the matrix grows by encodes
@@ -324,6 +328,7 @@ class LayoutCase(NamedTuple):
     # Read, never mutated -- see ValueCase.encode.
     encode: "MappingProxyType" = MappingProxyType({})
     cut: "tuple[tuple[int, int], tuple[int, int]] | None" = None
+    zero: "tuple[tuple[int, int], tuple[int, int]] | None" = None
 
 
 def _layout_cases():
@@ -335,6 +340,12 @@ def _layout_cases():
         # its bytes and the harness reported "0 changed".
         LayoutCase("s6b-e2m1-256-512c", E2M1_GRID, 256, 32, 512,
                    MappingProxyType({"scale_plane": ScalePlaneKind.S6B})),
+        # The same plane with one all-zero 32-weight group.  That group takes
+        # the base of the quietest nonzero group (``encode._pack_scales``,
+        # tessera#2841), and no other row reaches that rule (tessera#2857).
+        LayoutCase("s6b-e2m1-256-512c/zero-group", E2M1_GRID, 256, 32, 512,
+                   MappingProxyType({"scale_plane": ScalePlaneKind.S6B}),
+                   zero=((5, 6), (64, 96))),
         # SCALE_BASE as the OCP MX plane (schema minor 8, tessera#443): one
         # E8M0 per 32 and no other scale plane, over the E4M3 window body.
         # Same caller-facing override as the S6b row, and the same reason:
@@ -391,6 +402,9 @@ def encode_layout_case(case: LayoutCase) -> "dict[str, bytes]":
 
     torch.manual_seed(zlib.crc32(case.label.encode()) & 0xFFFF)
     weight = torch.randn(case.rows, case.cols)
+    if case.zero is not None:
+        (r0, r1), (c0, c1) = case.zero
+        weight[r0:r1, c0:c1] = 0.0
     parent = encode_linear(
         weight, grid=case.grid, q256=case.q256,
         trellis_weighting="scale", **case.encode,
