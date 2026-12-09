@@ -190,7 +190,7 @@ release-gate repair is retained in
 | `tests/test_merged_linear_partitions.py` | 372 | 4 | `out.glob("*.safetensors")`; `out = tmp_path / 'out'`. |
 | `tests/test_moe_greedy_smoke_pair_containers.py` | 214 | 4 | `state.glob("*.json")`; `_env(tmp_path)` supplies `FAKE_DOCKER_STATE`. |
 | `tests/test_mtp_draft_shards.py` | 53 | 4 | `glob.glob(os.path.join(model_name_or_path, "*.safetensors"))`; the fake loader reads the `ckpt(tmp_path)` fixture. |
-| `tests/test_parallel_merge_hash.py` | 75 | 4 | `out.iterdir()`; `_merged` callers supply `tmp_path / 'parallel'` or `tmp_path / 'serial'`. |
+| `tests/test_parallel_source_hash.py` | 177 | 4 | `out.iterdir()`; `_merged` callers supply `tmp_path / 'parallel'` or `tmp_path / 'serial'`. |
 | `tests/test_producer_plan_public.py` | 90 | 4 | `out.glob("*.safetensors")`; `out = tmp_path / label`. |
 | `tests/test_refit_trailing_serve.py` | 133 | 4 | `runs.glob(f"kl_{ARM}.json.attempt.*")`; the `harness` fixture uses `tmp_path / 'runs'`. |
 | `tests/test_refit_trailing_serve.py` | 165 | 4 | `runs.glob(f"kl_{ARM}.json.attempt.*")`; the `harness` fixture uses `tmp_path / 'runs'`. |

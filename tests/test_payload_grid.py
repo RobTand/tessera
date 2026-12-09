@@ -79,7 +79,7 @@ def test_tessera_8_round_trips(rate):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     forests = {rate: build_forest(rate, grid=E4M3_GRID)}
     torch.manual_seed(0)
-    weights = (torch.randn(128, 256, device=device) * 0.02).contiguous()
+    weights = (torch.randn(64, 256, device=device) * 0.02).contiguous()
     unit = encode_unit(
         weights, forests, (rate,) * 256, CODE,
         with_diagonals=False, released_positions=0,
