@@ -126,6 +126,14 @@ def test_an_unquantized_activation_has_no_full_k_scale():
     assert require_full_activation_k("model.layers.0.mlp.experts", BF16_ACTIVATION_CONTRACT, True) is None
 
 
+def test_an_unknown_activation_operator_is_refused_not_admitted():
+    """Only BF16 is exempt by name; a misspelled or unknown operator still raises."""
+    from tessera.serving.scheme import require_full_activation_k
+
+    with pytest.raises(KeyError, match="unknown_operator"):
+        require_full_activation_k("model.layers.0.mlp.experts", "unknown_operator", True)
+
+
 def test_attestation_reads_only_the_platforms_an_export_is_priced_for():
     """A cell on another platform attests nothing for this export.
 
