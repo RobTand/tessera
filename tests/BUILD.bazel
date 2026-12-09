@@ -14627,6 +14627,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
         "//src/tessera:calculator",
+        "//src/tessera:compensate",
         "//src/tessera:container",
         "//src/tessera:decode",
         "//src/tessera:encode",
@@ -14644,6 +14645,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:slicing",
         "//src/tessera:stock",
+        "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
         "//src/tessera:wire",
     ],
@@ -16041,6 +16043,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:lane_planes",
     ],
 )

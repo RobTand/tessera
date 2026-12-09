@@ -19,6 +19,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tessera.errors import GrammarError  # noqa: E402
 from tessera.lane_planes import pack_window_planes  # noqa: E402
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -121,3 +122,13 @@ def test_the_operation_count_does_not_grow_with_the_window_or_the_rate():
     n_narrow = _dispatched_ops(lambda: pack_window_planes(narrow, narrow_rates, 4, narrow_state))
     n_wide = _dispatched_ops(lambda: pack_window_planes(wide, wide_rates, 20, wide_state))
     assert n_narrow == n_wide, (n_narrow, n_wide)
+
+
+@pytest.mark.parametrize("word", [-1, 1 << 4])
+def test_a_start_state_outside_the_window_is_refused(word):
+    """A start state is a ``window_bits``-bit word: a negative one is refused
+    as the TCQ packer refuses it, not only one above the top."""
+    rates = (4, 4, 2, 2)
+    with pytest.raises(GrammarError, match=f"start state of {word} does not fit a 4-bit window"):
+        pack_window_planes(_body(6, rates, seed=1, dtype=torch.int32), rates, 4,
+                           torch.tensor([3, word, 0, 2]))
