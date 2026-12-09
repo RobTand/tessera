@@ -71,6 +71,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import lru_cache
+from math import erf, sqrt
 
 from .errors import GrammarError
 from .grammar import alphabet_size, completion_capacity
@@ -841,22 +843,28 @@ def GAUSSIAN_SOURCE(count: int = 1 << 14, sigma: float = 1.0) -> tuple[float, ..
     """
     engine = _active_engine()
     fast = None if engine is None else engine.gaussian_source(count, sigma)
-    if fast is not None:
-        return fast
-    from math import erf, sqrt
+    return fast if fast is not None else tuple(sigma * x for x in _gaussian_unit_source(count))
+
+
+@lru_cache(maxsize=64)
+def _gaussian_unit_source(count: int) -> tuple[float, ...]:
+    """``GAUSSIAN_SOURCE(count, 1.0)``'s quantiles, once per ``count``: sigma only scales them."""
+    root2 = sqrt(2)
 
     # Inverse CDF by bisection: no scipy, and exactness beats speed at 16k.
     def ppf(p: float) -> float:
         lo, hi = -8.0, 8.0
         for _ in range(64):
             mid = (lo + hi) / 2
-            if 0.5 * (1 + erf(mid / sqrt(2))) < p:
+            if mid == lo or mid == hi:
+                break  # (lo, hi) is a fixed point of the step: the 64 steps end here too
+            if 0.5 * (1 + erf(mid / root2)) < p:
                 lo = mid
             else:
                 hi = mid
         return (lo + hi) / 2
 
-    return tuple(sigma * ppf((index + 0.5) / count) for index in range(count))
+    return tuple(ppf((index + 0.5) / count) for index in range(count))
 
 
 #: The grids a Tessera artifact may be serialised over.  **Closed by
