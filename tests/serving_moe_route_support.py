@@ -21,7 +21,8 @@ def _encode(rows, cols, name, seed):
     generator = torch.Generator().manual_seed(seed)
     w = torch.randn(rows, cols, generator=generator) * 0.02
     exported, unit, forests = export.encode_linear_planes(
-        w.contiguous(), grid=alphabet.E4M3_GRID, q256=Q256, name=name, verify=False)
+        w.contiguous(), grid=alphabet.E4M3_GRID, q256=Q256, name=name, verify=False,
+        **({} if torch.cuda.is_available() else {"scale_refit": 0}))
     blob = fused.pack_fused([(name, rows, exported.blob)])
     return blob, stock.materialize_stock(unit, forests, export.DEFAULT_CODE)
 
