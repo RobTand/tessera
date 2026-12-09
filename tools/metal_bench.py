@@ -251,8 +251,7 @@ def bench_prefill(receipt: dict) -> None:
             x = mx.random.normal((m, cols), key=mx.random.key(m)).astype(mx.float16)
             parity = dense_parity(units[0], bank, arrs[0], x)
             arms = {path: ([lambda a=a, f=f: f(a, x, mx.float16) for a in arrs], unit_bytes(units[0]))
-                    for path, f in (("gemv", mo.metal_dense_gemv), ("p2", mo.metal_dense_fused),
-                                    ("p1", mo.metal_dense_prefill))}
+                    for path, f in (("gemv", mo.metal_dense_gemv), ("p1", mo.metal_dense_prefill))}
             key = f"prefill in_proj_qkv {family} q{q256} M{m}"
             with gpu_block(key) as gate:
                 res = time_arms(arms)

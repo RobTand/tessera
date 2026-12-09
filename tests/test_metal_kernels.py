@@ -120,7 +120,7 @@ def test_the_e4m3_tables_a_kernel_reads_keep_the_nan_codes():
 
 @pytest.mark.parametrize("dtype", ["float16", "float32"])
 def test_e4m3_nan_codes_reach_every_path_as_nan(dtype):
-    """Table codes 0x7F / 0xFF read through gather, the GEMV, P2 (fp8 operand at float16) and P1."""
+    """Table codes 0x7F / 0xFF read through gather, the GEMV and P1 (fp8 operand at float16)."""
     planes, bank = sy.synth_planes("TESSERA_E4M3_K1", 1100, 64, 1408, seed=5, nan_codes=True)
     arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
     want_rows = ref.gather_metal_rows(planes, bank, np.arange(planes.rows))
@@ -129,7 +129,7 @@ def test_e4m3_nan_codes_reach_every_path_as_nan(dtype):
     assert np.array_equal(np.isnan(got), np.isnan(want_rows))
     assert np.array_equal(_bits(got)[~np.isnan(got)], _bits(want_rows)[~np.isnan(want_rows)])
     w = _weights(planes, bank)
-    for m, run in ((1, mo.metal_dense_gemv), (8, mo.metal_dense_fused), (8, mo.metal_dense_prefill)):
+    for m, run in ((1, mo.metal_dense_gemv), (8, mo.metal_dense_prefill)):
         x = np.random.default_rng(m).standard_normal((m, planes.cols)).astype(np.float16)
         y = np.array(run(arrs, mx.array(x).astype(DTYPES[dtype]), mx.float32))
         ok, worst = _within(y, ref.dense_a16_reference(x, planes, bank), _bound(x, w, _nax_n(planes.cols)))
@@ -210,10 +210,10 @@ def test_a_subnormal_scale_is_refused_at_upload():
 
 
 # ---------------------------------------------------------------------------
-# dense: the GEMV, P2 and P1 against the oracle
+# dense: the GEMV and P1 against the oracle
 # ---------------------------------------------------------------------------
 
-PATHS = {"gemv": mo.metal_dense_gemv, "p2": mo.metal_dense_fused, "p1": mo.metal_dense_prefill}
+PATHS = {"gemv": mo.metal_dense_gemv, "p1": mo.metal_dense_prefill}
 
 
 def _dense_case(planes, bank, arrs, m, dtype, path, seed=0):
@@ -228,10 +228,10 @@ def _dense_case(planes, bank, arrs, m, dtype, path, seed=0):
 
 
 @pytest.mark.parametrize("dtype", list(DTYPES))
-@pytest.mark.parametrize("m", sorted({0, 1, 2, 4, 8, 20, 33, 64, 192, 256} | {b - d for b in mo.P1_M_MIN.values() for d in (0, 1)}))
+@pytest.mark.parametrize("m", sorted({0, 1, 2, mo.GEMV_M_MAX, mo.GEMV_M_MAX + 1, 8, 20, 33, 64, 192, 256}))
 def test_dense_matches_the_oracle_on_the_path_it_dispatches(dense, m, dtype):
     planes, bank, arrs = dense
-    want_path = "gemv" if m <= mo.GEMV_M_MAX else "p2" if m < mo.P1_M_MIN[arrs.fam] else "p1"
+    want_path = "gemv" if m <= mo.GEMV_M_MAX else "p1"
     assert mo.dense_path(arrs, m) == want_path
     xm = mx.array(np.random.default_rng(m).standard_normal((m, planes.cols)).astype(np.float32)).astype(DTYPES[dtype])
     y = mo.metal_dense(arrs, xm.reshape(1, m, planes.cols))
@@ -243,7 +243,7 @@ def test_dense_matches_the_oracle_on_the_path_it_dispatches(dense, m, dtype):
     assert np.array_equal(_np(y.reshape(m, planes.rows)), _np(y32.astype(DTYPES[dtype]))), "OT(fp32 result)"
 
 
-@pytest.mark.parametrize("path,m", [("gemv", 33), ("gemv", 3), ("p2", 1), ("p2", 64), ("p2", 200), ("p1", 1), ("p1", 70)])
+@pytest.mark.parametrize("path,m", [("gemv", 33), ("gemv", 3), ("p1", 1), ("p1", 70)])
 def test_every_dense_path_serves_any_m(dense, path, m):
     planes, bank, arrs = dense
     ok, worst, _, _ = _dense_case(planes, bank, arrs, m, "float16", path)
@@ -277,7 +277,7 @@ def test_widened_bf16_rates_decode_on_every_path(run_table):
     arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
     ids = np.r_[0, 1, 511, 512, 513, planes.rows - 1]
     assert np.array_equal(_bits(np.array(mo.metal_gather_rows(arrs, ids))), _bits(ref.gather_metal_rows(planes, bank, ids)))
-    for path, m in (("gemv", 1), ("p2", 8), ("p1", 8)):
+    for path, m in (("gemv", 1), ("p1", 8)):
         ok, worst, _, _ = _dense_case(planes, bank, arrs, m, "bfloat16", path)
         assert ok, (path, worst)
 
@@ -301,7 +301,7 @@ def test_a_cut_last_tile_gives_every_dense_path_the_whole_tiles_bits(family, row
     a, b = (mo.upload_metal_planes(p, tables) for p in (whole, cut))
     ids = np.arange(rows)
     assert np.array_equal(_bits(np.array(mo.metal_gather_rows(a, ids))), _bits(np.array(mo.metal_gather_rows(b, ids))))
-    for path, m in (("gemv", 1), ("gemv", 4), ("p2", 8), ("p1", 40)):
+    for path, m in (("gemv", 1), ("gemv", 4), ("p1", 8), ("p1", 40)):
         x = mx.array(np.random.default_rng(m).standard_normal((m, 64)).astype(np.float16))
         ya, yb = (np.array(PATHS[path](arrs, x, mx.float32)) for arrs in (a, b))
         assert np.array_equal(_bits(ya), _bits(yb)), path
@@ -314,8 +314,12 @@ def test_a_kernel_item_past_the_rows_the_words_hold_is_refused_by_name():
     x = mx.zeros((8, 64), mx.float16)
     with pytest.raises(GrammarError, match="decode rb128_mt1_s1_g1: items of 128 code rows"):
         mo.metal_dense_gemv(arrs, x[:1], mx.float32, mk.DecodeCfg(128, 1, 1, 1))
+    stack, sbank = sy.synth_routed("TESSERA_E2M1_K2", E, HIDDEN, INTER, fx.rung("TESSERA_E2M1_K2", "mixed"))
+    ra = mo.upload_metal_routed_stack(stack, mo.upload_metal_table_bank(sbank))
+    assert (ra.gate.code_rows, ra.gate.rows_p) == (INTER // 2, 64)
     with pytest.raises(GrammarError, match="NAX tn 256: items of 128 code rows"):
-        mo.metal_dense_fused(arrs, x, mx.float32, tn=256)
+        mo.metal_routed_swiglu(ra, mx.zeros((2, HIDDEN), mx.float16), mx.zeros((2, K_SLOTS), mx.int32),
+                               plan=mo.RoutedPlan("nax", tm=16, tn=256))
 
 
 @pytest.mark.parametrize("mutate", ["word", "table"])
@@ -341,8 +345,8 @@ def test_a_mutated_plane_fails_parity(mutate):
 def test_an_over_budget_threadgroup_schedule_is_refused_by_name():
     with pytest.raises(ValueError, match=r"tk_linear_dense_bf16_rb32_mt16_s8_g4.*threadgroup memory exceed the 32768 B"):
         mk.decode_kernel("linear", "dense", (mk.FAM_BF16,), mk.DecodeCfg(32, 16, 8, 4), 14, 512, 1, 4, False)
-    with pytest.raises(ValueError, match=r"tk_nax_linear_dense_bf16_float_tm128_tn256.*exceed the 32768 B"):
-        mk.nax_kernel("linear", "dense", (mk.FAM_BF16,), "float", 128, 256, 14, 512, 1, 4, False)
+    with pytest.raises(ValueError, match=r"tk_nax_linear_sorted_bf16_float_tm128_tn256.*exceed the 32768 B"):
+        mk.nax_kernel("linear", "sorted", (mk.FAM_BF16,), "float", 128, 256, 14, 512, 1, 4, False)
     assert mk.threadgroup_bytes("threadgroup float a[16];\n threadgroup uchar b[8];") == 72
     with pytest.raises(ValueError, match="matched"):
         mk.threadgroup_bytes("threadgroup float a[4][4];")
@@ -585,8 +589,7 @@ def _dispatch_roster(family):
     arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
     calls = [lambda d=d, i=i: mo.metal_gather_rows(arrs, i, out_dtype=d)
              for d in (mx.float32, mx.bfloat16) for i in ([0, 1], mx.array(np.array([0, 1], np.uint32)))]
-    p1_m = mo.P1_M_MIN[arrs.fam]
-    dense_ms = sorted({1, 2, mo.GEMV_M_MAX, mo.GEMV_M_MAX + 1, 20, p1_m, max(p1_m, 192)})
+    dense_ms = sorted({1, 2, mo.GEMV_M_MAX, mo.GEMV_M_MAX + 1, 20, 192})
     routed_ts = (1, E // K_SLOTS, 3 * E // (2 * K_SLOTS), 2 * E // K_SLOTS, 3 * E // K_SLOTS,
                  (mo.NAX_TM_SMALL_MAX + 2) * E // K_SLOTS)
     routed = []
@@ -598,7 +601,6 @@ def _dispatch_roster(family):
                        mo.upload_metal_routed_stack(nkt_stack, mo.upload_metal_table_bank(nkt_bank))))
     for dtype in DTYPES.values():
         calls += [lambda m=m, d=dtype: mo.metal_dense(arrs, mx.zeros((m, planes.cols), d)) for m in dense_ms]
-        calls.append(lambda d=dtype: mo.metal_dense_fused(arrs, mx.zeros((64, planes.cols), d), d))
         for ra, nkt in routed:
             calls += [lambda t=t, d=dtype, ra=ra, ids=ids: mo.metal_routed_swiglu(
                 ra, mx.zeros((t, HIDDEN), d), mx.array(np.tile(np.arange(K_SLOTS, dtype=ids), (t, 1))))
@@ -613,7 +615,7 @@ def _dispatch_roster(family):
             warrs = mo.upload_metal_planes(wide, mo.upload_metal_table_bank(wbank))
             calls.append(lambda a=warrs: mo.metal_gather_rows(a, [0, 1]))
             calls += [lambda a=warrs, m=m: mo.metal_dense(a, mx.zeros((m, 64), mx.float16))
-                      for m in (1, mo.GEMV_M_MAX + 1, mo.P1_M_MIN[warrs.fam])]
+                      for m in (1, mo.GEMV_M_MAX + 1)]
     return calls
 
 
