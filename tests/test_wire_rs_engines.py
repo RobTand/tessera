@@ -86,19 +86,18 @@ def test_wide_fields_pack_like_the_reference(enabled, served, rates, span, rows)
     assert served == calls(twr_pack_body_i64=1)
 
 
-def test_a_zero_rate_above_span_one_declines_to_the_reference(enabled, served):
-    """``trellis.body_bits`` prices a zero-rate column's labels at ``span > 1`` and
-    ``pack_body`` writes them, but ``unpack_body`` reads none: the engines leave
-    that disagreement to the reference instead of choosing a side."""
+def test_a_zero_rate_above_span_one_is_refused_before_any_engine(enabled, served):
+    """tessera#2663: ``pack_body`` wrote a zero-rate column's labels and
+    ``unpack_body`` read none; both now refuse it, so no engine is reached."""
+    from tessera.errors import GrammarError
     from tessera.wire import pack_body, unpack_body
 
     rates, span, rows = (2, 0, 3), 2, 6
     body = _random_body(torch.Generator().manual_seed(11), rates, span, rows)
-    with _reference():
-        plane = pack_body(body, rates, span)
-        want = unpack_body(plane, rates, rows, "cpu", span)
-    assert pack_body(body, rates, span) == plane
-    assert torch.equal(unpack_body(plane, rates, rows, "cpu", span), want)
+    with pytest.raises(GrammarError, match="zero-rate column"):
+        pack_body(body, rates, span)
+    with pytest.raises(GrammarError, match="zero-rate column"):
+        unpack_body(bytes(16), rates, rows, "cpu", span)
     assert served == calls()
 
 

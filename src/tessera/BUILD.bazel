@@ -3364,6 +3364,7 @@ ts_py_library(
         ":__init__",
         ":errors",
         ":fp8",
+        ":grammar",
         ":kernel_wire",
         ":native_wire",
         ":trellis",

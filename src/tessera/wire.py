@@ -31,6 +31,7 @@ import torch
 from . import native_wire
 from .errors import GrammarError, ScaleCodecError
 from .fp8 import E8M0_NAN_BYTE
+from .grammar import require_span_rates
 from .trellis import (
     body_bits_total as _body_bits_total,
     require_body_super_symbols,
@@ -319,6 +320,7 @@ def pack_body(
     if len(rates) != cols:
         raise GrammarError(f"{len(rates)} rates for {cols} columns")
     require_body_super_symbols(rows, span)
+    require_span_rates(rates, span)
     if rows * cols > 0 and body_bits.is_cuda and len(set(rates)) == 1:
         r0 = int(rates[0])
         if r0 < 0:
@@ -512,6 +514,7 @@ def unpack_body(
     data: bytes, rates: "tuple[int, ...]", rows: int, device=None, span: int = 1
 ) -> torch.Tensor:
     require_body_super_symbols(rows, span)
+    require_span_rates(rates, span)
     total = _body_bits_total(rates, rows, span)
     # The size and canonical-slack refusals read the PACKED plane, for both
     # paths: the CUDA kernel takes these bytes directly and expands them on
