@@ -69,10 +69,17 @@ def main():
             if name:
                 registers[name[1]] = tuple(int(re.search(rf"(?m)^    \.{field}:\s+(\d+)", record)[1])
                                            for field in ("vgpr_count", "sgpr_spill_count", "vgpr_spill_count", "wavefront_size", "sgpr_count"))
+        # The compiler's own waves per SIMD for each kernel, from the comment block that follows its descriptor.
+        occupancy = {}
+        for block in text.split(".amdhsa_kernel ")[1:]:
+            name, waves = block.split(None, 1)[0], re.search(r"(?m)^; Occupancy: (\d+)$", block)
+            if not waves:
+                raise ValueError(f"{name}: the compiler reported no occupancy")
+            occupancy[name] = int(waves[1])
         failures = []
         producers = {}
         reducers = set()
-        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used,output,kernel", flush=True)
+        print("arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used,waves_per_SIMD,output,kernel", flush=True)
         for match in re.finditer(r"\.amdhsa_kernel (\w+)\n(.*?)\.end_amdhsa_kernel", text, re.S):
             name, metadata = match.groups()
             private = int(re.search(r"\.amdhsa_private_segment_fixed_size (\d+)", metadata)[1])
@@ -151,7 +158,7 @@ def main():
             key = (dense, output, variant)
             if key in producers:
                 failures.append(f"duplicate producer {name}")
-            producers[key] = regs
+            producers[key] = occupancy[name], regs
             if args.baseline and not dense and output == "bf16":
                 before = baseline.pop(name, None)
                 after = isa(text, name, match.start()), next_free
@@ -160,7 +167,7 @@ def main():
                 elif before != after:
                     failures.append(f"{variant}: BF16/dump producer ISA or VGPR allocation changed "
                                     f"(instructions {len(before[0])} -> {len(after[0])}, VGPRs {before[1]} -> {after[1]})")
-            print(args.target, *variant, lds, regs, next_free, private, sgprs, vgprs, scalar_regs,
+            print(args.target, *variant, lds, regs, next_free, private, sgprs, vgprs, scalar_regs, occupancy[name],
                   "dump" if dump else output, "dense_kernel" if dense else "kernel", sep=",", flush=True)
         if reducers != {(mode, p, v) for mode, p in (("bf16", 1), ("bf16", 2), ("quant", 2), ("token_sum", 1))
                         for v in (1, 4)}:
@@ -172,10 +179,13 @@ def main():
                     for l in range(10, 15) for nt in range(1, p + 1) for mt in ((1,) if dump else (1, 2, 4))}
         if producers.keys() != expected:
             failures.append(f"missing or unexpected producers: {sorted(producers.keys() ^ expected)}")
-        for (dense, output, variant), regs in producers.items():
+        # A dense kernel must keep as many waves resident as its persistent counterpart. Raw VGPR counts
+        # are stricter than that: 190 and 191 VGPRs allocate the same registers (#2600).
+        for (dense, output, variant), (waves, regs) in producers.items():
             persistent = producers.get((False, output, variant))
-            if dense and persistent is not None and regs > persistent:
-                failures.append(f"{output} {variant}: dense VGPRs {regs} exceed persistent VGPRs {persistent}")
+            if dense and persistent is not None and waves < persistent[0]:
+                failures.append(f"{output} {variant}: dense occupancy {waves} ({regs} VGPRs) is below "
+                                f"persistent occupancy {persistent[0]} ({persistent[1]} VGPRs)")
         if baseline:
             failures.append(f"missing baseline kernels {sorted(baseline)}")
         failures += sum_routes_failures(text, args.target)

@@ -70,6 +70,22 @@ def _kg():
     return kernel_window_gemv
 
 
+def _refused_over_budget(kg, table_dtype, call):
+    """Whether ``call`` refused, by its budget, a table this device cannot hold at any M tile.
+
+    A 64 KiB part with no opt-in ladder (RobTand/tessera#468, #2544) cannot hold
+    an fp32 table: its 65,536 B are the whole budget before one x column, and no
+    smaller tile exists to route to.  So the unit refuses by name instead of
+    aborting inside the driver.  On CUDA no budget binds and ``call`` is not made.
+    """
+    budget = kg.device_shared_mem_per_block()
+    if budget is None or kg.plan_smem_bytes(1, table_dtype=table_dtype, window_bits=L) <= budget:
+        return False
+    with pytest.raises(GrammarError, match=str(budget)):
+        call()
+    return True
+
+
 def _units(limit=None):
     """``(module, role, ParsedUnit)`` for the reach checkpoint's units."""
     from safetensors import safe_open
@@ -407,16 +423,7 @@ def test_gemv_plans_agree(rpl, warps, cpi, balanced, table_dtype):
     tile, scale = kg.decode_fp8(unit)
     w = tile.view(torch.float8_e4m3fn).float()
     x = torch.randn(2, cols, device="cuda").bfloat16()
-    budget = kg.device_shared_mem_per_block()
-    if budget is not None and kg.plan_smem_bytes(
-            1, table_dtype=table_dtype, window_bits=unit.window_bits) > budget:
-        # A 64 KiB part (RobTand/tessera#468).  The table dtype is a fixed cost
-        # this test chose by hand, and an fp32 table is over the budget at every
-        # M tile, so there is no smaller tile to route to: the launch refuses by
-        # name instead of aborting inside the driver.  On CUDA no budget binds
-        # and the GEMV below is the arm that runs.
-        with pytest.raises(GrammarError, match=str(budget)):
-            kg.window_gemv(unit, x)
+    if _refused_over_budget(kg, table_dtype, lambda: kg.window_gemv(unit, x)):
         return
     y = kg.window_gemv(unit, x)
     ref = (w * scale[:, None]).double() @ x.double().t()
@@ -458,6 +465,8 @@ def test_prepare_value_unit_aligns_a_contiguous_table_view():
     for dtype in (torch.bfloat16, torch.float32):
         values = torch.arange((1 << L) + 1, device=body.device).to(dtype)[1:]
         assert values.is_contiguous() and values.data_ptr() % 16 == values.element_size()
+        if _refused_over_budget(kg, dtype, lambda: kg.prepare_value_unit(body, (2, 2), L, values, table_dtype=dtype)):
+            continue
         unit = kg.prepare_value_unit(body, (2, 2), L, values, table_dtype=dtype)
         assert unit.table.data_ptr() % 16 == 0, "prepared table must be 16-byte aligned"
         torch.testing.assert_close(unit.table, values, rtol=0, atol=0)
@@ -478,6 +487,8 @@ def test_native_gemv_refuses_invalid_storage(field, dtype, alignment):
     kg = _kg()
     body = torch.zeros(1, 2, dtype=torch.uint8, device="cuda")
     values = torch.ones(1 << L, dtype=dtype, device=body.device)
+    if _refused_over_budget(kg, dtype, lambda: kg.prepare_value_unit(body, (4, 4), L, values, table_dtype=dtype)):
+        return
     unit = kg.prepare_value_unit(body, (4, 4), L, values, table_dtype=dtype)
     x = torch.ones_like(body, dtype=torch.bfloat16)
     out = torch.zeros(1, 1, device=body.device)
