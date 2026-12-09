@@ -33,9 +33,9 @@ weight   = grid_value(code[t]) × row_scale × global_scale
 
 ## Formats & Activations
 
-All three wire families share one schema, encoder framework, byte accountant, and serving plugin (current packaged contract: **[`runtime_contract.json`](src/tessera/serving/runtime_contract.json) v86**):
+All three wire families share one schema, encoder framework, byte accountant, and serving plugin (current packaged contract: **[`runtime_contract.json`](src/tessera/serving/runtime_contract.json) v87**):
 
-| Wire Family | Stored Construction | Compute Format | Reader Rate Range (`q256`) | Contract v86 Attested Rungs (`q256`) |
+| Wire Family | Stored Construction | Compute Format | Reader Rate Range (`q256`) | Contract v87 Attested Rungs (`q256`) |
 |---|---|---|---|---|
 | **`TESSERA_E2M1_K2`** | E2M1 pair trellis + LUT16/S6b block scales | NVFP4 (**W4A4**) | `128..1024` (0.5–4.0 bpw body) | `128..1024` (15 rungs, step 64) |
 | **`TESSERA_E4M3_K1`** | 14-bit window trellis, E4M3 table, row scales | FP8 (**W8A8**) | `256..2048` (1.0–8.0 bpw body) | `256..2048` (21 rungs, dense & routed) |
@@ -43,7 +43,7 @@ All three wire families share one schema, encoder framework, byte accountant, an
 
 ### Two-Term (`T=2`) Activation Contracts
 
-Contract v86 publishes four quantized activation operators across two checkpoint `quant_method` identifiers (`tessera` for `T=1` checkpoints and `tessera_activation_v1` when any module uses `T=2`; all members of a fused module share one activation contract):
+Contract v87 publishes four quantized activation operators across two checkpoint `quant_method` identifiers (`tessera` for `T=1` checkpoints and `tessera_activation_v1` when any module uses `T=2`; all members of a fused module share one activation contract):
 
 - **NVFP4 (`TESSERA_E2M1_K2`):** `e2m1_group16_ue4m3_static` (`T=1`) and `e2m1_group16_ue4m3_dynamic_t2` (`T=2`)
 - **FP8 (`TESSERA_E4M3_K1`):** `fp8_per_token_dynamic` (`T=1`) and `e4m3_per_row_unfloored_t2` (`T=2`)
@@ -55,11 +55,11 @@ Contract v86 publishes four quantized activation operators across two checkpoint
 
 Tessera separates **contract-attested serving platforms** (verified with pinned serving images and route censuses in `runtime_contract.json`) from **kernel-measured or experimental backends**:
 
-| Architecture / Platform | Backend & Kernels | Families & Scope | Qualification Status (Contract v86) |
+| Architecture / Platform | Backend & Kernels | Families & Scope | Qualification Status (Contract v87) |
 |---|---|---|---|
-| **NVIDIA Blackwell (`sm_121` GB10)** | Native CUDA: fused window GEMV, routed MoE fused (`e2m1`/`e4m3`/`bf16`), register-direct FP8 `T=2` *(opt-in research MLA override default-off)* | NVFP4 (T1/T2), FP8 (T1/T2), BF16; dense + routed MoE; eager attested, CUDA-graph screened; TP1 (`TP2` attested for `TESSERA_E4M3_K1`) | **Attested in contract v86** (`38` `sm_121` cells across dense & routed MoE; `sm_120` has `0` cells / unattested) |
-| **AMD RDNA4 (`gfx1201`, RX 9070 XT)** | Native ROCm/HIP register-direct (`rdna_regdirect_{a4,e4m3,bf16}`, `rdna_quant`, `rdna_window`) | NVFP4 (T1), FP8 (T1/T2), BF16; dense + routed MoE; eager & HIP-graph screened | **Attested in contract v86** (`16` cells, v82/v83; LFM2.5 full-vocab KL promoted) |
-| **AMD RDNA3.5 (`gfx1151`, Strix Halo)** | ROCm/HIP register-direct + WMMA (`bf16` + `e4m3_t2` activation receipts) | BF16 (`gfx1151.wmma.ones_complement.v1`) | Platform declared in contract v86; served cell census pending |
+| **NVIDIA Blackwell (`sm_121` GB10)** | Native CUDA: fused window GEMV, routed MoE fused (`e2m1`/`e4m3`/`bf16`), register-direct FP8 `T=2` *(opt-in research MLA override default-off)* | NVFP4 (T1/T2), FP8 (T1/T2), BF16; dense + routed MoE; eager attested, CUDA-graph screened; TP1 (`TP2` attested for `TESSERA_E4M3_K1`) | **Attested in contract v87** (`50` `sm_121` cells across dense & routed MoE; `sm_120` has `0` cells / unattested) |
+| **AMD RDNA4 (`gfx1201`, RX 9070 XT)** | Native ROCm/HIP register-direct (`rdna_regdirect_{a4,e4m3,bf16}`, `rdna_quant`, `rdna_window`) | NVFP4 (T1), FP8 (T1/T2), BF16; dense + routed MoE; eager & HIP-graph screened | **Attested in contract v87** (`16` cells, v82/v83; LFM2.5 full-vocab KL promoted) |
+| **AMD RDNA3.5 (`gfx1151`, Strix Halo)** | ROCm/HIP register-direct + WMMA (`bf16` + `e4m3_t2` activation receipts) | BF16 (`gfx1151.wmma.ones_complement.v1`) | Platform declared in contract v87; served cell census pending |
 | **NVIDIA Ampere (`sm_86`, RTX 3080)** | CUDA FP16 MMA register-direct (`sm86_regdirect.cu`, R2–R5, zero-fallback `T=2`) | FP8/E4M3 → FP16 MMA dense & routed | Kernel-measured on RTX 3080 (Wave 1–4); not yet contract-attested serving cells |
 | **Apple Silicon (`M5 Pro`, Metal 4.1 / MLX)** | MSL 4.1 via `mx.fast.metal_kernel` (`metal_kernels.py`, `metal_ops.py`: GEMV + NAX dense/routed) | NVFP4, FP8, BF16 window wire (zero re-quantization) | **Unattested / experimental** (`#2567`); synthetic kernel & crossover measurements only |
 
@@ -72,7 +72,7 @@ Every serving cell in `runtime_contract.json` records its exact runtime image di
 Tessera registers two out-of-tree vLLM plugins (`vllm.general_plugins`: `tessera` supporting `quant_method: "tessera"` and `"tessera_activation_v1"`; `vllm.endpoint_plugins`: `tessera_endpoint_witness`) requiring zero vLLM core patches.
 
 - **Explicit residency mode:** Operators declare `TESSERA_SERVE_MODE` (`resident` or `streamed`, no implicit default).
-- **Model coverage (construction-censused in contract v86):** `Qwen4MoeForConditionalGeneration` (plus `Qwen4ExpMTP` draft census), `Lfm2MoeForCausalLM` (including quantized tied vocabularies), `Glm5NextForConditionalGeneration` (hybrid attention + MoE), and `Qwen3ForCausalLM` — covering dense Linears, routed MoE stacks, quantized untied `ParallelLMHead` / `embed_tokens`, and TP sharding (EP is explicitly refused).
+- **Model coverage (construction-censused in contract v87):** `Qwen4MoeForConditionalGeneration` (plus `Qwen4ExpMTP` draft census), `Lfm2MoeForCausalLM` (including quantized tied vocabularies), `Glm5NextForConditionalGeneration` (hybrid attention + MoE), and `Qwen3ForCausalLM` — covering dense Linears, routed MoE stacks, quantized untied `ParallelLMHead` / `embed_tokens`, and TP sharding (EP is explicitly refused).
 - **Offline residency planner:** Pure-stdlib peak-VRAM planner that checks per-rank capacity before load using the shared `serving_parts` byte accountant:
 
 ```bash
@@ -119,7 +119,7 @@ Per-layer rate allocation across families is gated: multi-rung plans must clear 
 
 ## Getting Started
 
-The package name is **`tessera-quant`**; the Python import is **`tessera`**. Current contract v86, `T=2` activations, and multi-architecture backends live on `master` (PyPI `tessera-quant==0.1.0` is the earlier September 2026 release):
+The package name is **`tessera-quant`**; the Python import is **`tessera`**. Current contract v87, `T=2` activations, and multi-architecture backends live on `master` (PyPI `tessera-quant==0.1.0` is the earlier September 2026 release):
 
 ```bash
 git clone https://github.com/RobTand/tessera.git

@@ -3393,6 +3393,7 @@ ts_py_library(
         "test_provenance.py",
         "test_qwen4_v81_replay.py",
         "test_qwen4_v83_replay.py",
+        "test_qwen4_v87_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna4_qwen4_roofline.py",
@@ -11592,6 +11593,7 @@ ts_py_library(
         "test_provenance.py",
         "test_qwen4_v81_replay.py",
         "test_qwen4_v83_replay.py",
+        "test_qwen4_v87_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdna4_qwen4_roofline.py",
@@ -18153,6 +18155,62 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_qwen4_v87_replay",
+    path = "tests/test_qwen4_v87_replay.py",
+    library = ":test_qwen4_v87_replay_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_qwen4_v87_replay.bytes",
+    path = "tests/test_qwen4_v87_replay.py",
+    library = ":test_qwen4_v87_replay_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_qwen4_v87_replay_lib",
+    srcs = [
+        "test_qwen4_v87_replay.py",
+    ],
+    data = [
+        "//:docs/measurements/census/qwen4-35b-a3b-v83/scope.json",
+        "//:docs/measurements/construction/glm53-4layer-attention-wire-load.log",
+        "//:docs/measurements/construction/glm53-flash-4layer.json",
+        "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
+        "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
+        "//:docs/measurements/construction/qwen3-0.6b.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-8bcb.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
+        "//:docs/measurements/construction/vllm-module-name-attestation-2026-09-04.md",
+        "//:files/docs/measurements/census/qwen4-35b-a3b-v87",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/census",
+        "//src/tessera:serving/contract",
+        "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
     name = "test_r768_tp2_census",
     path = "tests/test_r768_tp2_census.py",
     library = ":test_r768_tp2_census_lib",
@@ -24500,7 +24558,9 @@ ts_py_library(
         "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
         "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
         "//:docs/measurements/construction/qwen3-0.6b.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-8bcb.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
         "//:docs/measurements/construction/vllm-module-name-attestation-2026-09-04.md",
     ],

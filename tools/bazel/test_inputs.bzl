@@ -71,6 +71,14 @@ TEST_INPUTS = {
         ],
         reason = "The test reads the v83 multi-rung census arms and ParallelLMHead receipts named by the v83 scope manifest.",
     ),
+    "//tests:test_qwen4_v87_replay": struct(
+        data = [
+            "//:files/docs/measurements/census/qwen4-35b-a3b-v87",
+            "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
+            "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
+        ],
+        reason = "The scope names the ladder, ParallelLMHead, and construction receipt files at run time.",
+    ),
     "//tests:test_route_census_module_space": struct(
         data = [
             "%s/row-%d/%s" % (_QWEN4_V81_ROOT, row, file)

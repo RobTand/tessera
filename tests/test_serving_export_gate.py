@@ -341,8 +341,8 @@ def test_routed_paired_window_reader_support_is_not_a_serving_attestation(q256):
     t2_cells = [c for c in cells if c["activation_contract"] == "e2m1_group16_ue4m3_dynamic_t2"]
     assert static_cells and t2_cells and len(static_cells) + len(t2_cells) == len(cells)
     assert all(c["rungs_q256"] == [896] and c["runtime"]["execution_modes"] == ["eager"] for c in static_cells)
-    assert all(c["rungs_q256"] == list(range(128, 1025, 64)) and c["runtime"]["execution_modes"] == ["eager"]
-               for c in t2_cells)
+    assert all(c["runtime"]["execution_modes"] == ["eager"] for c in t2_cells)
+    assert {tuple(c["rungs_q256"]) for c in t2_cells} == {tuple(range(start, 1025, 64)) for start in (128, 256)}
     stamped = []
     recipe = EXPORT.check_recipe(GRIDS["E2M1x2"], q256, where="stack.probe",
                                  structure=STRUCTURE_ROUTED_MOE, overrides=stamped)

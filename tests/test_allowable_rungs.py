@@ -93,14 +93,12 @@ def test_e2m1_window_rule_and_cell_coverage(contract):
     assert rung_rates(row, 896) == (7,)
     cells = [c for c in contract["lane_eligibility"]["cells"] if c["family"] == E2M1]
     assert cells
-    t2_v83 = [c for c in cells if c.get("activation_contract") == "e2m1_group16_ue4m3_dynamic_t2"]
-    assert len(t2_v83) == 4
-    for cell in t2_v83:
-        assert cell["evidence"]["grade"] == "route_only"
-        assert cell["run_tables"] == rule["run_tables"]
-        assert [q for q in rungs if cell_covers_rung(cell, q, row)] == list(rungs)
     for cell in cells:
-        if cell in t2_v83:
+        if cell["activation_contract"] == "e2m1_group16_ue4m3_dynamic_t2":
+            floor = cell["rungs_q256"][0]
+            assert cell["evidence"]["grade"] == "route_only"
+            assert cell["run_tables"] == [list(t) for t in sorted({rung_rates(row, q) for q in range(floor, 1025)})]
+            assert [q for q in rungs if cell_covers_rung(cell, q, row)] == list(range(floor, 1025))
             continue
         expected_grade = "kl_full_vocab" if (cell["platform"] == "gfx1201" and cell["regime"] == "batch") else "route_only"
         assert cell["evidence"]["grade"] == expected_grade
