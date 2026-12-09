@@ -751,9 +751,14 @@ has exactly one byte string. Signed values are zig-zag mapped. Rationals are
 encoded or hashed.** Digests are SHA-256 with a domain-separation prefix, so a
 terminal record can never collide with an encoder profile or a payload.
 
-**D2 — refinement nibble layout.** Half 0 occupies bits 0–3 of the refinement
-byte, half 1 bits 4–7. Within a nibble the exponent-delta bit `d` is bit 3 and
-the mantissa `m` is bits 2–0.
+**D2 — refinement nibble layout.** Within a nibble the exponent-delta bit `d`
+is bit 3 and the mantissa `m` is bits 2–0. `SCALE_REFINE` is a plane of 4-bit
+elements, one for each half, so D4 sets its byte order: half 0 occupies bits
+4–7 of a plane byte and half 1 bits 0–3 (`wire.pack_uniform`). The refinement
+byte of `scale_codec` is not that plane byte. It is the low byte of the
+abstract `(base, refinement)` word that the legality census enumerates, with
+half 0 in bits 0–3 and half 1 in bits 4–7. A group's class reads both halves
+alike, so the two orders give each group the same class.
 
 **D3 — §6b canonicalisation.** §6b notes that `(E, d=0)` and `(E−1, d=1)` are
 duplicate encodings "until a canonicalization rule picks one". **The canonical

@@ -176,6 +176,8 @@ def test_an_all_zero_group_takes_the_quietest_nonzero_groups_base():
     # A unit with no nonzero group has no neighbour to borrow from.
     zero_base, _, _ = _pack_scales(torch.zeros(2, 64), 32, 16)
     assert set(zero_base.tolist()) == {int(torch.log2(torch.tensor(1e-30 / 6.0)).floor()) + 127}
+    # A unit with no rows has no group at all.
+    assert [plane.numel() for plane in _pack_scales(torch.zeros(0, 64), 32, 16)] == [0, 0, 0]
 
 
 @pytest.mark.parametrize("refit", [0, 4])

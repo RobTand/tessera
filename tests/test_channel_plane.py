@@ -44,8 +44,8 @@ from tessera.grammar import bresenham_rate_schedule, root_from_q256
 from tessera.manifest import BodyKind, Manifest, ScalePlane, ScalePlaneKind
 from tessera.planes import PlaneKind, PlaneLayout
 from tessera.scale_channel import (
-    _ChannelInit, _run_channel_inits, default_channel_sigma, initial_channel_scale,
-    refit_channel_scale)
+    _ChannelInit, _initial_targets, _run_channel_inits, channel_global,
+    default_channel_sigma, initial_channel_scale, refit_channel_scale)
 from tessera.trellis import ConvCode
 from tessera.unit_artifact import build_unit_artifact, encoder_profile_id, read_unit_artifact
 
@@ -466,9 +466,40 @@ def test_an_unraised_row_above_fp16s_range_is_refused_where_the_global_is_decide
         assert str(batch.value) == str(single.value)
 
 
+def test_a_finite_row_whose_fp32_squares_overflow_is_refused_and_not_floored():
+    """tessera#2856: the squares of a row with rms above 1.8e19 overflow fp32.
+    The ``+inf`` scale was no valid row, so the range refusal did not see it
+    and it landed on ``2^-14``.  A power of two scales the squares exactly, so
+    each row whose squares fit keeps its bits, in each memory layout."""
+    torch.manual_seed(0)
+    binades = torch.tensor([1.0, 3.0, 2.0 ** 10, 1e6, 2.0 ** 40, 1e17])
+    for work in (torch.randn(6, 64) * binades[:, None], (torch.randn(64, 6) * binades).T):
+        assert torch.equal(_initial_targets(work, 1.0, None)[0], work.pow(2).mean(dim=1).sqrt())
+    quiet = torch.randn(8, 64)
+    quiet[5] = 0.0
+    loud = quiet.clone()
+    loud[3] *= 2e20
+    assert bool(loud.isfinite().all()) and not bool(loud[3].pow(2).mean().isfinite())
+    for reach in (None, 4.0):
+        assert initial_channel_scale(quiet, 1.0, reach)[0][5].item() == 2.0 ** -14
+        with pytest.raises(GrammarError, match="1 of 8 row scales are above fp16's range") as single:
+            initial_channel_scale(loud, 1.0, reach)
+        with pytest.raises(GrammarError, match="row scales are above fp16's range") as batch:
+            _run_channel_inits([_ChannelInit(quiet, 1.0, reach), _ChannelInit(loud, 1.0, reach)])
+        assert str(batch.value) == str(single.value)
+
+
+def test_the_fp16_range_refusal_counts_bf16_row_scales_in_fp64():
+    """bf16 rounds ``65504`` up to ``65536``, so a bf16 row scale of exactly
+    that word was above the range and was not counted."""
+    with pytest.raises(GrammarError, match="1 of 3 row scales are above fp16's range"):
+        channel_global(torch.tensor([1.0, 1.0, 65536.0], dtype=torch.bfloat16))
+
+
 @pytest.mark.parametrize("body,window,rate", [(WINDOW, 6, 2), (BodyKind.TCQ, 0, 3)])
 @pytest.mark.parametrize("count", [1, 2])
-def test_an_encode_refuses_an_unraised_row_above_fp16s_range(body, window, rate, count):
+@pytest.mark.parametrize("loud", [0.02 * 2.0 ** 20, 2e20], ids=["fp16-range", "fp32-squares"])
+def test_an_encode_refuses_an_unraised_row_above_fp16s_range(body, window, rate, count, loud):
     rates = (rate,) * 64
     forest = E2M1_GRID if body is WINDOW else _forests(E2M1_GRID, rates)
     weights = [_weights(rows=16, cols=64, seed=seed) for seed in range(count)]
@@ -478,7 +509,7 @@ def test_an_encode_refuses_an_unraised_row_above_fp16s_range(body, window, rate,
                             scale_plane=CHANNEL, scale_refit=1, completion=0)
 
     assert len(run()) == count
-    weights[-1][3] = 0.02 * 2.0 ** 20 * torch.where(torch.arange(64) % 2 == 0, 1.0, -1.0)
+    weights[-1][3] = loud * torch.where(torch.arange(64) % 2 == 0, 1.0, -1.0)
     with pytest.raises(GrammarError, match="1 of 16 row scales are above fp16's range"):
         run()
 

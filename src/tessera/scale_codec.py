@@ -131,10 +131,13 @@ class HalfWord:
 
 
 def unpack_refinement_byte(refinement: int) -> tuple[HalfWord, HalfWord]:
-    """Split a refinement byte into (low half, high half).
+    """Split the refinement byte of a census word into (half 0, half 1).
 
-    Schema 1a decision D2: half 0 occupies bits 0..3, half 1 bits 4..7; within
-    a nibble the delta bit is the most significant.
+    Schema 1a decision D2: in the abstract ``(base, refinement)`` word, half 0
+    occupies bits 0..3 and half 1 bits 4..7; within a nibble the delta bit is
+    the most significant.  This is not a SCALE_REFINE plane byte: the plane
+    packs MSB-first (decision D4, ``wire.pack_uniform``), so there half 0 is
+    bits 4..7 and half 1 bits 0..3.
     """
     if not 0 <= refinement <= 255:
         raise ScaleCodecError(f"not a byte: {refinement}")
@@ -146,7 +149,7 @@ def unpack_refinement_byte(refinement: int) -> tuple[HalfWord, HalfWord]:
 
 
 def pack_refinement_byte(half0: HalfWord, half1: HalfWord) -> int:
-    """Inverse of :func:`unpack_refinement_byte`."""
+    """Inverse of :func:`unpack_refinement_byte`: a census byte, not a plane byte."""
     return (half1.nibble << 4) | half0.nibble
 
 
