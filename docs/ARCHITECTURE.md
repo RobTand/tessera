@@ -8151,7 +8151,10 @@ sequence while keeping live validation in `bresenham_rate_schedule`.
 `set(rates)` when `rates` is an exact-`int` `tuple`/`list` and `span` is an
 exact `int`), checks CUDA sign bounds over `set(rates)` on that exact-`int`
 path, and keeps fallback sign checks lazy behind the CUDA dispatch conditions
-(`target.type == "cuda"`, `widest <= 8`, `span == 1`). Wire bytes,
+(`target.type == "cuda"`, `widest <= 8`, `span == 1`). `wire.pack_body` and
+`wire.unpack_body` both call `grammar.require_span_rates`, which refuses a
+zero-rate column at `span > 1` (its label bits would be written but not read,
+shifting every later column; tessera#2663). Wire bytes,
 `encoder_fixture_id()`, `runtime_contract.json`, and the `src/tessera/` import
 graph (`U 13.2% → 13.2%`, `SCC max 1 → 1`) are unchanged. On GB10 (`sm_121a`,
 code commit `f489ff678`, `sparky`, Flux `ƒ6Y5etMes4b`, `waitstatus=0`,
