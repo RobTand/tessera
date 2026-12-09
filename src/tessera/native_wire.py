@@ -373,8 +373,8 @@ def unpack_body(packed: np.ndarray, rate_row: np.ndarray, first: np.ndarray, spa
 
     The caller has refused the plane's size and slack, and passes each column's
     rate and starting bit (``wire._column_cursors``); every field is at most 8 bits.
-    A zero rate at ``span > 1`` declines: ``trellis.body_bits`` prices that column's
-    labels and ``_column_cursors`` does not, so no engine may pick one of the two (#2679).
+    A zero rate at ``span > 1`` declines, though ``wire.unpack_body`` refuses it first
+    (``grammar.require_span_rates``, #2663).
     """
     import numpy as np
 
