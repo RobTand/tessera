@@ -15,6 +15,7 @@ The launch reads the cut tile on GB10 only:
 """
 from __future__ import annotations
 
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,9 @@ import torch
 
 from tessera import routed_fused_e2m1 as fe
 from tessera.compact_prep import prepare_window_lut_compact
+from tessera.errors import GrammarError
+from tessera import lane_planes
+from tessera.lane_planes import lut_scale_bytes
 from tessera.serving import rdna_target
 from tessera.serving_parts import dense_resident_bytes_resident_mode
 from tessera.unit_artifact import parse_compact_wire
@@ -118,3 +122,46 @@ def test_the_dense_price_is_the_words_the_intake_writes(rows):
     unit = _unit(rows, fe.e2m1_tail(rdna=False), q256=512)
     assert set(unit.rep.rates) == {4}
     assert 4 * (_price(rows, cols, 5) - _price(rows, cols, 4)) == unit.rep.words.numel() * 4
+
+
+def _bomb(*args, **kwargs):
+    raise AssertionError("the E2M1 library was built before the LUT refusal")
+
+
+@pytest.mark.parametrize("byte, refused", [(0, False), (126, False), (127, True), (128, True), (255, True)])
+def test_the_dense_launch_reads_lut_bytes_0_to_126_only(monkeypatch, byte, refused):
+    """The CUDA gather reads a LUT byte as signed E4M3 and the MMA reads it
+    as UE4M3: the two agree on the finite nonnegative bytes 0..126 only
+    (tessera#2842).  A byte past them is refused at load, by name."""
+    lut = torch.arange(16, dtype=torch.uint8)
+    lut[3] = byte
+    unit = dataclasses.replace(_unit(512, ITEM), scale_lut=lut)
+    why = fe.dense_role_reason(unit)
+    if not refused:
+        assert why is None
+        return
+    assert why is not None and "0..126" in why
+    monkeypatch.setattr(fe, "_ext", _bomb)
+    with pytest.raises(GrammarError, match="0..126"):
+        fe.prepare_dense_role(unit, 1.0)
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn])
+@pytest.mark.parametrize("byte, refused", [(0, False), (126, False), (127, True), (128, True), (255, True)])
+def test_lut_scale_bytes_reads_bytes_0_to_126_only(dtype, byte, refused):
+    """Every ``compact_prep`` intake reads its LUT through this one function;
+    the bound is on the stored byte, whatever dtype views it."""
+    lut = torch.tensor([0x38, byte], dtype=torch.uint8).view(dtype)
+    if not refused:
+        assert lut_scale_bytes(lut, "cpu").tolist() == [0x38, byte] + [0] * 14
+        return
+    with pytest.raises(GrammarError, match="0..126"):
+        lut_scale_bytes(lut, "cpu")
+
+
+def test_the_two_statements_of_the_lut_bound_agree():
+    """``routed_fused_e2m1`` restates ``lane_planes``' LUT byte check (an
+    import between them widens graph impact): the two agree on every byte."""
+    for byte in range(256):
+        lut = torch.tensor([byte], dtype=torch.uint8)
+        assert fe.lut_bytes_reason(lut) == lane_planes.lut_bytes_reason(lut), byte
