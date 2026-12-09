@@ -187,6 +187,9 @@ def channel_global(scale: torch.Tensor) -> float:
     on ``randn`` rows: E4M3 (sigma ~2**7) writes at median row rms ``2**-40``
     and is refused at ``2**-60``; BF16 (sigma 1) writes at ``2**-63`` and is
     refused at ``2**-64`` -- a dead tensor either way.
+
+    A finite row scale above ``65504`` times this binade has no fp16 word over
+    it, and is refused here, where the global is decided (tessera#2841).
     """
     return _channel_globals(scale.reshape(1, -1))[0]
 
@@ -200,9 +203,18 @@ def _channel_globals(scales):
         scales = scales.double()
     positive = scales.isfinite() & (scales > 0)
     ordered = scales.masked_fill(~positive, float("inf")).sort(dim=1).values
-    rank = (positive.sum(dim=1, keepdim=True) - 1).clamp_min(0) // 2
-    medians = ordered.gather(1, rank).flatten().tolist()
-    return [2.0 ** math.floor(math.log2(m)) if math.isfinite(m) else 1.0 for m in medians]
+    last = (positive.sum(dim=1, keepdim=True) - 1).clamp_min(0)
+    # The median and the loudest row leave the device in one host read.
+    picked = ordered.gather(1, torch.cat([last // 2, last], dim=1)).tolist()
+    globals_ = [2.0 ** math.floor(math.log2(m)) if math.isfinite(m) else 1.0 for m, _ in picked]
+    for unit, ((_, top), g) in enumerate(zip(picked, globals_)):
+        if _FP16_MAX * g < top < math.inf:
+            loud = int((positive[unit] & (scales[unit] > _FP16_MAX * g)).sum())
+            raise GrammarError(
+                f"{loud} of {scales.shape[1]} row scales are above fp16's range over a "
+                f"global of {g}; the largest is {top} and the largest word is {_FP16_MAX * g}"
+            )
+    return globals_
 
 
 class _ChannelInit(NamedTuple):
@@ -234,6 +246,13 @@ def land_channel_scale(
     **normal** fp16 word -- not the smallest positive one, since fp16's
     subnormals run down to ``2^-24``.  Staying above them is what keeps every
     stored row word carrying its full mantissa.
+
+    The clamp at the top word saturates, and this function does not refuse it:
+    a host read here would cost every refit pass one.  The callers own the
+    refusal.  The initial plane's rows are refused by :func:`channel_global`.
+    A floor is refused by :func:`_bump_below_floor`.  A refit candidate may
+    saturate, because its accept test prices the landed word.  A direct call
+    with another global saturates silently.
     """
     if global_scale <= 0 or not math.isfinite(global_scale):
         raise GrammarError(f"the CHANNEL global scale must be positive and finite, got {global_scale}")

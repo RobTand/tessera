@@ -156,6 +156,47 @@ def test_materialized_nibbles_are_all_legal():
     assert packed.shape == (64, 256) and scales.shape == (64, 32)
 
 
+def test_an_all_zero_group_takes_the_quietest_nonzero_groups_base():
+    """tessera#2841: an all-zero group's amax was clamped to ``1e-30``, about
+    97 binades under its neighbours, and no E4M3 plane holds that span.  It
+    takes the quietest nonzero group's amax; a nonzero group keeps its byte."""
+    torch.manual_seed(0)
+    weights = torch.randn(4, 128) * 0.02
+    before = _pack_scales(weights, 32, 16)
+    weights[1, 32:64] = 0.0             # group 5
+    weights[2, 96:112] = 0.0            # the first half of group 11
+    base, refine, _ = _pack_scales(weights, 32, 16)
+    amax = weights.reshape(-1, 32).abs().amax(dim=1)
+    quietest = int(amax.masked_fill(amax == 0, float("inf")).argmin())
+    assert int(base[5]) == int(base[quietest])
+    assert refine.reshape(-1, 2)[5].tolist() == [0, 0] and int(refine.reshape(-1, 2)[11, 0]) == 0
+    live = (torch.arange(16) != 5) & (torch.arange(16) != 11)
+    assert torch.equal(base[live], before[0][live])
+    nvfp4_scale_bytes(base, refine)
+    # A unit with no nonzero group has no neighbour to borrow from.
+    zero_base, _, _ = _pack_scales(torch.zeros(2, 64), 32, 16)
+    assert set(zero_base.tolist()) == {int(torch.log2(torch.tensor(1e-30 / 6.0)).floor()) + 127}
+
+
+@pytest.mark.parametrize("refit", [0, 4])
+def test_all_zero_groups_encode_materialize_and_decode_to_zero(refit):
+    """Columns 32..63 are zero in every row, so the all-zero code path costs
+    nothing in those columns and the trellis takes it.  A zero group inside
+    live columns shares its columns' paths and is not held to exact zero."""
+    torch.manual_seed(0)
+    weights = torch.randn(16, 128) * 0.02
+    weights[:, 32:64] = 0.0
+    weights[5, 96:128] = 0.0
+    rates = bresenham_rate_schedule(root_from_q256(640), 128)
+    unit = encode_unit(weights, FORESTS, rates, CODE, scale_refit=refit)
+    packed, scales, _ = materialize_nvfp4(unit.codes, unit.scale_base, unit.scale_refine)
+    assert packed.shape == (16, 64) and scales.shape == (16, 8)
+    back = reconstruct_unit(unit, FORESTS, CODE)
+    assert bool(back.isfinite().all()) and not bool(back[:, 32:64].any())
+    _, _, blob = build_unit_artifact(unit, "zero-groups", FORESTS, 640, CODE)
+    assert torch.equal(read_unit_artifact(blob), back)
+
+
 # -------------------------------------------------------------- the full seam
 
 

@@ -1253,7 +1253,14 @@ def _pack_scales(
     require_scale_groups(cols, group)
     groups = weights.reshape(rows, -1, group).reshape(-1, group)
     halves = weights.reshape(rows, -1, half).reshape(-1, half)
-    amax_group = groups.abs().amax(dim=1).clamp_min(1e-30)
+    # An all-zero group takes the quietest nonzero group's amax.  Its own is
+    # ``1e-30``, about 97 binades under its neighbours, and no E4M3 plane holds
+    # that span (``wire.nvfp4_scale_bytes``).  A unit with no nonzero group
+    # keeps ``1e-30``.  A zero half needs no substitute: its ratio is below 1,
+    # so the mantissa clamp gives ``d = 0, m = 0`` (tessera#2841).
+    amax_group = groups.abs().amax(dim=1)
+    quiet = amax_group.masked_fill(amax_group == 0, torch.inf).min().nan_to_num(posinf=0.0)
+    amax_group = amax_group.clamp_min(quiet).clamp_min(1e-30)
     amax_half = halves.abs().amax(dim=1).clamp_min(1e-30)
 
     # Base: the po2 that puts the group's amax at the top of the payload grid's
@@ -3400,6 +3407,14 @@ def _encode_unit_steps(
         fit_diagonals(rotated) if with_diagonals else None
     )
     work = apply_diagonals(rotated, fitted) if fitted else rotated
+    # One refusal for every body and scale plane (tessera#2841).
+    finite = work.isfinite().all()
+    if not ((yield _MxCheck(finite)) if _batched else bool(finite)):
+        raise GrammarError(
+            "nonfinite weights are refused: no scale plane has a word that says "
+            "a block held NaN or inf, and no body has a code for one; clean the "
+            "weight before encoding"
+        )
 
     peak = _grid_peak(grid)
     scale_plane = ScalePlaneKind(scale_plane)
@@ -3504,14 +3519,6 @@ def _encode_unit_steps(
                 "the MX scale plane carries no DIAG_SU/DIAG_SV planes: an MXFP8 "
                 "tile is codes times block scales and nothing after, so "
                 "segment 2a diagonals cannot be fitted under it"
-            )
-        finite = work.isfinite().all()
-        weights_finite = (yield _MxCheck(finite)) if _batched else bool(finite)
-        if not weights_finite:
-            raise GrammarError(
-                "the MX scale plane refuses nonfinite weights: an E8M0 word has "
-                "no way to say a block held NaN or inf, and an E4M3 tile has no "
-                "code for one either; clean the weight before encoding"
             )
         require_scale_groups(cols, group)
         # What the body can reconstruct, in grid units: the plane is fit
