@@ -2,11 +2,12 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from tessera.cached_unit import CachedUnitBundle, verify_cached_unit
+from tessera.cached_unit import CACHE_SCHEMA, CachedUnitBundle, verify_cached_unit
 from cached_producer_support import _record, encoded  # noqa: F401 (shared fixture)
 from rooted_cached_bundle_support import rooted
 import reuse_authority_fixture as fixture
@@ -219,3 +220,211 @@ def test_authority_refusal_of_the_policy_refuses_the_bundle(tmp_path, rates):
     manifest['served_activation_policy'] = bound(tmp_path, 'policy', policy)
     with pytest.raises(ValueError, match='policy .*differs'):
         open_policy(manifest, tmp_path)
+
+
+# --- a v1 cached-unit manifest may name each wire where it lies: no copy, link or unlink ---
+
+SOURCE = {"sha256": "source"}
+
+
+def record(key, path, blob=b""):
+    return {"file": str(path), "blob_sha256": hashlib.sha256(blob).hexdigest(), "blob_bytes": len(blob),
+            "identity": {"unit": key}}
+
+
+def bundle(tmp_path, files, blobs=None):
+    units = {key: record(key, path, (blobs or {}).get(key, b"")) for key, path in files.items()}
+    directory = tmp_path / "bundle"
+    directory.mkdir(exist_ok=True)
+    return CachedUnitBundle({"schema": CACHE_SCHEMA, "source": SOURCE, "units": units},
+                            directory, set(units), SOURCE)
+
+
+def test_absolute_paths_read_the_producer_files_in_place(tmp_path):
+    store = tmp_path / "producer"
+    store.mkdir()
+    wires = {key: store / f"{key}.tessera" for key in ("a", "b")}
+    for key, path in wires.items():
+        path.write_bytes(key.encode() * 3)
+        os.chmod(path, 0o444)
+    before = {key: path.stat() for key, path in wires.items()}
+    cached = bundle(tmp_path, wires, {key: key.encode() * 3 for key in wires})
+    for key, path in wires.items():
+        blob, row = cached.read(key)
+        after = path.stat()
+        assert blob == key.encode() * 3 and row["file"] == str(path)
+        assert (after.st_ino, after.st_nlink, after.st_ctime_ns) == (
+            before[key].st_ino, 1, before[key].st_ctime_ns)
+
+
+@pytest.mark.parametrize("spelling", ["{root}/x/../a.tessera", "/{root}/a.tessera", "{root}/./a.tessera",
+                                      "{root}/a.tessera/", "producer/a.tessera", ""])
+def test_unnormalized_spellings_refuse_at_construction(tmp_path, spelling):
+    with pytest.raises(ValueError, match="local leaf or a normalized absolute path"):
+        bundle(tmp_path, {"a": spelling.format(root=tmp_path)})
+
+
+def test_two_spellings_of_one_file_are_one_file(tmp_path):
+    (tmp_path / "bundle").mkdir()
+    (tmp_path / "bundle" / "a.tessera").write_bytes(b"a")
+    with pytest.raises(ValueError, match="duplicate cached unit filename"):
+        bundle(tmp_path, {"a": "a.tessera", "b": tmp_path / "bundle" / "a.tessera"})
+
+
+def test_rooted_bundles_keep_leaf_names(tmp_path):
+    manifest, roots = rooted(tmp_path)
+    manifest["units"]["expert"]["file"] = str(roots["added"] / "unit.tessera")
+    with pytest.raises(ValueError, match="must be a local leaf: "):
+        CachedUnitBundle(manifest, tmp_path, {"dense", "expert"}, manifest["source"], authority=AUTHORITY)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "symlinked_directory", "fifo", "directory"])
+def test_reads_refuse_what_is_not_the_named_regular_file(tmp_path, kind):
+    store = tmp_path / "producer"
+    store.mkdir()
+    (store / "real.tessera").write_bytes(b"wire")
+    path = store / "a.tessera"
+    if kind == "symlink":
+        path.symlink_to(store / "real.tessera")
+    elif kind == "symlinked_directory":
+        (tmp_path / "alias").symlink_to(store)
+        path = tmp_path / "alias" / "real.tessera"
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.mkdir()
+    cached = bundle(tmp_path, {"a": path})
+    with pytest.raises(ValueError, match="escapes" if "symlink" in kind else "not a regular file"):
+        cached.read("a")
+
+
+def test_a_direct_record_still_binds_its_bytes(tmp_path):
+    expected = {"unit": "a"}
+    with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
+        verify_cached_unit(b"other", record("a", tmp_path / "a.tessera", b"wire"), expected)
+
+
+def test_a_wire_whose_size_differs_from_its_record_refuses_before_it_is_read(tmp_path):
+    path = tmp_path / "large.tessera"
+    with path.open("wb") as wire:
+        wire.truncate(64 << 20)
+    with pytest.raises(ValueError, match="blob size/sha256 mismatch"):
+        bundle(tmp_path, {"a": path}, {"a": b"wire"}).read("a")
+
+
+# --- independent original cache cohorts share one checked source and plan ---
+
+
+def _bound(path, value):
+    path.write_text(json.dumps(value))
+    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def cohorts(tmp_path):
+    body, roots = rooted(tmp_path)
+    mtp = body["units"].pop("expert")
+    del body["unit_roots"]["expert"]
+    del body["wire_roots"]["added"]
+    del body["producer_packages"]["b" * 64]
+    body["encoder_adoptions"] = {}
+    body["reuse_authority"]["encoder_source_proofs"] = []
+    body["source"] = {"sha256": "same-whole-checkpoint"}
+    original_mtp = {"schema": "tessera.cached_units.v1", "source": body["source"],
+                    "units": {"expert": mtp}}
+    child = [
+        {"manifest": _bound(tmp_path / "body.json", body), "producer_package": None},
+        {"manifest": _bound(roots["added"] / "manifest.json", original_mtp),
+         "producer_package": {"path": str(tmp_path / "producer-b"), "sha256": "b" * 64}},
+    ]
+    return {"schema": "tessera.cached_units.v3", "source": body["source"],
+            "children": child}, body, original_mtp
+
+
+def test_independent_cohorts_require_composition(tmp_path):
+    parent, body, mtp = cohorts(tmp_path)
+    invalid_migration = copy.deepcopy(body)
+    invalid_migration["units"].update(mtp["units"])
+    invalid_migration["unit_roots"]["expert"] = "added"
+    invalid_migration["wire_roots"]["added"] = str(tmp_path / "added")
+    invalid_migration["producer_packages"]["b" * 64] = parent["children"][1]["producer_package"]
+    with pytest.raises(ValueError, match="adoption coverage"):
+        CachedUnitBundle(invalid_migration, tmp_path, {"dense", "expert"}, parent["source"], authority=AUTHORITY)
+
+    bundle = CachedUnitBundle(parent, tmp_path, {"dense", "expert"}, parent["source"], authority=AUTHORITY)
+    assert set(bundle.units) == {"dense", "expert"}
+    assert set(bundle.producer_packages) == {"a" * 64, "b" * 64}
+    for name in bundle.units:
+        blob, record = bundle.read(name)
+        assert blob == b"unchanged wire" and record["identity"]["unit"] == name
+    assert [child["schema"] for child in bundle.child_manifests] == [
+        "tessera.cached_units.v2", "tessera.cached_units.v1"]
+
+
+def test_composition_preserves_source_part_proof(tmp_path):
+    parent, body, mtp = cohorts(tmp_path)
+    whole = {"config_sha256": "a" * 64, "auxiliary_sha256": "b" * 64,
+             "files": {"shard-0": "c" * 64, "shard-1": "d" * 64},
+             "tensors": {"dense.weight": "shard-0", "expert.weight": "shard-1"}}
+    parent["source"] = body["source"] = mtp["source"] = whole
+    parent["children"][0]["manifest"] = _bound(tmp_path / "body.json", body)
+    parent["children"][1]["manifest"] = _bound(tmp_path / "added" / "manifest.json", mtp)
+    part = {"schema": "tessera.source-part.v1", **whole,
+            "files": {"shard-0": whole["files"]["shard-0"]}}
+    assert set(CachedUnitBundle(parent, tmp_path, {"dense", "expert"}, part, authority=AUTHORITY).units) == {
+        "dense", "expert"}
+    part["files"]["shard-0"] = "e" * 64
+    with pytest.raises(ValueError, match="source identity changed"):
+        CachedUnitBundle(parent, tmp_path, {"dense", "expert"}, part, authority=AUTHORITY)
+
+
+def test_parent_manifest_mutation_cannot_change_bound_provenance(tmp_path):
+    parent, _, _ = cohorts(tmp_path)
+    bundle = CachedUnitBundle(parent, tmp_path, {"dense", "expert"}, parent["source"], authority=AUTHORITY)
+    original = copy.deepcopy(bundle.child_manifests)
+    packages = copy.deepcopy(bundle.producer_packages)
+    parent["children"][0]["manifest"]["sha256"] = "0" * 64
+    parent["children"][1]["producer_package"]["path"] = "/untrusted"
+    assert bundle.child_manifests == original
+    assert bundle.producer_packages == packages
+
+
+@pytest.mark.parametrize("change", ["missing", "overlap", "source", "tampered", "alias",
+                                     "package", "unbound", "recursive", "adoption",
+                                     "served_policy", "producer_conflict", "malformed_seal"])
+def test_composition_refuses_bad_children(tmp_path, change):
+    parent, body, mtp = cohorts(tmp_path)
+    if change == "missing":
+        parent["children"].pop()
+    elif change == "overlap":
+        mtp["units"]["dense"] = body["units"]["dense"]
+        parent["children"][1]["manifest"] = _bound(tmp_path / "added" / "manifest.json", mtp)
+    elif change == "source":
+        mtp["source"] = {"sha256": "different"}
+        parent["children"][1]["manifest"] = _bound(tmp_path / "added" / "manifest.json", mtp)
+    elif change == "tampered":
+        (tmp_path / "body.json").write_text("{}")
+    elif change == "alias":
+        parent["children"].append(copy.deepcopy(parent["children"][0]))
+    elif change == "package":
+        parent["children"][1]["producer_package"]["sha256"] = "a" * 64
+    elif change == "unbound":
+        parent["children"][1]["producer_package"] = None
+    elif change == "recursive":
+        mtp["schema"] = "tessera.cached_units.v3"
+        parent["children"][1]["manifest"] = _bound(tmp_path / "added" / "manifest.json", mtp)
+    elif change == "served_policy":
+        body["served_activations"] = {"dense": {"group": "invented", "input_global_scale": 1.0}}
+        parent["children"][0]["manifest"] = _bound(tmp_path / "body.json", body)
+    elif change == "producer_conflict":
+        mtp["units"]["expert"]["identity"]["encoder_source_sha256"] = "a" * 64
+        parent["children"][1]["manifest"] = _bound(tmp_path / "added" / "manifest.json", mtp)
+        parent["children"][1]["producer_package"]["sha256"] = "a" * 64
+    elif change == "malformed_seal":
+        mtp["units"]["expert"]["identity"]["encoder_source_sha256"] = "short"
+        parent["children"][1]["manifest"] = _bound(tmp_path / "added" / "manifest.json", mtp)
+        parent["children"][1]["producer_package"]["sha256"] = "short"
+    else:
+        body["encoder_adoptions"]["dense"] = {"invented": True}
+        parent["children"][0]["manifest"] = _bound(tmp_path / "body.json", body)
+    with pytest.raises(ValueError):
+        CachedUnitBundle(parent, tmp_path, {"dense", "expert"}, parent["source"], authority=AUTHORITY)
