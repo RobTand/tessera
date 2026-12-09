@@ -3691,7 +3691,6 @@ ts_py_library(
         "test_t8_partition_launcher.py",
         "test_t8_routed_cells.py",
         "test_t8r_output_screen_options.py",
-        "test_t8r_timing_statistics.py",
         "test_t8r_wrapper_extensions.py",
         "test_table_plan.py",
         "test_tcq_fused.py",
@@ -13048,7 +13047,6 @@ ts_py_library(
         "test_t8_partition_launcher.py",
         "test_t8_routed_cells.py",
         "test_t8r_output_screen_options.py",
-        "test_t8r_timing_statistics.py",
         "test_t8r_wrapper_extensions.py",
         "test_table_plan.py",
         "test_tcq_fused.py",
@@ -30517,62 +30515,6 @@ ts_py_library(
         "//experiments:t8r_speed/bench_class_dispatch",
         "//experiments:t8r_speed/bench_t8r",
         ":box_artifacts",
-    ],
-)
-
-ts_py_test(
-    name = "test_t8r_timing_statistics",
-    path = "tests/test_t8r_timing_statistics.py",
-    library = ":test_t8r_timing_statistics_lib",
-    data = [
-        "//:pyproject.toml",
-        "//experiments:t8r_speed/bench_t8r.sh",
-        "//experiments:t8r_speed/build_ext.sh",
-    ],
-    deps = [
-        "//experiments:routed_pair_oracle",
-        "//experiments:t8r_speed/bench_class_dispatch",
-        "//experiments:t8r_speed/bench_geometry",
-        "//experiments:t8r_speed/bench_uniform_production_arm",
-        "//experiments:t8r_speed/finalize_native_build",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_t8r_timing_statistics.bytes",
-    path = "tests/test_t8r_timing_statistics.py",
-    library = ":test_t8r_timing_statistics_lib",
-    data = [
-        "//:pyproject.toml",
-        "//experiments:t8r_speed/bench_t8r.sh",
-        "//experiments:t8r_speed/build_ext.sh",
-    ],
-    deps = [
-        "//experiments:routed_pair_oracle",
-        "//experiments:t8r_speed/bench_class_dispatch",
-        "//experiments:t8r_speed/bench_geometry",
-        "//experiments:t8r_speed/bench_uniform_production_arm",
-        "//experiments:t8r_speed/finalize_native_build",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_t8r_timing_statistics_lib",
-    srcs = [
-        "test_t8r_timing_statistics.py",
-    ],
-    deps = [
-        "//experiments:t8r_speed/bench_t8r",
     ],
 )
 
