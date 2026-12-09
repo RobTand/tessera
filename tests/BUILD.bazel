@@ -6710,6 +6710,10 @@ ts_py_test(
     name = "test_embedding_gather",
     path = "tests/test_embedding_gather.py",
     library = ":test_embedding_gather_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -6724,6 +6728,10 @@ ts_py_test(
     name = "test_embedding_gather.bytes",
     path = "tests/test_embedding_gather.py",
     library = ":test_embedding_gather_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
     deps = [
         "//src/tessera:identity",
     ],
@@ -6741,6 +6749,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:cached_unit",
         "//src/tessera:container",
         "//src/tessera:errors",
         "//src/tessera:export_serving",
@@ -6752,6 +6761,7 @@ ts_py_library(
         "//src/tessera:serving/lane",
         "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/scheme",
+        "//src/tessera:serving_parts",
         "//src/tessera:unit_artifact",
         ":serving_dispatch_support",
     ],

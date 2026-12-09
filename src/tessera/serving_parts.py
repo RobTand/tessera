@@ -1321,9 +1321,29 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             duplicate += block["ranks"][0]["items"]["mtp_draft_embed_head_duplicate_bytes"]
         target = identity["options"].get("target_platform")
         merge_backend = target if is_rdna_pricing_backend(target) else "cuda"
+        embed_modules = [(name, mod) for name, mod in modules.items()
+                         if mod.get("structure") in ("embedding_gather", "tied_vocab")]
+        if len(embed_modules) > 1:
+            raise ValueError(f"multiple embedding modules across partitions: {[n for n, _ in embed_modules]}")
+        if embed_modules:
+            embedding_structure = embed_modules[0][1]["structure"]
+            embedding_bytes_by_rank = embed_modules[0][1]["resident_bytes_by_rank"]
+            part_embed = [sum(block["ranks"][r]["items"].get(embedding_structure + "_bytes", 0) for block in fit)
+                          for r in range(tp)]
+            if part_embed != list(embedding_bytes_by_rank):
+                raise ValueError(
+                    f"partition per_rank {embedding_structure}_bytes {part_embed} disagrees with "
+                    f"manifest resident_bytes_by_rank {list(embedding_bytes_by_rank)}")
+        else:
+            embedding_structure = "embedding_gather"
+            embedding_bytes_by_rank = ()
+            for key in ("embedding_gather_bytes", "tied_vocab_bytes"):
+                if any(block["ranks"][r]["items"].get(key, 0) for block in fit for r in range(tp)):
+                    raise ValueError(f"partition per_rank claims {key} with no embedding module in manifest")
         manifest["totals"]["per_rank"] = per_rank_fit_items(
             tp_size=tp, routed_bytes_by_rank=routed, mtp_duplicate_bytes=duplicate,
-            mtp_layers=draft, dense_static_scale_bytes=dense_static_scale_bytes(modules, backend=merge_backend))
+            mtp_layers=draft, dense_static_scale_bytes=dense_static_scale_bytes(modules, backend=merge_backend),
+            embedding_structure=embedding_structure, embedding_bytes_by_rank=embedding_bytes_by_rank)
     # No output directory or loadable config exists until every proof above passes.
     out.mkdir(parents=True)
     transfer = shutil.move if move else shutil.copy2
