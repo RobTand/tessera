@@ -148,6 +148,9 @@ def test_routed_stack_holds_each_table_once_and_is_priced_so(cpu_rdna, config, p
     assert (owner.w2.tables is owner.w13.tables) == shared
     storages = {t.untyped_storage().data_ptr() for t in (owner.w13.tables, owner.w2.tables)}
     assert len(storages) == 2 - shared
+    field = {"e2m1": "codes", "value": "table"}.get(family, "codes_of_state")
+    callers = {getattr(u, field).untyped_storage().data_ptr() for row in units for u in row}
+    assert storages.isdisjoint(callers), "a bank aliases a caller's table (#2592)"
     for served, reference in zip((owner.w13, owner.w2), _per_expert_stacks(family, units, torch.device("cpu"))):
         assert torch.equal(_decoded(family, served), _decoded(family, reference))
     from tessera.table_plan import rdna_routed_table_plan
