@@ -137,6 +137,57 @@ def test_an_exact_encoder_compensates_to_nothing():
     assert torch.equal(recon, weight.float())
 
 
+def _block_ldl_per_block(H, block):
+    """The pre-#2461 schedule, kept as the independent control: one triangular
+    solve per block-column, written back in place."""
+    n = H.shape[0]
+    m = n // block
+    L = torch.linalg.cholesky(H)
+    diag = torch.diagonal(L.reshape(m, block, m, block), dim1=0, dim2=2).permute(2, 0, 1)
+    view = L.view(n, m, block)
+    for i in range(m):
+        view[:, i, :] = torch.linalg.solve_triangular(diag[i].T, view[:, i, :].T, upper=True).T
+    L = view.reshape(n, n).contiguous()
+    index = torch.arange(m, device=L.device)
+    L.view(m, block, m, block).permute(0, 2, 1, 3)[index, index] = torch.eye(
+        block, device=L.device, dtype=L.dtype)
+    return L
+
+
+@pytest.mark.parametrize("block", [4, 32])
+def test_block_ldl_solves_every_block_column_in_one_call(monkeypatch, block):
+    """#2461: the ``n / block`` solves are independent, so they are one batch.
+
+    Block ``i`` reads only diagonal block ``i`` and writes only block-column
+    ``i``; a loop of single solves pays one launch train per block for no
+    change in meaning (64 per factor at ``n = 2048``, block 32).
+    """
+    calls = []
+    solve = torch.linalg.solve_triangular
+    monkeypatch.setattr(torch.linalg, "solve_triangular",
+                        lambda *a, **k: calls.append(a[0].shape) or solve(*a, **k))
+    raw, count = _hessian(128)
+    block_ldl(regularize_hessian(raw, count=count), block)
+    assert len(calls) == 1, (
+        f"block_ldl ran {len(calls)} triangular solves for {128 // block} "
+        "independent block-columns; they are one batched call")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda)])
+@pytest.mark.parametrize("block", [4, 32, 128])
+def test_batched_block_ldl_is_bit_identical_to_the_per_block_solve(device, block):
+    """The batch moves no bit, at the production shape (Qwen4 ``n = 2048``).
+
+    The blocks straddle PyTorch's CUDA dispatch threshold of 64: below it a
+    single solve and the batch both reach cuBLAS ``trsmBatched`` (32 is the
+    exporter's default block); at 128 the single solve takes ``trsm``, so the
+    CUDA arm of that case is the one that can move bytes.
+    """
+    raw, count = _hessian(2048, tokens=256)
+    H = regularize_hessian(raw, count=count).to(device)
+    assert torch.equal(block_ldl(H.clone(), block), _block_ldl_per_block(H.clone(), block))
+
+
 @cuda
 @pytest.mark.parametrize("arity,rotation", [(1, RotationState.NONE),
                                             (2, RotationState.NONE),
