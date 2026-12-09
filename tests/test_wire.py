@@ -991,6 +991,29 @@ def test_a_zero_rate_column_is_refused_at_span_above_one(rates, span):
         unpack_body(bytes(64), rates, rows, span=span)
 
 
+@pytest.mark.parametrize("rates", [(2.0,), (np.float64(2.0),), (np.array(2.0),), torch.tensor([2.0]), (True,),
+                                   (np.bool_(True),), (np.array(True),), torch.tensor([True])], ids=repr)
+def test_a_rate_that_is_not_an_integer_is_refused_by_both_ends(rates):
+    """tessera#2666: numpy cut a float rate to ``int64`` and both ends went on
+    as if it were one.  A tensor or an array element has ``__index__`` on its
+    type whatever its dtype, so only ``operator.index`` tells.  A numpy or
+    integer is still a rate."""
+    body = torch.tensor([[1], [3], [0], [2], [1], [0], [3], [2]])
+    with pytest.raises(TypeError, match="BODY rate is an integer"):
+        pack_body(body, rates)
+    with pytest.raises(TypeError, match="BODY rate is an integer"):
+        unpack_body(bytes(2), rates, 8)
+    rates = (np.int64(2),)
+    assert torch.equal(unpack_body(pack_body(body, rates), rates, 8), body)
+
+
+def test_a_one_shot_rate_iterable_is_checked_whole():
+    """The type refusal and the zero-rate refusal are one pass: a generator
+    read once for types has nothing left for the zero-rate rule."""
+    with pytest.raises(GrammarError, match="zero-rate column.*span 2"):
+        unpack_body(bytes(64), (rate for rate in (3, 0, 3)), 8, span=2)
+
+
 def test_zero_rate_columns_stay_legal_at_span_one_and_positive_rates_round_trip_at_span_two():
     body = torch.tensor([[0, 5, 0], [0, 2, 0], [0, 7, 0], [0, 1, 0]])
     assert torch.equal(unpack_body(pack_body(body, (0, 3, 0)), (0, 3, 0), 4), body)
