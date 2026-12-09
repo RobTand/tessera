@@ -975,3 +975,27 @@ def test_batch_body_pack_preserves_each_units_padding(monkeypatch, rows, rates, 
     monkeypatch.setattr(wire, "pack_body", tracked)
     assert wire.pack_bodies(bodies, rates, span) == separate
     assert calls == [(rows, 8 * len(rates))]
+
+
+@pytest.mark.parametrize("span", [2, 4])
+@pytest.mark.parametrize("rates", [(3, 0, 3), (0, 3), (3, 0)])
+def test_a_zero_rate_column_is_refused_at_span_above_one(rates, span):
+    """tessera#2663: ``field_widths(0, span)`` writes label bits the reader
+    skips, so every later column decodes from the wrong offset.  Both ends
+    refuse it, by name, from the one rule in ``grammar``."""
+    rows = 8
+    body = torch.zeros(rows, len(rates), dtype=torch.long)
+    with pytest.raises(GrammarError, match=rf"zero-rate column.*span {span}"):
+        pack_body(body, rates, span)
+    with pytest.raises(GrammarError, match=rf"zero-rate column.*span {span}"):
+        unpack_body(bytes(64), rates, rows, span=span)
+
+
+def test_zero_rate_columns_stay_legal_at_span_one_and_positive_rates_round_trip_at_span_two():
+    body = torch.tensor([[0, 5, 0], [0, 2, 0], [0, 7, 0], [0, 1, 0]])
+    assert torch.equal(unpack_body(pack_body(body, (0, 3, 0)), (0, 3, 0), 4), body)
+    body = torch.randint(0, 4, (8, 3))
+    rates = (3, 2, 3)
+    widths = torch.tensor([field_widths(r, 2) for r in rates]).T.repeat(4, 1)
+    body = body % (1 << widths)
+    assert torch.equal(unpack_body(pack_body(body, rates, 2), rates, 8, span=2), body)
