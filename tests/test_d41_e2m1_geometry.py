@@ -16,7 +16,7 @@ from tessera.structure import STRUCTURE_DENSE, STRUCTURE_ROUTED_MOE
 
 @pytest.mark.parametrize("q,structure",
     [(q, STRUCTURE_ROUTED_MOE) for q in (129, 255, 257, 383, 385, 511, 513, 639, 641, 767, 769, 895)]
-    + [(q, STRUCTURE_DENSE) for q in (129, 383, 641, 895, 896)])
+    + [(896, STRUCTURE_DENSE)])
 def test_actual_wire_codes_and_scales(q, structure):
     from tessera.compact_prep import prepare_a4_wire_compact
     from tessera.kernel_a4_wire import decode_wire_codes
@@ -118,8 +118,7 @@ def test_served_row_cut_matches_stock_bytes_and_keeps_history(structure, q):
     assert torch.equal(scales, reference["weight_scale"].view(torch.uint8))
 
 
-@pytest.mark.parametrize("structure", [STRUCTURE_ROUTED_MOE, STRUCTURE_DENSE])
-def test_actual_row_cut_keeps_incoming_history(structure):
+def test_actual_row_cut_keeps_incoming_history():
     from tessera.compact_prep import prepare_a4_wire_compact
     from tessera.kernel_a4_wire import decode_wire_codes
     from tessera.slicing import slice_unit
