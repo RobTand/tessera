@@ -1,4 +1,5 @@
 """The public capture reader consumes committed canonical H one unit at a time."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,16 +12,18 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
+from tessera import tensor_digest
 from tessera.alphabet import E4M3_GRID
 from tessera.cached_unit import CachedUnitIdentity, encoding_input_identity, tensor_identity
-from tessera.export import ActivationSource
+from tessera.export import ActivationSource, _SEAL_PREFETCH_ENV
 from tessera.errors import GrammarError
 from tessera.compensate import regularize_hessian
 from tessera import hessian_capture
-from tessera.hessian_capture import capture_sha256_from_units
+from tessera.hessian_capture import ReferenceHessians, capture_sha256_from_units
 from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import POLICY, build_reference, reference, write_json
+from hessian_reference_support import POLICY, SCHEMA, build_reference, reference, write_json
+from hessian_resident_binding_support import bound_source, counted, encode_kwargs
 
 
 def test_public_reader_binds_commitments_without_loading_h_then_verifies_access(reference, monkeypatch):
@@ -446,4 +449,621 @@ def test_source_change_during_mapping_load_refuses_before_return(reference,monke
         source.hessians['a']
     assert source.hessians.receipt()['verified_units']==[]
     assert source.hessians.receipt()['live_payloads']==0
+    source.hessians.close()
+
+
+# --- a closed collection composes existing exact Hessian references (#625) ---
+
+COLLECTION_SCHEMA = "tessera.hessian_capture.collection.v1"
+
+
+def _reference(root, hessians, provenance):
+    (root / "inputs").mkdir(parents=True)
+    shapes = {name: [4, 4] for name in hessians}
+    counts = {name: 8 for name in hessians}
+    census = root / "census.json"
+    census_sha = write_json(census, {"unit_shapes": shapes, "counts": counts,
+                                     "max_abs": {name: 1.0 for name in hessians}})
+    entries = {}
+    for name, H in hessians.items():
+        path = root / "inputs" / f"{name}.pt"
+        torch.save({"inputs": torch.ones(2, 4), "hessian": H, "name": name,
+                    "source": CANONICAL_CAPTURE[1], "count": 8,
+                    "max_abs": 1.0}, path)
+        entries[name] = {"path": f"inputs/{name}.pt",
+                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    canonical = root / "capture_manifest.json"
+    canonical_sha = write_json(canonical, {
+        "schema": CANONICAL_CAPTURE[0], "status": "complete",
+        "identity": {"schema": CANONICAL_CAPTURE[0],
+                     "census_sha256": census_sha, "units": shapes,
+                     "storage_source": CANONICAL_CAPTURE[1], "max_act_rows": 2,
+                     "calibration": {k: v for k, v in provenance.items() if k != "hessian_role"}},
+        "entries": entries})
+    digest = ActivationSource(hessians, provenance).capture_sha256()
+    handoff = root / "capture.references.json"
+    write_json(handoff, {"schema": SCHEMA,
+        "canonical_capture": {"path": str(canonical), "sha256": canonical_sha},
+        "census": {"path": str(census), "sha256": census_sha},
+        "provenance": provenance, "counts": counts,
+        "hessians": {name: tensor_identity(H) for name, H in hessians.items()},
+        "capture_sha256": digest,
+        "rows": [{"units": sorted(hessians), "capture_sha256": digest}],
+        "load_policy": dict(POLICY)})
+    return handoff
+
+
+@pytest.fixture
+def collection(tmp_path):
+    provenance = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64,
+                  "fit_tokens": 8, "model": "fixture", "seqlen": 8,
+                  "source": "fixture", "hessian_role": "fit"}
+    a = {"a": torch.eye(4) * 3, "b": torch.eye(4) * 7}
+    b = {"c": torch.eye(4) * 11}
+    paths = [_reference(tmp_path / "one", a, provenance),
+             _reference(tmp_path / "two", b, provenance)]
+    merged = a | b
+    document = tmp_path / "all.collection.references.json"
+    write_json(document, {"schema": COLLECTION_SCHEMA,
+        "references": [{"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                       for path in paths],
+        "units": sorted(merged),
+        "capture_sha256": capture_sha256_from_units(
+            provenance, {name: tensor_identity(H)["sha256"] for name, H in merged.items()})})
+    return document, paths, merged, provenance
+
+
+def test_collection_preserves_per_unit_cached_identity_and_lazy_uncached_read(collection, monkeypatch):
+    document, paths, hessians, _ = collection
+    original = torch.load
+    loads = []
+    def observed(*args, **kwargs):
+        loads.append(args[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(torch, "load", observed)
+    combined = ActivationSource.from_capture(document, canonical_capture=CANONICAL_CAPTURE, ldlq_sigma=None)
+    singles = [ActivationSource.from_capture(path, canonical_capture=CANONICAL_CAPTURE, ldlq_sigma=None) for path in paths]
+    assert set(combined.hessians) == set(hessians)
+    assert combined.capture_sha256() == json.loads(document.read_text())["capture_sha256"]
+    assert loads == [], "collection intake and sealing must not load H payloads"
+    derive = lambda weight, unit_name, unit, grid, q256, *, activation: \
+        encoding_input_identity(weight, unit_name, grid, q256, activation=activation)
+    packed = CachedUnitIdentity(derive, combined, mode="committed")
+    individual = [CachedUnitIdentity(derive, source, mode="committed") for source in singles]
+    weight = torch.ones(4, 4, dtype=torch.bfloat16)
+    for index, name in enumerate(sorted(hessians)):
+        expected = individual[0 if name in "ab" else 1](weight, name, None, E4M3_GRID, 1024)
+        assert packed(weight, name, None, E4M3_GRID, 1024) == expected
+    assert combined.hessians.receipt()["verified_units"] == ["a"]
+    assert combined.hessians.receipt()["committed_units_served"] == ["a", "b", "c"]
+    assert [len(child["verified_units"]) for child in combined.hessians.receipt()["references"]] == [1, 0]
+    recorded = packed.record()["reference"]
+    assert recorded["binding"] == combined.reference_binding()
+    assert [child["verified_units"] for child in recorded["consumption"]["references"]] == [["a"], []]
+    assert len(loads) == 3, "each factory witnesses one unit; the collection witnesses one"
+    combined_kwargs = combined.for_unit("c.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    individual_kwargs = singles[1].for_unit("c.weight", 4, "cpu", scale_plane=ScalePlaneKind.CHANNEL)
+    assert set(combined_kwargs) == set(individual_kwargs)
+    for key in combined_kwargs:
+        if isinstance(combined_kwargs[key], torch.Tensor):
+            torch.testing.assert_close(combined_kwargs[key], individual_kwargs[key], rtol=0, atol=0)
+        else:
+            assert combined_kwargs[key] == individual_kwargs[key]
+    assert combined.hessians.receipt()["verified_units"] == ["a", "c"]
+    for source in [combined, *singles]:
+        source.hessians.close()
+
+
+@pytest.mark.parametrize("problem", ["overlap", "mismatch", "omission", "mutation", "missing", "collection_mutation"])
+def test_collection_refuses_invalid_member_or_roster(collection, problem):
+    document, paths, _hessians, provenance = collection
+    payload = json.loads(document.read_text())
+    if problem == "overlap":
+        payload["references"][1] = payload["references"][0]
+    elif problem == "mismatch":
+        other = _reference(document.parent / "other", {"d": torch.eye(4)},
+                           dict(provenance, seqlen=9))
+        payload["references"][1] = {"path": str(other),
+                                    "sha256": hashlib.sha256(other.read_bytes()).hexdigest()}
+    elif problem == "omission":
+        payload["units"].remove("c")
+    elif problem == "mutation":
+        paths[1].write_text(paths[1].read_text() + " ")
+    elif problem == "missing":
+        paths[1].unlink()
+    elif problem == "collection_mutation":
+        payload["capture_sha256"] = "0" * 64
+    if problem in {"overlap", "mismatch", "omission", "collection_mutation"}:
+        write_json(document, payload)
+    with pytest.raises((GrammarError, OSError, ValueError)):
+        ActivationSource.from_capture(document, canonical_capture=CANONICAL_CAPTURE)
+
+
+def test_collection_mutation_after_open_refuses_and_closes_every_child(collection):
+    document, paths, _hessians, _provenance = collection
+    source = ActivationSource.from_capture(document, canonical_capture=CANONICAL_CAPTURE)
+    paths[1].write_text(paths[1].read_text() + " ")
+    with pytest.raises(GrammarError, match="changed or was replaced"):
+        source.capture_sha256()
+    source.hessians.close()
+    assert all(item["closed"] for item in source.hessians.receipt()["references"])
+
+
+def test_failed_second_child_closes_both_opened_reference_owners(collection, monkeypatch):
+    from tessera.hessian_capture import ReferenceHessians
+    document, paths, _hessians, _provenance = collection
+    payload = json.loads(document.read_text())
+    payload["references"][1]["sha256"] = "0" * 64
+    write_json(document, payload)
+    original = ReferenceHessians.close
+    closed = set()
+    def observed(self):
+        path = str(self._held[0].path)
+        original(self)
+        assert all(held.fd is None for held in self._held)
+        closed.add(path)
+    monkeypatch.setattr(ReferenceHessians, "close", observed)
+    with pytest.raises(GrammarError, match="child checksum differs"):
+        ActivationSource.from_capture(document, canonical_capture=CANONICAL_CAPTURE)
+    assert closed == {str(path) for path in paths}
+
+
+def test_priced_inputs_binds_the_collection_and_every_child(collection, tmp_path):
+    from priced_inputs_snapshot_support import exporter
+    document, paths, _hessians, _provenance = collection
+    source = ActivationSource.from_capture(document, canonical_capture=CANONICAL_CAPTURE)
+    block = {"schema": "tessera.priced_export_inputs.v2",
+             "hessian_capture_sha256": source.capture_sha256(),
+             "hessian_reference_binding": source.reference_binding(),
+             "input_global_scales": {}}
+    build = tmp_path / "build.json"
+    def snapshot():
+        return exporter.PricedInputsSnapshot(build, write_json(build, {"priced_inputs": block}))
+    snapshot().require(source, {})
+    block["hessian_reference_binding"]["references"][1]["sha256"] = "0" * 64
+    with pytest.raises(SystemExit, match="canonical Hessian reference differs"):
+        snapshot().require(source, {})
+    source.hessians.close()
+
+
+# --- a disk-backed reference Hessian consumed through ``for_unit`` is digested once ---
+# ``ReferenceHessians._read_and_verify`` authenticates the file and digests the
+# fresh private clone it hands straight to ``ActivationSource.for_unit``, so the
+# tensor never reaches external code before the seal check.  Any exposed tensor
+# handed to ``_require_sealed_unit`` -- including one read inside
+# ``torch.inference_mode()`` or edited via a NumPy alias with a sum-preserving
+# swap -- is always digested inline against the seal.
+
+
+class _Digests:
+    """Counts ``tensor_identity`` calls over a tensor of the unit's size."""
+
+    def __init__(self, monkeypatch, numel):
+        self.calls = 0
+        original = tensor_digest.tensor_identity
+
+        def counted(tensor):
+            if tensor.numel() == numel:
+                self.calls += 1
+            return original(tensor)
+
+        monkeypatch.setattr(tensor_digest, 'tensor_identity', counted)
+
+
+def _source(handoff):
+    source = ActivationSource.from_capture(
+        handoff, canonical_capture=CANONICAL_CAPTURE, ldlq_sigma=None,
+    )
+    return source, source._seal()
+
+
+def _word_sum_preserving_edit(tensor):
+    """Mutate two 32-bit words by +1 and -1 in place: changes the bytes while
+    preserving ``host_fingerprint``'s raw int32 word sum on any >=2-word tensor."""
+    raw = tensor.view(torch.int32).reshape(-1)
+    assert raw.numel() >= 2
+    raw[0] = raw[0] + 1
+    raw[1] = raw[1] - 1
+
+
+def test_for_unit_digests_a_reference_hessian_once(reference, monkeypatch):
+    handoff, _, H, _, _ = reference
+    source, _ = _source(handoff)
+    digests = _Digests(monkeypatch, H['a'].numel())
+    kwargs = source.for_unit(
+        'a.weight', H['a'].shape[0], 'cpu', scale_plane=ScalePlaneKind.CHANNEL,
+    )
+    assert digests.calls == 1
+    assert torch.equal(kwargs['refit_metric'], H['a'].float())
+    source.hessians.close()
+
+
+def test_prefetch_off_keeps_the_inline_digest(reference, monkeypatch):
+    monkeypatch.setenv(_SEAL_PREFETCH_ENV, '0')
+    handoff, _, H, _, _ = reference
+    source, _ = _source(handoff)
+    digests = _Digests(monkeypatch, H['a'].numel())
+    source.for_unit(
+        'a.weight', H['a'].shape[0], 'cpu', scale_plane=ScalePlaneKind.CHANNEL,
+    )
+    assert digests.calls == 2
+    source.hessians.close()
+
+
+def test_inference_mode_sum_preserving_edit_is_refused(reference):
+    """An inference tensor has no ``_version``; a +1/-1 raw-word edit preserves
+    ``host_fingerprint`` too and must still be refused by SHA-256."""
+    handoff, _, _, _, _ = reference
+    source, seal = _source(handoff)
+    with torch.inference_mode():
+        served = source.hessians['a']
+        before_fp = tensor_digest.host_fingerprint(served)
+        _word_sum_preserving_edit(served)
+        assert tensor_digest.host_fingerprint(served) == before_fp
+    with pytest.raises(RuntimeError):
+        _ = served._version
+    with pytest.raises(GrammarError, match='digests to'):
+        source._require_sealed_unit(seal, 'a', served)
+    source.hessians.close()
+
+
+def test_numpy_alias_sum_preserving_edit_is_refused(reference):
+    """Editing through a NumPy view preserves ``_version`` and a +1/-1 raw-word
+    edit preserves ``host_fingerprint``; exposed tensors must still fail closed."""
+    handoff, _, _, _, _ = reference
+    source, seal = _source(handoff)
+    served = source.hessians['a']
+    before_version = served._version
+    before_fp = tensor_digest.host_fingerprint(served)
+    raw = served.view(torch.int32).numpy().reshape(-1)
+    raw[0] += 1
+    raw[1] -= 1
+    assert served._version == before_version
+    assert tensor_digest.host_fingerprint(served) == before_fp
+    with pytest.raises(GrammarError, match='digests to'):
+        source._require_sealed_unit(seal, 'a', served)
+    source.hessians.close()
+
+
+def test_one_units_digest_does_not_vouch_for_another(reference):
+    handoff, _, _, _, _ = reference
+    source, seal = _source(handoff)
+    a = source.hessians['a']
+    with pytest.raises(GrammarError, match='digests to'):
+        source._require_sealed_unit(seal, 'b', a)
+    source.hessians.close()
+
+
+# --- a producer that already holds the committed H consumes it without paying twice ---
+# The defect these pin (tessera#440) is that neither existing construction gets
+# both halves.  A plain mapping seals by digesting the whole population, which a
+# producer that just wrote those exact commitments has already paid for.  A
+# ``ReferenceHessians`` seals from metadata but reads every unit back off disk to
+# serve it.  ``bind_resident`` is the third case: the owner's commitments and
+# checks, the caller's own tensors.
+
+
+@pytest.fixture
+def resident_binding(reference):
+    """The handoff path, the payload, and H as the caller still holds it.
+
+    The fixture's H are the tensors its commitments were computed from, which
+    is exactly the producer's position after it writes the reference document.
+    """
+    handoff, payload, H, _, _ = reference
+    return handoff, payload, H
+
+
+# --- the regression itself -------------------------------------------------
+
+def test_sealing_a_resident_binding_digests_no_unit(resident_binding, monkeypatch):
+    """The seal is metadata only, and it is the same seal.
+
+    Before the fix a plain-mapping source digests every unit here.  That cost
+    is the whole defect: the caller computed those digests to write the
+    reference document, and sealing recomputed them over the same tensors.
+    """
+    handoff, payload, H = resident_binding
+    digests = counted(monkeypatch, tensor_digest, 'tensor_identity')
+    source = bound_source(handoff, H)
+    assert source.capture_sha256() == payload['capture_sha256']
+    assert digests == [], (
+        'sealing a resident binding must read commitments, not tensors')
+    # The roster and the identity fields are the document's, not the mapping's.
+    assert set(source.hessians) == set(H)
+    source.hessians.close()
+
+
+def test_consuming_a_bound_unit_reads_no_canonical_payload(resident_binding, monkeypatch):
+    """``for_unit`` serves the caller's object, and touches no source file.
+
+    Before the fix the only source that seals cheaply is one that reads every
+    H back through ``torch.load``.
+    """
+    handoff, _, H = resident_binding
+    loads = counted(monkeypatch, torch, 'load')
+    source = bound_source(handoff, H)
+    served = source.hessians['a']
+    assert served is H['a'], 'the bound owner must serve the caller\'s exact object'
+    kwargs = encode_kwargs(source)
+    assert kwargs['refit_metric'] is served, (
+        'the encoder must receive the caller\'s own tensor, not a copy of it')
+    assert loads == [], 'a bound owner must not read the canonical H payloads'
+    source.hessians.close()
+
+
+def test_the_checkpoint_identity_path_sees_the_same_object(resident_binding, monkeypatch):
+    """``cached_unit`` asks the owner for the unit's identity, not ``for_unit``.
+
+    A resident mapping consulted only inside ``for_unit`` would leave this
+    path reading canonical payloads and minting a new CPU tensor per unit.
+    """
+    handoff, _, H = resident_binding
+    loads = counted(monkeypatch, torch, 'load')
+    source = bound_source(handoff, H)
+    seen = []
+    original = tensor_digest.tensor_identity
+
+    def observed(tensor):
+        seen.append(tensor)
+        return original(tensor)
+
+    monkeypatch.setattr(tensor_digest, 'tensor_identity', observed)
+    identity = encoding_input_identity(
+        torch.zeros(8, 4), 'a.weight', E4M3_GRID, 1024, activation=source)
+    assert identity['calibration'] is not None
+    assert any(t is H['a'] for t in seen), (
+        'the identity path must digest the caller\'s own tensor')
+    assert loads == [], 'the identity path must not read a canonical payload'
+    source.hessians.close()
+
+
+# --- what the binding refuses ---------------------------------------------
+
+def test_bind_refuses_a_roster_that_gained_or_lost_a_unit(resident_binding):
+    handoff, _, H = resident_binding
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    with pytest.raises(GrammarError) as gained:
+        owner.bind_resident(dict(H, c=torch.eye(4)))
+    assert "gained ['c']" in str(gained.value)
+    with pytest.raises(GrammarError) as lost:
+        owner.bind_resident({'a': H['a']})
+    assert "lost ['b']" in str(lost.value)
+    owner.close()
+
+
+@pytest.mark.parametrize('name,wrong', [
+    ('dtype', lambda: torch.eye(4, dtype=torch.float64)),
+    ('shape', lambda: torch.eye(8)),
+    ('type', lambda: [[1.0]]),
+    ('contiguity', lambda: torch.eye(4).t().flip(0)),
+])
+def test_bind_refuses_a_tensor_its_commitment_does_not_describe(resident_binding, name, wrong):
+    handoff, _, H = resident_binding
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    with pytest.raises(GrammarError, match='resident Hessian'):
+        owner.bind_resident(dict(H, a=wrong()))
+    owner.close()
+
+
+def test_bind_refuses_a_view_that_does_not_own_its_storage(resident_binding):
+    """A view pins a buffer larger than the unit, so the owner would understate."""
+    handoff, _, H = resident_binding
+    buffer = torch.zeros(2, 4, 4)
+    buffer[0] = H['a']
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    with pytest.raises(GrammarError, match='own its storage'):
+        owner.bind_resident(dict(H, a=buffer[0]))
+    owner.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='needs a device')
+def test_a_resident_cuda_h_is_served_as_itself(resident_binding):
+    """The population this exists for is on CUDA, and it is not staged to bind.
+
+    A CPU-only pass cannot certify this; the skip is the honest answer on the
+    CPU fleet, and root's native harness runs it.
+    """
+    handoff, _, H = resident_binding
+    device = {name: value.cuda() for name, value in H.items()}
+    source = bound_source(handoff, device)
+    served = source.hessians['a']
+    assert served is device['a']
+    assert served.device.type == 'cuda'
+    kwargs = encode_kwargs(source, device='cuda')
+    assert kwargs['refit_metric'] is served
+    assert source.hessians.receipt()['loaded_entries'] == 0
+    source.hessians.close()
+
+
+def test_bind_refuses_a_device_with_no_bytes(resident_binding):
+    handoff, _, H = resident_binding
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    with pytest.raises(GrammarError, match='lives on meta'):
+        owner.bind_resident(dict(H, a=torch.eye(4, device='meta')*3))
+    owner.close()
+
+
+def test_close_releases_the_owners_hold_on_the_population(resident_binding):
+    """The owner promises its memory lifetime ends at ``close()``.
+
+    A held descriptor and a held tensor are the same promise.  The caller's own
+    reference is its business; what is proved here is that nothing survives on
+    the owner's side once the caller lets go.
+    """
+    import gc
+    import weakref
+
+    handoff, _, H = resident_binding
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    # Clones, so the only strong references are this test's and the owner's --
+    # the fixture keeps its own H alive in its frame and would mask the leak.
+    caller = {name: value.clone() for name, value in H.items()}
+    owner.bind_resident(caller)
+    watch = weakref.ref(caller['a'])
+    assert owner['a'] is not None
+
+    owner.close()
+    # Dropping the population at close changes which branch a later lookup
+    # would take, so pin that no lookup reaches one: ``require_current`` runs
+    # before the resident dispatch, so a closed owner refuses rather than
+    # falling through to the disk path it no longer has an open file for.
+    with pytest.raises(GrammarError):
+        owner['a']
+    caller.clear()
+    gc.collect()
+    assert watch() is None
+    assert owner.receipt()['resident_bound'] is True
+
+
+def test_closing_does_not_reach_into_the_callers_mapping(resident_binding):
+    handoff, _, H = resident_binding
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    caller = dict(H)
+    owner.bind_resident(caller)
+    owner.close()
+    assert set(caller) == set(H)
+    assert caller['a'] is H['a']
+
+
+def test_consuming_a_bound_unit_twice_leaves_the_callers_bytes_alone(resident_binding):
+    """The file path handed out a clone, so nothing downstream could touch it.
+
+    A bound owner hands out the caller's own object, and ``H.to('cpu', float32)``
+    on a CPU float32 tensor is that same object again.  If any step of a unit's
+    encode wrote through it, the caller's H would be corrupt and the NEXT
+    consumption of that unit would refuse against its own commitment.  So the
+    second consumption is the check: it exercises the metric, the LDL factor and
+    the rotated diagonals, and the digest is what decides.
+    """
+    from tessera.manifest import ScalePlaneKind
+
+    handoff, _, H = resident_binding
+    before = tensor_identity(H['a'])['sha256']
+
+    # The LDL leg regularises and factorises; the diagonals leg transports the
+    # metric through Du.  Both take the served object as their input.
+    arms = [dict(ldlq_sigma=0.025, ldlq_block=2), dict(ldlq_sigma=None)]
+    for settings in arms:
+        source = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE, resident_hessians=H, **settings)
+        for _ in range(2):
+            kwargs = source.for_unit('a.weight', 4, 'cpu',
+                                     scale_plane=ScalePlaneKind.CHANNEL,
+                                     with_diagonals=settings['ldlq_sigma'] is None,
+                                     weight=(None if settings['ldlq_sigma'] is not None
+                                             else torch.randn(8, 4)))
+            assert kwargs['refit_metric'] is not None
+            assert tensor_identity(H['a'])['sha256'] == before
+        source.hessians.close()
+
+
+def test_bind_is_one_shot_and_ends_with_the_owner(resident_binding):
+    handoff, _, H = resident_binding
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    owner.bind_resident(dict(H))
+    with pytest.raises(GrammarError, match='already bound'):
+        owner.bind_resident(dict(H))
+    owner.close()
+    with pytest.raises(GrammarError, match='closed'):
+        owner.bind_resident(dict(H))
+    with pytest.raises(GrammarError, match='closed'):
+        owner['a']
+
+
+def test_an_h_mutated_after_binding_is_refused_where_the_bytes_are_decided(resident_binding):
+    """The per-unit digest is unmoved: ``_require_sealed_unit`` still runs."""
+    handoff, _, H = resident_binding
+    source = bound_source(handoff, H)
+    assert source.capture_sha256()
+    H['a'][0, 0] = 99.0
+    with pytest.raises(GrammarError, match='differs from what capture_sha256|sealed'):
+        encode_kwargs(source)
+    source.hessians.close()
+
+
+def test_a_nonfinite_resident_h_is_refused_on_consumption(resident_binding):
+    handoff, _, H = resident_binding
+    source = bound_source(handoff, H)
+    H['a'][0, 0] = float('nan')
+    with pytest.raises(GrammarError, match='nonfinite'):
+        source.hessians['a']
+    source.hessians.close()
+
+
+def test_a_unit_that_goes_nonfinite_after_a_good_consumption_is_still_refused(resident_binding):
+    """Finiteness is memoised on first use, so this is caught by the digest.
+
+    Which is the point of memoising it: the check that decides the bytes is the
+    commitment comparison, and a NaN written into a bound tensor moves the
+    bytes.  Nothing rests on re-scanning a unit the owner already passed.
+    """
+    handoff, _, H = resident_binding
+    source = bound_source(handoff, H)
+    encode_kwargs(source)
+    H['a'][1, 1] = float('nan')
+    with pytest.raises(GrammarError):
+        encode_kwargs(source)
+    source.hessians.close()
+
+
+def test_an_h_that_is_not_what_the_document_commits_is_refused_at_consumption(resident_binding):
+    """Bound bytes are never trusted: the commitment decides, at the unit."""
+    handoff, _, H = resident_binding
+    wrong = dict(H, a=torch.eye(4) * 5)
+    source = bound_source(handoff, wrong)
+    with pytest.raises(GrammarError):
+        encode_kwargs(source)
+    source.hessians.close()
+
+
+def test_replacing_the_callers_entry_after_binding_does_not_change_what_is_served(resident_binding):
+    """The bound set is fixed at bind, so a later swap cannot reach the encoder."""
+    handoff, _, H = resident_binding
+    caller = dict(H)
+    owner = ReferenceHessians(handoff, canonical_capture=CANONICAL_CAPTURE)
+    owner.bind_resident(caller)
+    caller['a'] = torch.eye(4) * 11
+    served = owner['a']
+    assert served is H['a'], 'the owner must retain the object it was handed'
+    torch.testing.assert_close(served, torch.eye(4) * 3, rtol=0, atol=0)
+    owner.close()
+
+
+def test_resident_hessians_needs_a_reference_document(resident_binding, tmp_path):
+    handoff, _, H = resident_binding
+    legacy = tmp_path / 'capture.pt'
+    torch.save({'H': H, 'provenance': {}}, legacy)
+    with pytest.raises(GrammarError, match='resident_hessians'):
+        ActivationSource.from_capture(legacy, canonical_capture=CANONICAL_CAPTURE, resident_hessians=H)
+
+
+# --- what the run records --------------------------------------------------
+
+def test_the_receipt_says_which_path_ran(resident_binding):
+    handoff, _, H = resident_binding
+    source = bound_source(handoff, H)
+    receipt = source.hessians.receipt()
+    assert receipt['resident_bound'] is True
+    assert receipt['resident_units_observed'] == []
+    source.hessians['a']
+    receipt = source.hessians.receipt()
+    assert receipt['resident_units_observed'] == ['a']
+    assert receipt['loaded_entries'] == 0 and receipt['source_read_bytes'] == 0
+    assert receipt['verified_units'] == [], (
+        'verified_units claims this owner read and compared the bytes, which '
+        'the bound path does not do; observed and authenticated are two claims '
+        'and the receipt must not merge them')
+    source.hessians.close()
+
+
+def test_the_metadata_a_bound_source_adds_is_exactly_hessian_role_and_path(resident_binding):
+    """Named because the merge guard compares every field of this block."""
+    handoff, payload, H = resident_binding
+    plain = ActivationSource(H, {k: v for k, v in payload['provenance'].items()
+                                 if k != 'hessian_role'})
+    source = bound_source(handoff, H)
+    assert source.capture_sha256() == plain.capture_sha256()
+    added = set(source.config_block()['hessian']) - set(plain.config_block()['hessian'])
+    assert added == {'hessian_role', 'path'}
+    assert source.reference_binding() is not None and plain.reference_binding() is None
     source.hessians.close()
