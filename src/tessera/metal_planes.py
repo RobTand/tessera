@@ -507,7 +507,8 @@ def _planes_of(wire, bank: MetalTableBank, rows, cols, rate_max, name: str) -> M
         rep, scales = unit.rep, dict(row_scale=_frozen(unit.scale.numpy()))
         n_rows, arity = rep.rows, 1
     else:
-        unit = prepare_window_lut_compact(wire, rows=rows, cols=cols, device="cpu")
+        unit = prepare_window_lut_compact(wire, rows=rows, cols=cols, device="cpu",
+                                          tail=TAIL_ROWS // int(metadata.grid.arity))
         rep = unit.rep
         if int(rep.runs[-1, 0]) > rate_max:
             raise GrammarError(f"{name}: a column carries rate {int(rep.runs[-1, 0])}, above rate_max {rate_max}")

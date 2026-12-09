@@ -34,7 +34,7 @@ def _prepared(family, kind="uniform", size="compact", bank=None, **kw):
 def _repacked(family, blob, **cut):
     wire = parse_compact_wire(blob, device="cpu", name="w")
     if fx.WIRE_FORMATS[family]["allowable_rungs"]["wire"]["plane"] == "lut16":
-        return prepare_window_lut_compact(wire, device="cpu", **cut)
+        return prepare_window_lut_compact(wire, device="cpu", tail=mp.TAIL_ROWS // wire.metadata.grid.arity, **cut)
     return prepare_window_compact(wire, device="cpu", rate_max=mp.served_metal_formats()[family]["max_rate"], **cut)
 
 
@@ -131,6 +131,31 @@ def test_the_words_are_the_prepared_words_byte_for_byte(family, kind, size):
     assert (planes.n_tiles > 1) == (size == "multitile")
     assert planes.family == family and planes.grid_name == fx.WIRE_FORMATS[family]["grid"]
     mp.validate_metal_planes(planes, bank)
+
+
+@pytest.mark.parametrize("size", ["compact", "multitile"])
+@pytest.mark.parametrize("family", fx.FAMILIES)
+def test_an_e2m1_units_last_tile_is_cut_to_whole_kernel_items(family, size):
+    """tessera#2695: a LUT (E2M1) unit holds whole tiles, then a last tile of whole ``TAIL_ROWS // arity``
+    code rows; a CHANNEL unit (``prepare_window_compact``) keeps whole tiles."""
+    planes, _ = _prepared(family, "mixed", size)
+    tail = mp.TAIL_ROWS // planes.arity if planes.row_scale is None else mp.TILE_ROWS
+    assert planes.rows_p == -(-planes.code_rows // tail) * tail
+    assert planes.words.size == planes.rows_p * planes.tile_words // mp.TILE_ROWS
+
+
+@pytest.mark.parametrize("family", fx.FAMILIES)
+def test_a_last_tile_is_held_whole_or_cut_to_whole_kernel_items(family):
+    planes, bank = _prepared(family, "mixed", "multitile")
+    tail = mp.TAIL_ROWS // planes.arity
+    held = lambda rows_p: _replace(planes, rows_p=rows_p, n_tiles=-(-rows_p // mp.TILE_ROWS), words=_writable_copy(
+        np.zeros(rows_p * planes.tile_words // mp.TILE_ROWS, np.int32)))
+    least = -(-planes.code_rows // tail) * tail
+    for rows_p in range(least, planes.n_tiles * mp.TILE_ROWS + 1, tail):
+        mp.validate_metal_planes(held(rows_p), bank)
+    for rows_p in (least - tail, least + 32, -(-planes.code_rows // mp.TILE_ROWS) * mp.TILE_ROWS + tail):
+        with pytest.raises(GrammarError, match="rows_p"):
+            mp.validate_metal_planes(held(rows_p), bank)
 
 
 @pytest.mark.parametrize("family", fx.FAMILIES)
@@ -426,10 +451,10 @@ GUARDS = [
         p,
         runs=_writable_copy(np.array([[1, 0, p.cols // 2, 0], [3, p.cols // 2, p.cols - p.cols // 2, (p.cols // 2) * 16]], np.int32)),
         tile_words=(p.cols // 2) * 16 + (p.cols - p.cols // 2) * 48,
-        words=_writable_copy(np.zeros(p.n_tiles * ((p.cols // 2) * 16 + (p.cols - p.cols // 2) * 48), np.int32))),
+        words=_writable_copy(np.zeros(p.rows_p * ((p.cols // 2) * 16 + (p.cols - p.cols // 2) * 48) // 512, np.int32))),
      "run_tables"),
     ("runs tile_words mismatch", lambda p, b: _replace(
-        p, tile_words=p.tile_words + 16, words=_writable_copy(np.zeros(p.n_tiles * (p.tile_words + 16), np.int32))),
+        p, tile_words=p.tile_words + 16, words=_writable_copy(np.zeros(p.rows_p * (p.tile_words + 16) // 512, np.int32))),
      "words per tile"),
     ("initial_state out of range", lambda p, b: _replace(p, initial_state=_writable_copy(np.full_like(p.initial_state, 1 << p.window_bits))), "initial_state"),
     ("initial_state negative", lambda p, b: _replace(p, initial_state=_writable_copy(np.full_like(p.initial_state, -1))), "initial_state"),
