@@ -3669,7 +3669,6 @@ ts_py_library(
         "test_span2_start_state.py",
         "test_span_and_lut.py",
         "test_stageprev_acceptance.py",
-        "test_stageprev_probe.py",
         "test_standalone_boundary.py",
         "test_step4_capture_launch.py",
         "test_step4_route_kinds.py",
@@ -13034,7 +13033,6 @@ ts_py_library(
         "test_span2_start_state.py",
         "test_span_and_lut.py",
         "test_stageprev_acceptance.py",
-        "test_stageprev_probe.py",
         "test_standalone_boundary.py",
         "test_step4_capture_launch.py",
         "test_step4_route_kinds.py",
@@ -29172,44 +29170,10 @@ ts_py_library(
     ],
     deps = [
         "//experiments:t8r_speed/ab_stageprev_accept",
-        ":routed_native_support",
-    ],
-)
-
-ts_py_test(
-    name = "test_stageprev_probe",
-    path = "tests/test_stageprev_probe.py",
-    library = ":test_stageprev_probe_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_stageprev_probe.bytes",
-    path = "tests/test_stageprev_probe.py",
-    library = ":test_stageprev_probe_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_stageprev_probe_lib",
-    srcs = [
-        "test_stageprev_probe.py",
-    ],
-    data = [
-        "//experiments:configs/stageprev_793_expected.json",
-    ],
-    deps = [
         "//experiments:t8r_speed/stageprev_probe",
         "//src/tessera:__init__",
         "//src/tessera:routed_fused",
+        ":routed_native_support",
     ],
 )
 
