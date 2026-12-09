@@ -7,6 +7,7 @@ The tests also check plane coverage, shard decode, and routed export bytes.
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import os
 import types
 from functools import cache
@@ -19,10 +20,12 @@ from _tied_vocab import CHOICES, CONFIG, CUDA_CONFIG, KEY, TWO_RUN, cpu_repack, 
 
 from tessera import embedding_export
 
+import tessera.encode
 import tessera.export as export_module
 import tessera.scale_channel
 from tessera import encoder_identity
 from tessera.alphabet import SERIALISABLE_GRIDS
+from tessera.errors import GrammarError
 from tessera.export import DEFAULT_LDLQ_SIGMA, encode_linear, wire_recipe
 from tessera.manifest import BodyKind, ScalePlaneKind
 
@@ -33,6 +36,10 @@ HARNESS = Path(__file__).resolve().parents[1] / "experiments" / "audit_byte_base
 #: module text, so a rewrite of this line fails the test loudly instead of
 #: leaving a stale copy of it silently passing.
 CHANNEL_HOLD = "valid = (A > 0) & (B > 0)"
+
+#: The all-zero-group rule of ``encode._pack_scales`` (tessera#2841), quoted
+#: from the source for the same reason.
+ZERO_GROUP_RULE = "amax_group = amax_group.clamp_min(quiet).clamp_min(1e-30)"
 
 
 @cache
@@ -421,6 +428,54 @@ def test_a_shard_row_decodes_to_its_parent_sliced(layout_blobs):
             f"rows {rows} x columns {cols}: its bytes are stable and wrong, "
             f"which is what a digest alone cannot tell you"
         )
+
+
+def _pack_scales_at(real, rule: str):
+    """``real`` (``encode._pack_scales``) recompiled from its own text with the rule rewritten."""
+    source = inspect.getsource(real)
+    assert source.count(ZERO_GROUP_RULE) == 1, (
+        f"{ZERO_GROUP_RULE!r} appears {source.count(ZERO_GROUP_RULE)} times in "
+        f"encode._pack_scales; this test rewrites that one line"
+    )
+    scope = dict(vars(tessera.encode))
+    exec(source.replace(ZERO_GROUP_RULE, rule), scope)
+    return scope["_pack_scales"]
+
+
+def test_an_s6b_layout_row_catches_the_all_zero_group_rule(monkeypatch, layout_blobs):
+    """Remove the all-zero-group rule of tessera#2841; an S6b row must move.
+
+    The **kept** arm is the fixture's bytes.  The **mutant** arm gives an
+    all-zero group its own ``1e-30`` amax again.  That moves the bytes, or
+    refuses the encode, only for a row that holds an all-zero group beside a
+    nonzero one, so this arm also proves that the row's weights hold one
+    (tessera#2857).  The **copy** arm is the unchanged text, and it must
+    reproduce the kept bytes, or the mutant arm tests another function.
+    """
+    module, blobs = layout_blobs
+    real = tessera.encode._pack_scales      # read before an arm replaces it
+
+    def encode_at(rule, case):
+        monkeypatch.setattr(tessera.encode, "_pack_scales", _pack_scales_at(real, rule))
+        try:
+            return module.encode_layout_case(case)
+        except GrammarError as refusal:
+            return refusal
+
+    s6b = [case for case in module._layout_cases()
+           if case.encode.get("scale_plane") is ScalePlaneKind.S6B]
+    caught = [case for case in s6b
+              if encode_at("amax_group = amax_group.clamp_min(1e-30)", case) != blobs[case.label]]
+    assert caught, (
+        f"S6b layout rows {[case.label for case in s6b]} keep their bytes without "
+        f"the all-zero-group rule {ZERO_GROUP_RULE!r}: no row holds an all-zero "
+        f"32-weight group, so a change to that rule moves real bytes and the "
+        f"harness reports '0 changed'"
+    )
+    assert encode_at(ZERO_GROUP_RULE, caught[0]) == blobs[caught[0].label], (
+        "the recompiled copy of encode._pack_scales does not reproduce the real "
+        "function's bytes, so the mutant arm above proves nothing"
+    )
 
 
 def test_resident_matrix_reaches_piece_major_and_pins_wire_and_bijection():

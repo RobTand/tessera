@@ -1249,17 +1249,19 @@ def _pack_scales(
         raise GrammarError(
             f"expected a 2-D weight, got shape {tuple(weights.shape)}"
         )
-    rows, cols = weights.shape
-    require_scale_groups(cols, group)
-    groups = weights.reshape(rows, -1, group).reshape(-1, group)
-    halves = weights.reshape(rows, -1, half).reshape(-1, half)
+    require_scale_groups(weights.shape[1], group)
+    groups = weights.reshape(-1, group)
+    halves = weights.reshape(-1, half)
     # An all-zero group takes the quietest nonzero group's amax.  Its own is
     # ``1e-30``, about 97 binades under its neighbours, and no E4M3 plane holds
     # that span (``wire.nvfp4_scale_bytes``).  A unit with no nonzero group
-    # keeps ``1e-30``.  A zero half needs no substitute: its ratio is below 1,
-    # so the mantissa clamp gives ``d = 0, m = 0`` (tessera#2841).
+    # keeps ``1e-30``, and a unit with no rows has no group.  A zero half needs
+    # no substitute: its ratio is below 1, so the mantissa clamp gives
+    # ``d = 0, m = 0`` (tessera#2841).
     amax_group = groups.abs().amax(dim=1)
-    quiet = amax_group.masked_fill(amax_group == 0, torch.inf).min().nan_to_num(posinf=0.0)
+    quiet = 0.0
+    if amax_group.numel():
+        quiet = amax_group.masked_fill(amax_group == 0, torch.inf).min().nan_to_num(posinf=0.0)
     amax_group = amax_group.clamp_min(quiet).clamp_min(1e-30)
     amax_half = halves.abs().amax(dim=1).clamp_min(1e-30)
 
@@ -1768,11 +1770,11 @@ def _rtn_sse(groups: torch.Tensor, scale: torch.Tensor, emit: torch.Tensor) -> t
     return ((groups - nearest * scale[:, None]) ** 2).sum(dim=1)
 
 
-class _MxCheck(NamedTuple):
+class _FiniteCheck(NamedTuple):
     finite: torch.Tensor
 
 
-def _run_mx_checks(reqs):
+def _run_finite_checks(reqs):
     return torch.stack([r.finite for r in reqs]).tolist()
 
 
@@ -3409,7 +3411,7 @@ def _encode_unit_steps(
     work = apply_diagonals(rotated, fitted) if fitted else rotated
     # One refusal for every body and scale plane (tessera#2841).
     finite = work.isfinite().all()
-    if not ((yield _MxCheck(finite)) if _batched else bool(finite)):
+    if not ((yield _FiniteCheck(finite)) if _batched else bool(finite)):
         raise GrammarError(
             "nonfinite weights are refused: no scale plane has a word that says "
             "a block held NaN or inf, and no body has a code for one; clean the "
@@ -4841,7 +4843,7 @@ def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
         advance(i, None)
     pass_cache: dict = {}
     batch_operations = {_LutFit: _run_lut_fits, _ChannelInit: _run_channel_inits,
-                        _ChannelRefit: _run_channel_refits, _MxCheck: _run_mx_checks}
+                        _ChannelRefit: _run_channel_refits, _FiniteCheck: _run_finite_checks}
     while True:
         live = [i for i in range(count) if pending[i] is not None]
         if not live:
