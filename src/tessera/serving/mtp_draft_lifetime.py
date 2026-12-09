@@ -1,4 +1,4 @@
-"""Avoid vocabulary storage that stock GLM MTP loading discards before use.
+"""Avoid vocabulary storage that stock GLM and Qwen4 MTP loading discards or duplicates.
 
 The target must NOT be exposed to draft loading or post-processing. Parameter-
 free placeholders survive only until stock unconditional MTP target sharing.
@@ -10,6 +10,15 @@ sources match none of them declines: it loads the stock way and logs that the
 saving is absent (tessera#749). A recognized interface that misbehaves (a
 changed signature, an unsupported target layout, sharing that leaves a
 placeholder behind) still fails closed.
+
+QWEN4 (tessera#2747, vLLM ``dae9b505a``). ``Qwen4ExpMTP`` builds an unquantized
+``lm_head`` and ``embed_tokens``, fills them from the target's tensors, and stock
+``load_eagle_model`` replaces both with the target's modules (PP=1, no ``has_own_*``
+flag, no weight read). So the load fills two vocabulary copies (2 x 1.02 GB BF16)
+only to drop them, and a Tessera head's or embedding's wire tensors reach modules
+with no parameter for them. Both become placeholders whose tensors the draft load
+skips; this module verifies that stock installed the target's modules. It binds
+nothing and reads no weight, so any target vocabulary owner works.
 """
 from __future__ import annotations
 
@@ -125,13 +134,87 @@ class _DraftLoad:
     def intercepted(self) -> set[str]:
         return {"model.embed_tokens"} | (self.heads if self.draft_heads else set())
 
+    def expected(self, head: bool) -> set[str]:
+        """The construction prefixes this load turns into placeholders."""
+        return self.heads if head else {"model.embed_tokens"}
+
+    def accepts(self, values: dict, head: bool) -> bool:
+        """Whether an intercepted construction is the one the interface builds."""
+        return (values.get("num_embeddings") == self.vocab_size
+                and values.get("embedding_dim") == self.hidden_size
+                and (not head or values.get("quant_config") is self.quant_config))
+
     @cached_property
     def shared_weights(self) -> set[str]:
         return (glm_mtp_vocab_weights(self.first_layer, self.layer_count, head=False)
                 | glm_mtp_vocab_weights(self.first_layer, self.layer_count, head=True))
 
 
-_LOAD: ContextVar[_DraftLoad | None] = ContextVar("tessera_mtp_draft_load", default=None)
+#: tessera#2747: the modules the Qwen4ExpMTP patch reads, rebinds or relies on. sha256 of
+#: each at vLLM ``dae9b505a`` (cell image ``8bcb1465…``); the draft module matched the
+#: image's own copy (Smoke 2 ``srcdump2``).
+_QWEN4_MODULES = (
+    "vllm.models.qwen4_exp.nvidia.mtp",
+    "vllm.v1.worker.gpu.spec_decode.mtp.speculator",
+    "vllm.v1.worker.gpu.spec_decode.eagle.utils",
+    "vllm.model_executor.layers.vocab_parallel_embedding",
+    "vllm.models.qwen4_exp.nvidia.low_latency_gemm",
+    "vllm.model_executor.model_loader.base_loader",
+    "vllm.model_executor.model_loader.utils",
+)
+_QWEN4_DIGESTS = (
+    "5de0c296fc30d7cd7bad6440d6d5b4b7e1801dcd3d3b474d8f40e64f757d2eb3",
+    "f622a9b19e787065cb16ca91e375c0f7f8187721f33dd0ecf58cd20657f7737c",
+    "524af010b515daeb11c522bccebee0b376be9c800efa814ac41bd5b121c24968",
+    "0501f71ac962c44bfb20bd1eb6b631e1321dfa53f4f5b2c10bd6dbab3af55545",
+    "ef7891fed11635f8372b2af451da2a02c56ef0118cf9949a76041acb4a667c5c",
+    "3139ad5e6e5b0acdc0e0e789fe9a6198af7832d6f165cba6a160fc62f630e394",
+    "3e468a60683e12b1cd19242358d8fe555ed97ffe8ccf2bf14480b18d6de66f5d",
+)
+_QWEN4_DRAFT_ARCHITECTURE = "Qwen4ExpMTP"
+
+
+@dataclass
+class _Qwen4DraftLoad:
+    """One Qwen4ExpMTP draft load and the target vocabulary modules it shares."""
+    embedding: Any
+    head: Any
+    vocab_size: int
+    hidden_size: int
+    remap: Any  # the draft module's own checkpoint-name rule
+    constructed: list[str] = field(default_factory=list)
+
+    def expected(self, head: bool) -> set[str]:
+        # Qwen4ExpMTP: ``ParallelLMHead(..., prefix="lm_head")`` and a prefix-less
+        # ``VocabParallelEmbedding`` in its predictor.
+        return {"lm_head"} if head else {""}
+
+    def accepts(self, values: dict, head: bool) -> bool:
+        return (values.get("num_embeddings") == self.vocab_size
+                and values.get("embedding_dim") == self.hidden_size
+                and values.get("quant_config") is None)
+
+    def shared(self, name: str) -> bool:
+        """Whether a checkpoint tensor belongs to a vocabulary the target already holds."""
+        mapped = self.remap(name)
+        if mapped is None:
+            return False
+        if mapped.startswith("model.embed_tokens."):
+            # The draft strips a wrapping language-model prefix before its own rules, so a
+            # dedicated tensor may arrive as model.language_model.mtp.embed_tokens.*.
+            bare = next((name.removeprefix(wrap) for wrap in ("model.language_model.",
+                                                               "language_model.")
+                         if name.startswith(wrap)), name)
+            if bare.startswith(("mtp.", "model.mtp.")):
+                raise RuntimeError(
+                    f"Tessera Qwen4 MTP: the checkpoint carries a dedicated draft embedding "
+                    f"{name!r} although mtp_use_dedicated_embeddings is False")
+            return True
+        return mapped.startswith("lm_head.")
+
+
+_LOAD: ContextVar[_DraftLoad | _Qwen4DraftLoad | None] = ContextVar(
+    "tessera_mtp_draft_load", default=None)
 _INSTALL_LOCK = RLock()
 
 
@@ -376,15 +459,11 @@ def _constructor(original: Any, *, head: bool) -> Any:
             bound.apply_defaults()
             values = bound.arguments
             prefix = values.get("prefix")
-            expected = state.heads if head else {"model.embed_tokens"}
-            if prefix not in expected:
+            if prefix not in state.expected(head):
                 # Other vocab constructions remain real; verified source and
-                # exact counts below keep a changed GLM construction fail-closed.
+                # exact counts below keep a changed construction fail-closed.
                 return original(*args, **kwargs)
-            if (values.get("num_embeddings") != state.vocab_size
-                    or values.get("embedding_dim") != state.hidden_size
-                    or (head and values.get("quant_config") is not state.quant_config)
-                    or prefix in state.constructed):
+            if not state.accepts(values, head) or prefix in state.constructed:
                 raise RuntimeError("Tessera MTP unsupported vocabulary constructor shape/interface")
             state.constructed.append(prefix)
             return _UnallocatedVocabulary()
@@ -449,12 +528,152 @@ def draft_load_rename() -> tuple[str, str] | None:
     return None if match is None else match[0].draft_load_rename
 
 
+def _qwen4_eligible(config: Any, config_module: str) -> bool:
+    """A Tessera serve whose MTP draft is Qwen4ExpMTP with the target's own vocabularies.
+
+    A dedicated draft embedding or tied embeddings are not the inspected
+    construction; such a serve loads the draft the stock way.
+    """
+    speculative = getattr(config, "speculative_config", None)
+    draft = getattr(speculative, "draft_model_config", None)
+    text = getattr(draft, "hf_text_config", None)
+    return (getattr(speculative, "method", None) == "mtp"
+            and getattr(getattr(draft, "hf_config", None), "architectures", None)
+            == [_QWEN4_DRAFT_ARCHITECTURE]
+            and getattr(text, "mtp_use_dedicated_embeddings", None) is False
+            and getattr(text, "tie_word_embeddings", None) is False
+            and type(getattr(config, "quant_config", None)).__module__ == config_module)
+
+
+def _qwen4_target_load(config: Any, target: Any, remap: Any) -> _Qwen4DraftLoad:
+    """The target vocabulary modules a Qwen4ExpMTP draft shares, or raise.
+
+    Modules, never weights: a Tessera head or embedding holds no ``weight``.
+    The head is the one stock ``get_target_lm_head`` installs.
+    """
+    from vllm.distributed import (
+        get_pp_group,
+        get_tensor_model_parallel_rank,
+        get_tensor_model_parallel_world_size,
+    )
+    from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+
+    if get_pp_group().world_size != 1 or getattr(config, "lora_config", None) is not None:
+        raise RuntimeError("Tessera Qwen4 MTP vocabulary sharing requires PP=1 without LoRA")
+    language = target.get_language_model() if hasattr(target, "get_language_model") else target
+    embed = getattr(getattr(language, "model", None), "embed_tokens", None)
+    head = getattr(language, "lm_head", None) or getattr(target, "lm_head", None)
+    text = config.speculative_config.draft_model_config.hf_text_config
+    if (not isinstance(embed, VocabParallelEmbedding) or head is None
+            or embed.num_embeddings != text.vocab_size or embed.org_vocab_size != text.vocab_size
+            or embed.embedding_dim != text.hidden_size
+            or embed.tp_size != get_tensor_model_parallel_world_size()
+            or embed.tp_rank != get_tensor_model_parallel_rank()):
+        raise RuntimeError("Tessera Qwen4 MTP: the target vocabulary does not fit the draft's "
+                           "construction, so the draft cannot share it")
+    return _Qwen4DraftLoad(embed, head, text.vocab_size, text.hidden_size, remap)
+
+
+def _verify_qwen4_sharing(draft: Any, state: _Qwen4DraftLoad) -> None:
+    """Refuse unless stock replaced both placeholders with the target's own modules."""
+    if (sorted(state.constructed) != ["", "lm_head"]
+            or getattr(draft, "lm_head", None) is not state.head
+            or getattr(getattr(draft, "model", None), "embed_tokens", None) is not state.embedding
+            or any(isinstance(module, _UnallocatedVocabulary) for module in draft.modules())):
+        raise RuntimeError("Tessera Qwen4 MTP: stock loading did not replace both vocabulary "
+                           "placeholders with the target's head and embedding")
+
+
+def _wrap_qwen4_load(original: Any, *, config_module: str, remap: Any) -> Any:
+    @wraps(original)
+    def load(self, target_model, *args, **kwargs):
+        state = (_qwen4_target_load(self.vllm_config, target_model, remap)
+                 if _qwen4_eligible(self.vllm_config, config_module) else None)
+        token = _LOAD.set(state)
+        try:
+            draft = original(self, target_model, *args, **kwargs)
+        finally:
+            _LOAD.reset(token)
+        if state is not None:
+            _verify_qwen4_sharing(draft, state)
+        return draft
+    return load
+
+
+# One slot: the module objects a Qwen4 resolution saw, and whether they matched.
+_QWEN4_RESOLVED: list[Any] = [None, None]
+
+
+def _qwen4_modules() -> tuple[Any, ...] | None:
+    """The pinned Qwen4 modules when every source digest matches, else None (logged once)."""
+    seen = tuple(_import(name) for name in _QWEN4_MODULES)
+    key, result = _QWEN4_RESOLVED
+    if key is not None and all(a is b for a, b in zip(key, seen, strict=True)):
+        return result
+    reason, result = None, seen
+    missing = [name for name, module in zip(_QWEN4_MODULES, seen) if module is None]
+    if missing:
+        reason = "not importable: " + ", ".join(missing)
+    elif not getattr(seen[0], "_tessera_mtp_lifetime", False):
+        try:
+            for module, digest in zip(seen, _QWEN4_DIGESTS, strict=True):
+                require_source_digest(module, digest)
+        except RuntimeError as exc:
+            reason = str(exc)
+    if reason is not None:
+        result = None
+        _log.warning("Tessera Qwen4 MTP draft vocabulary sharing absent: the running vLLM is "
+                     "not the inspected dae9b505a interface, so the draft loads the stock way "
+                     "(tessera#2747). %s", reason)
+    _QWEN4_RESOLVED[:] = [seen, result]
+    return result
+
+
+def _install_qwen4(config_module: str) -> None:
+    modules = _qwen4_modules()
+    if modules is None:
+        return
+    qwen4, speculator = modules[0], modules[1]
+    if getattr(qwen4, "_tessera_mtp_lifetime", False):
+        return
+    for method, names in (
+        (speculator.MTPSpeculator.load_draft_model,
+         ("self", "target_model", "target_attn_layer_names")),
+        (qwen4.Qwen4ExpMTP.load_weights, ("self", "weights")),
+    ):
+        if tuple(inspect.signature(method).parameters) != names:
+            raise RuntimeError("Tessera Qwen4 MTP unsupported draft load signature")
+    original_weights = qwen4.Qwen4ExpMTP.load_weights
+
+    @wraps(original_weights)
+    def load_weights(self, weights):
+        state = _LOAD.get()
+        if not isinstance(state, _Qwen4DraftLoad):
+            return original_weights(self, weights)
+        return original_weights(self, ((name, weight) for name, weight in weights
+                                       if not state.shared(name)))
+
+    qwen4.ParallelLMHead = _constructor(qwen4.ParallelLMHead, head=True)
+    qwen4.VocabParallelEmbedding = _constructor(qwen4.VocabParallelEmbedding, head=False)
+    qwen4.Qwen4ExpMTP.load_weights = load_weights
+    speculator.MTPSpeculator.load_draft_model = _wrap_qwen4_load(
+        speculator.MTPSpeculator.load_draft_model, config_module=config_module,
+        remap=qwen4._remap_mtp_weight_name)
+    qwen4._tessera_mtp_lifetime = True
+    _log.info("Tessera Qwen4 MTP draft shares the target lm_head and embed_tokens "
+              "(interface dae9b505a)")
+
+
 def install_for_current_config(config_module: str) -> None:
     """Called during target construction, before either stock drafter loads."""
     from vllm import config as vllm_config
 
     getter = getattr(vllm_config, "get_current_vllm_config_or_none", None)
     current = getter() if getter is not None else None
+    if _qwen4_eligible(current, config_module):
+        with _INSTALL_LOCK:
+            _install_qwen4(config_module)
+        return
     if not _eligible(current, config_module):
         return
     with _INSTALL_LOCK:
