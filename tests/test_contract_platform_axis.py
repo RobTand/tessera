@@ -251,10 +251,13 @@ def test_v46_publishes_the_e4m3_instruction_library(contract):
     one more ``native_extensions`` entry and two lane-bearing launch rows.
     v46 kept both rows in ``scheme.EXPERIMENTAL_LAUNCHES``; v47 attests them
     (below)."""
+    from tessera.serving.dispatch_spec import WINDOW_CLASS_LAUNCHES
+
     assert int(contract["contract_version"]) >= 46
     by_name = {e["module_name_prefix"]: e for e in contract["native_extensions"]}
     mma = by_name["tessera_routed_fused_mma_e4m3"]
-    assert mma["lane"]["decoder"] == "native_routed_fused_window_e4m3mma"
+    # v85 (tessera#1239): the decoder the class launch stamps, not the retired fused name.
+    assert mma["lane"]["decoder"] == WINDOW_CLASS_LAUNCHES["e4m3mma"]["decoder"]
     assert mma["lane"]["requires"]["column_rates_routed_moe"] == list(range(1, 9))
     assert mma["source"] == by_name["tessera_routed_fused_e4m3"]["source"]
 
