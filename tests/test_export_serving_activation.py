@@ -118,6 +118,17 @@ def test_fit_tp_refuses_the_routed_stack_the_loader_refuses(grid, operator):
     assert str(writer.value) == str(loader.value)
 
 
+def test_the_full_k_rule_has_one_home_below_serving():
+    """#2803: ``fragment_geometry`` asks this rule with no ``metadata`` or
+    ``serving`` edge, so the rule and its table live in a leaf. The old import
+    paths keep the same objects."""
+    from tessera import activation_operators, metadata
+    from tessera.serving import scheme
+
+    assert scheme.require_full_activation_k is activation_operators.require_full_activation_k
+    assert metadata.ACTIVATION_OPERATORS is activation_operators.ACTIVATION_OPERATORS
+
+
 def test_an_unquantized_activation_has_no_full_k_scale():
     """BF16 routes quantize no activation, so no K cut can need a collective;
     the writer asks the rule of every routed stack, BF16 included."""

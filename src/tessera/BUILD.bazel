@@ -98,6 +98,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "activation_operators",
+    srcs = [
+        "activation_operators.py",
+    ],
+)
+
+ts_py_library(
     name = "activation_source",
     srcs = [
         "activation_source.py",
@@ -1033,6 +1040,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":structure",
     ],
 )
@@ -2719,6 +2727,7 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":activation_operators",
         ":errors",
         ":expert_classes",
         ":fused",

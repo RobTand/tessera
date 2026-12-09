@@ -7720,6 +7720,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:activation_operators",
         "//src/tessera:cached_unit",
         "//src/tessera:errors",
         "//src/tessera:export",
@@ -10960,6 +10961,7 @@ ts_py_library(
         "//src/tessera:__init__.py",
         "//src/tessera:_alphabet_rs.py",
         "//src/tessera:_encode_tables.py",
+        "//src/tessera:activation_operators.py",
         "//src/tessera:activation_source.py",
         "//src/tessera:alphabet.py",
         "//src/tessera:arithmetic_models.py",
