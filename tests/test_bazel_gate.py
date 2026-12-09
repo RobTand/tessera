@@ -63,9 +63,12 @@ def test_build_lock_and_gate_workflow_changes_test_everything(path):
     assert decision['build'] == ['//...'] and decision['all_scopes']
 
 
-def test_declared_test_inputs_select_by_impact():
-    decision = plan(['tools/bazel/test_inputs.bzl'], ['//tests:test_export'])
+@pytest.mark.parametrize('path', ['tools/bazel/test_inputs.bzl', 'tools/bazel/bytes_lane.bzl'])
+def test_tables_of_rule_attributes_select_by_impact(path):
+    """bazel-diff sees what they change; an edit that changes no rule hash still tests everything."""
+    decision = plan([path], ['//tests:test_export'], used=USED | {path})
     assert decision['selection'] == 'impacted' and decision['selected'] == ['//tests:test_export']
+    assert plan([path], used=USED | {path})['selection'] == 'fallback'
 
 
 def test_another_workflow_is_an_ordinary_input():
