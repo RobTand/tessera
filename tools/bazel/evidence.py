@@ -524,7 +524,7 @@ class Evidence:
         # tessera._dev.source_dependencies also follows a base that arrives
         # through a parameter with a default (`root / "src" / "tessera"`).
         try:
-            found, _, _ = sd.file_imports(tree, absolute, self.root)
+            found, _, _ = sd.file_imports(tree, absolute, self.root, scanner=scanner)
         except (OSError, ValueError, TypeError, RecursionError):
             found = set()
         for value in found:
