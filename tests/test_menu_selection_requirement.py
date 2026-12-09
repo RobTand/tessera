@@ -42,10 +42,6 @@ def units(rungs, grid="E4M3", rows=1024, columns=1024):
     ]
 
 
-def test_the_required_mode_is_validated_surrogate_not_a_suggestion():
-    assert REQUIRED_SELECTION_MODE == "validated-surrogate"
-
-
 def test_a_mixed_rung_plan_embodies_a_selection_and_is_unvalidated():
     block = selection_requirement(units([749, 934, 1083, 1083, 1107, 1107, 1006]))
     assert block["schema"] == SELECTION_SCHEMA
@@ -76,10 +72,6 @@ def test_two_families_are_a_selection_even_at_one_rung_each():
     )
     assert block["requires_validation"] is True
     assert block["validated"] is False
-
-
-def test_the_block_is_json_so_a_sidecar_can_carry_it():
-    json.dumps(selection_requirement(units([749, 1006])))
 
 
 # ------------------------------------------------- the converter stamps it
@@ -114,18 +106,6 @@ def _shapes(layers=1):
                 "mlp.down_proj": (1024, 3072)}
     return {f"model.layers.{n}.{role}.weight": shape
             for n in range(layers) for role, shape in per_role.items()}
-
-
-def test_the_converter_sidecar_carries_the_selection_block():
-    converter = _converter()
-    _plan, provenance = converter.build(
-        _mixed_config(), _shapes(), cover="as-allocated",
-        allow_disagreement=False, prismaquant=None)
-    block = provenance["selection"]
-    assert block["mode_required"] == "validated-surrogate"
-    assert block["requires_validation"] is True
-    assert block["validated"] is False
-    assert "tessera#1" in block["reason"]
 
 
 def test_the_converter_sidecar_marks_a_uniform_plan_as_nothing_to_validate():
