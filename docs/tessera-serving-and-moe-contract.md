@@ -1015,9 +1015,9 @@ fingerprint needs is *which serve ran instead*, and that differs by residency:
 on every route record; `streamed` decodes inside a traced forward, where that
 path's data-dependent shapes cannot run, and refuses outright. So an absent
 `.so` together with a streamed route record is an *impossible pair* — a stronger
-check than a boolean can express. `nvfp4_route` gates on this block
-(`ext.substitutes_when_unavailable`) rather than on a mode comparison of its
-own, the same way `loader_axes` is checked against `sharding.ROUTE_TP_AXES`.
+check than a boolean can express. `nvfp4_route` gated on this block
+(`ext.substitutes_when_unavailable`) until the span-2 decoder retired. The helper
+is deleted: no route called it any more (tessera#1239).
 
 **The table is derived, not typed beside the code.** `module_name_prefix` is the
 constant `ext._load_locked` itself passes to `cpp_extension.load`, and

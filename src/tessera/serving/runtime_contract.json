@@ -1,6 +1,6 @@
 {
  "schema": "tessera.runtime-contract.v1",
- "contract_version": 84,
+ "contract_version": 85,
  "quant_method": {
   "canonical": "tessera",
   "accepted": [
@@ -165,7 +165,7 @@
     "TESSERA_FP8"
    ],
    "lane": {
-    "decoder": "native_routed_fused_window",
+    "decoder": "native_routed_window_classes",
     "requires": {
      "column_rates": [
       1,
@@ -204,12 +204,12 @@
    },
    "when_unavailable": {
     "resident": {
-     "status": "substituted",
-     "decoder": "native_window_moe_compact"
+     "status": "refused",
+     "decoder": null
     },
     "streamed": {
-     "status": "substituted",
-     "decoder": "native_window_moe_compact"
+     "status": "refused",
+     "decoder": null
     }
    }
   },
@@ -223,7 +223,7 @@
     "TESSERA_FP8"
    ],
    "lane": {
-    "decoder": "native_routed_fused_window_e4m3mma",
+    "decoder": "native_routed_window_classes_e4m3mma",
     "requires": {
      "column_rates": [
       1,
@@ -262,12 +262,12 @@
    },
    "when_unavailable": {
     "resident": {
-     "status": "substituted",
-     "decoder": "native_window_moe_compact"
+     "status": "refused",
+     "decoder": null
     },
     "streamed": {
-     "status": "substituted",
-     "decoder": "native_window_moe_compact"
+     "status": "refused",
+     "decoder": null
     }
    }
   },
@@ -281,7 +281,7 @@
     "TESSERA_BF16"
    ],
    "lane": {
-    "decoder": "native_routed_fused_window_bf16",
+    "decoder": "native_routed_window_classes_bf16",
     "requires": {
      "column_rates": [
       1,
@@ -326,12 +326,12 @@
    },
    "when_unavailable": {
     "resident": {
-     "status": "substituted",
-     "decoder": "native_window_moe_compact_bf16"
+     "status": "refused",
+     "decoder": null
     },
     "streamed": {
-     "status": "substituted",
-     "decoder": "native_window_moe_compact_bf16"
+     "status": "refused",
+     "decoder": null
     }
    }
   },
@@ -16218,6 +16218,11 @@
   }
  },
  "changelog": [
+  {
+   "contract_version": 85,
+   "date": "2026-12-08",
+   "change": "The three fused routed window libraries publish what a routed stack does (tessera#1239, tessera#2371). v74-v84 published, for tessera_routed_fused_e4m3, tessera_routed_fused_mma_e4m3 and tessera_routed_fused_value, when_unavailable 'substituted' with decoder native_window_moe_compact (native_window_moe_compact_bf16 for the value library) in both residencies, and lane.decoder native_routed_fused_window, native_routed_fused_window_e4m3mma and native_routed_fused_window_bf16. No route does that. FusedRoutedWindowMoE.from_bundles builds the library at load and has no compact substitute, and moe_route calls PackedWindowMoeBundles.adapter with no catch, so a routed stack without the library refuses at load. A stack on the library stamps its class launch's decoder (dispatch_spec.WINDOW_CLASS_LAUNCHES). v85 publishes when_unavailable 'refused' with decoder null in both residencies, as the E2M1 row does, and lane.decoder native_routed_window_classes, native_routed_window_classes_e4m3mma and native_routed_window_classes_bf16, read from tessera.routed_window_launch, the one source the launch table and telemetry also read. A census that counts a lane by lane.decoder (census.lane_engagement) now counts the name the route stamps, not a name nothing writes. LIMIT: when_unavailable has no structure axis. A dense module that the library's dense identity would take keeps the Triton window GEMM when the build fails (native_window._decide_lane), so a dense-only serve exists without the library; tessera#2754 owns that decision. ext.substitutes_when_unavailable is deleted: no route called it, and the one lane that substitutes (tessera_window_gemv) substitutes in both residencies, so a gate on it could not branch. v79-v84 documents validate on the rows they published (ext.native_extensions_for_version). Consumers that pin the contract (PrismaQuant's serving_native_extensions) move to v85 separately."
+  },
   {
    "contract_version": 84,
    "date": "2026-12-07",

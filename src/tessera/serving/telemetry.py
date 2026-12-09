@@ -80,6 +80,7 @@ import torch
 
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_DECODERS
 from ..regdirect_launch import REGDIRECT_T2_PAIR
+from ..routed_window_launch import ROUTED_WINDOW_CLASS_DECODERS
 from .flags import latched_path
 from ..e4m3_operands import COMPACT_F16_DECODER as DECODER_NATIVE_WINDOW_MOE_COMPACT_F16
 from .dispatch_spec import DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, DENSE_WINDOW_NVFP4_T2, ROUTED_WINDOW_NVFP4_T2
@@ -218,9 +219,8 @@ DECODER_NATIVE_FUSED_WINDOW_DENSE_E4M3MMA = "native_fused_window_dense_e4m3mma"
 #: different launch and accumulation order, so its own string.
 DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3 = "native_window_decode_once_e4m3"
 # Actual execution identities only; no serving contract row is qualified here.
-DECODER_NATIVE_ROUTED_WINDOW_CLASSES = "native_routed_window_classes"
-DECODER_NATIVE_ROUTED_WINDOW_CLASSES_E4M3MMA = "native_routed_window_classes_e4m3mma"
-DECODER_NATIVE_ROUTED_WINDOW_CLASSES_BF16 = "native_routed_window_classes_bf16"
+DECODER_NATIVE_ROUTED_WINDOW_CLASSES, DECODER_NATIVE_ROUTED_WINDOW_CLASSES_E4M3MMA, \
+    DECODER_NATIVE_ROUTED_WINDOW_CLASSES_BF16 = map(ROUTED_WINDOW_CLASS_DECODERS.get, ("e4m3", "e4m3mma", "value"))
 #: Paired WINDOW LUT16 on native block-scaled FP4, not the retired TCQ lane.
 DECODER_NATIVE_FUSED_WINDOW_DENSE_E2M1 = "native_fused_window_dense_e2m1"
 DECODER_NATIVE_ROUTED_FUSED_WINDOW_E2M1 = "native_routed_fused_window_e2m1"

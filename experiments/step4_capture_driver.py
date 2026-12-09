@@ -103,7 +103,7 @@ try:
     record["native_extensions"] = [
         {"module_name_prefix": e["module_name_prefix"], "filename_glob": e["filename_glob"],
          "routes": list(e["routes"]),
-         "substitutes_when_unavailable": ext.substitutes_when_unavailable(mode, e["module_name_prefix"])}
+         "substitutes_when_unavailable": e["when_unavailable"][mode]["status"] == ext.FALLBACK_SUBSTITUTED}
         for e in ext.NATIVE_EXTENSIONS]
     launches = {}
     for family in families:

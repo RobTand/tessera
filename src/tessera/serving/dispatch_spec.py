@@ -13,6 +13,7 @@ from ..rdna_regdirect_launch import (
     rdna_shape_reason,
 )
 from ..regdirect_launch import REGDIRECT_T2_PAIR
+from ..routed_window_launch import ROUTED_WINDOW_CLASS_DECODERS
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT,
     NVFP4_T2, ROUTES as PRODUCER_ROUTES, TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4,
@@ -446,10 +447,10 @@ def _window_class_launch(contract, decoder, lane):
 
 
 WINDOW_CLASS_LAUNCHES = {
-    "e4m3": _window_class_launch(FP8_ACTIVATION_CONTRACT, "native_routed_window_classes", None),
-    "e4m3mma": _window_class_launch(FP8_ACTIVATION_CONTRACT, "native_routed_window_classes_e4m3mma",
-                                    "tessera_routed_fused_mma_e4m3"),
-    "value": _window_class_launch(BF16_ACTIVATION_CONTRACT, "native_routed_window_classes_bf16", None),
+    library: _window_class_launch(contract, ROUTED_WINDOW_CLASS_DECODERS[library], lane)
+    for library, contract, lane in (("e4m3", FP8_ACTIVATION_CONTRACT, None),
+                                    ("e4m3mma", FP8_ACTIVATION_CONTRACT, "tessera_routed_fused_mma_e4m3"),
+                                    ("value", BF16_ACTIVATION_CONTRACT, None))
 }
 
 
