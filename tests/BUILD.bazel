@@ -2773,7 +2773,6 @@ ts_py_test(
         "//experiments:box_power_window",
         "//experiments:routed_pair_oracle",
         ":test_native_pybind_owner_epoch_lib",
-        ":test_value_prefetch_matrix_epoch_lib",
         ":test_value_prefetch_numeric_lib",
     ],
     lane = "torch",
@@ -2797,7 +2796,6 @@ ts_py_test(
         "//experiments:box_power_window",
         "//experiments:routed_pair_oracle",
         ":test_native_pybind_owner_epoch_lib",
-        ":test_value_prefetch_matrix_epoch_lib",
         ":test_value_prefetch_numeric_lib",
     ],
     lane = "bytes",
@@ -3722,7 +3720,6 @@ ts_py_library(
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
-        "test_value_prefetch_matrix_epoch.py",
         "test_value_prefetch_numeric.py",
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
@@ -13082,7 +13079,6 @@ ts_py_library(
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
-        "test_value_prefetch_matrix_epoch.py",
         "test_value_prefetch_numeric.py",
         "test_vllm_stub_cohort_isolation.py",
         "test_window_best_tile.py",
@@ -32910,53 +32906,11 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_value_prefetch_matrix_epoch",
-    path = "tests/test_value_prefetch_matrix_epoch.py",
-    library = ":test_value_prefetch_matrix_epoch_lib",
-    deps = [
-        ":test_native_pybind_owner_epoch_lib",
-        ":test_value_prefetch_numeric_lib",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_value_prefetch_matrix_epoch.bytes",
-    path = "tests/test_value_prefetch_matrix_epoch.py",
-    library = ":test_value_prefetch_matrix_epoch_lib",
-    deps = [
-        ":test_native_pybind_owner_epoch_lib",
-        ":test_value_prefetch_numeric_lib",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_value_prefetch_matrix_epoch_lib",
-    srcs = [
-        "test_value_prefetch_matrix_epoch.py",
-    ],
-    deps = [
-        "//experiments:t8r_speed/value_prefetch_numeric",
-        ":routed_fused_window_support",
-    ],
-)
-
-ts_py_test(
     name = "test_value_prefetch_numeric",
     path = "tests/test_value_prefetch_numeric.py",
     library = ":test_value_prefetch_numeric_lib",
     deps = [
         ":test_native_pybind_owner_epoch_lib",
-        ":test_value_prefetch_matrix_epoch_lib",
     ],
     lane = "torch",
     args = [
@@ -32971,7 +32925,6 @@ ts_py_test(
     library = ":test_value_prefetch_numeric_lib",
     deps = [
         ":test_native_pybind_owner_epoch_lib",
-        ":test_value_prefetch_matrix_epoch_lib",
     ],
     lane = "bytes",
     args = [
@@ -32992,6 +32945,7 @@ ts_py_library(
         "//src/tessera:routed_fused",
         "//src/tessera:window_gemm",
         ":declared_inputs_support",
+        ":routed_fused_window_support",
         ":window_gemm_grouped_support",
     ],
 )
