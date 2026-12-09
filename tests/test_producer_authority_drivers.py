@@ -88,12 +88,6 @@ def declared_drivers() -> list[str]:
     return sorted(found)
 
 
-def test_the_contract_lists_exactly_the_drivers_that_declare_the_option():
-    published = load_serving_contract()["producer_interface"]["reuse_authority"]
-    assert published["option"] == producer_authority.OPTION
-    assert published["drivers"] == declared_drivers()
-
-
 def test_the_scanner_sees_both_import_spellings():
     assert declares_the_option(
         "from tessera import producer_authority\nproducer_authority.add_argument(p)\n")
@@ -166,12 +160,17 @@ DRIVERS = {
 }
 
 
-def test_every_listed_driver_but_the_exporter_is_exercised_here():
-    # The exporter's reference and rooted-bundle intake is exercised in
-    # test_rooted_cached_bundle.py and test_reuse_authority_boundary.py;
-    # the shim's entry point is exercised in test_serving_plan_schema.py.
+def test_the_contract_lists_exactly_the_drivers_that_declare_the_option_and_each_is_exercised():
+    # One tree scan serves both equalities. The exporter's reference and
+    # rooted-bundle intake is exercised in test_rooted_cached_bundle.py and
+    # test_reuse_authority_boundary.py; the shim's entry point is exercised in
+    # test_serving_plan_schema.py.
+    declared = declared_drivers()
+    published = load_serving_contract()["producer_interface"]["reuse_authority"]
+    assert published["option"] == producer_authority.OPTION
+    assert published["drivers"] == declared
     assert (set(DRIVERS) | {"src/tessera/export_serving.py"}
-            | set(SHIM_DRIVERS)) == set(declared_drivers())
+            | set(SHIM_DRIVERS)) == set(declared)
 
 
 @pytest.mark.parametrize("driver", sorted(DRIVERS))
