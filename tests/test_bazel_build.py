@@ -684,3 +684,47 @@ def test_serving_moe_route_support_declares_importorskip_tessera_deps():
             '//src/tessera:fused', '//src/tessera:stock'} <= moe_deps
     nvfp4_deps = set(libraries['test_bench_routed_load_nvfp4_lib'].get('deps', ()))
     assert {'//src/tessera:alphabet', '//src/tessera:export', '//src/tessera:fused'} <= nvfp4_deps
+
+
+def _bazel_rules():
+    """{label: (deps, data)} for every rule the committed BUILD files declare."""
+    rules = {}
+    builds = subprocess.run(['git', 'ls-files', '*BUILD.bazel'], cwd=ROOT, text=True,
+                            capture_output=True, check=True).stdout.split()
+    for build in builds:
+        package = str(Path(build).parent).removeprefix('.')
+        absolute = lambda label: label if label.startswith('//') else f'//{package}:{label.lstrip(":")}'
+        for statement in ast.parse((ROOT / build).read_text()).body:
+            call = getattr(statement, 'value', None)
+            fields = {field.arg: field.value for field in getattr(call, 'keywords', ())}
+            if isinstance(call, ast.Call) and isinstance(fields.get('name'), ast.Constant):
+                labels = lambda key: {absolute(item.value) for item in getattr(fields.get(key), 'elts', ())
+                                      if isinstance(item, ast.Constant)}
+                rules[absolute(fields['name'].value)] = labels('deps'), labels('data')
+    return rules
+
+
+def test_a_table_sliced_into_test_arguments_is_no_shared_test_input():
+    """build_files.py passes each test its slice of these tables as arguments, so
+    an edit reruns only the tests whose slice moved. A shared test dep that
+    carries a table reruns every test (#2862)."""
+    build_files = _load('build_files', 'tools/bazel/build_files.py')
+    sliced = {'//' + path.replace('/', ':', 1)
+              for path in (build_files.BUDGET, build_files.DURATIONS, build_files.QUARANTINE)}
+    rules = _bazel_rules()
+    assert sliced <= set().union(*(data for _, data in rules.values()))
+    names = {}
+    for path in ('tools/bazel/lanes.bzl', 'tools/bazel/python.bzl'):
+        names |= {target.id: node.value for node in ast.parse((ROOT / path).read_text()).body
+                  if isinstance(node, ast.Assign) for target in node.targets}
+    stack = [ast.literal_eval(names[item.id] if isinstance(item, ast.Name) else item)
+             for item in names['_TEST_DEPS'].elts]
+    seen, shared = set(), set()
+    while stack:
+        label = stack.pop()
+        if label not in seen and label in rules:
+            seen.add(label)
+            stack += rules[label][0]
+            shared |= rules[label][1]
+    assert '//tools/bazel:runner' in seen
+    assert not shared & sliced
