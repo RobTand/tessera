@@ -1365,7 +1365,9 @@ activation nibbles. On `gfx1151`, the two half-waves exchange their FP16 quarter
 assemble all 16 values in K order.
 The ISA audit checks Wave32, zero static LDS, zero private bytes and zero
 register spills. It reports SGPR and VGPR use for each compiled kernel and reducer.
-Each `dense_kernel` must use at most as many VGPRs as its persistent counterpart.
+Each `dense_kernel` must keep at least as many waves per SIMD as its persistent counterpart.
+The audit reads that occupancy from the compiler's `; Occupancy:` line, not from raw VGPR counts:
+190 and 191 VGPRs allocate the same registers (#2600).
 The audit checks for unsigned multiply-high and rejects integer division in `dense_kernel`, verifying the integer-division pattern against every persistent compute kernel as a positive control.
 
 Dense and routed down use 16, 32 or 64 activation rows per tile. Automatic
