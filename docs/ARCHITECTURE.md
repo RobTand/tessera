@@ -13962,12 +13962,13 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 - `metal_ops` uploads planes once. Each buffer is checked for its exact dtype and for 16-byte alignment, and words get `PAD_WORDS` zero words after them.
   Every kernel reads `rows_p` (in `DIMS`). Tile `t` holds `hr = min(512, rows_p - 512 t)` code rows, and a column's chunk in it is `hr / 32 * rate` words at `t * tile_words + base * hr / 512`. The window prefix comes from the whole chunk of tile `t - 1`.
   `MetalArrays.require_item` refuses, by name, a GEMV `rb`, a NAX `tn` or a P1 `tn` whose items would read past `rows_p`. A P1 lane past the chunk's rows decodes nothing.
-  A dense unit is a projection of one expert, so dense and routed units use one upload, one GEMV body and one NAX body.
+  A dense unit is a projection of one expert, so dense and routed units use one upload and one GEMV body.
   E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
 - The upload refuses values that the GPU would flush to zero (FTZ): a `row_scale` in `(0, 2^-126)` and an E2M1 block scale `fl32(e4m3 * global_scale)` in `(0, 2^-125)`.
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
 - Dense dispatch (`dense_path`):
-  - The GEMV serves `M <= 4`, and every `M` when `K % 32 != 0`.
+  - The GEMV serves `M <= 4`, `M <= 8` (two activation tiles) on a unit with `rows` and `cols` both at least `GEMV_WIDE` = 2048, and every `M` when `K % 32 != 0`.
+    In the serving regime, both arm orders and all three families, the GEMV saved 2 to 30 % of the P1 time at `M = 5` to 8 on every dependent chain whose units were all that wide (2048 x 2048, 8192 x 2048, 4096 x 4096, 14336 x 4096). P1 won or tied at 512 and 1024 rows and at 4096 x 1024, 1536 rows split by family (the rule keeps P1 there), and at `M = 12` P1 won every chain but one. The in-hold A/B is in `docs/measurements/2026-12-09-metal-dense-gemv-wide.md`.
   - P1 serves the rest: the tiles (the last one possibly cut) are decoded into a device chunk, then a `matmul2d` runs.
   - The dense P2 path (decode B into threadgroup memory per K step) is gone. In the regime `mlx-lm` serves (one `mx.eval` per forward over a dependent chain of distinct layers: `generate_step`'s `mx.async_eval` per token and `mx.eval` per prefill chunk), P1 beat P2 in every measured cell from `M = 5` to 24, at 512 to 8192 rows and in all three families. The earlier P2 wins were at 4 calls per `mx.eval` over independent copies, a regime `mlx-lm` does not run. The in-hold A/B is in `docs/measurements/2026-12-09-metal-dense-serving-regime.md`.
 - Routed dispatch (`routed_plan`):
@@ -13984,7 +13985,7 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 - `metal_modules` is the swap contract that `metal_serve` calls: `upload_tables`, `TesseraMetalLinear` (one unit, a `MetalFusedUnit` or a sequence of member planes, whose outputs are concatenated on the last axis), `TesseraMetalSwitchGLU` and `TesseraMetalEmbedding` (`__call__` and `as_linear` read one upload).
   The planes are held in frozen dataclasses under `_`-prefixed attributes. So `parameters()` and `children()` are empty, and `load_weights(..., strict=True)` expects no tensor. The integer counters `calls` and `linear_calls` record each dispatch.
 
-`tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound (including routed `bfloat16`/`float32` activations, `tm = 32` NAX, `K % 32 != 0` fallback, and dense P2 `tm = 32`/`64`). It also compiles, with `xcrun metal -std=metal4.1 -Wall -Wextra`, each structural variant that the dispatch emits, at the test units' rate ceilings and at every widened BF16 ceiling 9–14.
+`tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound (including routed `bfloat16`/`float32` activations, `tm = 32` NAX and the `K % 32 != 0` fallback). It also compiles, with `xcrun metal -std=metal4.1 -Wall -Wextra`, each structural variant that the dispatch emits, at the test units' rate ceilings and at every widened BF16 ceiling 9–14.
 It runs only where `mlx.core` imports and `mx.metal.is_available()` is true. On every other host it skips at module load, so a Linux pass is not evidence for it.
 `runtime_contract.json` still makes no claim about Metal. These kernels are not served-KL evidence.
 The M5 Pro receipts for parity, the audit and the AC benchmarks are in `docs/measurements/2026-12-06-metal-m5pro-kernels.md`. The dispatch crossovers, the routed T = 1 schedule and the launch-floor probes are in `docs/measurements/2026-12-07-metal-m5pro-perf.md`.
