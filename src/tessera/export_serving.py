@@ -207,7 +207,9 @@ from tessera.resident_pricing import pricing_backend  # noqa: E402
 from tessera.serving_parts import (  # noqa: E402
     BODY_LAYER, RDNA_TILE_ROWS, SCHEMA as PART_SCHEMA, dense_resident_bytes_resident_mode,
     canonical_required_lanes, export_identity, checkpoint_quant_method, dense_static_scale_bytes, exporter_code_root, git_hash,
-    is_rdna_pricing_backend, mtp_draft_embed_head_duplicate_bytes, parse_partition, make_artifact_readable,
+    is_rdna_pricing_backend, mtp_draft_duplicates_vocabulary, mtp_draft_embed_head_duplicate_bytes,
+    mtp_draft_layers, parse_partition,
+    make_artifact_readable,
     partition_owner, per_rank_fit_items, rdna_group_rates, rdna_roles_eligible, rdna_routed_stack_resident_bytes,
     require_json, require_resident_pricing_backend, routed_fused_unit_bytes, routed_role_wire,
     routed_window_part_resident_bytes, routed_window_unit_resident_bytes, sha256_file,
@@ -282,6 +284,36 @@ ROUTED_EXPERT_2D = re.compile(
 #: spellings, which is how far the inconsistency reached before it was found.
 PACKED_EXPERT_ND = re.compile(
     rf"^(?P<moe>.*\.{MOE_OWNER})\.experts\.(?P<proj>gate_up_proj|down_proj|gate_proj|up_proj)\.weight$")
+
+#: A Qwen4 MTP draft tensor (tessera#2747): outside ``BODY_LAYER`` and admitted
+#: only where the plan selects it, so a checkpoint whose plan names no draft
+#: module keeps the draft at source precision and in ``ignore`` as before. The
+#: draft sits after every decoder layer, so a ``--layers`` smoke bound stops
+#: before it.
+MTP_TENSOR = re.compile(r"^mtp\.")
+MTP_LAYER = re.compile(r"^mtp\.layers\.(\d+)\.")
+#: The draft architecture vLLM builds for a checkpoint's one-step MTP
+#: (``speculative.py`` at vLLM ``dae9b505a``); its construction receipt, not the
+#: body's, says which draft Linears a quant config is asked about.
+MTP_DRAFT_ARCHITECTURES = {"Qwen4MoeForConditionalGeneration": "Qwen4ExpMTP"}
+
+
+def selected_mtp(name: str, selected, architecture: str | None = None) -> bool:
+    """Whether the plan selects this Qwen4 MTP draft tensor.
+
+    A dense weight is selected with its fused group (``fused_module``): one
+    selected member admits every member, so the group cannot be split between a
+    wire and the source. An expert leaf or packed stack is selected by its
+    stack key, ``<moe>.experts``, as the plan keys every stack.
+    """
+    if not MTP_TENSOR.match(name):
+        return False
+    probe = name if name.endswith(".weight") else name + ".weight"
+    stack = PACKED_EXPERT_ND.match(probe) or ROUTED_EXPERT_2D.match(probe)
+    if stack is not None:
+        return f"{stack.group('moe')}.experts" in selected
+    fused = fused_module(probe, architecture)
+    return any(member in selected for member in (fused[1] if fused else (probe,)))
 
 #: A module vLLM builds under a SECOND name, beside the checkpoint's spelling.
 #: Not a taste and not a guess: CONSTRUCTED on the pinned build
@@ -970,6 +1002,19 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
     return recipe
 
 
+def construction_owner(src_config):
+    """``owner(module)``: the construction entry that judges a checkpoint module, or None.
+
+    A Qwen4 MTP draft module is built by the DRAFT class, so the draft's own
+    receipt decides it (tessera#2747); none means uncensused, never the body's.
+    """
+    architectures = list(src_config.get("architectures") or ())
+    body = construction_entry(architectures)
+    draft = construction_entry([MTP_DRAFT_ARCHITECTURES[a] for a in architectures
+                                if a in MTP_DRAFT_ARCHITECTURES])
+    return lambda module: draft if MTP_TENSOR.match(module) else body
+
+
 def unrouted_modules(src_config, modules):
     """Return refused checkpoint modules and the active construction entry.
 
@@ -977,20 +1022,27 @@ def unrouted_modules(src_config, modules):
 
     * ``unselected``: The runtime offered this module, but the selected targets omit it.
     * ``never_offered``: The runtime built this module without a quant config call.
-    * ``absent``: The census has no matching module.
+    * ``absent``: The census has no matching module, or the module is an MTP
+      draft layer at or past the configured draft depth.
     * ``disagreement``: Members of the runtime pattern gave different answers.
-    * ``uncensused``: No construction receipt covers this architecture.
+    * ``uncensused``: No construction receipt covers this architecture (for a
+      Qwen4 MTP draft module, the draft architecture).
     """
-    architectures = list(src_config.get("architectures") or ())
-    entry = construction_entry(architectures)
-    if entry is None:
-        return {module: ("uncensused", "-") for module in modules}, None
+    owner_of, depth = construction_owner(src_config), mtp_draft_layers(src_config)
     verdicts = {}
     for module in modules:
-        verdict, pattern = classify_construction(entry, module)
+        owner, layer = owner_of(module), MTP_LAYER.match(module)
+        if layer is not None and int(layer.group(1)) >= depth:
+            # The census normalises the index; the runtime builds only layers 0..depth-1.
+            verdicts[module] = ("absent", module)
+            continue
+        if owner is None:
+            verdicts[module] = ("uncensused", "-")
+            continue
+        verdict, pattern = classify_construction(owner, module)
         if verdict != "offered":
             verdicts[module] = (verdict, pattern)
-    return verdicts, entry
+    return verdicts, owner_of("")
 
 
 def _unrouted_refusal(verdicts, architectures) -> str:
@@ -1010,9 +1062,10 @@ def _unrouted_refusal(verdicts, architectures) -> str:
                         "(see the entry's disagreements rows), so the pattern clears none of "
                         "them -- census this architecture on the full model, or name the "
                         "modules the runtime actually offers",
-        "uncensused": f"no construction census covers {architectures}; run "
-                      "tools/tessera_construction_census.py inside the serving image and add "
-                      "the receipt under docs/measurements/construction/",
+        "uncensused": f"no construction census covers {architectures} (or, for an mtp.* module, "
+                      "its MTP draft architecture); run tools/tessera_construction_census.py "
+                      "inside the serving image (--draft-mtp for the draft) and add the receipt "
+                      "under docs/measurements/construction/",
     }
     for verdict, rows in sorted(kinds.items()):
         lines.append(f"  {verdict} ({len(rows)}): {reasons[verdict]}")
@@ -1202,9 +1255,11 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
             with safe_open(str(path), framework="pt") as handle:
                 shards[path.name] = list(handle.keys())
     shapes, expert_shapes, routed_shapes = {}, {}, {}
+    architecture = None
     if selected:
         if config is None:
             config = read_serving_manifest(src / "config.json")
+        architecture = (list(config.get("architectures") or ()) or [None])[0]
         if head_owners is None:
             head_owners = _selected_head_owners(config, selected)
     head_files = {}
@@ -1237,7 +1292,8 @@ def quantizable(src: Path, *, selected=(), config=None, snapshot=None, inspected
             for name in names:
                 if head_owners and name in head_owners:
                     continue
-                if not BODY_LAYER.match(name) and not (name in selected and VISION_LINEAR.match(name)):
+                if (not BODY_LAYER.match(name) and not (name in selected and VISION_LINEAR.match(name))
+                        and not (selected and selected_mtp(name, selected, architecture))):
                     continue
                 # ``.weight`` is not what makes a tensor a body weight, and
                 # gating on it here is what dropped a whole layout: a
@@ -1298,9 +1354,38 @@ def body_layer(name: str) -> int | None:
     match = BODY_LAYER.match(name)
     if match:
         return int(match.group(1))
-    if is_lm_head_weight(name) or VISION_LINEAR.fullmatch(name):
+    if is_lm_head_weight(name) or VISION_LINEAR.fullmatch(name) or MTP_TENSOR.match(name):
         return None
     raise SystemExit(f"{name} is not a body tensor or an independently plannable weight")
+
+
+def passthrough_layers(names) -> list:
+    """The body layers these tensors sit in, in order, then ``"mtp"`` for the MTP draft."""
+    layers = {body_layer(name) for name in names}
+    return sorted(layers - {None}) + (["mtp"] if None in layers else [])
+
+
+def attested_partitions(entry, module: str, members) -> "list[int] | None":
+    """The runtime's output partitions for ``module`` from the entry that judges it.
+
+    The Qwen4 draft's receipt is the stock view, in which QSA fuses the indexer's
+    ``index_qk_proj`` into ``qkv_proj`` as its LAST partition; vLLM fuses only when
+    both get one quant method (``qsa.py`` ``fuse_indexer_projection`` at
+    ``dae9b505a``). A Tessera draft ``qkv_proj`` of q/k/v beside a source-precision
+    indexer is built unfused, so its partitions are the stock list without that
+    tail. A selected draft indexer has no module in the fused build and is refused
+    as ``absent`` by the construction gate.
+    """
+    sizes = None if entry is None else output_partitions(entry, module)
+    if (sizes is not None and MTP_TENSOR.match(module) and module.endswith(".self_attn.qkv_proj")
+            and len(sizes) == len(members) + 1):
+        return sizes[:-1]
+    return sizes
+
+
+def _beyond_layers(name: str, layer: int | None, layers: int) -> bool:
+    """Whether a ``--layers`` smoke bound stops before this tensor's layer (the MTP draft: always)."""
+    return layer >= layers if layer is not None else bool(MTP_TENSOR.match(name))
 
 
 def packed_expert_orientation(name: str, shape, config: dict):
@@ -3286,10 +3371,11 @@ def _main(resources):
             source_layout = MOE_SOURCE_UNPACKED
             source_name = next(iter(stacks[stack].values()))["gate_proj"][0]
         layer = body_layer(source_name)
-        if args.layers is not None and layer >= args.layers:
+        if args.layers is not None and _beyond_layers(source_name, layer, args.layers):
             raise SystemExit(
                 f"the plan gives the expert stack {stack} a rung, but --layers {args.layers} "
-                f"stops before its layer {layer}. One of the two is wrong and guessing which "
+                f"stops before {'the MTP draft' if layer is None else f'its layer {layer}'}. "
+                "One of the two is wrong and guessing which "
                 "would either skip a stack the plan asked for or encode past the smoke bound.")
         if stack in packed_stacks:
             record = plan_packed_expert_stack(
@@ -3363,8 +3449,8 @@ def _main(resources):
     routed_passthrough = {n: shape for n, shape in routed_shapes.items()
                           if ROUTED_EXPERT_2D.match(n).group("moe") + ".experts" not in stack_plan}
     if routed_passthrough:
-        layers = sorted({body_layer(n) for n in routed_passthrough})
-        print(f"  {len(routed_passthrough)} routed expert tensors across layers {layers} stay "
+        print(f"  {len(routed_passthrough)} routed expert tensors across layers "
+              f"{passthrough_layers(routed_passthrough)} stay "
               f"BF16 and are named in ignore (no plan entry names their stack); "
               f"e.g. {sorted(routed_passthrough)[0]}", flush=True)
     # An EXPLICIT quantized plan entry is an obligation (#211): the merge path
@@ -3380,11 +3466,12 @@ def _main(resources):
     for name, (rows, cols) in shapes.items():
         layer = None if name in selected_heads else body_layer(name)
         if name not in selected_heads and args.layers is not None and (
-                args.layers == 0 or layer is not None and layer >= args.layers):
+                args.layers == 0 or _beyond_layers(name, layer, args.layers)):
             if name in explicit:
                 raise SystemExit(
                     f"the plan gives {name} a rung, but --layers {args.layers} stops before "
-                    f"its layer {layer}. One of the two is wrong and guessing which would "
+                    f"{'the MTP draft' if layer is None else f'its layer {layer}'}. "
+                    "One of the two is wrong and guessing which would "
                     "either pass through a tensor the plan asked for or encode past the "
                     "smoke bound. Name it PASSTHROUGH, or raise --layers.")
             passthrough.append(name); continue
@@ -3565,8 +3652,9 @@ def _main(resources):
     direct_consumer_costs = {}
     geometry_unattested: list[str] = []
     geometry_passthrough: list[str] = []
+    owner_of = construction_owner(src_config)
     for module, members in list(modules.items()):
-        sizes = None if census is None else output_partitions(census, module)
+        sizes = attested_partitions(owner_of(module), module, members)
         if sizes is None:
             geometry_unattested.append(module)
         try:
@@ -4643,11 +4731,11 @@ def _main(resources):
             native_library=stack_plan[stack]["native_library"], activation_contract=stack_plan[stack]["activation_contract"],
             backend=pricing_backend, tp_size=fit_tp, tp_rank=rank)) for stack, layouts in routed_layouts.items())
         for rank in range(fit_tp)]
-    mtp_layers = int(src_config.get("text_config", src_config).get("num_nextn_predict_layers") or 0)
+    mtp_layers = mtp_draft_layers(src_config)
     totals["per_rank"] = per_rank_fit_items(
         tp_size=fit_tp, routed_bytes_by_rank=routed_by_rank,
         mtp_duplicate_bytes=(mtp_draft_embed_head_duplicate_bytes(vocab_tensors.values(), fit_tp)
-                             if mtp_layers > 0 else 0),
+                             if mtp_draft_duplicates_vocabulary(src_config) else 0),
         mtp_layers=mtp_layers,
         dense_static_scale_bytes=dense_static_scale_bytes(module_records, backend=pricing_backend),
         embedding_structure=embedding.structure if embedding else "embedding_gather",

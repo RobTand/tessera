@@ -1098,3 +1098,47 @@ def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkey
     assert (owner.w2.tables is owner.w13.tables) == shared
     assert record["resident_bytes_resident_mode"] == owner.resident_bytes() + (0 if family == "e2m1" else 4 * experts)
     assert export.reprice_routed_tables(manifest, wires.__getitem__) == manifest
+
+
+@pytest.mark.parametrize("text, layers", [
+    ({"mtp_num_hidden_layers": 1, "num_hidden_layers": 40}, 1),     # Qwen4
+    ({"num_nextn_predict_layers": 1}, 1),                           # GLM
+    ({"num_hidden_layers": 40}, 0),                                 # no draft
+    ({"mtp_num_hidden_layers": 0, "num_nextn_predict_layers": 1}, 0),  # an explicit 0 is Qwen4's answer
+])
+def test_the_mtp_draft_depth_is_read_under_either_architectures_name(text, layers):
+    """tessera#2747: reading only GLM's num_nextn_predict_layers priced no Qwen4 draft."""
+    assert serving_parts.mtp_draft_layers({"text_config": text}) == layers
+    assert serving_parts.mtp_draft_layers(text) == layers
+
+
+@pytest.mark.parametrize("config, priced", [
+    ({"architectures": ["Qwen4MoeForConditionalGeneration"],
+      "text_config": {"mtp_num_hidden_layers": 1}}, False),        # stock draft shares both
+    ({"architectures": ["Glm5NextForConditionalGeneration"],
+      "text_config": {"num_nextn_predict_layers": 1}}, True),      # #645 allowance stays
+    ({"architectures": ["Qwen4MoeForConditionalGeneration"],
+      "text_config": {"num_hidden_layers": 40}}, False),           # no draft
+])
+def test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one(config, priced):
+    """tessera#2747: the Qwen4 stock draft binds the target's embed_tokens and lm_head."""
+    assert serving_parts.mtp_draft_duplicates_vocabulary(config) is priced
+    # Astra R1 P1-6 on #2770: the 0 is scoped, in the artifact, to the default speculative config.
+    note = serving_parts.per_rank_fit_items(tp_size=1, routed_bytes_by_rank=[0], mtp_duplicate_bytes=0,
+                                            mtp_layers=1)["note"]
+    assert "draft_lm_head_quantization" in note
+
+
+def test_a_merge_accepts_a_pre_2747_qwen4_part_and_refuses_disagreeing_parts():
+    """Astra R1 P1-1 on #2770: an older exporter's Qwen4 part records 0 draft layers."""
+    qwen4 = {"architectures": ["Qwen4MoeForConditionalGeneration"],
+             "text_config": {"mtp_num_hidden_layers": 1}}
+    assert serving_parts.merged_mtp_draft_layers(qwen4, [0, 0]) == 0      # the old writer
+    assert serving_parts.merged_mtp_draft_layers(qwen4, [1, 1]) == 1      # today's writer
+    for recorded in ([0, 1], [2, 2]):
+        with pytest.raises(ValueError, match="MTP draft depths"):
+            serving_parts.merged_mtp_draft_layers(qwen4, recorded)
+    glm = {"text_config": {"num_nextn_predict_layers": 1}}
+    assert serving_parts.merged_mtp_draft_layers(glm, [1]) == 1
+    with pytest.raises(ValueError, match="MTP draft depths"):
+        serving_parts.merged_mtp_draft_layers(glm, [0])

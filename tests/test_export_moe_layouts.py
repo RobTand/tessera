@@ -887,3 +887,132 @@ def test_expert_plan_names_stack_for_invalid_mma_setting(monkeypatch):
 def test_empty_expert_projection_still_validates_target_platform():
     with pytest.raises(ValueError, match="platform token"):
         export.project_expert_plan({}, {}, {}, target_platform="ampere")
+
+
+# ------------------------------------------------------------------ Qwen4 MTP draft (tessera#2747)
+
+QWEN4 = "Qwen4MoeForConditionalGeneration"
+
+
+def _qwen4_mtp_checkpoint():
+    """A body Linear beside the Qwen4 draft's own layout: q/k/v/o, shared expert, packed stacks."""
+    t = {"model.language_model.layers.0.self_attn.o_proj.weight": torch.zeros(HIDDEN, HIDDEN)}
+    for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        t[f"mtp.layers.0.self_attn.{proj}.weight"] = torch.zeros(HIDDEN, HIDDEN)
+    for proj in ("gate_proj", "up_proj"):
+        t[f"mtp.layers.0.mlp.shared_expert.{proj}.weight"] = torch.zeros(MOE_INTER, HIDDEN)
+    t["mtp.layers.0.mlp.shared_expert.down_proj.weight"] = torch.zeros(HIDDEN, MOE_INTER)
+    t["mtp.layers.0.mlp.experts.gate_up_proj"] = torch.zeros(EXPERTS, 2 * MOE_INTER, HIDDEN)
+    t["mtp.layers.0.mlp.experts.down_proj"] = torch.zeros(EXPERTS, HIDDEN, MOE_INTER)
+    t["mtp.fc_hidden.weight"] = torch.zeros(HIDDEN, HIDDEN)
+    t["mtp.layers.0.self_attn.q_norm.weight"] = torch.zeros(HIDDEN)
+    config = {"architectures": [QWEN4],
+              "text_config": {"hidden_size": HIDDEN, "moe_intermediate_size": MOE_INTER,
+                              "num_hidden_layers": 1, "num_experts": EXPERTS,
+                              "mtp_num_hidden_layers": 1}}
+    return t, config
+
+
+def test_an_unselected_mtp_draft_is_not_admitted(tmp_path):
+    tensors, config = _qwen4_mtp_checkpoint()
+    _shards, shapes, packed, routed = export.quantizable(_write(tmp_path, tensors, config))
+    assert not any(name.startswith("mtp.") for name in (*shapes, *packed, *routed))
+    assert "model.language_model.layers.0.self_attn.o_proj.weight" in shapes
+
+
+def test_a_selected_mtp_draft_is_admitted_with_its_fused_group_and_its_stack(tmp_path):
+    """One selected member admits its fused group; the stack key admits both packed tensors;
+    nothing the plan did not name joins them."""
+    tensors, config = _qwen4_mtp_checkpoint()
+    selected = {"mtp.layers.0.self_attn.q_proj.weight", "mtp.layers.0.mlp.experts"}
+    _shards, shapes, packed, _routed = export.quantizable(
+        _write(tmp_path, tensors, config), selected=selected, config=config, head_owners={})
+    assert sorted(n for n in shapes if n.startswith("mtp.")) == [
+        f"mtp.layers.0.self_attn.{p}.weight" for p in ("k_proj", "q_proj", "v_proj")]
+    assert sorted(n for n in packed if n.startswith("mtp.")) == [
+        "mtp.layers.0.mlp.experts.down_proj", "mtp.layers.0.mlp.experts.gate_up_proj"]
+
+
+def test_the_mtp_draft_lies_beyond_every_smoke_bound():
+    assert export.body_layer("mtp.layers.0.self_attn.o_proj.weight") is None
+    assert export._beyond_layers("mtp.layers.0.self_attn.o_proj.weight", None, 40)
+    assert not export._beyond_layers("model.language_model.layers.3.x.weight", 3, 4)
+    assert export._beyond_layers("model.language_model.layers.3.x.weight", 3, 3)
+
+
+def test_mtp_modules_are_judged_by_the_draft_construction_receipt(monkeypatch):
+    """The body receipt has no draft module; only the draft's receipt decides one, and without
+    it the module is uncensused rather than judged by the body."""
+    body = {"offered": ["model.language_model.layers.*.self_attn.o_proj"], "never_offered": [],
+            "hf_to_vllm_mapper_unstacked": {}}
+    draft = {"offered": ["mtp.layers.*.self_attn.qkv_proj", "mtp.layers.*.mlp.experts"],
+             "never_offered": [{"prefix_pattern": "mtp.layers.*.self_attn.o_proj"}],
+             "hf_to_vllm_mapper_unstacked": {}}
+    entries = {QWEN4: body, "Qwen4ExpMTP": draft}
+    monkeypatch.setattr(export, "construction_entry",
+                        lambda archs: next((entries[a] for a in archs if a in entries), None))
+    modules = ["model.language_model.layers.0.self_attn.o_proj", "mtp.layers.0.self_attn.qkv_proj",
+               "mtp.layers.0.mlp.experts", "mtp.layers.0.self_attn.o_proj"]
+    config = {"architectures": [QWEN4], "text_config": {"mtp_num_hidden_layers": 1}}
+    verdicts, entry = export.unrouted_modules(config, modules)
+    assert entry is body
+    assert verdicts == {"mtp.layers.0.self_attn.o_proj":
+                        ("never_offered", "mtp.layers.*.self_attn.o_proj")}
+    del entries["Qwen4ExpMTP"]
+    verdicts, _ = export.unrouted_modules(config, modules)
+    assert verdicts == {module: ("uncensused", "-") for module in modules[1:]}
+
+
+def test_the_published_draft_receipt_offers_the_drafts_linears_and_refuses_its_gates():
+    """The packaged contract's Qwen4ExpMTP entry (tessera#2747) judges the draft modules the
+    exporter forms from a Qwen4 checkpoint: the attention, shared expert, fc and routed stack
+    are offered; the router gate and shared_expert_gate are built without a quant config."""
+    tensors, config = _qwen4_mtp_checkpoint()
+    for gate in ("gate", "shared_expert_gate"):
+        tensors[f"mtp.layers.0.mlp.{gate}.weight"] = torch.zeros(EXPERTS, HIDDEN)
+    modules = {(export.fused_module(name, QWEN4) or (name.removesuffix(".weight"),))[0]
+               for name, tensor in tensors.items()
+               if name.startswith("mtp.") and name.endswith(".weight") and tensor.dim() == 2}
+    stacks = {m["moe"] + ".experts" for m in map(export.PACKED_EXPERT_ND.match,
+                                                  (n + ".weight" for n in tensors)) if m}
+    verdicts, entry = export.unrouted_modules(config, sorted(modules | stacks))
+    assert verdicts == {"mtp.layers.0.mlp.gate": ("never_offered", "mtp.layers.*.mlp.gate"),
+                        "mtp.layers.0.mlp.shared_expert_gate":
+                            ("never_offered", "mtp.layers.*.mlp.shared_expert_gate")}
+    assert entry == export.construction_entry([QWEN4])
+    assert stacks == {"mtp.layers.0.mlp.experts"} and {
+        "mtp.layers.0.self_attn.qkv_proj", "mtp.layers.0.mlp.shared_expert.gate_up_proj",
+        "mtp.fc_hidden"} <= modules
+
+
+def test_a_passthrough_draft_stack_is_listed_after_the_body_layers():
+    """Astra R1 P1-2 on #2770: sorting the draft's None beside int layers raised TypeError."""
+    names = ["model.language_model.layers.3.mlp.experts.0.down_proj.weight",
+             "mtp.layers.0.mlp.experts.0.down_proj.weight",
+             "model.language_model.layers.1.mlp.experts.0.down_proj.weight"]
+    assert export.passthrough_layers(names) == [1, 3, "mtp"]
+
+
+def test_a_draft_layer_past_the_configured_depth_is_absent():
+    """Astra R1 P1-4 on #2770: the receipt normalises mtp.layers.1 to *, but a depth-1 draft
+    builds only layer 0, so a wire for layer 1 would be dead weight."""
+    _tensors, config = _qwen4_mtp_checkpoint()
+    verdicts, _ = export.unrouted_modules(config, ["mtp.layers.0.self_attn.qkv_proj",
+                                                   "mtp.layers.1.self_attn.qkv_proj"])
+    assert verdicts == {"mtp.layers.1.self_attn.qkv_proj": ("absent", "mtp.layers.1.self_attn.qkv_proj")}
+
+
+def test_draft_geometry_is_read_from_the_draft_receipt_without_the_fused_indexer():
+    """Astra R1 P1-5 on #2770: the body receipt has no draft pattern, so draft geometry went
+    unchecked. The draft's stock qkv_proj carries the fused indexer as its last partition;
+    a q/k/v Tessera module beside a source-precision indexer is built without it."""
+    _tensors, config = _qwen4_mtp_checkpoint()
+    owner_of = export.construction_owner(config)
+    qkv = "mtp.layers.0.self_attn.qkv_proj"
+    assert export.output_partitions(owner_of("model.language_model.layers.0.x"), qkv) is None
+    members = tuple(f"mtp.layers.0.self_attn.{p}.weight" for p in ("q_proj", "k_proj", "v_proj"))
+    stock = export.output_partitions(owner_of(qkv), qkv)
+    assert export.attested_partitions(owner_of(qkv), qkv, members) == stock[:-1] == [8192, 512, 512]
+    assert export.attested_partitions(owner_of(qkv), qkv, members + ("indexer",)) == stock
+    gate_up = "mtp.layers.0.mlp.shared_expert.gate_up_proj"
+    assert export.attested_partitions(owner_of(gate_up), gate_up, ("g", "u")) == [512, 512]

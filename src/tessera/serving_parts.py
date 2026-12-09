@@ -502,6 +502,56 @@ def routed_fused_unit_bytes(window_bits: int, cols: int, *, family: str = "TESSE
     return lut_launch_bytes(window_bits, cols, table_element_bytes, backend)
 
 
+#: The config fields a checkpoint names its MTP draft depth by: Qwen4's own, then GLM's.
+MTP_DRAFT_LAYER_FIELDS = ("mtp_num_hidden_layers", "num_nextn_predict_layers")
+
+
+def mtp_draft_layers(config) -> int:
+    """The MTP draft's layer count a checkpoint config declares, or 0.
+
+    Qwen4 names it ``mtp_num_hidden_layers``; reading only GLM's
+    ``num_nextn_predict_layers`` priced no Qwen4 draft at all (tessera#2747).
+    """
+    text = config.get("text_config", config)
+    return next((int(text[field]) for field in MTP_DRAFT_LAYER_FIELDS if text.get(field) is not None), 0)
+
+
+def merged_mtp_draft_layers(config, recorded) -> int:
+    """The draft depth a merge publishes: the one value every part recorded.
+
+    An exporter before tessera#2747 read only ``num_nextn_predict_layers``, so its
+    Qwen4 part records 0 draft layers (and priced no duplicate). That writer's
+    value is accepted beside today's; parts that disagree, or a value neither
+    writer derives from this config, are refused.
+    """
+    legacy = int(config.get("text_config", config).get("num_nextn_predict_layers") or 0)
+    values = set(recorded)
+    if len(values) != 1 or not values <= {mtp_draft_layers(config), legacy}:
+        raise ValueError(f"partition per_rank pricing records MTP draft depths {sorted(values)}; "
+                         f"this source declares {mtp_draft_layers(config)}")
+    return values.pop()
+
+
+#: Architectures whose stock MTP draft load binds the target's own ``embed_tokens`` and
+#: ``lm_head`` modules, so the served draft holds no vocabulary duplicate (tessera#2747).
+#: vLLM dae9b505a ``load_eagle_model`` shares both at PP=1 (``maybe_share_target_embed``,
+#: ``share_target_lm_head``); live Flux f7CNtJoXZ1H and f7CTSMa4avK on image 8bcb1465 read
+#: both as the target's objects, with 1.600 GiB drafter-only bytes. The 0 holds for the
+#: default speculative config only: ``draft_lm_head_quantization`` (fp8 or nvfp4) installs a
+#: separate quantized copy of the head (``quantized_lm_head_copy``), which is not priced here.
+MTP_DRAFT_SHARES_TARGET_VOCABULARY = frozenset({"Qwen4MoeForConditionalGeneration"})
+
+
+def mtp_draft_duplicates_vocabulary(config) -> bool:
+    """Whether the fit prices the draft embed/head duplicate (#645) for this checkpoint.
+
+    It does for a declared draft, except where the architecture's stock draft
+    shares the target's vocabulary modules (``MTP_DRAFT_SHARES_TARGET_VOCABULARY``).
+    """
+    return (mtp_draft_layers(config) > 0 and not MTP_DRAFT_SHARES_TARGET_VOCABULARY.intersection(
+        config.get("architectures") or ()))
+
+
 def mtp_draft_embed_head_duplicate_bytes(vocab_tensors, tp_size: int) -> int:
     """Conservative legacy MTP ``embed_tokens`` + ``lm_head`` allowance (#645).
 
@@ -548,7 +598,10 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
                  "(native packed words, scales, init, selected composed tables, launch "
                  "descriptors, the expert inverse and class counters); "
                  "mtp_draft_embed_head_duplicate_bytes is the MTP draft's own rank-local "
-                 "embed_tokens + lm_head (0 when the config declares no draft layers). "
+                 "embed_tokens + lm_head (0 when the config declares no draft layers, or when "
+                 "its architecture's stock draft shares the target's vocabulary modules; that 0 "
+                 "assumes the default speculative config, and a draft_lm_head_quantization serve "
+                 "holds an unpriced quantized head copy). "
                  "dense_static_input_scale_bytes counts one replicated 4-byte input scale per static NVFP4 module "
                  "on CUDA (0 on RDNA, where nvfp4_route deletes the static input scale tensor). "
                  "Each dense module already includes its scale in resident_bytes_resident_mode. "
@@ -1374,11 +1427,11 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
     fit = [row[3]["totals"].get("per_rank") for row in loaded]
     if any(block is not None for block in fit):
         tp = identity["options"]["fit_tp_size"]
-        draft = int(source_config.get("text_config", source_config).get("num_nextn_predict_layers") or 0)
+        draft = merged_mtp_draft_layers(source_config, [b["mtp_draft_layers"] for b in fit if b is not None])
         routed = [0] * tp
         duplicate = 0
         for block in fit:
-            if (block is None or block["tp_size"] != tp or block["mtp_draft_layers"] != draft
+            if (block is None or block["tp_size"] != tp
                     or [row["rank"] for row in block["ranks"]] != list(range(tp))):
                 raise ValueError("partition per_rank pricing differs from the export geometry")
             for rank, row in enumerate(block["ranks"]):
