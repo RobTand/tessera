@@ -118,6 +118,40 @@ def test_fit_tp_refuses_the_routed_stack_the_loader_refuses(grid, operator):
     assert str(writer.value) == str(loader.value)
 
 
+def test_the_full_k_rule_has_one_home_below_serving():
+    """#2803: ``fragment_geometry`` asks this rule with no ``metadata`` or
+    ``serving`` edge, so the rule and its table live in a leaf. The old import
+    paths keep the same objects."""
+    from tessera import activation_operators, metadata
+    from tessera.serving import scheme
+
+    assert scheme.require_full_activation_k is activation_operators.require_full_activation_k
+    assert metadata.ACTIVATION_OPERATORS is activation_operators.ACTIVATION_OPERATORS
+
+
+def test_routed_fp8_t2_stack_asks_the_full_k_rule_in_the_prismaquant_call_shape():
+    """#2803: ``require_routed_stack`` keeps PrismaQuant's four-positional call
+    (``pact_v2_mixed_domain`` passes the TP degree) and refuses TP above one
+    with the shared rule's ValueError, not a second copy of the sentence.
+    A TP size below one names the field."""
+    from tessera.errors import GrammarError
+    from tessera.fragment_geometry import require_routed_stack
+    from tessera.serving.scheme import require_full_activation_k
+    from tessera.structure import STRUCTURE_ROUTED_MOE
+
+    classes = [{"start": 0, "end": 1, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
+    require_routed_stack(256, 256, classes)
+    require_routed_stack(256, 256, classes, 1)
+    with pytest.raises(ValueError) as want:
+        require_full_activation_k(STRUCTURE_ROUTED_MOE, FP8_T2, True)
+    with pytest.raises(ValueError) as got:
+        require_routed_stack(256, 256, classes, 2)
+    assert type(got.value) is ValueError
+    assert str(got.value) == str(want.value)
+    with pytest.raises(GrammarError, match=r"^tp_size 0 is not a tensor-parallel size$"):
+        require_routed_stack(256, 256, classes, 0)
+
+
 def test_an_unquantized_activation_has_no_full_k_scale():
     """BF16 routes quantize no activation, so no K cut can need a collective;
     the writer asks the rule of every routed stack, BF16 included."""

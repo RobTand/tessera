@@ -64,11 +64,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Mapping
 
+from ..activation_operators import require_full_activation_k
 from ..errors import GrammarError
 from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
-    ACTIVATION_OPERATORS, BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
+    BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
     TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
@@ -831,14 +832,6 @@ def require_activation_execution(declared: Mapping, target: str) -> None:
     operator = declared["activation_contract"]
     if operator != ROUTES[declared["family"]]["activation_contract"]:
         raise ValueError(f"{target}: no {declared['structure']} execution path for activation_contract {operator!r}")
-
-
-def require_full_activation_k(target: str, operator: str, k_sharded: bool) -> None:
-    if operator == BF16_ACTIVATION_CONTRACT:
-        return  # no activation is quantized, so no K cut needs a collective
-    if k_sharded and ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_term_per_row_full_logical_k":
-        raise ValueError(f"{target}: {operator} requires a full-logical-K TP collective "
-                         "for K-sharded input. This collective is not implemented.")
 
 
 def window_nvfp4_two_term(declared: Mapping, target: str, mode: str) -> bool:

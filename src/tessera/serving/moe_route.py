@@ -19,9 +19,9 @@ from typing import Mapping, Sequence
 
 import torch
 
+from ..activation_operators import FP8_T2, require_full_activation_k
 from ..errors import GrammarError
 from ..expert_classes import storage_expert_ids
-from ..metadata import FP8_T2
 from ..moe_execution import ResearchSelectedMoeConfig
 from ..moe_layout import W13_PROJECTIONS, validate_moe_wire_lengths
 from .glm53_shared_fold import native_call
@@ -739,12 +739,10 @@ def _require_regdirect_device(device, prefix):
     regdirect_library_for(token, prefix)
 
 
-def _require_rdna_routed_t2_stack(hidden, intermediate, classes, tp_size):
+def _require_rdna_routed_t2_stack(hidden, intermediate, classes):
     from fractions import Fraction
     from ..grammar import bresenham_rate_schedule
 
-    if tp_size != 1:
-        raise GrammarError("routed FP8 T2 requires TP1 for full-logical-K down quantization")
     if hidden <= 0 or intermediate <= 0 or hidden % 16 or intermediate % 16:
         raise GrammarError(
             f"RDNA routed FP8 T2 requires positive multiples of 16 for hidden ({hidden}) "
@@ -781,12 +779,9 @@ def _require_regdirect_stack(declared, prefix, mode, moe, research_selected):
     parallel = moe.moe_parallel_config
     if getattr(parallel, "use_ep", False) or getattr(parallel, "enable_eplb", False):
         raise ValueError(f"{prefix}: {FP8_T2} requires local experts without EP/EPLB")
-    if backend(torch) == "hip":
-        _require_rdna_routed_t2_stack(declared["hidden_size"], declared["intermediate_size"],
-                                      declared["expert_classes"], parallel.tp_size)
-        return
-    require_routed_stack(declared["hidden_size"], declared["intermediate_size"],
-                         declared["expert_classes"], parallel.tp_size)
+    require_full_activation_k(prefix, FP8_T2, parallel.tp_size > 1)
+    check = _require_rdna_routed_t2_stack if backend(torch) == "hip" else require_routed_stack
+    check(declared["hidden_size"], declared["intermediate_size"], declared["expert_classes"])
 
 
 def build_tessera_moe_method(scheme: Mapping, prefix: str, mode: str, layer, *,
