@@ -316,7 +316,7 @@ def test_native_window_constructor_refuses_expert_bias(original_wires, stub_runt
 
 
 @pytest.mark.parametrize("field,reason", [
-    ("streamed", "resident"), ("tp", "TP1"), ("platform", "sm_121"),
+    ("streamed", "resident"), ("tp", "full-logical-K"), ("platform", "sm_121"),
     ("rocm", "sm_121"), ("family", "TESSERA_BF16"), ("rows", "128"),
     ("library", "native_library"), ("missing_library", "native_library"), ("rate", "rate"), ("fractional", "q256=896"), ("shared_fold", "TESSERA_GLM53_FOLD_SHARED_ADD"),
 ])
