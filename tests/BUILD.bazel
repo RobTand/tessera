@@ -3664,7 +3664,6 @@ ts_py_library(
         "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
-        "test_sp_collective_guard.py",
         "test_sp_tile_overlap.py",
         "test_span2_start_state.py",
         "test_span_and_lut.py",
@@ -13028,7 +13027,6 @@ ts_py_library(
         "test_sm86_regdirect_cuda.py",
         "test_source_dependencies.py",
         "test_source_digest_cache.py",
-        "test_sp_collective_guard.py",
         "test_sp_tile_overlap.py",
         "test_span2_start_state.py",
         "test_span_and_lut.py",
@@ -28947,44 +28945,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_sp_collective_guard",
-    path = "tests/test_sp_collective_guard.py",
-    library = ":test_sp_collective_guard_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_sp_collective_guard.bytes",
-    path = "tests/test_sp_collective_guard.py",
-    library = ":test_sp_collective_guard_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_sp_collective_guard_lib",
-    srcs = [
-        "test_sp_collective_guard.py",
-    ],
-    data = [
-        "fixtures/pynccl_lifecycle_20260929.json",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/glm53_prefill",
-        ":glm53_prefill_support",
-    ],
-)
-
-ts_py_test(
     name = "test_sp_tile_overlap",
     path = "tests/test_sp_tile_overlap.py",
     library = ":test_sp_tile_overlap_lib",
@@ -29010,6 +28970,9 @@ ts_py_library(
     name = "test_sp_tile_overlap_lib",
     srcs = [
         "test_sp_tile_overlap.py",
+    ],
+    data = [
+        "fixtures/pynccl_lifecycle_20260929.json",
     ],
     deps = [
         "//experiments:mhc/sp_tile_probe",
