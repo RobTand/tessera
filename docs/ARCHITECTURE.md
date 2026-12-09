@@ -13958,9 +13958,8 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
 - Dense dispatch (`dense_path`):
   - The GEMV serves `M <= 4`, and every `M` when `K % 32 != 0`.
-  - P2 serves `4 < M < P1_M_MIN` (BF16 and E4M3 24, E2M1 32): each K step decodes B into threadgroup memory, then a `matmul2d` runs.
   - P1 serves the rest: the tiles (the last one possibly cut) are decoded into a device chunk, then a `matmul2d` runs.
-  - `P1_M_MIN` is, per family, the least measured `M` from which P1 is no slower than P2 on the six units timed (512, 2048, 7168, 8192 and 128000 rows at `K = 2048`, and 2048 rows at `K = 7168`). Below it, P2 wins on some of them: by up to 1.6x on the 2048-row unit (E4M3, M = 8), by 7 % at `K = 7168` (BF16, M = 12), and by 3.6 % on the 512-row unit (E2M1, M = 24). The in-hold A/B is in `docs/measurements/2026-12-07-metal-m5pro-perf.md`.
+  - The dense P2 path (decode B into threadgroup memory per K step) is gone. In the regime `mlx-lm` serves (one `mx.eval` per forward over a dependent chain of distinct layers: `generate_step`'s `mx.async_eval` per token and `mx.eval` per prefill chunk), P1 beat P2 in every measured cell from `M = 5` to 24, at 512 to 8192 rows and in all three families. The earlier P2 wins were at 4 calls per `mx.eval` over independent copies, a regime `mlx-lm` does not run. The in-hold A/B is in `docs/measurements/2026-12-09-metal-dense-serving-regime.md`.
 - Routed dispatch (`routed_plan`):
   - The GEMV path serves the call while the expected pairs per expert `T k / E` do not pass the family's `NAX_ABOVE` (and when `K % 32 != 0`), with `M_e = ceil(T k / E)` pairs per work item and `mt` capped at `MT_MAX`. At `T == 1` it keeps router order.
   - Grouped NAX serves the rest, after a one-threadgroup GPU route kernel puts the pairs into buckets by expert.
