@@ -3722,7 +3722,6 @@ ts_py_library(
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
-        "test_value_prefetch.py",
         "test_value_prefetch_matrix_epoch.py",
         "test_value_prefetch_numeric.py",
         "test_vllm_stub_cohort_isolation.py",
@@ -13083,7 +13082,6 @@ ts_py_library(
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
         "test_unpack_tile_words.py",
-        "test_value_prefetch.py",
         "test_value_prefetch_matrix_epoch.py",
         "test_value_prefetch_numeric.py",
         "test_vllm_stub_cohort_isolation.py",
@@ -32912,40 +32910,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_value_prefetch",
-    path = "tests/test_value_prefetch.py",
-    library = ":test_value_prefetch_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_value_prefetch.bytes",
-    path = "tests/test_value_prefetch.py",
-    library = ":test_value_prefetch_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_value_prefetch_lib",
-    srcs = [
-        "test_value_prefetch.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:errors",
-        "//src/tessera:routed_fused",
-    ],
-)
-
-ts_py_test(
     name = "test_value_prefetch_matrix_epoch",
     path = "tests/test_value_prefetch_matrix_epoch.py",
     library = ":test_value_prefetch_matrix_epoch_lib",
@@ -33024,6 +32988,8 @@ ts_py_library(
     deps = [
         "//experiments:t8r_speed/value_prefetch_numeric",
         "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:routed_fused",
         "//src/tessera:window_gemm",
         ":declared_inputs_support",
         ":window_gemm_grouped_support",
