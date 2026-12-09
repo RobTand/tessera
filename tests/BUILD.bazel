@@ -28794,6 +28794,7 @@ ts_py_library(
         "//tools:served_kl",
         "//tools:tessera_served_kl",
         ":_tied_vocab",
+        ":export_moe_write_support",
         ":serving_dispatch_support",
         ":window_nvfp4_serving_support",
     ],
