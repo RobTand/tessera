@@ -13865,6 +13865,25 @@ Each of the three censuses also served live mixed-rung fused dense modules (`lay
 Four repository-scorer FP64 full-vocabulary served-KL receipts on `gfx1201` LFM2.5-8B-A1B ([v83 #2426 Part 2 summary](measurements/served_kl/gfx1201-lfm25-2426-part2/SUMMARY.md)) promote all eight `gfx1201` `batch` cells from `route_only` to `kl_full_vocab`, while the eight `gfx1201` `decode` cells remain `route_only`.
 `tests/test_qwen4_v83_replay.py` replays the multi-rung ladders, mixed-rung fused dispatches, live `ParallelLMHead` serves, and `#2426` Part 2 full-vocabulary KL receipts against `runtime_contract.json`.
 
+Contract v87 adds 12 Qwen4-35B-A3B cells for exact image `a9f987fd` on `sm_121`.
+The censuses ran at TP1 with resident weights, eager execution, and expert parallelism off.
+Each row gives the uniform q256 rungs and the dense and routed decoder counts per phase.
+The counts include two mixed-rung dense modules and one mixed-rung expert stack per arm.
+
+| Arm | Dense q256 | Routed q256 | Dense / routed modules |
+| --- | --- | --- | --- |
+| BF16 | 256 to 3584 by 128 | 256 to 2048 by 128 | 29 / 16 |
+| E4M3 T2 | 256 to 2048 by 128, plus 1088 | 512, 768, 1024, 1280 | 18 / 5 |
+| E2M1 T2 | 128 to 1024 by 64 | 256 to 1024 by 64 | 17 / 14 |
+
+The E2M1 routed cells exclude q256 128 and 192 (#2906). The E2M1 census used JIT compilation (#2904).
+Each arm also served its untied `ParallelLMHead` at M1 and M4 with zero change in CUDA allocation after the forward pass.
+These cells carry `route_only` evidence. [Census scope](measurements/census/qwen4-35b-a3b-v87/scope.json)
+
+The active body and MTP draft construction entries both name image `a9f987fd`.
+The construction censuses record which modules receive the quantization config.
+[Body receipt](measurements/construction/qwen4-35b-a3b-a9f987fd.json) and [draft receipt](measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json).
+
 The serving image initializes the standard CUDA GDN attention output with `torch.zeros` before the core call (#2503).
 The output buffer starts at zero for warmup and padding rows.
 The core writes the active rows before the output projection.

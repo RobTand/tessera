@@ -32605,6 +32605,14 @@
     "state": "CLOSED",
     "title": "[P1] conftest's xdist-only pytest_testnodedown hook breaks collection without xdist; CI 'pure' job red since 23288e1"
    },
+   "2904": {
+    "state": "OPEN",
+    "title": "[P1] Support TESSERA_LOAD_BUILT retained loader for tessera_multi_term_nvfp4 (nvfp4_quant.py)"
+   },
+   "2906": {
+    "state": "OPEN",
+    "title": "[P1] FusedRoutedE2M1MoE.from_bundles calls validate_gate_up_schedule without E2M1 arity=2 (crashes on q256 < 256)"
+   },
    "291": {
     "state": "CLOSED",
     "title": "[P1] Finalize each worker source identity before xdist sends workerfinished"

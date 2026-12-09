@@ -1,0 +1,100 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "model_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "runtime_image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d",
+  "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+  "tessera_commit": "16ac8ab3fa37432ceb1ef8036ac04f2f72f33b55",
+  "serving_source_sha256": "9bfc839de777f59cb3b0cbfca4e6e28aeabdf7cfdd6e1fa22e0916976c45742a",
+  "tp_size": 1,
+  "ep": false,
+  "residency": "resident",
+  "execution_mode": "eager",
+  "graph_mode": "none",
+  "notes": {
+    "e2m1_routed_rungs": "routed_moe covers [256..1024] (13 rungs, 1.0..4.0 bpp) + mixed {w13:640, w2:896}; R128/R192 excluded per RobTand/tessera#2906 (Option 1 COO-authorized); dense keeps full [128..1024].",
+    "e2m1_jit": "e2m1-t2-lm-head and e2m1-t2-ladder ran JIT without TESSERA_LOAD_BUILT per RobTand/tessera#2904 (Option A COO-authorized)."
+  },
+  "construction_censuses": [
+    {
+      "file": "qwen4-35b-a3b-a9f987fd.json",
+      "architecture": "Qwen4MoeForConditionalGeneration",
+      "host": "sparklina",
+      "flux_job": "f7P6xVhC2yu",
+      "sha256": "08de122e67cd264ecab1d82b8318f31922c3002f3d374c8684de34ab8e61ff1b"
+    },
+    {
+      "file": "qwen4-35b-a3b-mtp-a9f987fd.json",
+      "architecture": "Qwen4ExpMTP",
+      "host": "sparklina",
+      "flux_job": "f7P6xVhC2yu",
+      "sha256": "340abf77a35e10e9ed67aa7bc4c9cbbebbde2153aedf5dac078c5ac3063f7e48"
+    }
+  ],
+  "ladder_arms": [
+    {
+      "arm": "bf16-ladder",
+      "host": "sparky",
+      "flux_job": "f7PPFNFmudh",
+      "sha256": {
+        "census.json": "49824a0ff51079d494d3ae055d49657052646bd0197f3139660476256e88e074",
+        "census-trace.json": "bfd3bac943b4bbc65b15c3958448c0bd4f2ca6b6f058d8718baa583dc4a6f2ec",
+        "config.json": "49c60791febb0d5ad54b4d5dd113ad40994865195a7531ab5bf4c8035b66dd04"
+      }
+    },
+    {
+      "arm": "e4m3-t2-ladder",
+      "host": "sparklina",
+      "flux_job": "f7PNtks4zdV",
+      "sha256": {
+        "census.json": "bff65d498761b6f8c2e9c662f756083f7a658a1a6ed5a6d535e40020004fbf5d",
+        "census-trace.json": "f300e8c7cfcd9ca48ebc110b066cce6dd1b5bd53f7488e87c1b9f1df0d9b86d2",
+        "config.json": "52c51288f080189061c84ed7c0b27bbf2cf45b49baa29e283bd50ab66cba5de4"
+      }
+    },
+    {
+      "arm": "e2m1-t2-ladder",
+      "host": "sparklina",
+      "flux_job": "f7Pie3rhcpX",
+      "sha256": {
+        "census.json": "11cdf2b87919276135b62474b00809f7544f73ff855ab0a7caa0b7836299496e",
+        "census-trace.json": "3f175a7a9b3af301f43f3e658b7ad96f4c73149f0ed76ef72089d5526e3ca6a4",
+        "config.json": "66a4c46ec2019a6657b47a2f70f7474324a5e264c0b284c1c74df69da6a37a39"
+      }
+    }
+  ],
+  "lm_head_arms": [
+    {
+      "arm": "bf16-lm-head",
+      "host": "sparky",
+      "flux_job": "f7P9kvAkTF5",
+      "sha256": {
+        "lm_head_receipt.json": "bf249ca84f4c1ab8b65962475e45e9382728c6fee2c81ad379d5262fe67db6eb",
+        "route-decode.json": "3ef25ee0c12215d3e63e66dc31807dcc5dab80b7e19942c9e0633f1d80f0d7b6",
+        "route-batch.json": "9c5bfda599916fcd7e80f56faaaa79579be3d56b67fdb8f2803e56c96aca1eaf",
+        "config.json": "d94f8215f121d472d606bb9cf0e434f9f4c50e64bdb41f30adbc4456e1329610"
+      }
+    },
+    {
+      "arm": "e4m3-t2-lm-head",
+      "host": "sparky",
+      "flux_job": "f7P9kvAkTF5",
+      "sha256": {
+        "lm_head_receipt.json": "0f345361175113ff781f92ce7cc5abaa0e9ccefd5652c3aa667a506b94ab4fd1",
+        "route-decode.json": "71bc71c5a2ccfbd90e091b980dc459b10e5d38c2603d91ac1a2646af79bb643b",
+        "route-batch.json": "3fb3912f20387a51ab19caa7d4fc7bf15358884685e96007bd824751a93112e9",
+        "config.json": "48ff2e8c91056e473b2306ffef5a48d15f86e47691ab329a5f8027803d05cc58"
+      }
+    },
+    {
+      "arm": "e2m1-t2-lm-head",
+      "host": "sparky",
+      "flux_job": "f7PPFNFmudh",
+      "sha256": {
+        "lm_head_receipt.json": "6cc88ccef531cc5289d57131e42ce5221b8a47c374fb1967f3fa662eb01b4d5a",
+        "route-decode.json": "8c0c2cca218432807b622aeec7a691bb29afb258ac8f47c62c2cf22d93859012",
+        "route-batch.json": "57d24fdd163e1290391214ed2f6d1c128306400f55de36ad50eb5de0e7a6eef2",
+        "config.json": "4f26e7c667e0b84a5aa61cdc3101e7e109281ea15ab0c67e3eff26cf1bd9dcad"
+      }
+    }
+  ]
+}

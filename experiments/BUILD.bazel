@@ -5017,7 +5017,9 @@ ts_py_library(
         "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
         "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
         "//:docs/measurements/construction/qwen3-0.6b.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-8bcb.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
     ],
     deps = [
