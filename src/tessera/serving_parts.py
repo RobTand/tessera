@@ -536,7 +536,9 @@ def merged_mtp_draft_layers(config, recorded) -> int:
 #: ``lm_head`` modules, so the served draft holds no vocabulary duplicate (tessera#2747).
 #: vLLM dae9b505a ``load_eagle_model`` shares both at PP=1 (``maybe_share_target_embed``,
 #: ``share_target_lm_head``); live Flux f7CNtJoXZ1H and f7CTSMa4avK on image 8bcb1465 read
-#: both as the target's objects, with 1.600 GiB drafter-only bytes.
+#: both as the target's objects, with 1.600 GiB drafter-only bytes. The 0 holds for the
+#: default speculative config only: ``draft_lm_head_quantization`` (fp8 or nvfp4) installs a
+#: separate quantized copy of the head (``quantized_lm_head_copy``), which is not priced here.
 MTP_DRAFT_SHARES_TARGET_VOCABULARY = frozenset({"Qwen4MoeForConditionalGeneration"})
 
 
@@ -597,7 +599,9 @@ def per_rank_fit_items(*, tp_size: int, routed_bytes_by_rank, mtp_duplicate_byte
                  "descriptors, the expert inverse and class counters); "
                  "mtp_draft_embed_head_duplicate_bytes is the MTP draft's own rank-local "
                  "embed_tokens + lm_head (0 when the config declares no draft layers, or when "
-                 "its architecture's stock draft shares the target's vocabulary modules). "
+                 "its architecture's stock draft shares the target's vocabulary modules; that 0 "
+                 "assumes the default speculative config, and a draft_lm_head_quantization serve "
+                 "holds an unpriced quantized head copy). "
                  "dense_static_input_scale_bytes counts one replicated 4-byte input scale per static NVFP4 module "
                  "on CUDA (0 on RDNA, where nvfp4_route deletes the static input scale tensor). "
                  "Each dense module already includes its scale in resident_bytes_resident_mode. "

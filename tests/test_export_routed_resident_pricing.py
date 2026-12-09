@@ -1123,6 +1123,10 @@ def test_the_mtp_draft_depth_is_read_under_either_architectures_name(text, layer
 def test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one(config, priced):
     """tessera#2747: the Qwen4 stock draft binds the target's embed_tokens and lm_head."""
     assert serving_parts.mtp_draft_duplicates_vocabulary(config) is priced
+    # Astra R1 P1-6 on #2770: the 0 is scoped, in the artifact, to the default speculative config.
+    note = serving_parts.per_rank_fit_items(tp_size=1, routed_bytes_by_rank=[0], mtp_duplicate_bytes=0,
+                                            mtp_layers=1)["note"]
+    assert "draft_lm_head_quantization" in note
 
 
 def test_a_merge_accepts_a_pre_2747_qwen4_part_and_refuses_disagreeing_parts():
