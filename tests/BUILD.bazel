@@ -3564,7 +3564,6 @@ ts_py_library(
         "test_rotate_checkpoint.py",
         "test_route_census_module_space.py",
         "test_route_census_mtp.py",
-        "test_route_census_mtp_step.py",
         "test_route_census_nvfp4_fused.py",
         "test_route_census_regimes.py",
         "test_route_grid_and_census_guard.py",
@@ -12938,7 +12937,6 @@ ts_py_library(
         "test_rotate_checkpoint.py",
         "test_route_census_module_space.py",
         "test_route_census_mtp.py",
-        "test_route_census_mtp_step.py",
         "test_route_census_nvfp4_fused.py",
         "test_route_census_regimes.py",
         "test_route_grid_and_census_guard.py",
@@ -22615,6 +22613,9 @@ ts_py_test(
     name = "test_route_census_mtp",
     path = "tests/test_route_census_mtp.py",
     library = ":test_route_census_mtp_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -22626,6 +22627,9 @@ ts_py_test(
     name = "test_route_census_mtp.bytes",
     path = "tests/test_route_census_mtp.py",
     library = ":test_route_census_mtp_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -22637,44 +22641,6 @@ ts_py_library(
     name = "test_route_census_mtp_lib",
     srcs = [
         "test_route_census_mtp.py",
-    ],
-    deps = [
-        "//tools:tessera_route_census",
-    ],
-)
-
-ts_py_test(
-    name = "test_route_census_mtp_step",
-    path = "tests/test_route_census_mtp_step.py",
-    library = ":test_route_census_mtp_step_lib",
-    data = [
-        "//:files/docs/measurements/numerics",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_route_census_mtp_step.bytes",
-    path = "tests/test_route_census_mtp_step.py",
-    library = ":test_route_census_mtp_step_lib",
-    data = [
-        "//:files/docs/measurements/numerics",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_route_census_mtp_step_lib",
-    srcs = [
-        "test_route_census_mtp_step.py",
     ],
     data = [
         "fixtures/route_census_mtp_k1_r5.json",

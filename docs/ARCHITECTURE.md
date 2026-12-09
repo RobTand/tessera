@@ -4411,7 +4411,7 @@ The receipt stamps `decode_regime_served: false`, `num_speculative_tokens`,
 attestation therefore belongs to a census taken without a draft, whose
 behaviour is unchanged. `validate_census_observations` holds every check the
 census makes on its recorded observations, so a stored receipt can be replayed
-without an engine; `tests/test_route_census_mtp_step.py` replays the r5
+without an engine; `tests/test_route_census_mtp.py` replays the r5
 records from a trimmed fixture. This is observation capability, not a new cell
 or a model-fit claim.
 Draft decoder coverage requires the family-owned native launch in each
