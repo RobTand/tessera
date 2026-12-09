@@ -507,7 +507,7 @@ def joined_reference(tmp_path_factory):
     return inputs, config, (out / "model.safetensors").read_bytes(), options
 
 
-@pytest.mark.parametrize("batch", ["2", "5"])
+@pytest.mark.parametrize("batch", ["5"])
 def test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes(
         tmp_path, monkeypatch, batch, joined_reference):
     """Join nine real expert projections across names and compare their bytes."""

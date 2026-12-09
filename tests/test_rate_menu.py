@@ -5,6 +5,7 @@ Scalar TCQ still has two-rate forest costs. Paired serving uses WINDOW L14.
 """
 
 from fractions import Fraction
+from functools import cache
 
 import pytest
 import torch
@@ -14,6 +15,9 @@ from tessera.control import GRID_NAMES, grid_for_name, rate_menu, unit_wire_bits
 from tessera.errors import GrammarError
 from tessera.export import encode_linear, rung_ceiling, served_recipe
 from tessera.grammar import forest_plane_bytes
+
+#: A menu is a frozen pure function of (grid name, rows, columns); build each once.
+_menu = cache(rate_menu)
 
 #: The counts measured by ``experiments/tessera_dominated_rungs.py``:
 #: ``(grid, rows, columns) -> (legal rungs, dominated rungs)``.
@@ -29,7 +33,7 @@ DOMINATED = {
 @pytest.mark.parametrize("key,expected", sorted(DOMINATED.items()))
 def test_dominated_rungs_are_a_shape_effect(key, expected):
     name, rows, columns = key
-    menu = rate_menu(name, rows, columns)
+    menu = _menu(name, rows, columns)
     assert (len(menu.prices), len(menu.dominated)) == expected
 
 
@@ -41,7 +45,7 @@ def test_the_offered_menu_is_strictly_increasing_in_bits(name, shape):
     It is false of the raw axis on a small unit, which is the defect; it is
     true of what :func:`rate_menu` offers, which is the fix.
     """
-    menu = rate_menu(name, *shape)
+    menu = _menu(name, *shape)
     offered = menu.offered
     assert offered, (name, shape)
     for lower, higher in zip(offered, offered[1:]):
@@ -52,7 +56,7 @@ def test_the_offered_menu_is_strictly_increasing_in_bits(name, shape):
 @pytest.mark.parametrize("name", GRID_NAMES)
 def test_the_top_rung_is_always_offered(name):
     grid = grid_for_name(name)
-    menu = rate_menu(grid, 64, 512)
+    menu = _menu(name, 64, 512)
     from tessera.manifest import body_rate_cap
     recipe = served_recipe(grid, rung_ceiling(grid))
     ceiling = body_rate_cap(recipe.body, grid) * 256 // grid.arity
@@ -68,7 +72,7 @@ def test_rate_menu_refuses_a_rung_above_the_grid_ceiling():
 
 
 def test_the_json_records_what_was_pruned_and_why():
-    block = rate_menu("E2M1", 64, 512).to_json()
+    block = _menu("E2M1", 64, 512).to_json()
     assert block["grid"] == "E2M1" and block["shape"] == [64, 512]
     assert block["dominated"] == {"511": 512, "767": 768}
 
