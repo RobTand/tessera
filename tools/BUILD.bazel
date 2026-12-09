@@ -261,7 +261,7 @@ ts_py_library(
         "ci/gate_quarantine.json",
     ],
     deps = [
-        ":ci/gate_evidence",
+        ":ci/gate_junit",
     ],
 )
 

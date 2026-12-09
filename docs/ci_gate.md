@@ -120,7 +120,7 @@ qualified. Until it is, the CUDA-gated surface has no qualified route.
 `tools/ci/gate_durations.json` gives each test file's time in each lane, and node times for sharded files. The generator reads them to set shard counts, timeout classes and shard balance ([bazel.md](bazel.md)).
 `tools/ci/gate_refresh.py --manifest MANIFEST.json` refreshes the files that a manifest names from Bazel `test.xml` files. The manifest gives the tested commit and, for each `test.xml`, its BuildBuddy invocation, test label and shard.
 A file's lane time is its largest summed JUnit time over the runs, with every shard included. Quarantined nodes are left out. Node times come from sharded runs only.
-The tool refuses a run that is missing a shard, that has a failed case, or whose cases belong to another file. It records the commit, invocations, shards and `test.xml` digests under `bazel_source`.
+The tool refuses a run that is missing a shard, that failed, timed out or crashed, that holds another file's cases, or that has a time that is not finite nonnegative seconds. It records the commit, invocations, shards and `test.xml` digests under `bazel_source`.
 Files that no manifest names keep their earlier hosted estimates and the provenance of those estimates.
 The tool does not change budgets: `tools/ci/gate_policy.py` refuses budget growth.
 
