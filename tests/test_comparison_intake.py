@@ -281,16 +281,28 @@ def test_record_kinds_are_the_four_held_at_intake():
     assert INTAKE.RECORD_KINDS == KINDS
 
 
+EXPECTED_OUTPUT_FILES = ('manifest.json', 'artifact-audit.json', 'pin-env.sh', 'FREEZE.json')
+
+
+def _consume_exact_output_files(out, names=EXPECTED_OUTPUT_FILES):
+    """Read and unlink only the named output files; rmdir() fails if anything else was written."""
+    files = {name: (out / name).read_bytes() for name in names}
+    for name in names:
+        (out / name).unlink()
+    out.rmdir()
+    return files
+
+
 @pytest.mark.parametrize('kind', KINDS)
 def test_current_source_record_gives_the_export_result(fixture, kind):
     source, args = fixture
+    out = Path(args.output)
     unbound = INTAKE.intake(args)
-    files = {p.name: p.read_bytes() for p in Path(args.output).iterdir()}
-    for p in Path(args.output).iterdir(): p.unlink()
-    Path(args.output).rmdir()
+    assert set(unbound['files']) == {str((out / name).resolve()) for name in EXPECTED_OUTPUT_FILES[:-1]}
+    files = _consume_exact_output_files(out)
     hold(args, kind, args.commit)
     assert INTAKE.intake(args) == unbound
-    assert {p.name: p.read_bytes() for p in Path(args.output).iterdir()} == files
+    assert _consume_exact_output_files(out) == files
 
 
 @pytest.mark.parametrize('kind', KINDS)
