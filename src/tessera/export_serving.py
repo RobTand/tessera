@@ -3152,14 +3152,16 @@ def _main(resources):
         if isinstance(choice, dict):
             if dense_phase:
                 raise SystemExit(f"{embedding_weight}: embedding_gather does not support the dense handoff")
-            if args.partition or args.cached_units or required_lanes:
-                raise SystemExit(f"{embedding_weight}: embedding_gather does not support --partition, "
-                                 "--cached-units or --require-lane")
             try:
                 embedding = plan_embedding(args.src, shards, src_config, choice, args.fit_tp_size,
                                            platform=args.target_platform, weight_name=embedding_weight)
             except (ValueError, GrammarError) as exc:
                 raise SystemExit(f"{embedding_weight}: {exc}") from exc
+            if embedding.structure == "tied_vocab" and (args.partition or args.cached_units or required_lanes):
+                raise SystemExit(f"{embedding_weight}: tied_vocab does not support --partition, "
+                                 "--cached-units or --require-lane")
+            if embedding.structure != "tied_vocab" and required_lanes:
+                raise SystemExit(f"{embedding_weight}: embedding_gather does not support --require-lane")
     if not (shapes or expert_shapes or routed_shapes or selected_names):
         raise SystemExit(
             f"no body weight tensors found under {args.src}. BODY_LAYER matches "
@@ -3844,6 +3846,8 @@ def _main(resources):
         expert_shapes = {name: shape for name, shape in expert_shapes.items() if owns(name)}
         routed_shapes = {name: shape for name, shape in routed_shapes.items() if owns(name)}
         passthrough = [name for name in passthrough if owns(name)]
+        if embedding is not None and not owns(embedding.weight_name):
+            embedding = None
         print(f"partition {index}/{count}: {len(selected)} source tensors, "
               f"{len(stack_plan)} routed stacks, {len(modules)} dense modules", flush=True)
 
