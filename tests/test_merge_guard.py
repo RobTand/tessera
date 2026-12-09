@@ -90,12 +90,12 @@ DRIVER_EXTRA = {"source_model": "/models/GLM-5.3-Flash-BF16",
                 "inherits": {"vision": "bf16 passthrough"}}
 
 
-def _export(out_dir, *, activation=None, tensors=None, extra=DRIVER_EXTRA):
+def _export(out_dir, *, activation=None, tensors=None, extra=DRIVER_EXTRA, **encode):
     tensors = _tensors() if tensors is None else tensors
     plan = {name: Q256 for name in tensors}
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     export_checkpoint(tensors, plan, out_dir, grid=E4M3_GRID, activation=activation,
-                      extra_config=extra)
+                      extra_config=extra, **encode)
     return json.loads((Path(out_dir) / "tessera_config.json").read_text())
 
 
@@ -168,15 +168,16 @@ def bare_config(tmp_path_factory):
 
     CPU, and small: the question is which fields the config carries, so the
     trellis is incidental and a GPU gate would leave the answer unmeasured on
-    the population that actually runs these files.
+    the population that actually runs these files.  For the same reason it
+    runs no refit: ``scale_refit=0`` writes the same config leaves.
     """
-    return _export(tmp_path_factory.mktemp("bare"), extra=None)
+    return _export(tmp_path_factory.mktemp("bare"), extra=None, scale_refit=0)
 
 
 @pytest.fixture(scope="module")
 def driven_config(tmp_path_factory):
     """What a driver export writes: exporter fields plus driver ``extra_config``."""
-    return _export(tmp_path_factory.mktemp("driven"))
+    return _export(tmp_path_factory.mktemp("driven"), scale_refit=0)
 
 
 def test_two_bare_export_parts_are_a_legal_merge(bare_config):

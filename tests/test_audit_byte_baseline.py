@@ -51,6 +51,18 @@ def _load():
             os.environ["CUDA_VISIBLE_DEVICES"] = prior
 
 
+@cache
+def _trellis():
+    from export_moe_write_support import _cpu_trellis_memo
+    return _cpu_trellis_memo()
+
+
+@pytest.fixture(autouse=True)
+def _shared_trellis(monkeypatch):
+    """Every encode still runs and verifies; equal CPU trellis inputs share one exact solve."""
+    monkeypatch.setattr(*_trellis())
+
+
 def test_the_encode_matrix_covers_every_serialisable_grid():
     module = _load()
     covered = {grid.name for _label, grid, _q, _r, _c in module._cases()}
@@ -516,7 +528,7 @@ def test_the_batch_matrix_joins_the_exporter_shape():
 @pytest.fixture(scope="module")
 def roundtrip_source():
     import torch
-    from export_moe_write_support import HIDDEN, MOE_INTER, STACK, _cpu_trellis_memo
+    from export_moe_write_support import HIDDEN, MOE_INTER, STACK
 
     # The TP2 cut needs two superblocks in the down projection.
     projections = ("gate_proj", "up_proj", "down_proj")
@@ -524,7 +536,7 @@ def roundtrip_source():
     tensors = {f"{STACK}.{e}.{p}.weight": torch.randn(
         (HIDDEN, MOE_INTER) if p == "down_proj" else (MOE_INTER, HIDDEN), generator=generator) * 0.02
         for e in range(2) for p in projections}
-    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}, _cpu_trellis_memo()[2]
+    return tensors, {f"{STACK}.0.{p}": 1088 for p in projections}
 
 
 # Routed storage ordering is a byte-proof matrix condition, not another encoder.
@@ -539,10 +551,7 @@ def test_cpu_class_export_read_roundtrip_preserves_source_wire_bytes(tmp_path, m
                                         parse_tessera_expert_blob)
     from tessera.serving_parts import validate_explicit_plan
 
-    tensors, overrides, solve_once = roundtrip_source
-    # Both paths still encode and verify bytes. Share the CPU trellis results by input.
-    export_module.stamped_fixture_id()
-    monkeypatch.setattr(tessera.encode, "_viterbi_window_cpu", solve_once)
+    tensors, overrides = roundtrip_source
     config = _config()
     config["text_config"]["n_routed_experts"] = 2
     plan = {STACK: {"grid": "E4M3", "q256": 1024, "unit_q256": overrides if mixed else {}}}
@@ -741,8 +750,17 @@ def w4a4_scale(choice):
     return {"input_global_scale": 1.0} if choice["grid"] == "E2M1x2" else {}
 
 
-@pytest.mark.parametrize("platform,choice", [(p, c) for p in ("gfx1201", "sm_121") for c in CHOICES]
-                         + [("sm_121", c) for c in TWO_RUN])
+def _shared(params, group):
+    """Keep params that encode equal bytes in one shard group, so one trellis memo serves them.
+
+    The activation contract of CHOICES[1] and CHOICES[3] changes only the scheme record."""
+    return [pytest.param(*p, marks=pytest.mark.xdist_group(name=name)) if (name := group(*p)) else p
+            for p in params]
+
+
+@pytest.mark.parametrize("platform,choice", _shared(
+    [(p, c) for p in ("gfx1201", "sm_121") for c in CHOICES] + [("sm_121", c) for c in TWO_RUN],
+    lambda p, c: "tied-bf16" if c is CHOICES[0] else f"tied-e4m3-{p}" if c in (CHOICES[1], CHOICES[3]) else None))
 def test_tied_vocab_written_and_resident_bytes(tmp_path, monkeypatch, choice, platform):
     from tessera.embedding_export import plan_embedding, encode_embedding
     from tessera.fused import parse_fused
@@ -871,7 +889,8 @@ def test_gather_refuses_bad_metadata_by_name_in_eager_empty_and_fake(tmp_path, m
         op(ids.float(), *args)
 
 
-@pytest.mark.parametrize("choice,library", [(c, None) for c in UNIQUE] + [(CHOICES[3], "f16")])
+@pytest.mark.parametrize("choice,library", _shared([(c, None) for c in UNIQUE] + [(CHOICES[3], "f16")],
+                                                   lambda c, _: "gather-e4m3" if c in (CHOICES[1], CHOICES[3]) else None))
 def test_cpu_gather_reads_tile_history_and_the_cut_start_state(tmp_path, monkeypatch, choice, library):
     from tessera.e4m3_operands import ENV_E4M3_MMA
     from tessera.serving.residency import resident_storage_bytes
@@ -887,6 +906,7 @@ def test_cpu_gather_reads_tile_history_and_the_cut_start_state(tmp_path, monkeyp
         assert torch.equal(prepared.gather(ids).view(torch.int16), ref[ids].view(torch.int16))
 
 
+@pytest.mark.xdist_group(name="tied-bf16")
 def test_tied_vocab_refuses_cuda_shapes_and_the_other_platform_price(tmp_path, monkeypatch):
     from tessera.embedding_export import encode_embedding, plan_embedding
     from tessera.serving.tied_vocab import prepare_tied_vocab
