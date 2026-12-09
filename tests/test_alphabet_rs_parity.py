@@ -101,6 +101,7 @@ def _both(monkeypatch, run, entry):
 
 @pytest.mark.parametrize("count,sigma", [
     (0, 1.0), (1, 1.0), (2, -2.5), (7, 0.37), (1000, 448.0), (1 << 12, 1.0), (1 << 14, 1.0),
+    (17, 0.0), (17, -0.0), (1 << 14, 1.7),
 ])
 def test_gaussian_source(monkeypatch, count, sigma):
     _both(monkeypatch, lambda: GAUSSIAN_SOURCE(count, sigma), "tas_gaussian_source")
