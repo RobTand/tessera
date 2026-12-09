@@ -181,20 +181,27 @@ def activation_prefetch() -> int:
     return int(value)
 
 
+def library_abi(prefetch: int) -> "tuple[tuple[str, object], ...]":
+    """The attributes a loaded library must publish, with the values this module expects.
+    ``ROUTED_PDL``: the routed launch takes the programmatic-dependent-launch flag (tessera#2734)."""
+    return (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
+            ("TAIL_TUPLES", TAIL_TUPLES), ("ROUTED_PDL", True),
+            ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
+            ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
+            ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
+            ("SMEM_FIXED_DOWN", SMEM_FIXED[2]), ("FAMILY_FP8", False),
+            ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch))
+
+
 def _check_library(lib, prefetch: int) -> None:
-    """The producer owner's single ABI rule."""
+    """The producer owner's single ABI rule, checked when the library loads."""
     require_shared_table_layout(lib, MODULE_NAME)
-    for name, want in (("BM", BM), ("BM_T2", BM_T2), ("BN", BN), ("HALF_ROWS", HALF_ROWS), ("BK", BK),
-                       ("TAIL_TUPLES", TAIL_TUPLES),
-                       ("RATE_MIN", RATE_MIN), ("RATE_MAX", RATE_MAX), ("SLOT_WORDS_MAX", SLOT_WORDS_MAX),
-                       ("WORD_STAGES", WORD_STAGES), ("DESC_WORDS", DESC_WORDS),
-                       ("WINDOW_BITS", WINDOW_BITS), ("SMEM_FIXED_GATE_UP", SMEM_FIXED[0]),
-                       ("SMEM_FIXED_DOWN", SMEM_FIXED[2]), ("FAMILY_FP8", False),
-                       ("FAMILY_MMA8", False), ("FAMILY_FP4", True), ("A_PREFETCH", prefetch)):
+    for name, want in library_abi(prefetch):
         got = getattr(lib, name, None)
         if got != want:
             raise GrammarError(
-                f"{MODULE_NAME} was built with {name}={got!r}; this module expects {want!r}")
+                f"{MODULE_NAME} was built with {name}={got!r}; this module expects {want!r}. "
+                "Rebuild the library from this source (a TESSERA_LOAD_BUILT library predates it)")
 
 
 def _ext():
@@ -459,14 +466,18 @@ class _E2M1ClassKernel:
                bm, work_units, empty_scale, a_row_mode, mul_weight, limit, out):
         _launch_class(mode, parameters["classes"][index], self.hidden if mode == 2 else self.inter, x, a_scale,
                       routing.offsets[start:end + 1], prefix[start:end + 1], counter, routing,
-                      two_term_act=self.two_term_act,
+                      two_term_act=self.two_term_act, pdl=index != parameters["lead"],
                       a_row_mode=a_row_mode, mul_weight=mul_weight, limit=limit, out=out,
                       globals_=parameters["globals"], counters=parameters["executed"])
 
 
 def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, counter, routing, *, two_term_act,
-                  a_row_mode, mul_weight, limit, out, globals_, counters) -> None:
-    """One native launch over class ``c``'s experts on the caller's stream; ``rows`` is the projection's N."""
+                  a_row_mode, mul_weight, limit, out, globals_, counters, pdl=False) -> None:
+    """One native launch over class ``c``'s experts on the caller's stream; ``rows`` is the projection's N.
+
+    ``pdl``: launch as a programmatic dependent of the previous class launch, so
+    it starts on the SMs that launch leaves idle (tessera#2734). Class launches
+    read only inputs written before the first one and write disjoint route rows."""
     lib = _ext()
     if mode == 2:
         p0 = p1 = c.down
@@ -478,7 +489,7 @@ def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, coun
     index = device.index if device.index is not None else torch.cuda.current_device()
     if two_term_act:
         launch, extra = lib.routed_fused_forward_fp4_t2, (globals_, counters)
-        q0, q1 = p0.scale.resolve_neg(), p1.scale.resolve_neg()
+        q0, q1 = p0.scale, p1.scale   # resolved once at construction: no kernel inside the class chain
     else:
         launch, extra, q0, q1 = lib.routed_fused_forward_fp4, (), p0.scale, p1.scale
     launch(
@@ -488,7 +499,7 @@ def _launch_class(mode, c: _E2M1Class, rows: int, xq, sfa, offsets, prefix, coun
         int(rows), int(tile_words), int(slot_words), int(rows_p),
         offsets, routing.flat_sorted, routing.rw_sorted, prefix, counter,
         int(routing.top_k), int(a_row_mode), bool(mul_weight), float(limit),
-        out, _sm_count(index), *extra)
+        out, _sm_count(index), bool(pdl), *extra)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -566,8 +577,10 @@ class FusedRoutedE2M1MoE:
                 raise GrammarError(f"the fused E2M1 lane refuses this stack{where}: {reason}")
         _ext()
         # Hold equal code tables once (tessera#2560): the kernel reads a
-        # [1, 16384] table once per CTA and one table for gate and up.
-        gate, up, down = (dataclasses.replace(b, codes_all=c) for b, c in zip(
+        # [1, 16384] table once per CTA and one table for gate and up. Resolve
+        # a lazily negated weight global here, once: a launch inside the class
+        # chain must find no resolve kernel before it (tessera#2734).
+        gate, up, down = (dataclasses.replace(b, codes_all=c, global_all=b.global_all.resolve_neg()) for b, c in zip(
             (gate, up, down), shared_tables([b.codes_all for b in (gate, up, down)], e)))
         device = down.device
         if two_term_act:
@@ -687,7 +700,7 @@ class FusedRoutedE2M1MoE:
 
         order = range(len(self.classes))
         dispatch_class_projection(mode, xq, sfa, routing,
-            parameters={"classes": self.classes, "globals": globals_, "executed": counters},
+            parameters={"classes": self.classes, "globals": globals_, "executed": counters, "lead": order[0]},
             starts=[c.start for c in self.classes], ends=[c.end for c in self.classes], issue_order=order,
             counters=torch.empty((len(self.classes), 2), dtype=torch.int32, device=self.device),
             resources=self.dispatch, mul_weight=mul_weight, limit=limit, a_row_mode=a_row_mode, out=out)

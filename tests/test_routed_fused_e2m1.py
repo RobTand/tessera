@@ -130,12 +130,7 @@ def extension_boundary(monkeypatch):
     from types import SimpleNamespace
     from torch.utils import cpp_extension
 
-    fields = dict(BM=rf.BM, BM_T2=fe.BM_T2, BN=fe.BN, HALF_ROWS=fe.HALF_ROWS, BK=fe.BK, TAIL_TUPLES=fe.TAIL_TUPLES,
-                  RATE_MIN=rf.RATE_MIN, RATE_MAX=rf.RATE_MAX, SLOT_WORDS_MAX=rf.SLOT_WORDS_MAX,
-                  WORD_STAGES=fe.WORD_STAGES, DESC_WORDS=fe.DESC_WORDS, WINDOW_BITS=rf.WINDOW_BITS,
-                  SMEM_FIXED_GATE_UP=fe.SMEM_FIXED[0], SMEM_FIXED_DOWN=fe.SMEM_FIXED[2], SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT,
-                  FAMILY_FP8=False, FAMILY_MMA8=False, FAMILY_FP4=True, A_PREFETCH=0)
-    compiled = SimpleNamespace(**fields)
+    compiled = SimpleNamespace(**dict(fe.library_abi(0), SHARED_TABLE_LAYOUT=rf.SHARED_TABLE_LAYOUT))
     builds, loads = [], []
 
     def compile_boundary(**kwargs):
@@ -359,6 +354,40 @@ def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monk
     for slot in slots:
         assert slot.shape == (1,) and slot.dtype == torch.int32
         assert slot.device == moe.device and int(slot.item()) == 0
+
+
+def test_class_launches_after_the_lead_are_programmatic_dependents(monkeypatch):
+    """Each class launch after the lead starts as a programmatic dependent of the one before it,
+    so its CTAs take the SMs the previous class leaves idle (tessera#2734); one class launches
+    plainly. A CPU control of the launch boundary: a recording library stands in for the native call."""
+    import dataclasses
+    from types import SimpleNamespace
+    from tessera.routed_class_dispatch import _make_dispatch_resources
+
+    seen = []
+
+    class Recorder:
+        def routed_fused_forward_fp4(self, *args):
+            seen.append(args)
+
+    monkeypatch.setattr(fe, "_ext", lambda: Recorder())
+    monkeypatch.setattr(fe, "_sm_count", lambda index: 1)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    bundle = SimpleNamespace(device=torch.device("cpu"), experts=E, rows=I)
+    operands = fe._E2M1Operands(*(torch.zeros(E) for _ in dataclasses.fields(fe._E2M1Operands)))
+    def owner(bounds):
+        classes = tuple(fe._E2M1Class(s, e, *(operands,) * 3, *(1,) * 6) for s, e in bounds)
+        fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
+        fields.update(gate=bundle, up=bundle, down=bundle, classes=classes, dispatch=None if len(classes) == 1 else
+                      _make_dispatch_resources(torch.device("cpu"), fe._E2M1ClassKernel(False, I, H)))
+        return fe.FusedRoutedE2M1MoE(**fields)
+    ids = torch.tensor([[0, 3], [3, 1], [2, 2]], dtype=torch.int32)
+    routing = rf._routing_tables(ids, torch.full(ids.shape, 0.5), E, torch.device("cpu"), (fe.BM,))
+    out = torch.empty(0)
+    for bounds, want in ((((0, E),), [False]), (((0, 1), (1, 3), (3, E)), [False, True, True])):
+        seen.clear()
+        owner(bounds)._launch(0, out, out, routing, a_row_mode=0, mul_weight=False, limit=float("inf"), out=out)
+        assert [call[36] for call in seen] == want, bounds
 
 
 def _bundle(blobs, part, tail=fe.TAIL_TUPLES, **cut):
@@ -983,6 +1012,8 @@ def _raw_window(library, *, routed, m=4, split=1):
         else:
             args.update(k_split=split, partial=zeros((split, m, n) if split > 1 else 0, torch.float32))
         args.update(out=torch.full((m, n), float("nan"), dtype=torch.bfloat16), grid=1)
+        if fp4 and routed:
+            args["pdl"] = False
         if not fp4:
             args["bm"] = rf.BM
     name = ("routed_fused_forward" if routed else "dense_forward") + ("_fp4" if fp4 else "")
@@ -1175,12 +1206,21 @@ int cudaFuncSetAttribute(void(*)(), int, int) { ++calls[device]; return 0; }
 #define C10_CUDA_KERNEL_LAUNCH_CHECK()
 int launch_smem_bytes(int, int, int, bool, bool = false) { return 65536; }
 int smem_bytes(int, int, bool = false) { return 65536; }
+// The programmatic dependent launch path (tessera#2734).
+constexpr int THREADS = 384;
+struct dim3 { dim3(int = 1) {} };
+enum { cudaLaunchAttributeProgrammaticStreamSerialization = 1 };
+struct cudaLaunchAttribute { int id; struct { int programmaticStreamSerializationAllowed; } val; };
+struct cudaLaunchConfig_t { dim3 gridDim, blockDim; int dynamicSmemBytes; cudaStream_t stream;
+                            cudaLaunchAttribute* attrs; int numAttrs; };
+template <class... A> int cudaLaunchKernelEx(const cudaLaunchConfig_t*, void(*)(), A&&...) { return 0; }
 """ + ceil_blocks + "\n" + launchers + r"""
 int main() {
     for (int d : {0, 1, 0, 1}) {
         device = d;
         launch_variant<false,0,false,false,4,false,64,false>({8}, 1, 0);
         launch_pair<0,false,false,4,false>({8}, 1, 0);
+        launch_pair<0,false,false,4,false>({8}, 1, 0, false, true);
         for (int group : {2, 1})
             launch_variant<false,2,true,false,4,false,64,false>({8, 128, group}, 1, 0);
     }
@@ -1246,10 +1286,15 @@ def test_codes_aliased_with_another_shape_are_refused():
 CLASS_RUNGS = (448, 448, 1024, 1024)
 
 
-def _class_moe(rungs, two_term):
-    """The stack whose expert ``e`` is ``_blobs(rungs[e])``'s expert ``e``, as storage classes."""
+def _class_moe(rungs, two_term, lazy=False):
+    """The stack whose expert ``e`` is ``_blobs(rungs[e])``'s expert ``e``, as storage classes.
+    ``lazy``: each weight global is a lazily negated view over negative storage."""
+    import dataclasses
+
     blobs = [[_blobs(rungs[e])[p][e] for e in range(E)] for p in range(3)]
     gate, up, down = (_bundle(b, part) for b, part in zip(blobs, ("gate_proj", "up_proj", "down_proj")))
+    if lazy:
+        gate, up, down = (dataclasses.replace(b, global_all=(-b.global_all)._neg_view()) for b in (gate, up, down))
     scales = {} if two_term else {"gs13": 2.0, "gs2": 2.0}
     return fe.FusedRoutedE2M1MoE.from_bundles(gate, up, down, expert_classes=_descriptors(rungs),
                                               two_term_act=two_term, **scales)
@@ -1341,6 +1386,30 @@ def _split(moe, bounds):
                                         down=part(c.down, s, e)) for s, e in bounds)
     kernel = fe._E2M1ClassKernel(moe.two_term_act, int(moe.gate.rows), int(moe.down.rows))
     return dataclasses.replace(moe, classes=classes, dispatch=_make_dispatch_resources(moe.device, kernel))
+
+
+@gpu
+@pytest.mark.parametrize("tokens", [1, 512])
+def test_lazily_negated_weight_globals_serve_the_bits_of_plain_ones(tokens):
+    """A two-term class stack whose weight globals are lazy negative views over negative
+    storage serves the bits of the same stack with plain globals, eager and under a graph:
+    the views are resolved before the class chain, never inside it (tessera#2734)."""
+    plain, lazy = (_class_moe(CLASS_RUNGS, True, lazy=flag) for flag in (False, True))
+    g = torch.Generator().manual_seed(tokens + 21)
+    ids = torch.randint(0, E, (tokens, TOP_K), generator=g).cuda()
+    rw = torch.rand(tokens, TOP_K, generator=g).float().cuda() + 0.25
+    x = _x(tokens, H, "random", tokens + 22)
+    want = plain(x, ids, rw)
+    assert torch.equal(lazy(x, ids, rw).view(torch.int16), want.view(torch.int16))
+    lazy(x, ids, rw)
+    graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.graph(graph, stream=stream):
+        captured = lazy(x, ids, rw)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured.view(torch.int16), want.view(torch.int16))
 
 
 @gpu

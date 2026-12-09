@@ -263,7 +263,7 @@ def run_routed(lib, mode, xq, sfa, s0, s1, ratio0, ratio1, R, a_row_mode, mul_we
         int(s0["rows"]), int(s0["tile_words"]), int(s0["slot_words"]), int(s0["rows_p"]),
         R["offsets"], R["flat_sorted"], R["rw_sorted"], R["item_off"], counter,
         int(R["top_k"]), int(a_row_mode), bool(mul_weight), float("inf"), out,
-        int(torch.cuda.get_device_properties(dev).multi_processor_count))
+        int(torch.cuda.get_device_properties(dev).multi_processor_count), False)
 
 
 def routed_case(lib, gate, up, down, R, kind, dev, seed):
