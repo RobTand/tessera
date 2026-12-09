@@ -1104,6 +1104,7 @@ def test_written_wires_match_the_rdna_owner_shared_and_distinct(tmp_path, monkey
     ({"mtp_num_hidden_layers": 1, "num_hidden_layers": 40}, 1),     # Qwen4
     ({"num_nextn_predict_layers": 1}, 1),                           # GLM
     ({"num_hidden_layers": 40}, 0),                                 # no draft
+    ({"mtp_num_hidden_layers": 0, "num_nextn_predict_layers": 1}, 0),  # an explicit 0 is Qwen4's answer
 ])
 def test_the_mtp_draft_depth_is_read_under_either_architectures_name(text, layers):
     """tessera#2747: reading only GLM's num_nextn_predict_layers priced no Qwen4 draft."""

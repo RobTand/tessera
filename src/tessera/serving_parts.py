@@ -513,7 +513,7 @@ def mtp_draft_layers(config) -> int:
     ``num_nextn_predict_layers`` priced no Qwen4 draft at all (tessera#2747).
     """
     text = config.get("text_config", config)
-    return next((int(text[field]) for field in MTP_DRAFT_LAYER_FIELDS if text.get(field)), 0)
+    return next((int(text[field]) for field in MTP_DRAFT_LAYER_FIELDS if text.get(field) is not None), 0)
 
 
 #: Architectures whose stock MTP draft load binds the target's own ``embed_tokens`` and
