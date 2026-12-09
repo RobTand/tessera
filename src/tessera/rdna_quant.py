@@ -6,11 +6,11 @@ from pathlib import Path
 from .errors import GrammarError
 from .rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS as SUPPORTED_RDNA_ARCHS
 from tessera.serving.ext import (
-    GUARDED_BUILD_SUFFIX,
     RDNA_QUANT_MODULE_PREFIX,
     RDNA_REGDIRECT_A4_MODULE_PREFIX,
     RDNA_REGDIRECT_BF16_MODULE_PREFIX,
     RDNA_REGDIRECT_E4M3_MODULE_PREFIX,
+    guarded_build_name,
     jit_build_directory,
     refuse_build,
 )
@@ -52,7 +52,7 @@ def _load(arch, sources=_QUANT_SOURCES, flags=()):
         raise ValueError(f"undeclared RDNA native source {entry!r}")
     contents = [path.read_bytes() for path in files]
     digest = sha256(b"".join(sha256(data).digest() for data in contents)).hexdigest()
-    build = _get_build_directory(f"{prefix}{arch}_{digest}" + GUARDED_BUILD_SUFFIX, verbose=False)
+    build = _get_build_directory(guarded_build_name(f"{prefix}{arch}_{digest}"), verbose=False)
     with jit_build_directory(build) as build:
         # Hipify writes beside its inputs. Give each build its own writable copies so
         # read-only installs stay untouched and warm-cache loads keep their intermediates.

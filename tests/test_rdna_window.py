@@ -520,8 +520,9 @@ def test_loader_stages_sources_and_keeps_intermediates(monkeypatch, tmp_path):
     pytest.importorskip("torch")
     from torch.utils import cpp_extension
     from tessera import rdna_window as w
+    from tessera.serving import ext
 
-    build = tmp_path / ("window" + w.GUARDED_BUILD_SUFFIX)
+    build = tmp_path / ("window" + ext.GUARDED_BUILD_SUFFIX)
     build.mkdir()
     directories, calls = [], []
 
@@ -539,7 +540,7 @@ def test_loader_stages_sources_and_keeps_intermediates(monkeypatch, tmp_path):
     finally:
         w._load.cache_clear()
     call, = calls
-    assert directories == [call["name"] + w.GUARDED_BUILD_SUFFIX]
+    assert directories == [ext.guarded_build_name(call["name"])]
     workspace = Path(call["build_directory"])
     assert workspace.parent == build.parent
     assert call["sources"] == [str(workspace / "rdna_window.cu")]

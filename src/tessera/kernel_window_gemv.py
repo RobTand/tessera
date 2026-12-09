@@ -380,10 +380,8 @@ def _ext():
     # report the same compute capability, so the capability was never a key
     # that could tell them apart.)
     token = platform_token(torch=torch)
-    build = os.path.join(root, f"tessera_window_gemv_{token}")
-    if pf != 1:
-        build = build + f"_pf{pf}"
-    build += serving_ext.GUARDED_BUILD_SUFFIX
+    build = os.path.join(root, serving_ext.guarded_build_name(
+        f"tessera_window_gemv_{token}" + (f"_pf{pf}" if pf != 1 else "")))
     pin_build_arch(token, torch)   # torch writes its own --offload-arch; one token, not two
     verbose = bool(os.environ.get("TESSERA_WINDOW_GEMV_VERBOSE"))
     try:
