@@ -28,7 +28,7 @@ from tessera.alphabet import E2M1_GRID, E4M3_GRID, build_forest, tuple_grid
 from tessera.calculator import terminal_rate
 from tessera.container import parse, serialize
 from tessera.decode import materialize_fp8, reconstruct_unit, unit_scale_field
-from tessera.encode import encode_unit
+from tessera.encode import encode_unit, encode_units
 from tessera.errors import GrammarError, ManifestError, TesseraError
 from tessera.export import (
     TCQ_RECIPE,
@@ -43,7 +43,9 @@ from tessera.export import (
 from tessera.grammar import bresenham_rate_schedule, root_from_q256
 from tessera.manifest import BodyKind, Manifest, ScalePlane, ScalePlaneKind
 from tessera.planes import PlaneKind, PlaneLayout
-from tessera.scale_channel import default_channel_sigma, initial_channel_scale, refit_channel_scale
+from tessera.scale_channel import (
+    _ChannelInit, _run_channel_inits, default_channel_sigma, initial_channel_scale,
+    refit_channel_scale)
 from tessera.trellis import ConvCode
 from tessera.unit_artifact import build_unit_artifact, encoder_profile_id, read_unit_artifact
 
@@ -442,6 +444,43 @@ def test_a_raised_row_lands_at_or_inside_the_reach():
     floor = amax / reach
     assert bool((effective[over] >= floor[over]).all())
     assert bool((effective[over] <= floor[over] * (1 + 2.0 ** -10)).all())
+
+
+def test_an_unraised_row_above_fp16s_range_is_refused_where_the_global_is_decided():
+    """tessera#2841: a row louder than 65504 times the median binade has no
+    fp16 word.  A raised row was refused; an unraised one was stored as 65504
+    and its weights clipped.  Zero and quiet rows keep the ``2^-14`` floor."""
+    torch.manual_seed(0)
+    quiet = torch.randn(8, 64)
+    quiet[5] = 0.0
+    quiet[6] *= 2.0 ** -40
+    loud = quiet.clone()
+    loud[3] = 2.0 ** 20 * torch.where(torch.arange(64) % 2 == 0, 1.0, -1.0)
+    for reach in (None, 4.0):
+        stored, _, _ = initial_channel_scale(quiet, 1.0, reach)
+        assert stored[5].item() == stored[6].item() == 2.0 ** -14
+        with pytest.raises(GrammarError, match="1 of 8 row scales are above fp16's range") as single:
+            initial_channel_scale(loud, 1.0, reach)
+        with pytest.raises(GrammarError) as batch:
+            _run_channel_inits([_ChannelInit(quiet, 1.0, reach), _ChannelInit(loud, 1.0, reach)])
+        assert str(batch.value) == str(single.value)
+
+
+@pytest.mark.parametrize("body,window,rate", [(WINDOW, 6, 2), (BodyKind.TCQ, 0, 3)])
+@pytest.mark.parametrize("count", [1, 2])
+def test_an_encode_refuses_an_unraised_row_above_fp16s_range(body, window, rate, count):
+    rates = (rate,) * 64
+    forest = E2M1_GRID if body is WINDOW else _forests(E2M1_GRID, rates)
+    weights = [_weights(rows=16, cols=64, seed=seed) for seed in range(count)]
+
+    def run():
+        return encode_units(weights, forest, rates, CODE, body=body, window_bits=window,
+                            scale_plane=CHANNEL, scale_refit=1, completion=0)
+
+    assert len(run()) == count
+    weights[-1][3] = 0.02 * 2.0 ** 20 * torch.where(torch.arange(64) % 2 == 0, 1.0, -1.0)
+    with pytest.raises(GrammarError, match="1 of 16 row scales are above fp16's range"):
+        run()
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
