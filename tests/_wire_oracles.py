@@ -15,7 +15,7 @@ def widths(rate: int, span: int) -> "list[int]":
 def pack(body: "list[list[int]]", rates, span: int) -> bytes:
     """The BODY plane: column-major, each field most significant bit first, zero-padded.
 
-    A zero-rate column stores nothing (the reader's rule; see tessera#2679 for span > 1).
+    A zero-rate column stores nothing (the reader's rule; refused at span > 1, tessera#2663).
     """
     bits = []
     for c, rate in enumerate(rates):
