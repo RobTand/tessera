@@ -2088,7 +2088,8 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     if record.get("activation_contract") == FP8_T2:
         from tessera.fragment_geometry import require_routed_stack
 
-        require_routed_stack(record["hidden_size"], record["intermediate_size"], record["expert_classes"])
+        require_routed_stack(record["hidden_size"], record["intermediate_size"],
+                             record["expert_classes"], fit_tp_size)
         return
     if record["family"] == NVFP4:
         return

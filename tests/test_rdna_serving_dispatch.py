@@ -631,39 +631,23 @@ def test_a4_fragment_index_validation_caches_across_reconstructed_views_and_refu
         a4._wire(rebuilt2)
 
 
-def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_fractional():
+def test_moe_route_rdna_t2_stack_validation_admits_16col_and_refuses_tp2_and_fractional():
     from tessera.errors import GrammarError
     from tessera.serving import moe_route
 
     classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
-    moe_route._require_rdna_routed_t2_stack(64, 64, classes)
+    moe_route._require_rdna_routed_t2_stack(64, 64, classes, 1)
 
+    with pytest.raises(GrammarError, match="TP1"):
+        moe_route._require_rdna_routed_t2_stack(64, 64, classes, 2)
     with pytest.raises(GrammarError, match="multiples? of 16"):
-        moe_route._require_rdna_routed_t2_stack(72, 64, classes)
+        moe_route._require_rdna_routed_t2_stack(72, 64, classes, 1)
     bad_frac = [{"start": 0, "end": 2, "q256": {"w13": [896, 896], "w2": [1024]}}]
     with pytest.raises(GrammarError, match="16-column group"):
-        moe_route._require_rdna_routed_t2_stack(64, 64, bad_frac)
+        moe_route._require_rdna_routed_t2_stack(64, 64, bad_frac, 1)
     bad_hi = [{"start": 0, "end": 2, "q256": {"w13": [2304, 2304], "w2": [1024]}}]
     with pytest.raises(GrammarError, match="1\\.\\.8"):
-        moe_route._require_rdna_routed_t2_stack(64, 64, bad_hi)
-
-
-@pytest.mark.parametrize("platform", ["cuda", "hip"])
-def test_routed_fp8_t2_loader_refuses_tp2_by_the_full_k_rule(monkeypatch, platform):
-    """#2406: the routed FP8 T2 TP1 refusal is ``scheme.require_full_activation_k``,
-    the rule the NVFP4 route and the export's --fit-tp-size ask, on both backends."""
-    import importlib
-    from types import SimpleNamespace
-    from tessera.serving import moe_route
-    from tessera.serving.scheme import MODE_RESIDENT
-
-    monkeypatch.setattr(moe_route, "_require_regdirect_device", lambda *a: None)
-    monkeypatch.setattr(importlib.import_module("tessera.serving.backend"), "backend", lambda _torch: platform)
-    classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
-    declared = {"hidden_size": 256, "intermediate_size": 256, "expert_classes": classes}
-    moe = SimpleNamespace(device=None, moe_parallel_config=SimpleNamespace(use_ep=False, enable_eplb=False, tp_size=2))
-    with pytest.raises(ValueError, match="full-logical-K TP collective"):
-        moe_route._require_regdirect_stack(declared, "model.layers.0.mlp.experts", MODE_RESIDENT, moe, None)
+        moe_route._require_rdna_routed_t2_stack(64, 64, bad_hi, 1)
 
 
 def test_rdna_quant_loader_uses_disjoint_declared_prefixes_and_refuses_unknown(monkeypatch, tmp_path):

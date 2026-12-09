@@ -31,7 +31,9 @@ def require_dimensions(rows, ks):
         raise GrammarError(f"ks {ks} outside [1, {KS_MAX}]")
 
 
-def require_routed_stack(hidden, intermediate, classes):
+def require_routed_stack(hidden, intermediate, classes, tp_size):
+    if tp_size != 1:
+        raise GrammarError("routed FP8 T2 requires TP1 for full-logical-K down quantization")
     for rows, cols, groups in ((intermediate, hidden, 1), (hidden, intermediate, 2)):
         require_dimensions(rows, cols // (KSTEP * groups))
     for span in classes:
