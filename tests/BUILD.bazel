@@ -3680,7 +3680,6 @@ ts_py_library(
         "test_step4_route_qualification.py",
         "test_stock.py",
         "test_stock_declared_format.py",
-        "test_stock_input_scale_join.py",
         "test_stock_interface.py",
         "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
@@ -13055,7 +13054,6 @@ ts_py_library(
         "test_step4_route_qualification.py",
         "test_stock.py",
         "test_stock_declared_format.py",
-        "test_stock_input_scale_join.py",
         "test_stock_interface.py",
         "test_stock_nvfp4_t2.py",
         "test_stock_shard_scheduling.py",
@@ -29925,41 +29923,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_stock_input_scale_join",
-    path = "tests/test_stock_input_scale_join.py",
-    library = ":test_stock_input_scale_join_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_stock_input_scale_join.bytes",
-    path = "tests/test_stock_input_scale_join.py",
-    library = ":test_stock_input_scale_join_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_stock_input_scale_join_lib",
-    srcs = [
-        "test_stock_input_scale_join.py",
-    ],
-    deps = [
-        "//experiments:export_stock_compressed",
-        "//src/tessera:__init__",
-        "//src/tessera:errors",
-        "//src/tessera:fused",
-    ],
-)
-
-ts_py_test(
     name = "test_stock_interface",
     path = "tests/test_stock_interface.py",
     library = ":test_stock_interface_lib",
@@ -30077,6 +30040,10 @@ ts_py_library(
     ],
     deps = [
         "//experiments:export_stock_compressed",
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:fused",
     ],
 )
 
