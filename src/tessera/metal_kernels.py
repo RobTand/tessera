@@ -605,8 +605,8 @@ def nax_kernel(kind: str, item: str, fams: tuple, a_ct: str, tm: int, tn: int, w
                rmax: int, lockstep: bool) -> Kernel:
     """One (work item = M tile of an expert's pairs, N tile of ``tn`` weight rows) per threadgroup of 4 simdgroups.
 
-    Grid ``(ceil(rows / tn) * 128, n_items)``.  dense: the M tile is rows ``ty * tm ..`` of x.  sorted:
-    the route kernel's buckets; bucket ``n_experts`` (ids out of range) writes NaN rows and reads nothing.
+    Grid ``(ceil(rows / tn) * 128, n_items)``.  The work items are the route kernel's buckets (``item`` sorted);
+    bucket ``n_experts`` (ids out of range) writes NaN rows and reads nothing.
     """
     tn_code = tn // ar
     rbd = tn_code // 4
@@ -672,13 +672,7 @@ def nax_kernel(kind: str, item: str, fams: tuple, a_ct: str, tm: int, tn: int, w
     auto cg = op.get_destination_cooperative_tensor<decltype(tAg), decltype(tB), float>();
     for (uint16_t i = 0; i < cg.get_capacity(); ++i) if (cg.is_valid_element(i)) cg[i] = 0;"""
         epi = f"\n        out[ulong(pr) * ulong(rows) + row] = OT(cg[i] * {_b_scale(fams[0], '')});"
-    if item == "dense":
-        head = f"""
-    const uint e = 0u;
-    const int start = int(threadgroup_position_in_grid.y) * {tm};
-    const int stop = M;"""
-    else:
-        head = f"""
+    head = f"""
     const uint w = threadgroup_position_in_grid.y;
     if (w >= uint(tile_off[n_experts + 1])) return;
     uint lo = 0u, hi = uint(n_experts) + 1u;
@@ -694,7 +688,7 @@ def nax_kernel(kind: str, item: str, fams: tuple, a_ct: str, tm: int, tn: int, w
         return;
     }}
     const uint e = lo;"""
-    pair_of = "order[start + int(i)]" if item == "sorted" else "start + int(i)"
+    pair_of = "order[start + int(i)]"
     body = f"""
     const uint tid = thread_index_in_threadgroup;
     const uint tx = threadgroup_position_in_grid.x;{head}
