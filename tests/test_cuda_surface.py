@@ -12,6 +12,7 @@ exercises the thing a merge check will actually run -- an interpreter, an
 argv and an exit code -- rather than an in-process approximation of it.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -89,6 +90,20 @@ def _write_synthetic(tmp_path):
     path = tmp_path / "test_ts112_probe.py"
     path.write_text(SYNTHETIC)
     return path
+
+
+@pytest.fixture(scope="module")
+def deviceless_synthetic(tmp_path_factory):
+    """One device-less run of the synthetic with its table, which four tests
+    below read: each asserts its own part of the same run."""
+
+    pytest.importorskip("torch")
+    tmp_path = tmp_path_factory.mktemp("deviceless")
+    surface = tmp_path / "surface.json"
+    result = _run([str(_write_synthetic(tmp_path)), "-q", "-p", "conftest",
+                   "--surface-json", str(surface)], CUDA_VISIBLE_DEVICES="")
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result, json.loads(surface.read_text())
 
 
 # One thing is substituted inside the xdist WORKER, and nothing else: the
@@ -204,7 +219,6 @@ def pytest_testnodedown(node, error):
 
 def test_worker_shares_are_published_before_workerfinished(tmp_path):
     """Completion means the named share is already readable, even under load."""
-    import json
     import time
 
     pytest.importorskip("xdist")
@@ -292,7 +306,7 @@ def _skipped_in_tail(stdout):
     return int(match.group(1)) if match else 0
 
 
-def test_the_summary_names_what_a_deviceless_run_skipped(tmp_path):
+def test_the_summary_names_what_a_deviceless_run_skipped(deviceless_synthetic):
     """"41 passed, 4 skipped" must stop being readable as coverage.
 
     Driven on a file written here rather than on one of the repo's own
@@ -301,12 +315,8 @@ def test_the_summary_names_what_a_deviceless_run_skipped(tmp_path):
     wording.
     """
 
-    pytest.importorskip("torch")
-    probe = _write_synthetic(tmp_path)
-    result = _run([str(probe), "-q", "-p", "conftest"], CUDA_VISIBLE_DEVICES="")
+    result, _payload = deviceless_synthetic
     out = result.stdout + result.stderr
-    assert result.returncode == 0, out
-
     assert "tessera surface: NO CUDA" in out, out
     assert "did not exercise the CUDA-gated surface" in out, out
     assert "skip reasons, verbatim --" in out, out
@@ -397,7 +407,7 @@ def test_an_unrecognised_spelling_of_the_switch_is_refused_by_name(tmp_path):
     assert "is neither on nor off" in out and "perhaps" in out, out
 
 
-def test_the_population_states_what_it_executed_on_the_device(tmp_path):
+def test_the_population_states_what_it_executed_on_the_device(deviceless_synthetic):
     """Device presence is not coverage, so the population publishes both.
 
     Before this, ``payload["cuda_surface"]`` raised ``KeyError:
@@ -405,18 +415,7 @@ def test_the_population_states_what_it_executed_on_the_device(tmp_path):
     publish a table in which nothing said so.
     """
 
-    pytest.importorskip("torch")
-    probe = _write_synthetic(tmp_path)
-    surface = tmp_path / "surface.json"
-    result = _run(
-        [str(probe), "-q", "-p", "conftest", "--surface-json", str(surface)],
-        CUDA_VISIBLE_DEVICES="",
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-    import json
-
-    block = json.loads(surface.read_text())["cuda_surface"]
+    block = deviceless_synthetic[1]["cuda_surface"]
     # A device-less run executes none of it, and says so as a number.
     assert block["executed"] == 0
     assert block["is_a_floor"] is True
@@ -444,8 +443,6 @@ def test_a_box_artifact_skip_is_declared_not_pattern_matched(tmp_path):
     )
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
-
-    import json
 
     block = json.loads(surface.read_text())["cuda_surface"]
     assert len(block["box_artifact_skips"]) == 1, block
@@ -478,7 +475,7 @@ def test_surface_json_requires_an_out_of_checkout_path(tmp_path, destination):
         assert str(ROOT) in result.stderr
 
 
-def test_the_population_is_published_as_a_table_not_scraped(tmp_path):
+def test_the_population_is_published_as_a_table_not_scraped(deviceless_synthetic):
     """A receipt reads the run's own table, never a rendering of it.
 
     "1404 passed / 487 skipped" quoted out of a scrollback is how a population
@@ -486,19 +483,7 @@ def test_the_population_is_published_as_a_table_not_scraped(tmp_path):
     the two in one object so they cannot be quoted apart.
     """
 
-    pytest.importorskip("torch")
-    probe = _write_synthetic(tmp_path)
-    surface = tmp_path / "surface.json"
-    result = _run(
-        [str(probe), "-q", "-p", "conftest", "--surface-json", str(surface)],
-        CUDA_VISIBLE_DEVICES="",
-    )
-    out = result.stdout + result.stderr
-    assert result.returncode == 0, out
-
-    import json
-
-    payload = json.loads(surface.read_text())
+    payload = deviceless_synthetic[1]
     assert payload["schema"] == "tessera.test_surface.v3"
     assert payload["cuda"] is False
     assert payload["strict_cuda"] is False
@@ -546,8 +531,6 @@ def test_both_mechanisms_survive_a_parallel_run(tmp_path):
     ran = _run([*probe, "-q", "-n", "2", "--dist", "loadfile",
                 "--surface-json", str(surface)], CUDA_VISIBLE_DEVICES="")
     assert ran.returncode == 0, ran.stdout + ran.stderr
-
-    import json
 
     payload = json.loads(surface.read_text())
     # The aggregate the controller collected, not a single worker's share.
@@ -602,8 +585,6 @@ def test_a_parallel_run_writes_one_population_and_named_worker_shares(tmp_path):
     out = ran.stdout + ran.stderr
     assert ran.returncode == 0, out
 
-    import json
-
     # A run that ran ONCE leaves no trace of a retry.  This is the assertion
     # the receipt on /mnt/shared fails.
     kept = sorted(p.name for p in tmp_path.glob("*superseded*"))
@@ -640,7 +621,7 @@ def test_a_parallel_run_writes_one_population_and_named_worker_shares(tmp_path):
     )
 
 
-def test_the_population_names_the_tree_it_was_measured_on(tmp_path):
+def test_the_population_names_the_tree_it_was_measured_on(deviceless_synthetic):
     """A population without its commit is half a receipt.
 
     The arms of a merge run are separate processes on separate boxes, and
@@ -655,21 +636,8 @@ def test_the_population_names_the_tree_it_was_measured_on(tmp_path):
     this, ``payload["commit"]`` raised ``KeyError: 'commit'``.
     """
 
-    pytest.importorskip("torch")
-    probe = _write_synthetic(tmp_path)
-    surface = tmp_path / "surface.json"
-    result = _run(
-        [str(probe), "-q", "-p", "conftest", "--surface-json", str(surface)],
-        CUDA_VISIBLE_DEVICES="",
-    )
-    out = result.stdout + result.stderr
-    assert result.returncode == 0, out
-
-    import json
-    import subprocess as sp
-
-    payload = json.loads(surface.read_text())
-    head = sp.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+    payload = deviceless_synthetic[1]
+    head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
                   capture_output=True, text=True).stdout.strip()
     assert payload["commit"] == head, payload["commit"]
     # Not a guess dressed as a fact: an interpreter that cannot answer says so.
@@ -706,8 +674,6 @@ def test_an_xdist_population_names_the_workers_that_agreed_on_its_source(tmp_pat
     out = result.stdout + result.stderr
     assert result.returncode == 0, out
 
-    import json
-
     payload = json.loads(surface.read_text())
     identity = payload["source_identity"]
     assert payload["role"] == "population", payload
@@ -727,8 +693,6 @@ def test_an_xdist_population_names_the_workers_that_agreed_on_its_source(tmp_pat
 
 def _worker_identity_run(tmp_path, mode):
     """One real ``-n 1`` xdist run with a staged worker-side identity."""
-
-    import json
 
     pytest.importorskip("xdist")
     probe = _write_worker_identity_probe(tmp_path)
@@ -845,8 +809,6 @@ def test_a_second_run_keeps_the_population_the_first_one_published(tmp_path):
         )
         assert result.returncode == 0, result.stdout + result.stderr
 
-    import json
-
     # The plain name is always the newest, so nothing that reads it changes.
     assert json.loads(surface.read_text())["schema"] == "tessera.test_surface.v3"
     kept = sorted(tmp_path.glob("surface.superseded-*.json"))
@@ -875,8 +837,6 @@ def test_a_child_run_is_not_the_worker_that_launched_it(tmp_path):
         >       assert surface.exists(), sorted(p.name for p in tmp_path.iterdir())
         E       AssertionError: ['surface.gw1.json']
     """
-
-    import json
 
     surface = tmp_path / "surface.json"
     ran = _run([*_stdlib_only(tmp_path), "-q", "--surface-json", str(surface)],
