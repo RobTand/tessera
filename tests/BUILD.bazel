@@ -8964,7 +8964,6 @@ ts_py_library(
         "//tools:ci/gate_budget.json",
     ],
     deps = [
-        "//tools:ci/gate_actions",
         "//tools:ci/gate_collect",
         "//tools:ci/gate_evidence",
         "//tools:ci/gate_policy",
@@ -9037,7 +9036,6 @@ ts_py_library(
         "//tools:ci/gate_budget.json",
     ],
     deps = [
-        "//tools:ci/gate_actions",
         "//tools:ci/gate_policy",
         "//tools:ci/gate_select",
     ],

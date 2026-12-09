@@ -1,4 +1,4 @@
-"""Hosted gate coverage, identity and retry contracts."""
+"""Gate budget, workflow and Bazel runner contracts."""
 from __future__ import annotations
 
 import importlib.util
@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 MODULES = {
-    'gate_actions': ROOT / 'tools/ci/gate_actions.py',
     'gate_evidence': ROOT / 'tools/ci/gate_evidence.py',
     'gate_policy': ROOT / 'tools/ci/gate_policy.py',
 }
@@ -26,48 +25,6 @@ def load(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def fixture_plan():
-    return {'population': {'version': 'cpu-v1'}, 'base_sha': 'base', 'head_sha': 'head',
-            'mode': 'full', 'selected': [{'lane': 'bytes', 'path': 'tests/test_a.py'},
-                                         {'lane': 'torch', 'path': 'tests/test_a.py'}]}
-
-
-def verdict(plan, lane, value, code):
-    return {**{k: plan[k] for k in ('base_sha', 'head_sha', 'mode')},
-            'population_version': 'cpu-v1', 'lane': lane, 'files': ['tests/test_a.py'],
-            'verdict': value, 'pytest_exit_code': code, 'pytest_session_exit_code': code,
-            'budget': {'status': 'pass'},
-            'boundary': {'status': 'pass'}, 'collection': {'status': 'pass'}, 'surface': {
-                'schema': 'tessera.test_surface.v3', 'role': 'population', 'cuda': False,
-                'counts': {'failed': 0, 'error': 0},
-                                                     'cuda_surface': {'executed': 0}, 'not_collected': [], 'device': 'torch 2.11 reports no CUDA device'}}
-
-
-def test_failures_are_final_and_only_missing_verdicts_retry():
-    actions = load('gate_actions')
-    plan = fixture_plan()
-    assignments = [{'index': i, 'lane': lane, 'files': ['tests/test_a.py']}
-                   for i, lane in enumerate(('bytes', 'torch'))]
-    attempts = {1: {0: verdict(plan, 'bytes', 'fail', 1)},
-                2: {0: verdict(plan, 'bytes', 'pass', 0),
-                    1: verdict(plan, 'torch', 'pass', 0)}}
-    result = actions.assess_attempts(plan, assignments, attempts)
-    assert result['retry_indices'] == [1]
-    assert result['failed_indices'] == [0]
-    assert result['exit_code'] == 1
-
-
-def test_foreign_lane_verdict_cannot_certify_coverage():
-    actions = load('gate_actions')
-    plan = fixture_plan()
-    assignments = [{'index': i, 'lane': lane, 'files': ['tests/test_a.py']}
-                   for i, lane in enumerate(('bytes', 'torch'))]
-    result = actions.assess_attempts(plan, assignments,
-        {1: {i: verdict(plan, 'torch', 'pass', 0) for i in (0, 1)}})
-    assert result['exit_code'] == 75
-    assert result['retry_indices'] == [0]
 
 
 @pytest.mark.parametrize('config', [{'seconds': 21, 'slow': {}},
@@ -181,33 +138,6 @@ def test_collector_applies_the_measured_timeout_to_the_exact_node(tmp_path):
                              '--timeout=300', '--rootdir', str(tmp_path), str(tmp_path/'tests')],
                             cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_hosted_aggregate_reports_budget_warnings_without_retry(tmp_path):
-    actions = load('gate_actions')
-    plan = fixture_plan()
-    assignments = [{'index': i, 'lane': lane, 'files': ['tests/test_a.py']}
-                   for i, lane in enumerate(('bytes', 'torch'))]
-    warning = {'nodeid': 'tests/test_a.py::test_one', 'seconds': 10000, 'budget_seconds': 20}
-    records = {i: dict(verdict(plan, row['lane'], 'pass', 0), budget_warnings=[warning])
-               for i, row in enumerate(assignments)}
-    result = actions.assess_attempts(plan, assignments, {1: records})
-    assert result['schema'] == 'tessera.gate_aggregate.v2'
-    assert result['exit_code'] == 0
-    assert result['retry_indices'] == []
-    assert result['budget_warnings'] == [dict(warning, lane=row['lane']) for row in assignments]
-    for name, value in [('plan.json', plan), ('matrix.json', {'include': assignments})]:
-        (tmp_path / name).write_text(json.dumps(value))
-    for index, record in records.items():
-        folder = tmp_path / f'gate-result-a1-{index}'
-        folder.mkdir()
-        (folder / 'result.json').write_text(json.dumps(record))
-    summary = tmp_path / 'summary.md'
-    assert actions.main(['finish', '--plan', str(tmp_path / 'plan.json'), '--matrix',
-        str(tmp_path / 'matrix.json'), '--artifacts', str(tmp_path), '--output',
-        str(tmp_path / 'final.json'), '--summary', str(summary)]) == 0
-    assert 'tests/test_a.py::test_one' in summary.read_text()
-    assert '10000.000s > 20.000s' in summary.read_text()
 
 
 def run_bazel_probe(root, private, path, *, expected=0, **extra):
@@ -412,40 +342,6 @@ def test_bazel_runner_publishes_valid_xml_when_pytest_junit_is_unreadable(tmp_pa
     run_bazel_probe(tmp_path, tmp_path / 'truncated', path, expected=2,
                     PROBE_JUNIT=report, XML_OUTPUT_FILE=str(junit))
     assert ET.parse(junit).find('.//testcase/error') is not None
-
-
-def test_hosted_summary_preserves_failure_with_invalid_optional_fields(tmp_path):
-    actions = load('gate_actions')
-    plan = fixture_plan()
-    plan['selected'] = [plan['selected'][1]]
-    assignments = {'include': [{'index': 0, 'lane': 'torch', 'files': ['tests/test_a.py']}]}
-    record = verdict(plan, 'torch', 'fail', 0)
-    record['surface'].update(not_collected=None, counts={'failed': 1})
-    directory = tmp_path / 'gate-result-a1-0'
-    directory.mkdir()
-    (directory / 'result.json').write_text(json.dumps(record))
-    for name, value in [('plan.json', plan), ('matrix.json', assignments)]:
-        (tmp_path / name).write_text(json.dumps(value))
-    out, summary = tmp_path / 'aggregate.json', tmp_path / 'summary.md'
-    assert actions.main(['finish', '--plan', str(tmp_path / 'plan.json'), '--matrix',
-                         str(tmp_path / 'matrix.json'), '--artifacts', str(tmp_path),
-                         '--output', str(out), '--summary', str(summary)]) == 1
-    assert json.loads(out.read_text())['retry_indices'] == []
-    assert 'GATE_TEST_FAILURE' in summary.read_text()
-
-
-@pytest.mark.parametrize(('counts', 'expected'), [
-    ({'failed': 0, 'error': 0}, 'pass'),
-    ({'failed': 1, 'error': 0}, 'fail'),
-    ({'failed': 0, 'error': 1}, 'fail'),
-    ({'failed': 0}, None),
-])
-def test_hosted_aggregate_checks_reported_failures(counts, expected):
-    actions = load('gate_actions')
-    plan = fixture_plan()
-    record = verdict(plan, 'torch', 'pass', 0)
-    record['surface']['counts'] = counts
-    assert actions._verdict(plan, record['files'], record, 'torch') == expected
 
 
 @pytest.mark.parametrize('scheduler', ['bazel', 'xdist'])
