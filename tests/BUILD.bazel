@@ -7648,7 +7648,7 @@ ts_py_test(
     ],
     lane = "torch",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_a_selected_producer_seals_its_receipt_and_commit\":286,\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[2]\":527,\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":357}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":357}}'",
     ],
     shard_count = 8,
     timeout = "eternal",
@@ -7669,7 +7669,7 @@ ts_py_test(
     ],
     lane = "bytes",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_a_selected_producer_seals_its_receipt_and_commit\":286,\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[2]\":527,\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":357}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_export_serving.py::test_joined_expert_encodes_group_across_names_and_write_the_one_unit_bytes[5]\":357}}'",
     ],
     timeout = "eternal",
 )
