@@ -326,6 +326,23 @@ def test_rank_identity_reads_current_device_not_ordinal_zero(monkeypatch):
     assert row["platform_token"] == "gfx1151", row
 
 
+def test_capability_reads_current_device_not_ordinal_zero():
+    """The diagnostic capability must describe current_device(), and stay [] when it cannot be read (#2540)."""
+    from types import SimpleNamespace
+
+    def fake_torch(current_device, capability):
+        return SimpleNamespace(cuda=SimpleNamespace(current_device=current_device,
+                                                    get_device_capability=capability))
+
+    caps = {1: (12, 1)}
+    assert TOOL._capability_or_none(fake_torch(lambda: 1, lambda i: caps[i])) == [12, 1]
+
+    def boom(*_):
+        raise RuntimeError("no device")
+    assert TOOL._capability_or_none(fake_torch(boom, lambda i: caps[i])) == []
+    assert TOOL._capability_or_none(fake_torch(lambda: 1, boom)) == []
+
+
 def test_replay_requires_census_and_worker_runtime_image_even_with_kernel_build(contract):
     """A matching kernel_build must not grant replay cell credit when census or worker image is absent."""
     from tessera.serving.dispatch_spec import launch_pairs
