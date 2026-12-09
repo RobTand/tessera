@@ -1,0 +1,2253 @@
+{
+ "schema": "tessera.metal-serving-regime-receipts/1",
+ "note": "M5 Pro GEMV vs P1 at M = 5, 8, 12 on unseen dense shapes in the mlx-lm regime (tessera#2647); probes at master e36768176",
+ "paths": {
+  "fwd": {
+   "schema": "tessera.metal-chain/1",
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "d46820b8aaf1872fec7ea90809fdf14c8b8665cb681ae5c476f18966080ee85a",
+     "src/tessera/metal_ops.py": "f984fb728425b9214e4d4540731ce284366e478b92cd4dee95628332abb69dce",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "05dd4cea0d8241e1305280dc102351ec3521d942e7499fae15e32f7cdcf688e2",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "e36768176914e9388ddc41cc4b2e6ceb8a80cf92",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T13:20:51Z",
+    "finished_utc": "2026-12-09T13:22:00Z"
+   },
+   "mode": "paths",
+   "order": [
+    "gemv",
+    "p1"
+   ],
+   "MLX_MAX_MB_PER_BUFFER": null,
+   "blocks": {
+    "TESSERA_BF16_K1 1536x2048 M5": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 1536x2048 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 75.65837170529579,
+       "us_min": 75.63067725477691,
+       "us_max": 77.45891197513119,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 77.6581785878137,
+       "us_min": 77.09818716634005,
+       "us_max": 77.99762965145487,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 1536x2048 M8": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 1536x2048 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 77.9140211733771,
+       "us_min": 77.4204144599261,
+       "us_max": 78.51256613621268,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 77.5106922835046,
+       "us_min": 77.18173112322756,
+       "us_max": 82.80735628800943,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 1536x2048 M12": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 1536x2048 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 81.33083427525281,
+       "us_min": 81.20208642342024,
+       "us_max": 84.54534126202554,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 78.87437561448053,
+       "us_min": 78.5853174996334,
+       "us_max": 78.97821171669129,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x1024 M5": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x1024 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 111.52781474697964,
+       "us_min": 111.31719156442513,
+       "us_max": 114.47661794500809,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 106.9553041003367,
+       "us_min": 106.70031728850454,
+       "us_max": 107.19392733509711,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x1024 M8": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x1024 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 96.29,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 113.76014538549644,
+       "us_min": 113.67504014336365,
+       "us_max": 117.50921041728934,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 107.02694090849437,
+       "us_min": 106.76167249772037,
+       "us_max": 107.34796097466885,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x1024 M12": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x1024 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 97.61,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 133.1708533249038,
+       "us_min": 133.07358144317925,
+       "us_max": 134.9416370151331,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 107.81496337749257,
+       "us_min": 107.6114550838357,
+       "us_max": 107.87662524338063,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x4096 M5": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 272.4832169608109,
+       "us_min": 272.31226946848136,
+       "us_max": 278.1900441429267,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 300.6344916583556,
+       "us_min": 300.0263887871471,
+       "us_max": 301.6134248658394,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x4096 M8": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 285.005669381159,
+       "us_min": 282.0795139996335,
+       "us_max": 317.5525473327272,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 301.56886795238177,
+       "us_min": 300.35112851894354,
+       "us_max": 365.02300321848855,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x4096 M12": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 347.5645244179759,
+       "us_min": 345.1614583253912,
+       "us_max": 383.97612823044057,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 302.80439912328603,
+       "us_min": 301.97743075809234,
+       "us_max": 359.7912327677477,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 14336x4096 M5": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 14336x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 856.0984843466995,
+       "us_min": 853.2834622063533,
+       "us_max": 864.1518334942785,
+       "forwards_per_rep": 6
+      },
+      "p1": {
+       "us_median": 1067.1439453620803,
+       "us_min": 1065.9496183507144,
+       "us_max": 1068.3053099042313,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 14336x4096 M8": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 14336x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 893.3234822259031,
+       "us_min": 892.3636368391188,
+       "us_max": 917.9965910417112,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 1069.1415690499443,
+       "us_min": 1067.5260339419103,
+       "us_max": 1078.683716266162,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 14336x4096 M12": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 14336x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 1394.3214990748938,
+       "us_min": 1387.3650565404785,
+       "us_max": 1416.8953533623028,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 1077.5937500346283,
+       "us_min": 1072.5691258399324,
+       "us_max": 1096.9512275716459,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 1536x2048 M5": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 1536x2048 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 56.553461401669125,
+       "us_min": 56.448588874585255,
+       "us_max": 58.11779099521498,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 63.320105832572736,
+       "us_min": 63.18110647727119,
+       "us_max": 63.6393300420235,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 1536x2048 M8": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 1536x2048 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 60.18333933464,
+       "us_min": 60.06227979601593,
+       "us_max": 64.68546029830736,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 63.47296631059772,
+       "us_min": 63.28706413066438,
+       "us_max": 63.5755072666884,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 1536x2048 M12": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 1536x2048 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 66.10865878106327,
+       "us_min": 65.98770965220871,
+       "us_max": 70.85163095749166,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 64.81437432941877,
+       "us_min": 64.72977319000555,
+       "us_max": 65.0823968166988,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x1024 M5": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x1024 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 84.42309399792622,
+       "us_min": 84.31829967047253,
+       "us_max": 93.79539721734584,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 82.66485636353704,
+       "us_min": 82.50849551838289,
+       "us_max": 83.82203013236563,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x1024 M8": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x1024 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 88.12256207762299,
+       "us_min": 87.87673585123468,
+       "us_max": 94.77678106367878,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 82.86247787425783,
+       "us_min": 82.7802526384777,
+       "us_max": 83.19673495423312,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x1024 M12": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x1024 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 103.20766845879852,
+       "us_min": 102.00546631682003,
+       "us_max": 104.40979608671462,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 85.7684690280692,
+       "us_min": 83.8972739578086,
+       "us_max": 88.03202563414601,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x4096 M5": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 205.33068856734428,
+       "us_min": 205.19601590450972,
+       "us_max": 213.45610129794787,
+       "forwards_per_rep": 7
+      },
+      "p1": {
+       "us_median": 218.482058456478,
+       "us_min": 218.22349711631736,
+       "us_max": 223.22442220886134,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x4096 M8": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 214.06638506238187,
+       "us_min": 213.47495041684144,
+       "us_max": 224.3055556420355,
+       "forwards_per_rep": 7
+      },
+      "p1": {
+       "us_median": 224.6703693850173,
+       "us_min": 220.53830810667324,
+       "us_max": 226.80231648135103,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x4096 M12": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 307.10821932492155,
+       "us_min": 306.7864583701723,
+       "us_max": 319.56921383324595,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 223.10671370683446,
+       "us_min": 221.07395828546333,
+       "us_max": 227.10544160670705,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "p1",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 14336x4096 M5": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 14336x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 675.5706166255881,
+       "us_min": 672.92153910891,
+       "us_max": 686.942370662877,
+       "forwards_per_rep": 7
+      },
+      "p1": {
+       "us_median": 966.0814433697273,
+       "us_min": 949.1335235493766,
+       "us_max": 975.3607949030331,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 14336x4096 M8": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 14336x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 713.2010318205826,
+       "us_min": 712.1739674710318,
+       "us_max": 733.7640718460179,
+       "forwards_per_rep": 7
+      },
+      "p1": {
+       "us_median": 967.0998975211246,
+       "us_min": 962.9294429694048,
+       "us_max": 1013.1008510308509,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 14336x4096 M12": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 14336x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 1048.4098456799984,
+       "us_min": 1043.8060546717184,
+       "us_max": 1067.5071907991712,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 961.3106032537127,
+       "us_min": 955.803977293809,
+       "us_max": 1016.1481927339496,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 1536x2048 M5": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 1536x2048 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 70.77970292469911,
+       "us_min": 70.44729827972368,
+       "us_max": 71.69113555256887,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 75.65771965805607,
+       "us_min": 75.3957047882158,
+       "us_max": 78.25711638883384,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 202,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 1536x2048 M8": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 1536x2048 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 73.71483090189179,
+       "us_min": 73.46190843368471,
+       "us_max": 79.28011550110067,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 76.21187462376142,
+       "us_min": 75.7336352948751,
+       "us_max": 78.69062874936452,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "gemv",
+     "pairs": 202,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 1536x2048 M12": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 1536x2048 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 81.58099585175883,
+       "us_min": 81.56459733210627,
+       "us_max": 84.67037955732407,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 77.08357430367481,
+       "us_min": 77.03348440225712,
+       "us_max": 77.23391086029092,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 202,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x1024 M5": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x1024 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 107.6976388382415,
+       "us_min": 107.31384339224961,
+       "us_max": 111.282222205773,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 104.68430558426513,
+       "us_min": 104.5621300323142,
+       "us_max": 105.31856432660587,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 150,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x1024 M8": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x1024 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 110.39240790220599,
+       "us_min": 110.2192133354644,
+       "us_max": 114.17823998878399,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 105.24990670900378,
+       "us_min": 105.03893562903006,
+       "us_max": 105.41944441178606,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 150,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x1024 M12": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x1024 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 126.85074108756251,
+       "us_min": 126.7010644854357,
+       "us_max": 130.05250004223652,
+       "forwards_per_rep": 3
+      },
+      "p1": {
+       "us_median": 105.9279633530726,
+       "us_min": 105.66370445303619,
+       "us_max": 106.12597223371267,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 150,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x4096 M5": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 272.5236129779846,
+       "us_min": 269.1106820025314,
+       "us_max": 279.6435898814637,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 296.3924937200947,
+       "us_min": 294.7528044340941,
+       "us_max": 306.51909951419117,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 39,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x4096 M8": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 281.972007957311,
+       "us_min": 280.229379542363,
+       "us_max": 314.7585460772881,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 295.914262936164,
+       "us_min": 294.9937240769848,
+       "us_max": 303.718749842702,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 39,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x4096 M12": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 384.4469805092861,
+       "us_min": 382.44324036312696,
+       "us_max": 420.32425326163855,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 297.72248728057514,
+       "us_min": 296.91559962558154,
+       "us_max": 315.00414106397864,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 39,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 14336x4096 M5": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 14336x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 885.2547352117571,
+       "us_min": 882.9428715574923,
+       "us_max": 893.9914766938962,
+       "forwards_per_rep": 6
+      },
+      "p1": {
+       "us_median": 1059.852273266932,
+       "us_min": 1058.3177050152285,
+       "us_max": 1064.3257608700712,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 14336x4096 M8": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 14336x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 969.2143902859904,
+       "us_min": 958.9109823785045,
+       "us_max": 980.6151448918338,
+       "forwards_per_rep": 5
+      },
+      "p1": {
+       "us_median": 1101.3030347054485,
+       "us_min": 1096.0307726319033,
+       "us_max": 1187.5028404491868,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 14336x4096 M12": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 14336x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "gemv": {
+       "us_median": 1353.3186601390216,
+       "us_min": 1351.7050233944742,
+       "us_max": 1368.433238398707,
+       "forwards_per_rep": 4
+      },
+      "p1": {
+       "us_median": 1068.3196027953686,
+       "us_min": 1065.6287843382663,
+       "us_max": 1071.5487733250484,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    }
+   }
+  },
+  "rev": {
+   "schema": "tessera.metal-chain/1",
+   "provenance": {
+    "source_sha256": {
+     "src/tessera/metal_kernels.py": "d46820b8aaf1872fec7ea90809fdf14c8b8665cb681ae5c476f18966080ee85a",
+     "src/tessera/metal_ops.py": "f984fb728425b9214e4d4540731ce284366e478b92cd4dee95628332abb69dce",
+     "src/tessera/metal_modules.py": "9348aaa81950ac427ec96c1b658063793889121fef66475fc00036508f81fe30",
+     "tools/metal_bench.py": "05dd4cea0d8241e1305280dc102351ec3521d942e7499fae15e32f7cdcf688e2",
+     "tests/_metal_synth.py": "3c83226e38c2802697df519a7ad2d0d60933b310956f6b09b4b5dd90551516ff"
+    },
+    "commit": "e36768176914e9388ddc41cc4b2e6ceb8a80cf92",
+    "mlx": "0.32.5",
+    "numpy": "2.5.5",
+    "python": "3.12.16",
+    "macos": "27.2.1",
+    "machine": "arm64",
+    "device": {
+     "device_name": "Apple M5 Pro",
+     "max_recommended_working_set_size": 55662788608,
+     "memory_size": 68719476736,
+     "architecture": "applegpu_g17s",
+     "max_buffer_length": 41747087360,
+     "resource_limit": 499000
+    },
+    "rules": {
+     "min_rep_s": 0.1,
+     "cycle_bytes": 301989888,
+     "idle_min_pct": 90.0,
+     "reps": 5
+    },
+    "started_utc": "2026-12-09T13:22:00Z",
+    "finished_utc": "2026-12-09T13:23:09Z"
+   },
+   "mode": "paths",
+   "order": [
+    "p1",
+    "gemv"
+   ],
+   "MLX_MAX_MB_PER_BUFFER": null,
+   "blocks": {
+    "TESSERA_BF16_K1 1536x2048 M5": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 1536x2048 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 76.94427910440714,
+       "us_min": 76.90195104774955,
+       "us_max": 80.42912233298122,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 76.0188492085223,
+       "us_min": 75.84634056516859,
+       "us_max": 76.07936508037031,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 1536x2048 M8": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 1536x2048 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 77.91405813062211,
+       "us_min": 77.23361283304199,
+       "us_max": 85.30415870935855,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 77.71362431061567,
+       "us_min": 77.36863427987647,
+       "us_max": 79.18821692419922,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 1536x2048 M12": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 1536x2048 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 78.85089595810341,
+       "us_min": 78.44330600053861,
+       "us_max": 89.95149911231832,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 81.39605375213755,
+       "us_min": 81.24077696323631,
+       "us_max": 82.47784384882745,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x1024 M5": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x1024 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 106.98385815737201,
+       "us_min": 106.8570851744648,
+       "us_max": 111.385933470298,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 111.77692815813347,
+       "us_min": 111.52814717051831,
+       "us_max": 111.78970917752211,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x1024 M8": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x1024 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 107.81259819244345,
+       "us_min": 107.57569975525705,
+       "us_max": 113.96242072255336,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 114.40568444501812,
+       "us_min": 114.12908741984138,
+       "us_max": 115.16543491644427,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x1024 M12": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x1024 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 108.54004134796119,
+       "us_min": 108.19769498559671,
+       "us_max": 112.19695622176285,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 133.64607910790767,
+       "us_min": 133.48793260858838,
+       "us_max": 135.54245511501426,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x4096 M5": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 301.4701386241035,
+       "us_min": 300.16770825669585,
+       "us_max": 317.53935262612583,
+       "forwards_per_rep": 5
+      },
+      "gemv": {
+       "us_median": 273.51273327238033,
+       "us_min": 273.2106474771475,
+       "us_max": 273.5994222651546,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x4096 M8": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 303.27589572860035,
+       "us_min": 301.4207153076616,
+       "us_max": 360.14829513280546,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 282.91759178197634,
+       "us_min": 282.30358891758243,
+       "us_max": 294.6678251545462,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 4096x4096 M12": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 4096x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 303.05931634049756,
+       "us_min": 302.36139921018747,
+       "us_max": 355.813368110426,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 346.85329875274977,
+       "us_min": 345.55859383544885,
+       "us_max": 355.6377293231587,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 14336x4096 M5": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 14336x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 1088.077645875852,
+       "us_min": 1073.3166730708697,
+       "us_max": 1122.1909091215243,
+       "forwards_per_rep": 5
+      },
+      "gemv": {
+       "us_median": 859.0249318248508,
+       "us_min": 858.164455029041,
+       "us_max": 866.2837728589886,
+       "forwards_per_rep": 6
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 14336x4096 M8": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 14336x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 1075.5999087864025,
+       "us_min": 1073.6879776231945,
+       "us_max": 1191.578603042713,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 894.1950731572102,
+       "us_min": 892.960227263922,
+       "us_max": 902.4113638919185,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_BF16_K1 14336x4096 M12": {
+     "gate": {
+      "block": "TESSERA_BF16_K1 14336x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 1084.1477276037701,
+       "us_min": 1079.0075797227803,
+       "us_max": 1149.0151585100896,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 1393.0719658012756,
+       "us_min": 1389.703125989234,
+       "us_max": 1395.705965643918,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 1536x2048 M5": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 1536x2048 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 62.91250530112948,
+       "us_min": 62.8748624222156,
+       "us_max": 70.54825262881067,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 56.5751762469373,
+       "us_min": 56.40363753108042,
+       "us_max": 56.7940698207292,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 1536x2048 M8": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 1536x2048 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 63.68242947851198,
+       "us_min": 63.07785812358009,
+       "us_max": 75.23666218093989,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 60.60375332790451,
+       "us_min": 60.315696472085264,
+       "us_max": 61.28808401251537,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 1536x2048 M12": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 1536x2048 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 64.55243300281899,
+       "us_min": 64.29750880479445,
+       "us_max": 74.55143995412233,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 65.9394563482483,
+       "us_min": 65.88563759116427,
+       "us_max": 66.44758597575621,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 189,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x1024 M5": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x1024 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 85.85723220198976,
+       "us_min": 82.83403548511103,
+       "us_max": 93.68772161067695,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 85.76551416363726,
+       "us_min": 84.58706466910422,
+       "us_max": 86.51241133772234,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x1024 M8": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x1024 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 83.3746547542125,
+       "us_min": 82.82599525953297,
+       "us_max": 102.52388768849221,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 87.97019062454793,
+       "us_min": 87.84640955669369,
+       "us_max": 89.26581028280846,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x1024 M12": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x1024 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 84.2492987198676,
+       "us_min": 83.58706376294057,
+       "us_max": 97.80647959692259,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 101.90336873791188,
+       "us_min": 101.67021279186935,
+       "us_max": 102.53243172683271,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 141,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x4096 M5": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 220.8587946370244,
+       "us_min": 220.38703609723598,
+       "us_max": 254.43310280226999,
+       "forwards_per_rep": 5
+      },
+      "gemv": {
+       "us_median": 205.4860277215965,
+       "us_min": 205.28158139703527,
+       "us_max": 210.089369035799,
+       "forwards_per_rep": 7
+      }
+     },
+     "best": "gemv",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x4096 M8": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 219.14131939411163,
+       "us_min": 218.09490863233805,
+       "us_max": 265.9652779887741,
+       "forwards_per_rep": 5
+      },
+      "gemv": {
+       "us_median": 213.78960116722044,
+       "us_min": 213.57729958022932,
+       "us_max": 215.07994443666013,
+       "forwards_per_rep": 7
+      }
+     },
+     "best": "gemv",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 4096x4096 M12": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 4096x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 221.69074153579356,
+       "us_min": 220.26226959294743,
+       "us_max": 262.4576387461275,
+       "forwards_per_rep": 5
+      },
+      "gemv": {
+       "us_median": 307.9535889102974,
+       "us_min": 307.3431722845675,
+       "us_max": 308.0789332873084,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "p1",
+     "pairs": 36,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 14336x4096 M5": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 14336x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 961.3276543942364,
+       "us_min": 951.3454543511299,
+       "us_max": 1125.588636337356,
+       "forwards_per_rep": 5
+      },
+      "gemv": {
+       "us_median": 679.7824670294565,
+       "us_min": 677.0054158125702,
+       "us_max": 681.0503251330515,
+       "forwards_per_rep": 7
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 14336x4096 M8": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 14336x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 960.8797276583077,
+       "us_min": 952.0890109177509,
+       "us_max": 1208.8787956269118,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 716.7586621332479,
+       "us_min": 714.5822466980037,
+       "us_max": 721.93641575392,
+       "forwards_per_rep": 7
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E4M3_K1 14336x4096 M12": {
+     "gate": {
+      "block": "TESSERA_E4M3_K1 14336x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 961.7457385915754,
+       "us_min": 955.9109881096942,
+       "us_max": 1258.5520797239785,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 1047.0712091773748,
+       "us_min": 1044.625373006883,
+       "us_max": 1068.8958361490884,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "p1",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 1536x2048 M5": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 1536x2048 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 76.15594061555667,
+       "us_min": 75.35299830286219,
+       "us_max": 80.43437130386532,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 71.11834774789686,
+       "us_min": 70.74891712336736,
+       "us_max": 72.09470424983226,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "gemv",
+     "pairs": 202,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 1536x2048 M8": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 1536x2048 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 75.65408415259431,
+       "us_min": 75.53468813747783,
+       "us_max": 86.70125080183418,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 73.65109322503478,
+       "us_min": 73.46507181834565,
+       "us_max": 74.39627970657973,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "gemv",
+     "pairs": 202,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 1536x2048 M12": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 1536x2048 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 79.52612787469755,
+       "us_min": 77.78891668080202,
+       "us_max": 81.17226982126535,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 82.34502221288608,
+       "us_min": 81.61980854716188,
+       "us_max": 82.83756189616919,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 202,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x1024 M5": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x1024 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 104.73551008746855,
+       "us_min": 104.56680553033948,
+       "us_max": 113.66842560366624,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 107.75009221914742,
+       "us_min": 107.5466666629331,
+       "us_max": 107.7988888654444,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 150,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x1024 M8": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x1024 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 108.96828659396203,
+       "us_min": 108.09902774377002,
+       "us_max": 112.04296334957083,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 111.67379548876649,
+       "us_min": 110.5451845150027,
+       "us_max": 111.97629565786984,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 150,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x1024 M12": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x1024 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 106.28425878369146,
+       "us_min": 106.03736115929982,
+       "us_max": 108.62310106555621,
+       "forwards_per_rep": 3
+      },
+      "gemv": {
+       "us_median": 127.09699105471374,
+       "us_min": 126.79509339957602,
+       "us_max": 127.39240786888533,
+       "forwards_per_rep": 3
+      }
+     },
+     "best": "p1",
+     "pairs": 150,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x4096 M5": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 295.67334292014726,
+       "us_min": 294.76068597525745,
+       "us_max": 314.0598299722068,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 272.35715906732736,
+       "us_min": 270.3373947252448,
+       "us_max": 272.70448716500636,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 39,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x4096 M8": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 297.1096441913874,
+       "us_min": 295.9316252366616,
+       "us_max": 348.9579327064208,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 280.04326905386574,
+       "us_min": 278.1637821895763,
+       "us_max": 289.6170949754425,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 39,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 4096x4096 M12": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 4096x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 297.968349350879,
+       "us_min": 297.0893431502657,
+       "us_max": 352.35323407388745,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 383.70258959893806,
+       "us_min": 381.9694169438802,
+       "us_max": 388.71006743134694,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 39,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 14336x4096 M5": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 14336x4096 M5",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 1100.3773754716597,
+       "us_min": 1063.100852082822,
+       "us_max": 1133.0871136372232,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 887.1731094338677,
+       "us_min": 882.1166639046912,
+       "us_max": 888.3261365223337,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 14336x4096 M8": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 14336x4096 M8",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 1105.5378761904483,
+       "us_min": 1072.705965436233,
+       "us_max": 1179.432772914879,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 964.7799274799498,
+       "us_min": 950.0988642685115,
+       "us_max": 976.027273149653,
+       "forwards_per_rep": 5
+      }
+     },
+     "best": "gemv",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    },
+    "TESSERA_E2M1_K2 14336x4096 M12": {
+     "gate": {
+      "block": "TESSERA_E2M1_K2 14336x4096 M12",
+      "lock_wait_s": 0.0,
+      "power": "AC Power",
+      "ac_wait_s": 0.0,
+      "idle_pct": 100.0,
+      "idle_wait_s": 0.6
+     },
+     "arms": {
+      "p1": {
+       "us_median": 1068.810602935793,
+       "us_min": 1066.7495225789025,
+       "us_max": 1159.5127844802018,
+       "forwards_per_rep": 4
+      },
+      "gemv": {
+       "us_median": 1353.3645793689755,
+       "us_min": 1351.6609773928808,
+       "us_max": 1364.758988281458,
+       "forwards_per_rep": 4
+      }
+     },
+     "best": "p1",
+     "pairs": 11,
+     "dispatched": [
+      "p1",
+      "p1"
+     ]
+    }
+   }
+  }
+ },
+ "scripts_sha256": {
+  "chain2.py": "48616c48880c509386dd6ef7842142fb2ce82daa70119692500651f30607e650"
+ }
+}
