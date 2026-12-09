@@ -16,8 +16,8 @@ are synthetic, built with `tests/_metal_synth.synth_routed` at the
 **Environment shim (tessera#2780, not merged at these commits).** Every Mac run
 put `~/tessera-mac/repos/tessera-2695/shim/sitecustomize.py` (sha256
 `8ea40626...`) first on `PYTHONPATH`. It defines an `os.memfd_create` that is
-never called. The source trees are the commits, byte for byte. #2800 removes
-the need for it.
+never called. The source trees are the commits, byte for byte. The open fix
+for tessera#2780 removes the need for it.
 
 Probe: `sched.py` (sha256 `230fa3de...` for the sweep, `16777664...` with
 the `final` experiment added).
