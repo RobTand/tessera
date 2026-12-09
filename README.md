@@ -148,19 +148,14 @@ wire.py                 packed bit streams (backed by tessera-wire-rs)
 container.py            serialization, parsing, and SHA-256 integrity checks
 footprint.py            exact-byte accounting
 decode.py               reference reconstruction and window replay
-export.py               encoder recipes and unit export
-export_serving.py       serving checkpoint export and partitioning
-residency_plan.py       stdlib-only offline per-rank peak VRAM planner
+export.py               encoder recipes and checkpoint export
 kernel_window.py        GPU window decoding
 kernel_window_gemv.py   compressed matrix-vector multiplication
-routed_fused.py         fused dense/routed MoE CUDA dispatch (Blackwell)
-sm86_regdirect.py       Ampere FP16-MMA register-direct dispatch
-rdna_regdirect.py       RDNA4 / RDNA3.5 HIP register-direct dispatch
-metal_kernels.py        experimental MSL 4.1 Metal kernels (Apple Silicon)
-metal_ops.py            MLX upload and launch layer for Metal kernels
 csrc/                   CUDA encoder/Viterbi/LUT kernel sources
 serving/                vLLM plugin, CUDA/HIP serving kernels, and runtime_contract.json
 ```
+
+Additional backend and planning modules live alongside these under `src/tessera/` (`export_serving`, `residency_plan`, `routed_fused`, `sm86_regdirect`, `rdna_regdirect`, `metal_kernels`, `metal_ops`).
 
 ---
 
