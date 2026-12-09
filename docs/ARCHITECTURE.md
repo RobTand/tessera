@@ -8143,7 +8143,10 @@ lock (`tests/test_cuda_ext_cache_key.py`, tessera#2527).
 
 Every index-returning minimum keeps the lowest index on an exact tie, `+inf`
 included, and the kernels write the winning cost per column, so `sse` is
-torch's sum as before. The contract is unchanged: the anchors, body field and
+torch's sum as before.
+Every TCQ path ORs a non-finite winning cost into the batch's `nonfinite`
+flag with no host read. `encode_units` makes that flag for every body kind
+and raises `NonFiniteWindowCost` (tessera#2878). The contract is unchanged: the anchors, body field and
 `sse` float of `_TCQPlan.run`, against the reference and the Triton path
 (`tests/test_tcq_viterbi_cuda.py`, which counts the extension's calls so a
 failed build cannot pass through Triton, takes the hot shape across each

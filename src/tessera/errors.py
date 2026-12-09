@@ -68,10 +68,11 @@ class GrammarError(TesseraError):
 
 
 class NonFiniteWindowCost(GrammarError, ValueError):
-    """A window branch, winning path, or requested SSE is non-finite."""
+    """A window branch, a window or TCQ winning path, or a requested SSE is
+    non-finite.  The name predates the TCQ refusal (tessera#2878)."""
 
     def __init__(self):
-        super().__init__("window Viterbi has a non-finite branch cost, winning path cost or SSE")
+        super().__init__("the Viterbi has a non-finite branch cost, winning path cost or SSE")
 
 
 class IdentityError(TesseraError):
