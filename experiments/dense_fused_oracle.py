@@ -308,11 +308,9 @@ def oracle_case(store, module, m, seed, sigma, mode, tp_rank, tp_size, sms):
     cols = int(fused_layer.tessera_columns)
     x = make_x(m, cols, seed, sigma)
     # Accumulation steps: K columns plus the split-K partial sum (the largest
-    # split any role of this module takes at this M; a column-parallel module
-    # cuts each role's rows across ranks, a row-parallel one its columns).
-    role_rows = [int(r) // (tp_size if module_kind(module) == "col" else 1)
-                 for _n, r in fused_info["roles"]]
-    split = max(rf.dense_k_split(m, rows, cols, sms, fixup=False) for rows in role_rows)
+    # split any of this rank's prepared roles takes at this M, as dense_forward asks).
+    split = max(rf.dense_k_split(m, r.rows, r.cols, sms, fixup=False, tile_words=r.tile_words,
+                                 library=r.library) for r in fused_layer.tessera_native.fused_roles)
     case["k_split"] = int(split)
     ref, r, bound = reference_and_bound(fused_info["family"], x, w64, ref_facts["epilogue_mults"],
                                         cols + int(split))
