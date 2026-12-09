@@ -3407,6 +3407,14 @@ def _encode_unit_steps(
         fit_diagonals(rotated) if with_diagonals else None
     )
     work = apply_diagonals(rotated, fitted) if fitted else rotated
+    # One refusal for every body and scale plane (tessera#2841).
+    finite = work.isfinite().all()
+    if not ((yield _MxCheck(finite)) if _batched else bool(finite)):
+        raise GrammarError(
+            "nonfinite weights are refused: no scale plane has a word that says "
+            "a block held NaN or inf, and no body has a code for one; clean the "
+            "weight before encoding"
+        )
 
     peak = _grid_peak(grid)
     scale_plane = ScalePlaneKind(scale_plane)
@@ -3511,14 +3519,6 @@ def _encode_unit_steps(
                 "the MX scale plane carries no DIAG_SU/DIAG_SV planes: an MXFP8 "
                 "tile is codes times block scales and nothing after, so "
                 "segment 2a diagonals cannot be fitted under it"
-            )
-        finite = work.isfinite().all()
-        weights_finite = (yield _MxCheck(finite)) if _batched else bool(finite)
-        if not weights_finite:
-            raise GrammarError(
-                "the MX scale plane refuses nonfinite weights: an E8M0 word has "
-                "no way to say a block held NaN or inf, and an E4M3 tile has no "
-                "code for one either; clean the weight before encoding"
             )
         require_scale_groups(cols, group)
         # What the body can reconstruct, in grid units: the plane is fit

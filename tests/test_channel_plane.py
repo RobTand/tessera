@@ -483,6 +483,26 @@ def test_an_encode_refuses_an_unraised_row_above_fp16s_range(body, window, rate,
         run()
 
 
+@pytest.mark.parametrize("plane", [ScalePlaneKind.S6B, CHANNEL])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize("count", [1, 2])
+def test_a_tcq_body_refuses_nonfinite_weights_under_every_plane(plane, bad, count):
+    """tessera#2841: only the MX plane checked its weights.  A TCQ body took
+    NaN and inf into the trellis under the S6b and CHANNEL planes."""
+    rates = (3,) * 64
+    forests = _forests(E2M1_GRID, rates)
+    weights = [_weights(rows=16, cols=64, seed=seed) for seed in range(count)]
+
+    def run():
+        return encode_units(weights, forests, rates, CODE, scale_plane=plane,
+                            scale_refit=1, completion=0)
+
+    assert len(run()) == count
+    weights[-1][3, 40] = bad
+    with pytest.raises(GrammarError, match="nonfinite"):
+        run()
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_refit_keeps_an_improvement_smaller_than_the_loss_ulp(device):
     if device == "cuda" and not torch.cuda.is_available():
