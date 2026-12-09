@@ -9,7 +9,7 @@ from __future__ import annotations
 import fcntl
 import importlib
 import json
-from functools import partial
+from functools import cache, partial
 from types import SimpleNamespace
 
 import hashlib
@@ -33,6 +33,9 @@ FAMILY_OF = {"TESSERA_BF16": "value", "TESSERA_FP8": "e4m3"}
 import export_moe_write_support as moe_write
 safetensors_torch = pytest.importorskip("safetensors.torch")
 STACK = moe_write.STACK
+#: One content-keyed trellis memo per process: an export for another target or table seed reuses
+#: the solver's own states and ``nonfinite``, so each wire stays bit-identical.
+_identical_trellis_solves = cache(moe_write._cpu_trellis_memo)
 RATE_4 = 4
 HIDDEN, INTER, EXPERTS, FIT_TP = moe_write.HIDDEN, 256, 2, 2
 fused_routed_unit_shape_refusal = routed_fused.fused_routed_unit_shape_refusal
@@ -449,6 +452,7 @@ def _export(tmp_path_factory, request, target, library):
     with out.with_suffix(".lock").open("a") as lock, pytest.MonkeyPatch.context() as monkeypatch:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not out.exists():
+            monkeypatch.setattr(*_identical_trellis_solves())
             monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
             monkeypatch.setattr(export, "encode_linear_planes", partial(export.encode_linear_planes, scale_refit=0))
             moe_write._export(tmp_path_factory.mktemp("routed-pricing"), monkeypatch,
@@ -918,7 +922,7 @@ def test_an_rdna_manifest_is_priced_by_the_tables_its_owner_holds(exported_rdna,
     assert export.reprice_routed_tables(stale, wires.__getitem__) == manifest
 
 
-def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
+def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported, monkeypatch):
     """A same-shape wire from another grid/family (E2M1x2 under an FP8 role)
     and a role stamped with the wrong cut group are refused by name."""
     import copy
@@ -928,6 +932,7 @@ def test_the_repricer_refuses_mismatched_wire_scheme_and_role_group(exported):
     from tessera.fused import pack_fused
     from tessera.manifest import BodyKind, ScalePlaneKind
 
+    monkeypatch.setattr(*_identical_trellis_solves())
     manifest, wires, tensors = exported
     record = manifest["modules"][STACK]
     gate_role = next(r for r in record["roles"] if r["role"] == "gate_proj")
@@ -981,6 +986,7 @@ def _export_two_experts(tmp_path, monkeypatch, grid, q256, target, hidden, inter
         return orig_encode(*args, **kw)
 
     monkeypatch.setattr(export, "encode_linear_planes", encode_with_tables)
+    monkeypatch.setattr(*_identical_trellis_solves())
     monkeypatch.delenv(routed_fused.ENV_E4M3_MMA, raising=False)
     plan = {k: "PASSTHROUGH" for k in tensors
             if k.endswith(".weight") and not k.startswith(STACK + ".")
