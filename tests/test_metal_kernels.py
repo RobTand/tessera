@@ -250,6 +250,16 @@ def test_every_dense_path_serves_any_m(dense, path, m):
     assert ok, worst
 
 
+@pytest.mark.parametrize("rows,cols,two_tiles", [(mo.GEMV_WIDE, mo.GEMV_WIDE, "gemv"),
+                                                 (mo.GEMV_WIDE, mo.GEMV_WIDE // 2, "p1"),
+                                                 (mo.GEMV_WIDE // 2, mo.GEMV_WIDE, "p1")])
+def test_a_wide_unit_keeps_the_gemv_for_two_activation_tiles(rows, cols, two_tiles):
+    planes, bank = sy.synth_planes("TESSERA_BF16_K1", rows, cols, 1024, initial_state=False)
+    arrs = mo.upload_metal_planes(planes, mo.upload_metal_table_bank(bank))
+    assert [mo.dense_path(arrs, m) for m in range(1, 2 * mo.MT_MAX + 2)] == \
+        ["gemv"] * mo.MT_MAX + [two_tiles] * mo.MT_MAX + ["p1"]
+
+
 @pytest.mark.parametrize("cfg", [mk.DecodeCfg(32, 1, 1, 4), mk.DecodeCfg(16, 1, 4, 2), mk.DecodeCfg(4, 2, 8, 1),
                                  mk.DecodeCfg(8, 4, 2, 2)])
 def test_gemv_schedules_hold_their_own_bound(dense, cfg):
@@ -346,7 +356,7 @@ def test_an_over_budget_threadgroup_schedule_is_refused_by_name():
     with pytest.raises(ValueError, match=r"tk_linear_dense_bf16_rb32_mt16_s8_g4.*threadgroup memory exceed the 32768 B"):
         mk.decode_kernel("linear", "dense", (mk.FAM_BF16,), mk.DecodeCfg(32, 16, 8, 4), 14, 512, 1, 4, False)
     with pytest.raises(ValueError, match=r"tk_nax_linear_sorted_bf16_float_tm128_tn256.*exceed the 32768 B"):
-        mk.nax_kernel("linear", "sorted", (mk.FAM_BF16,), "float", 128, 256, 14, 512, 1, 4, False)
+        mk.nax_kernel("linear", (mk.FAM_BF16,), "float", 128, 256, 14, 512, 1, 4, False)
     assert mk.threadgroup_bytes("threadgroup float a[16];\n threadgroup uchar b[8];") == 72
     with pytest.raises(ValueError, match="matched"):
         mk.threadgroup_bytes("threadgroup float a[4][4];")
@@ -581,7 +591,7 @@ def test_switch_glu_and_embedding_hold_no_weights_and_count_calls():
 
 def _dispatch_roster(family):
     """One call per kernel variant the dispatch can emit for ``family`` at its units' rate ceiling, at each
-    activation dtype: dense (GEMV mt 1 / 2 / 4, P2 tm 16 / 32 / 64, P1), gather, and routed (direct;
+    activation dtype: dense (GEMV mt 1 / 2 / 4, P1), gather, and routed (direct;
     sorted mt 1 / 2 / 4, which a K % 32 != 0 stack reaches; NAX tm 16 / 32; lockstep and not) with int32
     and uint32 ids.  For BF16, also every widened rate ceiling 9..14 of the contract's run tables on each dense
     path and gather (float16)."""
