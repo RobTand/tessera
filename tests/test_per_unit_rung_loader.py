@@ -15,6 +15,7 @@ torch = pytest.importorskip("torch")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from cpu_trellis_memo import _cpu_trellis_memo                   # noqa: E402
 from tessera.errors import GrammarError                          # noqa: E402
 from tessera.serving import moe_route                            # noqa: E402
 from tessera.serving import scheme as S                          # noqa: E402
@@ -35,6 +36,13 @@ MIXED_W13 = [[UNIT_RUNGS[(e, p)] for p in ("gate_proj", "up_proj")]
 MIXED_W2 = [[UNIT_RUNGS[(e, "down_proj")]] for e in range(EXPERTS)]
 
 RUNG = 1024
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoized_cpu_trellis():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(*_cpu_trellis_memo())
+        yield
 
 
 def _moe(q256_w13=RUNG, q256_w2=RUNG, family=TESSERA_FP8, grid="E4M3",

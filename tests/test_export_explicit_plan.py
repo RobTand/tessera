@@ -33,10 +33,19 @@ import pytest
 torch = pytest.importorskip("torch")
 from safetensors.torch import save_file  # noqa: E402
 
+from cpu_trellis_memo import _cpu_trellis_memo  # noqa: E402
 from tessera import export_serving, serving_parts  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 exporter = importlib.import_module("tessera.export_serving")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoized_cpu_trellis():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(*_cpu_trellis_memo())
+        yield
+
 
 BODY = "model.language_model.layers."
 
