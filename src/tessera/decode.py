@@ -666,7 +666,7 @@ def replay_body(
         return _replay_span(
             body_bits, subsets, table_sub, code.memory, span, initial_state
         )
-    if shifted:
+    if shifted and code.memory <= 8:
         # Narrowing the body is a bandwidth choice too, and it is available
         # only while a code fits in a byte.  At R=9 this truncated the select
         # bit off every code and the replay diverged from row 1 on.
@@ -697,8 +697,9 @@ def replay_body(
                 return fused.long()
         return _replay_core(*args).long()
 
-    # A code whose step is not a shift register still has to decode, so the
-    # sequential walk stays as the general path rather than an assumption.
+    # A code whose step is not a shift register, or whose register is wider
+    # than the byte ``_replay_core`` shifts (tessera#2840), still has to decode,
+    # so the sequential walk stays as the general path rather than an assumption.
     fields = body_bits.long().reshape(rows // span, span, cols)
     select = (fields[:, 0] >> shift) & 1
     stored = (fields[:, 1:] >> shift) & (SUBSET_COUNT - 1)
