@@ -480,10 +480,15 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:decode",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/native_window",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/sharding",
+        "//src/tessera:stock",
         "//src/tessera:window_gemm",
         ":fused_bound",
         ":window_gemm_grouped_support",
@@ -1129,8 +1134,12 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/scheme",
+        "//src/tessera:stock",
     ],
 )
 
@@ -1151,8 +1160,12 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/scheme",
+        "//src/tessera:stock",
     ],
 )
 
@@ -2867,6 +2880,9 @@ ts_py_library(
     deps = [
         "//experiments:bench_routed_load",
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/residency",
@@ -16886,6 +16902,8 @@ ts_py_library(
         "//experiments:bench_native_moe_operator",
         "//experiments:bench_native_operator",
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
         "//src/tessera:fused",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
@@ -18615,14 +18633,18 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
         "//src/tessera:errors",
         "//src/tessera:expert_classes",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:native_window_moe",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/scheme",
+        "//src/tessera:stock",
         "//src/tessera:unit_artifact",
         "//src/tessera:window_gemm_grouped",
         ":window_gemm_grouped_support",
@@ -26531,6 +26553,10 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:decode",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
@@ -26576,7 +26602,10 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
         "//src/tessera:decode",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:manifest",
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
@@ -26933,6 +26962,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:kernel_window_gemv",
         "//src/tessera:manifest",
         "//src/tessera:serving/__init__",
@@ -26944,6 +26975,7 @@ ts_py_library(
         "//src/tessera:serving/native_ops",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
+        "//src/tessera:stock",
     ],
 )
 
@@ -28045,6 +28077,9 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:fused",
         "//src/tessera:metadata",
         "//src/tessera:routed_fused_e2m1",
         "//src/tessera:serving/__init__",
@@ -28055,6 +28090,7 @@ ts_py_library(
         "//src/tessera:serving/nvfp4_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/telemetry",
+        "//src/tessera:stock",
         ":_nvfp4_stock",
         ":window_nvfp4_serving_support",
     ],
@@ -28624,6 +28660,7 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:decode",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/window",
     ],
