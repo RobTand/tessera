@@ -1249,17 +1249,19 @@ def _pack_scales(
         raise GrammarError(
             f"expected a 2-D weight, got shape {tuple(weights.shape)}"
         )
-    rows, cols = weights.shape
-    require_scale_groups(cols, group)
-    groups = weights.reshape(rows, -1, group).reshape(-1, group)
-    halves = weights.reshape(rows, -1, half).reshape(-1, half)
+    require_scale_groups(weights.shape[1], group)
+    groups = weights.reshape(-1, group)
+    halves = weights.reshape(-1, half)
     # An all-zero group takes the quietest nonzero group's amax.  Its own is
     # ``1e-30``, about 97 binades under its neighbours, and no E4M3 plane holds
     # that span (``wire.nvfp4_scale_bytes``).  A unit with no nonzero group
-    # keeps ``1e-30``.  A zero half needs no substitute: its ratio is below 1,
-    # so the mantissa clamp gives ``d = 0, m = 0`` (tessera#2841).
+    # keeps ``1e-30``, and a unit with no rows has no group.  A zero half needs
+    # no substitute: its ratio is below 1, so the mantissa clamp gives
+    # ``d = 0, m = 0`` (tessera#2841).
     amax_group = groups.abs().amax(dim=1)
-    quiet = amax_group.masked_fill(amax_group == 0, torch.inf).min().nan_to_num(posinf=0.0)
+    quiet = 0.0
+    if amax_group.numel():
+        quiet = amax_group.masked_fill(amax_group == 0, torch.inf).min().nan_to_num(posinf=0.0)
     amax_group = amax_group.clamp_min(quiet).clamp_min(1e-30)
     amax_half = halves.abs().amax(dim=1).clamp_min(1e-30)
 
