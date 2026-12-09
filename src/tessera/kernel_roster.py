@@ -65,8 +65,9 @@ __all__ = [
 ]
 
 #: The kernel source this package builds and reads its roster from.  ONE
-#: constant: ``kernel_window_gemv._ext`` hands this exact path to
-#: ``cpp_extension.load``, so the file parsed is the file compiled.
+#: constant: ``kernel_window_gemv._ext`` hands this exact path (on HIP, a byte
+#: copy of it in the build directory) to ``cpp_extension.load``, so the file
+#: parsed is the file compiled.
 WINDOW_GEMV_SOURCE = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "serving", "csrc", "window_gemv.cu")
 

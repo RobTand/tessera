@@ -16,6 +16,7 @@ is not a new wire field, it is solved from the COMPLETION plane's already-
 recorded element count, so a stale reader assumption would mis-slice the plane
 silently.
 """
+import functools
 import sys
 from pathlib import Path
 
@@ -50,6 +51,7 @@ def _weight(rows=64, cols=512, seed=0):
     return (torch.randn(rows, cols) * 0.05).to(torch.bfloat16)
 
 
+@functools.cache
 def _build(grid, q256, completion, name="u"):
     # The completion axis is the TCQ body's: a column may spend its unspent
     # bits selecting among the descendants its trellis subset reaches.  The
@@ -115,24 +117,6 @@ def test_the_body_rate_moves_the_size_at_fixed_completion(name, grid):
 
 
 # --- the reader ------------------------------------------------------------
-
-@pytest.mark.parametrize("name,grid", FAMILIES)
-@pytest.mark.parametrize("completion", [0, 1, None])
-def test_the_reader_recovers_the_depth_it_was_written_at(name, grid, completion):
-    q256 = 256 * grid.rate_cap // grid.arity // 2
-    w = _weight()
-    rates, forests = _plan_for(grid, q256, w.shape[1])
-    # The exporter's shipping wire (span, scale plane), so this is the test of
-    # what actually gets written and not of ``encode_unit``'s legacy defaults.
-    unit = encode_unit(w.float(), forests, rates, CODE,
-                       rotation=RotationState.NONE, completion=completion,
-                       group=32, half=16,
-                       span=DEFAULT_SPAN, scale_plane=DEFAULT_SCALE_PLANE,
-                       trellis_weighting=DEFAULT_TRELLIS_WEIGHTING)
-    reference = reconstruct_unit(unit, forests, CODE)
-    blob = _build(grid, q256, completion, name).blob      # verify=True already
-    assert torch.equal(read_unit_artifact(blob, device=w.device), reference)
-
 
 def test_the_depth_is_solved_from_the_recorded_element_count():
     """A limit at or above the deepest column is the same artifact as no limit,

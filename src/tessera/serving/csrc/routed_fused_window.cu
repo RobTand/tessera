@@ -137,13 +137,13 @@ constexpr int THREADS = 512;
 constexpr int PRODUCER_THREADS = 256;
 constexpr int BM = 64;                              // routes per superblock
 constexpr int BN = 128;                             // B columns per item (two halves)
-constexpr int HALF = 64;
+[[maybe_unused]] constexpr int HALF = 64;
 constexpr int BK = 32;                              // k columns per chunk
 // The dense identity's row quantum (N-tail): a role's last BN block may be
 // partial.  The epilogue stores SEGW <= 4 columns at a time and the split
 // reduce four, so a role's rows are a multiple of 4 and each store is wholly
 // inside the role or wholly past it.
-constexpr int DENSE_ROW_QUANTUM = 4;
+[[maybe_unused]] constexpr int DENSE_ROW_QUANTUM = 4;
 // Column rates the decode reads (bits per code): a column's 512-row chunk is
 // ``16 * rate`` int32 words, a 64-row half of it ``2 * rate`` words.  Rates 4
 // and 8 put a lane's eight rows on word boundaries; every other rate re-aligns
@@ -214,7 +214,7 @@ constexpr int A_PREFETCH = TESSERA_ROUTED_FUSED_A_PREFETCH;
 #endif
 static_assert(TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH == 0 ||
               TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH == 1, "B schedule is 0 or 1");
-constexpr bool MMA8_GATE_UP_B_PREFETCH =
+[[maybe_unused]] constexpr bool MMA8_GATE_UP_B_PREFETCH =
     FAMILY_MMA8 && TESSERA_ROUTED_FUSED_MMA8_GATE_UP_B_PREFETCH;
 static_assert(A_PREFETCH == 0 || A_PREFETCH >= 2, "distance 1 is the load itself");
 // The activation ring on the E4M3 instruction (tessera#739), default off.
@@ -411,7 +411,7 @@ __host__ __device__ constexpr int launch_smem_bytes(int mode, int slot_words, in
 // Runtime shape rule shared by the entry's live-device guard and dispatch.
 // Three paired quanta per item are REQUIRED: wscale is read in the epilogue
 // after the final EMPTY, so two pairs do not protect its next item-slot reuse.
-__host__ __device__ constexpr bool paired_k32_scope(bool fp8, bool mma8, int mode,
+[[maybe_unused]] __host__ __device__ constexpr bool paired_k32_scope(bool fp8, bool mma8, int mode,
         bool dense, bool split, int r_lo, bool two, int bmt, int K, long rows, int slot_words = 8) {
     return PAIRED_K32_BUILD && fp8 && mma8 && (mode == 0 || mode == 2)
         && !dense && !split && r_lo == 4 && !two && bmt == BM_WIDE
@@ -422,7 +422,7 @@ __host__ __device__ constexpr bool paired_k32_scope(bool fp8, bool mma8, int mod
 // BM_WIDE in the E4M3 family for the one-table launch, and for gate/up too on
 // the E4M3 instruction.  Where it exists it fits every rate the launch
 // decodes (the kernel asserts it per pair).
-__host__ __device__ constexpr bool has_width(bool fp8, bool mma8, int mode, int64_t bmt) {
+[[maybe_unused]] __host__ __device__ constexpr bool has_width(bool fp8, bool mma8, int mode, int64_t bmt) {
     return bmt == BM || (bmt == BM_WIDE && fp8 && (mode == 2 || mma8));
 }
 // Whether the launch of ``mode`` decodes the pair (``r_lo``; ``two``: a second
@@ -455,7 +455,7 @@ __host__ __device__ constexpr PairKey pair_of(int tile_words, int K) {
 // library's GATE_UP_RATE_MAX, checked at load against
 // ``max(routed_fused.ROUTED_LANE_RATES)``, so the rates the host admits on the
 // routed-expert launch and the pairs this library instantiates cannot drift.
-__host__ __device__ constexpr int gate_up_rate_max() {
+[[maybe_unused]] __host__ __device__ constexpr int gate_up_rate_max() {
     int r = RATE_MIN - 1;
     for (int x = RATE_MIN; x <= ROUTED_RATE_MAX; ++x)
         if (launch_decodes(0, x, false)) r = x;
@@ -465,7 +465,7 @@ __host__ __device__ constexpr int gate_up_rate_max() {
 constexpr int BAR_FULL0 = 1;
 constexpr int BAR_EMPTY0 = 3;
 constexpr int BAR_PROD = 5;
-constexpr int BAR_CONS = 6;       // MULTI && SPLIT: the consumers' split fixup
+[[maybe_unused]] constexpr int BAR_CONS = 6;       // MULTI && SPLIT: the consumers' split fixup
 
 __device__ __forceinline__ void bar_sync(int id, int count) {
     asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(count) : "memory");
@@ -484,7 +484,7 @@ __device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" :: "r"(s), "l"(gmem) : "memory");
 }
 // The 4-byte copy is the staged stream history's word (PREV_STAGED).
-__device__ __forceinline__ void cp_async4(void* smem, const void* gmem) {
+[[maybe_unused]] __device__ __forceinline__ void cp_async4(void* smem, const void* gmem) {
     const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"(s), "l"(gmem) : "memory");
 }
@@ -503,7 +503,7 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem) 
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
 }
-__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem) {
+[[maybe_unused]] __device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem) {
     const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
@@ -523,7 +523,7 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4],
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
     }
 }
-__device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint16_t v) {
+[[maybe_unused]] __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint16_t v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     uint32_t r;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(v));
@@ -550,11 +550,11 @@ __device__ __forceinline__ uint16_t swiglu_bits(float gate, float up, float limi
 // The B tile is [k][n] 16-bit with n contiguous (16 chunks of 16 B per k row).
 // The swizzle keeps ldmatrix's eight k-rows of one logical chunk on eight bank
 // groups and the decoder's eight chunks of one k-row on eight bank groups too.
-__device__ __forceinline__ int bswz(int chunk, int k) {
+[[maybe_unused]] __device__ __forceinline__ int bswz(int chunk, int k) {
     return (chunk & 8) | ((chunk ^ (k & 7) ^ ((chunk >> 3) << 1)) & 7);
 }
 // The A tile is [row][k] 16-bit with k contiguous (4 chunks of 16 B per row).
-__device__ __forceinline__ int aswz(int chunk, int row) {
+[[maybe_unused]] __device__ __forceinline__ int aswz(int chunk, int row) {
     return chunk ^ ((row >> 1) & 3);
 }
 // E4M3 MMA LAYOUT (FAMILY_MMA8).  ``m16n8k32.e4m3`` wants four consecutive k
@@ -579,7 +579,7 @@ __device__ __forceinline__ int aswz(int chunk, int row) {
 __device__ __forceinline__ int b8swz(int k) {
     return ((k >> 1) & 3) ^ ((k & 1) * 5);
 }
-__device__ __forceinline__ int b8off(int chunk, int k) {     // chunk: eight n
+[[maybe_unused]] __device__ __forceinline__ int b8off(int chunk, int k) {     // chunk: eight n
     return ((((chunk >> 1) ^ b8swz(k)) & 7) << 4) | ((chunk & 1) << 3);
 }
 [[maybe_unused]] __device__ __forceinline__ void mma16832_e4m3(float (&d)[4], const uint32_t (&a)[4],
@@ -889,8 +889,8 @@ struct Params {
     int gate_up_shared;
 };
 
-__device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo, float weight,
-                                                  unsigned long long* executed, bool first_column) {
+[[maybe_unused]] __device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo, float weight,
+                                                                   unsigned long long* executed, bool first_column) {
     float sum = __fmul_rn(dot.x, hi);
     if ((dot.y != 0.f && lo != 0.f) || !isfinite(dot.y) || !isfinite(lo))
         sum = __fmaf_rn(dot.y, lo, sum);
@@ -901,7 +901,7 @@ __device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo
     return bf16_bits_rn(__fmul_rn(sum, weight));
 }
 
-__device__ __forceinline__ float2 reduce_term_pair(const Params& p, long m, int n) {
+[[maybe_unused]] __device__ __forceinline__ float2 reduce_term_pair(const Params& p, long m, int n) {
     const auto partial = reinterpret_cast<const float2*>(p.partial);
     float2 sum = make_float2(0.f, 0.f);
     for (int s = 0; s < p.k_split; ++s) {
@@ -2493,7 +2493,7 @@ void check_words(const torch::Tensor& words, const char* name, int64_t need) {
     TORCH_CHECK(words.size(1) >= need, name, " words must hold the ", need, " words of each projection");
 }
 // The slot and shared-memory checks both host entries make.
-void check_slot(int mode, int64_t slot_words, const torch::Tensor& on, int bmt, bool paired = false) {
+[[maybe_unused]] void check_slot(int mode, int64_t slot_words, const torch::Tensor& on, int bmt, bool paired = false) {
     TORCH_CHECK(slot_words % 4 == 0 && slot_words >= 4 && slot_words <= SLOT_WORDS_MAX,
                 "slot_words must be a multiple of 4 in [4, ", SLOT_WORDS_MAX, "]");
     const int need = launch_smem_bytes(mode, (int)slot_words, bmt, paired);
@@ -2558,16 +2558,15 @@ const int32_t* i32_ptr(const torch::Tensor& t) { return t.data_ptr<int32_t>(); }
 const float* f32_ptr(const torch::Tensor& t) { return t.data_ptr<float>(); }
 // The decode tables: int16 [E, 16384] (the 16-bit entry), or uint8 [E, 16384]
 // (the E4M3 byte) on the E4M3 instruction.
+#if !TESSERA_ROUTED_FUSED_FP4
 constexpr c10::ScalarType TABLE_DTYPE = FAMILY_MMA8 ? torch::kUInt8 : torch::kInt16;
 constexpr const char* TABLE_DTYPE_NAME = FAMILY_MMA8 ? "uint8" : "int16";
-#if !TESSERA_ROUTED_FUSED_FP4
 // A routed decode table: one row every expert reads, or one row per expert.
 void check_table(const torch::Tensor& table, int64_t E, const char* name) {
     TORCH_CHECK(table.dim() == 2 && (table.size(0) == 1 || table.size(0) == E) && table.size(1) == TABLE_ENTRIES
                 && table.scalar_type() == TABLE_DTYPE && table.is_contiguous(),
                 name, " must be ", TABLE_DTYPE_NAME, " [1 or E, 16384]");
 }
-#endif
 // The host checks each run and descriptor table before its vector loads.
 // The kernel checks the run pair for each expert. The Python owner checks the stack.
 void check_run_tables(const torch::Tensor& runs, const torch::Tensor& bdesc, int64_t E, int64_t K,
@@ -2582,6 +2581,7 @@ void check_run_tables(const torch::Tensor& runs, const torch::Tensor& bdesc, int
     // The descriptor ring copies a chunk's descriptor in 16-byte pieces.
     check_alignment(bdesc, 16, bdesc_name);
 }
+#endif
 
 #if TESSERA_ROUTED_FUSED_FP4
 // ============================================================================

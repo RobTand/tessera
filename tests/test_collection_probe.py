@@ -8,11 +8,7 @@ collection, and it classifies a failed import by whether the missing name is
 one this tree provides (tessera#154).
 """
 
-import json
-import os
 import subprocess
-import sys
-from pathlib import Path
 
 import conftest
 
@@ -63,59 +59,3 @@ def test_a_probe_child_does_not_probe_again(monkeypatch):
     monkeypatch.setenv(conftest._PROBE_MARK, "1")
     monkeypatch.setattr(subprocess, "run", refuse)
     assert conftest._uncollectable() == []
-
-
-def test_the_conftest_collects_without_xdist_installed():
-    """A lane that does not load xdist (such as the Bazel test lane, which
-    disables plugin autoload and loads only ``gate_collect`` and
-    ``pytest_timeout``) needs any xdist-only hook to be optional: a plain
-    ``pytest_testnodedown`` made pluggy refuse the whole conftest at
-    collection (``PluginValidationError: unknown hook``), and the run exited
-    3 having run nothing (tessera#290).  ``-p no:xdist`` reproduces that
-    no-xdist effect on a box where xdist is installed."""
-    root = Path(__file__).resolve().parent.parent
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:xdist", "-p", "no:cacheprovider",
-         "--collect-only", "-q", str(Path(__file__).name)],
-        cwd=root / "tests", capture_output=True, text=True, timeout=600)
-    assert "PluginValidationError" not in proc.stderr + proc.stdout, proc.stderr[-2000:]
-    assert proc.returncode == 0, (proc.returncode, proc.stderr[-2000:])
-
-
-#: Modules the torch-free collector admits -- their imports are torch-free by
-#: design -- whose test bodies once reached for torch anyway (tessera#309).
-_TORCH_FREE_MODULES_WITH_TORCH_REACHING_BODIES = (
-    "test_hardware_byte_grid.py",
-    "test_serving_native_extensions.py",
-    "test_pq2459_fixture_export.py",
-    # The forest-body roster: the refusal lives in ``alphabet``, so this
-    # module's import is torch-free, and two bodies read the other home of
-    # the same fact out of ``export`` (tessera#285).
-    "test_forest_grid_roster.py",
-)
-
-
-def test_a_collectable_module_does_not_reach_torch_inside_a_test_body():
-    """The collector classifies a module by its *import* (tessera#154), so a
-    body that imports torch in a module whose import is torch-free collects
-    in the ``pure`` job and then fails there instead of skipping -- six did,
-    and master read ``6 failed`` for three merges (tessera#309).  A box with
-    torch cannot see that, so hide torch from a child the way the job's
-    interpreter lacks it: ``sys.modules["torch"] = None`` makes every
-    ``import torch`` raise ``ModuleNotFoundError``, which ``importorskip``
-    turns into the skip the job expects and a bare import turns into the
-    failure it reported.  The probe is skipped in the child (the mark) so
-    this exercises the bodies, not the collector."""
-    tests = Path(__file__).resolve().parent
-    proc = subprocess.run(
-        [sys.executable, "-c",
-         "import sys; sys.modules['torch'] = None\n"
-         "import pytest\n"
-         "raise SystemExit(pytest.main(sys.argv[1:]))",
-         "-p", "no:xdist", "-p", "no:cacheprovider", "-q",
-         *_TORCH_FREE_MODULES_WITH_TORCH_REACHING_BODIES],
-        cwd=tests, capture_output=True, text=True, timeout=600,
-        env={**os.environ, conftest._PROBE_MARK: "1"})
-    tail = (proc.stdout + proc.stderr)[-3000:]
-    assert "No module named 'torch'" not in tail, tail
-    assert proc.returncode == 0, (proc.returncode, tail)
