@@ -602,13 +602,16 @@ def vocab_parallel_rows(rows: int, tp_size: int, *, padding: int = 64) -> int:
 
 
 def require_span_rates(rates, span: int) -> None:
-    """Refuse a zero-rate column at ``span > 1`` (RobTand/tessera#2663).
+    """Refuse a rate numpy would cut to an integer (#2666), and a zero-rate
+    column at ``span > 1`` (#2663).
 
     ``field_widths(0, span)`` still spends a label bit on every non-first
     position, while a zero-rate column is read as storing nothing; the reader
     would then decode every later column from the wrong bit offset.  The
     writer and the reader both call this, so the two cannot disagree.
     """
+    if not all(hasattr(kind, "__index__") and kind is not bool for kind in set(map(type, rates))):
+        raise TypeError(f"a BODY rate is an integer, not a bool or a float: rates {tuple(rates)}")
     if span > 1 and any(rate == 0 for rate in rates):
         raise GrammarError(
             f"zero-rate column at span {span} in rates {tuple(rates)}: a span above 1 stores label bits for it"
