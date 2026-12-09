@@ -258,8 +258,6 @@ def _column_cursors(rates, rows: int, span: int) -> "tuple[np.ndarray, np.ndarra
     """``(rate_row, first)``: each BODY column's rate and the bit its stream
     starts at.  A column holds ``(span * rate + span - 1) * (rows / span)``
     bits, and a zero-rate column none."""
-    if bool in map(type, rates):
-        raise TypeError("a BODY rate is an integer, not a bool")
     rate_row = np.array(rates, dtype=np.int64).reshape(-1)
     size = np.where(rate_row == 0, 0, (span * rate_row + span - 1) * (rows // span))
     return rate_row, np.cumsum(size) - size
