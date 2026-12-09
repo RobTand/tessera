@@ -15,7 +15,6 @@ literal accepted -- and the set it rejects is exactly one thing:
     cost by at most one ulp of its binade was accepted before and is rejected
     now** -- one representable step inside a binade, two at its foot, where the
     steps below are half-width.  Everything larger is taken by both tests.
-    ``tests/test_lut_stop_ulp_band.py`` pins that enumeration.
 
 That is a derivation, not a measurement, so this script measures it.  It wraps
 ``encode._lut_cost`` and mirrors the swap loop's state -- ``_fit_lut`` is the
