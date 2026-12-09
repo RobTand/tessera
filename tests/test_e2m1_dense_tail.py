@@ -24,6 +24,7 @@ import torch
 from tessera import routed_fused_e2m1 as fe
 from tessera.compact_prep import prepare_window_lut_compact
 from tessera.errors import GrammarError
+from tessera import lane_planes
 from tessera.lane_planes import lut_scale_bytes
 from tessera.serving import rdna_target
 from tessera.serving_parts import dense_resident_bytes_resident_mode
@@ -156,3 +157,11 @@ def test_lut_scale_bytes_reads_bytes_0_to_126_only(dtype, byte, refused):
         return
     with pytest.raises(GrammarError, match="0..126"):
         lut_scale_bytes(lut, "cpu")
+
+
+def test_the_two_statements_of_the_lut_bound_agree():
+    """``routed_fused_e2m1`` restates ``lane_planes``' LUT byte check (an
+    import between them widens graph impact): the two agree on every byte."""
+    for byte in range(256):
+        lut = torch.tensor([byte], dtype=torch.uint8)
+        assert fe.lut_bytes_reason(lut) == lane_planes.lut_bytes_reason(lut), byte
