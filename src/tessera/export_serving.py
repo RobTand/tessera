@@ -2019,13 +2019,22 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     The routed CUDA or RDNA owner decides geometry and schedule admission,
     including the declared tensor-parallel fit. Research-selected construction
     uses that same owner; only --allow-unserveable is an explicitly stamped screen.
+    A routed ``down`` is K-sharded at any TP above one, so the loader's
+    full-logical-K refusal is asked here, by the loader's own rule.
     """
+    from tessera.serving.scheme import require_full_activation_k
+
+    if type(fit_tp_size) is not int or fit_tp_size < 1:
+        raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
+    try:
+        require_full_activation_k(record["stack"], module_activation_contract(record["family"], record, record["stack"]),
+                                  fit_tp_size > 1)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     if is_rdna_pricing_backend(target_platform):
         from tessera.grammar import bresenham_rate_schedule, root_from_q256
         from tessera.manifest import body_rate_cap
 
-        if type(fit_tp_size) is not int or fit_tp_size < 1:
-            raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
         if record["family"] == NVFP4 and len(record["expert_classes"]) > 1:
             refusal = (f"{record['stack']}: unservable_native_class_geometry: RDNA W4A4 serves one "
                        f"expert class per stack, this one has {len(record['expert_classes'])}")
@@ -2088,8 +2097,6 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
     from tessera.routed_fused import WINDOW_BITS, fused_routed_unit_shape_refusal
 
-    if type(fit_tp_size) is not int or fit_tp_size < 1:
-        raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
     for descriptor in record["expert_classes"]:
         for group, projections in MOE_GROUP_PROJECTIONS.items():
             geometry = record["groups"][group]
