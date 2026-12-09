@@ -834,7 +834,7 @@ def require_activation_execution(declared: Mapping, target: str) -> None:
 
 
 def require_full_activation_k(target: str, operator: str, k_sharded: bool) -> None:
-    if k_sharded and ACTIVATION_OPERATORS[operator]["scale_scope"] == "per_term_per_row_full_logical_k":
+    if k_sharded and ACTIVATION_OPERATORS.get(operator, {}).get("scale_scope") == "per_term_per_row_full_logical_k":
         raise ValueError(f"{target}: {operator} requires a full-logical-K TP collective "
                          "for K-sharded input. This collective is not implemented.")
 

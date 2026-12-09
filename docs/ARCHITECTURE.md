@@ -8673,7 +8673,12 @@ expert. The manifest prices the same tensors that the serving methods retain.
 Legacy FP8 computes its row scale over the K columns on each TP rank.
 Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
 Each active row receives both terms. A K-sharded implementation needs the full-row peak
-for each term, including values on remote ranks. NVFP4 returns packed low-nibble-first
+for each term, including values on remote ranks. No such collective exists, so
+`scheme.require_full_activation_k` refuses a T2 operator on K-sharded input. A routed
+`down` is K-sharded at every TP above one. The export's `--fit-tp-size` asks the same
+rule of each routed stack in `check_native_class_geometry` and refuses with the loader's
+message, so no export prices a per-rank fit that the loader refuses (tessera#2406).
+NVFP4 returns packed low-nibble-first
 codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per term and row.
 FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
 `two_term_fp8.dequantize_e4m3_two_term` reconstructs the FP32 row for PACT's input error.
