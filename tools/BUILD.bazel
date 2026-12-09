@@ -257,12 +257,11 @@ ts_py_library(
         "ci/gate_refresh.py",
     ],
     data = [
-        "ci/gate_budget.json",
         "ci/gate_durations.json",
         "ci/gate_quarantine.json",
     ],
     deps = [
-        ":ci/gate_evidence",
+        ":ci/gate_junit",
     ],
 )
 

@@ -31,7 +31,7 @@ Dynamic collection and node quarantine keep the duration-based count when the ge
 Each sharded target receives its own scheduling data with its budget argument.
 The collector sums node estimates for each component and assigns the longest component to the least loaded shard first.
 Equal costs use collection order. Equal loads use the shard with fewer components, then the lower shard index.
-The generator reads node times from that lane and file in `gate_durations.json`.
+The generator reads node times from that lane and file in `gate_durations.json`. `tools/ci/gate_refresh.py` refreshes them from Bazel `test.xml` ([ci_gate.md](ci_gate.md#timing-tables)).
 Unmeasured nodes use the median of the available times for that file.
 If only slow-node budgets are available, the collector uses the node limits and the default limit as cost estimates.
 Without node estimates, it assigns components in turn. The runner checks each node against its original budget.
