@@ -1768,11 +1768,11 @@ def _rtn_sse(groups: torch.Tensor, scale: torch.Tensor, emit: torch.Tensor) -> t
     return ((groups - nearest * scale[:, None]) ** 2).sum(dim=1)
 
 
-class _MxCheck(NamedTuple):
+class _FiniteCheck(NamedTuple):
     finite: torch.Tensor
 
 
-def _run_mx_checks(reqs):
+def _run_finite_checks(reqs):
     return torch.stack([r.finite for r in reqs]).tolist()
 
 
@@ -3409,7 +3409,7 @@ def _encode_unit_steps(
     work = apply_diagonals(rotated, fitted) if fitted else rotated
     # One refusal for every body and scale plane (tessera#2841).
     finite = work.isfinite().all()
-    if not ((yield _MxCheck(finite)) if _batched else bool(finite)):
+    if not ((yield _FiniteCheck(finite)) if _batched else bool(finite)):
         raise GrammarError(
             "nonfinite weights are refused: no scale plane has a word that says "
             "a block held NaN or inf, and no body has a code for one; clean the "
@@ -4841,7 +4841,7 @@ def _drive_in_step(steps: list, nonfinite) -> "list[EncodedUnit]":
         advance(i, None)
     pass_cache: dict = {}
     batch_operations = {_LutFit: _run_lut_fits, _ChannelInit: _run_channel_inits,
-                        _ChannelRefit: _run_channel_refits, _MxCheck: _run_mx_checks}
+                        _ChannelRefit: _run_channel_refits, _FiniteCheck: _run_finite_checks}
     while True:
         live = [i for i in range(count) if pending[i] is not None]
         if not live:
