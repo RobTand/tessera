@@ -496,7 +496,6 @@ struct TopkRoute {
     const void* logits;  // RouteWeight [tokens, experts]
     const float* bias;   // [experts] added to the selection score only, or nullptr
     int64_t tokens;
-    int64_t per_wave;    // tokens per wave of the fused kernel
     int experts, top_k, logit, score;
     bool renormalize;
     float scale;         // routed_scaling_factor
@@ -942,25 +941,24 @@ __device__ __forceinline__ RoutePick route_topk(const TopkRoute& r, int64_t t) {
     return pick;
 }
 
-// One workgroup. Wave w routes tokens [w * per_wave, (w + 1) * per_wave) into LDS keys and
+// One workgroup. Wave w routes token w (topk_route_waves gives one wave per token) into LDS keys and
 // weights, then route_pack_waves sorts them, so the tables equal route_pack of the same picks.
 __global__ __launch_bounds__(route_max_waves * 32) void topk_route_pack_kernel(TopkRoute r, RoutePack p) {
     extern __shared__ int32_t cursors[];  // [waves, bins], then weights [routes] FP32, keys [routes] uint16
     const int lane = threadIdx.x & 31, top_k = r.top_k;
     float* weights = reinterpret_cast<float*>(cursors + (blockDim.x >> 5) * p.bins);
     uint16_t* keys = reinterpret_cast<uint16_t*>(weights + p.routes);
-    const int64_t start = (threadIdx.x >> 5) * r.per_wave;
-    const int64_t first = start < r.tokens ? start : r.tokens;
-    const int64_t last = r.tokens < first + r.per_wave ? r.tokens : first + r.per_wave;
-    for (int64_t t = first; t < last; ++t) {
+    const int64_t t = threadIdx.x >> 5;
+    const bool live = t < r.tokens;
+    if (live) {
         const RoutePick pick = route_topk(r, t);
         if (lane < top_k) {
             keys[t * top_k + lane] = uint16_t(route_bin(p, pick.id));
             weights[t * top_k + lane] = pick.weight;
         }
     }
-    route_pack_waves(p, cursors, first * top_k, last * top_k, [&](int64_t i) { return int(keys[i]); },
-                     [&](int64_t i) { return weights[i]; });
+    route_pack_waves(p, cursors, live ? t * top_k : 0, live ? (t + 1) * top_k : 0,
+                     [&](int64_t i) { return int(keys[i]); }, [&](int64_t i) { return weights[i]; });
 }
 
 // The split path writes the same picks to global [tokens, top_k], one wave per token.
@@ -980,7 +978,6 @@ __global__ __launch_bounds__(launch_threads) void topk_select_kernel(TopkRoute r
 inline hipError_t topk_route_pack_fused(TopkRoute r, RoutePack p, hipStream_t stream) {
     const int waves = topk_route_waves(r.tokens, p.routes, p.bins);
     if (!waves) return hipErrorInvalidValue;
-    r.per_wave = (r.tokens + waves - 1) / waves;
     hipLaunchKernelGGL(topk_route_pack_kernel, dim3(1), dim3(32 * waves),
                        size_t(topk_route_lds_bytes(waves, p.routes, p.bins)), stream, r, p);
     return hipGetLastError();
