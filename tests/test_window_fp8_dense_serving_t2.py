@@ -16,6 +16,7 @@ from tessera.unit_artifact import parse_unit_metadata
 from tessera.serving import e4m3_prefill, flags, fp8_route, native_ops, telemetry
 from tessera.serving.residency import resident_storage_bytes
 from tessera.serving_parts import dense_resident_bytes_resident_mode
+from export_moe_write_support import _cpu_trellis_memo
 from export_serving_support import activation_checkpoint
 from serving_fp8_route_support import _Layer, _encode_module, _install_vllm_stubs, _scheme
 
@@ -186,6 +187,7 @@ def test_refuse_missing_serving_lane(monkeypatch, cause, message):
 
 
 def test_mixed_checkpoint_reuses_weight_wire(tmp_path, monkeypatch):
+    monkeypatch.setattr(*_cpu_trellis_memo())
     module, out = activation_checkpoint(tmp_path, monkeypatch, "E4M3", 1024, FP8_T2, False, True)
     other = module.replace("layers.2", "layers.1")
     checkpoint = tmp_path / "model.safetensors"
