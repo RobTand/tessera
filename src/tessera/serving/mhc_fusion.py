@@ -150,7 +150,7 @@ class MhcFusedLibrary:
         self.build_id = hashlib.sha256(
             (self.source_sha256 + repr(self.flags) + self.nvcc_version).encode()).hexdigest()
         self.name = f"{MODULE_PREFIX}{self.build_id[:16]}"
-        cache_name = f"tessera_mhc_fused{ext.GUARDED_BUILD_SUFFIX}"
+        cache_name = ext.guarded_build_name("tessera_mhc_fused")
         if build_directory is None:
             from torch.utils.cpp_extension import _get_build_directory
 

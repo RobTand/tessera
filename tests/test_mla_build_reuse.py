@@ -76,6 +76,19 @@ def test_repeat_runtime_load_reuses_retained_dso_without_compiler(native_build):
     assert native_build.calls == ['compile', 'dlopen', 'dlopen']
 
 
+def test_default_build_directory_carries_torch_version_and_python(native_build, monkeypatch):
+    import torch
+    from torch.utils import cpp_extension
+
+    seen = []
+    monkeypatch.setattr(cpp_extension, '_get_build_directory',
+                        lambda name, verbose: seen.append(name) or str(native_build.root))
+    mla.MlaPrefillLibrary(None)
+    name, = seen
+    for fragment in (torch.__version__.split('+')[0], f'py{sys.version_info[0]}{sys.version_info[1]}'):
+        assert fragment in name, f'{name!r} omits {fragment!r} (tessera#2590)'
+
+
 def test_tampered_retained_dso_refuses_before_native_load(native_build):
     first = mla.MlaPrefillLibrary(native_build.root)
     Path(first.path).write_bytes(b'FAKE LINKED DSO')

@@ -30,6 +30,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from tessera.serving import backend as backend_module  # noqa: E402
+from tessera.serving import ext  # noqa: E402
 from tessera.serving.ext import GUARDED_BUILD_SUFFIX  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -312,7 +313,7 @@ def test_the_override_gives_the_build_its_own_directory(monkeypatch, tmp_path):
     recorded = _drive_window_gemv_loader(monkeypatch, tmp_path,
                                          torch=_hip_torch("gfx1201:xnack-"),
                                          override="gfx1151")
-    assert Path(recorded["build_directory"]).name == "tessera_window_gemv_gfx1151_leased" + GUARDED_BUILD_SUFFIX
+    assert Path(recorded["build_directory"]).name == f"tessera_window_gemv_gfx1151_{ext.abi_tag()}_leased" + GUARDED_BUILD_SUFFIX
     assert "--offload-arch=gfx1151" in recorded["extra_cuda_cflags"]
     assert recorded["name"] == "tessera_window_gemv"
 
@@ -340,7 +341,7 @@ def test_the_loader_pins_the_arch_variable_it_builds_under(monkeypatch, tmp_path
 def test_the_probed_device_gives_the_build_its_own_directory(monkeypatch, tmp_path):
     recorded = _drive_window_gemv_loader(monkeypatch, tmp_path,
                                          torch=_hip_torch("gfx1201:xnack-"))
-    assert Path(recorded["build_directory"]).name == "tessera_window_gemv_gfx1201_leased" + GUARDED_BUILD_SUFFIX
+    assert Path(recorded["build_directory"]).name == f"tessera_window_gemv_gfx1201_{ext.abi_tag()}_leased" + GUARDED_BUILD_SUFFIX
     assert recorded["keep_intermediates"] is False, (
         "a HIP build writes the hipified .hip beside the .cu; the loader must ask "
         "torch not to keep it in the checkout")
@@ -348,7 +349,7 @@ def test_the_probed_device_gives_the_build_its_own_directory(monkeypatch, tmp_pa
 
 def test_a_cuda_build_directory_carries_its_token_too(monkeypatch, tmp_path):
     recorded = _drive_window_gemv_loader(monkeypatch, tmp_path, torch=_cuda_torch((12, 1)))
-    assert Path(recorded["build_directory"]).name == "tessera_window_gemv_sm_121_leased" + GUARDED_BUILD_SUFFIX
+    assert Path(recorded["build_directory"]).name == f"tessera_window_gemv_sm_121_{ext.abi_tag()}_leased" + GUARDED_BUILD_SUFFIX
     assert "keep_intermediates" not in recorded, (
         "nothing is generated on the CUDA path; the flag would be a no-op there")
 

@@ -145,6 +145,8 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/ext",
     ],
 )
 
@@ -3604,6 +3606,7 @@ ts_py_library(
         "test_serving_head_route.py",
         "test_serving_identity_1095.py",
         "test_serving_image_definition.py",
+        "test_serving_jit_build_dir.py",
         "test_serving_loader_gates.py",
         "test_serving_manifest_json.py",
         "test_serving_mla_mask_registration.py",
@@ -12888,6 +12891,7 @@ ts_py_library(
         "test_serving_head_route.py",
         "test_serving_identity_1095.py",
         "test_serving_image_definition.py",
+        "test_serving_jit_build_dir.py",
         "test_serving_loader_gates.py",
         "test_serving_manifest_json.py",
         "test_serving_moe_bf16_tp1_intake.py",
@@ -20300,6 +20304,8 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:fp8",
         "//src/tessera:rdna_quant",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/ext",
         ":_nvfp4_nan_probes",
         ":_rdna_quant_build",
     ],
@@ -20774,6 +20780,8 @@ ts_py_library(
         "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:rdna_window",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/ext",
         "//src/tessera:unit_artifact",
         ":_rdna_wmma_bounds",
         ":window_pack_reference",
@@ -27018,6 +27026,56 @@ ts_py_library(
         "//:images/serving/patches/check_qwen4_gdn.py",
         "//:images/serving/patches/glm53_sm121.py",
         "//:images/serving/patches/qwen4_gdn.py",
+    ],
+)
+
+ts_py_test(
+    name = "test_serving_jit_build_dir",
+    path = "tests/test_serving_jit_build_dir.py",
+    library = ":test_serving_jit_build_dir_lib",
+    data = [
+        "//src/tessera:wire.py",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_serving_jit_build_dir.bytes",
+    path = "tests/test_serving_jit_build_dir.py",
+    library = ":test_serving_jit_build_dir_lib",
+    data = [
+        "//src/tessera:wire.py",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_serving_jit_build_dir_lib",
+    srcs = [
+        "test_serving_jit_build_dir.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:kernel_window_gemv",
+        "//src/tessera:rdna_quant",
+        "//src/tessera:rdna_window",
+        "//src/tessera:regdirect_routed",
+        "//src/tessera:routed_fused",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/backend",
+        "//src/tessera:serving/ext",
+        "//src/tessera:serving/mhc_fusion",
+        "//src/tessera:serving/nvfp4_quant",
+        "//src/tessera:sm86_regdirect",
+        "//src/tessera:two_term_fp8_cuda",
     ],
 )
 
