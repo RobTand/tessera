@@ -720,12 +720,17 @@ class FusedRoutedE2M1MoE:
             resources=self.dispatch, mul_weight=mul_weight, limit=limit, a_row_mode=a_row_mode, out=out)
 
     def _project(self, mode, x, routing, out, row_mode, weighted, limit, counters):
-        """Use the caller's T2 terms or quantize the BF16 columns on this rank."""
+        """Use the caller's T2 terms or quantize the BF16 columns on this rank.
+
+        No route projects nothing: a quantizer given zero rows may leave a
+        sticky CUDA error on its empty grid (tessera#2639)."""
+        if counters is not None and not self.two_term_act:
+            raise GrammarError("executed-term counters require two_term_act")
+        if not routing.routes:
+            return
         if self.two_term_act:
             q, sf, globals_ = x if isinstance(x, tuple) else quantize_t2(x)
         else:
-            if counters is not None:
-                raise GrammarError("executed-term counters require two_term_act")
             q, sf = self._quantized(x, self.gs2 if mode == 2 else self.gs13)
             globals_ = None
         self._launch(mode, q, sf, routing, a_row_mode=row_mode, mul_weight=weighted, limit=limit,
@@ -733,8 +738,7 @@ class FusedRoutedE2M1MoE:
 
     def _swiglu(self, x, routing, limit, counters):
         act = torch.empty((routing.routes, self.down.cols), dtype=torch.bfloat16, device=self.device)
-        if routing.routes:
-            self._project(0, x, routing, act, 0, False, limit, counters)
+        self._project(0, x, routing, act, 0, False, limit, counters)
         return act
 
     def swiglu(self, x, expert_ids, routing_weights, *, limit=None, counters=None):
@@ -790,8 +794,6 @@ class FusedRoutedE2M1MoE:
         x = self._check_x(x, routing.tokens, self.gate.cols)
         inter = self.down.cols
         out = torch.empty((routing.tokens, routing.top_k, 2 * inter), dtype=torch.bfloat16, device=self.device)
-        if routing.tokens == 0:
-            return out
         self._project(1, x, routing, out, 0, False, float("inf"), counters)
         return out
 
@@ -814,8 +816,6 @@ class FusedRoutedE2M1MoE:
         else:
             x = self._check_x(x, routing.routes, inter)
         out = torch.empty((routing.tokens, hidden), dtype=torch.bfloat16, device=self.device)
-        if routing.tokens == 0:
-            return out
         routed = torch.empty((routing.routes, hidden), dtype=torch.bfloat16, device=self.device)
         self._project(2, x, routing, routed, 2, True, float("inf"), counters)
         _ext().token_sum(routed, out, int(routing.top_k))
