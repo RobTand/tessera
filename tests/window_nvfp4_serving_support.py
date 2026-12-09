@@ -1,5 +1,6 @@
 """Shared checks for the two WINDOW serving methods."""
 import hashlib
+import importlib
 import sys
 import types
 
@@ -67,7 +68,17 @@ def install_moe_protocol(monkeypatch):
     prefix = "vllm.model_executor.layers.fused_moe."
     module(prefix + "fused_moe_method_base", FusedMoEMethodBase=Base)
     module(prefix + "config", FusedMoEQuantConfig=types.SimpleNamespace(make=lambda **facts: facts))
-    module("vllm.model_executor.utils", set_weight_attrs=set_weight_attrs)
+    # An installed vLLM keeps its own module: its parameter.py imports
+    # copy_weight_ from it, which a whole stub hides (tessera#2709).
+    name = "vllm.model_executor.utils"
+    try:
+        utils = importlib.import_module(name)
+    except ModuleNotFoundError as exc:
+        if not f"{name}.".startswith(f"{exc.name}."):
+            raise  # vLLM is installed but cannot import: say so, do not stub over it
+        module(name, set_weight_attrs=set_weight_attrs)
+    else:
+        monkeypatch.setattr(utils, "set_weight_attrs", set_weight_attrs)
 
 
 def _scheme(rows=256, columns=1024, roles=None, **over):
