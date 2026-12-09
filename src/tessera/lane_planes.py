@@ -16,6 +16,7 @@ import torch
 from .alphabet import AnchorForest
 from .decode import _replay_tables_ready
 from .errors import GrammarError
+from .fp8 import POSITIVE_FINITE_E4M3FN
 from .shard_geometry import require_no_post_decode_transforms
 from .trellis import ConvCode, SUBSET_COUNT
 from . import window_geometry
@@ -24,7 +25,7 @@ __all__ = [
     "SELECT_PAD", "pack_kernel_planes", "pack_scale_nibbles", "lut_scale_table",
     "build_history_lut", "build_anchor_values", "build_subset_values",
     "build_span2_luts", "pack_window_planes", "build_window_values",
-    "pack_unit_for_kernel", "build_subset_nibbles", "lut_scale_bytes",
+    "pack_unit_for_kernel", "build_subset_nibbles", "lut_scale_bytes", "lut_bytes_reason",
     "prepare_span2_planes", "require_no_post_decode_transforms",
     "require_no_completion_plane", "require_select_plane_multiple",
     "require_select_plane_rows",
@@ -814,6 +815,19 @@ def build_subset_nibbles(forest: AnchorForest, code: ConvCode, device: str = "cu
     return nibbles.reshape(-1).to(torch.uint8).to(device)
 
 
+def lut_bytes_reason(lut: torch.Tensor) -> "str | None":
+    """Why a CUDA E2M1 lane cannot read these LUT scale bytes, or ``None``.
+
+    The gather decodes a byte as signed E4M3 (``gather_e4m3``) and the
+    block-scaled MMA as UE4M3.  The two agree on the finite nonnegative bytes
+    up to the largest finite E4M3FN byte (0x7E) only.  ``routed_fused_e2m1``
+    states the same bound without this module's imports (graph impact)."""
+    top = int(lut.view(torch.uint8).max()) if lut.numel() else 0
+    return None if top <= POSITIVE_FINITE_E4M3FN[-1] else (
+        f"LUT scale byte {top:#04x} is outside the finite nonnegative UE4M3 bytes "
+        f"0..{POSITIVE_FINITE_E4M3FN[-1]}, the only bytes on which signed E4M3 and UE4M3 agree")
+
+
 def lut_scale_bytes(scale_lut: torch.Tensor, device: str = "cuda") -> torch.Tensor:
     """``[16]`` uint8 -- the LUT scale plane's E4M3 bytes as stored, zero past
     the table's end.  ``lut_scale_table`` is the same table as numbers."""
@@ -821,6 +835,8 @@ def lut_scale_bytes(scale_lut: torch.Tensor, device: str = "cuda") -> torch.Tens
     n = int(scale_lut.numel())
     if n > 16:
         raise GrammarError(f"a LUT scale plane holds at most 16 entries, got {n}")
+    if why := lut_bytes_reason(scale_lut):
+        raise GrammarError(why)
     table[:n] = scale_lut.to(device).view(torch.uint8)
     return table
 
