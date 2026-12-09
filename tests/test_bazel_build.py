@@ -557,3 +557,69 @@ def test_package_inventory_includes_unreferenced_kernels(native_inputs, owner):
     graph, serving = native_inputs
     expected = {path for path in graph.evidence.files if path.startswith(serving) and not path.endswith('.py')}
     assert expected <= graph.data[owner]
+
+
+def test_importorskip_resolves_literal_in_repo_modules_only(evidence, tmp_path):
+    """Literal in-repo pytest.importorskip calls become Bazel deps; external
+    packages and non-literal arguments do not (#2506)."""
+    sources = {
+        'pyproject.toml': '',
+        'src/tessera/__init__.py': '',
+        'src/tessera/sample_export.py': '',
+        'src/tessera/sample_stock.py': '',
+        'src/tessera/sample_alphabet.py': '',
+        'src/tessera/sample_fused.py': '',
+        'tests/test_attr.py': (
+            'import pytest\n'
+            'pytest.importorskip("tessera.sample_export")\n'
+            'pytest.importorskip("nonexistent_ext_pkg")\n'
+        ),
+        'tests/test_direct.py': (
+            'from pytest import importorskip\n'
+            'importorskip("tessera.sample_stock", reason="optional")\n'
+            'importorskip("triton")\n'
+        ),
+        'tests/test_keyword.py': (
+            'import pytest\n'
+            'pytest.importorskip(modname="tessera.sample_alphabet")\n'
+        ),
+        'tests/test_mapped.py': (
+            'import pytest\n'
+            'map(pytest.importorskip, ("tessera.sample_export", "tessera.sample_fused", "nonexistent_ext_pkg"))\n'
+        ),
+        'tests/test_nonliteral.py': (
+            'import pytest\n'
+            'def load(pkg, suffix):\n'
+            '    pytest.importorskip(pkg)\n'
+            '    pytest.importorskip("tessera." + suffix)\n'
+            '    pytest.importorskip(f"tessera.{suffix}")\n'
+        ),
+        'tests/test_external.py': (
+            'import pytest\n'
+            'pytest.importorskip("nonexistent_ext_pkg")\n'
+            'pytest.importorskip("vllm")\n'
+        ),
+    }
+    for relative, text in sources.items():
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    indexed = evidence.Evidence(tmp_path, sorted(sources))
+    assert indexed.edges('tests/test_attr.py') == {'src/tessera/__init__.py', 'src/tessera/sample_export.py'}
+    assert indexed.edges('tests/test_direct.py') == {'src/tessera/__init__.py', 'src/tessera/sample_stock.py'}
+    assert indexed.edges('tests/test_keyword.py') == {'src/tessera/__init__.py', 'src/tessera/sample_alphabet.py'}
+    assert indexed.edges('tests/test_mapped.py') == {
+        'src/tessera/__init__.py', 'src/tessera/sample_export.py', 'src/tessera/sample_fused.py'}
+    assert indexed.edges('tests/test_nonliteral.py') == set()
+    assert indexed.edges('tests/test_external.py') == set()
+    assert evidence.named_imports(ast.parse('pytest.importorskip(pkg)')) == set()
+
+
+def test_serving_moe_route_support_declares_importorskip_tessera_deps():
+    """Generated Bazel rules declare in-repo Tessera modules loaded via pytest.importorskip (#2506)."""
+    libraries = {rule['name']: rule for rule in _generated_rules('tests/BUILD.bazel', 'ts_py_library')}
+    moe_deps = set(libraries['serving_moe_route_support'].get('deps', ()))
+    assert {'//src/tessera:alphabet', '//src/tessera:export',
+            '//src/tessera:fused', '//src/tessera:stock'} <= moe_deps
+    nvfp4_deps = set(libraries['test_bench_routed_load_nvfp4_lib'].get('deps', ()))
+    assert {'//src/tessera:alphabet', '//src/tessera:export', '//src/tessera:fused'} <= nvfp4_deps
