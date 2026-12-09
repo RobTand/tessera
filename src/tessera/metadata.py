@@ -400,7 +400,7 @@ _LANE_WIRE_CHECKS = {
     # gate/up launch holds fewer word-stage words in sm_121's opt-in shared
     # memory, and the value library's dense launch reaches rates (9..14,
     # tessera#750 item 4) its routed launches are not built for, so a stack
-    # above this set keeps the compact adapter.
+    # above this set is refused.
     "column_rates_routed_moe": ("rates", "every_in_routed_moe"),
     "window_bits": ("window_bits", "one_of"),
     "body": ("body", "wire_spelling"),
@@ -490,7 +490,7 @@ def decide_lane_requirements(lane: str, requires: Mapping[str, object],
                     f"launches reach ({supported}); the lane reads the wire at these rates "
                     "but its routed launches do not reach them on the target (the gate/up "
                     "launch's two tables and word stages exceed the target's shared memory "
-                    "above that set), so the stack keeps the compact adapter")
+                    "above that set), so the lane refuses the stack; no compact serving fallback remains")
             elif offending:
                 refusals.append(
                     f"{name} {offending} are outside the rates this lane reads "
