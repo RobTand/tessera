@@ -980,7 +980,8 @@ def test_python_runner_warns_without_overriding_assertions_or_timeouts(
     import sys
     from types import SimpleNamespace
     runner = _load('python_runner', 'tools/bazel/python_runner.py')
-    real_gate = _load('runner_gate_run', 'tools/ci/gate_run.py')
+    monkeypatch.syspath_prepend(str(ROOT / 'tools/ci'))
+    import gate_budget
     path = 'tests/test_fixture_wire.py'
     warning = {'nodeid': path+'::test_one', 'seconds': 10000, 'budget_seconds': 20}
     monkeypatch.chdir(tmp_path)
@@ -996,7 +997,7 @@ def test_python_runner_warns_without_overriding_assertions_or_timeouts(
     scratch.mkdir()
     monkeypatch.setattr(runner, 'prepare_remote_test', lambda root: (scratch, {}))
     monkeypatch.setattr(runner, 'budget', lambda *args: (
-        real_gate, {'seconds': 20, 'slow': {}, 'enforce': True}))
+        gate_budget, {'seconds': 20, 'slow': {}, 'enforce': True}))
     calls = []
     def execute(command, **kwargs):
         calls.append(command)
