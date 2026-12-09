@@ -10,7 +10,15 @@ import json
 import pytest
 
 pytest.importorskip("torch", reason="vision export byte fixtures require optional torch")
+from cpu_trellis_memo import _cpu_trellis_memo
 from tessera import export_serving as exporter
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _memoized_cpu_trellis():
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(*_cpu_trellis_memo())
+        yield
 
 
 def _source(tmp_path, tensors, text=None):
