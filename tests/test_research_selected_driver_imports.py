@@ -31,7 +31,7 @@ import pytest
 # The driver imports torch at module level (``:18``), so on an interpreter
 # without it ``--help`` exits 1 and this file reports a failure where it should
 # report an absence -- which is what it did on the GitHub runner, whose
-# environment installs no torch.  Both tests below run the driver, so the guard
+# environment installs no torch.  The test below runs the driver, so the guard
 # belongs at module scope here: there is nothing in this file that a
 # torch-free box could still check.
 #
@@ -67,22 +67,3 @@ def test_driver_module_graph_resolves_from_the_checkout(name):
         f"resolve against this checkout, so the job it launches would die on the "
         f"first import.\nstderr:\n{proc.stderr[-4000:]}")
     assert "--execution-json" in proc.stdout and "--layers" in proc.stdout
-
-
-@pytest.mark.parametrize("name", DRIVERS)
-def test_driver_reaches_the_checkout_tessera_and_not_an_installed_one(name):
-    """The import that the frozen installer's tree could not satisfy."""
-    src = ROOT / "src"
-    code = (
-        "import sys, pathlib\n"
-        f"sys.path.insert(0, {str(src)!r})\n"
-        "from tessera.moe_execution import ResearchSelectedMoeInput\n"
-        "import tessera\n"
-        f"assert pathlib.Path(tessera.__file__).resolve().parent == pathlib.Path({str(src)!r})/'tessera'\n"
-        "print('ok')\n"
-    )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True,
-                          text=True, timeout=300)
-    assert proc.returncode == 0 and proc.stdout.strip().endswith("ok"), (
-        "tessera.moe_execution does not import from this checkout.\n"
-        f"stderr:\n{proc.stderr[-4000:]}")

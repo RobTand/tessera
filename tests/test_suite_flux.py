@@ -1,7 +1,11 @@
-"""Native suite authority refuses changed facts after a positive control."""
+"""Native suite authority refuses changed facts after a positive control.
+
+Payload exceptions retain their cause while cleaning owned process groups."""
 import copy
+import importlib.util
 import json
 from pathlib import Path
+import signal
 from types import SimpleNamespace
 
 from box_artifacts import FLUX_RENDER_ROOT
@@ -281,3 +285,265 @@ def test_memory_peak_receipt_is_observational(suite, tmp_path, state):
     else:
         assert receipt["memory_peak_bytes"] is None
         assert receipt["memory_peak_read_error"]
+
+
+@pytest.mark.parametrize("container_evidence", ["none", "malformed"])
+@pytest.mark.parametrize("machine,filesystem,qualified", [
+    ("x86_64", "xfs", True), ("aarch64", "ext4", True),
+    ("x86_64", "ext4", False), ("aarch64", "xfs", False),
+])
+def test_payload_exception_stops_owned_group_and_preserves_cleanup_error(
+        tmp_path, monkeypatch, container_evidence, machine, filesystem, qualified):
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    spec = importlib.util.spec_from_file_location("payload_flux", ROOT / "tools/_suite_flux.py")
+    flux = importlib.util.module_from_spec(spec); spec.loader.exec_module(flux)
+    directory = tmp_path / "record"; directory.mkdir()
+    scratch_root = tmp_path / "scratch"; scratch_root.mkdir()
+    monkeypatch.setattr(flux, "payload_scratch_root", lambda: scratch_root)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FLUX_JOB_ID", "f123")
+    identity = {"snapshot_commit": "a" * 40, "sha256": "b" * 64}
+    intent = {"directory": str(directory), "checkout": str(tmp_path), "source": identity, "application": None,
+              "command": ["python", "payload"], "timeout_s": 60, "runtime": {"sha256": "c" * 64},
+              "qualification": {"broker_starttime": "fixture-instance"}}
+    if container_evidence == "malformed":
+        intent["container"] = {"schema": "tessera.suite_container.v1"}
+        (directory / "container.json").write_text("invalid container evidence")
+    flux.save(directory / "launch.json", intent)
+    digest = flux.hashlib.sha256((directory / "launch.json").read_bytes()).hexdigest()
+    flux.save(directory / "submission.json", {"state": "submitted", "job_id": "f123", "launch_sha256": digest})
+    original = {"tasks": [{"command": ["/usr/bin/python3", "-s", "tools/_suite_flux.py", "payload", str(directory), digest]}]}
+    flux.save(directory / "jobspec.json", original)
+    monkeypatch.setattr(flux, "checked", lambda args: "f123" if args[:2] == ["job", "id"] else json.dumps(original))
+    monkeypatch.setattr(flux, "broker_starttime", lambda **kw: "fixture-instance")
+    monkeypatch.setattr(flux, "source", lambda path: identity)
+    monkeypatch.setattr(flux, "runtime_identity", lambda *args, **kwargs: intent["runtime"])
+    monkeypatch.setattr(flux.os, "uname", lambda: SimpleNamespace(machine=machine))
+    monkeypatch.setattr(flux.subprocess, "check_output", lambda *args, **kwargs: filesystem)
+    handlers = {}
+    monkeypatch.setattr(flux.signal, "signal", lambda sig, handler: handlers.setdefault(sig, handler))
+    monkeypatch.setattr(flux.time, "sleep", lambda seconds: None)
+    signals = []
+    child = SimpleNamespace(pid=777, returncode=None)
+    def wait(*args, **kwargs):
+        if not signals: raise OSError("payload wait failed")
+        child.returncode = -signal.SIGTERM
+        return child.returncode
+    child.wait = wait
+    child.poll = lambda: child.returncode
+    child.send_signal = lambda sig: signals.append((child.pid, sig))
+    monkeypatch.setattr(flux.os, "killpg", lambda group, sig: signals.append((group, sig)))
+    def popen(*args, **kwargs):
+        assert kwargs.get("start_new_session") is True, "payload must own its child process group"
+        return child
+    monkeypatch.setattr(flux.subprocess, "Popen", popen)
+    def cleanup(path): raise PermissionError("owned scratch cleanup failed")
+    monkeypatch.setattr(flux.shutil, "rmtree", cleanup)
+    if not qualified:
+        with pytest.raises(ValueError, match="unqualified local scratch filesystem"):
+            flux.payload(str(directory), digest)
+        assert not signals
+        assert not (scratch_root / "f123").exists()
+        assert not (directory / "payload.json").exists()
+        return
+    with pytest.raises(OSError, match="payload wait failed"):
+        flux.payload(str(directory), flux.hashlib.sha256((directory / "launch.json").read_bytes()).hexdigest())
+    record = json.loads((directory / "payload.json").read_bytes())
+    assert (777, signal.SIGTERM) in signals
+    assert record["scratch_removed"] is False
+    assert "owned scratch cleanup failed" in record["cleanup_error"]
+
+
+@pytest.mark.parametrize("native_id,ascii_id", [("f123", "f123"), ("ƒ123", "f123")])
+@pytest.mark.parametrize("interrupt_at", ["wait", "source", "runtime"])
+@pytest.mark.parametrize("machine,filesystem", [("x86_64", "xfs"), ("aarch64", "ext4")])
+def test_interrupt_publishes_cleanup_without_waiting_for_an_exit_seal(
+        tmp_path, monkeypatch, interrupt_at, machine, filesystem, native_id, ascii_id):
+    monkeypatch.syspath_prepend(str(ROOT / "tools"))
+    spec = importlib.util.spec_from_file_location("interrupt_flux", ROOT / "tools/_suite_flux.py")
+    flux = importlib.util.module_from_spec(spec); spec.loader.exec_module(flux)
+    directory = tmp_path / "record"; directory.mkdir()
+    scratch_root = tmp_path / "scratch"; scratch_root.mkdir()
+    monkeypatch.setattr(flux, "payload_scratch_root", lambda: scratch_root)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FLUX_JOB_ID", native_id)
+    identity = {"snapshot_commit": "a" * 40, "sha256": "b" * 64}
+    intent = {"directory": str(directory), "checkout": str(tmp_path), "source": identity, "application": None,
+              "command": ["python", "payload"], "timeout_s": 60, "runtime": {"sha256": "c" * 64},
+              "qualification": {"broker_starttime": "fixture-instance"}}
+    flux.save(directory / "launch.json", intent)
+    digest = flux.hashlib.sha256((directory / "launch.json").read_bytes()).hexdigest()
+    flux.save(directory / "submission.json", {"state": "submitted", "job_id": ascii_id, "launch_sha256": digest})
+    original = {"tasks": [{"command": ["/usr/bin/python3", "-s", "tools/_suite_flux.py", "payload", str(directory), digest]}]}
+    flux.save(directory / "jobspec.json", original)
+    monkeypatch.setattr(flux, "checked", lambda args: "f123" if args[:2] == ["job", "id"] else json.dumps(original))
+    monkeypatch.setattr(flux, "broker_starttime", lambda **kw: "fixture-instance")
+    observations = []
+    def source(path):
+        if "source" in observations:
+            if interrupt_at == "source":
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+            assert interrupt_at == "runtime", "cancellation must not delay cleanup with an exit source seal"
+        observations.append("source")
+        return identity
+    def runtime(*args, **kwargs):
+        if "runtime" in observations and interrupt_at == "runtime":
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+        assert "runtime" not in observations, "cancellation must not delay cleanup with an exit runtime seal"
+        observations.append("runtime")
+        return intent["runtime"]
+    monkeypatch.setattr(flux, "source", source)
+    monkeypatch.setattr(flux, "runtime_identity", runtime)
+    monkeypatch.setattr(flux.os, "uname", lambda: SimpleNamespace(machine=machine))
+    monkeypatch.setattr(flux.subprocess, "check_output", lambda *args, **kwargs: filesystem)
+    handlers = {}
+    monkeypatch.setattr(flux.signal, "signal", lambda sig, handler: handlers.__setitem__(sig, handler))
+    signals = []
+    child = SimpleNamespace(pid=777, returncode=None)
+    def wait():
+        if interrupt_at == "wait":
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+        child.returncode = 0
+        return 0
+    child.wait = wait
+    child.poll = lambda: child.returncode
+    child.send_signal = signals.append
+    monkeypatch.setattr(flux.subprocess, "Popen", lambda *args, **kwargs: child)
+    assert flux.payload(str(directory), flux.hashlib.sha256((directory / "launch.json").read_bytes()).hexdigest()) == 143
+    record = json.loads((directory / "payload.json").read_bytes())
+    assert signals == ([signal.SIGTERM] if interrupt_at == "wait" else [])
+    assert record["interrupted_signal"] == signal.SIGTERM
+    assert record["scratch_removed"] and not (scratch_root / ascii_id).exists()
+    assert record["runtime_verified"] is False
+    assert record["scratch"] == str(scratch_root / ascii_id)
+
+
+# Regression oracles for the independent native suite review.
+
+@pytest.mark.parametrize("extra", [["-n", "64"], ["-n64"], ["--numprocesses=auto"],
+                                  ["-o", "addopts=-n64"], ["--override-ini=addopts=-n64"],
+                                  ["-c", "other.ini"], ["tests/extra.py"],
+                                  ["-k", "wanted", "tests/extra.py"]])
+def test_resource_and_target_controls_are_owned(suite, extra):
+    assert suite._command(suite.ARMS["x86"], Path("/out/population.json"), ["-k", "wanted"], 2)
+    with pytest.raises(ValueError):
+        suite._command(suite.ARMS["x86"], Path("/out/population.json"), extra, 2)
+
+
+@pytest.mark.parametrize("targets", [
+    ["tests/test_a.py", "tests/./test_a.py"],
+    ["tests/test_a.py", "tests//test_a.py"],
+    ["tests", "tests/test_a.py"],
+    ["tests/test_a.py", "tests/test_a.py::test_one"],
+    ["tests/test_a.py::test_one", "tests/test_a.py::test_one[value]"],
+])
+def test_repeated_effective_targets_refuse(suite, targets):
+    arm = {**suite.ARMS["x86"], "targets": targets}
+    with pytest.raises(ValueError, match="targets"):
+        suite._command(arm, Path("/out/population.json"), [], 1)
+
+
+def test_distinct_nodes_with_shared_name_prefix_remain_selectable(suite):
+    targets = ["tests/test_a.py::test_one", "tests/test_a.py::test_one_more"]
+    arm = {**suite.ARMS["x86"], "targets": targets}
+    assert suite._targets_of(suite._command(arm, Path("/out/population.json"), [], 1)) == targets
+
+
+@pytest.mark.parametrize("failed", [{"surface": None, "returncode": 9},
+                                    {"surface": {"counts": {"failed": 1}}, "returncode": None}])
+def test_conclusive_failure_precedes_incomplete_sibling(suite, failed):
+    record = {"arm": "x86", **failed}
+    assert suite._verdict([record, {"arm": "gpu", "surface": None}]).startswith("red")
+    assert suite._arm_results([record])["x86"].startswith("red")
+
+
+@pytest.fixture
+def native_world(suite, tmp_path, monkeypatch):
+    flux = suite.suite_flux
+    launch = {"schema": "tessera.flux.launch.v1", "directory": str(tmp_path),
+              "uri": "local:///historical-instance", "broker_starttime": "generation-A",
+              "command": ["python", "-m", "pytest"], "source": {"sha256": "a" * 64},
+              "checkout": str(tmp_path / "source"), "runtime": {"sha256": "c" * 64},
+              "application": None, "qualification": {"profile": "fixture-A", "broker_starttime": "generation-A"}}
+    flux.save(tmp_path / "launch.json", launch)
+    digest = flux.hashlib.sha256(flux.encoded(launch)).hexdigest()
+    flux.save(tmp_path / "submission.json", {"state": "submitted", "job_id": "ƒ123",
+                                            "launch_sha256": digest})
+    spec = {"tasks": [{"command": ["/usr/bin/python3", "-s", "tools/_suite_flux.py", "payload", str(tmp_path), digest]}]}
+    flux.save(tmp_path / "jobspec.json", spec)
+    flux.save(tmp_path / "payload.json", {"job_id": "ƒ123", "launch_sha256": digest,
+                                         "source": launch["source"], "scratch_removed": True,
+                                         "runtime": launch["runtime"], "runtime_verified": True})
+    state = {"exit": 0, "exception": False, "result": 1}
+    calls = []
+
+    def native(argv, timeout=30):
+        calls.append(argv)
+        code = 0
+        if argv == ["getattr", "broker.starttime"]:
+            raw = "generation-A"
+        elif argv[:3] == ["job", "info", "--original"]:
+            raw = json.dumps(spec)
+        elif argv[:2] == ["job", "eventlog"]:
+            raw = "\n".join(json.dumps(event) for event in [
+                {"name": "alloc"}, {"name": "start"},
+                {"name": "finish", "context": {"status": state["exit"] * 256}},
+                *([{ "name": "exception", "context": {"severity": 0, "type": "exec"}}]
+                  if state["exception"] else []), {"name": "clean"}])
+        elif argv[:2] == ["job", "status"]:
+            code = 125 if state["exception"] else state["exit"]
+            raw = json.dumps({"id": 1, "result": state["result"],
+                              "exception_occurred": state["exception"],
+                              "waitstatus": state["exit"] * 256})
+        elif argv[:2] == ["job", "info"] and argv[-1] == "R":
+            raw = '{"version":1,"execution":{"R_lite":[{"rank":"0"}]}}'
+        else:
+            raise AssertionError(f"unexpected native operation {argv}")
+        return SimpleNamespace(returncode=code, stdout=raw, stderr="")
+
+    monkeypatch.setattr(flux, "broker_starttime", lambda **kw: "generation-A")
+    monkeypatch.setattr(flux, "native", native)
+    assert flux.collect(tmp_path)["returncode"] == 0
+    return SimpleNamespace(flux=flux, directory=tmp_path, state=state, calls=calls)
+
+
+@pytest.mark.parametrize("cleanup", ["missing", "failed"])
+def test_cleanup_gap_cannot_erase_confirmed_failure(native_world, cleanup):
+    world = native_world
+    world.state.update(exit=7, result=2)
+    path = world.directory / "payload.json"
+    if cleanup == "missing":
+        path.unlink()
+    else:
+        payload = json.loads(path.read_bytes())
+        payload["scratch_removed"] = False
+        world.flux.save(path, payload)
+    record = world.flux.collect(world.directory)
+    assert record["returncode"] == 7
+    assert record["exit_status_observed"] is True
+    assert record.get("evidence_errors")
+
+
+def test_late_fatal_exception_cannot_read_as_success(native_world):
+    native_world.state["exception"] = True
+    record = native_world.flux.collect(native_world.directory)
+    assert record["returncode"] == 125
+    assert record["exit_status_observed"] is True
+
+
+def test_acknowledged_resume_never_submits(native_world):
+    native_world.calls.clear()
+    assert native_world.flux.collect(native_world.directory)["returncode"] == 0
+    assert not any("submit" in call for call in native_world.calls)
+
+
+def test_ascii_native_ack_and_unicode_payload_name_one_saved_job(native_world):
+    world = native_world
+    sent_path = world.directory / "submission.json"
+    sent = json.loads(sent_path.read_bytes())
+    sent["job_id"] = "f123"
+    world.flux.save(sent_path, sent)
+    record = world.flux.collect(world.directory)
+    assert record["returncode"] == 0 and record["exit_status_observed"], record
+    assert record["job_id"] == "f123"
+    assert not any("submit" in call for call in world.calls)
