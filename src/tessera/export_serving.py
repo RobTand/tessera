@@ -2027,7 +2027,8 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
     if type(fit_tp_size) is not int or fit_tp_size < 1:
         raise SystemExit(f"--fit-tp-size {fit_tp_size!r} is not a tensor-parallel size")
     try:
-        require_full_activation_k(record["stack"], record.get("activation_contract"), fit_tp_size > 1)
+        require_full_activation_k(record["stack"], module_activation_contract(record["family"], record, record["stack"]),
+                                  fit_tp_size > 1)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if is_rdna_pricing_backend(target_platform):
