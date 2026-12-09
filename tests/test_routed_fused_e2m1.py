@@ -315,6 +315,44 @@ def test_every_routed_launch_receives_the_bm_route_superblock_prefix(monkeypatch
     assert len(seen) == 1 and sum(arg is prefix for arg in seen[0]) == 1
 
 
+def test_zero_routes_project_nothing_and_still_write_the_token_sums(monkeypatch):
+    """tessera#2639: at ``top_k == 0`` no route exists, yet ``__call__``,
+    ``gate_up`` and ``down_routes`` quantized zero rows for the down or
+    gate/up launch.  vLLM's quantizer can leave a sticky CUDA error on an empty
+    grid (``native_ops.native_fp8_quant``).  A CPU control of the launch
+    boundary only: recorders stand in for the quantizer, the launch and
+    ``token_sum``, so no CUDA arithmetic is claimed."""
+    import dataclasses
+    from types import SimpleNamespace
+
+    projected, summed = [], []
+
+    class Library:
+        def token_sum(self, routed, out, top_k):
+            summed.append((tuple(routed.shape), tuple(out.shape), top_k))
+
+    monkeypatch.setattr(fe, "_ext", lambda: Library())
+    monkeypatch.setattr(fe.FusedRoutedE2M1MoE, "_quantized", lambda self, x, gs: projected.append(x) or (x, x))
+    monkeypatch.setattr(fe.FusedRoutedE2M1MoE, "_launch", lambda self, *args, **kwargs: projected.append(args))
+    cpu = torch.device("cpu")
+    operands = fe._E2M1Operands(*(torch.empty(0) for _ in dataclasses.fields(fe._E2M1Operands)))
+    fields = {f.name: None for f in dataclasses.fields(fe.FusedRoutedE2M1MoE) if f.init}
+    fields.update(gate=SimpleNamespace(device=cpu, experts=E, rows=I, cols=H),
+                  up=SimpleNamespace(device=cpu, experts=E, rows=I, cols=H),
+                  down=SimpleNamespace(device=cpu, experts=E, rows=H, cols=I),
+                  classes=(fe._E2M1Class(0, E, *(operands,) * 3, *(1,) * 6),),
+                  activation="silu", two_term_act=False)
+    moe = fe.FusedRoutedE2M1MoE(**fields)
+    tokens = 4
+    ids, weights = torch.empty((tokens, 0), dtype=torch.int32), torch.empty((tokens, 0))
+    x = torch.zeros(tokens, H, dtype=torch.bfloat16)
+    assert moe(x, ids, weights).shape == (tokens, H)
+    assert moe.gate_up(x, ids, weights).shape == (tokens, 0, 2 * I)
+    assert moe.down_routes(torch.zeros(0, I, dtype=torch.bfloat16), ids, weights).shape == (tokens, H)
+    assert projected == []
+    assert summed == [((0, H), (tokens, H), 0)] * 2
+
+
 def test_routed_owner_retires_counters_and_allocates_private_launch_counter(monkeypatch):
     """FusedRoutedE2M1MoE holds no persistent counter table; each launch allocates its own."""
     import dataclasses
