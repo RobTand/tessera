@@ -52,17 +52,20 @@ def test_generated_check_refuses_unowned_outputs(tmp_path, monkeypatch, relative
     text = build_files.HEADER + '# Generated fixture.\n'
     expected = {'': text, 'lanes.bzl': text}
     monkeypatch.setattr(build_files, 'generate', lambda root: expected)
+    monkeypatch.setattr(build_files, 'bytes_uncollectable', lambda root, files: {})
     handwritten = tmp_path / 'handwritten/BUILD.bazel'
     handwritten.parent.mkdir()
     handwritten.write_text('# Handwritten fixture.\n')
     for name in ('BUILD.bazel', 'lanes.bzl'):
         (tmp_path / name).write_text(text)
+    (tmp_path / build_files.BYTES_LANE).parent.mkdir(parents=True)
+    (tmp_path / build_files.BYTES_LANE).write_text(build_files.render_bytes_lane({}))
 
     def git(*args):
         subprocess.run(['git', *args], cwd=tmp_path, check=True, capture_output=True)
 
     git('init', '-q')
-    git('add', '--', 'BUILD.bazel', 'lanes.bzl', 'handwritten/BUILD.bazel')
+    git('add', '--', 'BUILD.bazel', 'lanes.bzl', 'handwritten/BUILD.bazel', build_files.BYTES_LANE)
     command = ['--check', '--root', str(tmp_path)]
     assert build_files.main(command) == 0
     path = tmp_path / relative
@@ -227,6 +230,45 @@ def test_place_preserves_directory_facts_without_stat_per_candidate(evidence, tm
     assert facts.bases == facts.directories == {'populated/', 'empty/'}
     indexed.facts['reader'] = facts
     assert indexed.tree_reads('reader') == {'populated/item'}
+
+
+def test_a_bytes_target_is_left_out_only_when_its_module_level_code_needs_torch_lane_packages(tmp_path):
+    build_files = _load('build_files', 'tools/bazel/build_files.py')
+    files = {
+        'tools/ci/gate_requirements.txt': 'pytest==8.4.2\n',
+        'tools/ci/gate_torch_requirements.txt': 'torch==2.11.0\nnumpy==2.3.0\n',
+        'src/tessera/__init__.py': '',
+        'src/tessera/gpu.py': 'import torch\n',
+        'src/tessera/cpu.py': 'import json\n',
+        'tests/heavy_support.py': 'import numpy as np\n',
+        'tests/heavy/shared_support.py': 'import torch\n',
+        'experiments/light/shared_support.py': 'import json\n',
+        'tests/test_plain.py': 'import json\n',
+        'tests/test_top.py': 'import torch\n',
+        'tests/test_from.py': 'from torch import nn\n',
+        'tests/test_skip.py': 'import pytest\ntorch = pytest.importorskip("torch")\n',
+        'tests/test_skip_expr.py': 'import pytest\npytest.importorskip(modname="numpy")\n',
+        'tests/test_try.py': 'try:\n    import torch\nexcept ImportError:\n    torch = None\n',
+        'tests/test_if.py': 'import sys\nif sys.platform:\n    import torch\n',
+        'tests/test_def.py': 'def test_a():\n    import torch\n',
+        'tests/test_other_skip.py': 'import pytest\npytest.importorskip("vllm")\n',
+        'tests/test_transitive.py': 'import heavy_support\n',
+        'tests/test_package.py': 'from tessera import gpu\n',
+        'tests/test_package_light.py': 'from tessera import cpu\n',
+        'tests/test_ambiguous.py': 'import shared_support\n',
+        'tests/test_unresolved.py': 'import nowhere_support\n',
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    assert build_files.bytes_uncollectable(tmp_path, sorted(files)) == {
+        'tests/test_from.py': 'imports torch.nn',
+        'tests/test_package.py': 'imports tessera.gpu, which imports torch',
+        'tests/test_skip.py': 'skips without torch',
+        'tests/test_skip_expr.py': 'skips without numpy',
+        'tests/test_top.py': 'imports torch',
+        'tests/test_transitive.py': 'imports heavy_support, which imports numpy',
+    }
 
 
 def test_the_lock_export_names_the_gate_pins():
