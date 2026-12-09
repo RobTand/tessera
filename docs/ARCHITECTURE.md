@@ -4335,6 +4335,24 @@ draft. `partition_qwen4_mtp_targets` takes the `mtp.*` declarations inside
 one to its draft module (`model.layers.{i}.*`). No quantized Qwen4 draft has been exported
 or served yet.
 
+Re-stamped 2026-12-08 for the Qwen4ExpMTP draft vocabularies (tessera#2747).
+At vLLM `dae9b505a` the draft builds its own unquantized `lm_head` and prefix-less `embed_tokens`.
+It loads both from the target's checkpoint tensors (`mtp_use_dedicated_embeddings` False).
+Stock `load_eagle_model` then replaces both with the target's own modules (`maybe_share_target_embed`, `share_target_lm_head`).
+At PP=1 `in_single_pp_stage()` is False, and the absent `has_own_*` flags share without reading a weight.
+Live Flux runs `f7CNtJoXZ1H` and `f7CTSMa4avK` read both as the target's objects, so the served draft holds no duplicate.
+But the stock load allocates and fills two vocabulary copies (2 x 1.02 GB BF16) only to drop them.
+A Tessera head's or embedding's wire tensors also reach those unquantized modules, which have no parameter for them.
+`mtp_draft_lifetime` pins that interface by source digest and makes both into placeholders.
+It skips their checkpoint tensors at draft load (by the draft module's own `_remap_mtp_weight_name`).
+It then verifies that stock sharing replaced both placeholders with the target's modules; it binds nothing itself.
+It never reads weights, so a Tessera head (`head_route`) and a Tessera
+embedding serve the draft as they serve the target. This lifts the draft loader's need for a pass-through `lm_head.weight`.
+It declines to the stock load for dedicated or tied embeddings and on unmatched sources. It refuses
+a dedicated draft embedding tensor, a target vocabulary that does not fit the draft's construction,
+and a placeholder that survives the load. The body-only census accepts a draft module that is the
+same object as a target module. The load-time peak saving and the parity of a served draft are not measured here.
+
 The route census may additionally request the stock one-token GLM MTP
 speculative mode (tessera#631). It partitions the checkpoint's original
 declarations by its `num_hidden_layers`/`num_nextn_predict_layers` range:
