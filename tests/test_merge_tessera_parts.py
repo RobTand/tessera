@@ -40,6 +40,7 @@ publishes, so a placeholder blob would be refused for the wrong reason.
 import hashlib
 import importlib.util
 import json
+import shutil
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -614,9 +615,8 @@ def test_a_merge_that_dies_part_way_leaves_no_seal_over_the_shards_it_moved(tmp_
     assert not (out / "model.safetensors.index.json").exists()
 
 
-@pytest.fixture
-def tiny_publication_source(tmp_path, monkeypatch):
-    """Real 32x32 encodes; fixture identity stamping is unrelated to I/O."""
+def _stamp_fixture_ids(monkeypatch):
+    """Fixture identity stamping is unrelated to I/O."""
     from tessera import export as export_module, encoder_identity
 
     for module, name in ((export_module, "encoder_fixture_id"),
@@ -624,16 +624,52 @@ def tiny_publication_source(tmp_path, monkeypatch):
                          (encoder_identity, "stamped_fixture_id")):
         monkeypatch.setattr(module, name, lambda: b"0" * 32)
 
+
+def _publish(root, value, theta, token, obsolete):
+    source, part = root / "source", root / "part"
+    _write_source(source, {name: torch.full((32, 32), value, dtype=torch.bfloat16)
+                           for name in PLANNED})
+    (source / "config.json").write_text(json.dumps({"rope_theta": theta}))
+    (source / "tokenizer.json").write_text(json.dumps({"vocab": {token: 0}}))
+    if obsolete:
+        (source / "chat_template.jinja").write_text("old template")
+    export_checkpoint_streaming(source, part, PLANNED, grid=K2, device="cpu",
+                                copy_aux=False, scale_refit=0)
+    return source, part
+
+
+@pytest.fixture(scope="module")
+def publication_templates(tmp_path_factory):
+    """Each distinct real 32x32 export, encoded once for the module.
+
+    The first template is exported twice, at two paths, and must be the same
+    bytes: an export binds content, never its directory, so a copy of a
+    template is the export a test would have made itself."""
+    built = {}
+
+    def template(*key):
+        if key not in built:
+            with pytest.MonkeyPatch.context() as patch_ids:
+                _stamp_fixture_ids(patch_ids)
+                built[key] = _publish(tmp_path_factory.mktemp("publication"), *key)
+                if len(built) == 1:
+                    twin = _publish(tmp_path_factory.mktemp("parity"), *key)
+                    assert [_bytes_on_disk(p) for p in twin] == [_bytes_on_disk(p) for p in built[key]]
+        return built[key]
+
+    return template
+
+
+@pytest.fixture
+def tiny_publication_source(tmp_path, monkeypatch, publication_templates):
+    """Private, mutable copies of the module's real 32x32 encodes."""
+    _stamp_fixture_ids(monkeypatch)
+
     def make(label, value, theta, token, obsolete=False):
         source, part = tmp_path / f"source-{label}", tmp_path / f"part-{label}"
-        _write_source(source, {name: torch.full((32, 32), value, dtype=torch.bfloat16)
-                               for name in PLANNED})
-        (source / "config.json").write_text(json.dumps({"rope_theta": theta}))
-        (source / "tokenizer.json").write_text(json.dumps({"vocab": {token: 0}}))
-        if obsolete:
-            (source / "chat_template.jinja").write_text("old template")
-        export_checkpoint_streaming(source, part, PLANNED, grid=K2, device="cpu",
-                                    copy_aux=False, scale_refit=0)
+        for template, dest in zip(publication_templates(value, theta, token, obsolete),
+                                  (source, part)):
+            shutil.copytree(template, dest, symlinks=True)
         return source, part
 
     return make
