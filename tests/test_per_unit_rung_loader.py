@@ -82,7 +82,7 @@ def _encode_fp8(rows, cols, name, seed, q256, *, window_bits=14):
     w = torch.randn(rows, cols, generator=torch.Generator().manual_seed(seed)) * 0.02
     written, unit, forests = export.encode_linear_planes(
         w.contiguous(), grid=alphabet.E4M3_GRID, q256=q256, name=name,
-        window_bits=window_bits, verify=False)
+        window_bits=window_bits, verify=False, **({} if torch.cuda.is_available() else {"scale_refit": 0}))
     blob = fused.pack_fused([(name, rows, written.blob)])
     return blob, stock.materialize_stock(unit, forests, export.DEFAULT_CODE)
 
@@ -95,7 +95,7 @@ def _encode_bf16(rows, cols, name, seed, q256):
     w = torch.randn(rows, cols, generator=torch.Generator().manual_seed(seed)) * 0.02
     written, _unit, _forests = export.encode_linear_planes(
         w.contiguous(), grid=alphabet.BF16_GRID, q256=q256, name=name,
-        window_bits=8, verify=False)
+        window_bits=8, verify=False, **({} if torch.cuda.is_available() else {"scale_refit": 0}))
     blob = fused.pack_fused([(name, rows, written.blob)])
     return blob, read_unit_artifact(written.blob)
 

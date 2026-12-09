@@ -253,7 +253,8 @@ def test_refuse_different_padding(resident_config, paired_wire):
 
 
 @pytest.mark.parametrize(("options", "head_rows", "reason"), [
-    ((), 32, "lm_head.weight"), (("--shared-candidate-pricing",), 96, "--shared-candidate-pricing")
+    ((), 32, "lm_head.weight"), (("--shared-candidate-pricing",), 96, "--shared-candidate-pricing"),
+    (("--require-lane", "unused"), 96, "embedding_gather does not support --require-lane"),
 ])
 def test_export_refuses_incompatible_vocab(tmp_path, monkeypatch, options, head_rows, reason):
     with pytest.raises(SystemExit, match=reason):
@@ -633,3 +634,65 @@ def test_qwen4_embedding_gather_with_cached_units_and_partition(tmp_path, monkey
     embed_groups = [g for g in merged_qconfig["config_groups"].values() if QWEN4_TARGET in g["targets"]]
     assert len(embed_groups) == 1 and embed_groups[0]["scheme"]["structure"] == "embedding_gather"
     assert merged_manifest["totals"]["per_rank"]["ranks"] == base_manifest["totals"]["per_rank"]["ranks"]
+    # The merged checkpoint says what the whole cached export says.
+    whole_config = json.loads((cached_out / "config.json").read_text())
+    assert json.loads((merged / "config.json").read_text()) == whole_config
+    assert sorted(merged_qconfig["ignore"]) == sorted(whole_config["quantization_config"]["ignore"])
+    whole_manifest = json.loads((cached_out / "tessera_serving_manifest.json").read_text())
+    assert merged_manifest["modules"] == whole_manifest["modules"]
+
+    # 4. Each part, checked alone or in the merge, is priced from its wire, and only the part
+    # that wrote the embedding claims its bytes.
+    owner, other = (part0, part1) if QWEN4_TARGET in json.loads(
+        (part0 / "tessera_serving_manifest.json").read_text())["modules"] else (part1, part0)
+    index_of = {part0: (0, 2), part1: (1, 2)}
+
+    def forge(edits, match):
+        originals = {part: (part / "tessera_serving_manifest.json").read_text() for part in (owner, other)}
+        try:
+            for part, edit in edits.items():
+                document = json.loads(originals[part])
+                edit(document)
+                (part / "tessera_serving_manifest.json").write_text(json.dumps(document))
+            for part in edits:
+                with pytest.raises(ValueError, match=match):
+                    serving_parts.validate_serving_part(part, src, partition=index_of[part])
+            with pytest.raises(ValueError, match=match):
+                serving_parts.merge_serving_parts([part0, part1], tmp_path / "forged", src)
+            assert not (tmp_path / "forged").exists()
+        finally:
+            for part, text in originals.items():
+                (part / "tessera_serving_manifest.json").write_text(text)
+
+    def claims(document):
+        return document["totals"]["per_rank"]["ranks"][0]["items"]
+
+    def module(document):
+        return document["modules"][QWEN4_TARGET]
+
+    def overstate(document):  # module and claim agree with each other, not with the wire
+        module(document)["resident_bytes_by_rank"][0] += 1
+        claims(document)["embedding_gather_bytes"] += 1
+
+    def move_claim(delta):
+        return lambda document: claims(document).update(
+            embedding_gather_bytes=claims(document).get("embedding_gather_bytes", 0) + delta)
+
+    def field(name, value):
+        return lambda document: module(document).update({name: value(module(document).get(name))})
+
+    forge({owner: overstate}, "disagrees with the wire")
+    forge({owner: move_claim(-8), other: move_claim(8)}, "per_rank embedding_gather_bytes")
+    forge({other: lambda document: claims(document).update(tied_vocab_bytes=4)}, "per_rank tied_vocab_bytes")
+    forge({owner: field("resident_bytes_resident_mode", lambda v: v + 1)}, "resident_bytes_resident_mode")
+    forge({owner: field("container_bytes", lambda v: v + 1)}, "container_bytes")
+    forge({owner: lambda document: claims(document).update(
+        embedding_gather_bytes=float(claims(document)["embedding_gather_bytes"]))}, "per_rank embedding_gather_bytes")
+    forge({other: lambda document: claims(document).update(embedding_gather_bytes=False)},
+          "per_rank embedding_gather_bytes")
+    forge({owner: lambda document: document["totals"].pop("per_rank")}, "must carry totals.per_rank")
+    # The activation_contract check before the embedding proof already refuses this relabel.
+    forge({owner: field("structure", lambda v: "tied_vocab")},
+          "tied_vocab does not support --partition|activation_contract disagrees with manifest")
+    for relabel in (field("structure", lambda v: "dense"), lambda document: module(document).pop("structure")):
+        forge({owner: relabel}, "served only, and always, as structure embedding_gather")

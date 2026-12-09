@@ -227,7 +227,7 @@ def _cells(contract):
 def _with_evidence(contract, cell_id, evidence):
     doc = copy.deepcopy(contract)
     # These mutations exercise KL/smoke grammar; artifact scope has its own
-    # regression matrix in test_evidence_artifact.py.
+    # regression matrix in test_contract_platform_axis.py.
     _cells(doc)[cell_id]["evidence"] = {
         "artifact": _cells(doc)[cell_id]["evidence"]["artifact"], **evidence}
     return doc

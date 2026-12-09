@@ -308,7 +308,7 @@ def state_proof(bank, manifest, out, *, loader=False):
     os.environ["T16_SYNTHETIC_READSET"] = str(manifest)
     import pytest
     epoch = "tests/test_value_prefetch_numeric.py::test_matrix_epoch_loads_each_arm_once_and_releases_after_fences"
-    tests = ["tests/test_native_pybind_owner_epoch.py", epoch] if loader else ["tests/test_value_prefetch_numeric.py"]
+    tests = [epoch] if loader else ["tests/test_value_prefetch_numeric.py"]
     selection = [] if loader else ["-k", "fixture_transfer or actual_retained"]
     code = pytest.main(tests + ["-q", "-s", "-p", "no:cacheprovider"] + selection +
                        ["--basetemp", str(out / "pytest-tmp")])

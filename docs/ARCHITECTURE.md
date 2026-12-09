@@ -5,7 +5,7 @@
 An object plan entry for an untied `model.embed_tokens.weight` or nested `model.language_model.embed_tokens.weight` selects a vocabulary gather (`structure.EMBEDDING_WEIGHTS`).
 The exporter admits the target when either `runtime_contract.json`'s construction census records an offered `VocabParallelEmbedding` (Qwen3) or the architecture and owner pattern match `embedding_export.SELECTIVE_EMBEDDING_OWNERS` (currently `Qwen4MoeForConditionalGeneration` -> `language_model.model.embed_tokens`, backed by the committed construction measurement `docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json` rather than an `offered_non_linear` census row, and wired selectively via `serving.projection_routes._install_embedding` when the model constructor omits `quant_config`, claim-once for anonymous `prefix=""` and excluding `ParallelLMHead` and MTP draft construction). In both cases the exporter requires an explicitly untied head with the same vocabulary and hidden dimensions.
 It refuses duplicate embedding targets before it writes the checkpoint.
-`embedding_gather` runs in a single export pass alongside `--cached-units` and `--partition` / `merge_serving_parts`: partition 0 owns the non-body embedding tensor, encodes it fresh while adopting cached dense/routed units, and `merge_serving_parts` cross-checks and preserves per-rank `embedding_gather_bytes`.
+`embedding_gather` runs in a single export pass alongside `--cached-units` and `--partition` / `merge_serving_parts`: partition 0 owns the non-body embedding tensor, encodes it fresh while adopting cached dense/routed units, and every part proof (`validate_serving_part`, and `merge_serving_parts` for each part) holds the embedding to its written wire (#2766): an embedding weight is served only as `embedding_gather` (a part refuses `tied_vocab`), the module, scheme and role must match the parsed container, `resident_bytes_resident_mode` and `resident_bytes_by_rank` must equal the export's own `EmbeddingLayout` prices, and the part's `totals.per_rank` must claim exactly those `embedding_gather_bytes` on the part that wrote the module and 0 for every other embedding key. A part with the module must carry `totals.per_rank`.
 Without a quantized entry, the exporter copies the source embedding.
 The sidecar declares `embedding_gather` and one `embed_tokens` role in a standard fused container.
 
@@ -8682,7 +8682,12 @@ expert. The manifest prices the same tensors that the serving methods retain.
 Legacy FP8 computes its row scale over the K columns on each TP rank.
 Both T2 operators take a full logical K row and quantize its FP32 residual for term two.
 Each active row receives both terms. A K-sharded implementation needs the full-row peak
-for each term, including values on remote ranks. NVFP4 returns packed low-nibble-first
+for each term, including values on remote ranks. No such collective exists, so
+`scheme.require_full_activation_k` refuses a T2 operator on K-sharded input. A routed
+`down` is K-sharded at every TP above one. The export's `--fit-tp-size` asks the same
+rule of each routed stack in `check_native_class_geometry` and refuses with the loader's
+message, so no export prices a per-rank fit that the loader refuses (tessera#2406).
+NVFP4 returns packed low-nibble-first
 codes, linear group-16 UE4M3 scales and one FP32 quantization multiplier per term and row.
 FP8 returns E4M3FN codes and unfloored FP32 dequantization scales.
 `two_term_fp8.dequantize_e4m3_two_term` reconstructs the FP32 row for PACT's input error.
@@ -13212,11 +13217,15 @@ it meant, and nothing here is a second serving code path.
   AMD lane is Tessera-16 WnA16 only, and **the document is what says so**, not
   this module.
 
-On HIP torch writes the hipified `.hip` beside the `.cu` it was handed, inside
-the checkout. Both loaders pass `keep_intermediates=False` so torch removes it
-after the build, and `.gitignore` carries
-`src/tessera/serving/csrc/*.hip` for the build that died before the cleanup
-ran. It is a build intermediate and never a tree artifact.
+On HIP torch writes the hipified `.hip` beside the `.cu` it was handed. The
+window GEMV loader therefore hands it a byte copy of `window_gemv.cu` in the
+build directory, as the RDNA loaders do (§5.3.2), so a read-only checkout
+builds and a warm build keeps its intermediates
+([issue 2544](https://github.com/RobTand/tessera/issues/2544),
+[issue 2796](https://github.com/RobTand/tessera/issues/2796)). A CUDA build
+reads the checkout's file, because nothing is generated there. `.gitignore`
+carries `src/tessera/serving/csrc/*.hip` for any loader that builds in place.
+It is a build intermediate and never a tree artifact.
 
 The HIP window GEMV sizes both shared input buffers from the widest item
 in the prepared table (`x_tile_cols`). For a unit planned at `M >= 5` with a
@@ -13951,9 +13960,9 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
   - P1 serves the rest: the tiles (the last one possibly cut) are decoded into a device chunk, then a `matmul2d` runs.
   - `P1_M_MIN` is, per family, the least measured `M` from which P1 is no slower than P2 on the six units timed (512, 2048, 7168, 8192 and 128000 rows at `K = 2048`, and 2048 rows at `K = 7168`). Below it, P2 wins on some of them: by up to 1.6x on the 2048-row unit (E4M3, M = 8), by 7 % at `K = 7168` (BF16, M = 12), and by 3.6 % on the 512-row unit (E2M1, M = 24). The in-hold A/B is in `docs/measurements/2026-12-07-metal-m5pro-perf.md`.
 - Routed dispatch (`routed_plan`):
-  - The GEMV path serves the call while `M_e = ceil(T k / E) < 3` (and when `K % 32 != 0`, `mt` capped at `MT_MAX`). At `T == 1` it keeps router order.
-  - Grouped NAX serves `M_e >= 3`, after a one-threadgroup GPU route kernel puts the pairs into buckets by expert.
-  - All three families keep `ME_STAR = 3`: at `M_e = 2`, E4M3's `s 2, g 4` decode beats NAX at both band bottoms (6.9–17.7 %) while NAX wins the tops (12.2–15.2 %); E2M1 splits by model at `M_e = 2`; BF16 splits by calls per `mx.eval` at `M_e = 3`.
+  - The GEMV path serves the call while the expected pairs per expert `T k / E` do not pass the family's `NAX_ABOVE` (and when `K % 32 != 0`), with `M_e = ceil(T k / E)` pairs per work item and `mt` capped at `MT_MAX`. At `T == 1` it keeps router order.
+  - Grouped NAX serves the rest, after a one-threadgroup GPU route kernel puts the pairs into buckets by expert.
+  - `NAX_ABOVE` is 3/2 for E4M3 and 2 for BF16 and E2M1 (2 is the integer `M_e >= 3` of before). E4M3 NAX wins every measured cell from `T k / E = 7/4` (Qwen4 −13 to −21 %, LFM2.5 −5 to −16 %) and loses LFM2.5 at 3/2. E2M1 above 3/2 loses LFM2.5 at all calls per `mx.eval`, and BF16 splits by calls per `mx.eval` above 2. The in-hold A/B is in `docs/measurements/2026-12-09-metal-routed-crossover.md`.
   - The gate/up GEMV holds 32 (BF16) or 16 (E4M3, E2M1) weight rows per lane over two accumulator sets, at `s 2, g 4` for E4M3 and `s 4, g 2` otherwise. Down holds 32 at `s 1, g 4`.
   - `h` stays FP32 between gate/up and down.
 - No path reads device ids back to the host. A kernel reads each id at its own integer dtype and compares it as a 64-bit value. An id outside the range gives a NaN row and reads no plane. Out-of-range host ids passed to `gather_rows` are refused by name; routed indices must be an integer `mx.array`.

@@ -34,9 +34,9 @@ them degrade to BF16:
   whole weight".
 
   A world size is ATTESTED up to ``max_world_size`` and ATTEMPTED above it.
-  The packaged ``runtime_contract.json`` says ``max_world_size: 2`` for every
-  family since v29, each unit naming the world-size receipt that covers it
-  (two-rank serves, a route trace per rank, a single-rank KL, ``route_only``);
+  The packaged ``runtime_contract.json`` gives each family its own
+  ``max_world_size``, above 1 only where the unit names the world-size receipt
+  that covers it (two-rank serves, a route trace per rank, a single-rank KL);
   what it publishes beside that is ``loader_axes``, which is what the loader
   DOES.  Two different questions, two machine-readable fields, and a producer
   may gate on either.
@@ -408,8 +408,8 @@ class TesseraConfig(QuantizationConfig):
 
         WHAT IS NOT CLAIMED.  A world size above ``max_world_size`` is
         something this build ATTEMPTS, not something it has served:
-        ``runtime_contract.json`` says ``max_world_size: 2`` for every family
-        since v29, on the world-size receipt each unit names, and nothing wider.
+        ``runtime_contract.json`` gives each family a ``max_world_size``, above
+        1 only on the world-size receipt that unit names, and nothing wider.
         That is the same status a rung with no ``lane_eligibility`` cell has --
         unattested, which is honest, and not a refusal.  What the CONTRACT
         publishes about tensor parallelism is a different question: since the

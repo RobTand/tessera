@@ -29,6 +29,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from tessera.kernel_roster import WINDOW_GEMV_SOURCE  # noqa: E402
 from tessera.serving import backend as backend_module  # noqa: E402
 from tessera.serving import ext  # noqa: E402
 from tessera.serving.ext import GUARDED_BUILD_SUFFIX  # noqa: E402
@@ -342,16 +343,40 @@ def test_the_probed_device_gives_the_build_its_own_directory(monkeypatch, tmp_pa
     recorded = _drive_window_gemv_loader(monkeypatch, tmp_path,
                                          torch=_hip_torch("gfx1201:xnack-"))
     assert Path(recorded["build_directory"]).name == f"tessera_window_gemv_gfx1201_{ext.abi_tag()}_leased" + GUARDED_BUILD_SUFFIX
-    assert recorded["keep_intermediates"] is False, (
-        "a HIP build writes the hipified .hip beside the .cu; the loader must ask "
-        "torch not to keep it in the checkout")
+    source, = recorded["sources"]
+    assert Path(source).parent == Path(recorded["build_directory"]), (
+        "a HIP build writes the hipified .hip beside the .cu; the loader must build a private copy")
+    assert Path(source).read_bytes() == Path(WINDOW_GEMV_SOURCE).read_bytes()
 
 
 def test_a_cuda_build_directory_carries_its_token_too(monkeypatch, tmp_path):
     recorded = _drive_window_gemv_loader(monkeypatch, tmp_path, torch=_cuda_torch((12, 1)))
     assert Path(recorded["build_directory"]).name == f"tessera_window_gemv_sm_121_{ext.abi_tag()}_leased" + GUARDED_BUILD_SUFFIX
-    assert "keep_intermediates" not in recorded, (
-        "nothing is generated on the CUDA path; the flag would be a no-op there")
+    assert recorded["sources"] == [WINDOW_GEMV_SOURCE], (
+        "nothing is generated on the CUDA path, so it builds the checkout's file")
+
+
+def test_a_hip_build_writes_nothing_beside_a_read_only_source(monkeypatch, tmp_path):
+    """#2544: a read-only checkout (``/work:ro``) failed 122 kernel tests, because
+    hipify wrote ``window_gemv.hip`` beside the source it was handed."""
+    pytest.importorskip("torch")
+    import tessera.kernel_window_gemv as kg
+    from tessera.serving import ext as serving_ext
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    source = checkout / "window_gemv.cu"
+    source.write_bytes(Path(WINDOW_GEMV_SOURCE).read_bytes())
+    monkeypatch.setattr(kg, "WINDOW_GEMV_SOURCE", str(source))
+    monkeypatch.setattr(serving_ext, "native_source_path", lambda _: str(source))
+    checkout.chmod(0o555)
+    try:
+        recorded = _drive_window_gemv_loader(monkeypatch, tmp_path, torch=_hip_torch("gfx1201:xnack-"),
+                                             hipify=True)
+    finally:
+        checkout.chmod(0o755)
+    assert not source.with_suffix(".hip").exists()
+    assert Path(recorded["sources"][0]).with_suffix(".hip").is_file()
 
 
 def test_a_library_built_for_an_absent_device_is_refused_by_name(monkeypatch, tmp_path):
@@ -370,11 +395,12 @@ def test_a_library_built_for_an_absent_device_is_refused_by_name(monkeypatch, tm
 
 
 def _drive_window_gemv_loader(monkeypatch, tmp_path, *, torch, override=None,
-                              expect_refusal=False):
+                              expect_refusal=False, hipify=False):
     """Call ``kernel_window_gemv._ext`` with every outside edge stubbed.
 
     Only the flag/directory/refusal decisions are exercised: ``load`` records
-    its keyword arguments and returns a sentinel, so no compiler runs.
+    its keyword arguments and returns a sentinel, so no compiler runs.  With
+    ``hipify``, it writes each ``.hip`` beside its source, as torch does on HIP.
     """
     pytest.importorskip("torch")   # kernel_window_gemv imports it (tessera#309)
     import tessera.kernel_window_gemv as kg
@@ -384,6 +410,8 @@ def _drive_window_gemv_loader(monkeypatch, tmp_path, *, torch, override=None,
 
     def fake_load(**kwargs):
         recorded.update(kwargs)
+        for source in kwargs["sources"] if hipify else ():
+            Path(source).with_suffix(".hip").write_bytes(b"")
         (Path(kwargs["build_directory"]) / "tessera_window_gemv.so").write_bytes(b"")
         return "module"
 
@@ -659,8 +687,9 @@ def test_the_checkout_holds_no_hipified_source():
 def test_the_hipified_source_is_ignored_by_git():
     """Stated answer to #452's 'redirected or gitignored -- state which': BOTH.
 
-    The loaders pass ``keep_intermediates=False`` so torch removes the file
-    after a successful build, and this line catches the build that died first.
+    The HIP loaders hand torch a copy in the build directory (#2544), so the
+    hipified file lands there, and this line catches any loader that builds
+    in place.
     """
     ignored = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "src/tessera/serving/csrc/*.hip" in ignored

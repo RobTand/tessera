@@ -54,7 +54,7 @@ def test_actual_tcq_container_is_not_a_serving_compatibility_path():
         torch.linspace(-0.2, 0.2, 32 * 256).reshape(32, 256),
         grid=tuple_grid(E2M1_GRID, 2), q256=896,
         body=BodyKind.TCQ, span=2, scale_plane=ScalePlaneKind.LUT,
-        name="weight", verify=False)
+        name="weight", verify=False, scale_refit=0)
     blob = pack_fused([("weight", 32, exported.blob)])
     with pytest.raises(ValueError, match="wire is"):
         scheme.parse_compact_blob_for_scheme(blob, _dense(blob, 896), "old-tcq", device="cpu")

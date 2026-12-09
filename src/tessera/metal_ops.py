@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from fractions import Fraction
 
 import mlx.core as mx
 import numpy as np
@@ -39,11 +40,14 @@ FP16_MAX = float(np.finfo(np.float16).max)
 #: the one-eval-per-pass checks on the first four units and 2048 x 7168 E4M3; E2M1 at 24 lost 3.6 % on 512 x 2048
 LANE_ACC, MT_MAX, RB_MAX = 64, 4, 32
 GEMV_M_MAX, P1_M_MIN = MT_MAX, {mk.FAM_BF16: 24, mk.FAM_E4M3: 24, mk.FAM_E2M1: 32}
-#: routed crossover (same receipt, M_e 1..8 on Qwen4 and LFM2.5): the decode path serves M_e < ME_STAR, grouped
-#: NAX the rest (tm 16 up to M_e 16, tm 32 above).  All three families keep 3: at M_e = 2, E4M3's s 2, g 4 decode
-#: beats NAX at both band bottoms (6.9-17.7 %) while NAX wins the tops (12.2-15.2 %); E2M1 splits by model at
-#: M_e 2, and BF16 splits by calls per eval at M_e 3 (#2647 tracks a fractional T k / E crossover)
-ME_STAR, NAX_TM_SMALL_MAX = 3, 16
+#: routed crossover: grouped NAX serves a call whose expected pairs per expert ``T k / E`` pass the family's value,
+#: the decode path the rest (NAX tm 16 up to M_e = ceil(T k / E) = 16, tm 32 above).  In-hold A/B on Qwen4 and
+#: LFM2.5, both arm orders, 4 and all calls per eval (docs/measurements/2026-12-09-metal-routed-crossover.md): E4M3
+#: NAX wins every cell from T k / E = 7/4 (Qwen4 -13 to -21 %, LFM2.5 -5 to -16 %) and loses LFM2.5 at 3/2 (+0 to
+#: +8 %).  E2M1 above 3/2 wins Qwen4 but loses LFM2.5 at all calls per eval (+3 to +10 %), and BF16 splits by calls
+#: per eval above 2 (2026-12-07 receipt), so both keep 2, which is the integer M_e >= 3 of before
+NAX_ABOVE = {mk.FAM_BF16: Fraction(2), mk.FAM_E4M3: Fraction(3, 2), mk.FAM_E2M1: Fraction(2)}
+NAX_TM_SMALL_MAX = 16
 #: the routed gate/up GEMV: (weight rows a lane holds over two accumulator sets, s, g).  Same receipt, T = 1 and
 #: M_e = 2 on Qwen4 and LFM2.5: E4M3 s 2, g 4 cuts LFM2.5 T = 1 by 13.7 % (sweep -12.7 %), T = 8 by 6.5 %, Qwen4
 #: T = 32 by 6.1 % (T = 1 -0.6 %, sweep +0.5 %), and M_e = 2 by 10.4-15.0 %; E2M1's gains 8.7 % on LFM2.5 T = 1
@@ -482,12 +486,13 @@ class RoutedPlan:
 
 
 def routed_plan(ra: MetalRoutedArrays, t: int, k: int) -> RoutedPlan:
-    """Decode while the expected pairs per expert ``M_e = ceil(T k / E)`` stay below ``ME_STAR``, else NAX.
+    """NAX once the expected pairs per expert ``T k / E`` pass ``NAX_ABOVE`` for the family, else decode.
 
-    Decode: gate/up by ``GATE_UP`` (weight rows per lane, s, g), down ``s 1, g 4`` holding 32.
+    Decode: ``M_e = ceil(T k / E)`` pairs per work item, gate/up by ``GATE_UP`` (weight rows per lane, s, g), down
+    ``s 1, g 4`` holding 32.
     """
     m_e = 1 if t == 1 else -(-t * k // ra.n_experts)
-    if m_e >= ME_STAR and not (ra.gate.cols % mk.KT or ra.down.cols % mk.KT):
+    if t * k > NAX_ABOVE[ra.gate.fam] * ra.n_experts and not (ra.gate.cols % mk.KT or ra.down.cols % mk.KT):
         return RoutedPlan("nax", tm=16 if m_e <= NAX_TM_SMALL_MAX else 32)
     mt, ar = min(_pow2(m_e), MT_MAX), ra.gate.arity
     rows, s, g = GATE_UP[ra.gate.fam]
