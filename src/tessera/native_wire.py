@@ -125,12 +125,15 @@ _F_ADD_SEALS = 1033
 _SEALS = 0x1 | 0x2 | 0x4 | 0x8  # F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE
 
 #: ``memfd_create(name: bytes, flags) -> fd``, called with no Python frame between the
-#: syscall and its owner: ``os``'s when it has one, else libc's (-1 and errno on failure).
+#: syscall and its owner: ``os``'s when it has one, else libc's (-1 and errno on failure),
+#: else ``None`` (macOS), where :func:`load` refuses by name and the import still works.
 if hasattr(os, "memfd_create"):
     _memfd_create = os.memfd_create
-else:
-    _memfd_create = ctypes.CDLL(None, use_errno=True).memfd_create
+elif hasattr(_libc := ctypes.CDLL(None, use_errno=True), "memfd_create"):
+    _memfd_create = _libc.memfd_create
     _memfd_create.argtypes, _memfd_create.restype = (ctypes.c_char_p, ctypes.c_uint), ctypes.c_int
+else:
+    _memfd_create = None
 
 
 class WireEngineError(RuntimeError):
@@ -200,6 +203,8 @@ def load(path: str, pin: str) -> ctypes.CDLL:
     leaves nothing open and nothing closed twice.  The memfd is kept
     (``_sealed_fds``) whenever a library may be mapped from it, and closed otherwise.
     """
+    if _memfd_create is None:
+        raise WireEngineError(f"tessera-wire-rs library {path}: this platform has no memfd_create to map it from")
     parts = _normalized_parts(path)
     # No try is nested inside an owning block: CPython 3.12 places the NOP of a nested
     # "try:" line outside the enclosing block's exception table, so an exception raised
