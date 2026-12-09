@@ -4331,6 +4331,10 @@ A packed or 2D expert tensor is selected by its stack key `<moe>.experts`, as th
 The draft is outside `BODY_LAYER`, so a `--layers` smoke bound always stops before it, and a plan that gives it a rung under such a bound is refused.
 The construction gate judges an `mtp.*` module by the construction entry of the draft architecture (`Qwen4ExpMTP`), never by the body's entry.
 Without that entry the module is `uncensused`.
+A draft layer at or past the configured depth (`mtp_num_hidden_layers`) is `absent`, because the receipt normalises the index but the runtime builds only layers below the depth.
+The geometry gate reads a draft module's output partitions from the same draft entry (`attested_partitions`).
+That receipt is the stock view, where QSA fuses the indexer's `index_qk_proj` into `qkv_proj` as its last partition. vLLM fuses only when both get one quant method (`qsa.py` `fuse_indexer_projection`).
+So a Tessera draft `qkv_proj` of q/k/v beside a source-precision indexer takes the stock partitions without that last one. A selected draft indexer has no module in the fused build and is refused as `absent`.
 `tools/tessera_construction_census.py --draft-mtp` records that entry.
 It builds the draft as stock `load_eagle_model` does, under `{"method": "mtp", "num_speculative_tokens": 1}`.
 The draft module's own `get_draft_quant_config` reads the checkpoint, not the installed quant config, so the census gives the probe to that binding.

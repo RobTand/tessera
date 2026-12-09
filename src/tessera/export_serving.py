@@ -291,6 +291,7 @@ PACKED_EXPERT_ND = re.compile(
 #: draft sits after every decoder layer, so a ``--layers`` smoke bound stops
 #: before it.
 MTP_TENSOR = re.compile(r"^mtp\.")
+MTP_LAYER = re.compile(r"^mtp\.layers\.(\d+)\.")
 #: The draft architecture vLLM builds for a checkpoint's one-step MTP
 #: (``speculative.py`` at vLLM ``dae9b505a``); its construction receipt, not the
 #: body's, says which draft Linears a quant config is asked about.
@@ -1001,6 +1002,19 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
     return recipe
 
 
+def construction_owner(src_config):
+    """``owner(module)``: the construction entry that judges a checkpoint module, or None.
+
+    A Qwen4 MTP draft module is built by the DRAFT class, so the draft's own
+    receipt decides it (tessera#2747); none means uncensused, never the body's.
+    """
+    architectures = list(src_config.get("architectures") or ())
+    body = construction_entry(architectures)
+    draft = construction_entry([MTP_DRAFT_ARCHITECTURES[a] for a in architectures
+                                if a in MTP_DRAFT_ARCHITECTURES])
+    return lambda module: draft if MTP_TENSOR.match(module) else body
+
+
 def unrouted_modules(src_config, modules):
     """Return refused checkpoint modules and the active construction entry.
 
@@ -1008,27 +1022,27 @@ def unrouted_modules(src_config, modules):
 
     * ``unselected``: The runtime offered this module, but the selected targets omit it.
     * ``never_offered``: The runtime built this module without a quant config call.
-    * ``absent``: The census has no matching module.
+    * ``absent``: The census has no matching module, or the module is an MTP
+      draft layer at or past the configured draft depth.
     * ``disagreement``: Members of the runtime pattern gave different answers.
     * ``uncensused``: No construction receipt covers this architecture (for a
       Qwen4 MTP draft module, the draft architecture).
     """
-    architectures = list(src_config.get("architectures") or ())
-    entry = construction_entry(architectures)
-    # A Qwen4 MTP draft module is built by the DRAFT class, so the draft's own receipt
-    # decides it (tessera#2747); none means uncensused, never the body's answer.
-    draft = construction_entry([MTP_DRAFT_ARCHITECTURES[a] for a in architectures
-                                if a in MTP_DRAFT_ARCHITECTURES])
+    owner_of, depth = construction_owner(src_config), mtp_draft_layers(src_config)
     verdicts = {}
     for module in modules:
-        owner = draft if MTP_TENSOR.match(module) else entry
+        owner, layer = owner_of(module), MTP_LAYER.match(module)
+        if layer is not None and int(layer.group(1)) >= depth:
+            # The census normalises the index; the runtime builds only layers 0..depth-1.
+            verdicts[module] = ("absent", module)
+            continue
         if owner is None:
             verdicts[module] = ("uncensused", "-")
             continue
         verdict, pattern = classify_construction(owner, module)
         if verdict != "offered":
             verdicts[module] = (verdict, pattern)
-    return verdicts, entry
+    return verdicts, owner_of("")
 
 
 def _unrouted_refusal(verdicts, architectures) -> str:
@@ -1349,6 +1363,24 @@ def passthrough_layers(names) -> list:
     """The body layers these tensors sit in, in order, then ``"mtp"`` for the MTP draft."""
     layers = {body_layer(name) for name in names}
     return sorted(layers - {None}) + (["mtp"] if None in layers else [])
+
+
+def attested_partitions(entry, module: str, members) -> "list[int] | None":
+    """The runtime's output partitions for ``module`` from the entry that judges it.
+
+    The Qwen4 draft's receipt is the stock view, in which QSA fuses the indexer's
+    ``index_qk_proj`` into ``qkv_proj`` as its LAST partition; vLLM fuses only when
+    both get one quant method (``qsa.py`` ``fuse_indexer_projection`` at
+    ``dae9b505a``). A Tessera draft ``qkv_proj`` of q/k/v beside a source-precision
+    indexer is built unfused, so its partitions are the stock list without that
+    tail. A selected draft indexer has no module in the fused build and is refused
+    as ``absent`` by the construction gate.
+    """
+    sizes = None if entry is None else output_partitions(entry, module)
+    if (sizes is not None and MTP_TENSOR.match(module) and module.endswith(".self_attn.qkv_proj")
+            and len(sizes) == len(members) + 1):
+        return sizes[:-1]
+    return sizes
 
 
 def _beyond_layers(name: str, layer: int | None, layers: int) -> bool:
@@ -3620,8 +3652,9 @@ def _main(resources):
     direct_consumer_costs = {}
     geometry_unattested: list[str] = []
     geometry_passthrough: list[str] = []
+    owner_of = construction_owner(src_config)
     for module, members in list(modules.items()):
-        sizes = None if census is None else output_partitions(census, module)
+        sizes = attested_partitions(owner_of(module), module, members)
         if sizes is None:
             geometry_unattested.append(module)
         try:

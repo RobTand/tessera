@@ -953,12 +953,13 @@ def test_mtp_modules_are_judged_by_the_draft_construction_receipt(monkeypatch):
                         lambda archs: next((entries[a] for a in archs if a in entries), None))
     modules = ["model.language_model.layers.0.self_attn.o_proj", "mtp.layers.0.self_attn.qkv_proj",
                "mtp.layers.0.mlp.experts", "mtp.layers.0.self_attn.o_proj"]
-    verdicts, entry = export.unrouted_modules({"architectures": [QWEN4]}, modules)
+    config = {"architectures": [QWEN4], "text_config": {"mtp_num_hidden_layers": 1}}
+    verdicts, entry = export.unrouted_modules(config, modules)
     assert entry is body
     assert verdicts == {"mtp.layers.0.self_attn.o_proj":
                         ("never_offered", "mtp.layers.*.self_attn.o_proj")}
     del entries["Qwen4ExpMTP"]
-    verdicts, _ = export.unrouted_modules({"architectures": [QWEN4]}, modules)
+    verdicts, _ = export.unrouted_modules(config, modules)
     assert verdicts == {module: ("uncensused", "-") for module in modules[1:]}
 
 
@@ -990,3 +991,28 @@ def test_a_passthrough_draft_stack_is_listed_after_the_body_layers():
              "mtp.layers.0.mlp.experts.0.down_proj.weight",
              "model.language_model.layers.1.mlp.experts.0.down_proj.weight"]
     assert export.passthrough_layers(names) == [1, 3, "mtp"]
+
+
+def test_a_draft_layer_past_the_configured_depth_is_absent():
+    """Astra R1 P1-4 on #2770: the receipt normalises mtp.layers.1 to *, but a depth-1 draft
+    builds only layer 0, so a wire for layer 1 would be dead weight."""
+    _tensors, config = _qwen4_mtp_checkpoint()
+    verdicts, _ = export.unrouted_modules(config, ["mtp.layers.0.self_attn.qkv_proj",
+                                                   "mtp.layers.1.self_attn.qkv_proj"])
+    assert verdicts == {"mtp.layers.1.self_attn.qkv_proj": ("absent", "mtp.layers.1.self_attn.qkv_proj")}
+
+
+def test_draft_geometry_is_read_from_the_draft_receipt_without_the_fused_indexer():
+    """Astra R1 P1-5 on #2770: the body receipt has no draft pattern, so draft geometry went
+    unchecked. The draft's stock qkv_proj carries the fused indexer as its last partition;
+    a q/k/v Tessera module beside a source-precision indexer is built without it."""
+    _tensors, config = _qwen4_mtp_checkpoint()
+    owner_of = export.construction_owner(config)
+    qkv = "mtp.layers.0.self_attn.qkv_proj"
+    assert export.output_partitions(owner_of("model.language_model.layers.0.x"), qkv) is None
+    members = tuple(f"mtp.layers.0.self_attn.{p}.weight" for p in ("q_proj", "k_proj", "v_proj"))
+    stock = export.output_partitions(owner_of(qkv), qkv)
+    assert export.attested_partitions(owner_of(qkv), qkv, members) == stock[:-1] == [8192, 512, 512]
+    assert export.attested_partitions(owner_of(qkv), qkv, members + ("indexer",)) == stock
+    gate_up = "mtp.layers.0.mlp.shared_expert.gate_up_proj"
+    assert export.attested_partitions(owner_of(gate_up), gate_up, ("g", "u")) == [512, 512]
