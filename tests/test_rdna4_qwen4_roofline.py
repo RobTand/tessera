@@ -92,15 +92,14 @@ def test_dense_plan_is_canonical(host, m):
 
 
 def test_topk_route_wave_plan(host):
-    """Decode takes one wave per token in the fused kernel. Prefill takes the most waves that fit
-    the 64 KiB LDS, or the split path when one wave does not fit."""
+    """At E=256 the fused kernel routes up to 8 tokens, one per wave; from 16 tokens the split path
+    is faster on gfx1201 and gfx1151 (#2588: 14.3 against 16.6 us at 8 tokens, 62 against 18 us at 16
+    on gfx1201)."""
     for tokens in DECODE + PREFILL:
         waves = host.qwen4_topk_waves(tokens, EXPERTS, TOP_K)
-        assert waves >= 0, tokens
         print(f"topk E={EXPERTS} top_k={TOP_K} tokens={tokens} waves={waves} "
               f"tokens_per_wave={-(-tokens // waves) if waves else 'split'}")
-        if tokens in DECODE:
-            assert waves == tokens
+        assert waves == (tokens if tokens <= 8 else 0), tokens
 
 
 def _device_arch():

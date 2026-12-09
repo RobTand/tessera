@@ -133,13 +133,7 @@ extern "C" int qwen4_dense_checks(int rows, int groups, int m, long long* stats,
     return report.failures;
 }
 
-// The fused top-k route kernel takes the most waves (one per token, up to 32) whose LDS fits 64 KiB,
-// and 0 sends the call to the split path. Returns the wave count, or -1 if a rule fails.
+// The fused top-k route kernel takes one wave per token, and 0 sends the call to the split path (#2588).
 extern "C" int qwen4_topk_waves(long long tokens, int experts, int top_k) {
-    const int64_t routes = tokens * top_k;
-    const int bins = experts + 1, waves = rt::topk_route_waves(tokens, routes, bins);
-    const int most = tokens < rt::route_max_waves ? int(tokens) : rt::route_max_waves;
-    auto fits = [&](int w) { return rt::topk_route_lds_bytes(w, routes, bins) <= rt::route_lds_bytes; };
-    if (waves == 0) return fits(1) ? -1 : 0;
-    return fits(waves) && waves <= most && (waves == most || !fits(waves + 1)) ? waves : -1;
+    return rt::topk_route_waves(tokens, tokens * top_k, experts + 1);
 }

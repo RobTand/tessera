@@ -507,15 +507,21 @@ TESSERA_RDNA_HD constexpr int64_t topk_route_lds_bytes(int waves, int64_t routes
     return 4 * int64_t(waves) * bins + ((6 * routes + 3) & ~int64_t(3));
 }
 
-// Phase 1 picks experts one token per wave, so the fused kernel takes the most waves that fit the
-// workgroup LDS, at most one per token. 0 when one wave does not fit: route the split path.
+// Phase 2 of the fused kernel runs in wave 0 alone: it scans every wave's cursor row in W * ceil(bins / 32)
+// serial steps. Forced timings on gfx1201 and gfx1151 at E=128 and E=256 (#2588) find fused faster at
+// 80 steps or fewer and the split path faster from 144, so fused runs only where it was measured to win.
+constexpr int64_t topk_fused_scan_steps = 80;
+
+// The fused kernel takes one wave per token, or 0 to route the split path. Phase 1 picks a wave's
+// tokens one after another, and one more pick (about 5 us at E=256 top_k=8 on gfx1201 and gfx1151)
+// costs more than the split path's extra launch and global round trip (2 to 4 us), so two
+// tokens per wave already lose. The wave-0 scan then bounds how many waves fused may take.
 TESSERA_RDNA_HD constexpr int topk_route_waves(int64_t tokens, int64_t routes, int bins) {
     if (bins < 2 || bins > route_lds_words || tokens < 0 || routes < 0) return 0;
-    const int64_t room = route_lds_bytes - topk_route_lds_bytes(0, routes, bins);
-    int64_t waves = room < 0 ? 0 : room / (4 * int64_t(bins));
-    if (waves > route_max_waves) waves = route_max_waves;
-    if (waves > tokens) waves = tokens > 1 ? tokens : 1;
-    return int(waves);
+    const int64_t waves = tokens > 1 ? tokens : 1;
+    const bool fits = waves <= route_max_waves && waves * ((bins + 31) / 32) <= topk_fused_scan_steps &&
+                      topk_route_lds_bytes(int(waves), routes, bins) <= route_lds_bytes;
+    return fits ? int(waves) : 0;
 }
 
 TESSERA_RDNA_HD constexpr unsigned route_superblocks(unsigned count, int row) {
@@ -970,7 +976,7 @@ __global__ __launch_bounds__(launch_threads) void topk_select_kernel(TopkRoute r
     }
 }
 
-// One launch when the route table fits the workgroup LDS (topk_route_waves > 0).
+// One launch when topk_route_waves gives each token its own wave (topk_route_waves > 0).
 inline hipError_t topk_route_pack_fused(TopkRoute r, RoutePack p, hipStream_t stream) {
     const int waves = topk_route_waves(r.tokens, p.routes, p.bins);
     if (!waves) return hipErrorInvalidValue;
@@ -1064,7 +1070,7 @@ inline RouteTables route_pack_tensors(const at::Tensor& ids, const at::Tensor& w
 }
 
 // The route_pack tables of the top_k experts of each token of router_logits [tokens, experts]:
-// one launch when they fit the workgroup LDS, else topk_select_kernel and route_pack.
+// one launch when topk_route_waves gives each token a wave, else topk_select_kernel and route_pack.
 inline RouteTables topk_route_pack_tensors(const at::Tensor& logits, int64_t top_k, int64_t score,
                                            bool renormalize, double scale, const std::optional<at::Tensor>& bias,
                                            const std::optional<at::Tensor>& inverse) {
