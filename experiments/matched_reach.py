@@ -114,7 +114,9 @@ def matched_ratio(grid, window_bits: int, target_reach: float, *,
         return realised_reach(grid, window_bits, sigma, seed=seed, half=half)
 
     first = _first_ratio_at_least(reach, window_bits, target, lo, hi, ge)
-    past = _first_ratio_at_least(reach, window_bits, target, lo, hi, gt)
+    # No ratio reaches past the grid's peak: its interval runs to ``hi``.
+    past = (hi if target == encode._grid_peak(grid)
+            else _first_ratio_at_least(reach, window_bits, target, lo, hi, gt))
     ratio = 0.5 * (first + past)
     got = realised_reach(grid, window_bits, ratio * base_sigma, seed=seed, half=half)
     if got != target:
