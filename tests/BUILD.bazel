@@ -330,6 +330,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "cpu_trellis_memo",
+    srcs = [
+        "cpu_trellis_memo.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:encode",
+        "//src/tessera:export",
+    ],
+)
+
+ts_py_library(
     name = "csrc/check_rdna_regdirect",
     srcs = [
         "csrc/check_rdna_regdirect.py",
@@ -516,9 +528,8 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
-        "//src/tessera:encode",
-        "//src/tessera:export",
         "//src/tessera:export_serving",
+        ":cpu_trellis_memo",
         ":export_serving_support",
     ],
 )
@@ -3009,6 +3020,7 @@ ts_py_library(
         "cached_producer_support.py",
         "child_env.py",
         "conftest.py",
+        "cpu_trellis_memo.py",
         "declared_inputs_support.py",
         "dense_fused_window_support.py",
         "endpoint_observer_support.py",
@@ -7163,6 +7175,7 @@ ts_py_library(
         "//src/tessera:serving/projection_routes",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/sharding",
+        ":cpu_trellis_memo",
     ],
 )
 
@@ -7267,6 +7280,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving_parts",
+        ":cpu_trellis_memo",
     ],
 )
 
@@ -11192,6 +11206,7 @@ ts_py_library(
         "box_artifacts.py",
         "cached_producer_support.py",
         "conftest.py",
+        "cpu_trellis_memo.py",
         "declared_inputs_support.py",
         "dense_fused_window_support.py",
         "endpoint_observer_support.py",
@@ -16680,6 +16695,7 @@ ts_py_library(
         "//src/tessera:stock",
         "//src/tessera:unit_artifact",
         "//src/tessera:window_gemm_grouped",
+        ":cpu_trellis_memo",
         ":window_gemm_grouped_support",
     ],
 )
