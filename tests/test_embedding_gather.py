@@ -253,7 +253,8 @@ def test_refuse_different_padding(resident_config, paired_wire):
 
 
 @pytest.mark.parametrize(("options", "head_rows", "reason"), [
-    ((), 32, "lm_head.weight"), (("--shared-candidate-pricing",), 96, "--shared-candidate-pricing")
+    ((), 32, "lm_head.weight"), (("--shared-candidate-pricing",), 96, "--shared-candidate-pricing"),
+    (("--require-lane", "unused"), 96, "embedding_gather does not support --require-lane"),
 ])
 def test_export_refuses_incompatible_vocab(tmp_path, monkeypatch, options, head_rows, reason):
     with pytest.raises(SystemExit, match=reason):
