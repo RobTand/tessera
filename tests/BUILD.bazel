@@ -5833,7 +5833,6 @@ ts_py_library(
     deps = [
         ":box_artifacts",
         ":conftest",
-        ":test_alphabet_lib",
     ],
 )
 

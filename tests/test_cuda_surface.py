@@ -60,11 +60,13 @@ def _run(args, **env_extra):
     )
 
 
-# A file that collects with nothing but the standard library, so the refusal
-# below is provable in the torch-free `pure` CI job too.  Named as a property
-# ("collects without torch"), not as a roster entry: if it ever grows a torch
-# import the assertion that it collected at all will say so.
-STDLIB_ONLY_TEST = "tests/test_alphabet.py"
+def _stdlib_only(tmp_path):
+    """Four tests that import nothing, so the refusals below are provable in
+    the torch-free `pure` CI job too, and each of two load workers gets work."""
+
+    path = tmp_path / "test_stdlib_only.py"
+    path.write_text("".join(f"def test_{n}():\n    pass\n" for n in range(4)))
+    return [str(path), "-p", "conftest"]
 
 SYNTHETIC = '''
 import pytest
@@ -261,7 +263,7 @@ def test_worker_shares_are_published_before_workerfinished(tmp_path):
     ],
     ids=["flag", "env"],
 )
-def test_strict_cuda_refuses_an_interpreter_with_no_device(flag, env):
+def test_strict_cuda_refuses_an_interpreter_with_no_device(tmp_path, flag, env):
     """The exact misreading in #112: hide the device, read "passed", believe it.
 
     Both spellings must refuse.  The environment variable is not a convenience:
@@ -269,7 +271,7 @@ def test_strict_cuda_refuses_an_interpreter_with_no_device(flag, env):
     environment variable is what such a wrapper can set without rewriting argv.
     """
 
-    result = _run([STDLIB_ONLY_TEST, "-q", *flag],
+    result = _run([*_stdlib_only(tmp_path), "-q", *flag],
                   CUDA_VISIBLE_DEVICES="", **env)
     output = result.stdout + result.stderr
     assert result.returncode != 0, (
@@ -369,7 +371,7 @@ def test_a_device_visible_run_says_so_and_runs_the_gated_test(tmp_path):
     assert _skipped_in_tail(result.stdout) == 0, out
 
 
-def test_an_unrecognised_spelling_of_the_switch_is_refused_by_name():
+def test_an_unrecognised_spelling_of_the_switch_is_refused_by_name(tmp_path):
     """A gate that guesses arms or disarms itself by accident (tessera#152).
 
     Before this, ``_strict_cuda`` treated only ``("", "0", "false")`` as off,
@@ -382,12 +384,13 @@ def test_an_unrecognised_spelling_of_the_switch_is_refused_by_name():
     it means off, and it armed the gate.
     """
 
-    off = _run([STDLIB_ONLY_TEST, "-q"], CUDA_VISIBLE_DEVICES="",
+    probe = _stdlib_only(tmp_path)
+    off = _run([*probe, "-q"], CUDA_VISIBLE_DEVICES="",
                TESSERA_STRICT_CUDA="False")
     assert off.returncode == 0, off.stdout + off.stderr
     assert " passed" in off.stdout, off.stdout
 
-    bad = _run([STDLIB_ONLY_TEST, "-q"], CUDA_VISIBLE_DEVICES="",
+    bad = _run([*probe, "-q"], CUDA_VISIBLE_DEVICES="",
                TESSERA_STRICT_CUDA="perhaps")
     out = bad.stdout + bad.stderr
     assert bad.returncode != 0, out
@@ -529,7 +532,8 @@ def test_both_mechanisms_survive_a_parallel_run(tmp_path):
 
     pytest.importorskip("xdist", reason="parallel run needs pytest-xdist")
 
-    refused = _run([STDLIB_ONLY_TEST, "-q", "-n", "2", "--dist", "loadfile",
+    probe = _stdlib_only(tmp_path)
+    refused = _run([*probe, "-q", "-n", "2", "--dist", "loadfile",
                     "--strict-cuda"], CUDA_VISIBLE_DEVICES="")
     out = refused.stdout + refused.stderr
     assert refused.returncode != 0, out
@@ -539,7 +543,7 @@ def test_both_mechanisms_survive_a_parallel_run(tmp_path):
     assert " passed" not in refused.stdout, out
 
     surface = tmp_path / "surface.json"
-    ran = _run([STDLIB_ONLY_TEST, "-q", "-n", "2", "--dist", "loadfile",
+    ran = _run([*probe, "-q", "-n", "2", "--dist", "loadfile",
                 "--surface-json", str(surface)], CUDA_VISIBLE_DEVICES="")
     assert ran.returncode == 0, ran.stdout + ran.stderr
 
@@ -593,7 +597,7 @@ def test_a_parallel_run_writes_one_population_and_named_worker_shares(tmp_path):
     pytest.importorskip("xdist", reason="parallel run needs pytest-xdist")
 
     surface = tmp_path / "surface.x86.json"
-    ran = _run([STDLIB_ONLY_TEST, "-q", "-n", "2", "--dist", "load",
+    ran = _run([*_stdlib_only(tmp_path), "-q", "-n", "2", "--dist", "load",
                 "--surface-json", str(surface)], CUDA_VISIBLE_DEVICES="")
     out = ran.stdout + ran.stderr
     assert ran.returncode == 0, out
@@ -875,7 +879,7 @@ def test_a_child_run_is_not_the_worker_that_launched_it(tmp_path):
     import json
 
     surface = tmp_path / "surface.json"
-    ran = _run([STDLIB_ONLY_TEST, "-q", "--surface-json", str(surface)],
+    ran = _run([*_stdlib_only(tmp_path), "-q", "--surface-json", str(surface)],
                CUDA_VISIBLE_DEVICES="", PYTEST_XDIST_WORKER="gw1")
     assert ran.returncode == 0, ran.stdout + ran.stderr
     assert surface.exists(), sorted(p.name for p in tmp_path.iterdir())
