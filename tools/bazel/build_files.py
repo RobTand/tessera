@@ -31,7 +31,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from evidence import (CONTRACT, HANDWRITTEN, PACKAGES, ROOT, Evidence, alias_index, callee,  # noqa: E402
+from evidence import (CONTRACT, HANDWRITTEN, PACKAGES, ROOT, Evidence, callee,  # noqa: E402
                       import_names, is_module, is_test, is_test_side, package_of, repository_files)
 from graph import CONFTEST, Graph, strongly_connected  # noqa: E402
 import graph_rs  # noqa: E402
@@ -232,12 +232,20 @@ def bytes_uncollectable(root, files):
     passes to a module-level importorskip, a package that only the torch lane
     installs: in the file itself, or through module-level imports in every
     repository module a name can resolve to and in that module's package
-    __init__ files. An import under if, try, with or def proves nothing, and
-    neither does a name that resolves nowhere, so such a file keeps its target.
+    __init__ files. A name resolves only through the roots on every test's
+    sys.path (the repository, src/ and tests/), never through a directory one
+    test adds, and a top-level name of the standard library or of a bytes-lane
+    package resolves to nothing. An import under if, try, with or def proves
+    nothing, and neither does a name that resolves nowhere, so such a file
+    keeps its target.
     """
-    packages = lane_packages(root)
-    torch_only = {name.lower().replace('-', '_') for name in set(packages['torch']) - set(packages['bytes'])}
-    aliases = alias_index([path for path in files if is_module(path)])
+    lanes = {lane: {name.lower().replace('-', '_') for name in names} for lane, names in lane_packages(root).items()}
+    torch_only, installed = lanes['torch'] - lanes['bytes'], set(sys.stdlib_module_names) | lanes['bytes']
+    aliases = defaultdict(set)
+    for path in filter(is_module, files):
+        parts = path.removesuffix('.py').removesuffix('/__init__').split('/')
+        for name in {'.'.join(parts), *(['.'.join(parts[1:])] if parts[0] in ('src', 'tests') else [])} - {''}:
+            aliases[name].add(path)
     file_set, found = set(files), {}
 
     def needs(path):
@@ -254,8 +262,8 @@ def bytes_uncollectable(root, files):
                 for name in sorted(import_names(node, path)):
                     if name.split('.', 1)[0] in torch_only:
                         return f'imports {name}'
-                    targets = aliases.get(name, set()) - {path}
-                    if targets and all(needs(target) for target in targets):
+                    targets = set() if name.split('.', 1)[0] in installed else aliases.get(name, set()) - {path}
+                    if targets and all(needs(target) for target in sorted(targets)):
                         return f'imports {name}, which {needs(min(targets))}'
             elif isinstance(node, (ast.Expr, ast.Assign)) and isinstance(node.value, ast.Call) \
                     and callee(node.value) == 'importorskip':

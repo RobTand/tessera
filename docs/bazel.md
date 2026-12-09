@@ -4,7 +4,7 @@ Bazel runs the merge gate's test population on BuildBuddy, one target per test f
 
 - `//tests:test_x` runs `tests/test_x.py` with the CPU torch wheel, like the hosted gate's torch lane.
 - `//tests:test_x.bytes` runs it with no torch, like the no-torch lane. A file that needs a package the lane lacks isn't collected, which is what `tests/conftest.py` decides on the hosted gate too.
-  When the file's module-level code always needs a package only the torch lane installs (an unconditional import or `importorskip`, in the file or in every repository module it imports that way), the target is `manual` and tagged `bytes-uncollectable`, so the gate starts no sandbox for it. `tools/bazel/build_files.py` derives that list (`bytes_uncollectable`) into the generated `tools/bazel/bytes_lane.bzl`, and `--check` refuses a stale list (#2806).
+  When the file's module-level code always needs a package only the torch lane installs (an unconditional import or `importorskip`, in the file or in every repository module it imports that way; a name resolves only from the repository root, `src/` and `tests/`, and never when it names a standard-library or bytes-lane package), the target is `manual` and tagged `bytes-uncollectable`, so the gate starts no sandbox for it. `tools/bazel/build_files.py` derives that list (`bytes_uncollectable`) into the generated `tools/bazel/bytes_lane.bzl`, and `--check` refuses a stale list (#2806).
 
 The hosted gate's own files stay the sources of truth:
 

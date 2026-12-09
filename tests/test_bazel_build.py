@@ -233,7 +233,6 @@ def test_place_preserves_directory_facts_without_stat_per_candidate(evidence, tm
 
 
 def test_a_bytes_target_is_left_out_only_when_its_module_level_code_needs_torch_lane_packages(tmp_path):
-    build_files = _load('build_files', 'tools/bazel/build_files.py')
     files = {
         'tools/ci/gate_requirements.txt': 'pytest==8.4.2\n',
         'tools/ci/gate_torch_requirements.txt': 'torch==2.11.0\nnumpy==2.3.0\n',
@@ -258,10 +257,7 @@ def test_a_bytes_target_is_left_out_only_when_its_module_level_code_needs_torch_
         'tests/test_ambiguous.py': 'import shared_support\n',
         'tests/test_unresolved.py': 'import nowhere_support\n',
     }
-    for name, text in files.items():
-        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / name).write_text(text)
-    assert build_files.bytes_uncollectable(tmp_path, sorted(files)) == {
+    assert _bytes_uncollectable(tmp_path, files) == {
         'tests/test_from.py': 'imports torch.nn',
         'tests/test_package.py': 'imports tessera.gpu, which imports torch',
         'tests/test_skip.py': 'skips without torch',
@@ -269,6 +265,29 @@ def test_a_bytes_target_is_left_out_only_when_its_module_level_code_needs_torch_
         'tests/test_top.py': 'imports torch',
         'tests/test_transitive.py': 'imports heavy_support, which imports numpy',
     }
+
+
+def test_a_module_off_the_default_path_or_named_like_an_installed_one_drops_no_bytes_target(tmp_path):
+    """A name resolves only to the repository root, src/ and tests/, and never
+    to a module named like the standard library or a bytes-lane package."""
+    assert _bytes_uncollectable(tmp_path, {
+        'tools/ci/gate_requirements.txt': 'pytest==8.4.2\njsonschema==4.25.1\n',
+        'tools/ci/gate_torch_requirements.txt': 'torch==2.11.0\n',
+        'experiments/foo/json.py': 'import torch\n',
+        'experiments/foo/plain_support.py': 'import torch\n',
+        'tests/json.py': 'import torch\n',
+        'tests/jsonschema.py': 'import torch\n',
+        'tests/test_plain.py': 'import json\nimport plain_support\n',
+        'tests/test_schema.py': 'import jsonschema\n',
+        'tests/test_rooted.py': 'import experiments.foo.plain_support\n',
+    }) == {'tests/test_rooted.py': 'imports experiments.foo.plain_support, which imports torch'}
+
+
+def _bytes_uncollectable(root, files):
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    return _load('build_files', 'tools/bazel/build_files.py').bytes_uncollectable(root, sorted(files))
 
 
 def test_the_lock_export_names_the_gate_pins():

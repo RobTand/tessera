@@ -13402,8 +13402,9 @@ the inventory is empty. Non-test rules fill the shard with the fewest rules.
 A `.bytes` target whose file cannot collect a test without a torch-lane package is
 `manual` (`bytes-uncollectable`), so neither run starts its sandbox. The list is
 `tools/bazel/bytes_lane.bzl`, derived by `build_files.bytes_uncollectable` from
-unconditional module-level imports and `importorskip` calls only; `--check` refuses
-a stale list (#2806).
+unconditional module-level imports and `importorskip` calls only, with names
+resolved from the repository root, `src/` and `tests/` and never through a
+standard-library or bytes-lane package name; `--check` refuses a stale list (#2806).
 
 The planner computes a SHA-256 `plan_digest` over both architectures, including
 shard membership, estimated test seconds, and each pattern file's SHA-256.
