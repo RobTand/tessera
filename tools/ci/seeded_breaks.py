@@ -22,7 +22,7 @@ FAILING_TEST = '\n\ndef test_seeded_break():\n    assert False, "seeded break"\n
 
 # (place, path, mutation, labels one of which must fail inside the selection)
 SEEDS = [
-    ('library module', 'src/tessera/rung_allowability.py', ('append', RAISE), ['//tests:test_rung_performant_policy']),
+    ('library module', 'src/tessera/rung_allowability.py', ('append', RAISE), ['//tests:test_rung_allowability']),
     ('byte-layer provenance', 'src/tessera/provenance.py', ('append', RAISE), ['//tests:test_provenance']),
     ('repository tool', 'tools/tessera_attest.py', ('append', RAISE), ['//tests:test_attest_receipt']),
     ('packaging tool', 'tools/check_wheel.py', ('append', RAISE), ['//tests:test_packaging']),

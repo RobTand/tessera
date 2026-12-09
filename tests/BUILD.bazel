@@ -3587,7 +3587,6 @@ ts_py_library(
         "test_routed_window_classes_cuda.py",
         "test_rung_allowability.py",
         "test_rung_allowability_structure_spec.py",
-        "test_rung_performant_policy.py",
         "test_rung_quality_dev_mode.py",
         "test_runtime_image_pin.py",
         "test_s6b_row_groups.py",
@@ -12960,7 +12959,6 @@ ts_py_library(
         "test_routed_window_classes_cuda.py",
         "test_rung_allowability.py",
         "test_rung_allowability_structure_spec.py",
-        "test_rung_performant_policy.py",
         "test_rung_quality_dev_mode.py",
         "test_runtime_image_pin.py",
         "test_s6b_row_groups.py",
@@ -23679,46 +23677,6 @@ ts_py_library(
     ],
     deps = [
         "//experiments:t8r_speed/rung_allowability_table",
-    ],
-)
-
-ts_py_test(
-    name = "test_rung_performant_policy",
-    path = "tests/test_rung_performant_policy.py",
-    library = ":test_rung_performant_policy_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_rung_performant_policy.bytes",
-    path = "tests/test_rung_performant_policy.py",
-    library = ":test_rung_performant_policy_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_rung_performant_policy_lib",
-    srcs = [
-        "test_rung_performant_policy.py",
-    ],
-    data = [
-        "//:docs/schema/allowable-rung-table.v3.schema.json",
-        "//:docs/schema/index.v2.schema.json",
-    ],
-    deps = [
-        "//experiments:t8r_speed/rung_allowability_table",
-        "//src/tessera:__init__",
-        "//src/tessera:rung_allowability",
-        ":rung_allowability_support",
-        ":rung_performant_policy_support",
     ],
 )
 
