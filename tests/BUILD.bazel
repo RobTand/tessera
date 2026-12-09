@@ -3215,6 +3215,7 @@ ts_py_library(
         "test_gate_fail_closed.py",
         "test_gate_flaky.py",
         "test_gate_quarantine.py",
+        "test_gate_refresh.py",
         "test_gfx1201_v82_census.py",
         "test_glm53_allocate_l1_warning.py",
         "test_glm53_empty_rope.py",
@@ -9132,6 +9133,42 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_gate_refresh",
+    path = "tests/test_gate_refresh.py",
+    library = ":test_gate_refresh_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_gate_refresh.bytes",
+    path = "tests/test_gate_refresh.py",
+    library = ":test_gate_refresh_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_gate_refresh_lib",
+    srcs = [
+        "test_gate_refresh.py",
+    ],
+    data = [
+        "//tools:ci/gate_durations.json",
+        "//tools:ci/gate_quarantine.json",
+    ],
+    deps = [
+        "//tools:ci/gate_refresh",
+    ],
+)
+
+ts_py_test(
     name = "test_gfx1201_v82_census",
     path = "tests/test_gfx1201_v82_census.py",
     library = ":test_gfx1201_v82_census_lib",
@@ -11374,6 +11411,7 @@ ts_py_library(
         "test_gate_fail_closed.py",
         "test_gate_flaky.py",
         "test_gate_quarantine.py",
+        "test_gate_refresh.py",
         "test_gfx1201_v82_census.py",
         "test_glm53_allocate_l1_warning.py",
         "test_glm53_empty_rope.py",
