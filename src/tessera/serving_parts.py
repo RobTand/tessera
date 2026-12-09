@@ -1243,6 +1243,7 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
         _prove_head_container(path / local_map[wire], schemes[target], module, target,
                               source / whole["tensors"][source_name], source_name, source_config, part["identity"],
                               input_global=input_global)
+    _prove_part_embedding(rank, path, manifest, local_map, schemes, options.get("fit_tp_size"))
     validate_explicit_plan(plan, modules, qconfig["config_groups"], partition=(rank, count))
 
     field = "research_selected_moe"
@@ -1258,20 +1259,91 @@ def _prove_part_contents(rank, count, path, part, manifest, index, whole, source
 
 
 
-def _embedding_gather_bytes_by_rank(shard, wire, tp):
-    """Each rank's resident bytes of an embedding_gather, priced from its written container."""
-    from safetensors import safe_open
+def _prove_part_embedding(rank, path, manifest, local_map, schemes, tp):
+    """A part's embedding module, priced from its written wire, and every per-rank embedding claim.
 
-    from .embedding_layout import EmbeddingLayout
-    from .fused_frame import parse_fused
-    from .unit_codec import parse_unit_metadata
-    from .vocab_geometry import embedding_partition
+    An embedding weight is served in a part only as ``embedding_gather`` (a
+    ``tied_vocab`` export refuses ``--partition``), and an ``embedding_gather``
+    module reads only an embedding weight. Its record, scheme and role are held
+    to the parsed container; its prices are the export's own (``EmbeddingLayout``
+    over ``embedding_partition``); and ``totals.per_rank`` claims exactly those
+    bytes on this part and 0 for every other embedding key (tessera#2766).
+    """
+    from .vocab_geometry import embedding_partition, is_embedding_weight
 
-    with safe_open(str(shard), framework="np") as handle:
-        member, = parse_fused(handle.get_tensor(wire).tobytes())
-    meta = parse_unit_metadata(member.blob)
-    return [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, rank)[1:]).resident_bytes()
-            for rank in range(tp)]
+    embedded = []
+    for name, module in manifest["modules"].items():
+        structure = module.get("structure")
+        if structure == "tied_vocab" or schemes[name].get("structure") == "tied_vocab":
+            raise ValueError(f"partition {rank}: {name}: tied_vocab does not support --partition")
+        reads = any(is_embedding_weight(role.get("tensor", "")) for role in module["roles"])
+        if not reads == (structure == "embedding_gather") == (schemes[name].get("structure") == "embedding_gather"):
+            raise ValueError(f"partition {rank}: {name}: an embedding weight is served only, and always, "
+                             "as structure embedding_gather")
+        if reads:
+            embedded.append(name)
+    if len(embedded) > 1:
+        raise ValueError(f"partition {rank}: multiple embedding modules: {embedded}")
+    claimed = {}
+    if embedded:
+        from safetensors import SafetensorError, safe_open
+
+        from .embedding_layout import EmbeddingLayout
+        from .errors import TesseraError
+        from .fused_frame import parse_fused
+        from .unit_codec import parse_unit_metadata
+
+        name, = embedded
+        module, scheme, wire = manifest["modules"][name], schemes[name], f"{name}.wire_bytes"
+        if type(tp) is not int or tp < 1 or len(module["roles"]) != 1:
+            raise ValueError(f"partition {rank}: {name}: embedding_gather needs one role and a fit_tp_size")
+        try:
+            with safe_open(str(path / local_map[wire]), framework="np") as handle:
+                tensor = handle.get_slice(wire)
+                if tensor.get_dtype() != "U8" or len(tensor.get_shape()) != 1:
+                    raise ValueError(f"{wire}: expected a one-dimensional uint8 tensor")
+                blob = handle.get_tensor(wire).tobytes()
+            members = parse_fused(blob)
+            if len(members) != 1:
+                raise ValueError(f"{wire}: expected one embed_tokens member, got {len(members)}")
+            member, = members
+            meta = parse_unit_metadata(member.blob)
+        except (SafetensorError, TesseraError) as exc:
+            raise ValueError(f"{wire}: {exc}") from exc
+        priced = [EmbeddingLayout(meta, *embedding_partition(meta.rows, tp, r)[1:]).resident_bytes()
+                  for r in range(tp)]
+        for scope, record, want in (
+            ("member", {"role": member.name, "rows": member.rows}, {"role": "embed_tokens", "rows": meta.rows}),
+            ("module", module, {"rows": meta.rows, "cols": meta.columns, "grid": meta.grid.name,
+                                "wire_bytes": meta.terminal.exact_bytes, "container_bytes": len(blob),
+                                "resident_bytes_resident_mode": EmbeddingLayout(meta, 0, meta.rows).resident_bytes(),
+                                "resident_bytes_by_rank": priced}),
+            ("scheme", scheme, {"rows": meta.rows, "columns": meta.columns, "grid": meta.grid.name,
+                                "body": meta.body.name, "plane": meta.manifest.scale_plane.kind.name,
+                                "wire_bytes": len(blob), "roles": [["embed_tokens", meta.rows]]}),
+            ("role", module["roles"][0], {"role": "embed_tokens", "rows": meta.rows, "cols": meta.columns,
+                                          "grid": meta.grid.name, "wire_bytes": meta.terminal.exact_bytes,
+                                          "blob_bytes": len(member.blob)}),
+        ):
+            for field, value in want.items():
+                if not _same_json(record.get(field), value):
+                    raise ValueError(f"partition {rank}: {name}: manifest {scope} {field}={record.get(field)!r} "
+                                     f"disagrees with the wire ({value!r})")
+        claimed["embedding_gather_bytes"] = priced
+    block = manifest["totals"].get("per_rank")
+    if block is None:
+        if embedded:
+            raise ValueError(f"partition {rank}: an embedding_gather part must carry totals.per_rank")
+        return
+    ranks = block.get("ranks") if isinstance(block, dict) else None
+    if not isinstance(ranks, list) or any(not isinstance(row, dict) or not isinstance(row.get("items"), dict)
+                                          for row in ranks):
+        raise ValueError(f"partition {rank}: totals.per_rank.ranks must be a list of item records")
+    for key in ("embedding_gather_bytes", "tied_vocab_bytes"):
+        claims = [row["items"].get(key, 0) for row in ranks]
+        if not _same_json(claims, claimed.get(key, [0] * len(ranks))):
+            raise ValueError(f"partition {rank}: per_rank {key} {claims!r} disagrees with the "
+                             f"embedding module this part wrote ({claimed.get(key, 'none')!r})")
 
 
 def _merged_batch_widths(loaded) -> dict | None:
@@ -1443,6 +1515,10 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
                           else "mixed" if moe["quantized_stacks"] else "passed_through_bf16")
     size = sum(payload.stat().st_size for payload, _ in copies)
     manifest["totals"] = summarize_modules(modules, passthrough_bytes, size)
+    # Each part proved its own embedding module and claims; the merge holds them to one module.
+    embedded = [name for name, module in modules.items() if module.get("structure") == "embedding_gather"]
+    if len(embedded) > 1:
+        raise ValueError(f"multiple embedding modules across partitions: {embedded}")
     fit = [row[3]["totals"].get("per_rank") for row in loaded]
     if any(block is not None for block in fit):
         tp = identity["options"]["fit_tp_size"]
@@ -1458,31 +1534,11 @@ def merge_serving_parts(paths, out: Path, source: Path, *, move=False,
             duplicate += block["ranks"][0]["items"]["mtp_draft_embed_head_duplicate_bytes"]
         target = identity["options"].get("target_platform")
         merge_backend = target if is_rdna_pricing_backend(target) else "cuda"
-        embed_modules = [(name, mod) for name, mod in modules.items()
-                         if mod.get("structure") in ("embedding_gather", "tied_vocab")]
-        if len(embed_modules) > 1:
-            raise ValueError(f"multiple embedding modules across partitions: {[n for n, _ in embed_modules]}")
-        name, module = embed_modules[0] if embed_modules else (None, {})
-        embedding_structure = module.get("structure", "embedding_gather")
-        embedding_bytes_by_rank = list(module.get("resident_bytes_by_rank", ()))
-        if module.get("structure") == "embedding_gather":
-            wire = f"{name}.wire_bytes"
-            priced = _embedding_gather_bytes_by_rank(dict(map(reversed, copies))[weight_map[wire]], wire, tp)
-            if priced != embedding_bytes_by_rank:
-                raise ValueError(f"{name}: manifest resident_bytes_by_rank {embedding_bytes_by_rank} "
-                                 f"disagrees with the wire ({priced})")
-        # Only the part that wrote the embedding module claims its bytes, and exactly them.
-        for row, block in zip(loaded, fit):
-            for key in ("embedding_gather_bytes", "tied_vocab_bytes"):
-                claims = [rank["items"].get(key, 0) for rank in block["ranks"]]
-                owns = name in row[3]["modules"] and key == f"{embedding_structure}_bytes"
-                if claims != (embedding_bytes_by_rank if owns else [0] * tp):
-                    raise ValueError(f"partition {row[0]}: per_rank {key} {claims} disagrees with the "
-                                     f"embedding module's resident_bytes_by_rank {embedding_bytes_by_rank}")
         manifest["totals"]["per_rank"] = per_rank_fit_items(
             tp_size=tp, routed_bytes_by_rank=routed, mtp_duplicate_bytes=duplicate,
             mtp_layers=draft, dense_static_scale_bytes=dense_static_scale_bytes(modules, backend=merge_backend),
-            embedding_structure=embedding_structure, embedding_bytes_by_rank=embedding_bytes_by_rank)
+            embedding_structure="embedding_gather",
+            embedding_bytes_by_rank=modules[embedded[0]]["resident_bytes_by_rank"] if embedded else ())
     # No output directory or loadable config exists until every proof above passes.
     out.mkdir(parents=True)
     transfer = shutil.move if move else shutil.copy2
