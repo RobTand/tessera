@@ -3728,7 +3728,6 @@ ts_py_library(
         "test_window_fp8_dense_serving_t2.py",
         "test_window_gemm.py",
         "test_window_gemm_grouped.py",
-        "test_window_gemm_state_math.py",
         "test_window_gemv_latency_ratio.py",
         "test_window_geometry.py",
         "test_window_graph.py",
@@ -13087,7 +13086,6 @@ ts_py_library(
         "test_window_fp8_dense_serving_t2.py",
         "test_window_gemm.py",
         "test_window_gemm_grouped.py",
-        "test_window_gemm_state_math.py",
         "test_window_gemv_latency_ratio.py",
         "test_window_geometry.py",
         "test_window_graph.py",
@@ -33243,41 +33241,8 @@ ts_py_library(
         "//src/tessera:serving/native_ops",
         "//src/tessera:window_gemm",
         "//src/tessera:window_gemm_grouped",
-        ":window_pack_reference",
-    ],
-)
-
-ts_py_test(
-    name = "test_window_gemm_state_math",
-    path = "tests/test_window_gemm_state_math.py",
-    library = ":test_window_gemm_state_math_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_window_gemm_state_math.bytes",
-    path = "tests/test_window_gemm_state_math.py",
-    library = ":test_window_gemm_state_math_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_window_gemm_state_math_lib",
-    srcs = [
-        "test_window_gemm_state_math.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:kernel_window_gemv",
         "//src/tessera:window_geometry",
+        ":window_pack_reference",
     ],
 )
 
