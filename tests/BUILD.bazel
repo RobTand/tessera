@@ -3408,7 +3408,6 @@ ts_py_library(
         "test_lut_exact_fit.py",
         "test_lut_fused.py",
         "test_lut_fused_cuda.py",
-        "test_lut_stop_dtype.py",
         "test_lut_stop_ulp_band.py",
         "test_m3_full_engine_v3.py",
         "test_matched_reach.py",
@@ -3418,8 +3417,6 @@ ts_py_library(
         "test_merge_guard.py",
         "test_merge_suite.py",
         "test_merge_suite_container.py",
-        "test_merge_suite_producer_lookup.py",
-        "test_merge_suite_submission.py",
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
@@ -3455,7 +3452,6 @@ ts_py_library(
         "test_native_measurement_acceptance.py",
         "test_native_moe_glm_owner.py",
         "test_native_moe_operator_receipt.py",
-        "test_native_moe_request_artifacts.py",
         "test_native_moe_shared_serving_config.py",
         "test_native_moe_tp_owner_runtime.py",
         "test_native_operator_receipt.py",
@@ -3465,9 +3461,7 @@ ts_py_library(
         "test_native_shape_gitless.py",
         "test_native_shape_time_application.py",
         "test_native_shape_time_scopes.py",
-        "test_native_timing_panel.py",
         "test_native_timing_panel_pure.py",
-        "test_native_timing_requirements.py",
         "test_native_window_moe.py",
         "test_native_window_moe_classes_plugin.py",
         "test_native_window_moe_method.py",
@@ -3478,18 +3472,15 @@ ts_py_library(
         "test_original_wire_generation_origins.py",
         "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
-        "test_pack_levels_zero_width_refusal.py",
         "test_pack_verify_perf.py",
         "test_pack_window_planes.py",
         "test_packaging.py",
         "test_packed_stock_fixed_tolerance.py",
-        "test_pair_grid_audit.py",
         "test_pair_grid_drop.py",
         "test_pair_report.py",
         "test_paired_k32_action.py",
         "test_paired_k32_qualification.py",
         "test_panel_baseline.py",
-        "test_parallel_merge_hash.py",
         "test_parallel_source_hash.py",
         "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
@@ -3498,7 +3489,6 @@ ts_py_library(
         "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
         "test_piece_major_comparison_protocol.py",
-        "test_piece_major_frozen_observer.py",
         "test_piece_major_layout_contract.py",
         "test_piece_major_pb_action.py",
         "test_piece_major_preparation.py",
@@ -3510,7 +3500,6 @@ ts_py_library(
         "test_plane_promotion.py",
         "test_pm_timing_timeout.py",
         "test_pq2459_fixture_export.py",
-        "test_pq2459_fixture_inputs.py",
         "test_priced_inputs_snapshot.py",
         "test_producer_authority_drivers.py",
         "test_producer_ownership_metadata.py",
@@ -12784,7 +12773,6 @@ ts_py_library(
         "test_lut_exact_fit.py",
         "test_lut_fused.py",
         "test_lut_fused_cuda.py",
-        "test_lut_stop_dtype.py",
         "test_lut_stop_ulp_band.py",
         "test_m3_full_engine_v3.py",
         "test_matched_reach.py",
@@ -12794,8 +12782,6 @@ ts_py_library(
         "test_merge_guard.py",
         "test_merge_suite.py",
         "test_merge_suite_container.py",
-        "test_merge_suite_producer_lookup.py",
-        "test_merge_suite_submission.py",
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
@@ -12831,7 +12817,6 @@ ts_py_library(
         "test_native_measurement_acceptance.py",
         "test_native_moe_glm_owner.py",
         "test_native_moe_operator_receipt.py",
-        "test_native_moe_request_artifacts.py",
         "test_native_moe_shared_serving_config.py",
         "test_native_moe_tp_owner_runtime.py",
         "test_native_operator_receipt.py",
@@ -12841,9 +12826,7 @@ ts_py_library(
         "test_native_shape_gitless.py",
         "test_native_shape_time_application.py",
         "test_native_shape_time_scopes.py",
-        "test_native_timing_panel.py",
         "test_native_timing_panel_pure.py",
-        "test_native_timing_requirements.py",
         "test_native_window_moe.py",
         "test_native_window_moe_classes_plugin.py",
         "test_native_window_moe_method.py",
@@ -12854,18 +12837,15 @@ ts_py_library(
         "test_original_wire_generation_origins.py",
         "test_p0_buffers_runner_cache_record.py",
         "test_pack_levels_device.py",
-        "test_pack_levels_zero_width_refusal.py",
         "test_pack_verify_perf.py",
         "test_pack_window_planes.py",
         "test_packaging.py",
         "test_packed_stock_fixed_tolerance.py",
-        "test_pair_grid_audit.py",
         "test_pair_grid_drop.py",
         "test_pair_report.py",
         "test_paired_k32_action.py",
         "test_paired_k32_qualification.py",
         "test_panel_baseline.py",
-        "test_parallel_merge_hash.py",
         "test_parallel_source_hash.py",
         "test_parked_e2m1_record.py",
         "test_parse_digest_once.py",
@@ -12874,7 +12854,6 @@ ts_py_library(
         "test_per_platform_arithmetic.py",
         "test_per_unit_rung_loader.py",
         "test_piece_major_comparison_protocol.py",
-        "test_piece_major_frozen_observer.py",
         "test_piece_major_layout_contract.py",
         "test_piece_major_pb_action.py",
         "test_piece_major_preparation.py",
@@ -12886,7 +12865,6 @@ ts_py_library(
         "test_plane_promotion.py",
         "test_pm_timing_timeout.py",
         "test_pq2459_fixture_export.py",
-        "test_pq2459_fixture_inputs.py",
         "test_priced_inputs_snapshot.py",
         "test_producer_authority_drivers.py",
         "test_producer_ownership_metadata.py",
@@ -14788,39 +14766,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_lut_stop_dtype",
-    path = "tests/test_lut_stop_dtype.py",
-    library = ":test_lut_stop_dtype_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_lut_stop_dtype.bytes",
-    path = "tests/test_lut_stop_dtype.py",
-    library = ":test_lut_stop_dtype_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_lut_stop_dtype_lib",
-    srcs = [
-        "test_lut_stop_dtype.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:encode",
-    ],
-)
-
-ts_py_test(
     name = "test_lut_stop_ulp_band",
     path = "tests/test_lut_stop_ulp_band.py",
     library = ":test_lut_stop_ulp_band_lib",
@@ -15170,6 +15115,8 @@ ts_py_library(
         "//tools:_suite_runtime",
         "//tools:merge_suite",
         "//tools:suite_container",
+        ":merge_suite_support",
+        ":suite_flux_fixtures",
     ],
 )
 
@@ -15192,91 +15139,6 @@ ts_py_library(
         ":merge_suite_support",
         ":suite_flux_fixtures",
         ":test_collection_probe_lib",
-    ],
-)
-
-ts_py_test(
-    name = "test_merge_suite_producer_lookup",
-    path = "tests/test_merge_suite_producer_lookup.py",
-    library = ":test_merge_suite_producer_lookup_lib",
-    deps = [
-        "//tools:_suite_runtime",
-        "//tools:suite_container",
-        "//tools:suite_deadline",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_merge_suite_producer_lookup.bytes",
-    path = "tests/test_merge_suite_producer_lookup.py",
-    library = ":test_merge_suite_producer_lookup_lib",
-    deps = [
-        "//tools:_suite_runtime",
-        "//tools:suite_container",
-        "//tools:suite_deadline",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_merge_suite_producer_lookup_lib",
-    srcs = [
-        "test_merge_suite_producer_lookup.py",
-    ],
-    deps = [
-        ":merge_suite_support",
-        ":suite_flux_fixtures",
-    ],
-)
-
-ts_py_test(
-    name = "test_merge_suite_submission",
-    path = "tests/test_merge_suite_submission.py",
-    library = ":test_merge_suite_submission_lib",
-    deps = [
-        "//tools:_suite_runtime",
-        "//tools:suite_container",
-        "//tools:suite_deadline",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_merge_suite_submission.bytes",
-    path = "tests/test_merge_suite_submission.py",
-    library = ":test_merge_suite_submission_lib",
-    deps = [
-        "//tools:_suite_runtime",
-        "//tools:suite_container",
-        "//tools:suite_deadline",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_merge_suite_submission_lib",
-    srcs = [
-        "test_merge_suite_submission.py",
-    ],
-    deps = [
-        "//tools:merge_suite",
     ],
 )
 
@@ -16802,38 +16664,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_native_moe_request_artifacts",
-    path = "tests/test_native_moe_request_artifacts.py",
-    library = ":test_native_moe_request_artifacts_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_native_moe_request_artifacts.bytes",
-    path = "tests/test_native_moe_request_artifacts.py",
-    library = ":test_native_moe_request_artifacts_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_native_moe_request_artifacts_lib",
-    srcs = [
-        "test_native_moe_request_artifacts.py",
-    ],
-    deps = [
-        "//experiments:bench_native_moe_operator",
-    ],
-)
-
-ts_py_test(
     name = "test_native_moe_shared_serving_config",
     path = "tests/test_native_moe_shared_serving_config.py",
     library = ":test_native_moe_shared_serving_config_lib",
@@ -17189,6 +17019,7 @@ ts_py_library(
         "//src/tessera:routed_fused",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
+        "//src/tessera:serving/census_plan",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/native_window",
@@ -17196,6 +17027,7 @@ ts_py_library(
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/source_identity",
         "//src/tessera:serving/telemetry",
+        "//src/tessera:serving/timing_panel",
         "//tools:__init__",
         "//tools:_install_identity",
         "//tools:tessera_shape_time_panel",
@@ -17279,50 +17111,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_native_timing_panel",
-    path = "tests/test_native_timing_panel.py",
-    library = ":test_native_timing_panel_lib",
-    data = [
-        "//:files/docs/measurements/numerics",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_native_timing_panel.bytes",
-    path = "tests/test_native_timing_panel.py",
-    library = ":test_native_timing_panel_lib",
-    data = [
-        "//:files/docs/measurements/numerics",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_native_timing_panel_lib",
-    srcs = [
-        "test_native_timing_panel.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/census_plan",
-        "//src/tessera:serving/contract",
-        "//src/tessera:serving/scheme",
-        "//src/tessera:serving/timing_panel",
-        ":native_timing_panel_support",
-    ],
-)
-
-ts_py_test(
     name = "test_native_timing_panel_pure",
     path = "tests/test_native_timing_panel_pure.py",
     library = ":test_native_timing_panel_pure_lib",
@@ -17359,44 +17147,10 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:fused_frame",
         "//src/tessera:serving/__init__",
+        "//src/tessera:serving/census_plan",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/timing_panel",
-    ],
-)
-
-ts_py_test(
-    name = "test_native_timing_requirements",
-    path = "tests/test_native_timing_requirements.py",
-    library = ":test_native_timing_requirements_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_native_timing_requirements.bytes",
-    path = "tests/test_native_timing_requirements.py",
-    library = ":test_native_timing_requirements_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_native_timing_requirements_lib",
-    srcs = [
-        "test_native_timing_requirements.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:serving/__init__",
-        "//src/tessera:serving/census_plan",
-        "//src/tessera:serving/scheme",
     ],
 )
 
@@ -17831,40 +17585,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_pack_levels_zero_width_refusal",
-    path = "tests/test_pack_levels_zero_width_refusal.py",
-    library = ":test_pack_levels_zero_width_refusal_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_pack_levels_zero_width_refusal.bytes",
-    path = "tests/test_pack_levels_zero_width_refusal.py",
-    library = ":test_pack_levels_zero_width_refusal_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_pack_levels_zero_width_refusal_lib",
-    srcs = [
-        "test_pack_levels_zero_width_refusal.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:errors",
-        "//src/tessera:wire",
-    ],
-)
-
-ts_py_test(
     name = "test_pack_verify_perf",
     path = "tests/test_pack_verify_perf.py",
     library = ":test_pack_verify_perf_lib",
@@ -18063,38 +17783,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_pair_grid_audit",
-    path = "tests/test_pair_grid_audit.py",
-    library = ":test_pair_grid_audit_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_pair_grid_audit.bytes",
-    path = "tests/test_pair_grid_audit.py",
-    library = ":test_pair_grid_audit_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_pair_grid_audit_lib",
-    srcs = [
-        "test_pair_grid_audit.py",
-    ],
-    deps = [
-        "//experiments:pair_grid_audit",
-    ],
-)
-
-ts_py_test(
     name = "test_pair_grid_drop",
     path = "tests/test_pair_grid_drop.py",
     library = ":test_pair_grid_drop_lib",
@@ -18154,6 +17842,7 @@ ts_py_library(
         "test_pair_report.py",
     ],
     deps = [
+        "//experiments:pair_grid_audit",
         "//experiments:pair_report",
     ],
 )
@@ -18321,50 +18010,6 @@ ts_py_library(
         "//tools:tessera_panel_baseline",
         ":box_artifacts",
         ":native_timing_panel_support",
-    ],
-)
-
-ts_py_test(
-    name = "test_parallel_merge_hash",
-    path = "tests/test_parallel_merge_hash.py",
-    library = ":test_parallel_merge_hash_lib",
-    deps = [
-        "//src/tessera:identity",
-        "//src/tessera:serving/runtime_image",
-        "//src/tessera:serving/tied_vocab",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_parallel_merge_hash.bytes",
-    path = "tests/test_parallel_merge_hash.py",
-    library = ":test_parallel_merge_hash_lib",
-    deps = [
-        "//src/tessera:identity",
-        "//src/tessera:serving/runtime_image",
-        "//src/tessera:serving/tied_vocab",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_parallel_merge_hash_lib",
-    srcs = [
-        "test_parallel_merge_hash.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:checkpoint_identity",
-        "//src/tessera:serving_parts",
     ],
 )
 
@@ -18714,66 +18359,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_piece_major_frozen_observer",
-    path = "tests/test_piece_major_frozen_observer.py",
-    library = ":test_piece_major_frozen_observer_lib",
-    data = [
-        "//:pyproject.toml",
-        "//experiments:t8r_speed/bench_t8r.sh",
-        "//experiments:t8r_speed/build_ext.sh",
-    ],
-    deps = [
-        "//experiments:routed_pair_oracle",
-        "//experiments:t8r_speed/bench_class_dispatch",
-        "//experiments:t8r_speed/bench_geometry",
-        "//experiments:t8r_speed/bench_uniform_production_arm",
-        "//experiments:t8r_speed/finalize_native_build",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_piece_major_frozen_observer.bytes",
-    path = "tests/test_piece_major_frozen_observer.py",
-    library = ":test_piece_major_frozen_observer_lib",
-    data = [
-        "//:pyproject.toml",
-        "//experiments:t8r_speed/bench_t8r.sh",
-        "//experiments:t8r_speed/build_ext.sh",
-    ],
-    deps = [
-        "//experiments:routed_pair_oracle",
-        "//experiments:t8r_speed/bench_class_dispatch",
-        "//experiments:t8r_speed/bench_geometry",
-        "//experiments:t8r_speed/bench_uniform_production_arm",
-        "//experiments:t8r_speed/finalize_native_build",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_piece_major_frozen_observer_lib",
-    srcs = [
-        "test_piece_major_frozen_observer.py",
-    ],
-    deps = [
-        "//experiments:t8r_speed/bench_t8r",
-        "//experiments:t8r_speed/stageprev_probe",
-        "//src/tessera:__init__",
-        "//src/tessera:routed_fused",
-        ":routed_fused_window_support",
-    ],
-)
-
-ts_py_test(
     name = "test_piece_major_layout_contract",
     path = "tests/test_piece_major_layout_contract.py",
     library = ":test_piece_major_layout_contract_lib",
@@ -18822,7 +18407,6 @@ ts_py_test(
         "//experiments:routed_pair_oracle",
         "//experiments:t8r_speed/bench_class_dispatch",
         "//experiments:t8r_speed/bench_geometry",
-        "//experiments:t8r_speed/bench_t8r",
         "//experiments:t8r_speed/bench_uniform_production_arm",
         "//experiments:t8r_speed/finalize_native_build",
     ],
@@ -18848,7 +18432,6 @@ ts_py_test(
         "//experiments:routed_pair_oracle",
         "//experiments:t8r_speed/bench_class_dispatch",
         "//experiments:t8r_speed/bench_geometry",
-        "//experiments:t8r_speed/bench_t8r",
         "//experiments:t8r_speed/bench_uniform_production_arm",
         "//experiments:t8r_speed/finalize_native_build",
     ],
@@ -18865,7 +18448,12 @@ ts_py_library(
         "test_piece_major_pb_action.py",
     ],
     deps = [
+        "//experiments:t8r_speed/bench_t8r",
         "//experiments:t8r_speed/piece_major_pb_action",
+        "//experiments:t8r_speed/stageprev_probe",
+        "//src/tessera:__init__",
+        "//src/tessera:routed_fused",
+        ":routed_fused_window_support",
     ],
 )
 
@@ -19284,6 +18872,7 @@ ts_py_library(
         "test_pq2459_fixture_export.py",
     ],
     data = [
+        "//:docs/measurements/pq2459-fixture-inputs.json",
         "//experiments:pq2459/source-9eef9fea6.tar",
     ],
     deps = [
@@ -19294,38 +18883,6 @@ ts_py_library(
         "//tools:pq2459_fixture_export",
         "//tools:pq2459_source",
         ":child_env",
-    ],
-)
-
-ts_py_test(
-    name = "test_pq2459_fixture_inputs",
-    path = "tests/test_pq2459_fixture_inputs.py",
-    library = ":test_pq2459_fixture_inputs_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_pq2459_fixture_inputs.bytes",
-    path = "tests/test_pq2459_fixture_inputs.py",
-    library = ":test_pq2459_fixture_inputs_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_pq2459_fixture_inputs_lib",
-    srcs = [
-        "test_pq2459_fixture_inputs.py",
-    ],
-    data = [
-        "//:docs/measurements/pq2459-fixture-inputs.json",
     ],
 )
 

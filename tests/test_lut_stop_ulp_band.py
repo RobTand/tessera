@@ -28,7 +28,7 @@ they are pinned here rather than restated in prose: the receipt's claim is that
 the one decision that could move never fires on a real encode, and that claim
 is empty unless "the one decision" is exactly this one.
 
-``tests/test_lut_stop_dtype.py`` pins the *rule* (the threshold comes from the
+``tests/test_lut_exact_fit.py`` pins the *rule* (the threshold comes from the
 dtype).  This pins the *consequence* (which trials change hands), which is what
 a wire question needs.
 """
