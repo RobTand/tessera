@@ -16,8 +16,8 @@ import subprocess
 from safetensors import safe_open
 from tessera.fused import parse_fused
 from tessera.window_geometry import TILE_ROWS
-from tessera.serving_parts import (dense_resident_bytes_resident_mode, summarize_modules,
-                                   write_serving_manifest)
+from tessera.serving_parts import (dense_resident_bytes_resident_mode, is_rdna_pricing_backend,
+                                   summarize_modules, write_serving_manifest)
 from tessera.unit_artifact import parse_unit_metadata
 
 
@@ -64,9 +64,19 @@ def refresh(source: Path, output: Path):
                     raise ValueError('native A4 needs a span1 LUT WINDOW wire')
                 role.update(arity=metadata.grid.arity, half=metadata.manifest.geometry.half_weights)
             roles.append(role)
+        native_library = None
+        target_platform = manifest.get('target_platform')
+        backend = target_platform if is_rdna_pricing_backend(target_platform) else 'cuda'
+        if backend == 'cuda' and record['family'] in ('TESSERA_FP8', 'TESSERA_BF16'):
+            from tessera.e4m3_operands import library_for
+            native_library = library_for(
+                'value' if record['family'] == 'TESSERA_BF16' else 'e4m3',
+                token=target_platform,
+            )
         old = record['resident_bytes_resident_mode']
         new = dense_resident_bytes_resident_mode(record['family'], record['rows'], record['cols'],
-                                               native_roles=roles)
+                                               native_roles=roles, backend=backend,
+                                               native_library=native_library)
         record['resident_bytes_resident_mode'] = new
         updates[name] = {'before': old, 'after': new}
     totals = manifest['totals']

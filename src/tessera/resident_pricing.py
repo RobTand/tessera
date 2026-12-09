@@ -10,12 +10,19 @@ from operator import index as _index
 
 
 NATIVE_WINDOW_BITS = 14
+NATIVE_TILE_ROWS = 512
 RDNA_TILE_ROWS = 64
 RDNA_GROUP_COLS = 16
 RDNA_WINDOW_BITS_MIN = 10
 RDNA_WINDOW_BITS_MAX = 14
 RDNA_RATE_MIN = 1
 RDNA_RATE_MAX = 8
+DENSE_BF16_RATE_MAX = 14
+DENSE_FUSED_LIBRARIES: dict[str, tuple[str, ...]] = {
+    "TESSERA_BF16": ("value",),
+    "TESSERA_FP8": ("e4m3mma", "e4m3"),
+}
+DENSE_NATIVE_LANES: tuple[str, ...] = ("fused", "triton")
 
 #: Supported RDNA platform tokens, restated from ``rdna_regdirect_launch.RDNA_REGDIRECT_PLATFORMS``
 #: so this module stays a zero-dependency pure-stdlib leaf (pinned equal by
@@ -356,6 +363,148 @@ def routed_fused_table_bytes(window_bits: int, *, element_bytes: int, backend: s
 ROUTED_FUSED_RUN_PAIR_INTS = 8
 ROUTED_FUSED_BLOCK_COLS = 32
 ROUTED_FUSED_BDESC_INTS = 12
+FUSED_DENSE_MIN_COLS = 4 * ROUTED_FUSED_BLOCK_COLS
+FUSED_DENSE_ROW_QUANTUM = 4
+
+
+def fused_table_element_bytes(family: str, native_library: str | None) -> int:
+    """Byte width per 14-bit table entry for a CUDA fused dense/tied-vocab library."""
+    libraries = DENSE_FUSED_LIBRARIES.get(family)
+    if libraries is None:
+        raise ValueError(f"no CUDA fused dense table width for family {family!r}")
+    if type(native_library) is not str or native_library not in libraries:
+        raise ValueError(
+            f"{family} LANE_FUSED dense resident accounting requires native_library in "
+            f"{libraries}, got {native_library!r}"
+        )
+    return 1 if native_library == "e4m3mma" else 2
+
+
+def dense_fused_role_refusal(
+    family: str,
+    rows: int,
+    cols: int,
+    rates,
+    *,
+    window_bits: int,
+    tile_rows: int,
+) -> str | None:
+    """Why CUDA ``LANE_FUSED`` refuses one dense BF16/FP8 role, or ``None`` if admitted.
+
+    Matches ``routed_fused.fused_dense_window_supported`` without importing torch.
+    """
+    if family not in DENSE_FUSED_LIBRARIES:
+        return f"family {family!r} is not a fused dense window family"
+    try:
+        rows = _exact_int(rows, "rows")
+        cols = _exact_int(cols, "cols")
+        bits = _exact_int(window_bits, "window_bits")
+        tile = _exact_int(tile_rows, "tile_rows")
+        parsed_rates = tuple(_exact_int(r, "rate") for r in rates)
+    except (TypeError, ValueError) as exc:
+        return str(exc)
+    if bits != NATIVE_WINDOW_BITS:
+        return f"window_bits {bits} != {NATIVE_WINDOW_BITS}"
+    if tile != NATIVE_TILE_ROWS:
+        return f"tile_rows {tile} != {NATIVE_TILE_ROWS}"
+    if cols < FUSED_DENSE_MIN_COLS or cols % ROUTED_FUSED_BLOCK_COLS:
+        return (f"{cols} columns; the kernel needs a multiple of "
+                f"{ROUTED_FUSED_BLOCK_COLS} and at least {FUSED_DENSE_MIN_COLS}")
+    if rows <= 0 or rows % FUSED_DENSE_ROW_QUANTUM:
+        return f"{rows} rows; the dense identity needs a multiple of {FUSED_DENSE_ROW_QUANTUM}"
+    if len(parsed_rates) != cols:
+        return f"{len(parsed_rates)} rates for {cols} columns"
+    rate_max = DENSE_BF16_RATE_MAX if family == "TESSERA_BF16" else FUSED_RATE_MAX
+    if any(r < 1 or r > rate_max for r in parsed_rates):
+        return f"column rates must lie in 1..{rate_max} for {family} LANE_FUSED"
+    distinct = sorted(set(parsed_rates))
+    if len(distinct) not in (1, 2):
+        return f"run table has {len(distinct)} runs; the lane reads one or two adjacent rates"
+    if len(distinct) == 2 and distinct[1] != distinct[0] + 1:
+        return f"rates {distinct} are not adjacent"
+    return None
+
+
+def dense_fused_roles_eligible(family: str, native_roles) -> bool:
+    """Return True iff every dense role is admitted on CUDA ``LANE_FUSED``."""
+    if not native_roles:
+        return False
+    for role in native_roles:
+        try:
+            refusal = dense_fused_role_refusal(
+                family, role["rows"], role["cols"], role["rates"],
+                window_bits=role["window_bits"], tile_rows=role["tile_rows"],
+            )
+        except (KeyError, TypeError):
+            return False
+        if refusal is not None:
+            return False
+    return True
+
+
+def dense_fused_role_resident_bytes(
+    family: str,
+    rows: int,
+    cols: int,
+    rates,
+    *,
+    window_bits: int,
+    tile_rows: int,
+    native_library: str | None,
+    backend: str = "cuda",
+) -> int:
+    """Exact retained bytes of one ``FusedDenseWindowRole`` on CUDA ``LANE_FUSED``.
+
+    Retains ``words``, ``wscale`` (``rows * 4``), ``init`` (``cols * 4``),
+    ``fused_has_init`` (4), ``fused_runs`` (32), ``fused_bdesc``
+    (``48 * (cols // 32)``), and ``fused_table16`` (``16,384`` for ``e4m3mma``
+    or ``32,768`` for ``e4m3`` / ``value``). Triton-only planes (``table``,
+    ``codes``, ``native``, ``runs``, ``perm``) are retired.
+    """
+    require_resident_pricing_backend(backend)
+    refusal = dense_fused_role_refusal(
+        family, rows, cols, rates, window_bits=window_bits, tile_rows=tile_rows,
+    )
+    if refusal is not None:
+        raise ValueError(f"invalid LANE_FUSED dense {family} role layout: {refusal}")
+    element = fused_table_element_bytes(family, native_library)
+    rows = _exact_int(rows, "rows")
+    cols = _exact_int(cols, "cols")
+    tile = _exact_int(tile_rows, "tile_rows")
+    bits = _require_native_window_bits(window_bits, "invalid LANE_FUSED dense window layout")
+    parsed_rates = tuple(_exact_int(r, "rate") for r in rates)
+    padded = -(-rows // tile) * tile
+    words = padded * sum(parsed_rates) // 8
+    return words + rows * 4 + cols * 4 + 4 + lut_launch_bytes(bits, cols, element, backend)
+
+
+def dense_triton_role_resident_bytes(
+    family: str,
+    rows: int,
+    cols: int,
+    rates,
+    *,
+    window_bits: int,
+    tile_rows: int,
+) -> int:
+    """Exact retained bytes of one ``PreparedWindowGemm`` on ``LANE_TRITON``."""
+    if family not in DENSE_FUSED_LIBRARIES:
+        raise ValueError(f"no Triton dense window accounting for family {family!r}")
+    rows = _exact_int(rows, "rows")
+    cols = _exact_int(cols, "cols")
+    tile = _exact_int(tile_rows, "tile_rows")
+    parsed_rates = tuple(_exact_int(r, "rate") for r in rates)
+    if rows <= 0 or cols <= 0 or len(parsed_rates) != cols or tile <= 0 or tile % 8:
+        raise ValueError("invalid native dense role geometry")
+    bits = _require_native_window_bits(window_bits, "invalid native dense window layout")
+    if any(r < 1 or r > DENSE_BF16_RATE_MAX for r in parsed_rates):
+        raise ValueError("invalid native dense window layout")
+    padded = -(-rows // tile) * tile
+    words = padded * sum(parsed_rates) // 8
+    tables = (1 << bits) * (2 if family == "TESSERA_BF16" else 1)
+    if family == "TESSERA_FP8":
+        tables += 256
+    return words + tables + rows * 4 + len(set(parsed_rates)) * 16 + cols * 8
 
 
 def _lut_descriptor_bytes(cols) -> int:

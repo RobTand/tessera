@@ -15,9 +15,11 @@ from pathlib import Path
 
 from .errors import GrammarError
 from .serving_parts import (
+    DENSE_NATIVE_LANES,
     NATIVE_WINDOW_BITS,
     RDNA_TILE_ROWS,
     dense_resident_bytes_resident_mode,
+    fused_table_element_bytes,
     is_rdna_pricing_backend,
     rdna_group_rates,
     rdna_regdirect_stack_bytes,
@@ -134,6 +136,8 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
     on_rdna = is_rdna_pricing_backend(backend)
     allowed = {"kind", "backend", "rates", "window_bits", "tile_rows"}
     allowed |= {"arity", "half"} if kind == "dense_a4" else {"family"}
+    if kind == "dense_window" and not on_rdna:
+        allowed |= {"lane", "native_library"}
     if kind == "routed_window":
         allowed.add("table_dtype")
         if on_rdna:
@@ -176,6 +180,17 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
     valid_families = ("TESSERA_BF16", "TESSERA_FP8", "TESSERA_NVFP4") if (on_rdna and kind == "routed_window") else ("TESSERA_BF16", "TESSERA_FP8")
     if kind != "dense_a4" and storage.get("family") not in valid_families:
         _refuse("invalid_storage", field + ".family", f"{field}.family has no window byte accountant")
+    if kind == "dense_window" and not on_rdna:
+        lane = storage.get("lane")
+        if lane is not None and (type(lane) is not str or lane not in DENSE_NATIVE_LANES):
+            _refuse("invalid_storage", field + ".lane",
+                    f"{field}.lane must be one of {list(DENSE_NATIVE_LANES)}, got {lane!r}")
+        native_library = storage.get("native_library")
+        if native_library is not None:
+            try:
+                fused_table_element_bytes(storage["family"], native_library)
+            except ValueError as exc:
+                _refuse("invalid_storage", field + ".native_library", f"{field}.native_library: {exc}")
     if kind == "routed_window":
         dtype = storage.get("table_dtype")
         if not isinstance(dtype, str) or dtype not in DTYPE_BYTES:
@@ -212,7 +227,10 @@ def _storage_bytes(shape: tuple, width: int, allocation: Mapping, storage, offse
         if kind in ("dense_window", "dense_a4"):
             role = {**storage, "rows": rows, "cols": cols, "rates": rates}
             family = "TESSERA_NVFP4" if kind == "dense_a4" else storage["family"]
-            return dense_resident_bytes_resident_mode(family, rows, cols, native_roles=[role], backend=backend)
+            return dense_resident_bytes_resident_mode(
+                family, rows, cols, native_roles=[role], backend=backend,
+                native_library=storage.get("native_library"), lane=storage.get("lane"),
+            )
         experts = shape[0]
         if is_rdna_pricing_backend(backend):
             return rdna_regdirect_stack_bytes(
@@ -228,7 +246,12 @@ def _storage_bytes(shape: tuple, width: int, allocation: Mapping, storage, offse
             backend=backend)
         return experts * unit
     except ValueError as exc:
-        _refuse("invalid_storage", field, f"{field}: {exc}")
+        msg = str(exc)
+        if "native_library" in msg:
+            _refuse("invalid_storage", field + ".native_library", f"{field}.native_library: {msg}")
+        if "LANE_FUSED" in msg and storage.get("lane") == "fused":
+            _refuse("invalid_storage", field + ".lane", f"{field}.lane: {msg}")
+        _refuse("invalid_storage", field, f"{field}: {msg}")
 
 
 def plan_residency(structure_spec: Mapping, plan: Mapping) -> dict:
