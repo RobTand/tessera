@@ -5789,7 +5789,8 @@ indices, forest block tables, and replay tables (`_replay_tables_ready`, also
 used by `kernel` and `lane_planes` CUDA consumers) with CUDA event and
 `record_stream` tracking, shares super-symbol geometry validation through
 `trellis.require_body_super_symbols`, and runs `memory <= 8` span-L replay
-select registers in `uint8`; `unit_codec._read_container_artifact` accepts an
+select registers in `uint8` (a span-1 `memory >= 9` code takes the sequential
+`long` walk, tessera#2840); `unit_codec._read_container_artifact` accepts an
 optional per-batch `memo` caching profile/grid resolution and immutable copies
 of verified ALPHABET/DESCENDANT forests; and
 `linear_encoding.encode_linears_planes` shares that memo and coalesces

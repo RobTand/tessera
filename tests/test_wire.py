@@ -598,6 +598,32 @@ def test_fused_replay_equals_the_eager_path_bit_for_bit(memory):
         assert torch.equal(eager, fused)
 
 
+def test_a_nine_bit_register_replays_at_span_1_as_the_code_steps():
+    """tessera#2840: the span-1 fast path keeps the register in ``uint8``.  A
+    ``memory = 9`` state has nine bits, so the shift dropped the newest select
+    bit (state bit 8) and every subset that a generator reads through that bit
+    was wrong.  The oracle is ``ConvCode.step`` itself, one position at a time.
+    """
+    from tessera.decode import replay_body
+    from tessera.trellis import TCQ
+
+    code = ConvCode(memory=9, generators=(0o1167, 0o1545))
+    # A tap on state bit 8 is what makes the dropped bit visible.
+    assert any(tap >> (code.memory - 1) & 1 for tap in code.generators)
+    forest = build_forest(2)
+    subsets = TCQ(forest, code).subsets
+    torch.manual_seed(2840)
+    bits = torch.randint(0, 1 << forest.rate, (48, 5), dtype=torch.uint8)
+    expected = torch.empty(bits.shape, dtype=torch.long)
+    for col in range(bits.shape[1]):
+        state = 0
+        for row in range(bits.shape[0]):
+            word = int(bits[row, col])
+            state, subset = code.step(state, word >> (forest.rate - 1))
+            expected[row, col] = subsets[subset][word & ((1 << (forest.rate - 1)) - 1)]
+    assert torch.equal(replay_body(bits, forest, code), expected)
+
+
 def test_an_unwritable_global_scale_is_refused_where_the_field_has_a_name():
     """A scale the codec cannot write is refused by the plane, not by the codec.
 
