@@ -62,6 +62,9 @@ static IMPORT_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static MODULE_NAME: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)$"));
+/// A literal importer argument, which may be relative: `import_module('.x', package)`.
+static IMPORTED_NAME: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^\.*(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)$"));
 static SCRIPT_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r#"(?:^|[\s;"'(])(?:from\s+([A-Za-z_][\w.]*)\s+import\s+([\w, ]+)|import\s+([A-Za-z_][\w., ]*))"#,
@@ -417,7 +420,7 @@ fn named_imports(tree: &Tree, nodes: &[Id]) -> Set {
             });
             if let Some(arg) = arg
                 && let Some(value) = tree.str_const(arg)
-                && MODULE_NAME.is_match(value)
+                && IMPORTED_NAME.is_match(value)
             {
                 names.insert(value.to_string());
             }
@@ -431,7 +434,7 @@ fn named_imports(tree: &Tree, nodes: &[Id]) -> Set {
             };
             for &item in elts {
                 if let Some(value) = tree.str_const(item)
-                    && MODULE_NAME.is_match(value)
+                    && IMPORTED_NAME.is_match(value)
                 {
                     names.insert(value.to_string());
                 }
@@ -461,7 +464,13 @@ fn snippet_imports(tree: &Tree, nodes: &[Id], path: &str) -> Set {
             for snippet in parse_snippets(value) {
                 let walked = snippet.walk(snippet.root);
                 names.extend(statement_imports(&snippet, &walked, path));
-                names.extend(named_imports(&snippet, &walked));
+                // A string has no package to resolve a relative importer name
+                // against: it may be a test's fixture source (#2591).
+                names.extend(
+                    named_imports(&snippet, &walked)
+                        .into_iter()
+                        .filter(|name| !name.starts_with('.')),
+                );
             }
         }
     }
@@ -855,7 +864,9 @@ impl Evidence {
         Ok((modules, files))
     }
 
-    /// The modules importing `name` runs.
+    /// The modules importing `name` runs. A relative name such as
+    /// `import_module('.x', package)` can name, when the package is computed,
+    /// every module whose name ends in `.x` (#2591).
     pub fn imported(
         &self,
         name: &str,
@@ -863,6 +874,18 @@ impl Evidence {
         facts: &FxHashMap<String, Facts>,
         seen: &[String],
     ) -> Set {
+        if name.starts_with('.') {
+            let suffix = name.trim_start_matches('.');
+            let dotted = format!(".{suffix}");
+            let mut found = Set::default();
+            for key in aliases
+                .keys()
+                .filter(|k| *k == suffix || k.ends_with(&dotted))
+            {
+                found.extend(self.imported(key, aliases, facts, seen));
+            }
+            return found;
+        }
         let parts: Vec<&str> = name.split('.').collect();
         let mut found = Set::default();
         let mut held: Vec<String> = Vec::new();
@@ -897,7 +920,12 @@ impl Evidence {
         let facts = &all[path];
         let mut modules = Set::default();
         for name in facts.names.iter().filter(|n| !facts.deferred.contains(*n)) {
-            modules.extend(self.imported(name, aliases, all, &[]));
+            let found = self.imported(name, aliases, all, &[]);
+            assert!(
+                !name.starts_with('.') || !found.is_empty(),
+                "{path} imports {name:?}, and no repository module name ends in it (#2591)"
+            );
+            modules.extend(found);
         }
         if facts.dynamic {
             let mut tables = facts.tabled.clone();

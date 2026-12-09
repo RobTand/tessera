@@ -669,6 +669,37 @@ def test_importorskip_resolves_literal_in_repo_modules_only(evidence, tmp_path):
     assert evidence.named_imports(ast.parse('pytest.importorskip(pkg)')) == set()
 
 
+
+def test_a_relative_importer_constant_names_every_module_it_can_reach(evidence, tmp_path):
+    """import_module('.x', package) with a computed package can load any module whose
+    name ends in .x: each one is a dependency, and a name that ends no module fails
+    generation by file (#2591)."""
+    sources = {
+        'pyproject.toml': '',
+        'src/tessera/__init__.py': '',
+        'src/tessera/probe_twin.py': '',
+        'src/tessera/probe_pkg/__init__.py': '',
+        'src/tessera/probe_pkg/probe_twin.py': '',
+        'src/tessera/probe_pkg/probe_leaf.py': '',
+        'src/tessera/probe_parts.py': (
+            'from importlib import import_module\n'
+            'package = __name__ + "_siblings"\n'
+            'import_module(".probe_twin", package)\n'
+            'import_module("..probe_pkg.probe_leaf", package)\n'
+        ),
+        'src/tessera/probe_missing.py': 'from importlib import import_module\nimport_module(".probe_absent", __name__)\n',
+    }
+    for relative, text in sources.items():
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+    indexed = evidence.Evidence(tmp_path, sorted(sources))
+    assert indexed.edges('src/tessera/probe_parts.py') == {
+        'src/tessera/__init__.py', 'src/tessera/probe_twin.py', 'src/tessera/probe_pkg/__init__.py',
+        'src/tessera/probe_pkg/probe_twin.py', 'src/tessera/probe_pkg/probe_leaf.py'}
+    with pytest.raises(ValueError, match=r"src/tessera/probe_missing\.py imports '\.probe_absent'"):
+        indexed.edges('src/tessera/probe_missing.py')
+
 def test_serving_moe_route_support_declares_importorskip_tessera_deps():
     """Generated Bazel rules declare in-repo Tessera modules loaded via pytest.importorskip (#2506)."""
     libraries = {rule['name']: rule for rule in _generated_rules('tests/BUILD.bazel', 'ts_py_library')}
