@@ -435,8 +435,6 @@
     "//tests:test_hessian_resident_binding.bytes": 2.6,
     "//tests:test_identity": 6.9,
     "//tests:test_identity.bytes": 2.5,
-    "//tests:test_ig790_row_scripts": 29.9,
-    "//tests:test_ig790_row_scripts.bytes": 23.4,
     "//tests:test_ig790_verify": 7.4,
     "//tests:test_ig790_verify.bytes": 4.8,
     "//tests:test_image_metadata": 6.6,

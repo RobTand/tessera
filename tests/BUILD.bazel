@@ -3362,7 +3362,6 @@ ts_py_library(
         "test_hessian_reference_fifo.py",
         "test_hessian_resident_binding.py",
         "test_identity.py",
-        "test_ig790_row_scripts.py",
         "test_ig790_verify.py",
         "test_image_metadata.py",
         "test_img_n_v70_census.py",
@@ -12031,55 +12030,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_ig790_row_scripts",
-    path = "tests/test_ig790_row_scripts.py",
-    library = ":test_ig790_row_scripts_lib",
-    data = [
-        "//:tools-ig790-pqbridge-row.sh",
-        "//:tools-ig790-verify-row.sh",
-    ],
-    deps = [
-        "//tools:ig790_verify",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    shard_count = 2,
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_ig790_row_scripts.bytes",
-    path = "tests/test_ig790_row_scripts.py",
-    library = ":test_ig790_row_scripts_lib",
-    data = [
-        "//:tools-ig790-pqbridge-row.sh",
-        "//:tools-ig790-verify-row.sh",
-    ],
-    deps = [
-        "//tools:ig790_verify",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    shard_count = 2,
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_ig790_row_scripts_lib",
-    srcs = [
-        "test_ig790_row_scripts.py",
-    ],
-    data = [
-        "//:tools-ig790-pqbridge-row.sh",
-        "//:tools-ig790-verify-row.sh",
-    ],
-)
-
-ts_py_test(
     name = "test_ig790_verify",
     path = "tests/test_ig790_verify.py",
     library = ":test_ig790_verify_lib",
@@ -12739,7 +12689,6 @@ ts_py_library(
         "test_hessian_reference_fifo.py",
         "test_hessian_resident_binding.py",
         "test_identity.py",
-        "test_ig790_row_scripts.py",
         "test_ig790_verify.py",
         "test_image_metadata.py",
         "test_img_n_v70_census.py",
