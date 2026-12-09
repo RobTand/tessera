@@ -12335,10 +12335,10 @@ ts_py_test(
     library = ":test_inductor_determinism_knob_lib",
     lane = "torch",
     args = [
-        "--budget='{\"enforce\":true,\"node_seconds\":{\"tests/test_inductor_determinism_knob.py::test_knob_summary_names_the_post_compile_reset\":0.006,\"tests/test_inductor_determinism_knob.py::test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did\":235.644},\"seconds\":80,\"slow\":{\"tests/test_inductor_determinism_knob.py::test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did\":369}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
-    shard_count = 2,
-    timeout = "eternal",
+    shard_count = 1,
+    timeout = "long",
 )
 
 ts_py_test(
@@ -12347,9 +12347,9 @@ ts_py_test(
     library = ":test_inductor_determinism_knob_lib",
     lane = "bytes",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_inductor_determinism_knob.py::test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did\":369}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
-    timeout = "eternal",
+    timeout = "moderate",
 )
 
 ts_py_library(

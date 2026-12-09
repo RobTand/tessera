@@ -1306,8 +1306,7 @@
   "node_seconds": {
     "torch": {
       "tests/test_inductor_determinism_knob.py": {
-        "test_knob_summary_names_the_post_compile_reset": 0.006,
-        "test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did": 235.644
+        "test_knob_summary_names_the_post_compile_reset": 0.006
       },
       "tests/test_window_viterbi_cpu.py": {
         "test_cpu_inputs_keep_their_device_under_a_meta_default[auto-False-1]": 0.038,
