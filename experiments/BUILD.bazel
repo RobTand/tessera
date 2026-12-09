@@ -3894,13 +3894,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "t8r_speed/gemm_sweep_decisions",
-    srcs = [
-        "t8r_speed/gemm_sweep_decisions.py",
-    ],
-)
-
-ts_py_library(
     name = "t8r_speed/memory_guard",
     srcs = [
         "t8r_speed/memory_guard.py",
@@ -5048,16 +5041,6 @@ ts_py_library(
 )
 
 ts_py_library(
-    name = "window_gemv_latency_ratio",
-    srcs = [
-        "window_gemv_latency_ratio.py",
-    ],
-    deps = [
-        ":window_gemv_trace_summary",
-    ],
-)
-
-ts_py_library(
     name = "window_gemv_load",
     srcs = [
         "window_gemv_load.py",
@@ -5115,12 +5098,5 @@ ts_py_library(
         "//src/tessera:encode",
         "//src/tessera:window_viterbi",
         ":window_viterbi_r8_diagnosis",
-    ],
-)
-
-ts_py_library(
-    name = "window_viterbi_two_step",
-    srcs = [
-        "window_viterbi_two_step.py",
     ],
 )
