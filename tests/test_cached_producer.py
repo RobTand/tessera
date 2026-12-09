@@ -19,6 +19,7 @@ from tessera.fused import parse_fused
 from tessera.historical_producer import load_historical_producer
 from tessera.moe_execution import ResearchSelectedMoeConfig
 from reuse_authority_fixture import CANONICAL_CAPTURE, PATH as AUTHORITY_PATH
+from hessian_reference_support import build_reference
 
 from cached_producer_support import (
     _api, _distinct_producer, _exporter, _projection, _record, DIM, encoded, STACK, TENSOR,
@@ -774,42 +775,6 @@ def calibrated_wires():
     return provenance, result
 
 
-def _canonical_handoff(root, hessians, provenance):
-    """Use the public canonical reference contract; keep payloads per unit."""
-    import hashlib
-    from hessian_reference_support import POLICY, SCHEMA, write_json
-
-    root.mkdir()
-    (root / "inputs").mkdir()
-    counts = {name: 32 for name in hessians}
-    shapes = {name: [h.shape[0], h.shape[0]] for name, h in hessians.items()}
-    census = root / "census.json"
-    census_sha = write_json(census, dict(unit_shapes=shapes, counts=counts,
-                                        max_abs={name: 1.0 for name in hessians}))
-    entries = {}
-    for index, (name, hessian) in enumerate(hessians.items()):
-        path = root / "inputs" / f"unit-{index}.pt"
-        torch.save(dict(inputs=torch.ones(2, hessian.shape[0]), hessian=hessian, name=name,
-                        source=CANONICAL_CAPTURE[1], count=32, max_abs=1.0), path)
-        entries[name] = dict(path="inputs/" + path.name, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-    canonical = root / "capture_manifest.json"
-    manifest_sha = write_json(canonical, dict(
-        schema=CANONICAL_CAPTURE[0], status="complete",
-        identity=dict(schema=CANONICAL_CAPTURE[0], census_sha256=census_sha,
-                      units=shapes, storage_source=CANONICAL_CAPTURE[1], max_act_rows=2,
-                      calibration={k: v for k, v in provenance.items() if k != "hessian_role"}),
-        entries=entries))
-    seal = ActivationSource(hessians, provenance).capture_sha256()
-    handoff = root / "capture.references.json"
-    write_json(handoff, dict(schema=SCHEMA,
-        canonical_capture=dict(path=str(canonical), sha256=manifest_sha),
-        census=dict(path=str(census), sha256=census_sha), provenance=provenance, counts=counts,
-        hessians={name: _api().tensor_identity(h) for name, h in hessians.items()},
-        capture_sha256=seal, rows=[dict(units=sorted(hessians), capture_sha256=seal)],
-        load_policy=dict(POLICY)))
-    return handoff
-
-
 def _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, layout, *, historical=False):
     from safetensors.torch import save_file
     from tessera.serving_parts import source_identity
@@ -860,7 +825,8 @@ def _calibrated_packed_export(tmp_path, calibrated_wires, monkeypatch, layout, *
     logical.update({unit["tensor"].removesuffix(".weight"): triples[3 * unit["expert"] + roles.index(unit["projection"])]
                     for unit in units})
     hessians = {name: triple[1] for name, triple in logical.items()}
-    handoff = _canonical_handoff(tmp_path / "capture", hessians, provenance)
+    handoff = build_reference(tmp_path / "capture", H=hessians, provenance=provenance, count=32, flat=True,
+                             unit_file="unit-{index}.pt")[0]
     activation = ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE)
     identities = [exporter.cached_input_identity(producer, weight, name, None, E4M3_GRID, 1024,
                                                  activation=activation)
@@ -1195,7 +1161,8 @@ def test_committed_identity_equals_full_derivation_for_every_unit(tmp_path, cali
     provenance, triples = calibrated_wires
     exporter = _exporter()
     hessians = {f"unit{i}": triple[1] for i, triple in enumerate(triples)}
-    handoff = _canonical_handoff(tmp_path / "capture", hessians, provenance)
+    handoff = build_reference(tmp_path / "capture", H=hessians, provenance=provenance, count=32, flat=True,
+                             unit_file="unit-{index}.pt")[0]
     derive = lambda weight, unit_name, unit, grid, q256, *, activation: exporter.cached_input_identity(
         None, weight, unit_name, unit, grid, q256, activation=activation)
     digested = CachedUnitIdentity(derive, ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE), mode="digested")

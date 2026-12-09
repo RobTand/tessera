@@ -22,7 +22,7 @@ from tessera import hessian_capture
 from tessera.hessian_capture import ReferenceHessians, capture_sha256_from_units
 from tessera.manifest import ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import POLICY, SCHEMA, build_reference, reference, write_json
+from hessian_reference_support import POLICY, PROVENANCE, build_reference, reference, write_json
 from hessian_resident_binding_support import bound_source, counted, encode_kwargs
 
 
@@ -45,6 +45,25 @@ def test_public_reader_binds_commitments_without_loading_h_then_verifies_access(
     assert source.hessians.receipt()['verified_units']==['a']
     assert source.hessians.receipt()['live_payloads']==0
     source.hessians.close()
+
+
+def test_build_reference_writes_any_roster_geometry_provenance_and_count(tmp_path):
+    """#2577: the one reference writer takes any unit names and widths."""
+    H = {'q_proj': torch.eye(4)*3, 'down_proj': torch.eye(8)*5}
+    _, payload, _, _, manifest = build_reference(tmp_path/'plain', H=H)
+    assert manifest['identity']['units'] == {'q_proj': [4, 4], 'down_proj': [8, 8]}
+    assert payload['counts'] == {'q_proj': 8, 'down_proj': 8}
+    provenance = dict(PROVENANCE, model='other', fit_tokens=16)
+    custom = build_reference(tmp_path/'custom', H=H, provenance=provenance, count=5)[1]
+    source = ActivationSource.from_capture(tmp_path/'custom'/'hessian_capture.references.json',
+                                           canonical_capture=CANONICAL_CAPTURE)
+    assert source.capture_sha256() == custom['capture_sha256'] != payload['capture_sha256']
+    with source.hessians as owner:
+        assert owner.counts == {'q_proj': 5, 'down_proj': 5}
+        for name, hessian in H.items():
+            torch.testing.assert_close(owner[name], hessian, rtol=0, atol=0)
+    with pytest.raises(ValueError, match='unit_a and census_a change unit a'):
+        build_reference(tmp_path/'refused', H=H, census_a=dict(count=0))
 
 
 @pytest.fixture
@@ -272,7 +291,7 @@ with ReferenceHessians(sys.argv[1], canonical_capture=tuple(sys.argv[3:])) as ow
     pytest.param({'inputs': torch.empty(0, 5)}, 'geometry', id='input-width'),
     pytest.param({'inputs': torch.empty(0, 4, dtype=torch.float64)}, 'precision', id='input-dtype'),
     pytest.param({'inputs': torch.ones(1, 4)[:0]}, 'storage', id='input-storage'),
-    pytest.param({'hessian': torch.zeros(3, 3)}, 'geometry', id='hessian-shape'),
+    pytest.param({'hessian': torch.zeros(3, 3)}, 'Hessian geometry exceeds the declared byte bound', id='hessian-shape'),
 ])
 def test_zero_count_expert_refuses_invalid_capture(zero_count, resident, edit, match):
     handoff, _, H, _, _ = zero_count(**edit)
@@ -457,51 +476,11 @@ def test_source_change_during_mapping_load_refuses_before_return(reference,monke
 COLLECTION_SCHEMA = "tessera.hessian_capture.collection.v1"
 
 
-def _reference(root, hessians, provenance):
-    (root / "inputs").mkdir(parents=True)
-    shapes = {name: [4, 4] for name in hessians}
-    counts = {name: 8 for name in hessians}
-    census = root / "census.json"
-    census_sha = write_json(census, {"unit_shapes": shapes, "counts": counts,
-                                     "max_abs": {name: 1.0 for name in hessians}})
-    entries = {}
-    for name, H in hessians.items():
-        path = root / "inputs" / f"{name}.pt"
-        torch.save({"inputs": torch.ones(2, 4), "hessian": H, "name": name,
-                    "source": CANONICAL_CAPTURE[1], "count": 8,
-                    "max_abs": 1.0}, path)
-        entries[name] = {"path": f"inputs/{name}.pt",
-                         "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-    canonical = root / "capture_manifest.json"
-    canonical_sha = write_json(canonical, {
-        "schema": CANONICAL_CAPTURE[0], "status": "complete",
-        "identity": {"schema": CANONICAL_CAPTURE[0],
-                     "census_sha256": census_sha, "units": shapes,
-                     "storage_source": CANONICAL_CAPTURE[1], "max_act_rows": 2,
-                     "calibration": {k: v for k, v in provenance.items() if k != "hessian_role"}},
-        "entries": entries})
-    digest = ActivationSource(hessians, provenance).capture_sha256()
-    handoff = root / "capture.references.json"
-    write_json(handoff, {"schema": SCHEMA,
-        "canonical_capture": {"path": str(canonical), "sha256": canonical_sha},
-        "census": {"path": str(census), "sha256": census_sha},
-        "provenance": provenance, "counts": counts,
-        "hessians": {name: tensor_identity(H) for name, H in hessians.items()},
-        "capture_sha256": digest,
-        "rows": [{"units": sorted(hessians), "capture_sha256": digest}],
-        "load_policy": dict(POLICY)})
-    return handoff
-
-
 @pytest.fixture
 def collection(tmp_path):
-    provenance = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64,
-                  "fit_tokens": 8, "model": "fixture", "seqlen": 8,
-                  "source": "fixture", "hessian_role": "fit"}
     a = {"a": torch.eye(4) * 3, "b": torch.eye(4) * 7}
     b = {"c": torch.eye(4) * 11}
-    paths = [_reference(tmp_path / "one", a, provenance),
-             _reference(tmp_path / "two", b, provenance)]
+    paths = [build_reference(tmp_path / "one", H=a)[0], build_reference(tmp_path / "two", H=b)[0]]
     merged = a | b
     document = tmp_path / "all.collection.references.json"
     write_json(document, {"schema": COLLECTION_SCHEMA,
@@ -509,8 +488,8 @@ def collection(tmp_path):
                        for path in paths],
         "units": sorted(merged),
         "capture_sha256": capture_sha256_from_units(
-            provenance, {name: tensor_identity(H)["sha256"] for name, H in merged.items()})})
-    return document, paths, merged, provenance
+            PROVENANCE, {name: tensor_identity(H)["sha256"] for name, H in merged.items()})})
+    return document, paths, merged, dict(PROVENANCE)
 
 
 def test_collection_preserves_per_unit_cached_identity_and_lazy_uncached_read(collection, monkeypatch):
@@ -561,8 +540,8 @@ def test_collection_refuses_invalid_member_or_roster(collection, problem):
     if problem == "overlap":
         payload["references"][1] = payload["references"][0]
     elif problem == "mismatch":
-        other = _reference(document.parent / "other", {"d": torch.eye(4)},
-                           dict(provenance, seqlen=9))
+        other = build_reference(document.parent / "other", H={"d": torch.eye(4)},
+                                provenance=dict(provenance, seqlen=9))[0]
         payload["references"][1] = {"path": str(other),
                                     "sha256": hashlib.sha256(other.read_bytes()).hexdigest()}
     elif problem == "omission":
