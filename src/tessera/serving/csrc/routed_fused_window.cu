@@ -1575,7 +1575,31 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                 };
                 auto advance_micro = [&]() {
                     if constexpr (!STAGE_PREV) { prev_cur[0] = prev_nxt[0]; prev_cur[1] = prev_nxt[1]; }
+                    // False-positive #549-D (tessera#2451): value-initializing cm_nxt
+                    // moves hot-loop SASS/registers across every routed_fused_kernel.
+                    // Path proof that cm_nxt[0..1] are fully initialized before every
+                    // advance_micro() call across all instantiations:
+                    //  - load_prev unconditionally writes every field of cm[0] and cm[1]
+                    //    (MODE==2 copies cm[0] to cm[1]) before its STAGE_PREV/rate skip.
+                    //  - PAIRED: every iteration q>=0 unconditionally runs
+                    //    load_prev(kc + 1, ..., cm_nxt, false) before both calls
+                    //    (paired_k32_scope also enforces nkc = K/BK >= 6, even).
+                    //  - !PAIRED: empty launches (total_items == 0) return before run();
+                    //    host entries enforce K >= 4*BK (nk >= 4) and 1 <= k_split <= nk/2,
+                    //    so every item has nkc = floor(((ks+1)*nk)/k_split) - floor((ks*nk)/k_split) >= 2
+                    //    (routed/unsplit: nkc = nk >= 4; split dense, T2, GROUPED: nkc >= 2).
+                    //    Hence ic = 0 always enters `if (ic + 1 < nkc)` and runs load_prev
+                    //    across all three A_RING/TWO branches before advance_micro(); on the
+                    //    final ic = nkc - 1 >= 1, cm_nxt still holds iteration ic - 1's valid
+                    //    value and cm_cur is dead after loop exit.
+#if defined(__NVCC_DIAG_PRAGMA_SUPPORT__)
+#pragma nv_diagnostic push
+#pragma nv_diag_suppress 549
+#endif
                     cm_cur[0] = cm_nxt[0]; cm_cur[1] = cm_nxt[1];
+#if defined(__NVCC_DIAG_PRAGMA_SUPPORT__)
+#pragma nv_diagnostic pop
+#endif
                     if constexpr (!A_RING) a_cur = a_nxt;
                 };
                 if constexpr (PAIRED) {
