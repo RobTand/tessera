@@ -3,7 +3,7 @@
 Uploads ``metal_planes`` objects as ``mx.array`` planes and launches ``metal_kernels``.  The upload
 checks every boundary invariant once: exact dtypes, C-contiguity, 16-byte alignment, pad words
 and the FTZ scope.  So a launch checks only the activations and the ids.  A dense unit is a
-projection of one expert: one upload, one GEMV body and one NAX body serve dense and routed units.
+projection of one expert: one upload and one GEMV body serve dense and routed units.
 
 FTZ scope.  The GPU flushes FP32 subnormals to zero; ``metal_reference`` keeps them.  The upload
 refuses a ``row_scale`` in ``(0, 2^-126)`` and an E2M1 block scale ``fl32(e4m3 * global_scale)``

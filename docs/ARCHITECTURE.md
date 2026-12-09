@@ -13962,7 +13962,7 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 - `metal_ops` uploads planes once. Each buffer is checked for its exact dtype and for 16-byte alignment, and words get `PAD_WORDS` zero words after them.
   Every kernel reads `rows_p` (in `DIMS`). Tile `t` holds `hr = min(512, rows_p - 512 t)` code rows, and a column's chunk in it is `hr / 32 * rate` words at `t * tile_words + base * hr / 512`. The window prefix comes from the whole chunk of tile `t - 1`.
   `MetalArrays.require_item` refuses, by name, a GEMV `rb`, a NAX `tn` or a P1 `tn` whose items would read past `rows_p`. A P1 lane past the chunk's rows decodes nothing.
-  A dense unit is a projection of one expert, so dense and routed units use one upload, one GEMV body and one NAX body.
+  A dense unit is a projection of one expert, so dense and routed units use one upload and one GEMV body.
   E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
 - The upload refuses values that the GPU would flush to zero (FTZ): a `row_scale` in `(0, 2^-126)` and an E2M1 block scale `fl32(e4m3 * global_scale)` in `(0, 2^-125)`.
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
