@@ -51,6 +51,7 @@ import torch
 
 from .e2m1_scales import require_positive_scale, static_global_ratio
 from .errors import GrammarError
+from .fp8 import POSITIVE_FINITE_E4M3FN
 from .routed_class_dispatch import _Routing
 from .window_layout import TILE_ROWS, tiled_rows
 from .routed_fused import (
@@ -284,6 +285,15 @@ def chunk_desc(perm: torch.Tensor, n_lo: int, cols: int) -> torch.Tensor:
     return desc.to(torch.int32).contiguous()
 
 
+def lut_bytes_reason(lut: torch.Tensor) -> "str | None":
+    """``lane_planes.lut_bytes_reason``, restated here because importing
+    ``lane_planes`` would widen this module's reach (graph impact)."""
+    top = int(lut.view(torch.uint8).max()) if lut.numel() else 0
+    return None if top <= POSITIVE_FINITE_E4M3FN[-1] else (
+        f"LUT scale byte {top:#04x} is outside the finite nonnegative UE4M3 bytes "
+        f"0..{POSITIVE_FINITE_E4M3FN[-1]}, the only bytes on which signed E4M3 and UE4M3 agree")
+
+
 def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
     """Why the E2M1 library refuses a stack, or ``None`` when it serves it.
 
@@ -335,6 +345,8 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
             t = getattr(b, field)
             if t is None or tuple(t.shape) != shape or t.dtype != dtype or not t.is_contiguous():
                 return f"{name} {field} must be a contiguous {dtype} {list(shape)}"
+        if why := lut_bytes_reason(b.scale_lut_all):
+            return f"{name} {why}"
     if gate.rows != up.rows or gate.rows != down.cols:
         return f"gate rows {gate.rows}, up rows {up.rows} and down cols {down.cols} disagree"
     if gate.cols != up.cols:
@@ -897,7 +909,8 @@ def dense_role_reason(unit) -> "str | None":
     if unit.rep.perm.numel() != unit.cols:
         return f"perm must have {unit.cols} columns"
     return (perm_reason(unit.rep.perm, int(pair[2]), unit.cols)
-            or held_rows((unit.rep.words.numel(),), pair_tile_words(pair), unit.rows // 2)[1])
+            or held_rows((unit.rep.words.numel(),), pair_tile_words(pair), unit.rows // 2)[1]
+            or lut_bytes_reason(unit.scale_lut))
 
 
 def prepare_dense_role(unit, gs) -> DenseE2M1Role:
