@@ -13754,6 +13754,7 @@ ts_py_library(
         "//src/tessera:serving/contract",
         "//src/tessera:serving/dense_ownership",
         "//src/tessera:serving/scheme",
+        ":export_moe_write_support",
         ":export_serving_support",
     ],
 )
