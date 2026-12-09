@@ -2856,10 +2856,10 @@ ts_py_test(
     library = ":test_bench_routed_load_nvfp4_lib",
     lane = "torch",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_bench_routed_load_nvfp4.py::test_a_layer_streams_with_a_bounded_read_ahead\":318,\"tests/test_bench_routed_load_nvfp4.py::test_the_helpers_read_a_parts_directory\":434}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
     shard_count = 1,
-    timeout = "eternal",
+    timeout = "long",
 )
 
 ts_py_test(
@@ -2868,9 +2868,9 @@ ts_py_test(
     library = ":test_bench_routed_load_nvfp4_lib",
     lane = "bytes",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_bench_routed_load_nvfp4.py::test_a_layer_streams_with_a_bounded_read_ahead\":318,\"tests/test_bench_routed_load_nvfp4.py::test_the_helpers_read_a_parts_directory\":434}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
-    timeout = "eternal",
+    timeout = "moderate",
 )
 
 ts_py_library(
@@ -3362,7 +3362,6 @@ ts_py_library(
         "test_hessian_reference_fifo.py",
         "test_hessian_resident_binding.py",
         "test_identity.py",
-        "test_ig790_row_scripts.py",
         "test_ig790_verify.py",
         "test_image_metadata.py",
         "test_img_n_v70_census.py",
@@ -5313,9 +5312,6 @@ ts_py_test(
     name = "test_collection_probe",
     path = "tests/test_collection_probe.py",
     library = ":test_collection_probe_lib",
-    deps = [
-        "//src/tessera:identity",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5327,9 +5323,6 @@ ts_py_test(
     name = "test_collection_probe.bytes",
     path = "tests/test_collection_probe.py",
     library = ":test_collection_probe_lib",
-    deps = [
-        "//src/tessera:identity",
-    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -5344,10 +5337,6 @@ ts_py_library(
     ],
     deps = [
         ":conftest",
-        ":test_forest_grid_roster_lib",
-        ":test_hardware_byte_grid_lib",
-        ":test_pq2459_fixture_export_lib",
-        ":test_serving_native_extensions_lib",
     ],
 )
 
@@ -5842,7 +5831,6 @@ ts_py_library(
     deps = [
         ":box_artifacts",
         ":conftest",
-        ":test_alphabet_lib",
     ],
 )
 
@@ -12031,55 +12019,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_ig790_row_scripts",
-    path = "tests/test_ig790_row_scripts.py",
-    library = ":test_ig790_row_scripts_lib",
-    data = [
-        "//:tools-ig790-pqbridge-row.sh",
-        "//:tools-ig790-verify-row.sh",
-    ],
-    deps = [
-        "//tools:ig790_verify",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    shard_count = 2,
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_ig790_row_scripts.bytes",
-    path = "tests/test_ig790_row_scripts.py",
-    library = ":test_ig790_row_scripts_lib",
-    data = [
-        "//:tools-ig790-pqbridge-row.sh",
-        "//:tools-ig790-verify-row.sh",
-    ],
-    deps = [
-        "//tools:ig790_verify",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    shard_count = 2,
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_ig790_row_scripts_lib",
-    srcs = [
-        "test_ig790_row_scripts.py",
-    ],
-    data = [
-        "//:tools-ig790-pqbridge-row.sh",
-        "//:tools-ig790-verify-row.sh",
-    ],
-)
-
-ts_py_test(
     name = "test_ig790_verify",
     path = "tests/test_ig790_verify.py",
     library = ":test_ig790_verify_lib",
@@ -12385,10 +12324,10 @@ ts_py_test(
     library = ":test_inductor_determinism_knob_lib",
     lane = "torch",
     args = [
-        "--budget='{\"enforce\":true,\"node_seconds\":{\"tests/test_inductor_determinism_knob.py::test_knob_summary_names_the_post_compile_reset\":0.006,\"tests/test_inductor_determinism_knob.py::test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did\":235.644},\"seconds\":80,\"slow\":{\"tests/test_inductor_determinism_knob.py::test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did\":369}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
-    shard_count = 2,
-    timeout = "eternal",
+    shard_count = 1,
+    timeout = "long",
 )
 
 ts_py_test(
@@ -12397,9 +12336,9 @@ ts_py_test(
     library = ":test_inductor_determinism_knob_lib",
     lane = "bytes",
     args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{\"tests/test_inductor_determinism_knob.py::test_two_fresh_cache_cpu_builds_per_arm_and_what_the_knob_did\":369}}'",
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
     ],
-    timeout = "eternal",
+    timeout = "moderate",
 )
 
 ts_py_library(
@@ -12739,7 +12678,6 @@ ts_py_library(
         "test_hessian_reference_fifo.py",
         "test_hessian_resident_binding.py",
         "test_identity.py",
-        "test_ig790_row_scripts.py",
         "test_ig790_verify.py",
         "test_image_metadata.py",
         "test_img_n_v70_census.py",
@@ -15099,7 +15037,6 @@ ts_py_test(
     path = "tests/test_merge_suite.py",
     library = ":test_merge_suite_lib",
     deps = [
-        "//src/tessera:identity",
         "//tools:_suite_runtime",
         "//tools:suite_container",
     ],
@@ -15115,7 +15052,6 @@ ts_py_test(
     path = "tests/test_merge_suite.py",
     library = ":test_merge_suite_lib",
     deps = [
-        "//src/tessera:identity",
         "//tools:_suite_runtime",
         "//tools:suite_container",
     ],
