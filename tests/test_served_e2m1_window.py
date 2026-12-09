@@ -134,7 +134,7 @@ def test_fused_routed_launch_price_counts_actual_native_table_tensors():
     from tessera.unit_artifact import parse_unit_artifact
     from tessera.routed_fused_e2m1 import projection_tables
     from tessera.serving_parts import routed_fused_unit_bytes
-    parsed = parse_unit_artifact(_encode(1024, STRUCTURE_ROUTED_MOE, 256, 256).blob)
+    parsed = parse_unit_artifact(_encode(1024, STRUCTURE_ROUTED_MOE, cols=256).blob)
     rep = pack_bitstream(parsed.unit.body_bits, tuple(parsed.unit.rates))
     bundle = SimpleNamespace(experts=2, cols=256,
         perm_all=rep.perm.reshape(1, -1).expand(2, -1).contiguous(),
