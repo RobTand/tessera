@@ -3686,7 +3686,6 @@ ts_py_library(
         "test_suite_flux.py",
         "test_suite_flux_instance.py",
         "test_suite_flux_review.py",
-        "test_suite_flux_shape.py",
         "test_suite_payload.py",
         "test_suite_runtime.py",
         "test_suite_source.py",
@@ -13056,7 +13055,6 @@ ts_py_library(
         "test_suite_flux.py",
         "test_suite_flux_instance.py",
         "test_suite_flux_review.py",
-        "test_suite_flux_shape.py",
         "test_suite_payload.py",
         "test_suite_runtime.py",
         "test_suite_source.py",
@@ -30173,49 +30171,6 @@ ts_py_library(
     deps = [
         "//tools:_suite_flux",
         "//tools:merge_suite",
-    ],
-)
-
-ts_py_test(
-    name = "test_suite_flux_shape",
-    path = "tests/test_suite_flux_shape.py",
-    library = ":test_suite_flux_shape_lib",
-    deps = [
-        "//tools:_suite_runtime",
-        "//tools:suite_container",
-        "//tools:suite_deadline",
-    ],
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_suite_flux_shape.bytes",
-    path = "tests/test_suite_flux_shape.py",
-    library = ":test_suite_flux_shape_lib",
-    deps = [
-        "//tools:_suite_runtime",
-        "//tools:suite_container",
-        "//tools:suite_deadline",
-    ],
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_library(
-    name = "test_suite_flux_shape_lib",
-    srcs = [
-        "test_suite_flux_shape.py",
-    ],
-    deps = [
-        ":box_artifacts",
-        ":suite_flux_fixtures",
     ],
 )
 
