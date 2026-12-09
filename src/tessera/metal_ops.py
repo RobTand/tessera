@@ -34,12 +34,11 @@ from .window_layout import TILE_ROWS
 ALIGN = 16
 FP32_TINY = float(np.finfo(np.float32).tiny)
 FP16_MAX = float(np.finfo(np.float16).max)
-#: dense dispatch (in-hold AC A/B, docs/measurements/2026-12-07-metal-m5pro-perf.md): the GEMV serves M <= MT_MAX
-#: (and K off the NAX grain), P2 the M below P1_M_MIN, P1 the rest.  P1_M_MIN is the least measured M from which P1
-#: is no slower than P2 on the six units timed (512, 2048, 7168, 8192 and 128000 x 2048; 2048 x 7168), including
-#: the one-eval-per-pass checks on the first four units and 2048 x 7168 E4M3; E2M1 at 24 lost 3.6 % on 512 x 2048
+#: dense dispatch: the GEMV serves M <= MT_MAX (and K off the NAX grain), P1 the rest.  Measured in the regime mlx-lm
+#: serves (one mx.eval per forward over a dependent chain of distinct layers, docs/measurements/
+#: 2026-12-09-metal-dense-serving-regime.md): P1 beats P2 in every cell from M = 5 to 24, on every unit and family
 LANE_ACC, MT_MAX, RB_MAX = 64, 4, 32
-GEMV_M_MAX, P1_M_MIN = MT_MAX, {mk.FAM_BF16: 24, mk.FAM_E4M3: 24, mk.FAM_E2M1: 32}
+GEMV_M_MAX = MT_MAX
 #: routed crossover: grouped NAX serves a call whose expected pairs per expert ``T k / E`` pass the family's value,
 #: the decode path the rest (NAX tm 16 up to M_e = ceil(T k / E) = 16, tm 32 above).  In-hold A/B on Qwen4 and
 #: LFM2.5, both arm orders, 4 and all calls per eval (docs/measurements/2026-12-09-metal-routed-crossover.md): E4M3
@@ -341,7 +340,7 @@ def metal_gather_rows(arrs: MetalArrays, ids, out_dtype=mx.float32) -> mx.array:
 
 
 # ---------------------------------------------------------------------------
-# dense: the GEMV for M <= GEMV_M_MAX, P2 (NAX from threadgroup memory) below P1_M_MIN, P1 at and above
+# dense: the GEMV for M <= GEMV_M_MAX, P1 above
 # ---------------------------------------------------------------------------
 
 
@@ -357,10 +356,8 @@ def gemv_cfg(arity: int, m: int) -> mk.DecodeCfg:
 
 
 def dense_path(arrs: MetalArrays, m: int) -> str:
-    """``gemv`` for M <= GEMV_M_MAX (or K off the NAX grain), ``p2`` below the family's P1_M_MIN, else ``p1``."""
-    if m <= GEMV_M_MAX or arrs.cols % mk.KT:
-        return "gemv"
-    return "p2" if m < P1_M_MIN[arrs.fam] else "p1"
+    """``gemv`` for M <= GEMV_M_MAX (or K off the NAX grain), else ``p1``."""
+    return "gemv" if m <= GEMV_M_MAX or arrs.cols % mk.KT else "p1"
 
 
 def _decode(kind: str, item: str, projs, cfg: mk.DecodeCfg, x2: mx.array, routing: dict, n_items: int,
@@ -408,18 +405,6 @@ def _nax(kind: str, item: str, projs, x2: mx.array, routing: dict, n_items: int,
                 output_shapes=[(n_out, first.rows)], output_dtypes=[out_dtype])[0]
 
 
-def p2_tm(m: int) -> int:
-    return min(64, max(16, _pow2(m)))
-
-
-def metal_dense_fused(arrs: MetalArrays, x2: mx.array, out_dtype, tm: "int | None" = None,
-                      tn: int = TAIL_ROWS) -> mx.array:
-    """Path P2: per K step, decode B and gather A into threadgroup memory, then matmul2d; nothing decoded leaves the core."""
-    m = x2.shape[0]
-    tm = tm or p2_tm(m)
-    return _nax("linear", "dense", (arrs,), x2, {}, -(-m // tm), m, out_dtype, tm, tn, M=m)
-
-
 def metal_dense_prefill(arrs: MetalArrays, x2: mx.array, out_dtype, chunk_bytes: "int | None" = None) -> mx.array:
     """Path P1: decode tiles into a ``[K, n]`` device chunk, matmul2d it, scale, store; chunk by chunk."""
     m, k = x2.shape
@@ -465,7 +450,7 @@ def metal_dense(arrs: MetalArrays, x: mx.array, out_dtype=None) -> mx.array:
     if m == 0:
         return mx.zeros((*lead, arrs.rows), out_dtype)
     path = dense_path(arrs, m)
-    run = {"gemv": metal_dense_gemv, "p2": metal_dense_fused, "p1": metal_dense_prefill}[path]
+    run = {"gemv": metal_dense_gemv, "p1": metal_dense_prefill}[path]
     return run(arrs, x2, out_dtype).reshape(*lead, arrs.rows)
 
 
