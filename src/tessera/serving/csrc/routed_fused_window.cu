@@ -2638,8 +2638,8 @@ constexpr int HALF_ROWS = 2 * HALF_T;           // weight rows per half
 constexpr int BN = 2 * HALF_ROWS;               // B rows per item
 constexpr int TILE_TUPLES = TILE_ROWS;          // the wire's tile: 512 tuples, 16 * rate words per column
 constexpr int TILE_WROWS = 2 * TILE_TUPLES;     // 1024 weight rows
-// The routed layout cuts its last tile to whole 128-tuple items (``rows_p``,
-// tessera#2694): one down item of BN rows, and an even piece count, so every
+// The routed and dense layouts cut their last tile to whole 128-tuple items (``rows_p``,
+// tessera#2694): one item of BN rows, and an even piece count, so every
 // column of the cut tile starts 16-byte aligned (``copy_half``).
 constexpr int TAIL_TUPLES = 2 * HALF_T;
 static_assert(TILE_TUPLES % TAIL_TUPLES == 0 && PIECES_PER_TILE == 8, "the cut tile is whole items of a tile");
@@ -4526,12 +4526,15 @@ void dense_forward_fp4(
     const int64_t M = hi.size(0);
     const int64_t K = 2 * hi.size(1);
     // Rows need not fill the last 256-row block: the launch decodes the whole
-    // block from the wire's padded tile and writes rows below N only.  A
-    // multiple of 32 keeps the plane's 16-byte parts whole.
+    // block from the role's words, which hold whole blocks, and writes rows
+    // below N only.  A multiple of 32 keeps the plane's 16-byte parts whole.
     check_wire(K, tile_words, slot_words, RATE_MAX);
     TORCH_CHECK(N > 0 && N <= CLAIM_MAX && N % 32 == 0, "the role's rows must be a positive multiple of 32");
-    // A dense role keeps whole tiles (``prepare_window_lut_compact``'s default).
-    const int64_t rows_p = ceil_blocks(N / 2, fp4::TILE_TUPLES) * fp4::TILE_TUPLES;
+    // The role's extent is its word count (``held_rows``); check_projection judges it.
+    const int64_t held = words.dim() == 2 ? words.size(1) : 0;
+    const int64_t rows_p = held * fp4::TILE_TUPLES / tile_words;
+    TORCH_CHECK(rows_p * tile_words == held * fp4::TILE_TUPLES, "the role's ", held, " words are not whole tuples at ",
+                tile_words, " words per ", fp4::TILE_TUPLES, " tuples");
     fp4::check_projection(words, codes, init, has_init, plane, lut, ratio, runs, dsc, 1, K, N, tile_words, rows_p,
                           "the role");
     auto executed = terms.counters(M, 1);

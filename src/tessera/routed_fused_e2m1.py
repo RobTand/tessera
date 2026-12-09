@@ -96,7 +96,9 @@ __all__ = [
     "dense_role_reason",
     "dense_k_split",
     "dense_split_max",
+    "e2m1_tail",
     "fused_routed_e2m1_supported",
+    "held_rows",
     "prepare_dense_role",
     "prepare_dense_roles",
     "projection_tables",
@@ -119,8 +121,8 @@ WORD_STAGES = 3
 #: A dense projection's rows are a multiple of this: one 16-byte part of the
 #: LUT16 plane's row run (two rows per byte).
 DENSE_ROWS = 32
-#: The routed stack's last tile holds whole items of this many tuples
-#: (``fp4::TAIL_TUPLES``, tessera#2694): one down item of ``BN`` rows, and an
+#: The last tile of a routed stack or dense role holds whole items of this
+#: many tuples (``fp4::TAIL_TUPLES``, tessera#2694): one item of ``BN`` rows, and an
 #: even 64-tuple piece count, so each column of the cut tile starts 16-byte
 #: aligned for the kernel's copies.
 TAIL_TUPLES = BN // 2
@@ -353,17 +355,29 @@ def fused_routed_e2m1_supported(gate, up, down) -> "str | None":
     return None
 
 
+def e2m1_tail(rdna: bool) -> int:
+    """The ``tail`` of an E2M1 unit that an NVFP4 intake prepares
+    (``compact_prep``): the RDNA repack reads whole tiles, and the CUDA dense
+    and routed launches read a last tile cut to whole items (tessera#2694)."""
+    return TILE_ROWS if rdna else TAIL_TUPLES
+
+
 def resident_rows(bundle) -> "tuple[int | None, str | None]":
-    """``(rows_p, None)``: the tuples each expert's words hold, from its word
-    count -- whole ``TILE_ROWS``-tuple tiles, then whole ``TAIL_TUPLES`` items
-    up to the last tuple, at most a whole tile (tessera#2694) -- or ``(None,
-    reason)``."""
-    totals = sorted({int(t) for t in bundle.total_words.reshape(-1).tolist()})
-    tile_words, code_rows = int(bundle.tile_words.reshape(-1)[0]), int(bundle.rows) // 2
+    """:func:`held_rows` of a routed stack: the tuples each expert's words hold."""
+    return held_rows(bundle.total_words.reshape(-1).tolist(), int(bundle.tile_words.reshape(-1)[0]),
+                     int(bundle.rows) // 2)
+
+
+def held_rows(totals, tile_words: int, code_rows: int) -> "tuple[int | None, str | None]":
+    """``(rows_p, None)``: the tuples that one word count in ``totals`` holds
+    -- whole ``TILE_ROWS``-tuple tiles, then whole ``TAIL_TUPLES`` items up to
+    the last of ``code_rows`` tuples, at most a whole tile (tessera#2694) --
+    or ``(None, reason)``."""
+    totals = sorted({int(t) for t in totals})
     rows_p, rem = divmod(totals[0] * TILE_ROWS, tile_words)
     if (len(totals) != 1 or rem or rows_p % TAIL_TUPLES
             or not tiled_rows(code_rows, TAIL_TUPLES) <= rows_p <= tiled_rows(code_rows)):
-        return None, (f"experts hold {totals} words each; the lane reads one count of whole "
+        return None, (f"{totals} words each: the launch reads one count of whole "
                       f"{TAIL_TUPLES}-tuple items at {tile_words} words per {TILE_ROWS} tuples, "
                       f"holding the {code_rows} tuples within their last tile")
     return rows_p, None
@@ -856,7 +870,8 @@ def dense_role_reason(unit) -> "str | None":
     The rows must be a multiple of 32 (``DENSE_ROWS``, one 16-byte part of
     the scale plane); they need not fill the last 256-row block, so GLM-5.3's
     DSA indexer ``wk`` (128 rows) and ``weights_proj`` (32) and a vocab-parallel
-    ``lm_head`` (77,440 rows per rank at TP2) are in."""
+    ``lm_head`` (77,440 rows per rank at TP2) are in.  The rows, the columns
+    and a tile's words must fit int32, as the native launch indexes them."""
     from .kernel_window_gemv import require_legacy_word_layout
     try:
         require_legacy_word_layout(getattr(unit.rep, "word_layout", "legacy"),
@@ -873,12 +888,16 @@ def dense_role_reason(unit) -> "str | None":
     why = e2m1_shape_reason(unit.rows, unit.cols)
     if why is not None:
         return why
+    if max(int(unit.rows), int(unit.cols), int(unit.rep.tile_words)) > torch.iinfo(torch.int32).max:
+        return (f"{unit.rows} rows, {unit.cols} columns and {unit.rep.tile_words} words per tile: "
+                "the native E2M1 launch indexes each in int32")
     pair, why = run_pair(unit.rep.runs, unit.cols)
     if pair is None:
         return why
     if unit.rep.perm.numel() != unit.cols:
         return f"perm must have {unit.cols} columns"
-    return perm_reason(unit.rep.perm, int(pair[2]), unit.cols)
+    return (perm_reason(unit.rep.perm, int(pair[2]), unit.cols)
+            or held_rows((unit.rep.words.numel(),), pair_tile_words(pair), unit.rows // 2)[1])
 
 
 def prepare_dense_role(unit, gs) -> DenseE2M1Role:

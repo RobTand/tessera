@@ -121,6 +121,10 @@ def rdna_unit_refusal(unit, *, family: str) -> str | None:
     if getattr(unit, "row_offset", 0) and getattr(unit, "initial_state", None) is None:
         return "a row cut requires initial_state"
     if family == "e2m1":
+        from ..window_geometry import TILE_ROWS
+        if rep.rows_p != rep.n_tiles * TILE_ROWS:
+            return (f"RDNA repacking reads whole {TILE_ROWS}-tuple tiles, and this unit's last tile holds "
+                    f"{rep.rows_p - (rep.n_tiles - 1) * TILE_ROWS} (a CUDA E2M1 unit, ``routed_fused_e2m1.e2m1_tail``)")
         if not hasattr(unit, "scale_plane"):
             return "e2m1 requires a WindowLutUnit with scale_plane"
         if getattr(unit, "arity", None) != 2 or getattr(unit, "half", None) != 16:

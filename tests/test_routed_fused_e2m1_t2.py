@@ -37,7 +37,8 @@ def _unit(blob, **cut):
     from tessera.compact_prep import prepare_window_lut_compact
     from tessera.unit_artifact import parse_compact_wire
 
-    return prepare_window_lut_compact(parse_compact_wire(blob, device="cuda"), device="cuda", **cut)
+    return prepare_window_lut_compact(parse_compact_wire(blob, device="cuda"), device="cuda",
+                                      **{"tail": window.TAIL_TUPLES, **cut})
 
 
 def _ref_weight(blob):
