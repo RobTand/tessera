@@ -339,13 +339,6 @@ def test_the_bazel_runner_gives_pytest_no_secret(tmp_path):
     assert environment['PATH'] == '/bin'
 
 
-def test_the_hosted_gate_gives_pytest_no_secret():
-    gate_run = _load('gate_run', 'tools/ci/gate_run.py')
-    environment = gate_run.without_secrets(dict(SECRETS, PATH='/bin'))
-    assert sorted(set(SECRETS) & set(environment)) == []
-    assert environment['PATH'] == '/bin'
-
-
 def test_no_target_timeout_cuts_off_its_slowest_recorded_node():
     build_files = _load('build_files', 'tools/bazel/build_files.py')
     durations, quarantine, _ = build_files.gate_tables(ROOT)

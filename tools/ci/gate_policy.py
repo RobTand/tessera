@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The merge gate's base-relative policies, kept from the hosted gate (#1589).
 
-Per-test budgets and the shrink-only slow list may not grow against the base
-(tools/ci/gate_run.py), and quarantine grows only in a change of its own, with
-an open owner issue for every entry (tools/ci/gate_select.py). Exit 0 pass,
-1 policy failure, 75 no verdict.
+Per-test budgets and the shrink-only slow list may not grow against the base,
+and quarantine grows only in a change of its own, with an open owner issue for
+every entry (tools/ci/gate_select.py). Exit 0 pass, 1 policy failure, 75 no
+verdict.
 """
 from __future__ import annotations
 
@@ -16,8 +16,28 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/ci'))
-import gate_run  # noqa: E402
+import gate_budget  # noqa: E402
 import gate_select  # noqa: E402
+
+BUDGET = 'tools/ci/gate_budget.json'
+
+
+def budget_policy(root, base):
+    """Refuse a budget table that grows, or stops enforcing, against `base`."""
+    current = baseline = gate_budget._budget_limits(json.loads((root / BUDGET).read_text()))
+    # Check the commit separately: an unavailable target is not a bootstrap.
+    if subprocess.run(['git', 'cat-file', '-e', f'{base}^{{commit}}'], cwd=root, capture_output=True).returncode:
+        raise RuntimeError('budget target commit is unavailable: ' + base)
+    if subprocess.run(['git', 'ls-tree', base, '--', BUDGET], cwd=root, text=True,
+                      capture_output=True, check=True).stdout.strip():
+        baseline = gate_budget._budget_limits(json.loads(subprocess.run(
+            ['git', 'show', f'{base}:{BUDGET}'], cwd=root, text=True, capture_output=True, check=True).stdout))
+    if baseline.get('enforce', False) and not current.get('enforce', False):
+        raise gate_budget.BudgetFailure('Enforced test budgets may not be disabled')
+    if (current['seconds'] > baseline['seconds'] or
+            not current['slow'].keys() <= baseline['slow'].keys() or
+            any(limit > baseline['slow'][name] for name, limit in current['slow'].items())):
+        raise gate_budget.BudgetFailure('Test budgets and the explicit slow list may not grow versus the target')
 
 
 def main(argv=None):
@@ -25,7 +45,7 @@ def main(argv=None):
     parser.add_argument('--base', required=True)
     args = parser.parse_args(argv)
     try:
-        gate_run._budget_policy(ROOT, args.base)
+        budget_policy(ROOT, args.base)
         entries = gate_select.exclusion_entries(json.loads((ROOT / gate_select.QUARANTINE_PATH).read_text()))
         unknown = {row['target'].split('::', 1)[0] for row in entries} - set(gate_select.population(ROOT))
         if unknown:
@@ -36,7 +56,7 @@ def main(argv=None):
         gate_select.quarantine_policy(entries, gate_select.exclusion_entries(baseline)
                                       if baseline is not None else None, changed)
         gate_select.check_quarantine_owners(entries)
-    except (ValueError, gate_run.BudgetFailure) as error:
+    except ValueError as error:
         print('GATE_POLICY_FAILURE: ' + str(error), file=sys.stderr)
         return 1
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
