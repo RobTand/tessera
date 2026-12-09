@@ -617,6 +617,7 @@ def test_the_reduce_launch_split_prices_whole_waves():
 def test_the_unsplit_launch_is_priced_at_its_wide_superblock(monkeypatch):
     """tessera#2660: from M = 65 the unsplit one-term E4M3 launch decodes each block once at 128 routes, a
     split one once per 64.  GB10 (Flux f6sAm4X8xby), 4096 x 6144, M = 65: 167.9 us unsplit, 244.8 us at S = 2."""
+    monkeypatch.delenv(rf.ENV_WIDE, raising=False)
     n, k, m, launched = 4096, 6144, 65, []
     monkeypatch.setattr(rf, "_ext", lambda library: types.SimpleNamespace(
         dense_forward=lambda *a: launched.append(a[13])))
@@ -627,6 +628,26 @@ def test_the_unsplit_launch_is_priced_at_its_wide_superblock(monkeypatch):
         has_init=None, wscale=None, runs=None, bdesc=None, tile_words=16 * k * 1088 // 256, slot_words=12)
     rf.dense_forward(role, torch.zeros(m, k), torch.ones(m), torch.empty(m, n), torch.zeros(1))
     assert launched == [1]
+
+
+def test_the_two_term_reduce_launch_is_priced_at_its_library_superblock(monkeypatch):
+    """tessera#2673: the two-term reduce launch (``dense_forward_t2``) prices ``S = 1`` at its own library's
+    superblock.  4096 x 6144 at q256 1088 is 32 blocks of ``wire / 32 = 417,792`` B; at M = 33 the E4M3
+    instruction runs 128 routes (64 two-term rows), so ``S = 1`` is 32 items, one wave on 48 SMs.  The f16
+    instruction has no wide superblock: 64 items at ``S = 1`` take two waves, and the bandwidth model's
+    minimum is ``S = 3`` (4 waves of 139,264 B + 7,300 B items, plus the fp32 pair partials)."""
+    monkeypatch.delenv(rf.ENV_WIDE, raising=False)
+    n, k, m, launched = 4096, 6144, rf.BM_T2 + 1, []
+    monkeypatch.setattr(rf, "_ext", lambda library: types.SimpleNamespace(
+        dense_forward_roles_t2=lambda *a: launched.append((a[12], a[16]))))
+    monkeypatch.setattr(rf, "_sm_count", lambda index: 48)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    for table in (torch.uint8, torch.int16):
+        role = rf.FusedDenseWindowRole(
+            family="e4m3", rows=n, cols=k, words=None, table16=torch.zeros(1, dtype=table), init=None,
+            has_init=None, wscale=None, runs=None, bdesc=None, tile_words=16 * k * 1088 // 256, slot_words=12)
+        rf.dense_forward_t2(role, torch.zeros(2, m, k), torch.ones(2, m), torch.empty(m, n), torch.zeros(1))
+    assert launched == [(1, rf.BM_WIDE), (3, rf.BM)]
 
 
 @pytest.mark.parametrize("two_term", [False, True], ids=["T1", "T2"])
