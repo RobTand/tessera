@@ -120,6 +120,7 @@ def test_refresh_counts_served_e2m1_window_without_rewriting_wire(tmp_path):
     safetensors = pytest.importorskip("safetensors.torch")
     from experiments.refresh_native_resident_manifest import refresh
     from tessera.alphabet import E2M1_GRID, tuple_grid
+    from tessera.resident_pricing import E2M1_TAIL_TUPLES
     from tessera.export import encode_linear, served_recipe
     from tessera.fused_frame import pack_fused
 
@@ -148,7 +149,8 @@ def test_refresh_counts_served_e2m1_window_without_rewriting_wire(tmp_path):
     refresh(source, output)
 
     updated = json.loads((output / "tessera_serving_manifest.json").read_text())
-    expected = 4 + 512 * 256 * 2 // 8 + 16384 + 256 + 16 + 1024 + 64 + 4 + 4 + 32
+    # 16 tuples are held in one item of the cut last tile (tessera#2696).
+    expected = 4 + E2M1_TAIL_TUPLES * 256 * 2 // 8 + 16384 + 256 + 16 + 1024 + 64 + 4 + 4 + 32
     assert updated["modules"]["model.proj"]["resident_bytes_resident_mode"] == expected
     assert updated["totals"]["resident_mode_bytes"] == expected
     assert (source / "tessera_serving_manifest.json").read_bytes() == manifest_bytes

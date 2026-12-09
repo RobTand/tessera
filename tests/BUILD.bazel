@@ -27335,6 +27335,7 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:export",
         "//src/tessera:fused_frame",
+        "//src/tessera:resident_pricing",
         "//src/tessera:serving_parts",
     ],
 )
