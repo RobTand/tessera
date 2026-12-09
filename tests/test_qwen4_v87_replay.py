@@ -104,8 +104,15 @@ def test_ladder(scope, contract, arm):
             else:
                 mixed[structure][owner] = rungs
 
-        assert set(mixed["dense"]) == {"language_model.model.layers.0.mlp.shared_expert.gate_up_proj",
-                                       "language_model.model.layers.3.self_attn.qkv_proj"}
+        gate_up, qkv = {
+            "bf16": ([640, 1152], [1024, 2560, 3072]),
+            "e4m3-t2": ([640, 1152], [512, 1024, 1536]),
+            "e2m1-t2": ([512, 896], [384, 640, 896]),
+        }[arm]
+        assert mixed["dense"] == {
+            "language_model.model.layers.0.mlp.shared_expert.gate_up_proj": gate_up,
+            "language_model.model.layers.3.self_attn.qkv_proj": qkv,
+        }
         assert list(mixed["routed_moe"].values()) == ([[640, 896]] if arm == "e2m1-t2" else [[768, 1024]])
         assert {key[1] for key in launches} == {"dense", "routed_moe"}
         for (family, structure, operator, symbol, decoder), rungs in launches.items():
@@ -158,4 +165,3 @@ def test_parallel_lm_head(scope, contract, arm, rung):
         for record in receipt[regime + "_records"]:
             assert record["state"] == "served" and record["reason"] is None
             assert all(record[k] == item[k] for k in ("kind", "shape", "contract", "policy", "symbol", "decoder"))
-
