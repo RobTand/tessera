@@ -1,4 +1,4 @@
-"""Run one gate test file in one lane as tools/ci/gate_run.py runs a hosted shard.
+"""Run one gate test file in one lane, in one Bazel test action.
 
 pytest runs from the repository root with tests/conftest.py, pyproject.toml,
 the gate's environment, its collection plugin, its node-level quarantine and
@@ -342,7 +342,7 @@ def main():
             pytest_options += ['--gate-shard-costs', json.dumps([median(measured.values()), measured])]
         elif config['slow']:
             pytest_options += ['--gate-shard-costs', json.dumps([config['seconds'], config['slow']])]
-    # The repository root, as gate_run passes it: gate_collect keeps only the
+    # The repository root: gate_collect keeps only the
     # assigned file, and tests/conftest.py's collect_ignore applies, which a
     # file named on the command line would bypass.
     command = [sys.executable, '-m', 'pytest', str(root), '-q', '-ra', '--durations=10',
@@ -413,8 +413,8 @@ def main():
             (outputs / 'inventory.json').write_text(json.dumps(dict(record, collected=False, nodes={})))
             return 0 if status in (0, 5) else status
         if status == 5:
-            # gate_run's rule: no collected test, such as a module-level
-            # importorskip, or a shard that holds no group of a small file.
+            # No collected test passes: a module-level importorskip, or a
+            # shard that holds no group of a small file.
             status = 0
         warnings = []
         if any(outcome != 'skipped' for outcome in nodes.values()):
