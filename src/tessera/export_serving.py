@@ -2804,22 +2804,32 @@ def claim_export_outputs(resources, output, twin=None, *, fresh):
         directories.pop_all()
 
 
+def _file_identity(status):
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
 class VerifiedShards:
-    """Stage and hash the same bytes before giving safetensors a private path.
+    """Hash each source shard through the descriptor that safetensors then reads.
+
+    Nothing is copied (tessera#2686). Staging opens the shard once, hashes it
+    through that descriptor and checks its planned geometry; ``open`` gives
+    safetensors the descriptor's ``/dev/fd`` path, so a rename over the source
+    path cannot swap the bytes. The reference is not immutable: ``discard``,
+    after the shard's last read, refuses a source path whose identity (device,
+    inode, size, mtime, ctime) moved since staging -- an in-place write is
+    refused, not prevented.
 
     Opening a shard also starts staging the shards after it in ``order`` -- the
     order the export opens them -- on a pool, while their bytes fit in
-    ``ahead_bytes``, so their copy and hash run while this shard's units do.
-    A failed stage is never kept: opening the shard stages it again, so a full
-    disk that a discard has since freed does not end the export, and a refusal
-    surfaces when its own shard is opened.
+    ``ahead_bytes``, so their reads and hashes run while this shard's units do.
+    A failed stage is never kept: opening the shard stages it again, and a
+    refusal surfaces when its own shard is opened.
     """
 
-    def __init__(self, source, directory, digests, inspected_shapes, order=(), ahead_bytes=0):
+    def __init__(self, source, digests, inspected_shapes, order=(), ahead_bytes=0):
         from concurrent.futures import ThreadPoolExecutor
 
         self.source = source
-        self.directory = Path(directory)
         self.digests = digests
         self.inspected_shapes = inspected_shapes
         self.order = list(order)
@@ -2828,22 +2838,22 @@ class VerifiedShards:
         self._pool = ThreadPoolExecutor(default_intake_threads(), thread_name_prefix="stage-shard")
 
     def _stage(self, shard):
-        staged = self.directory / shard
+        handle = (self.source / shard).open("rb")
         try:
+            identity = _file_identity(os.fstat(handle.fileno()))
             digest = hashlib.sha256()
-            with (self.source / shard).open("rb") as src, staged.open("xb") as dst:
-                while block := src.read(8 * 1024 * 1024):
-                    digest.update(block)
-                    dst.write(block)
+            while block := handle.read(8 * 1024 * 1024):
+                digest.update(block)
             if digest.hexdigest() != self.digests[shard]:
                 raise ValueError(f"source changed during export: source shard digest mismatch for {shard}")
-            with safe_open(str(staged), framework="pt") as handle:
+            with safe_open(f"/dev/fd/{handle.fileno()}", framework="pt") as opened:
                 for name, shape in self.inspected_shapes[shard].items():
-                    if tuple(handle.get_slice(name).get_shape()) != shape:
+                    if tuple(opened.get_slice(name).get_shape()) != shape:
                         raise ValueError(f"source shard geometry differs from planning: {name}")
         except BaseException:
-            staged.unlink(missing_ok=True)
+            handle.close()
             raise
+        return handle, identity
 
     def _submit(self, shard):
         self._staged[shard] = self._pool.submit(self._stage, shard)
@@ -2862,16 +2872,28 @@ class VerifiedShards:
                 break
             if name not in self._staged:
                 self._submit(name)
-        self._staged[shard].result()
-        return safe_open(str(self.directory / shard), framework="pt")
+        handle, _identity = self._staged[shard].result()
+        return safe_open(f"/dev/fd/{handle.fileno()}", framework="pt")
 
     def discard(self, shard):
-        (self.directory / shard).unlink()
-        del self._staged[shard]
+        """After the shard's last read: refuse a source path that moved since staging."""
+        handle, identity = self._staged.pop(shard).result()
+        path = self.source / shard
+        try:
+            with path.open("rb") as current:  # a fresh open revalidates NFS attributes
+                if _file_identity(os.fstat(current.fileno())) != identity:
+                    raise ValueError(f"source changed during export: {path}")
+        except OSError as exc:
+            raise ValueError(f"source changed during export: {path}") from exc
+        finally:
+            handle.close()
 
     def close(self):
-        """Drop staging not yet started and wait for the rest; the caller removes the files."""
+        """Drop staging not yet started, wait for the rest, and close every descriptor still held."""
         self._pool.shutdown(wait=True, cancel_futures=True)
+        for staged in self._staged.values():
+            if not staged.cancelled() and staged.exception() is None:
+                staged.result()[0].close()
 
 
 def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, snapshot, inspected_shapes,
@@ -2887,8 +2909,7 @@ def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, sn
     for parent in reversed(parents):
         sync_directory(parent)
     records = {}
-    with (tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out) as staging,
-          closing(VerifiedShards(args.src, staging, source["files"], inspected_shapes)) as verified):
+    with closing(VerifiedShards(args.src, source["files"], inspected_shapes)) as verified:
         for shard, names in sorted(shards.items()):
             selected = roles_by_tensor.keys() & set(names)
             if not selected:
@@ -2994,7 +3015,7 @@ def _main(resources):
                          "run on. The commit order is the shard loop's whatever the count.")
     ap.add_argument("--cached-intake-window-bytes", type=int, default=DEFAULT_INTAKE_WINDOW_BYTES,
                     help="bound on the estimated bytes the cached intake holds ahead of the "
-                         "shard loop (source slices plus wires), and on the source shards staged "
+                         "shard loop (source slices plus wires), and on the source shards hashed "
                          "ahead of the one in use, default 8 GiB")
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--encode-batch", type=int, default=1, metavar="UNITS",
@@ -4054,9 +4075,7 @@ def _main(resources):
     twin = args.stock_twin
     claim_export_outputs(resources, args.out, twin, fresh=cached_export)
     if cached_export:
-        staging = resources.enter_context(
-            tempfile.TemporaryDirectory(prefix=".verified-source-", dir=args.out))
-        verified = VerifiedShards(args.src, staging, source["files"], inspected_shapes,
+        verified = VerifiedShards(args.src, source["files"], inspected_shapes,
                                   order=sorted(shards), ahead_bytes=args.cached_intake_window_bytes)
         resources.callback(verified.close)
     else:
