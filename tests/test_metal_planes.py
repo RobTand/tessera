@@ -555,6 +555,14 @@ def _other_shape(bank):
     return mp.prepare_metal_unit(fx.unit("TESSERA_BF16_K1")[0], bank)
 
 
+def _held_otherwise(planes):
+    """``planes`` holding one kernel item more of its last tile (one less when it is whole), zero words."""
+    tail = mp.TAIL_ROWS // planes.arity
+    rows_p = planes.rows_p + (tail if planes.rows_p % mp.TILE_ROWS else -tail)
+    return dataclasses.replace(planes, rows_p=rows_p, words=mp._align16(
+        np.zeros(rows_p * planes.tile_words // mp.TILE_ROWS, np.int32)))
+
+
 def _without_last_up_expert(s, b):
     up = s.projections[1]
     return dataclasses.replace(s, projections=(s.projections[0], mp._projection("up_proj", up.experts[:-1]), s.projections[2]))
@@ -576,7 +584,13 @@ ROUTED_GUARDS = [
                        *s.projections[0].experts[1:])), "not the view of words"),
     ("expert missing", _without_last_up_expert, "up_proj: 3 experts, gate_proj has 4"),
     ("rows disagree", lambda s, b: _forge_projection(s, 0, **vars(mp._projection("gate_proj", [
-        s.projections[0].experts[0], _other_shape(b), *s.projections[0].experts[2:]]))), "rows/cols/family differ from expert 0"),
+        s.projections[0].experts[0], _other_shape(b), *s.projections[0].experts[2:]]))), "rows/cols/family/rows_p differ from expert 0"),
+    ("an expert holds other rows", lambda s, b: _forge_projection(s, 0, **vars(mp._projection("gate_proj", [
+        s.projections[0].experts[0], _held_otherwise(s.projections[0].experts[1]), *s.projections[0].experts[2:]]))),
+     "rows/cols/family/rows_p differ from expert 0"),
+    ("gate and up hold other rows", lambda s, b: dataclasses.replace(s, projections=(
+        s.projections[0], mp._projection("up_proj", [_held_otherwise(e) for e in s.projections[1].experts]), s.projections[2])),
+     "gate rows_p .*, up rows_p"),
     ("gate and up differ in shape", lambda s, b: dataclasses.replace(s, projections=(s.projections[0], s.projections[2], s.projections[2])),
      "gate and up are"),
     ("down is not the transpose", lambda s, b: dataclasses.replace(s, projections=(s.projections[0], s.projections[1], s.projections[1])),
