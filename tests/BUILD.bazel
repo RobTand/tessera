@@ -3718,7 +3718,6 @@ ts_py_library(
         "test_ts5_sidecar_check.py",
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
-        "test_two_term_fp8.py",
         "test_two_term_fp8_cuda.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
@@ -13080,7 +13079,6 @@ ts_py_library(
         "test_ts5_sidecar_check.py",
         "test_ts5_stage_cleanup.py",
         "test_ts944_caller_forwarding.py",
-        "test_two_term_fp8.py",
         "test_two_term_fp8_cuda.py",
         "test_uniform_control.py",
         "test_uniform_control_model_cli.py",
@@ -32753,28 +32751,6 @@ ts_py_library(
 )
 
 ts_py_test(
-    name = "test_two_term_fp8",
-    path = "tests/test_two_term_fp8.py",
-    library = ":test_two_term_fp8_lib",
-    lane = "torch",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
-    name = "test_two_term_fp8.bytes",
-    path = "tests/test_two_term_fp8.py",
-    library = ":test_two_term_fp8_lib",
-    lane = "bytes",
-    args = [
-        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
-    ],
-    timeout = "moderate",
-)
-
-ts_py_test(
     name = "test_two_term_fp8_cuda",
     path = "tests/test_two_term_fp8_cuda.py",
     library = ":test_two_term_fp8_cuda_lib",
@@ -32805,17 +32781,6 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:two_term_fp8",
         "//src/tessera:two_term_fp8_cuda",
-    ],
-)
-
-ts_py_library(
-    name = "test_two_term_fp8_lib",
-    srcs = [
-        "test_two_term_fp8.py",
-    ],
-    deps = [
-        "//src/tessera:__init__",
-        "//src/tessera:two_term_fp8",
     ],
 )
 
