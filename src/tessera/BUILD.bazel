@@ -2396,7 +2396,6 @@ ts_py_library(
         ":serving/__init__",
         ":serving/head_route",
         ":serving/mtp_draft_shards",
-        ":serving/pinned_embedding",
     ],
 )
 

@@ -333,9 +333,10 @@ def _tessera_pinned_embed_device(module: Any) -> torch.device | None:
     method = getattr(module, "quant_method", None)
     pg = getattr(module, "pinned_gather", None)
     if (pg is not None
-            and type(method).__module__ == "tessera.serving.pinned_embedding"
+            and type(method).__module__.startswith("tessera.serving.")
             and type(method).__name__ == "PinnedHostEmbeddingMethod"
-            and type(pg).__module__ == "tessera.serving.pinned_embedding"
+            and type(pg).__module__.startswith("tessera.serving.")
+            and type(pg).__name__ == "PinnedHostEmbedding"
             and getattr(pg, "target_device", None) is not None):
         return torch.device(pg.target_device)
     return None

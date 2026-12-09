@@ -26717,7 +26717,6 @@ ts_py_library(
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/mtp_draft_lifetime",
         "//src/tessera:serving/nvfp4_moe_route",
-        "//src/tessera:serving/pinned_embedding",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/sharding",
         "//src/tessera:slicing",
