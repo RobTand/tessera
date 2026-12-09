@@ -71,7 +71,7 @@ TEST_INPUTS = {
         ],
         reason = "The test reads the v83 multi-rung census arms and ParallelLMHead receipts named by the v83 scope manifest.",
     ),
-    "//tests:test_route_census_nvfp4_fused": struct(
+    "//tests:test_route_census_module_space": struct(
         data = [
             "%s/row-%d/%s" % (_QWEN4_V81_ROOT, row, file)
             for row in range(1, 8)
@@ -130,7 +130,7 @@ TEST_INPUTS = {
         data = ["//tests:test_hardware_byte_grid_lib"],
         reason = "it runs pytest on test_hardware_byte_grid.py by bare file name in a child process.",
     ),
-    "//tests:test_contract_is_portable": struct(
+    "//tests:test_contract_versions_block": struct(
         data = ["//src/tessera:runtime_contract_paths"],
         reason = "it checks that every repository path runtime_contract.json names, in prose too, exists.",
     ),
