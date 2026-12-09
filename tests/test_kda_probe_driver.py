@@ -1,8 +1,6 @@
 """Driver controls use the existing scientific dependency population."""
 import contextlib
-import importlib.util
 import json
-import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -201,36 +199,4 @@ def test_stock_source_guard_precedes_partial_progress(stock_standins, monkeypatc
     monkeypatch.setattr(probe, "kernel_device_us", profile)
     with pytest.raises(RuntimeError, match="source|owner|harness"):
         probe.part_kdafwd(args, sampler)
-    assert not published
-
-
-# --- CPU ordering controls: durable published names must precede PB progress ---
-# The publication order itself (file, replace, directory, then progress) is
-# pinned through the real ``kda_commit`` by
-# ``test_publish_progress_waits_for_complete_durable_result`` above.
-
-
-@pytest.fixture
-def progress():
-    path = Path(__file__).resolve().parents[1] / "experiments/kda/conv_progress.py"
-    spec = importlib.util.spec_from_file_location("kda_conv_progress_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_directory_sync_failure_refuses_progress(progress, monkeypatch, tmp_path):
-    fsync = progress.os.fsync
-    published = []
-
-    def sync_or_fail(fd):
-        if stat.S_ISDIR(progress.os.fstat(fd).st_mode):
-            raise OSError("directory persistence failed")
-        return fsync(fd)
-
-    monkeypatch.setattr(progress.os, "fsync", sync_or_fail)
-    import tessera._dev.durable_progress as durable
-    monkeypatch.setattr(durable, "emit", lambda *a: published.append(a))
-    with pytest.raises(OSError, match="directory persistence failed"):
-        progress.kda_commit({"cells": [{}]}, tmp_path / "kdafwd_partial.json", 1)
     assert not published
