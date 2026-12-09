@@ -4,6 +4,7 @@ from functools import partial
 import json
 import os
 from pathlib import Path
+from shutil import copytree
 import subprocess
 import sys
 
@@ -302,9 +303,8 @@ def test_dense_handoff_across_processes(tmp_path, monkeypatch):
     assert _read(packed / "config.json") == _read(baseline / "config.json")
 
 
-@pytest.fixture
-def dense_only(tmp_path, monkeypatch):
-    src = tmp_path / "source"
+def _dense_source(root, patch):
+    src = root / "source"
     src.mkdir()
     dense = "model.layers.0.feed_forward.w2.weight"
     rng = torch.Generator().manual_seed(1467)
@@ -314,24 +314,47 @@ def dense_only(tmp_path, monkeypatch):
     (src / "config.json").write_text(json.dumps({"architectures": ["Lfm2MoeForCausalLM"],
                                                  "hidden_size": 128}))
     (src / "tokenizer.json").write_text('{"version": "1"}')
-    plan = tmp_path / "plan.json"
+    plan = root / "plan.json"
     plan.write_text(json.dumps({dense: {"grid": "E4M3", "q256": 1024}}))
-    monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
-    monkeypatch.setattr(export_serving, "encode_linear_planes",
-                        partial(export_serving.encode_linear_planes, scale_refit=0))
+    patch.setattr(export_serving, "output_partitions", lambda census, module: [64, 64])
+    patch.setattr(export_serving, "encode_linear_planes",
+                  partial(export_serving.encode_linear_planes, scale_refit=0))
 
     def run(output, *flags):
-        monkeypatch.setattr(sys, "argv", ["export", *_args(src, output, plan, *flags)])
+        patch.setattr(sys, "argv", ["export", *_args(src, output, plan, *flags)])
         export_serving.main()
 
     return src, tensors, run
 
 
+@pytest.fixture
+def dense_only(tmp_path, monkeypatch):
+    return _dense_source(tmp_path, monkeypatch)
+
+
+def _dense_bundle(root, partitions):
+    """The bundle of a byte-identical ``dense_only`` source. It binds content digests and relative files only."""
+    with pytest.MonkeyPatch.context() as patch:
+        _, _, run = _dense_source(root, patch)
+        patch.setattr(export_serving, "output_partitions", lambda census, module: partitions)
+        run(root / "dense", "--encode-dense-only")
+    return root / "dense"
+
+
+@pytest.fixture(scope="module")
+def dense_bundle(tmp_path_factory):
+    return _dense_bundle(tmp_path_factory.mktemp("bundle"), [64, 64])
+
+
+@pytest.fixture(scope="module")
+def dense_bundle_128(tmp_path_factory):
+    return _dense_bundle(tmp_path_factory.mktemp("bundle_128"), [128])
+
+
 @pytest.mark.parametrize("change", ["swap", "config", "auxiliary", "shard"])
-def test_dense_cache_refuses_a_changed_binding(tmp_path, monkeypatch, dense_only, change):
+def test_dense_cache_refuses_a_changed_binding(tmp_path, monkeypatch, dense_only, dense_bundle, change):
     src, tensors, run = dense_only
-    bundle = tmp_path / "dense"
-    run(bundle, "--encode-dense-only")
+    bundle = copytree(dense_bundle, tmp_path / "dense")
     manifest = bundle / "manifest.json"
     match = "source checkpoint identity mismatch|source changed"
     if change == "swap":
@@ -424,10 +447,9 @@ def test_dense_cache_binds_the_planned_index(tmp_path, monkeypatch, dense_only):
     assert not (output / "config.json").exists()
 
 
-def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only):
+def test_dense_cache_verifies_the_shard_it_opens(tmp_path, monkeypatch, dense_only, dense_bundle):
     src, tensors, run = dense_only
-    bundle = tmp_path / "dense"
-    run(bundle, "--encode-dense-only")
+    bundle = copytree(dense_bundle, tmp_path / "dense")
     shard = src / "model.safetensors"
     replacement = tmp_path / "replacement.safetensors"
     tensors["model.layers.0.input_layernorm.weight"].zero_()
@@ -639,10 +661,9 @@ def test_a_shard_the_intake_cannot_open_yet_opens_at_its_own_take():
         intake.close()
 
 
-def test_only_one_cached_packer_can_claim_the_output(tmp_path, dense_only):
+def test_only_one_cached_packer_can_claim_the_output(tmp_path, dense_only, dense_bundle):
     src, _, run = dense_only
-    bundle = tmp_path / "dense"
-    run(bundle, "--encode-dense-only")
+    bundle = copytree(dense_bundle, tmp_path / "dense")
     output = tmp_path / "packed"
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(_run, f"pack-race-{index}", src, output,
@@ -662,11 +683,11 @@ def test_fixture_guard_rejects_checkpoint_tensors(tmp_path):
 
 
 @pytest.mark.parametrize("collision", ["existing", "same"])
-def test_cached_stock_twin_requires_a_distinct_fresh_output(tmp_path, monkeypatch, dense_only, collision):
+def test_cached_stock_twin_requires_a_distinct_fresh_output(
+        tmp_path, monkeypatch, dense_only, dense_bundle_128, collision):
     _, _, run = dense_only
     monkeypatch.setattr(export_serving, "output_partitions", lambda census, module: [128])
-    bundle, main = tmp_path / "dense", tmp_path / "packed"
-    run(bundle, "--encode-dense-only")
+    bundle, main = copytree(dense_bundle_128, tmp_path / "dense"), tmp_path / "packed"
     control = tmp_path / "control"
     run(control, "--dense-cache", bundle / "manifest.json", "--stock-twin", tmp_path / "control-twin")
     assert (control / "tessera_serving_manifest.json").is_file()
