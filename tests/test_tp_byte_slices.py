@@ -1,0 +1,368 @@
+"""Rank-local byte spans build the shard ``slice_unit`` cuts (tessera#2912).
+
+One blob serves TP=1, 2, 4 and 8.  Each rank reads only the spans
+``tp_byte_slices`` plans and builds its unit with ``tp_assemble``.  The proof
+is a POISON test: every byte of the backing store outside the rank's spans is
+random, so a reader that touched one would build a different unit.  The
+control poisons a byte inside a span and the result moves.
+
+The units are encoded on CPU, so no case needs a device.  They cover both
+bodies (WINDOW, TCQ span 2), all four scale planes (CHANNEL, LUT, S6B, MX),
+the segment-2a diagonals, arity 2, mixed rate schedules, a halo clipped by
+row 0 and a halo at full depth.
+"""
+from __future__ import annotations
+
+import dataclasses
+import random
+
+import pytest
+import torch
+
+from tessera.alphabet import E2M1_GRID, E4M3_GRID, tuple_grid
+from tessera.container import parse_head
+from tessera.decode import reconstruct_unit
+from tessera.errors import GrammarError
+from tessera.export import encode_linear
+from tessera.manifest import BodyKind, ScalePlaneKind
+from tessera.serving.sharding import (AXIS_COLUMNS, AXIS_ROWS, ShardPlan, RoleShard,
+                                      role_byte_spans, shard_parsed_roles, shard_role_from_spans)
+from tessera.slicing import can_shard, slice_unit
+from tessera.trellis import ConvCode
+from tessera.tp_assemble import assemble_rank_unit_from_spans
+from tessera.tp_byte_slices import (HALO_PLANE, SHARED_PLANES, halo_steps, plan_segments,
+                                    plan_tp_byte_slices, rank_window)
+from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
+
+TPS = (2, 4, 8)
+AXES = ("row", "column")
+
+#: ``label -> (grid, q256, rows, cols, encode keywords)``.  Mixed rates where
+#: the q256 is fractional per code: 1088 (4.25), E2M1x2 448 (3.5), E2M1 320 (1.25).
+CASES = {
+    "e4m3-1088/window-channel": (E4M3_GRID, 1088, 64, 512, {}),
+    "e2m1x2-448/window-lut": (tuple_grid(E2M1_GRID, 2), 448, 32, 512, {}),
+    "e2m1-320/tcq-lut": (E2M1_GRID, 320, 64, 512, {}),
+    "e2m1-256/tcq-s6b": (E2M1_GRID, 256, 64, 512, {"scale_plane": ScalePlaneKind.S6B}),
+    "e4m3-1024/window-mx": (E4M3_GRID, 1024, 64, 512, {"scale_plane": ScalePlaneKind.MX}),
+    "e2m1-256/tcq-diag": (E2M1_GRID, 256, 64, 512, {"with_diagonals": True}),
+}
+
+
+@pytest.fixture(scope="module")
+def blobs():
+    out = {}
+    for label, (grid, q256, rows, cols, extra) in CASES.items():
+        torch.manual_seed(sum(map(ord, label)))
+        out[label] = encode_linear(torch.randn(rows, cols), grid=grid, q256=q256, scale_refit=0,
+                                   trellis_weighting="scale", **extra).blob
+    return out
+
+
+def _cuts(blobs):
+    for label, blob in blobs.items():
+        parsed = parse_unit_artifact(blob)
+        for axis in AXES:
+            for tp in TPS:
+                if can_shard(parsed, tp, axis):
+                    yield label, blob, parsed, axis, tp
+
+
+def _fetch(backing: bytes, spans):
+    return {span: backing[span.offset_bytes:span.offset_bytes + span.length_bytes] for span in spans}
+
+
+def _poisoned(blob: bytes, spans, seed: int) -> bytes:
+    """``blob`` with every byte no span names replaced by a random byte."""
+    keep = bytearray(len(blob))
+    for span in spans:
+        keep[span.offset_bytes:span.offset_bytes + span.length_bytes] = b"\x01" * span.length_bytes
+    noise = random.Random(seed).randbytes(len(blob))
+    return bytes(b if k else n for b, k, n in zip(blob, keep, noise))
+
+
+def _same(got, want) -> "list[str]":
+    """The ``SlicedUnit`` fields on which ``got`` and ``want`` differ."""
+    bad = []
+    for field in dataclasses.fields(want):
+        a, b = getattr(got, field.name), getattr(want, field.name)
+        if isinstance(b, torch.Tensor):
+            same = isinstance(a, torch.Tensor) and a.dtype == b.dtype and torch.equal(a, b)
+        elif dataclasses.is_dataclass(b):
+            same = all(torch.equal(getattr(a, f.name), getattr(b, f.name))
+                       for f in dataclasses.fields(b))
+        else:
+            same = a == b
+        if not same:
+            bad.append(field.name)
+    return bad
+
+
+def test_the_cases_cover_both_bodies_every_scale_plane_and_both_halo_depths(blobs):
+    """Pin the rule: the expected sets come from the enums, not from a list."""
+    heads = [parse_head(blob).manifest for blob in blobs.values()]
+    assert {m.body for m in heads} == set(BodyKind)
+    assert {m.scale_plane.kind for m in heads} == set(ScalePlaneKind)
+    assert any(len(set(m.rates)) > 1 for m in heads)
+    depths = set()
+    for _label, _blob, parsed, axis, tp in _cuts(blobs):
+        if axis != "row":
+            continue
+        manifest = parsed.manifest
+        arity = parsed.grid.arity
+        rows = manifest.geometry.rows
+        for rank in range(1, tp):
+            s0 = rank_window(rows, rank, tp)[0] // arity
+            full = halo_steps(manifest, max(manifest.rates), rows)
+            depths.add("clipped" if halo_steps(manifest, max(manifest.rates), s0) < full else "full")
+    assert depths == {"clipped", "full"}
+
+
+def test_each_rank_builds_the_cut_from_its_spans_alone(blobs):
+    """The poison test, over every cut ``can_shard`` admits on every case."""
+    count = 0
+    for label, blob, parsed, axis, tp in _cuts(blobs):
+        full = reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
+        for rank in range(tp):
+            spans = plan_tp_byte_slices(blob, axis=axis, tp_rank=rank, tp_size=tp)
+            backing = _poisoned(blob, spans, seed=rank * 31 + tp)
+            got = assemble_rank_unit_from_spans(blob[:spans[0].length_bytes], _fetch(backing, spans),
+                                                axis=axis, tp_rank=rank, tp_size=tp)
+            lo, hi = rank_window(full.shape[0 if axis == "row" else 1], rank, tp)
+            cut = {"rows": (lo, hi)} if axis == "row" else {"cols": (lo, hi)}
+            want = slice_unit(parsed, **cut)
+            where = f"{label} {axis} tp={tp} rank={rank}"
+            assert not _same(got.unit, want), f"{where}: fields {_same(got.unit, want)} differ"
+            window = full[lo:hi] if axis == "row" else full[:, lo:hi]
+            assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code), window), where
+            written = [build_unit_artifact(unit, "shard", parsed.forests, parsed.manifest.branch.root_q256,
+                                           parsed.code or ConvCode(), fixture_id=None)[2]
+                       for unit in (got.unit, want)]
+            assert written[0] == written[1], f"{where}: the written shard bytes differ"
+            count += 1
+    assert count >= len(CASES) * len(AXES)
+
+
+def test_a_poisoned_byte_inside_a_span_moves_the_unit(blobs):
+    """The control: the poison test can fail.  One flipped bit in the rank's
+    own BODY span makes the built unit differ from the cut."""
+    blob = blobs["e4m3-1088/window-channel"]
+    parsed = parse_unit_artifact(blob)
+    spans = plan_tp_byte_slices(blob, axis="row", tp_rank=1, tp_size=2)
+    body = next(span for span in spans if span.plane == "body")
+    fetched = _fetch(blob, spans)
+    fetched[body] = bytes([fetched[body][0] ^ 0x80]) + fetched[body][1:]
+    got = assemble_rank_unit_from_spans(blob, fetched, axis="row", tp_rank=1, tp_size=2)
+    rows = parsed.manifest.geometry.rows
+    assert "body_bits" in _same(got.unit, slice_unit(parsed, rows=(rows // 2, rows)))
+
+
+def _bytes(segments, keep):
+    """``{byte: partial}`` over the segments ``keep`` admits; ``partial`` when
+    the segment's bits cover only part of the byte (a straddle byte)."""
+    out = {}
+    for segment in segments:
+        if not keep(segment):
+            continue
+        first, start = segment.span.offset_bytes, segment.bit_skip
+        end = start + segment.bit_len
+        for byte in range(first, first + segment.span.length_bytes):
+            low, high = 8 * (byte - first), 8 * (byte - first) + 8
+            out[byte] = out.get(byte, False) or low < start or high > end
+    return out
+
+
+def test_a_rank_reads_another_ranks_bytes_only_in_its_halo(blobs):
+    """Outside its halo, a rank shares with another rank only replicated spans
+    and straddle bytes, and together the ranks read every byte of the blob.
+    The halo reads only rows above the rank's own."""
+    for label, blob, _parsed, axis, tp in _cuts(blobs):
+        plans = [plan_segments(blob, axis=axis, tp_rank=rank, tp_size=tp) for rank in range(tp)]
+        replicated = set.intersection(*({(s.span.plane, s.span.offset_bytes, s.span.length_bytes)
+                                         for s in plan} for plan in plans))
+
+        def own(s):
+            return (s.span.plane != HALO_PLANE and
+                    (s.span.plane, s.span.offset_bytes, s.span.length_bytes) not in replicated)
+
+        cut = [_bytes(plan, own) for plan in plans]
+        halo = [_bytes(plan, lambda s: s.span.plane == HALO_PLANE) for plan in plans]
+        for rank in range(tp):
+            for other in range(rank + 1, tp):
+                shared = cut[rank].keys() & cut[other].keys()
+                whole = {b for b in shared if not (cut[rank][b] and cut[other][b])}
+                assert not whole, f"{label} {axis} tp={tp}: ranks {rank} and {other} both read {len(whole)} whole bytes"
+            above = set().union(*(cut[j].keys() for j in range(rank + 1)))
+            outside = halo[rank].keys() - above
+            assert not outside, f"{label} {axis} tp={tp}: rank {rank}'s halo reads {len(outside)} bytes below its rows"
+        read = set().union(*(plan_bytes.keys() for plan_bytes in cut + halo),
+                           *(_bytes(plan, lambda s: not own(s)).keys() for plan in plans))
+        assert read == set(range(len(blob))), f"{label} {axis} tp={tp}: {len(blob) - len(read)} bytes no rank reads"
+
+
+def test_the_spans_tile_the_cut_planes_with_no_padding(blobs):
+    """Rank spans of the cut planes add up to the plane bytes plus partial bytes.
+
+    Every planned span is the exact bits of a plane rounded out to whole
+    bytes, so the only bytes read beyond the bits are the partial bytes at
+    the ends; no byte of the wire is added for alignment.
+    """
+    for label, blob, _parsed, axis, tp in _cuts(blobs):
+        for rank in range(tp):
+            for segment in plan_segments(blob, axis=axis, tp_rank=rank, tp_size=tp):
+                rounding = 8 * segment.span.length_bytes - segment.bit_len
+                assert 0 <= rounding < 16 and segment.bit_skip < 8, (label, axis, tp, segment)
+
+
+def test_tp1_is_one_span_and_the_full_parse(blobs):
+    blob = blobs["e2m1-320/tcq-lut"]
+    (span,) = plan_tp_byte_slices(blob, axis="row", tp_rank=0, tp_size=1)
+    assert (span.plane, span.offset_bytes, span.length_bytes) == ("whole", 0, len(blob))
+    got = assemble_rank_unit_from_spans(blob, {span: blob}, axis="row", tp_rank=0, tp_size=1)
+    parsed = parse_unit_artifact(blob)
+    assert not _same(got.unit, parsed.unit)
+    bad = bytearray(blob)
+    bad[-1] ^= 1
+    with pytest.raises(Exception, match="digest"):
+        assemble_rank_unit_from_spans(blob, {span: bytes(bad)}, axis="row", tp_rank=0, tp_size=1)
+
+
+def test_the_planner_admits_exactly_the_cuts_can_shard_admits(blobs):
+    for label, blob in blobs.items():
+        parsed = parse_unit_artifact(blob)
+        for axis in AXES:
+            for tp in (2, 3, 4, 5, 8, 16, 64):
+                try:
+                    plan_tp_byte_slices(blob, axis=axis, tp_rank=0, tp_size=tp)
+                    planned = True
+                except GrammarError:
+                    planned = False
+                assert planned == can_shard(parsed, tp, axis), (label, axis, tp)
+
+
+@pytest.mark.parametrize("request_, message", [
+    (dict(axis="row", tp_rank=2, tp_size=2), "not a rank"),
+    (dict(axis="diagonal", tp_rank=0, tp_size=2), "axis is one of"),
+    (dict(axis="whole", tp_rank=0, tp_size=2), "not 'whole'"),
+    (dict(axis="row", tp_rank=0, tp_size=3), "granularity"),
+])
+def test_an_impossible_request_is_refused_by_name(blobs, request_, message):
+    with pytest.raises(GrammarError, match=message):
+        plan_tp_byte_slices(blobs["e4m3-1088/window-channel"], **request_)
+
+
+def test_a_shard_and_a_truncated_blob_and_a_missing_span_are_refused(blobs):
+    blob = blobs["e2m1-256/tcq-s6b"]
+    parsed = parse_unit_artifact(blob)
+    shard = slice_unit(parsed, rows=(32, 64))
+    shard_blob = build_unit_artifact(shard, "s", parsed.forests, parsed.manifest.branch.root_q256,
+                                     parsed.code, fixture_id=None)[2]
+    with pytest.raises(GrammarError, match="already a shard"):
+        plan_tp_byte_slices(shard_blob, axis="row", tp_rank=0, tp_size=2)
+    spans = plan_tp_byte_slices(blob, axis="column", tp_rank=1, tp_size=2)
+    fetched = _fetch(blob, spans)
+    fetched.pop(spans[-1])
+    with pytest.raises(GrammarError, match="not fetched whole"):
+        assemble_rank_unit_from_spans(blob, fetched, axis="column", tp_rank=1, tp_size=2)
+
+
+def test_a_released_unit_is_refused_by_name():
+    from tessera.encode import encode_unit
+    from tessera.export import _plan_for, wire_recipe
+    from tessera.trellis import ConvCode
+
+    torch.manual_seed(3)
+    recipe = wire_recipe(E2M1_GRID, 256)
+    rates, forests = _plan_for(E2M1_GRID, 256, 512, recipe.body, None)
+    unit = encode_unit(torch.randn(32, 512) * 0.02, forests, rates, ConvCode(memory=6),
+                       completion=0, released_positions=16, span=recipe.span,
+                       scale_plane=recipe.scale_plane, body=recipe.body, scale_refit=0)
+    blob = build_unit_artifact(unit, "rel", forests, 256, ConvCode(memory=6), fixture_id=None)[2]
+    with pytest.raises(GrammarError, match="RELEASE holds"):
+        plan_tp_byte_slices(blob, axis="column", tp_rank=0, tp_size=2)
+
+
+def _plan(rows, cols, axis, rank, tp, shards=None):
+    shards = tp if shards is None else shards
+    extent = rows if axis == AXIS_ROWS else cols
+    width = extent // shards
+    index = rank // (tp // shards)
+    role = RoleShard("weight", extent, index * width, (index + 1) * width, shards)
+    return ShardPlan("m", rows, cols, rows if axis == AXIS_COLUMNS else width,
+                     cols if axis == AXIS_ROWS else width, rank, tp, axis, (role,))
+
+
+def test_the_serving_seam_builds_from_spans_what_it_cuts_from_the_whole_blob(blobs):
+    """``shard_role_from_spans`` is ``shard_parsed_roles`` without the whole
+    blob, and a replicated role (two ranks per shard) asks for the role's own
+    shard index and count, never the process rank (#32)."""
+    blob = blobs["e4m3-1088/window-channel"]
+    parsed = parse_unit_artifact(blob)
+    rows, cols = parsed.manifest.geometry.rows, parsed.manifest.geometry.columns
+    for plan in (_plan(rows, cols, AXIS_ROWS, 3, 4), _plan(rows, cols, AXIS_ROWS, 3, 4, shards=2),
+                 _plan(rows, cols, AXIS_COLUMNS, 1, 2)):
+        role = plan.roles[0]
+        spans = role_byte_spans(blob, plan, role)
+        assert {span.tp_size for span in spans} == {role.shards}
+        got = shard_role_from_spans(blob, _fetch(blob, spans), plan, role)
+        (_name, want), = shard_parsed_roles([("weight", parsed)], plan)
+        assert not _same(got.unit, want.unit)
+        assert got.manifest.manifest_digest() == want.manifest.manifest_digest()
+
+
+def test_rank_matmuls_equal_the_tp1_decode_sliced(blobs):
+    """Served-matmul parity on CPU: each rank's ``x @ W_r.T`` equals the same
+    product over the same slice of the TP=1 decode, bit for bit."""
+    generator = torch.Generator().manual_seed(7)
+    for label, blob, parsed, axis, tp in _cuts(blobs):
+        full = reconstruct_unit(parsed.unit, parsed.forests, parsed.code).float()
+        x = torch.randn(5, full.shape[1], generator=generator)
+        for rank in range(tp):
+            spans = plan_tp_byte_slices(blob, axis=axis, tp_rank=rank, tp_size=tp)
+            got = assemble_rank_unit_from_spans(blob, _fetch(blob, spans), axis=axis,
+                                                tp_rank=rank, tp_size=tp)
+            weight = reconstruct_unit(got.unit, got.forests, got.code).float()
+            lo, hi = rank_window(full.shape[0 if axis == "row" else 1], rank, tp)
+            if axis == "row":
+                assert torch.equal(x @ weight.T, x @ full[lo:hi].T), (label, axis, tp, rank)
+            else:
+                assert torch.equal(x[:, lo:hi] @ weight.T, x[:, lo:hi] @ full[:, lo:hi].T), (
+                    label, axis, tp, rank)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the device arm needs a GPU")
+def test_on_the_device_each_rank_builds_the_tp1_slice_and_its_matmul(blobs):
+    """The same parity with the rank's unit built, decoded and multiplied on
+    the device.  The reference slice is made contiguous so both products run
+    one GEMM over identical layouts; the claim is bit equality, not closeness."""
+    generator = torch.Generator().manual_seed(11)
+    checked = 0
+    for label, blob, _parsed, axis, tp in _cuts(blobs):
+        parsed = parse_unit_artifact(blob, device="cuda")
+        full = reconstruct_unit(parsed.unit, parsed.forests, parsed.code).float()
+        x = torch.randn(5, full.shape[1], generator=generator).cuda()
+        for rank in range(tp):
+            spans = plan_tp_byte_slices(blob, axis=axis, tp_rank=rank, tp_size=tp)
+            got = assemble_rank_unit_from_spans(blob, _fetch(blob, spans), axis=axis,
+                                                tp_rank=rank, tp_size=tp, device="cuda")
+            assert got.unit.body_bits.is_cuda
+            weight = reconstruct_unit(got.unit, got.forests, got.code).float()
+            lo, hi = rank_window(full.shape[0 if axis == "row" else 1], rank, tp)
+            ref = (full[lo:hi] if axis == "row" else full[:, lo:hi]).contiguous()
+            xs = x if axis == "row" else x[:, lo:hi].contiguous()
+            where = f"{label} {axis} tp={tp} rank={rank}"
+            assert torch.equal(weight, ref), where
+            assert torch.equal(xs @ weight.T, xs @ ref.T), where
+            checked += 1
+    assert checked
+
+
+def test_shared_planes_are_whole_and_named(blobs):
+    blob = blobs["e2m1-320/tcq-lut"]
+    head = parse_head(blob)
+    for axis in AXES:
+        spans = plan_tp_byte_slices(head, axis=axis, tp_rank=1, tp_size=2)
+        shared = [span for span in spans if span.plane in SHARED_PLANES]
+        assert {span.plane for span in shared} == SHARED_PLANES
+        assert shared[0].offset_bytes == 0 and shared[0].length_bytes == head.region_offset
+

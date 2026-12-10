@@ -1,0 +1,162 @@
+"""One rank's shard, built from the byte spans ``tp_byte_slices`` planned.
+
+The result is the unit ``slicing.slice_unit`` cuts from the whole blob, field
+for field and bit for bit, built from the rank's spans alone: the planes go
+through ``unit_codec._unit_fields`` (the whole-unit reader's own builder) and
+the start state through ``slicing._initial_state`` (the cutter's own replay)
+over the halo rows.  Nothing outside the spans is read: a byte the plan does
+not name is never in ``fetched``.
+
+At ``tp_size == 1`` the one span is the whole blob, read by
+``parse_unit_artifact`` with every digest.  Above it the digests cannot be
+checked (see ``tp_byte_slices``); the window-local checks run here.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from .alphabet import AnchorForest, PayloadGrid
+from .container import ParsedHead, parse_head
+from .diagonals import Diagonals
+from .errors import GrammarError
+from .manifest import BodyKind
+from .planes import PlaneKind
+from .slicing import _initial_state
+from .tp_byte_slices import HALO_PLANE, halo_steps, plan_segments, rank_window
+from .trellis import ConvCode
+from .unit_codec import (
+    ParsedMetadata, _read_diagonals, _read_forest_planes, _require_plane_grid,
+    _require_scale_words, _resolve_tcq_profile, _resolve_window_grid, _unit_fields,
+    parse_unit_artifact,
+)
+from .grammar import validate_rate_schedule
+from .unit_types import SlicedUnit
+from .wire import unpack_body
+
+__all__ = ["RankUnit", "assemble_rank_unit_from_spans"]
+
+
+@dataclass(frozen=True)
+class RankUnit:
+    """A rank's unit and the tables it decodes against.
+
+    ``unit`` is the ``SlicedUnit`` (a whole ``EncodedUnit`` at ``tp_size ==
+    1``).  There is no manifest: a shard's manifest exists only when it is
+    written (``serving.sharding._reparse_shard``).
+    """
+
+    unit: object
+    forests: "dict[int, AnchorForest] | PayloadGrid"
+    code: "ConvCode | None"
+    grid: PayloadGrid
+
+
+def _bits(parts) -> bytes:
+    """The concatenated bits of ``(data, skip, length)`` parts, packed MSB first."""
+    if all(skip == 0 and length % 8 == 0 for _data, skip, length in parts):
+        return b"".join(data[:length // 8] for data, _skip, length in parts)
+    return np.packbits(np.concatenate([
+        np.unpackbits(np.frombuffer(data, np.uint8))[skip:skip + length]
+        for data, skip, length in parts])).tobytes()
+
+
+def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_size: int,
+                                  unit_id: "str | None" = None, base_offset: int = 0,
+                                  device="cpu") -> RankUnit:
+    """Build rank ``tp_rank`` of ``tp_size``'s shard from ``fetched``.
+
+    ``fetched`` maps each ``ShardByteSpan`` of ``plan_tp_byte_slices`` (same
+    arguments) to its bytes.  A missing span or a span of the wrong length is
+    refused by name.
+    """
+    head = head if isinstance(head, ParsedHead) else parse_head(head)
+    segments = plan_segments(head, unit_id=unit_id, axis=axis, tp_rank=tp_rank,
+                             tp_size=tp_size, base_offset=base_offset)
+    planes = defaultdict(list)
+    for segment in segments:
+        data = fetched.get(segment.span)
+        if data is None or len(data) != segment.span.length_bytes:
+            raise GrammarError(
+                f"span {segment.span} was not fetched whole: "
+                f"{'absent' if data is None else f'{len(data)} bytes'}")
+        planes[segment.span.plane].append((bytes(data), segment.bit_skip, segment.bit_len))
+    if tp_size == 1:
+        parsed = parse_unit_artifact(planes["whole"][0][0], device=device)
+        return RankUnit(parsed.unit, parsed.forests, parsed.code, parsed.grid)
+    manifest = head.manifest
+    geometry = manifest.geometry
+    rows, cols = geometry.rows, geometry.columns
+    lo, hi = rank_window(rows if axis == "row" else cols, tp_rank, tp_size)
+    (r0, r1), (c0, c1) = ((lo, hi), (0, cols)) if axis == "row" else ((0, rows), (lo, hi))
+    width_rows, width_cols, rates = r1 - r0, c1 - c0, manifest.rates[c0:c1]
+    chunks = {kind: _bits(planes[kind.name.lower()]) for kind in PlaneKind}
+    full = max(manifest.terminals, key=lambda terminal: terminal.exact_bytes)
+    present = {kind for kind, count in zip(manifest.plane_order, full.plane_elements) if count}
+    blocks = {PlaneKind.SCALE_BASE: geometry.group_weights, PlaneKind.SCALE_REFINE: geometry.half_weights}
+    counts = {kind: width_rows * width_cols // block for kind, block in blocks.items() if kind in present}
+
+    plane = manifest.scale_plane
+    if manifest.body is BodyKind.WINDOW:
+        code, grid = None, _resolve_window_grid(manifest)
+        forests, cap = grid, grid.payload_bits
+    else:
+        code, grid = _resolve_tcq_profile(manifest)
+        forests, cap = _read_forest_planes(manifest.rates, chunks[PlaneKind.ALPHABET],
+                                           chunks[PlaneKind.DESCENDANT], grid), grid.rate_cap
+    _require_plane_grid(plane.kind, grid)
+    validate_rate_schedule(manifest.rates, manifest.branch.root, cap)
+    _require_scale_words(plane, chunks, geometry)
+    metadata = ParsedMetadata(
+        manifest=manifest, terminal=full, body=manifest.body, code=code, grid=grid,
+        chunks=chunks, completion_limit=0, widths=(0,) * width_cols, n_released=0,
+        release_counts=None, diagonals=None, forests=forests, shard_state=None)
+    fields = _unit_fields(metadata, device, rows=width_rows, cols=width_cols, rates=rates,
+                          widths=(0,) * width_cols, chunks=chunks,
+                          elements=lambda kind: counts.get(kind, 0))
+    pair = _read_diagonals(plane, chunks, width_rows, width_cols)
+    fields["diagonals"] = None if pair is None else Diagonals(pair.sv.to(device), pair.su.to(device))
+    state, state_bits = None, 0
+    if r0:
+        state = _start_state(manifest, planes[HALO_PLANE], rates, r0 // grid.arity, grid.arity,
+                             code, device)
+        state_bits = manifest.window_bits if code is None else code.memory
+    unit = SlicedUnit(
+        **fields, row_offset=r0, col_offset=c0, initial_state=state, parent_rows=rows,
+        parent_columns=cols, parent_digest=manifest.manifest_digest(), release_counts=(),
+        state_bits=state_bits)
+    return RankUnit(unit, forests, code, grid)
+
+
+def _start_state(manifest, halo, rates, s0: int, arity: int, code, device) -> torch.Tensor:
+    """The state each column starts from at step ``s0``, from the halo rows alone.
+
+    The halo parts arrive in column order, one per column with a nonzero
+    depth.  They are unpacked per rate (one depth per rate) into a ``[depth,
+    cols]`` tail, and the cutter's own replay reads the tail.
+    """
+    span = manifest.span
+    depths = [halo_steps(manifest, rate, s0) for rate in rates]
+    if code is not None and max(depths) < min(s0, (code.memory + 1) * span):
+        raise GrammarError(
+            f"a memory-{code.memory} code needs {code.memory + 1} super-symbols of halo; "
+            f"the plan fetched {max(depths) // span}")
+    tail = torch.zeros(max(depths), len(rates), dtype=torch.uint8, device=device)
+    parts = iter(halo)
+    by_rate = defaultdict(list)
+    for column, depth in enumerate(depths):
+        if depth:
+            by_rate[rates[column]].append((column, next(parts)))
+    for rate, members in by_rate.items():
+        depth = depths[members[0][0]]
+        columns = [column for column, _part in members]
+        body = unpack_body(_bits([part for _column, part in members]), (rate,) * len(columns),
+                           depth, device, span)
+        tail[tail.shape[0] - depth:, columns] = body.to(tail.dtype)
+    view = SimpleNamespace(body_bits=tail, rates=rates, span=span, body=manifest.body,
+                           window_bits=manifest.window_bits)
+    return _initial_state(view, tail.shape[0], arity, code, None)

@@ -2753,10 +2753,13 @@ ts_py_library(
     ],
     deps = [
         ":__init__",
+        ":container",
         ":manifest",
         ":serving/__init__",
         ":serving/dispatch_spec",
         ":slicing",
+        ":tp_assemble",
+        ":tp_byte_slices",
         ":trellis",
         ":unit_codec",
     ],
@@ -3159,6 +3162,45 @@ ts_py_library(
     deps = [
         ":__init__",
         ":errors",
+    ],
+)
+
+ts_py_library(
+    name = "tp_assemble",
+    srcs = [
+        "tp_assemble.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":container",
+        ":diagonals",
+        ":errors",
+        ":grammar",
+        ":manifest",
+        ":planes",
+        ":slicing",
+        ":tp_byte_slices",
+        ":trellis",
+        ":unit_codec",
+        ":unit_types",
+        ":wire",
+    ],
+)
+
+ts_py_library(
+    name = "tp_byte_slices",
+    srcs = [
+        "tp_byte_slices.py",
+    ],
+    deps = [
+        ":__init__",
+        ":container",
+        ":errors",
+        ":manifest",
+        ":planes",
+        ":shard_geometry",
+        ":trellis",
     ],
 )
 

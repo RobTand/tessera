@@ -189,6 +189,8 @@ ts_py_library(
         "//src/tessera:stock",
         "//src/tessera:structure",
         "//src/tessera:table_plan",
+        "//src/tessera:tp_assemble",
+        "//src/tessera:tp_byte_slices",
         "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
         "//src/tessera:unit_codec",
