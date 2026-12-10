@@ -8360,13 +8360,20 @@ from its settings, as it drops `capture_sha256`, and binds the unit's own
 not move with another unit's vector. Every read of `hout_diags`, and every `for_unit`,
 hands out a fresh copy, so no caller can write to what the identity digested. An unweighted cached unit
 therefore cannot answer a weighted request, and the reverse. Without the map,
-no key is added to any config or identity. The part-merge guard
-(`experiments/merge_tessera_parts.py`) compares
+no key is added to any config or identity. The part-merge guard (`experiments/merge_tessera_parts.py`) compares
 `activation_aware.hout_diag_sha256` when every part carries it, and refuses by
-name a merge in which only some parts do. A dense row slice
-(`encode_dense_role`) of a source with `hout_diags` is refused by name before it
-encodes, whatever the vector's length; slicing `hout_diag` per role is not
-implemented. The byte
+name a merge in which only some parts do. `tessera.export_serving` accepts
+`--hout-diags PATH` (requires `--hessian`), loading a safetensors map keyed by
+`ActivationSource.unit_name(tensor)` (parent source name without `.weight`) and
+forwarding it into `ActivationSource.from_capture`. Dense row slices (such as
+DeltaNet `in_proj_qkv` slices) pass explicit `row_slice=(row_offset, source_rows)`
+and `parent_rows=total_rows` through `ActivationSource.for_unit`,
+`ActivationSource.hout_identity`, `encoding_input_identity`, `CachedUnitIdentity`,
+and `encode_dense_role`, validating parent length against `parent_rows`, slicing
+`hout_diag[row_offset : row_offset + source_rows]`, and binding the exact sliced
+digest into `calibration.hout_diag` (while refusing padded weighted slices,
+unsliced parent identities, and direct `encode_dense_role` slice calls that omit
+`row_slice`). The byte
 proof's value matrix (`experiments/audit_byte_baseline.py`) has a `+hout` case
 on the two planes it encodes, CHANNEL and LUT, on both bodies, and on the plain
 and metric LUT refits. S6b and MX have no `+hout` value case; the uniform-weight

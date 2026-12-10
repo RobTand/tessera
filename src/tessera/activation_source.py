@@ -527,8 +527,33 @@ class ActivationSource:
             object.__setattr__(self, "hout_diags", _Copies(frozen))
             object.__setattr__(self, "_hout", (identities, digest.hexdigest()))
 
-    def hout_identity(self, key: str) -> "dict | None":
-        """The digest of the unit's ``hout_diag``, or ``None`` when this source has none.
+    def _slice_hout(self, key: str, row_slice: "tuple[int, int] | None" = None,
+                    parent_rows: "int | None" = None) -> torch.Tensor:
+        """Return a private copy of ``key``'s ``hout_diag``, optionally sliced to ``(offset, count)``."""
+        if key not in self.hout_diags:
+            raise GrammarError(
+                f"no hout_diag for {key!r}: this source weights output rows, and "
+                "encoding one unit unweighted would price a different artifact")
+        parent = self.hout_diags[key]
+        if parent_rows is not None:
+            if type(parent_rows) is not int or parent_rows <= 0:
+                raise GrammarError(f"{key}: parent_rows must be a positive integer, got {parent_rows!r}")
+            if parent.shape[0] != parent_rows:
+                raise GrammarError(
+                    f"{key}: hout_diag length {parent.shape[0]} differs from parent rows {parent_rows}")
+        if row_slice is None:
+            return parent
+        if not isinstance(row_slice, tuple) or len(row_slice) != 2:
+            raise GrammarError(f"{key}: row_slice must be a (row_offset, source_rows) tuple, got {row_slice!r}")
+        offset, count = row_slice
+        if type(offset) is not int or type(count) is not int or offset < 0 or count <= 0 or offset + count > parent.shape[0]:
+            raise GrammarError(
+                f"{key}: invalid hout_diag row_slice {row_slice!r} for {parent.shape[0]} rows")
+        return parent[offset:offset + count].clone()
+
+    def hout_identity(self, key: str, *, row_slice: "tuple[int, int] | None" = None,
+                      parent_rows: "int | None" = None) -> "dict | None":
+        """The digest of the unit's ``hout_diag`` (or row slice), or ``None`` when this source has none.
 
         Bound into every cached-unit identity beside the Hessian's, so a unit
         encoded without the weight cannot answer a request made with it, and
@@ -536,11 +561,12 @@ class ActivationSource:
         """
         if self.hout_diags is None:
             return None
-        if key not in self.hout_diags:
-            raise GrammarError(
-                f"no hout_diag for {key!r}: this source weights output rows, and "
-                "encoding one unit unweighted would price a different artifact")
-        return dict(self._hout[0][key])
+        if row_slice is None:
+            self._slice_hout(key, row_slice=None, parent_rows=parent_rows)
+            return dict(self._hout[0][key])
+        from .tensor_digest import tensor_identity
+
+        return tensor_identity(self._slice_hout(key, row_slice=row_slice, parent_rows=parent_rows))
 
     @staticmethod
     def unit_name(tensor_name: str) -> str:
@@ -678,7 +704,9 @@ class ActivationSource:
                  scale_plane: "ScalePlaneKind | None" = None,
                  rotation: "RotationState" = RotationState.NONE,
                  with_diagonals: bool = False,
-                 weight: "torch.Tensor | None" = None) -> dict:
+                 weight: "torch.Tensor | None" = None,
+                 row_slice: "tuple[int, int] | None" = None,
+                 parent_rows: "int | None" = None) -> dict:
         """The ``encode_linear`` keyword arguments this unit's Hessian implies.
 
         Refuses a missing key and a shape mismatch.  Both would otherwise be
@@ -772,8 +800,7 @@ class ActivationSource:
                 kwargs[field] = diagonal.pow(float(choice.removeprefix("h^")))
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
         if self.hout_diags is not None:
-            self.hout_identity(key)     # the refusal, by name
-            kwargs["row_weight"] = self.hout_diags[key]
+            kwargs["row_weight"] = self._slice_hout(key, row_slice=row_slice, parent_rows=parent_rows)
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,

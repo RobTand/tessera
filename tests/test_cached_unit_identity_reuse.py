@@ -305,3 +305,73 @@ def test_a_hout_diag_binds_every_identity_and_its_absence_adds_nothing(reference
         _identity(partial, grid, q256)
     with pytest.raises(GrammarError, match=r"hout_diags\['a'\]: row_weight is a tensor"):
         ActivationSource(H, payload["provenance"], hout_diags={"a": [1.0]})
+
+
+def test_row_slice_hout_diag_binds_exact_slice_in_digested_and_committed_modes(reference):
+    """tessera#2909: dense row slices bind ``calibration.hout_diag`` to the
+    exact slice ``[row_offset : row_offset + source_rows]`` in both digested
+    and committed modes, isolate sibling slices, and reject unsliced parent
+    identities in ``dense_role_input_identity``."""
+    from types import SimpleNamespace
+    from tessera.cached_unit import dense_role_input_identity
+
+    def _part(offset):
+        return SimpleNamespace(tensor="a.weight", row_offset=offset, source_rows=half,
+                               rows=half, padding_rows=0)
+
+    handoff, payload, H, _ = reference
+    grid, q256 = FORMATS[0]
+    rows = WEIGHT.shape[0]
+    half = rows // 2
+    hout = torch.arange(1.0, rows + 1.0)
+    src = ActivationSource(H, payload["provenance"], refit_objective="hessian", ldlq_sigma=None,
+                           hout_diags={n: hout for n in H})
+    assert src.hout_identity("a", row_slice=(0, half), parent_rows=rows) == tensor_digest.tensor_identity(hout[:half])
+    assert src.hout_identity("a", row_slice=(half, half), parent_rows=rows) == tensor_digest.tensor_identity(hout[half:])
+    assert torch.equal(src.for_unit("a.weight", 4, row_slice=(half, half), parent_rows=rows)["row_weight"], hout[half:])
+    with pytest.raises(GrammarError, match="differs from parent rows"):
+        src.hout_identity("a", row_slice=(0, half), parent_rows=rows + 2)
+    with pytest.raises(GrammarError, match="invalid hout_diag row_slice"):
+        src.hout_identity("a", row_slice=(half, half + 1), parent_rows=rows)
+
+    def derive(w, name, unit, g, q, *, activation, row_slice=None, parent_rows=None):
+        return encoding_input_identity(w, name, g, q, activation=activation,
+                                       row_slice=row_slice, parent_rows=parent_rows)
+
+    committed = CachedUnitIdentity(
+        derive,
+        ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE,
+                                      refit_objective="hessian", ldlq_sigma=None,
+                                      hout_diags={n: hout for n in H}),
+        mode="committed")
+    try:
+        for offset in (0, half):
+            part = _part(offset)
+            w_slice = WEIGHT[offset:offset + half]
+            id_dig = encoding_input_identity(w_slice, "a.weight", grid, q256, activation=src,
+                                             row_slice=(offset, half), parent_rows=rows)
+            id_com = committed(w_slice, "a.weight", None, grid, q256,
+                               row_slice=(offset, half), parent_rows=rows)
+            assert id_com == id_dig
+            assert id_dig["calibration"]["hout_diag"] == tensor_digest.tensor_identity(hout[offset:offset + half])
+            role_id = dense_role_input_identity(id_dig, part, rows, input_global_scale=None)
+            assert role_id["calibration"]["hout_diag"]["shape"] == [half]
+        # Mutating slice 0 invalidates slice 0 without moving slice 1.
+        hout_mut = hout.clone()
+        hout_mut[0] *= 3.0
+        src_mut = ActivationSource(H, payload["provenance"], refit_objective="hessian", ldlq_sigma=None,
+                                   hout_diags={n: hout_mut for n in H})
+        assert encoding_input_identity(WEIGHT[:half], "a.weight", grid, q256, activation=src_mut,
+                                       row_slice=(0, half), parent_rows=rows) != \
+            encoding_input_identity(WEIGHT[:half], "a.weight", grid, q256, activation=src,
+                                    row_slice=(0, half), parent_rows=rows)
+        assert encoding_input_identity(WEIGHT[half:], "a.weight", grid, q256, activation=src_mut,
+                                       row_slice=(half, half), parent_rows=rows) == \
+            encoding_input_identity(WEIGHT[half:], "a.weight", grid, q256, activation=src,
+                                    row_slice=(half, half), parent_rows=rows)
+        # Passing an unsliced parent hout_diag identity to dense_role_input_identity refuses.
+        unsliced = encoding_input_identity(WEIGHT[:half], "a.weight", grid, q256, activation=src)
+        with pytest.raises(ValueError, match="hout_diag shape"):
+            dense_role_input_identity(unsliced, _part(0), rows, input_global_scale=None)
+    finally:
+        committed.activation.hessians.close()
