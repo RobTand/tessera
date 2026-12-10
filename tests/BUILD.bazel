@@ -3591,6 +3591,7 @@ ts_py_library(
         "test_test_imports.py",
         "test_tied_vocab_serving.py",
         "test_tier_store.py",
+        "test_tier_store_tp_generation.py",
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
@@ -11876,6 +11877,7 @@ ts_py_library(
         "test_test_imports.py",
         "test_tied_vocab_serving.py",
         "test_tier_store.py",
+        "test_tier_store_tp_generation.py",
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
@@ -29146,6 +29148,49 @@ ts_py_library(
         "//src/tessera:serving/host_topology",
         "//src/tessera:serving/tier_store",
         ":_gated_transport",
+    ],
+)
+
+ts_py_test(
+    name = "test_tier_store_tp_generation",
+    path = "tests/test_tier_store_tp_generation.py",
+    library = ":test_tier_store_tp_generation_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_tier_store_tp_generation.bytes",
+    path = "tests/test_tier_store_tp_generation.py",
+    library = ":test_tier_store_tp_generation_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_tier_store_tp_generation_lib",
+    srcs = [
+        "test_tier_store_tp_generation.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:container",
+        "//src/tessera:decode",
+        "//src/tessera:export",
+        "//src/tessera:manifest",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/tier_store",
+        "//src/tessera:slicing",
+        "//src/tessera:tp_assemble",
+        "//src/tessera:tp_byte_slices",
+        "//src/tessera:unit_codec",
     ],
 )
 
