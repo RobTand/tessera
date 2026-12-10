@@ -1479,7 +1479,8 @@ def test_export_serving_cli_hout_diags_and_cached_units(tmp_path, calibrated_wir
     assert manifest_out["cached_units"]["hessian_identity"]["established"] == "committed"
 
     # tessera#2937: committed mode must refuse a historical producer lacking row_slice support
-    # after witnessing an unsliced unit first, matching digested mode.
+    # after witnessing an unsliced unit first, matching digested mode -- including with the
+    # original R3 callback (no extra flag) and a **kwargs forwarding callback.
     from types import SimpleNamespace
     first_key = next(iter(case["logical"]))
     first_w = case["logical"][first_key][0]
@@ -1490,24 +1491,37 @@ def test_export_serving_cli_hout_diags_and_cached_units(tmp_path, calibrated_wir
         input_identity=api.unit_input_identity,
         grid_for_name=lambda name: E4M3_GRID,
     )
+    callbacks = (
+        lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
+            exporter.cached_input_identity(
+                legacy_producer, weight, unit_name, unit, grid, q256,
+                activation=activation, row_slice=row_slice, parent_rows=parent_rows),
+        lambda *args, **kwargs: exporter.cached_input_identity(legacy_producer, *args, **kwargs),
+    )
     act_hist = ActivationSource.from_capture(case["handoff"], canonical_capture=CANONICAL_CAPTURE,
                                              hout_diags=hout_map)
     try:
-        for mode in ("digested", "committed"):
-            cid = api.CachedUnitIdentity(
-                lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None, weighted_row_slice=False:
-                    exporter.cached_input_identity(
-                        legacy_producer, weight, unit_name, unit, grid, q256,
-                        activation=activation, row_slice=row_slice, parent_rows=parent_rows,
-                        weighted_row_slice=weighted_row_slice),
-                act_hist, mode=mode)
-            cid(first_w, first_key + ".weight", None, E4M3_GRID, 1024)
-            half = first_w.shape[0] // 2
-            with pytest.raises(ValueError, match="historical producer.*weighted dense row slices"):
-                cid(first_w[:half], first_key + ".weight", None, E4M3_GRID, 1024,
-                    row_slice=(0, half), parent_rows=first_w.shape[0])
+        half = first_w.shape[0] // 2
+        for cb in callbacks:
+            for mode in ("digested", "committed"):
+                cid = api.CachedUnitIdentity(cb, act_hist, mode=mode)
+                cid(first_w, first_key + ".weight", None, E4M3_GRID, 1024)
+                with pytest.raises(ValueError, match="historical producer.*weighted dense row slices"):
+                    cid(first_w[:half], first_key + ".weight", None, E4M3_GRID, 1024,
+                        row_slice=(0, half), parent_rows=first_w.shape[0])
     finally:
         act_hist.hessians.close()
+    # Unweighted historical dense slices stay allowed in both modes.
+    act_unweighted = ActivationSource.from_capture(case["handoff"], canonical_capture=CANONICAL_CAPTURE)
+    try:
+        for mode in ("digested", "committed"):
+            cid_u = api.CachedUnitIdentity(callbacks[0], act_unweighted, mode=mode)
+            cid_u(first_w, first_key + ".weight", None, E4M3_GRID, 1024)
+            got_u = cid_u(first_w[:half], first_key + ".weight", None, E4M3_GRID, 1024,
+                          row_slice=(0, half), parent_rows=first_w.shape[0])
+            assert got_u["source"]["shape"] == [half, first_w.shape[1]]
+    finally:
+        act_unweighted.hessians.close()
 
 
 def test_cached_dense_slice_identity_rejects_substitutions(tmp_path):

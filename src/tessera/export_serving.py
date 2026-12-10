@@ -2289,8 +2289,7 @@ def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict):
 
 
 def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
-                          activation=None, row_slice=None, parent_rows=None,
-                          weighted_row_slice: bool = False):
+                          activation=None, row_slice=None, parent_rows=None):
     """Derive original inputs under the exact producer that wrote the receipt.
 
     The structure is the one this exporter serves the unit AS: a projected
@@ -2329,7 +2328,7 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
         if "row_slice" in params:
             kwargs["row_slice"] = row_slice
             kwargs["parent_rows"] = parent_rows
-        elif row_slice is not None and (weighted_row_slice or (activation is not None and activation.hout_diags is not None)):
+        elif row_slice is not None and (activation is None or activation.hout_diags is not None):
             raise ValueError(
                 f"{unit_name}: the historical producer that wrote this receipt does not support "
                 "weighted dense row slices")
@@ -2790,7 +2789,9 @@ def load_hout_diags(path: Path) -> "dict[str, torch.Tensor]":
 
 
 def _dense_hout_slice(part, total_rows: int, activation) -> "tuple[int, int] | None":
-    if part.padding_rows and activation is not None and activation.hout_diags is not None:
+    if activation is None or activation.hout_diags is None:
+        return None
+    if part.padding_rows:
         raise GrammarError(
             f"{dense_role_name(part, total_rows)}: padded dense row slice "
             f"(padding_rows={part.padding_rows}) cannot take hout_diag")
@@ -4086,11 +4087,9 @@ def _main(resources):
                    "input_scales_sha256": input_scales_sha256, "layers": args.layers,
                    "default_grid": default_grid.name, "default_q256": args.q256}
         dense_identity = CachedUnitIdentity(
-            lambda weight, name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None,
-                   weighted_row_slice=False:
+            lambda weight, name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
                 cached_input_identity(None, weight, name, unit, grid, q256,
-                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows,
-                                      weighted_row_slice=weighted_row_slice),
+                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
             activation, mode=args.cached_hessian_identity)
 
         def identity_for(weight, module, part, grid, q256):
@@ -4126,11 +4125,9 @@ def _main(resources):
         # own identity factory, with the calibration H identity established
         # the way ``--cached-hessian-identity`` says and recorded below.
         cached_identity = CachedUnitIdentity(
-            lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None,
-                   weighted_row_slice=False:
+            lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
                 cached_input_identity(historical_producer, weight, unit_name, unit, grid, q256,
-                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows,
-                                      weighted_row_slice=weighted_row_slice),
+                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
             activation, mode=args.cached_hessian_identity)
         if cached_units.producer_packages:
             from tessera.cached_unit import ProducerCachedUnitIdentities
