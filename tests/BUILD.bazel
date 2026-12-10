@@ -3319,6 +3319,8 @@ ts_py_library(
         "test_moe_execution.py",
         "test_moe_greedy_smoke_pair_containers.py",
         "test_moe_greedy_smoke_rule.py",
+        "test_moe_hessian_ab.py",
+        "test_moe_hessian_streaming.py",
         "test_mtp_draft_lifetime.py",
         "test_mtp_draft_shards.py",
         "test_multi_term_nvfp4.py",
@@ -11052,6 +11054,8 @@ ts_py_library(
         "//src/tessera:metal_reference.py",
         "//src/tessera:moe_activation.py",
         "//src/tessera:moe_execution.py",
+        "//src/tessera:moe_hessian_ab.py",
+        "//src/tessera:moe_hessian_streaming.py",
         "//src/tessera:moe_layout.py",
         "//src/tessera:multi_term_nvfp4.py",
         "//src/tessera:native_identity.py",
@@ -11519,6 +11523,8 @@ ts_py_library(
         "test_moe_execution.py",
         "test_moe_greedy_smoke_pair_containers.py",
         "test_moe_greedy_smoke_rule.py",
+        "test_moe_hessian_ab.py",
+        "test_moe_hessian_streaming.py",
         "test_mtp_draft_lifetime.py",
         "test_mtp_draft_shards.py",
         "test_multi_term_nvfp4.py",
@@ -14472,6 +14478,74 @@ ts_py_library(
     deps = [
         "//experiments:moe_greedy_smoke",
         "//src/tessera:serving/contract",
+    ],
+)
+
+ts_py_test(
+    name = "test_moe_hessian_ab",
+    path = "tests/test_moe_hessian_ab.py",
+    library = ":test_moe_hessian_ab_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_moe_hessian_ab.bytes",
+    path = "tests/test_moe_hessian_ab.py",
+    library = ":test_moe_hessian_ab_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_moe_hessian_ab_lib",
+    srcs = [
+        "test_moe_hessian_ab.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:moe_hessian_ab",
+    ],
+)
+
+ts_py_test(
+    name = "test_moe_hessian_streaming",
+    path = "tests/test_moe_hessian_streaming.py",
+    library = ":test_moe_hessian_streaming_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_moe_hessian_streaming.bytes",
+    path = "tests/test_moe_hessian_streaming.py",
+    library = ":test_moe_hessian_streaming_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_moe_hessian_streaming_lib",
+    srcs = [
+        "test_moe_hessian_streaming.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:errors",
+        "//src/tessera:moe_hessian_streaming",
     ],
 )
 
