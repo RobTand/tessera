@@ -160,7 +160,7 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from tessera.stock import (  # noqa: E402
     FP8_INPUTS, FP8_WEIGHTS, NVFP4_INPUTS, NVFP4_WEIGHTS,
@@ -2288,7 +2288,8 @@ def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict):
     return accepted, pack_fused([(projection["projection"], projection["rows"], accepted.blob)])
 
 
-def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *, activation=None):
+def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
+                          activation=None, row_slice=None, parent_rows=None):
     """Derive original inputs under the exact producer that wrote the receipt.
 
     The structure is the one this exporter serves the unit AS: a projected
@@ -2323,6 +2324,14 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *, acti
             f"structure, and a {structure} unit on {grid.name} at q256={q256} is served "
             "on a wire other than the research one; it cannot have written that wire")
     if unit is None:
+        params = inspect.signature(derive).parameters
+        if "row_slice" in params:
+            kwargs["row_slice"] = row_slice
+            kwargs["parent_rows"] = parent_rows
+        elif row_slice is not None and activation is not None and activation.hout_diags is not None:
+            raise ValueError(
+                f"{unit_name}: the historical producer that wrote this receipt does not support "
+                "weighted dense row slices")
         return derive(weight, unit_name, original_grid, q256, **kwargs)
     return derive(weight, unit, original_grid, q256, **kwargs)
 
@@ -2765,12 +2774,50 @@ def dense_role_weight(weight, part):
     return weight
 
 
-def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, verify):
+def load_hout_diags(path: Path) -> "dict[str, torch.Tensor]":
+    """Load a safetensors map of per-unit 1-D ``hout_diag`` row weights onto CPU."""
+    path = Path(path)
+    if not path.is_file():
+        raise GrammarError(f"--hout-diags: {path} does not exist or is not a file")
+    try:
+        tensors = load_file(str(path), device="cpu")
+    except Exception as exc:
+        raise GrammarError(f"--hout-diags {path}: failed to read safetensors: {exc}") from exc
+    if not tensors:
+        raise GrammarError(f"--hout-diags {path}: file carries no tensors")
+    return tensors
+
+
+def _dense_hout_slice(part, total_rows: int, activation) -> "tuple[int, int] | None":
+    if part.padding_rows and activation is not None and activation.hout_diags is not None:
+        raise GrammarError(
+            f"{dense_role_name(part, total_rows)}: padded dense row slice "
+            f"(padding_rows={part.padding_rows}) cannot take hout_diag")
+    if part.row_offset == 0 and part.source_rows == total_rows:
+        return None
+    return (part.row_offset, part.source_rows)
+
+
+def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, verify,
+                      row_slice=None, parent_rows=None):
+    # A row slice must name its explicit ``(row_offset, source_rows)`` span when
+    # ``hout_diags`` is active so the parent's vector is sliced and validated
+    # against ``parent_rows`` rather than silently misapplied (tessera#2909).
+    if activation is not None and activation.hout_diags is not None:
+        if name != tensor and row_slice is None:
+            raise GrammarError(
+                f"{name}: a dense row slice of {tensor} requires row_slice=(row_offset, source_rows) "
+                "to slice the parent's hout_diag")
+        if row_slice is not None and weight.shape[0] != row_slice[1]:
+            raise GrammarError(
+                f"{name}: dense row slice weight has {weight.shape[0]} rows, differing from "
+                f"row_slice {row_slice!r} (padded slices cannot take hout_diag)")
     recipe = served_recipe(grid, q256)
     weight = weight.to(device, torch.float32).contiguous()
-    # Row slices share the source tensor's input Hessian.
+    # Row slices share the source tensor's input Hessian and slice its parent hout_diag.
     extra = ({} if activation is None else
-             activation.for_unit(tensor, weight.shape[1], device, scale_plane=recipe.scale_plane))
+             activation.for_unit(tensor, weight.shape[1], device, scale_plane=recipe.scale_plane,
+                                 row_slice=row_slice, parent_rows=parent_rows))
     return encode_linear_planes(
         weight, grid=grid, q256=q256, name=name,
         body=recipe.body, span=recipe.span,
@@ -2923,13 +2970,15 @@ def write_dense_cache(resources, args, shards, roles_by_tensor, plan, source, sn
             with verified.open(shard) as handle:
                 for tensor in sorted(selected):
                     weight = handle.get_tensor(tensor)
-                    grid, q256, _, _ = plan[tensor]
+                    grid, q256, total_rows, _ = plan[tensor]
                     for module, part in roles_by_tensor[tensor]:
                         role_weight = dense_role_weight(weight, part)
+                        rslice = _dense_hout_slice(part, total_rows, activation)
                         identity = identity_for(role_weight, module, part, grid, q256)
                         exported = encode_dense_role(
                             role_weight, tensor, identity["dense_role"]["wire_unit_id"], grid, q256,
-                            activation=activation, device=args.device, verify=not args.no_verify)[0]
+                            activation=activation, device=args.device, verify=not args.no_verify,
+                            row_slice=rslice, parent_rows=total_rows)[0]
                         filename = f"unit-{len(records)}.tessera"
                         record = make_unit_record(exported.blob, identity, filename=filename)
                         with (args.out / filename).open("xb") as wire:
@@ -3053,6 +3102,11 @@ def _main(resources):
                          "name.  Enables the activation-aware encoder settings below; an encode that "
                          "uses them is not reproducible from the weights alone, so the file's own "
                          "provenance is copied into the manifest.")
+    ap.add_argument("--hout-diags", type=Path, default=None,
+                    help="safetensors file of per-unit 1-D output-channel Fisher diagonals (hout_diag), "
+                         "keyed by ActivationSource.unit_name(tensor) (parent source name without "
+                         "'.weight'). Requires --hessian; binds each unit's row weight into "
+                         "ActivationSource and cached-unit identity verification.")
     ap.add_argument("--ldlq-sigma", type=float, default=DEFAULT_LDLQ_SIGMA,
                     help="Hessian regulariser for LDLQ cross-column feedback; a negative value turns LDLQ off")
     ap.add_argument("--ldlq-block", type=int, default=DEFAULT_LDLQ_BLOCK, help="LDLQ input-feature block")
@@ -3182,6 +3236,8 @@ def _main(resources):
     # itself lives in ``ActivationSource``, not here: this script and the
     # library exporters must not carry two copies of it, which is the drift
     # that let the library path encode weights-only while the script did not.
+    if args.hout_diags is not None and args.hessian is None:
+        ap.error("--hout-diags requires --hessian")
     activation = None
     if args.hessian:
         block: "int | dict" = args.ldlq_block
@@ -3196,6 +3252,11 @@ def _main(resources):
             settings["refit_objective"] = args.refit_metric
         if args.refit_metric_trailing is not None:   # else: the uniform schedule
             settings["refit_objective_trailing"] = args.refit_metric_trailing
+        if args.hout_diags is not None:
+            try:
+                settings["hout_diags"] = load_hout_diags(args.hout_diags)
+            except GrammarError as exc:
+                raise SystemExit(str(exc)) from exc
         activation = ActivationSource.from_capture(args.hessian, canonical_capture=canonical_capture,
                                                    **settings)
 
@@ -4013,13 +4074,17 @@ def _main(resources):
                    "input_scales_sha256": input_scales_sha256, "layers": args.layers,
                    "default_grid": default_grid.name, "default_q256": args.q256}
         dense_identity = CachedUnitIdentity(
-            lambda weight, name, unit, grid, q256, *, activation: cached_input_identity(
-                None, weight, name, unit, grid, q256, activation=activation),
+            lambda weight, name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
+                cached_input_identity(None, weight, name, unit, grid, q256,
+                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
             activation, mode=args.cached_hessian_identity)
 
         def identity_for(weight, module, part, grid, q256):
-            name = dense_role_name(part, plan[part.tensor][2])
-            identity = dense_identity(weight, part.tensor, None, grid, q256)
+            total_rows = plan[part.tensor][2]
+            name = dense_role_name(part, total_rows)
+            rslice = _dense_hout_slice(part, total_rows, activation)
+            identity = dense_identity(weight, part.tensor, None, grid, q256,
+                                      row_slice=rslice, parent_rows=total_rows)
             return dict(identity, unit=dense_cache_key(part), export_inputs=binding,
                         dense_role={"module": module, "role": part.role, "tensor": part.tensor,
                                     "wire_unit_id": name, "row_offset": part.row_offset,
@@ -4047,8 +4112,9 @@ def _main(resources):
         # own identity factory, with the calibration H identity established
         # the way ``--cached-hessian-identity`` says and recorded below.
         cached_identity = CachedUnitIdentity(
-            lambda weight, unit_name, unit, grid, q256, *, activation: cached_input_identity(
-                historical_producer, weight, unit_name, unit, grid, q256, activation=activation),
+            lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
+                cached_input_identity(historical_producer, weight, unit_name, unit, grid, q256,
+                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
             activation, mode=args.cached_hessian_identity)
         if cached_units.producer_packages:
             from tessera.cached_unit import ProducerCachedUnitIdentities
@@ -4407,11 +4473,13 @@ def _main(resources):
                 member_grid, q256, source_rows, _mc = plan[member]
                 unit_name = dense_role_name(part, source_rows)
                 weight = dense_role_weight(weights_cache[member], part)
+                rslice = _dense_hout_slice(part, source_rows, activation)
                 cache_record = None
                 if args.cached_units is None and dense_cache is None:
                     exported, unit, forests = encode_dense_role(
                         weight, member, unit_name, member_grid, q256, activation=activation,
-                        device=args.device, verify=not args.no_verify)
+                        device=args.device, verify=not args.no_verify,
+                        row_slice=rslice, parent_rows=source_rows)
                     parsed = parse_unit_artifact(exported.blob, device=args.device)
                     stock_code = DEFAULT_CODE
                 else:
@@ -4425,7 +4493,9 @@ def _main(resources):
                         key = dense_role_unit_key(part, source_rows)
                         derive = cached_identity.for_unit(key) if cached_units.producer_packages else cached_identity
                         expected = dense_role_input_identity(
-                            derive(weight, member, None, member_grid, q256), part, source_rows,
+                            derive(weight, member, None, member_grid, q256,
+                                   row_slice=rslice, parent_rows=source_rows),
+                            part, source_rows,
                             input_global_scale=dense_input_scales.get(module))
                         cached_blob, cache_record = cached_units.read(expected["unit"])
                         producer = (cached_identity.producer_for(expected["unit"])

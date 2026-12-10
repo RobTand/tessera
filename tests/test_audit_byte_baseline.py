@@ -272,6 +272,21 @@ def test_the_value_matrix_reaches_every_condition_the_shape_matrix_cannot():
         "no value case spends the completion axis, so the completion argmin "
         "has one descendant and cannot choose wrongly"
     )
+    # tessera#2909: the output Fisher row weight moves only decisions rows
+    # share, so it needs a case on each: every scale plane the matrix
+    # encodes on, both bodies, and the LUT plane's plain refit as well as
+    # its metric one.  Pre-fix: ``AttributeError: 'ValueCase' object has no
+    # attribute 'hout'``.
+    hout = [c for c in cases if c.hout]
+    plain_lut = [c for c in hout if planes[c.label] is ScalePlaneKind.LUT
+                 and c.source.get("refit_objective") == "plain"]
+    assert {planes[c.label] for c in hout} == set(planes.values()), (
+        "a scale plane the value matrix encodes has no hout_diag case")
+    assert {wire_recipe(c.grid, c.q256).body for c in hout} == set(BodyKind), (
+        "a trellis body has no hout_diag case")
+    assert plain_lut and len(plain_lut) < len(
+        [c for c in hout if planes[c.label] is ScalePlaneKind.LUT]), (
+        "the LUT plane's plain and metric refits each need a hout_diag case")
 
 
 def test_the_value_slice_refuses_rather_than_skipping(monkeypatch, tmp_path):

@@ -23,6 +23,7 @@ The pass order is forced by what each stage needs:
 from __future__ import annotations
 
 import collections
+import math
 import os
 import threading
 from contextlib import contextmanager
@@ -74,7 +75,7 @@ from .manifest import WINDOW_BITS_MAX, BodyKind, RotationState, ScalePlaneKind
 from .errors import GrammarError, NonFiniteWindowCost
 from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
 from .grammar import require_release_defined, require_scale_groups
-from .scale_channel import _ChannelInit, _ChannelRefit, _run_channel_inits, _run_channel_refits
+from .scale_channel import _ChannelInit, _ChannelRefit, _run_channel_inits, _run_channel_refits, check_row_weight
 from .scale_codec import GROUP_WEIGHTS
 from .trellis import SUBSET_COUNT, ConvCode, TCQ
 
@@ -2315,7 +2316,8 @@ def _refit_scales_lut_metric_steps(
     its fit weights and every cross-row cost comparison must carry it or the
     plane is chosen for the balanced coordinates instead of the objective.
     ``None`` -- every encode without diagonals -- is byte for byte the refit
-    that was always here.
+    that was always here.  An output Fisher weight (``encode_unit``'s
+    ``row_weight``) arrives on the same argument as ``w_r`` or ``w_r sv_r^2``.
 
     ``_refit_scales_lut`` minimises the plain squared error, for which a
     16-block's scale is ``<w, u> / <u, u>`` over its own sixteen columns and
@@ -2791,18 +2793,16 @@ def _refit_scales_lut_steps(
             gauss_seidel=gauss_seidel, exact_fit=exact_fit,
             coupled_landing=coupled_landing, row_weight=row_weight,
         ))
+    rw = None
     if row_weight is not None:
-        # The plain refit deliberately minimises the balanced-coordinate
-        # error -- the weights-only encode, byte for byte what it always was.
-        # A source-basis row factor belongs to the metric-aware objective
-        # (tessera#231); accepted here it would quietly change encodes that
-        # asked for no metric, so it is refused instead.
-        raise GrammarError(
-            "row_weight carries the metric-aware refit's source-basis sv^2 "
-            "factors, and without refit_metric the refit minimises the "
-            "balanced-coordinate error by design: the argument would change "
-            "an encode that asked for no metric"
-        )
+        # One factor per half, which needs every half inside one row.
+        rows, cols = work.shape
+        if cols % half:
+            raise GrammarError(
+                f"a row-weighted LUT refit needs each {half}-weight scale block to lie "
+                f"within one row, and {cols} input features is not a multiple of {half}"
+            )
+        rw = row_weight.to(device=work.device, dtype=torch.float32).repeat_interleave(cols // half)
     W = work.float().reshape(-1, half)
     U = units.float().reshape(-1, half)
     A = (U * U).sum(dim=1)
@@ -2817,6 +2817,10 @@ def _refit_scales_lut_steps(
     valid = (A > 0) & (B > 0)
     targets = torch.where(valid, B / A.clamp_min(1e-30), effective)
     weights = torch.where(valid, A, torch.zeros_like(A))
+    if rw is not None:
+        # Each half's own target cancels its row's factor; the shared table and
+        # the accept test between tables do not.
+        weights = weights * rw
 
     # The accept rule, exact.  ``_lut_cost`` is what the fit optimises -- a
     # weighted distance that equals the per-half parabola ``A c^2 - 2 B c`` up
@@ -2828,7 +2832,8 @@ def _refit_scales_lut_steps(
     def exact_cost(table: torch.Tensor) -> "tuple[torch.Tensor, torch.Tensor]":
         idx = _nearest(targets, table)
         c = table[idx]
-        return idx, (A * c * c - 2.0 * B * c).sum()
+        q = A * c * c - 2.0 * B * c
+        return idx, (q if rw is None else q * rw).sum()
 
     old_table = _lut_values(table_bytes, global_scale)
     new_bytes, new_table, _ = yield _LutFit(
@@ -2870,7 +2875,9 @@ def _refit_scales_lut(
     ``metric`` hands the step off to ``_refit_scales_lut_metric``, which is the
     same least squares in the metric's geometry; the plain path below is left
     exactly as it was so that a weights-only encode is byte for byte what it
-    always was.
+    always was.  ``row_weight`` (``[rows]``, ``encode_unit``'s output Fisher
+    weight) weights the shared table's fit and the cost between tables; each
+    half's own target cancels it.  ``None`` is the unweighted refit.
     """
     gen = _refit_scales_lut_steps(
         work, units, half, table_bytes, index, effective, global_scale,
@@ -2919,6 +2926,7 @@ def encode_unit(
     refit_gauss_seidel: bool = False,
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
+    row_weight: "torch.Tensor | None" = None,
 ) -> EncodedUnit:
     """Encode one Linear.  ``weights`` is ``[rows, cols]`` in the source dtype.
 
@@ -3023,6 +3031,22 @@ def encode_unit(
     nothing.  Independent of ``refit_gauss_seidel``: the two are separate
     treatments and are measured as such.
 
+    ``row_weight`` is the output-channel Fisher diagonal ``hout_diag``, one
+    positive factor per row (``scale_channel.check_row_weight``), and makes
+    the objective ``sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T``.  With
+    segment-2a diagonals the working-basis factor is ``w_r * sv_r^2``.  A
+    per-row factor cancels in every per-row decision, so it moves only the
+    decisions rows share: the trellis branch metric down each column (both
+    bodies; ``w`` times the ``"scale"`` weight, or ``w`` alone under
+    ``"none"``, normalised per column), the CHANNEL plane's binade
+    (``scale_channel.channel_global``) and the LUT plane's sixteen-entry
+    table with its cross-row accept test, plain or metric-aware.  Four
+    shared decisions stay unweighted: the initial amax LUT table, the
+    fractional-rung column placement, the ``fit_diagonals`` column factor and
+    the release order.  ``None``, and any constant vector, is the unweighted
+    encode byte for byte.
+    Encoder-side: no byte of the wire's grammar moves.
+
     ``span`` is the trellis super-symbol length (``viterbi_columns``) and
     ``scale_plane`` how segment 2b is written; both are wire and both default
     to the per-position trellis over the S6b plane so that every artifact
@@ -3058,6 +3082,7 @@ def encode_unit(
         refit_gauss_seidel=refit_gauss_seidel,
         refit_lut_exact=refit_lut_exact,
         refit_coupled_landing=refit_coupled_landing,
+        row_weight=[row_weight],
     )[0]
 
 
@@ -3108,6 +3133,7 @@ def encode_units(
     refit_gauss_seidel: bool = False,
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
+    row_weight: "Sequence[torch.Tensor | None] | None" = None,
 ) -> "list[EncodedUnit]":
     """Encode ``len(weights)`` same-shape Linears through ONE trellis schedule.
 
@@ -3137,15 +3163,17 @@ def encode_units(
     column width of each batch by the size of two buffers of class minima.
 
     Per-unit arguments are sequences of ``len(weights)``: ``weights``, and
-    optionally ``diagonals``, ``ldl``, ``refit_metric`` and
-    ``refit_metric_trailing`` (``None`` for the whole sequence means ``None``
-    for every unit).  Everything else is shared, because the joined call must
+    optionally ``diagonals``, ``ldl``, ``refit_metric``,
+    ``refit_metric_trailing`` and ``row_weight`` (``None`` for the whole
+    sequence means ``None`` for every unit).  Everything else is shared, because the joined call must
     be the same call for every unit: one grid and forests, one rate schedule,
     one body, one plane, one ``ldl_block`` and pass count.  A batch that mixes
     units with and without an LDL factor is refused -- the block schedule is
     what keeps the units in step -- as is one whose weights differ in shape or
     device.  ``rows`` must match because the joined tensor is ``[rows, B * n]``;
-    ``cols`` because the schedule is per column.
+    ``cols`` because the schedule is per column.  Under
+    ``trellis_weighting="none"`` a batch that mixes weighted and unweighted
+    units is refused too: one has a branch-metric weight and the other none.
 
     Memory is ``B`` times one unit's working set (``work``, its fp32 LDLQ
     copy, its scale and trellis weights) twice over during a pass, since the
@@ -3186,6 +3214,14 @@ def encode_units(
     ldl_ = per_unit("ldl", ldl)
     refit_metric_ = per_unit("refit_metric", refit_metric)
     refit_metric_trailing_ = per_unit("refit_metric_trailing", refit_metric_trailing)
+    row_weight_ = [w if w is None or x.ndim != 2 else check_row_weight(w, x.shape[0])
+                   for w, x in zip(per_unit("row_weight", row_weight), weights)]
+    if count > 1 and trellis_weighting == "none" and len({w is None for w in row_weight_}) > 1:
+        raise GrammarError(
+            "a batch under trellis_weighting='none' runs one branch metric: every "
+            "unit carries a non-constant row_weight or none does (a constant one "
+            "is no weight). Split the batch"
+        )
     if count > 1:
         shapes = {tuple(w.shape) for w in weights}
         if len(shapes) != 1:
@@ -3267,6 +3303,7 @@ def encode_units(
             refit_gauss_seidel=refit_gauss_seidel,
             refit_lut_exact=refit_lut_exact,
             refit_coupled_landing=refit_coupled_landing,
+            row_weight=row_weight_[i],
             _ldl_checked=ldl_checked,
             _deferred_sse=deferred_sse,
             _shared_tables=shared_tables,
@@ -3321,6 +3358,7 @@ def _encode_unit_steps(
     refit_gauss_seidel: bool = False,
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
+    row_weight: "torch.Tensor | None" = None,
     nonfinite: torch.Tensor | None = None,
     _ldl_checked: bool = False,
     _deferred_sse: "list[torch.Tensor] | None" = None,
@@ -3335,7 +3373,8 @@ def _encode_unit_steps(
     planes rewritten.  ``encode_units`` drives one of these per unit in lock
     step and runs each round's passes as one (``_run_pass``); the generator's
     return value is the ``EncodedUnit``.  Not an entry point: ``encode_unit``
-    and ``encode_units`` are.
+    and ``encode_units`` are, and ``row_weight`` arrives through
+    ``check_row_weight``: exact float64 on the host, non-constant, or ``None``.
     """
     if weights.ndim != 2:
         raise GrammarError(f"expected a 2-D weight, got shape {tuple(weights.shape)}")
@@ -3409,6 +3448,21 @@ def _encode_unit_steps(
         fit_diagonals(rotated) if with_diagonals else None
     )
     work = apply_diagonals(rotated, fitted) if fitted else rotated
+    # The source objective's row weight in the working basis: a balanced row's
+    # error is ``sv_r`` times its source error, so ``w_r`` becomes ``w_r sv_r^2``.
+    # Without diagonals, ``row_weight`` stays exact un-divided float64 for
+    # CHANNEL's exact median; with diagonals, an exact power-of-two exponent
+    # shift avoids overflow in ``w * sv^2`` without rounding a single mantissa
+    # bit.  The trellis and the LUT refit read one peak-normalised fp32 copy in
+    # ``[fp32 tiny, 1]``.
+    row_weight32 = None
+    if row_weight is not None:
+        if fitted is not None:
+            shift = -math.frexp(float(row_weight.max()))[1]
+            row_weight = torch.ldexp(row_weight, torch.tensor(shift, dtype=torch.int32))
+            row_weight = row_weight * fitted.sv.to("cpu", torch.float64).pow(2)
+        rw = row_weight / row_weight.max()
+        row_weight32 = rw.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny).to(device)
     # One refusal for every body and scale plane (tessera#2841).
     finite = work.isfinite().all()
     if not ((yield _FiniteCheck(finite)) if _batched else bool(finite)):
@@ -3489,9 +3543,10 @@ def _encode_unit_steps(
                 _shared_tables["forest_reach"] = reach
         body_reach = reach
         if _batched:
-            channel_rows, effective_rows, global_scale = yield _ChannelInit(work, channel_sigma, reach)
+            channel_rows, effective_rows, global_scale = yield _ChannelInit(work, channel_sigma, reach, row_weight)
         else:
-            channel_rows, effective_rows, global_scale = initial_channel_scale(work, channel_sigma, reach)
+            channel_rows, effective_rows, global_scale = initial_channel_scale(
+                work, channel_sigma, reach, row_weight)
         base_byte = torch.zeros(0, dtype=torch.uint8, device=device)
         refine = torch.zeros(0, dtype=torch.uint8, device=device)
         effective = None
@@ -3883,6 +3938,13 @@ def _encode_unit_steps(
         # bit-identical to normalising the expanded ``[rows, cols]`` matrix.
         weights = ((scale / scale.amax(dim=0, keepdim=True)) ** 2
                    if trellis_weighting == "scale" else None)
+        if row_weight is not None:
+            # The row factor on the same per-position grid, normalised again
+            # per column: columns share the Viterbi state across rows, so the
+            # factor moves the path, and the column constant moves no argmin.
+            weights = (row_weight32.view(rows, 1).expand_as(scale) if weights is None
+                       else weights * row_weight32.view(rows, 1))
+            weights = weights / weights.amax(dim=0, keepdim=True)
         # The pass writes ``planes`` on the final pass only; earlier passes
         # are immediately overwritten after the scale refit and need only
         # ``units`` (and ``ldlq_target`` under a reach floor).
@@ -3918,9 +3980,12 @@ def _encode_unit_steps(
                 # The source-basis row factors (tessera#231): with segment-2a
                 # diagonals the metric-aware objective weights row r by
                 # sv_r^2.  Per-row decisions cancel the factor; the shared
-                # sixteen-entry table does not, so the refit is told.
+                # sixteen-entry table does not, so the refit is told.  An
+                # output Fisher weight is told on both refits; without one the
+                # plain refit stays the balanced-coordinate fit it always was.
                 row_weight=(
-                    None if fitted is None or metric_now is None
+                    row_weight32 if row_weight32 is not None
+                    else None if fitted is None or metric_now is None
                     else fitted.sv.to(device=device, dtype=torch.float32).pow(2)
                 ),
                 coupled_landing=(

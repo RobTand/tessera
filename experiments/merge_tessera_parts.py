@@ -187,6 +187,13 @@ SHARED_ACTIVATION = (
     "activation_aware.hessian.capture_sha256",
 )
 
+#: Written only when an export weighted its output rows (tessera#2909): the
+#: digest of the whole ``hout_diag`` map.  Compared when every part has it,
+#: refused when some do and some do not -- one half's bytes then follow an
+#: output Fisher weight the other never saw -- and absent from every part on
+#: an unweighted merge, which stays the merge it always was.
+HOUT_ACTIVATION = "activation_aware.hout_diag_sha256"
+
 _MISSING = object()
 
 
@@ -312,6 +319,15 @@ def check_configs(parts):
                     f"absent from every part would compare equal and pass "
                     f"vacuously. Re-export with a current exporter.")
             compared.extend(SHARED_ACTIVATION)
+            weighted = [dotted(config, HOUT_ACTIVATION) is not _MISSING for _, config in parts]
+            if any(weighted) and not all(weighted):
+                raise SystemExit(
+                    f"{[n for n, w in zip(names, weighted) if w]} carry {HOUT_ACTIVATION!r} "
+                    f"and {[n for n, w in zip(names, weighted) if not w]} do not -- one "
+                    f"half's bytes follow an output Fisher weight the other never saw, "
+                    f"so they are two artifacts, not one")
+            if all(weighted):
+                compared.append(HOUT_ACTIVATION)
     else:
         print("note: no part carries 'activation_aware' (written by later "
               "exporters); whether a Hessian shaped these bytes is unrecorded")

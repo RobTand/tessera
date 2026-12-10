@@ -1079,3 +1079,30 @@ def test_the_guard_refuses_two_parts_that_swept_different_planes(guard_template)
     with pytest.raises(SystemExit, match="refit_gauss_seidel"):
         merge.check_configs([("partA", a), ("partB", b)])
     merge.check_configs([("partA", a), ("partB", copy.deepcopy(a))])
+
+
+@pytest.fixture(scope="module")
+def hout_configs(tmp_path_factory):
+    """Two CPU exports that differ only in ``hout_diags`` (tessera#2909)."""
+    g = torch.Generator().manual_seed(9)
+    hout = {ActivationSource.unit_name(n): torch.rand(ROWS, generator=g) + 0.5 for n in _tensors()}
+    return [_export(tmp_path_factory.mktemp("hout"), scale_refit=1, window_bits=8,
+                    activation=_source(ldlq_sigma=None, hout_diags=weights))
+            for weights in (None, hout)]
+
+
+def test_the_merge_compares_the_output_fisher_weight_by_name(hout_configs):
+    """Pre-fix (58f6a3713) ``check_configs`` never read ``hout_diag_sha256``,
+    so an unweighted part merged with a weighted one, and two weighted parts
+    with different maps merged: ``Failed: DID NOT RAISE <class 'SystemExit'>``."""
+    field = "activation_aware.hout_diag_sha256"
+    plain, weighted = hout_configs
+    assert merge.dotted(plain, field) is merge._MISSING
+    other = copy.deepcopy(weighted)
+    _set(other, field, "f" * 64)
+    for pair in ((plain, weighted), (weighted, plain), (weighted, other)):
+        with pytest.raises(SystemExit, match=field):
+            merge.check_configs([("partA", copy.deepcopy(pair[0])),
+                                 ("partB", copy.deepcopy(pair[1]))])
+    for config in (weighted, plain):
+        merge.check_configs([("partA", copy.deepcopy(config)), ("partB", copy.deepcopy(config))])
