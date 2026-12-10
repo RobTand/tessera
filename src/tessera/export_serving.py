@@ -2328,7 +2328,7 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
         if "row_slice" in params:
             kwargs["row_slice"] = row_slice
             kwargs["parent_rows"] = parent_rows
-        elif row_slice is not None and activation is not None and activation.hout_diags is not None:
+        elif row_slice is not None and (activation is None or activation.hout_diags is not None):
             raise ValueError(
                 f"{unit_name}: the historical producer that wrote this receipt does not support "
                 "weighted dense row slices")
@@ -2789,7 +2789,9 @@ def load_hout_diags(path: Path) -> "dict[str, torch.Tensor]":
 
 
 def _dense_hout_slice(part, total_rows: int, activation) -> "tuple[int, int] | None":
-    if part.padding_rows and activation is not None and activation.hout_diags is not None:
+    if activation is None or activation.hout_diags is None:
+        return None
+    if part.padding_rows:
         raise GrammarError(
             f"{dense_role_name(part, total_rows)}: padded dense row slice "
             f"(padding_rows={part.padding_rows}) cannot take hout_diag")
@@ -2808,10 +2810,21 @@ def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, v
             raise GrammarError(
                 f"{name}: a dense row slice of {tensor} requires row_slice=(row_offset, source_rows) "
                 "to slice the parent's hout_diag")
-        if row_slice is not None and weight.shape[0] != row_slice[1]:
-            raise GrammarError(
-                f"{name}: dense row slice weight has {weight.shape[0]} rows, differing from "
-                f"row_slice {row_slice!r} (padded slices cannot take hout_diag)")
+        if row_slice is not None:
+            if parent_rows is None:
+                raise GrammarError(
+                    f"{name}: weighted dense row slice {row_slice!r} of {tensor} requires parent_rows")
+            if weight.shape[0] != row_slice[1]:
+                raise GrammarError(
+                    f"{name}: dense row slice weight has {weight.shape[0]} rows, differing from "
+                    f"row_slice {row_slice!r} (padded slices cannot take hout_diag)")
+            off, length = row_slice
+            expected = f"{tensor}[{off}:{off + length}]"
+            full_slice = (off == 0 and length == parent_rows)
+            if name != expected and not (full_slice and name == tensor):
+                raise GrammarError(
+                    f"{name}: dense row slice name disagrees with tensor {tensor!r} and "
+                    f"row_slice {row_slice!r} (expected {expected!r})")
     recipe = served_recipe(grid, q256)
     weight = weight.to(device, torch.float32).contiguous()
     # Row slices share the source tensor's input Hessian and slice its parent hout_diag.
