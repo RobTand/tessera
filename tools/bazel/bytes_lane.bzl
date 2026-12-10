@@ -46,6 +46,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_encoder_identity.py": "imports torch",
     "tests/test_eval_nvfp4_kl.py": "imports torch",
     "tests/test_expert_axis.py": "skips without torch",
+    "tests/test_expert_cache.py": "skips without torch",
     "tests/test_export.py": "imports torch",
     "tests/test_export_attention_owners.py": "skips without torch",
     "tests/test_export_construction_gate.py": "skips without torch",

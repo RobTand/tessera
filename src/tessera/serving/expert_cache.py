@@ -1,0 +1,96 @@
+"""A hot/cold MoE expert cache that every TP rank keeps identical without communication (tessera#2748).
+
+``ExpertLru`` is the whole policy. It takes only the router's ``topk_ids``: no
+rank, no clock, no backend and no random source. Each step it admits the
+step's distinct experts in ascending ID order. A miss takes the lowest free
+slot. If no slot is free, it evicts the resident expert with the oldest last
+use; on a tie, the lowest ID goes first. An expert that the current step uses
+is never evicted. Ranks given the same ``topk_ids`` sequence therefore hold
+the same slots, misses and evictions, step for step, and need no collective
+to agree.
+
+``ExpertCache`` is one rank's copy of the policy. It adds slot storage that
+holds that rank's ``1/TP`` share of each resident expert, and fills a miss
+through a ``TierStore``. A failed fetch raises: a skipped fetch would leave
+this rank's slot stale while the policy says it is filled. The slot buffer is
+declared through ``named_tensors()``, so ``residency.named_resident_tensors``
+charges it.
+
+The router's IDs are read on the host. That costs one device-to-host copy per
+MoE layer per step, and that copy is not CUDA-graph capturable.
+"""
+from __future__ import annotations
+
+from typing import Iterable, Sequence
+
+import torch
+
+from .tier_store import TierStore, rank_slice
+
+__all__ = ["ExpertCache", "ExpertLru"]
+
+
+class ExpertLru:
+    """Least-recently-used slot assignment keyed on ``(last step used, expert ID)``."""
+
+    def __init__(self, num_slots: int, num_experts: int):
+        if not 0 < num_slots <= num_experts:
+            raise ValueError(f"expert cache needs 1 to {num_experts} slots, got {num_slots}")
+        self.num_slots, self.num_experts = num_slots, num_experts
+        self.step_index = 0
+        self.slot_of: dict[int, int] = {}
+        self._last_used: dict[int, int] = {}
+
+    def admit(self, topk_ids: Iterable[int]) -> list[tuple[int, int, int | None]]:
+        """Make this step's experts resident; return ``(expert, slot, evicted expert)`` per miss."""
+        wanted = sorted({int(e) for e in topk_ids})
+        if wanted and not 0 <= wanted[0] <= wanted[-1] < self.num_experts:
+            raise ValueError(f"router expert IDs {wanted[0]}..{wanted[-1]} are outside 0..{self.num_experts - 1}")
+        if len(wanted) > self.num_slots:
+            raise ValueError(f"step {self.step_index} routes {len(wanted)} distinct experts; "
+                             f"the cache has {self.num_slots} slots")
+        free = sorted(set(range(self.num_slots)) - set(self.slot_of.values()), reverse=True)
+        keep = set(wanted)
+        misses = []
+        for expert in wanted:
+            if expert in self.slot_of:
+                continue
+            victim = None
+            if free:
+                slot = free.pop()
+            else:
+                victim = min((e for e in self.slot_of if e not in keep), key=lambda e: (self._last_used[e], e))
+                slot = self.slot_of.pop(victim)
+                del self._last_used[victim]
+            self.slot_of[expert] = slot
+            misses.append((expert, slot, victim))
+        for expert in wanted:
+            self._last_used[expert] = self.step_index
+        self.step_index += 1
+        return misses
+
+
+class ExpertCache:
+    """One TP rank's slots: the shared policy plus this rank's ``1/TP`` byte share of each resident expert."""
+
+    def __init__(self, store: TierStore, unit_ids: Sequence[str], *, num_slots: int, expert_bytes: int,
+                 tp_rank: int, tp_size: int, device: torch.device | str = "cpu"):
+        self.policy = ExpertLru(num_slots, len(unit_ids))
+        self.store, self.unit_ids = store, tuple(unit_ids)
+        self.expert_bytes, self.tp_rank, self.tp_size = int(expert_bytes), int(tp_rank), int(tp_size)
+        share = rank_slice(self.unit_ids[0], self.expert_bytes, self.tp_rank, self.tp_size).length_bytes
+        self.slots = torch.empty((num_slots, share), dtype=torch.uint8, device=device)
+        self.served_by: dict[str, int] = {}
+
+    def step(self, topk_ids: torch.Tensor | Sequence[int]) -> torch.Tensor:
+        """Admit this step's experts, fetch this rank's share of each miss, and map each ID to its slot."""
+        ids = torch.as_tensor(topk_ids, dtype=torch.int64).cpu()
+        flat = ids.view(-1).tolist()
+        for expert, slot, _ in self.policy.admit(flat):
+            desc = rank_slice(self.unit_ids[expert], self.expert_bytes, self.tp_rank, self.tp_size)
+            tier = self.store.read_into(desc, self.slots[slot])
+            self.served_by[tier] = self.served_by.get(tier, 0) + 1
+        return torch.tensor([self.policy.slot_of[e] for e in flat], dtype=torch.int32).view(ids.shape)
+
+    def named_tensors(self):
+        return (("slots", self.slots),)

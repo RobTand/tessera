@@ -2088,6 +2088,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/expert_cache",
+    srcs = [
+        "serving/expert_cache.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/tier_store",
+    ],
+)
+
+ts_py_library(
     name = "serving/ext",
     srcs = [
         "serving/ext.py",

@@ -3167,6 +3167,7 @@ ts_py_library(
         "test_eval_nvfp4_kl.py",
         "test_experiment_import_roots.py",
         "test_expert_axis.py",
+        "test_expert_cache.py",
         "test_expert_classes.py",
         "test_export.py",
         "test_export_attention_owners.py",
@@ -5806,6 +5807,7 @@ ts_py_library(
         "//src/tessera:serving/e4m3_prefill",
         "//src/tessera:serving/embedding",
         "//src/tessera:serving/endpoint_runtime",
+        "//src/tessera:serving/expert_cache",
         "//src/tessera:serving/ext",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/fp8_gemv",
@@ -7048,6 +7050,42 @@ ts_py_library(
         "//src/tessera:serving/bf16_route",
         "//src/tessera:serving/fp8_route",
         "//src/tessera:serving/window",
+    ],
+)
+
+ts_py_test(
+    name = "test_expert_cache",
+    path = "tests/test_expert_cache.py",
+    library = ":test_expert_cache_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_expert_cache.bytes",
+    path = "tests/test_expert_cache.py",
+    library = ":test_expert_cache_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_expert_cache_lib",
+    srcs = [
+        "test_expert_cache.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/expert_cache",
+        "//src/tessera:serving/residency",
+        "//src/tessera:serving/tier_store",
     ],
 )
 
@@ -11372,6 +11410,7 @@ ts_py_library(
         "test_eval_nvfp4_kl.py",
         "test_experiment_import_roots.py",
         "test_expert_axis.py",
+        "test_expert_cache.py",
         "test_expert_classes.py",
         "test_export.py",
         "test_export_attention_owners.py",
@@ -12307,6 +12346,7 @@ ts_py_library(
         "//src/tessera:serving/e4m3_prefill.py",
         "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
+        "//src/tessera:serving/expert_cache.py",
         "//src/tessera:serving/ext.py",
         "//src/tessera:serving/flags.py",
         "//src/tessera:serving/fp8_gemv.py",
@@ -15742,6 +15782,7 @@ ts_py_library(
         "//src/tessera:serving/e4m3_prefill.py",
         "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
+        "//src/tessera:serving/expert_cache.py",
         "//src/tessera:serving/ext.py",
         "//src/tessera:serving/flags.py",
         "//src/tessera:serving/fp8_gemv.py",
@@ -26113,6 +26154,7 @@ ts_py_library(
         "//src/tessera:serving/e4m3_prefill.py",
         "//src/tessera:serving/embedding.py",
         "//src/tessera:serving/endpoint_runtime.py",
+        "//src/tessera:serving/expert_cache.py",
         "//src/tessera:serving/flags.py",
         "//src/tessera:serving/glm53_empty_rope.py",
         "//src/tessera:serving/glm53_graphs.py",
