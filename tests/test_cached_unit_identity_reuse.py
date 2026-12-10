@@ -293,5 +293,5 @@ def test_a_hout_diag_binds_every_identity_and_its_absence_adds_nothing(reference
         partial.for_unit("a.weight", 4)
     with pytest.raises(GrammarError, match="no hout_diag for 'a'"):
         _identity(partial, grid, q256)
-    with pytest.raises(GrammarError, match="maps unit names to tensors"):
+    with pytest.raises(GrammarError, match=r"hout_diags\['a'\]: row_weight is a tensor"):
         ActivationSource(H, payload["provenance"], hout_diags={"a": [1.0]})

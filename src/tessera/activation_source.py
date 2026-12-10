@@ -13,6 +13,7 @@ import torch
 
 from .diagonals import checked_ldl_for_encode
 from .errors import GrammarError
+from .row_weight import check_row_weight
 from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY
 from .manifest import RotationState, ScalePlaneKind
 from .wire_recipes import _PLANE_NAMES, _plane_name
@@ -402,9 +403,10 @@ class ActivationSource:
     Fisher diagonal ``[out_features]`` -- PACT Stage 1's per-Linear vector --
     and ``for_unit`` hands it to the encoder as ``row_weight``
     (``encode_unit``).  A unit it does not name is refused, as a missing H
-    is.  The tensors are copied once, here, to private fp32 CPU storage, so
-    the bytes the identity digests (``hout_identity``) are the bytes the
-    encode reads.  ``None`` adds nothing to ``config_block`` or to any
+    is.  Each vector is checked by ``row_weight.check_row_weight`` -- the
+    rule a direct ``encode_unit`` call meets -- and then copied once, here,
+    to private CPU storage at its own dtype, so the bytes the identity digests
+    (``hout_identity``) are the bytes the encode reads.  ``None`` adds nothing to ``config_block`` or to any
     identity: an unweighted source is the source that was always here.
     """
 
@@ -482,12 +484,16 @@ class ActivationSource:
         object.__setattr__(self, "refit_gauss_seidel",
                            _coerce_refit_gauss_seidel(self.refit_gauss_seidel))
         if self.hout_diags is not None:
-            bad = sorted(str(k) for k, v in self.hout_diags.items() if not isinstance(v, torch.Tensor))
-            if bad:
-                raise GrammarError(f"hout_diags maps unit names to tensors; {bad[:5]} are not")
+            # The encoder's own rule, before any copy: a copy would resolve a
+            # lazily negated view that a direct call refuses.
+            for k, v in self.hout_diags.items():
+                try:
+                    check_row_weight(v)
+                except GrammarError as error:
+                    raise GrammarError(f"hout_diags[{k!r}]: {error}") from None
             from .tensor_digest import tensor_identity
 
-            frozen = {k: v.detach().to("cpu", torch.float32).clone() for k, v in self.hout_diags.items()}
+            frozen = {k: v.detach().to("cpu").clone() for k, v in self.hout_diags.items()}
             identities = {k: tensor_identity(v) for k, v in frozen.items()}
             digest = hashlib.sha256()
             for key in sorted(identities):

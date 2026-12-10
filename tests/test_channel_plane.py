@@ -571,14 +571,49 @@ def _row_weight(rows, seed=7):
     (torch.tensor([1.0, 0.0, 1.0, 2.0]), "finite and strictly positive"),
     (torch.tensor([1.0, -1.0, 1.0, 2.0]), "finite and strictly positive"),
     (torch._neg_view(-torch.arange(1.0, 5.0)), "lazily negated"),
-], ids=["rank", "length", "list", "nan", "inf", "zero", "negative", "is_neg"])
+    (torch.tensor([True, True, False, True]), "real floating-point"),
+    (torch.arange(1, 5), "real floating-point"),
+    (torch.tensor([1 + 3j, 2 + 4j, 1 + 0j, 2 + 0j]), "real floating-point"),
+], ids=["rank", "length", "list", "nan", "inf", "zero", "negative", "is_neg",
+        "bool", "integer", "complex"])
 def test_a_row_weight_that_is_not_this_units_is_refused_by_name(bad, field):
+    """One rule on every entry point: the direct check, the encoder, and the
+    producer's ``ActivationSource`` (which may not know the row count yet).
+    Pre-fix (58f6a3713) the producer cloned before checking, so a positive
+    ``is_neg`` view was accepted there, and ``bool``/integer/complex weights
+    were cast to fp32 instead of refused:
+    ``Failed: DID NOT RAISE <class 'tessera.errors.GrammarError'>``."""
+    from tessera.export import ActivationSource
+
     with pytest.raises(GrammarError, match=field):
         check_row_weight(bad, 4)
     w = _weights(rows=4, cols=64)
     with pytest.raises(GrammarError, match=field):
         encode_unit(w, E4M3_GRID, (3,) * 64, CODE, body=WINDOW, window_bits=8,
                     scale_plane=CHANNEL, scale_refit=1, row_weight=bad)
+    if not (isinstance(bad, torch.Tensor) and bad.ndim == 1 and bad.numel() == 5):
+        with pytest.raises(GrammarError, match=field):
+            ActivationSource({"a": torch.eye(64)}, _PROVENANCE, hout_diags={"a": bad})
+
+
+_PROVENANCE = {"text_sha256": "0" * 64, "fit_tokens": 1024, "fit_ids_sha256": "1" * 64}
+
+
+def test_an_empty_row_weight_is_none():
+    """Pre-fix (58f6a3713): ``IndexError: index 0 is out of bounds for
+    dimension 0 with size 0``."""
+    assert check_row_weight(torch.empty(0), 0) is None
+
+
+def test_a_row_weight_is_read_at_its_own_precision():
+    """Pre-fix (58f6a3713) the check cast to fp32 before comparing, so a
+    float64 weight differing below fp32's resolution collapsed to ``None``."""
+    from tessera.export import ActivationSource
+
+    fine = torch.tensor([1.0, 1.0 + 2.0 ** -32], dtype=torch.float64)
+    assert check_row_weight(fine, 2) is not None
+    held = ActivationSource({"a": torch.eye(64)}, _PROVENANCE, hout_diags={"a": fine})
+    assert held.hout_identity("a")["dtype"] == "torch.float64"
 
 
 def test_a_constant_row_weight_is_no_weight():

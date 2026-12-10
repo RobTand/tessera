@@ -8286,10 +8286,13 @@ can only break the deliberate verification run, never a default encode.
 ### 3.1d Output-channel Fisher row weight (tessera#2909)
 
 `encode_unit(row_weight=...)` and `encode_units(row_weight=[...])` take one
-unit's output-channel Fisher diagonal `hout_diag`: `[rows]`, finite, strictly
-positive, not an `is_neg()` view. `scale_channel.check_row_weight` is the one
-home of that rule. It refuses by name, and it returns `None` for a constant
-vector, because `c * L` has the minimisers of `L`. The objective becomes
+unit's output-channel Fisher diagonal `hout_diag`: `[rows]`, a real
+floating-point tensor, finite, strictly positive, not an `is_neg()` view.
+`row_weight.check_row_weight` is the one home of that rule; `encode_units`,
+`scale_channel.channel_global` and `ActivationSource` all read it, and the
+producer reads it before it copies anything. It refuses by name, checks at the
+input's own precision (widened exactly to float64), and returns `None` for an
+empty or a constant vector, because `c * L` has the minimisers of `L`. The objective becomes
 `sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T`. With segment-2a diagonals the
 working-basis factor is `w_r * sv_r^2`.
 
@@ -8333,8 +8336,9 @@ a row weight.
 
 The producer interface is `ActivationSource.hout_diags`: one `[out_features]`
 vector per unit name, the same keys as `hessians` (PACT Stage 1's per-Linear
-output Fisher diagonal). The source copies each vector once to private fp32
-CPU storage, so the bytes it digests are the bytes the encode reads.
+output Fisher diagonal). The source checks each vector by the same rule, then copies
+it once to private CPU storage at its own dtype, so the bytes it digests are the
+bytes the encode reads.
 `for_unit` returns the vector as `row_weight`, and refuses a unit that the map
 does not name. When the map is present, `config_block` records
 `hout_diag_sha256` over the whole map. The cached-unit identity

@@ -116,6 +116,7 @@ ts_py_library(
         ":errors",
         ":hessian_capture",
         ":manifest",
+        ":row_weight",
         ":tensor_digest",
         ":wire_recipes",
     ],
@@ -1649,6 +1650,17 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "row_weight",
+    srcs = [
+        "row_weight.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "rung_allowability",
     srcs = [
         "rung_allowability.py",
@@ -1795,6 +1807,7 @@ ts_py_library(
         ":__init__",
         ":alphabet",
         ":errors",
+        ":row_weight",
     ],
 )
 

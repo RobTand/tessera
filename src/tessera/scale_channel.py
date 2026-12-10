@@ -37,6 +37,7 @@ import torch
 
 from .alphabet import GAUSSIAN_SOURCE, GridCacheKey, PayloadGrid, grid_cache_key
 from .errors import GrammarError
+from .row_weight import check_row_weight
 
 __all__ = [
     "default_channel_sigma",
@@ -174,34 +175,6 @@ def check_refit_metric(metric: torch.Tensor, cols: int) -> torch.Tensor:
             f"got shape {tuple(metric.shape)}"
         )
     return metric
-
-
-def check_row_weight(row_weight: "torch.Tensor | None", rows: int) -> "torch.Tensor | None":
-    """Refuse a row weight that is not this unit's; return it as fp32, or ``None``.
-
-    ``row_weight`` is the output-channel Fisher diagonal ``hout_diag``: the
-    objective ``sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T`` weights row
-    ``r`` by ``w_r``.  It is ``[rows]``, finite and strictly positive -- a zero
-    row would be free to quantise to anything, a negative one would reward
-    error -- and not a lazily negated view, which raw reads would see unsigned.
-
-    A constant vector returns ``None``.  ``c * L`` has the minimisers ``L``
-    has, so every decision -- each row's refit, the shared binade, the shared
-    LUT table, every trellis argmin -- is the unweighted one, and ``None`` is
-    the one spelling that makes the bytes the unweighted bytes by construction
-    rather than by the rounding of ``c / c``.
-    """
-    if row_weight is None:
-        return None
-    if not isinstance(row_weight, torch.Tensor) or row_weight.ndim != 1 or row_weight.numel() != rows:
-        shape = tuple(row_weight.shape) if isinstance(row_weight, torch.Tensor) else type(row_weight).__name__
-        raise GrammarError(f"row_weight holds one positive factor per output row: {shape} for {rows} rows")
-    if row_weight.is_neg():
-        raise GrammarError("row_weight is a lazily negated view; resolve_neg() it before encoding")
-    w = row_weight.detach().float()
-    if not bool((w.isfinite() & (w > 0)).all()):
-        raise GrammarError("row_weight must be finite and strictly positive in every row")
-    return None if bool((w == w[0]).all()) else w
 
 
 def channel_global(scale: torch.Tensor, row_weight: "torch.Tensor | None" = None) -> float:
