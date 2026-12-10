@@ -3,14 +3,14 @@
 A decode step streams every layer's weights once, so the cache does not hold them. Each cold row
 replays one HIP graph that calls every one of several distinct device copies of one prepared weight,
 and the copies together exceed --cold-mib (default four times the 64 MiB gfx1201 L3). A hot row
-replays one copy 32 times for contrast. All copies must give bit-identical outputs. The JSON holds
+replays one copy 32 times for contrast. All copies must give bit-identical outputs, and no weight
+storage of a copy may belong to an earlier copy. The JSON holds
 the median microseconds per call, weight GB/s, board watts and GFLOP/J of each row, and a 1 GiB
 device copy as the stream ceiling.
 """
 import argparse
 from functools import partial
 from hashlib import sha256
-import importlib.util
 import json
 from pathlib import Path
 from statistics import median
@@ -22,9 +22,13 @@ LANES = ("rdna_regdirect", "rdna_regdirect_bf16", "rdna_regdirect_a4", "rdna_win
 SOURCES = ("rdna_quant.cu", "rdna_quant.cuh", "rdna_regdirect.cu", "rdna_regdirect.cuh", "rdna_regdirect_a4.cu",
            "rdna_regdirect_a4.cuh", "rdna_regdirect_bf16.cu", "rdna_regdirect_bf16.cuh", "rdna_regdirect_common.cuh",
            "rdna_window.cu", "rdna_window_prepare.cuh", "rdna_window_reader.cuh", "rdna_wmma.cuh")
-spec = importlib.util.spec_from_file_location("bench_rdna_suite", HERE / "bench_rdna_suite.py")
-suite = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(suite)
+import bench_rdna_suite as suite  # noqa: E402  (the script's directory is on sys.path)
+
+# The activation arguments of each lane's bench_rdna_suite.workload partial; every other device tensor it
+# reaches is weight.
+ACTIVATIONS = {"rdna_regdirect": lambda fn: fn.args[3:], "rdna_regdirect_a4": lambda fn: fn.args[1:],
+               "rdna_regdirect_bf16": lambda fn: fn.args[:1],
+               "rdna_window": lambda fn: (fn.args[0], fn.keywords["a_scale"])}
 
 
 def clone(torch, obj):
@@ -48,7 +52,7 @@ def clone(torch, obj):
 
 
 def tensors(torch, obj):
-    """Every device tensor that clone() would copy."""
+    """Every device tensor reachable from obj, including the planes a prepared rdna_window keeps natively."""
     if isinstance(obj, torch.Tensor):
         return [obj] if obj.is_cuda else []
     if isinstance(obj, partial):
@@ -56,8 +60,16 @@ def tensors(torch, obj):
     elif isinstance(obj, dict):
         obj = tuple(obj.values())
     elif hasattr(obj, "__dataclass_fields__"):
-        obj = tuple(vars(obj).values())
+        native = vars(obj).get("_native")
+        obj = tuple(vars(obj).values()) + (tuple(native.tensors()) if hasattr(native, "tensors") else ())
     return [t for o in obj for t in tensors(torch, o)] if isinstance(obj, (tuple, list)) else []
+
+
+def weight_storages(torch, lane, fn):
+    """{storage pointer: bytes} of the weight planes of one call: every device tensor but its activations."""
+    activations = {id(t) for t in ACTIVATIONS[lane](fn)}
+    return {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+            for t in tensors(torch, fn) if id(t) not in activations and t.untyped_storage().nbytes()}
 
 
 def digest(torch, out):
@@ -65,7 +77,7 @@ def digest(torch, out):
 
 
 def copies(torch, lane, m, k, n, cold_bytes):
-    """(calls, weight bytes, logical bytes, flops); calls[i] owns its own weight storage."""
+    """(calls, weight bytes, unique weight bytes per copy, logical bytes, flops); every copy owns its weights."""
     from tessera import rdna_quant as quant
 
     fn, logical, flops = suite.workload(torch, lane, m, k, n)
@@ -74,22 +86,25 @@ def copies(torch, lane, m, k, n, cold_bytes):
     inputs = ((x,) if lane == "rdna_regdirect_bf16" else quant.e2m1_group16_ue4m3_static(x, 1.)
               if lane == "rdna_regdirect_a4" else quant.fp8_per_token_dynamic(x))
     weight = logical - 2 * m * n - sum(t.nbytes for t in inputs)
-    before = torch.cuda.memory_allocated()
     # rdna_window keeps its prepared planes in a native object that clone() cannot copy, so each of its
     # copies is a new fixture from the same seed.
     make = (lambda: suite.workload(torch, lane, m, k, n)[0]) if lane == "rdna_window" else partial(clone, torch, fn)
     calls = [fn] + [make() for _ in range(max(1, -(-cold_bytes // weight)) - 1)]
-    # A cold row is cold only if every copy owns its weight storage: the clones together allocate at least
-    # their weight bytes, and no device tensor of a copy shares storage with the first copy.
-    if torch.cuda.memory_allocated() - before < (len(calls) - 1) * weight:
-        raise AssertionError(f"{lane}: {len(calls) - 1} copies allocated less than their {weight}-byte weights")
-    first = {t.untyped_storage().data_ptr() for t in tensors(torch, fn)}
-    if any(t.untyped_storage().data_ptr() in first for call in calls[1:] for t in tensors(torch, call)):
-        raise AssertionError(f"{lane}: a copy shares device storage with the first copy")
+    # A cold row is cold only if no weight storage of a copy belongs to any earlier copy, and every copy
+    # holds at least its priced weight bytes in storages of its own.
+    seen, unique = set(), []
+    for i, call in enumerate(calls):
+        storages = weight_storages(torch, lane, call)
+        if seen & storages.keys():
+            raise AssertionError(f"{lane}: copy {i} shares a weight storage with an earlier copy")
+        seen |= storages.keys()
+        unique.append(sum(storages.values()))
+    if min(unique) < weight:
+        raise AssertionError(f"{lane}: a copy holds {min(unique)} unique weight bytes, priced {weight}")
     # Each copy runs once eagerly: its host-side index check runs here, not inside graph capture.
     if len({digest(torch, call()) for call in calls}) != 1:
         raise AssertionError(f"{lane} M={m} K={k} N={n}: cloned weights changed the output")
-    return calls, weight, logical, flops
+    return calls, weight, min(unique), logical, flops
 
 
 def graph(torch, calls):
@@ -152,9 +167,9 @@ def main():
             for shape in args.shapes:
                 n, k = map(int, shape.split("x"))
                 for m in args.m:
-                    calls, weight, logical, flops = copies(torch, lane, m, k, n, args.cold_mib << 20)
+                    calls, weight, unique, logical, flops = copies(torch, lane, m, k, n, args.cold_mib << 20)
                     cold, hot = graph(torch, calls), graph(torch, [calls[0]] * 32)
-                    row = dict(lane=lane, n=n, k=k, m=m, copies=len(calls), weight_bytes=weight,
+                    row = dict(lane=lane, n=n, k=k, m=m, copies=len(calls), weight_bytes=weight, unique_weight_bytes=unique,
                                logical_bytes=logical, flops=flops, sha256=digest(torch, calls[0]()),
                                cold_us=timed(torch, cold, len(calls)), hot_us=timed(torch, hot, 32))
                     window = suite.power_window(cold, torch.cuda.synchronize, watts, args.power_seconds)

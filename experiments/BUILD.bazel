@@ -345,6 +345,7 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:rdna_quant",
+        ":bench_rdna_suite",
     ],
 )
 
