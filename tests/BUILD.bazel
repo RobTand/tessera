@@ -3396,6 +3396,7 @@ ts_py_library(
         "test_qwen4_v87_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdma_numa.py",
         "test_rdna4_qwen4_roofline.py",
         "test_rdna4_shortconv_lmhead.py",
         "test_rdna_index_bounds.py",
@@ -5835,6 +5836,7 @@ ts_py_library(
         "//src/tessera:serving/panel_baseline",
         "//src/tessera:serving/pinned_embedding",
         "//src/tessera:serving/projection_routes",
+        "//src/tessera:serving/rdma_numa",
         "//src/tessera:serving/rdna_a4_dispatch",
         "//src/tessera:serving/rdna_dispatch",
         "//src/tessera:serving/rdna_routing",
@@ -11596,6 +11598,7 @@ ts_py_library(
         "test_qwen4_v87_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
+        "test_rdma_numa.py",
         "test_rdna4_qwen4_roofline.py",
         "test_rdna4_shortconv_lmhead.py",
         "test_rdna_index_bounds.py",
@@ -12331,6 +12334,7 @@ ts_py_library(
         "//src/tessera:serving/panel_baseline.py",
         "//src/tessera:serving/pinned_embedding.py",
         "//src/tessera:serving/projection_routes.py",
+        "//src/tessera:serving/rdma_numa.py",
         "//src/tessera:serving/rdna_a4_dispatch.py",
         "//src/tessera:serving/rdna_dispatch.py",
         "//src/tessera:serving/rdna_routing.py",
@@ -15765,6 +15769,7 @@ ts_py_library(
         "//src/tessera:serving/panel_baseline.py",
         "//src/tessera:serving/pinned_embedding.py",
         "//src/tessera:serving/projection_routes.py",
+        "//src/tessera:serving/rdma_numa.py",
         "//src/tessera:serving/rdna_a4_dispatch.py",
         "//src/tessera:serving/rdna_dispatch.py",
         "//src/tessera:serving/rdna_routing.py",
@@ -18292,6 +18297,40 @@ ts_py_library(
         "//src/tessera:export",
         "//src/tessera:grammar",
         "//src/tessera:manifest",
+    ],
+)
+
+ts_py_test(
+    name = "test_rdma_numa",
+    path = "tests/test_rdma_numa.py",
+    library = ":test_rdma_numa_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_rdma_numa.bytes",
+    path = "tests/test_rdma_numa.py",
+    library = ":test_rdma_numa_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_rdma_numa_lib",
+    srcs = [
+        "test_rdma_numa.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/rdma_numa",
     ],
 )
 
@@ -26090,6 +26129,7 @@ ts_py_library(
         "//src/tessera:serving/panel_baseline.py",
         "//src/tessera:serving/pinned_embedding.py",
         "//src/tessera:serving/projection_routes.py",
+        "//src/tessera:serving/rdma_numa.py",
         "//src/tessera:serving/rdna_dispatch.py",
         "//src/tessera:serving/rdna_routing.py",
         "//src/tessera:serving/rdna_target.py",

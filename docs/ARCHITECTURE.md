@@ -107,6 +107,14 @@ A checkpoint that declares Tessera `embedding_gather` (`EmbeddingShard`) always 
 `mtp_draft_lifetime._target_load` accepts a prepared `PinnedHostEmbedding` on `target.model.embed_tokens` (validating rank-local row count, hidden width, dtype, device agreement, and dropped staging `weight`) so `Glm5NextMTPModel` shares the target's pinned embedding on discrete GPUs.
 `endpoint_runtime.storage_observation` checks `model.embed_tokens`, `language_model.model.embed_tokens`, and `model.language_model.embed_tokens`, charges `0 B` VRAM in `unique_resident_bytes` for the pinned embedding, and publishes exact host bytes, storage ID, shape, dtype, and topology under `pinned_host_embedding`; `endpoint_runtime.resident_bytes` hashes the pinned host table under `pinned_host:<prefix>:weight` for tamper detection.
 
+## Weight tiers, RDMA NUMA placement and the TP expert cache (tessera#2748)
+
+These modules are not wired into a served route. No serve measured them, and they move no bytes.
+
+`serving.rdma_numa.discover(root)` reads an injectable sysfs root. It reads the online nodes, each node's CPUs, SLIT distance row, `MemFree` and the socket of its first CPU (`physical_package_id`). For each `class/infiniband` device it reads `numa_node` (`-1` means unknown) and each port's state and rate, probing `ports/1`, `ports/2`, and so on by name. No host, PCI address or node ID is named in code.
+Rank `r` reads through active HCA `r % n` (HCAs ordered by node, then name). With fewer ranks than HCAs, a rank's shards stripe over the remaining HCAs.
+`place` fills the HCA's socket first, ordered by distance and then by node ID. It takes a remote socket only for what the local socket cannot hold, and its verdict records `zero_cross_socket`. `NumaSlab` binds an anonymous mapping with raw `mbind(MPOL_BIND)`, write-touches every page and reads every page's node back with `get_mempolicy(MPOL_F_NODE | MPOL_F_ADDR)`. On a host other than Linux x86_64 or aarch64 it refuses by name. Its `listdir` of `class/infiniband` is a runtime-parameter directory read that the directory census counts.
+
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.

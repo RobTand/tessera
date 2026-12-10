@@ -2614,6 +2614,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/rdma_numa",
+    srcs = [
+        "serving/rdma_numa.py",
+    ],
+)
+
+ts_py_library(
     name = "serving/rdna_a4_dispatch",
     srcs = [
         "serving/rdna_a4_dispatch.py",
