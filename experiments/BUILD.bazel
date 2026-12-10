@@ -323,6 +323,32 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "bench_rdna_decode_roofline",
+    srcs = [
+        "bench_rdna_decode_roofline.py",
+    ],
+    data = [
+        "//src/tessera:serving/csrc/rdna_quant.cu",
+        "//src/tessera:serving/csrc/rdna_quant.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_a4.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cu",
+        "//src/tessera:serving/csrc/rdna_regdirect_bf16.cuh",
+        "//src/tessera:serving/csrc/rdna_regdirect_common.cuh",
+        "//src/tessera:serving/csrc/rdna_window.cu",
+        "//src/tessera:serving/csrc/rdna_window_prepare.cuh",
+        "//src/tessera:serving/csrc/rdna_window_reader.cuh",
+        "//src/tessera:serving/csrc/rdna_wmma.cuh",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:rdna_quant",
+    ],
+)
+
+ts_py_library(
     name = "bench_rdna_suite",
     srcs = [
         "bench_rdna_suite.py",
