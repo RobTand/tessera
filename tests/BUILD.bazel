@@ -4698,6 +4698,7 @@ ts_py_library(
         "//src/tessera:calculator",
         "//src/tessera:container",
         "//src/tessera:decode",
+        "//src/tessera:diagonals",
         "//src/tessera:encode",
         "//src/tessera:errors",
         "//src/tessera:export",

@@ -32,6 +32,11 @@ def check_row_weight(row_weight: "torch.Tensor | None",
     still two weights.  A vector with no rows, or a constant one, returns
     ``None``: ``c * L`` has the minimisers ``L`` has, so ``None`` is the one
     spelling that makes the bytes the unweighted bytes by construction.
+
+    Otherwise the return is float64 on the host, divided by its own peak, so
+    the largest factor is exactly 1.  A later product -- ``w * sv^2``,
+    ``w * scale^2``, a refit's ``A * w`` -- then cannot overflow on a finite
+    input, and a power-of-two rescale of the weight returns the same tensor.
     """
     if row_weight is None:
         return None
@@ -53,4 +58,4 @@ def check_row_weight(row_weight: "torch.Tensor | None",
     w = row_weight.detach().to("cpu", torch.float64)
     if not bool((w.isfinite() & (w > 0)).all()):
         raise GrammarError("row_weight must be finite and strictly positive in every row")
-    return None if bool(w.min() == w.max()) else w.to(torch.float32)
+    return None if bool(w.min() == w.max()) else w / w.max()

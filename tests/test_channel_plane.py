@@ -622,7 +622,7 @@ def test_a_constant_row_weight_is_no_weight():
     assert check_row_weight(torch.ones(3), 3) is None
     assert check_row_weight(torch.full((3,), 0.37, dtype=torch.float64), 3) is None
     rw = check_row_weight(torch.tensor([1.0, 2.0, 2.0], dtype=torch.float64), 3)
-    assert rw.dtype == torch.float32 and rw.tolist() == [1.0, 2.0, 2.0]
+    assert rw.dtype == torch.float64 and rw.tolist() == [0.5, 1.0, 1.0]
 
 
 def test_the_weighted_binade_centres_the_fisher_mass_and_holds_the_top_row():
@@ -666,6 +666,9 @@ def _same_encode(a, b):
         x, y = getattr(a, field.name), getattr(b, field.name)
         if isinstance(x, torch.Tensor) or isinstance(y, torch.Tensor):
             if x is None or y is None or not torch.equal(x, y):
+                return False
+        elif dataclasses.is_dataclass(x) and dataclasses.is_dataclass(y):
+            if not _same_encode(x, y):
                 return False
         elif x != y:
             return False
@@ -736,3 +739,32 @@ def test_an_export_with_hout_diags_writes_weighted_bytes_and_says_so(tmp_path):
     assert "hout_diag_sha256" not in written["none"][0]
     assert written["hout"][0]["hout_diag_sha256"]
     assert not torch.equal(written["none"][1], written["hout"][1])
+
+
+@pytest.mark.parametrize("body", list(BodyKind), ids=[b.name for b in BodyKind])
+def test_a_power_of_two_rescale_of_the_row_weight_writes_the_same_bytes(body):
+    """``w``, ``2^106 w`` and ``2^-106 w`` are one objective, and every input
+    here is finite (the largest, ``1000 * 2^106``, is far inside fp32).
+    Pre-fix (58f6a3713) ``w * sv^2`` ran in fp32 before any normalisation, so
+    with ``sv = 128`` the ``2^106`` arm's working weight overflowed to
+    ``inf`` and wrote other bytes."""
+    from tessera.diagonals import Diagonals
+
+    rows, cols = 16, 64
+    rates = (3,) * cols
+    forest = E2M1_GRID if body is WINDOW else _forests(E2M1_GRID, rates)
+    w = _weights(rows=rows, cols=cols, seed=15)
+    diagonals = Diagonals(sv=torch.full((rows,), 128.0, dtype=torch.float16),
+                          su=torch.ones(cols, dtype=torch.float16))
+    base = torch.logspace(0, 3, rows)
+
+    def encode(row_weight):
+        return encode_unit(w, forest, rates, CODE, body=body,
+                           window_bits=8 if body is WINDOW else 0,
+                           scale_plane=ScalePlaneKind.LUT, scale_refit=2, completion=0,
+                           trellis_weighting="scale", diagonals=diagonals,
+                           row_weight=row_weight)
+
+    plain = encode(base)
+    for factor in (2.0 ** 106, 2.0 ** -106):
+        assert _same_encode(plain, encode(base * factor)), factor

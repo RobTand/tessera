@@ -3373,7 +3373,7 @@ def _encode_unit_steps(
     step and runs each round's passes as one (``_run_pass``); the generator's
     return value is the ``EncodedUnit``.  Not an entry point: ``encode_unit``
     and ``encode_units`` are, and ``row_weight`` arrives through
-    ``check_row_weight``: fp32 and non-constant, or ``None``.
+    ``check_row_weight``: float64 on the host, non-constant, peak 1, or ``None``.
     """
     if weights.ndim != 2:
         raise GrammarError(f"expected a 2-D weight, got shape {tuple(weights.shape)}")
@@ -3449,10 +3449,17 @@ def _encode_unit_steps(
     work = apply_diagonals(rotated, fitted) if fitted else rotated
     # The source objective's row weight in the working basis: a balanced row's
     # error is ``sv_r`` times its source error, so ``w_r`` becomes ``w_r sv_r^2``.
+    # Products and the renormalisation run in float64 on a weight whose peak is
+    # already 1, so no finite input overflows and ``c * w`` writes the bytes
+    # ``w`` writes.  The trellis and the LUT refit read one fp32 copy, every
+    # value at most 1 and at least fp32's smallest normal -- below it a row
+    # would round to a free one.
+    row_weight32 = None
     if row_weight is not None:
-        row_weight = row_weight.to(device)
         if fitted is not None:
-            row_weight = row_weight * fitted.sv.to(device=device, dtype=torch.float32).pow(2)
+            row_weight = row_weight * fitted.sv.to("cpu", torch.float64).pow(2)
+            row_weight = row_weight / row_weight.max()
+        row_weight32 = row_weight.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny).to(device)
     # One refusal for every body and scale plane (tessera#2841).
     finite = work.isfinite().all()
     if not ((yield _FiniteCheck(finite)) if _batched else bool(finite)):
@@ -3932,8 +3939,8 @@ def _encode_unit_steps(
             # The row factor on the same per-position grid, normalised again
             # per column: columns share the Viterbi state across rows, so the
             # factor moves the path, and the column constant moves no argmin.
-            weights = (row_weight.view(rows, 1).expand_as(scale) if weights is None
-                       else weights * row_weight.view(rows, 1))
+            weights = (row_weight32.view(rows, 1).expand_as(scale) if weights is None
+                       else weights * row_weight32.view(rows, 1))
             weights = weights / weights.amax(dim=0, keepdim=True)
         # The pass writes ``planes`` on the final pass only; earlier passes
         # are immediately overwritten after the scale refit and need only
@@ -3974,7 +3981,7 @@ def _encode_unit_steps(
                 # output Fisher weight is told on both refits; without one the
                 # plain refit stays the balanced-coordinate fit it always was.
                 row_weight=(
-                    row_weight if row_weight is not None
+                    row_weight32 if row_weight32 is not None
                     else None if fitted is None or metric_now is None
                     else fitted.sv.to(device=device, dtype=torch.float32).pow(2)
                 ),

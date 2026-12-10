@@ -244,8 +244,10 @@ def test_encode_unit_weights_the_shared_fit_by_the_diagonal_rows(monkeypatch):
         unit = encode_unit(w, forest, (3,) * 64, code, scale_plane=ScalePlaneKind.LUT,
                            with_diagonals=diagonals, refit_metric=metric, scale_refit=1,
                            row_weight=rw)
-        sv2 = unit.diagonals.sv.float().pow(2) if diagonals else 1.0
-        assert seen and torch.equal(seen[-1], rw * sv2)
+        sv2 = unit.diagonals.sv.double().pow(2) if diagonals else 1.0
+        expected = (rw.double() * sv2) / (rw.double() * sv2).max()
+        assert seen and seen[-1].dtype == torch.float32 and seen[-1].max() == 1
+        assert torch.allclose(seen[-1].double(), expected, rtol=2 ** -23, atol=0)
 
 
 def test_a_row_weighted_plain_refit_refuses_a_half_across_two_rows():
