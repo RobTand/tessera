@@ -36,6 +36,7 @@ from typing import NamedTuple
 import torch
 
 from .alphabet import GAUSSIAN_SOURCE, GridCacheKey, PayloadGrid, grid_cache_key
+from .canonical import fits_uint
 from .errors import GrammarError
 from .row_weight import check_row_weight
 
@@ -55,6 +56,10 @@ __all__ = [
 _FP16_MAX = 65504.0
 #: The exponent field of an fp32 word: alone, it is the value's binade.
 _FP32_EXPONENT = 0x7F800000
+#: The largest ``|e|`` for which the manifest can write a global ``2^e``: it
+#: writes the exact ratio, so ``2^|e|`` must be a varint the codec holds.
+#: Read off ``canonical.fits_uint``, the codec's one statement of its range.
+_WIRE_EXPONENT = next(k for k in range(4096) if not fits_uint(2 ** (k + 1)))
 
 
 @lru_cache(maxsize=32)
@@ -202,7 +207,12 @@ def channel_global(scale: torch.Tensor, row_weight: "torch.Tensor | None" = None
     rows fall off the normal range; under a weight those are the rows the
     objective prices least.  The top row is a constraint, not a preference:
     a weighted binade too low to hold it is raised to the smallest that does,
-    so a weight never refuses a tensor the unweighted global accepts.
+    so a weight never refuses a tensor the unweighted global accepts.  The
+    weighted rank is decided exactly (``_weighted_lower_median``): a sum in
+    float would absorb a light row into a heavy one and pick the wrong
+    binade.  And the weighted binade is kept on the wire: one whose ratio the
+    codec cannot write is moved to the nearest binade it can
+    (``_WIRE_EXPONENT``), still holding the top row.
     """
     return _channel_globals(scale.reshape(1, -1), [check_row_weight(row_weight, scale.numel())])[0]
 
@@ -219,19 +229,23 @@ def _channel_globals(scales, row_weights=None):
     ordered, order = scales.masked_fill(~positive, float("inf")).sort(dim=1)
     last = (positive.sum(dim=1, keepdim=True) - 1).clamp_min(0)
     weighted = [w is not None for w in (row_weights or ())]
+    middle = last // 2
     if any(weighted):
-        mass = torch.stack([torch.ones(scales.shape[1], dtype=torch.float64, device=scales.device)
-                            if w is None else w.to(scales.device, torch.float64) for w in row_weights])
-        mass = mass.masked_fill(~positive, 0).gather(1, order).cumsum(dim=1)
-        middle = (mass < mass[:, -1:] * 0.5).sum(dim=1, keepdim=True)
-    else:
-        middle = last // 2
+        order_host, positive_host = order.cpu(), positive.cpu()
+        middle = middle.cpu()
+        for unit, w in enumerate(row_weights):
+            if w is not None:
+                mass = w.to("cpu", torch.float64).masked_fill(~positive_host[unit], 0)
+                middle[unit, 0] = _weighted_lower_median(mass[order_host[unit]].tolist())
+        middle = middle.to(scales.device)
     # The median and the loudest row leave the device in one host read.
     picked = ordered.gather(1, torch.cat([middle, last], dim=1)).tolist()
     globals_ = [2.0 ** math.floor(math.log2(m)) if math.isfinite(m) else 1.0 for m, _ in picked]
     for unit, ((_, top), g) in enumerate(zip(picked, globals_)):
-        if unit < len(weighted) and weighted[unit] and _FP16_MAX * g < top < math.inf:
-            globals_[unit] = g = 2.0 ** math.ceil(math.log2(top / _FP16_MAX))
+        if unit < len(weighted) and weighted[unit]:
+            if _FP16_MAX * g < top < math.inf:
+                g = 2.0 ** math.ceil(math.log2(top / _FP16_MAX))
+            globals_[unit] = g = _wire_binade(g, top)
         if _FP16_MAX * g < top < math.inf:
             loud = int((positive[unit] & (scales[unit].double() > _FP16_MAX * g)).sum())
             raise GrammarError(
@@ -239,6 +253,38 @@ def _channel_globals(scales, row_weights=None):
                 f"global of {g}; the largest is {top} and the largest word is {_FP16_MAX * g}"
             )
     return globals_
+
+
+def _weighted_lower_median(mass: "list[float]") -> int:
+    """The first rank whose prefix mass reaches the rest, decided exactly.
+
+    ``mass`` is in ascending scale order.  Rank ``k`` qualifies when
+    ``sum(mass[:k+1]) >= sum(mass[k+1:])``.  ``math.fsum`` rounds the exact
+    sum correctly, so the sign of the difference is the exact sign, and no
+    ratio between weights can absorb one into another.  The predicate is
+    monotone in ``k``, so a bisection finds the first rank.
+    """
+    lo, hi = 0, len(mass) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if math.fsum(mass[:mid + 1] + [-m for m in mass[mid + 1:]]) >= 0:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def _wire_binade(g: float, top: float) -> float:
+    """The binade nearest ``g`` that the wire can write and that holds ``top``.
+
+    ``g`` itself when no such binade exists; the manifest then refuses it by
+    name, as it refuses an unweighted global out of range.
+    """
+    e = round(math.log2(g))
+    landed = min(max(e, -_WIRE_EXPONENT), _WIRE_EXPONENT)
+    if landed != e and not _FP16_MAX * 2.0 ** landed < top < math.inf:
+        return 2.0 ** landed
+    return g
 
 
 class _ChannelInit(NamedTuple):

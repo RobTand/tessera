@@ -8310,10 +8310,14 @@ rows share:
   column so that fp32 path costs stay O(1). The window body (reference, Triton
   and native) and `viterbi_columns` already take per-position weights, so
   `window_viterbi.py` and every kernel are unchanged.
-- **CHANNEL binade.** `channel_global` takes the weighted lower median. Under
-  unit weights the cumulative sums are exact integers, so the rank is the
-  unweighted `(n - 1) // 2`. A weighted binade too low for the loudest row is
-  raised to the smallest binade that holds that row. A weight never refuses a
+- **CHANNEL binade.** `channel_global` takes the weighted lower median,
+  decided exactly: the first rank whose prefix mass reaches the rest, by the
+  sign of a `math.fsum` difference, so no weight ratio absorbs one row into
+  another. An unweighted unit keeps the rank `(n - 1) // 2`. A weighted binade
+  too low for the loudest row is raised to the smallest binade that holds that
+  row. A weighted binade whose ratio the codec cannot write is moved to the
+  nearest one it can (read off `canonical.fits_uint`: `2^-63` to `2^63`), still
+  holding that row. A weight never refuses a
   tensor that the unweighted global accepts.
 - **LUT table.** The sixteen-entry fit and the cost between tables carry the
   weight on the plain refit and on the metric-aware refit. The plain refit

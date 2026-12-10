@@ -768,3 +768,25 @@ def test_a_power_of_two_rescale_of_the_row_weight_writes_the_same_bytes(body):
     plain = encode(base)
     for factor in (2.0 ** 106, 2.0 ** -106):
         assert _same_encode(plain, encode(base * factor)), factor
+
+
+def test_the_weighted_binade_is_decided_exactly():
+    """Pre-fix (58f6a3713) the weighted rank came from a float cumsum, which
+    absorbed ``1e-12`` into ``2e12`` and picked row 0: ``assert 1.0 == 2.0``."""
+    from tessera.scale_channel import _channel_globals
+
+    scales = torch.tensor([1.0, 2.0, 4.0])
+    light = torch.tensor([1e12, 1e12, 1e-12], dtype=torch.float64)
+    assert channel_global(scales, light) == 2.0
+    assert _channel_globals(torch.stack([scales, scales]), [None, light]) == [2.0, 2.0]
+
+
+def test_a_weighted_binade_lands_on_a_ratio_the_wire_can_write():
+    """Pre-fix (58f6a3713) a weighted median at ``2^-70`` became a global
+    whose ratio the manifest cannot write, where the unweighted global wrote
+    cleanly."""
+    deep = torch.tensor([2.0 ** -70, 2.0 ** -60, 2.0 ** -60])
+    assert channel_global(deep) == 2.0 ** -60          # unweighted: unchanged
+    landed = channel_global(deep, torch.tensor([100.0, 1.0, 1.0]))
+    assert landed == 2.0 ** -63
+    ScalePlane.channel(landed)                          # the manifest's own check
