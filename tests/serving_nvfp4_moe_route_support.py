@@ -14,6 +14,11 @@ SHARDS = ("w1", "w3", "w2")
 PARTS = ("gate_proj", "up_proj", "down_proj")
 
 
+def unit_id(expert, shard):
+    """The writer's manifest unit_id: the source tensor of the GLOBAL expert's projection."""
+    return f"model.mlp.experts.{expert}.{shard}.weight"
+
+
 def _classes(q256):
     return [{"start": 0, "end": EXPERTS, "q256": {"w13": [q256, q256], "w2": [q256]}}]
 
@@ -22,7 +27,7 @@ def _stack(q256=896):
     wires, units = {}, {}
     for expert in range(EXPERTS):
         for index, (shard, part) in enumerate(zip(SHARDS, PARTS)):
-            blob = window_blob(q256, seed=expert * 7 + index, name=part,
+            blob = window_blob(q256, seed=expert * 7 + index, name=unit_id(expert, shard),
                                global_scale=float(2 ** (expert * 3 + index)))
             wires[expert, shard] = pack_fused([(part, 512, blob)])
             units[expert, part] = prepare_reference(parse_compact_wire(blob, device="cpu"))
@@ -48,7 +53,8 @@ def _mixed_stack(rungs=(768, 896)):
     wires, blobs = {}, {}
     for storage, q256 in enumerate(rungs):
         for index, (shard, part) in enumerate(zip(SHARDS, PARTS)):
-            blob = window_blob(q256, seed=storage * 7 + index, name=part,
+            blob = window_blob(q256, seed=storage * 7 + index,
+                               name=unit_id(EXPERTS - 1 - storage, shard),
                                global_scale=float(2 ** (storage * 3 + index)))
             blobs[storage, part] = blob
             wires[storage, shard] = pack_fused([(part, 512, blob)])

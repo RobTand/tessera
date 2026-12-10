@@ -47,7 +47,7 @@ def restore_vllm_modules():
     sys.modules.update({k: v for k, v in before.items() if k == "vllm" or k.startswith("vllm.")})
 
 
-def _encode(rows, cols, name, seed):
+def _encode(rows, cols, name, seed, expert=0):
     generator = torch.Generator().manual_seed(seed)
     if not CUDA:  # The CPU cases read each wire as uint8 bytes and decode none.
         return bytes(torch.randint(0, 256, (rows * cols // 2,), generator=generator).tolist())
@@ -56,7 +56,7 @@ def _encode(rows, cols, name, seed):
     recipe = export.served_recipe(grid, Q256, "routed_moe")
     exported, _unit, _forests = export.encode_linear_planes(
         (torch.randn(rows, cols, generator=generator) * 0.02).cuda(), grid=grid, q256=Q256,
-        name=name, verify=False, body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
+        name=f"{TARGET}.{expert}.{name}.weight", verify=False, body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
         window_bits=recipe.window_bits, window_seed=recipe.window_seed,
         window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma)
     return fused.pack_fused([(name, rows, exported.blob)])
@@ -71,7 +71,7 @@ def checkpoint(tmp_path_factory):
     tensors, strides = {}, {"w13": 0, "w2": 0}
     for expert in range(EXPERTS):
         for index, (projection, rows, cols) in enumerate(PROJECTIONS):
-            blob = _encode(rows, cols, projection, seed=17 * expert + index)
+            blob = _encode(rows, cols, projection, seed=17 * expert + index, expert=expert)
             group = "w2" if projection == "down_proj" else "w13"
             strides[group] = max(strides[group], len(blob))
             tensors[f"{TARGET}.{expert}.{projection}.wire"] = torch.frombuffer(
