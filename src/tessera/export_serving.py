@@ -2092,6 +2092,20 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
         require_routed_stack(record["hidden_size"], record["intermediate_size"], record["expert_classes"])
         return
     if record["family"] == NVFP4:
+        from tessera.serving.dispatch_spec import e2m1_rank_shape_reason
+
+        for tp_size in sorted({1, fit_tp_size}):
+            why = (f"intermediate size {record['intermediate_size']} does not divide across {tp_size} ranks"
+                   if int(record["intermediate_size"]) % tp_size else
+                   e2m1_rank_shape_reason(record["hidden_size"], record["intermediate_size"], tp_size))
+            if why is None:
+                continue
+            refusal = f"{record['stack']}: unservable_native_class_geometry: TP{tp_size} {why}"
+            if not allow_unserveable:
+                raise SystemExit(refusal)
+            if overrides is not None:
+                overrides.append({"target": record["stack"], "structure": STRUCTURE_ROUTED_MOE,
+                                  "refusal": refusal})
         return
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
     from tessera.routed_fused import WINDOW_BITS, fused_routed_unit_shape_refusal
