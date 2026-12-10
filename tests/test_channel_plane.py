@@ -728,17 +728,31 @@ def test_an_export_with_hout_diags_writes_weighted_bytes_and_says_so(tmp_path):
     x = torch.randn(1024, 256, generator=torch.Generator().manual_seed(14))
     provenance = {"text_sha256": "0" * 64, "fit_tokens": 1024, "fit_ids_sha256": "1" * 64}
     written = {}
-    for arm, hout in (("none", None), ("hout", {"a": _row_weight(32)})):
-        source = ActivationSource({"a": x.T @ x / 1024}, provenance, ldlq_sigma=None,
-                                  hout_diags=hout)
-        export_checkpoint({"a": w}, {"a": 4 * 256}, tmp_path / arm, grid=E4M3_GRID,
+    sources = {arm: ActivationSource({"a": x.T @ x / 1024}, provenance, ldlq_sigma=None,
+                                     hout_diags=hout)
+               for arm, hout in (("none", None), ("hout", {"a": _row_weight(32)}))}
+
+    def export(arm, out):
+        export_checkpoint({"a": w}, {"a": 4 * 256}, tmp_path / out, grid=E4M3_GRID,
                           scale_refit=1, body=WINDOW, window_bits=8, scale_plane=CHANNEL,
-                          activation=source)
-        written[arm] = (read_checkpoint_config(tmp_path / arm)["activation_aware"],
-                        load_tessera_weight(tmp_path / arm, "a"))
+                          activation=sources[arm])
+        return (read_checkpoint_config(tmp_path / out)["activation_aware"],
+                load_tessera_weight(tmp_path / out, "a"))
+
+    for arm in sources:
+        written[arm] = export(arm, arm)
     assert "hout_diag_sha256" not in written["none"][0]
     assert written["hout"][0]["hout_diag_sha256"]
     assert not torch.equal(written["none"][1], written["hout"][1])
+    # A caller's in-place write through ``hout_diags`` reaches neither the
+    # bytes nor the config.  Pre-fix (58f6a3713) the write rewrote the held
+    # vector, so the re-export wrote other bytes under the same
+    # ``hout_diag_sha256``.
+    held = sources["hout"].hout_diags["a"]
+    held.copy_(held.flip(0))
+    again = export("hout", "hout-after-write")
+    assert again[0] == written["hout"][0]
+    assert torch.equal(again[1], written["hout"][1])
 
 
 @pytest.mark.parametrize("body", list(BodyKind), ids=[b.name for b in BodyKind])

@@ -1,6 +1,7 @@
 """Activation-aware encoder settings and capture seals."""
 from __future__ import annotations
 
+import collections.abc
 from dataclasses import dataclass
 import hashlib
 import json
@@ -220,6 +221,29 @@ def _prefetch_seal_digests(read_units, roster, memo: dict, lock, stop) -> None:
             memo.setdefault(name, entry)
 
 
+class _Copies(collections.abc.Mapping):
+    """A read-only map of held tensors that hands out a fresh copy per read.
+
+    ``MappingProxyType`` freezes keys, not the tensors behind them: a caller's
+    in-place ``flip_`` on a value it read would rewrite what ``for_unit``
+    hands the encoder while every identity kept the digest taken at
+    construction, and a cached unit encoded under the old bytes would still
+    be accepted.
+    """
+
+    def __init__(self, held: dict) -> None:
+        self._held = held
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        return self._held[key].clone()
+
+    def __iter__(self):
+        return iter(self._held)
+
+    def __len__(self) -> int:
+        return len(self._held)
+
+
 def _check_refit_objective(obj: str) -> None:
     """One refit objective spelling, checked where every path can reach it."""
     if not isinstance(obj, str):
@@ -406,7 +430,9 @@ class ActivationSource:
     is.  Each vector is checked by ``row_weight.check_row_weight`` -- the
     rule a direct ``encode_unit`` call meets -- and then copied once, here,
     to private CPU storage at its own dtype, so the bytes the identity digests
-    (``hout_identity``) are the bytes the encode reads.  ``None`` adds nothing to ``config_block`` or to any
+    (``hout_identity``) are the bytes the encode reads.  Read back,
+    ``hout_diags`` hands out a fresh copy of a vector on every read
+    (``_Copies``), so no caller can write to what the identity digested.  ``None`` adds nothing to ``config_block`` or to any
     identity: an unweighted source is the source that was always here.
     """
 
@@ -498,7 +524,7 @@ class ActivationSource:
             digest = hashlib.sha256()
             for key in sorted(identities):
                 digest.update(b"\0" + key.encode() + b"\0" + identities[key]["sha256"].encode())
-            object.__setattr__(self, "hout_diags", MappingProxyType(frozen))
+            object.__setattr__(self, "hout_diags", _Copies(frozen))
             object.__setattr__(self, "_hout", (identities, digest.hexdigest()))
 
     def hout_identity(self, key: str) -> "dict | None":
@@ -747,7 +773,7 @@ class ActivationSource:
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
         if self.hout_diags is not None:
             self.hout_identity(key)     # the refusal, by name
-            kwargs["row_weight"] = self.hout_diags[key].clone()
+            kwargs["row_weight"] = self.hout_diags[key]
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,

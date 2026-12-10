@@ -265,6 +265,16 @@ def test_a_hout_diag_binds_every_identity_and_its_absence_adds_nothing(reference
     assert torch.equal(handed, hout)
     handed.mul_(3)                  # a caller's write cannot reach the next encode
     assert torch.equal(weighted.for_unit("a.weight", 4)["row_weight"], hout)
+    # Nor can a write through the mapping itself.  Pre-fix (58f6a3713) the
+    # MappingProxyType handed out the held tensor, so an in-place write
+    # rewrote what the encoder reads while the identity kept its
+    # construction digest.
+    identity = _identity(weighted, grid, q256)
+    read = weighted.hout_diags["a"]
+    read.copy_(read.flip(0))
+    assert torch.equal(weighted.hout_diags["a"], hout)
+    assert torch.equal(weighted.for_unit("a.weight", 4)["row_weight"], hout)
+    assert _identity(weighted, grid, q256) == identity
     other = {n: hout * (2.0 if n == "b" else 1.0) for n in H}
     assert _identity(ActivationSource(H, payload["provenance"], refit_objective="hessian",
                                       ldlq_sigma=None, hout_diags=other), grid, q256) == \
