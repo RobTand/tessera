@@ -676,3 +676,28 @@ def test_the_row_weight_lowers_the_error_it_weights(plane, body):
         return float(((w - recovered.float()).pow(2).sum(dim=1) * rw).sum())
 
     assert weighted_error(rw) < weighted_error(None)
+
+
+def test_an_export_with_hout_diags_writes_weighted_bytes_and_says_so(tmp_path):
+    """The export path end to end: ``export_checkpoint`` hands each unit its
+    ``hout_diag`` through ``ActivationSource.for_unit``, the bytes move, and
+    the config names the map; without the map the config has no such key.
+    Pre-fix: ``TypeError: ActivationSource.__init__() got an unexpected
+    keyword argument 'hout_diags'``."""
+    from tessera.export import ActivationSource, load_tessera_weight
+
+    w = _weights(rows=32, cols=256, seed=13)
+    x = torch.randn(1024, 256, generator=torch.Generator().manual_seed(14))
+    provenance = {"text_sha256": "0" * 64, "fit_tokens": 1024, "fit_ids_sha256": "1" * 64}
+    written = {}
+    for arm, hout in (("none", None), ("hout", {"a": _row_weight(32)})):
+        source = ActivationSource({"a": x.T @ x / 1024}, provenance, ldlq_sigma=None,
+                                  hout_diags=hout)
+        export_checkpoint({"a": w}, {"a": 4 * 256}, tmp_path / arm, grid=E4M3_GRID,
+                          scale_refit=1, body=WINDOW, window_bits=8, scale_plane=CHANNEL,
+                          activation=source)
+        written[arm] = (read_checkpoint_config(tmp_path / arm)["activation_aware"],
+                        load_tessera_weight(tmp_path / arm, "a"))
+    assert "hout_diag_sha256" not in written["none"][0]
+    assert written["hout"][0]["hout_diag_sha256"]
+    assert not torch.equal(written["none"][1], written["hout"][1])
