@@ -42,3 +42,20 @@ def test_matched_bytes_needs_equal_blob_lengths_too():
     longer = ab.paired(none, _arm([0.5, 1.5, 2.0], blob=(20, 21)))
     assert longer["matched_plane_bytes"] and not longer["matched_blob_bytes"]
     assert not longer["matched_bytes"]
+
+
+def test_a_stale_arm_from_another_setup_or_population_is_refused():
+    """A resumed run must not pair a ``none`` arm from one experiment with a
+    ``hout`` arm from another.  Pre-fix (58f6a3713) the driver paired any two
+    report entries under one rung: ``Failed: DID NOT RAISE <class
+    'ValueError'>``."""
+    none = _arm([1.0, 2.0, 3.0])
+    hout = [0.5, 1.5, 2.0]
+    with pytest.raises(ValueError, match="'population'"):
+        ab.paired(none, _arm(hout, population="q" * 64))
+    for field in ("model_sha256", "calibration_sha256", "encoder_source_sha256", "rung"):
+        with pytest.raises(ValueError, match=repr(field)):
+            ab.paired(none, _arm(hout, setup={field: "x"}))
+    with pytest.raises(ValueError, match="'calibration_sha256'"):
+        ab.agree([SETUP, dict(SETUP, calibration_sha256="d" * 64)], "resumed encode tasks")
+    assert ab.agree([SETUP, dict(SETUP)], "resumed encode tasks") == SETUP

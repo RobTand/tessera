@@ -14,6 +14,12 @@ A screen, not a serve.  Three stages:
                is decoded by the stock reader (``unit_codec.read_unit_artifact``).
 ``eval``       the decoded weights replace the BF16 ones and the logit KL
                against the BF16 teacher is read on held-out wikitext-2 test.
+
+Resume is bound, not trusted.  Every encode task file carries the setup it was
+encoded under (model, calibration, encoder source seal, rung), and every
+report entry carries that setup and the digest of the held-out population.
+``paired`` refuses, by field name, to pair two arms that differ in either: a
+stale ``none`` beside a fresh ``hout`` is two experiments, not one.
 """
 import argparse
 import hashlib
@@ -99,12 +105,44 @@ def _worker_init(model_dir, out, threads):
     _W["cal"] = Path(out) / "cal"
 
 
+def file_sha256(path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 24), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def task_setup(a, spec) -> dict:
+    """What one rung's encodes depend on, besides the arm."""
+    from tessera.cached_unit import encoder_source_sha256
+
+    out = Path(a.out)
+    return {"model_sha256": file_sha256(Path(a.model) / "model.safetensors"),
+            "calibration_sha256": file_sha256(out / "calibration.pt"),
+            "encoder_source_sha256": encoder_source_sha256(), "rung": spec}
+
+
+def agree(records: list, what: str) -> dict:
+    """The one record ``records`` all are, or a refusal naming the first field that differs."""
+    first = records[0]
+    for other in records[1:]:
+        for key in sorted(set(first) | set(other)):
+            if first.get(key) != other.get(key):
+                raise ValueError(f"{what} disagree on {key!r}: {first.get(key)!r} vs {other.get(key)!r}")
+    return first
+
+
 def paired(x: dict, y: dict) -> dict:
     """The paired statistics of arm ``x`` (``none``) and arm ``y`` (``hout``).
 
-    ``matched_bytes`` certifies both the priced plane bytes and the
-    serialised blob length, unit by unit.
+    Refuses unless both were encoded under one setup and evaluated on one
+    population.  ``matched_bytes`` certifies both the priced plane bytes and
+    the serialised blob length, unit by unit.
     """
+    agree([x["setup"], y["setup"]], "the two arms' encode setups")
+    agree([{"population": x["population"]}, {"population": y["population"]}],
+          "the two arms' evaluation populations")
     diff = [b - c for c, b in zip(x["kl_per_seq"], y["kl_per_seq"])]
     mean = sum(diff) / len(diff)
     sd = math.sqrt(sum((v - mean) ** 2 for v in diff) / (len(diff) - 1))
@@ -123,7 +161,7 @@ def _encode_task(task):
     from tessera.export import encode_linears, wire_recipe
     from tessera.unit_codec import read_unit_artifact
 
-    spec, arm, names, path = task
+    spec, arm, names, path, setup = task
     grid_name, q256 = spec.split(":")
     grid, q256 = grid_for_name(grid_name), int(q256)
     cal = {n: torch.load(_W["cal"] / f"{n}.pt") for n in names}
@@ -142,7 +180,7 @@ def _encode_task(task):
         meta[n] = {"plane_bytes": exported.exact_bytes, "blob_bytes": len(exported.blob),
                    "params": w.numel(), "sha256": hashlib.sha256(exported.blob).hexdigest()}
     torch.save(decoded, path.with_suffix(".pt"))
-    path.with_suffix(".json").write_text(json.dumps(meta))
+    path.with_suffix(".json").write_text(json.dumps({"setup": setup, "units": meta}))
     return f"{spec}/{arm} {names[0]} x{len(names)} {time.time() - t0:.0f}s"
 
 
@@ -176,12 +214,16 @@ def encode(a):
         del cal
     tasks = []
     for spec in a.rungs.split(","):
+        setup = task_setup(a, spec)
         for arm in a.arms.split(","):
             # Rung by rung, so each rung's pair finishes early; largest work first in it.
             for names, path, size in sorted(plan(a, spec, arm), key=lambda t: -t[2] * len(t[0])):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                if not path.with_suffix(".json").exists():
-                    tasks.append((spec, arm, names, path))
+                done = path.with_suffix(".json")
+                if done.exists():      # a resumed task must be this setup's, or the run stops
+                    agree([setup, json.loads(done.read_text())["setup"]], f"{done} and this run")
+                else:
+                    tasks.append((spec, arm, names, path, setup))
     print(f"{len(tasks)} encode tasks on {a.workers} workers", flush=True)
     t0 = time.time()
     with get_context("spawn").Pool(a.workers, _worker_init, (a.model, a.out, a.threads)) as pool:
@@ -198,24 +240,29 @@ def evaluate(a):
     units = layer_linears(student)
     report_path = out / "report.json"
     report = json.loads(report_path.read_text()) if report_path.exists() else {}
+    population = hashlib.sha256(json.dumps({
+        "model_sha256": file_sha256(Path(a.model) / "model.safetensors"), "test_sha256": test_sha,
+        "ids_sha256": hashlib.sha256(ids.numpy().tobytes()).hexdigest()}).encode()).hexdigest()
     report["setup"] = {"model": a.model, "test_sha256": test_sha, "eval_seqs": a.eval_seqs,
-                       "seq": a.seq, "eval_tokens": int(ids.numel())}
+                       "seq": a.seq, "eval_tokens": int(ids.numel()), "population": population}
     for spec in a.rungs.split(","):
         tag = spec.replace(":", "@")
         for arm in a.arms.split(","):
-            meta, done = {}, set()
+            meta, done, setups = {}, set(), []
             for names, path, _ in plan(a, spec, arm):     # every planned unit, or KeyError
-                meta.update(json.loads(path.with_suffix(".json").read_text()))
+                record = json.loads(path.with_suffix(".json").read_text())
+                setups.append(record["setup"])
+                meta.update(record["units"])
                 for n, w in torch.load(path.with_suffix(".pt")).items():
                     units[n].weight.copy_(w.to(device))
                     done.add(n)
                 assert done >= set(names), f"{path}: units missing"
-            per_seq, agree = [], 0
+            per_seq, hits = [], 0
             for row in ids:
                 t = teacher(row[None].to(device)).logits[0].float().log_softmax(-1)
                 s = student(row[None].to(device)).logits[0].float().log_softmax(-1)
                 per_seq.append(float((t.exp() * (t - s)).sum(-1).mean()))
-                agree += int((t.argmax(-1) == s.argmax(-1)).sum())
+                hits += int((t.argmax(-1) == s.argmax(-1)).sum())
             for n in done:                      # restore BF16 for the next arm
                 units[n].weight.copy_(teacher.get_submodule(n).weight)
             total = sum(v["plane_bytes"] for v in meta.values())
@@ -226,6 +273,7 @@ def evaluate(a):
                     {n: v[field] for n, v in sorted(meta.items())}).encode()).hexdigest()
 
             report[f"{tag}/{arm}"] = {
+                "setup": agree(setups, f"{tag}/{arm} encode tasks"), "population": population,
                 "units": len(done), "bytes": total, "bpp": 8 * total / params,
                 "blob_bytes": sum(v["blob_bytes"] for v in meta.values()),
                 "unit_plane_bytes_sha256": per_unit("plane_bytes"),
@@ -233,7 +281,7 @@ def evaluate(a):
                 "blobs_sha256": hashlib.sha256(json.dumps(
                     {n: v["sha256"] for n, v in sorted(meta.items())}).encode()).hexdigest(),
                 "kl_mean": sum(per_seq) / len(per_seq), "kl_per_seq": per_seq,
-                "top1": agree / ids.numel()}
+                "top1": hits / ids.numel()}
             r = report[f"{tag}/{arm}"]
             print(f"{tag}/{arm}: units {r['units']} bpp {r['bpp']:.4f} KL {r['kl_mean']:.5f} "
                   f"top1 {r['top1']:.4f}", flush=True)
