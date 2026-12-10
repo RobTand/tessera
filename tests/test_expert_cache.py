@@ -252,3 +252,23 @@ def test_rank_slice_refuses_a_negative_size_and_serves_an_empty_slice():
     tier = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"expert.0": b""}), memoryview(bytearray(0)),
                                  bandwidth_bytes_per_s=1.0)
     assert TierStore([tier]).read_into(empty, torch.empty(0, dtype=torch.uint8)) == "rdma_ramdisk"
+
+
+def test_span_scratch_stays_on_the_host_under_an_ambient_default_device():
+    wires = {f"expert.{e}": _wire(e) for e in range(2)}
+    tier = RdmaRemoteRamdiskTier(LoopbackRdmaTransport(wires), memoryview(bytearray(ROWS * ROW_BYTES)),
+                                 bandwidth_bytes_per_s=1.0)
+    cache = ExpertCache(TierStore([tier]), list(wires), num_slots=1, tp_rank=1, tp_size=2,
+                        layout=SpanAssembly(_plan, _assemble, 8 + ROWS // 2 * ROW_BYTES))
+    with torch.device("meta"):  # stands in for torch.device("cuda") on a host without a GPU
+        slot = int(cache.step([1])[0])
+    rows, body = _parse(bytes(cache.slots[slot].tolist()))
+    assert rows == ROWS // 2 and body == wires["expert.1"][8 + rows * ROW_BYTES:]
+
+
+def test_a_zero_byte_assembled_shard_fills_a_zero_byte_slot():
+    tier = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"expert.0": b""}), memoryview(bytearray(0)),
+                                 bandwidth_bytes_per_s=1.0)
+    cache = ExpertCache(TierStore([tier]), ["expert.0"], num_slots=1, tp_rank=0, tp_size=1,
+                        layout=SpanAssembly(lambda unit, r, tp: (), lambda fetched: b"", 0))
+    assert cache.step([0]).tolist() == [0] and cache.slots.shape == (1, 0) and cache.failed is None

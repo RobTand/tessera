@@ -99,7 +99,8 @@ class SpanAssembly:
 
     ``plan(unit_id, tp_rank, tp_size)`` names the spans; ``assemble`` takes a
     mapping of each span to its bytes and returns the ``shard_bytes`` bytes the
-    slot holds. Every expert's rank shard must have that size.
+    slot holds. Every expert's rank shard must have that size. Span scratch is
+    host memory whatever the ambient default device is.
     """
 
     def __init__(self, plan: Callable[[str, int, int], Sequence[ByteSliceDescriptor]],
@@ -112,13 +113,14 @@ class SpanAssembly:
     def fill(self, store: TierStore, unit_id: str, tp_rank: int, tp_size: int, slot: torch.Tensor) -> list[str]:
         fetched, tiers = {}, []
         for span in self.plan(unit_id, tp_rank, tp_size):
-            data = torch.empty(span.length_bytes, dtype=torch.uint8)
+            data = torch.empty(span.length_bytes, dtype=torch.uint8, device="cpu")
             tiers.append(store.read_into(span, data))
             fetched[span] = data.numpy().tobytes()
         shard = bytes(self.assemble(fetched))
         if len(shard) != slot.numel():
             raise ValueError(f"{unit_id}: assembled rank shard is {len(shard)} B; the slot holds {slot.numel()} B")
-        slot.copy_(torch.frombuffer(bytearray(shard), dtype=torch.uint8))
+        if shard:
+            slot.copy_(torch.frombuffer(bytearray(shard), dtype=torch.uint8))
         return tiers
 
 
@@ -149,7 +151,7 @@ class ExpertCache:
     def _step(self, topk_ids) -> torch.Tensor:
         if self.failed is not None:
             raise RuntimeError(f"expert cache rank {self.tp_rank}: an earlier fetch failed ({self.failed})")
-        ids = torch.as_tensor(topk_ids)
+        ids = torch.as_tensor(topk_ids, device="cpu")
         if ids.dtype.is_floating_point or ids.dtype.is_complex or ids.dtype == torch.bool:
             raise TypeError(f"router expert IDs must be an integer tensor, got {ids.dtype}")
         ids = ids.resolve_neg().to("cpu", torch.int64)
@@ -163,7 +165,7 @@ class ExpertCache:
                 raise
             for tier in tiers:
                 self.served_by[tier] = self.served_by.get(tier, 0) + 1
-        return torch.tensor([self.policy.slot_of[e] for e in flat], dtype=torch.int32).view(ids.shape)
+        return torch.tensor([self.policy.slot_of[e] for e in flat], dtype=torch.int32, device="cpu").view(ids.shape)
 
     def named_tensors(self):
         return (("slots", self.slots),)
