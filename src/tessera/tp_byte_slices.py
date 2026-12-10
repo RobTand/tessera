@@ -40,7 +40,9 @@ the window-local checks (scale words, diagonals, rate quota) on what it holds.
 At ``tp_size == 1`` the one span is the whole blob, and the reader is
 ``parse_unit_artifact`` with every digest.
 
-Refused by name, never served by replicating the whole unit: a rotated unit or
+Refused by name, never served by replicating the whole unit: a scale or
+diagonal plane that is not whole (``manifest.check_scale_plane_shape``, or a
+prefix terminal), a rotated unit or
 a straddling scale block (``shard_geometry.unsliceable_reason``), a cut off the
 granularity (``shard_geometry.manifest_granularity``), a column cut that
 breaks the rate quota, RELEASE (its placement ranks a decode of the whole
@@ -55,7 +57,7 @@ from itertools import accumulate
 
 from .container import ParsedHead, parse_head, plane_ranges
 from .errors import GrammarError
-from .manifest import BodyKind, Manifest
+from .manifest import BodyKind, Manifest, check_scale_plane_shape
 from .planes import PlaneKind
 from .shard_geometry import _steps_of, manifest_block_columns, manifest_granularity, unsliceable_reason
 from .trellis import replayable_codes
@@ -169,18 +171,28 @@ def plan_segments(head, *, unit_id: "str | None" = None, axis: str, tp_rank: int
     lo, hi = rank_window(rows if axis == "row" else cols, tp_rank, tp_size)
     region = 8 * (base_offset + head.region_offset)
     out = []
+    planes = {descriptor.kind: (region + 8 * offset, descriptor.element_bits)
+              for descriptor, offset, _content, _total in plane_ranges(manifest, full)}
+    elements = dict(zip(manifest.plane_order, full.plane_elements))
+    # Each plane's content bits: no span may leave the plane it reads.
+    limits = {kind.name.lower(): (start, start + elements[kind] * width)
+              for kind, (start, width) in planes.items()}
+    limits["header"] = (8 * base_offset, 8 * (base_offset + head.region_offset))
+    limits[HALO_PLANE] = limits["body"]
 
     def add(plane: str, bit: int, length: int, index: int = 0) -> None:
         if length <= 0:
             return
+        low, high = limits[plane]
+        if bit < low or bit + length > high:
+            raise GrammarError(
+                f"the {plane} span at bits [{bit}, {bit + length}) leaves the plane's "
+                f"content [{low}, {high})")
         first, end = bit // 8, -(-(bit + length) // 8)
         out.append(Segment(ShardByteSpan(unit_id, axis, tp_rank, tp_size, plane, first, end - first),
                            bit - 8 * first, length, index))
 
     add("header", 8 * base_offset, 8 * head.region_offset)
-    planes = {descriptor.kind: (region + 8 * offset, descriptor.element_bits)
-              for descriptor, offset, _content, _total in plane_ranges(manifest, full)}
-    elements = dict(zip(manifest.plane_order, full.plane_elements))
     for kind in (PlaneKind.ALPHABET, PlaneKind.DESCENDANT):
         start, width = planes[kind]
         add(kind.name.lower(), start, elements[kind] * width)
@@ -251,6 +263,19 @@ def _require_cuttable(head: ParsedHead, axis: str, tp_size: int):
             raise GrammarError(
                 f"{kind.name} holds {elements[kind]} elements: {why}. Cut this unit with "
                 "slicing.slice_unit from the whole blob")
+    # Every plane a rank reads is whole, checked before a byte is fetched: the
+    # spans index a dense plane, so a short or malformed count would read past
+    # the plane's content into the next one.
+    check_scale_plane_shape(manifest.scale_plane.kind, lambda kind: elements.get(kind, 0), geometry)
+    whole = {PlaneKind.SCALE_BASE: geometry.positions // geometry.group_weights,
+             PlaneKind.SCALE_REFINE: geometry.positions // geometry.half_weights,
+             PlaneKind.DIAG_SV: geometry.rows, PlaneKind.DIAG_SU: geometry.columns}
+    for kind, want in whole.items():
+        if elements.get(kind) and elements[kind] != want:
+            raise GrammarError(
+                f"{kind.name} holds {elements[kind]} of the {want} elements a whole plane "
+                "carries: a rank reads its window of whole planes, so a prefix terminal is "
+                "cut with slicing.slice_unit from the whole blob")
     extent = geometry.rows if axis == "row" else geometry.columns
     granularity = manifest_granularity(manifest)[0 if axis == "row" else 1]
     if extent % tp_size or (extent // tp_size) % granularity:

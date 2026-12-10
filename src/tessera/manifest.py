@@ -25,7 +25,7 @@ from enum import IntEnum
 from fractions import Fraction
 
 from .canonical import DIGEST_BYTES, Reader, Writer, digest, fits_uint
-from .errors import ManifestError
+from .errors import GrammarError, ManifestError
 from .exact import Fraction as _Fraction  # re-export guard
 from .exact import bits_to_bytes
 from .scale_codec import GROUP_WEIGHTS
@@ -1326,3 +1326,60 @@ class Manifest:
 
     def manifest_digest(self) -> bytes:
         return digest(_DOMAIN_MANIFEST, self.encode())
+
+
+def check_scale_plane_shape(plane_kind: ScalePlaneKind, elements, geometry) -> None:
+    """The terminal's scale-plane shape rules, before any value is read.
+
+    The reader (``unit_codec``) and the rank-span planner (``tp_byte_slices``)
+    both call this, before either reads a plane byte.
+
+    Refuses a plane whose declared counts disagree with its kind: a LUT or
+    CHANNEL plane carries no SCALE_BASE, a CHANNEL plane carries no
+    SCALE_REFINE and no DIAG_SU, and its DIAG_SV holds exactly one word per
+    output row. An MX plane carries no SCALE_REFINE and no diagonals.
+    """
+    rows = geometry.rows
+    n_base, n_refine = elements(PlaneKind.SCALE_BASE), elements(PlaneKind.SCALE_REFINE)
+    if plane_kind is ScalePlaneKind.CHANNEL:
+        if n_base or n_refine:
+            raise GrammarError(
+                "a CHANNEL scale plane carries no block-scale planes; the terminal "
+                f"declares {n_base} base and {n_refine} refinement elements"
+            )
+        if elements(PlaneKind.DIAG_SU):
+            raise GrammarError(
+                "a CHANNEL scale plane's row field is DIAG_SV alone; the terminal "
+                f"declares {elements(PlaneKind.DIAG_SU)} DIAG_SU elements"
+            )
+        if elements(PlaneKind.DIAG_SV) != rows:
+            raise GrammarError(
+                f"a CHANNEL scale plane holds one word per output row; the terminal "
+                f"declares {elements(PlaneKind.DIAG_SV)} for {rows} rows"
+            )
+    elif plane_kind is ScalePlaneKind.MX:
+        if n_refine:
+            raise GrammarError(
+                "an MX scale plane carries no SCALE_REFINE plane; the terminal "
+                f"declares {n_refine} refinement elements"
+            )
+        if elements(PlaneKind.DIAG_SU) or elements(PlaneKind.DIAG_SV):
+            raise GrammarError(
+                "an MX scale plane carries no DIAG_SU/DIAG_SV planes; the terminal "
+                f"declares {elements(PlaneKind.DIAG_SU)}/{elements(PlaneKind.DIAG_SV)}"
+            )
+        want = geometry.positions // geometry.group_weights
+        if n_base != want:
+            raise GrammarError(
+                f"an MX scale plane holds one E8M0 word per {geometry.group_weights} "
+                f"weights: the terminal declares {n_base} for {want} blocks"
+            )
+    elif plane_kind is ScalePlaneKind.LUT:
+        if n_base:
+            raise GrammarError(
+                f"a LUT scale plane carries no SCALE_BASE plane; the terminal "
+                f"declares {n_base} base elements"
+            )
+        halves = geometry.positions // geometry.half_weights
+        if n_refine != halves:
+            raise GrammarError(f"SCALE_REFINE declares {n_refine} LUT indices for {halves} scale groups")

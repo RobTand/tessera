@@ -499,6 +499,40 @@ def test_a_rate9_window_halo_keeps_its_ninth_bit():
             assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code), full[lo:hi])
 
 
+def _with_full_count(blob, kind, count):
+    """``blob``'s head with the full terminal declaring ``count`` elements of ``kind``."""
+    head = parse_head(blob)
+    manifest = head.manifest
+    full = max(manifest.terminals, key=lambda terminal: terminal.exact_bytes)
+    counts = list(full.plane_elements)
+    counts[manifest.plane_order.index(kind)] = count
+    terminals = tuple(dataclasses.replace(t, plane_elements=tuple(counts)) if t is full else t
+                      for t in manifest.terminals)
+    return dataclasses.replace(head, manifest=dataclasses.replace(manifest, terminals=terminals))
+
+
+@pytest.mark.parametrize("label, kind, change, message", [
+    ("e2m1-256/tcq-s6b", "SCALE_REFINE", lambda n: n // 2, "prefix terminal"),
+    ("e4m3-1024/window-mx", "SCALE_BASE", lambda n: n - 4, "MX scale plane holds one E8M0"),
+])
+def test_a_plane_that_is_not_whole_is_refused_before_a_span_is_planned(
+        blobs, label, kind, change, message):
+    """R2 #2: the spans index dense planes.  A short S6b refinement prefix or a
+    malformed MX base count would make a later rank read past the plane's
+    content, so both are refused before any span exists."""
+    from tessera.planes import PlaneKind
+
+    blob = blobs[label]
+    plane = PlaneKind[kind]
+    manifest = parse_head(blob).manifest
+    full = max(manifest.terminals, key=lambda terminal: terminal.exact_bytes)
+    count = full.plane_elements[manifest.plane_order.index(plane)]
+    head = _with_full_count(blob, plane, change(count))
+    for axis in AXES:
+        with pytest.raises(GrammarError, match=message):
+            plan_tp_byte_slices(head, axis=axis, tp_rank=1, tp_size=2)
+
+
 def _twin(label, seed):
     grid, q256, rows, cols, extra = CASES[label]
     torch.manual_seed(seed)

@@ -29081,6 +29081,7 @@ ts_py_library(
         "//src/tessera:export",
         "//src/tessera:grammar",
         "//src/tessera:manifest",
+        "//src/tessera:planes",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/sharding",
         "//src/tessera:slicing",

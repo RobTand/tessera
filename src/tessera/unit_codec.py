@@ -50,6 +50,7 @@ from .manifest import (
     ScalePlane,
     ScalePlaneKind,
     TerminalRecord,
+    check_scale_plane_shape,
     scale_plane_terminal_flags,
 )
 from .planes import NORMATIVE_ELEMENT_BITS, PlaneKind, PlaneLayout
@@ -1050,60 +1051,6 @@ def _require_scale_words(plane, chunks, geometry) -> None:
             raise GrammarError(f"SCALE_REFINE index outside the {len(plane.table)}-entry LUT")
 
 
-def _check_scale_plane_shape(plane_kind: ScalePlaneKind, elements, geometry) -> None:
-    """The terminal's scale-plane shape rules, before any value is read.
-
-    Refuses a plane whose declared counts disagree with its kind: a LUT or
-    CHANNEL plane carries no SCALE_BASE, a CHANNEL plane carries no
-    SCALE_REFINE and no DIAG_SU, and its DIAG_SV holds exactly one word per
-    output row. An MX plane carries no SCALE_REFINE and no diagonals.
-    """
-    rows = geometry.rows
-    n_base, n_refine = elements(PlaneKind.SCALE_BASE), elements(PlaneKind.SCALE_REFINE)
-    if plane_kind is ScalePlaneKind.CHANNEL:
-        if n_base or n_refine:
-            raise GrammarError(
-                "a CHANNEL scale plane carries no block-scale planes; the terminal "
-                f"declares {n_base} base and {n_refine} refinement elements"
-            )
-        if elements(PlaneKind.DIAG_SU):
-            raise GrammarError(
-                "a CHANNEL scale plane's row field is DIAG_SV alone; the terminal "
-                f"declares {elements(PlaneKind.DIAG_SU)} DIAG_SU elements"
-            )
-        if elements(PlaneKind.DIAG_SV) != rows:
-            raise GrammarError(
-                f"a CHANNEL scale plane holds one word per output row; the terminal "
-                f"declares {elements(PlaneKind.DIAG_SV)} for {rows} rows"
-            )
-    elif plane_kind is ScalePlaneKind.MX:
-        if n_refine:
-            raise GrammarError(
-                "an MX scale plane carries no SCALE_REFINE plane; the terminal "
-                f"declares {n_refine} refinement elements"
-            )
-        if elements(PlaneKind.DIAG_SU) or elements(PlaneKind.DIAG_SV):
-            raise GrammarError(
-                "an MX scale plane carries no DIAG_SU/DIAG_SV planes; the terminal "
-                f"declares {elements(PlaneKind.DIAG_SU)}/{elements(PlaneKind.DIAG_SV)}"
-            )
-        want = geometry.positions // geometry.group_weights
-        if n_base != want:
-            raise GrammarError(
-                f"an MX scale plane holds one E8M0 word per {geometry.group_weights} "
-                f"weights: the terminal declares {n_base} for {want} blocks"
-            )
-    elif plane_kind is ScalePlaneKind.LUT:
-        if n_base:
-            raise GrammarError(
-                f"a LUT scale plane carries no SCALE_BASE plane; the terminal "
-                f"declares {n_base} base elements"
-            )
-        halves = geometry.positions // geometry.half_weights
-        if n_refine != halves:
-            raise GrammarError(f"SCALE_REFINE declares {n_refine} LUT indices for {halves} scale groups")
-
-
 def _require_state_width(manifest: Manifest, code: "ConvCode | None") -> None:
     """A shard's start state is the width of the body's own register.
 
@@ -1233,7 +1180,7 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
             # A terminal selects a prefix of the order at the full plane count.
             release_counts = release_quota(manifest.plane(PlaneKind.RELEASE).element_count, cols, superblock)
         require_release_counts(release_counts, rows, cols, superblock)
-    _check_scale_plane_shape(plane.kind, elements, geometry)
+    check_scale_plane_shape(plane.kind, elements, geometry)
     _require_scale_words(plane, chunks, geometry)
     diagonals = _read_diagonals(plane, chunks, rows, cols)
     cap = grid.payload_bits if body is BodyKind.WINDOW else grid.rate_cap
