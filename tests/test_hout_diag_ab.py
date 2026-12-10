@@ -59,3 +59,27 @@ def test_a_stale_arm_from_another_setup_or_population_is_refused():
     with pytest.raises(ValueError, match="'calibration_sha256'"):
         ab.agree([SETUP, dict(SETUP, calibration_sha256="d" * 64)], "resumed encode tasks")
     assert ab.agree([SETUP, dict(SETUP)], "resumed encode tasks") == SETUP
+
+
+def test_split_reuse_population_shape_and_unequal_kl_counts_refuse(tmp_path):
+    """Pre-fix (dfdd0f4c9): replacing calibration.pt reused stale cal/*.pt files,
+    3x4 vs 4x3 token layouts shared one population hash, and unequal kl_per_seq
+    lengths (3 vs 4) silently zipped to 3 pairs."""
+    import torch
+
+    cal = {"H": {"u": torch.eye(4)}, "hout": {"u": torch.ones(4)}, "provenance": {"n": 1}}
+    torch.save(cal, tmp_path / "calibration.pt")
+    sha1 = ab.prepare_calibration_split(tmp_path)
+    assert ab.prepare_calibration_split(tmp_path) == sha1
+    cal2 = {"H": {"u": torch.eye(4) * 2.0}, "hout": {"u": torch.ones(4)}, "provenance": {"n": 2}}
+    torch.save(cal2, tmp_path / "calibration.pt")
+    with pytest.raises(ValueError, match="calibration_sha256"):
+        ab.prepare_calibration_split(tmp_path)
+
+    tokens = torch.arange(12, dtype=torch.int64)
+    p34 = ab.population_digest("m" * 64, "t" * 64, tokens.reshape(3, 4))
+    p43 = ab.population_digest("m" * 64, "t" * 64, tokens.reshape(4, 3))
+    assert p34 != p43
+
+    with pytest.raises(ValueError, match="kl_per_seq"):
+        ab.paired(_arm([1.0, 2.0, 3.0]), _arm([0.5, 1.5, 2.0, 2.5]))

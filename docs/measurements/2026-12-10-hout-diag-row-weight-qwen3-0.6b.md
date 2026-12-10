@@ -13,10 +13,10 @@ promotion gate of tessera#2909 (served KL on Qwen4-35B-A3B) is **not measured**.
   (12 workers, 1 thread each), MPS fp32 for calibration and evaluation.
 - **Code:** encoder `src/` and driver equal commit `67b7f18d9` on
   `exl3v2/t2909-hout-diag-row-weight` (the code after the Codex R1 fixes).
-  Driver `experiments/hout_diag_ab.py`, sha256 `2933f453...962a`. Every
-  encode task file and report entry binds the setup it was made under (model
-  and calibration sha256, encoder source seal, rung) and the held-out
-  population digest; `paired` refuses to pair arms that differ in either.
+  Driver `experiments/hout_diag_ab.py`, sha256 `2933f453...962a` at measurement time. Every
+  encode task file binds its `setup` (model and calibration sha256, encoder source seal, rung)
+  and `units`; evaluation binds the held-out `population` digest into `report.json`, and
+  `paired` refuses to pair arms that differ in either.
 - **Model:** Qwen3-0.6B, BF16 safetensors (sha256 `f47f7117...874b`).
   Teacher: the same weights in fp32.
 - **Calibration:** wikitext-2-raw-v1 train, 128 sequences of 512 tokens

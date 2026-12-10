@@ -133,17 +133,53 @@ def agree(records: list, what: str) -> dict:
     return first
 
 
+def population_digest(model_sha256: str, test_sha256: str, ids: torch.Tensor) -> str:
+    """Canonical digest binding model weights, test source, sequence shape, and exact token IDs."""
+    return hashlib.sha256(json.dumps({
+        "model_sha256": model_sha256,
+        "test_sha256": test_sha256,
+        "shape": list(ids.shape),
+        "ids_sha256": hashlib.sha256(ids.contiguous().cpu().numpy().tobytes()).hexdigest(),
+    }).encode()).hexdigest()
+
+
+def prepare_calibration_split(out: Path) -> str:
+    """Split ``calibration.pt`` into per-unit files bound to its SHA-256, refusing stale splits."""
+    cal_path = out / "calibration.pt"
+    cal_sha = file_sha256(cal_path)
+    split = out / "cal"
+    stamp = split / "calibration.sha256"
+    if (split / "provenance.json").exists():
+        recorded = stamp.read_text().strip() if stamp.exists() else None
+        if recorded != cal_sha:
+            raise ValueError(
+                f"{split}: calibration_sha256 disagrees with {cal_path}: {recorded!r} vs {cal_sha!r}"
+            )
+        return cal_sha
+    split.mkdir(exist_ok=True)
+    cal = torch.load(cal_path)
+    for n in cal["H"]:
+        torch.save({"H": cal["H"][n], "hout": cal["hout"][n]}, split / f"{n}.pt")
+    (split / "provenance.json").write_text(json.dumps(cal["provenance"]))
+    stamp.write_text(cal_sha + "\n")
+    del cal
+    return cal_sha
+
+
 def paired(x: dict, y: dict) -> dict:
     """The paired statistics of arm ``x`` (``none``) and arm ``y`` (``hout``).
 
     Refuses unless both were encoded under one setup and evaluated on one
-    population.  ``matched_bytes`` certifies both the priced plane bytes and
-    the serialised blob length, unit by unit.
+    population with equal sequence counts.  ``matched_bytes`` certifies both
+    the priced plane bytes and the serialised blob length, unit by unit.
     """
     agree([x["setup"], y["setup"]], "the two arms' encode setups")
     agree([{"population": x["population"]}, {"population": y["population"]}],
           "the two arms' evaluation populations")
-    diff = [b - c for c, b in zip(x["kl_per_seq"], y["kl_per_seq"])]
+    kx, ky = x["kl_per_seq"], y["kl_per_seq"]
+    if len(kx) != len(ky) or len(kx) < 2:
+        raise ValueError(f"the two arms' kl_per_seq counts disagree or are <2: {len(kx)} vs {len(ky)}")
+    diff = [b - c for c, b in zip(kx, ky)]
     mean = sum(diff) / len(diff)
     sd = math.sqrt(sum((v - mean) ** 2 for v in diff) / (len(diff) - 1))
     plane = x["unit_plane_bytes_sha256"] == y["unit_plane_bytes_sha256"]
@@ -204,14 +240,7 @@ def plan(a, spec, arm):
 
 def encode(a):
     out = Path(a.out)
-    split = out / "cal"
-    if not (split / "provenance.json").exists():     # one small file per unit for the workers
-        split.mkdir(exist_ok=True)
-        cal = torch.load(out / "calibration.pt")
-        for n in cal["H"]:
-            torch.save({"H": cal["H"][n], "hout": cal["hout"][n]}, split / f"{n}.pt")
-        (split / "provenance.json").write_text(json.dumps(cal["provenance"]))
-        del cal
+    prepare_calibration_split(out)
     tasks = []
     for spec in a.rungs.split(","):
         setup = task_setup(a, spec)
@@ -240,9 +269,9 @@ def evaluate(a):
     units = layer_linears(student)
     report_path = out / "report.json"
     report = json.loads(report_path.read_text()) if report_path.exists() else {}
-    population = hashlib.sha256(json.dumps({
-        "model_sha256": file_sha256(Path(a.model) / "model.safetensors"), "test_sha256": test_sha,
-        "ids_sha256": hashlib.sha256(ids.numpy().tobytes()).hexdigest()}).encode()).hexdigest()
+    population = population_digest(
+        file_sha256(Path(a.model) / "model.safetensors"), test_sha, ids
+    )
     report["setup"] = {"model": a.model, "test_sha256": test_sha, "eval_seqs": a.eval_seqs,
                        "seq": a.seq, "eval_tokens": int(ids.numel()), "population": population}
     for spec in a.rungs.split(","):
