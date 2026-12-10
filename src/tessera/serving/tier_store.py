@@ -20,6 +20,7 @@ of a tier is an input: measure it, or read the HCA port rate from
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 from typing import Mapping, Protocol
 
 import torch
@@ -117,13 +118,18 @@ class LoopbackRdmaTransport:
 
 
 class RdmaRemoteRamdiskTier:
-    """Tier 2: one-sided reads into one fixed staging buffer, then one copy to the destination."""
+    """Tier 2: one-sided reads into one fixed staging buffer, then one copy to the destination.
+
+    One read owns the staging buffer from the transport read until its copy out
+    completes, so a concurrent read cannot overwrite bytes not yet copied.
+    """
 
     def __init__(self, transport: RdmaTransport, staging: memoryview, *, bandwidth_bytes_per_s: float,
                  name: str = "rdma_ramdisk"):
         self.name, self.bandwidth_bytes_per_s = name, float(bandwidth_bytes_per_s)
         self._transport, self._staging = transport, staging.cast("B")
         self._staged = torch.frombuffer(self._staging, dtype=torch.uint8) if self._staging.nbytes else None
+        self._staging_owner = threading.Lock()
 
     def unit_bytes(self, unit_id: str) -> int | None:
         return self._transport.unit_bytes(unit_id)
@@ -132,8 +138,9 @@ class RdmaRemoteRamdiskTier:
         if desc.length_bytes > self._staging.nbytes:
             raise ValueError(f"{self.name}: slice of {desc.unit_id} is {desc.length_bytes} B; "
                              f"the staging buffer holds {self._staging.nbytes} B")
-        self._transport.read(desc.unit_id, desc.offset_bytes, self._staging[:desc.length_bytes])
-        out.copy_(self._staged[:desc.length_bytes])
+        with self._staging_owner:
+            self._transport.read(desc.unit_id, desc.offset_bytes, self._staging[:desc.length_bytes])
+            out.copy_(self._staged[:desc.length_bytes])
 
 
 class TierStore:
