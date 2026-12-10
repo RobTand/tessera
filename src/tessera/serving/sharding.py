@@ -639,8 +639,9 @@ def _cannot_cut(unit, plan: "ShardPlan", role: "RoleShard", extent: int) -> str:
     return (
         f"{plan.prefix}: role {role.name!r} cannot be cut {role.shards} ways on the "
         f"{plan.axis} axis ({extent} {plan.axis}s, granularity {gran}).  A row cut lands on a "
-        "trellis super-symbol and a column cut of a unit carrying a RELEASE plane or a mixed "
-        "rate schedule is confined to whole 256-column superblocks; serve with a "
+        "trellis super-symbol, and a column cut on the scale block and the rate schedule's "
+        "period (shard_geometry.column_period: the superblock under RELEASE or an "
+        "importance-placed mix, the root's denominator under a Bresenham mix); serve with a "
         "tensor_parallel_size that divides it, or with 1.")
 
 

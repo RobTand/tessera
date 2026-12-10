@@ -5,7 +5,7 @@ from fractions import Fraction
 from math import lcm
 
 from .errors import GrammarError
-from .manifest import BodyKind, RotationState, scale_block_columns
+from .manifest import ArrangementMode, BodyKind, RotationState, scale_block_columns
 from .planes import PlaneKind
 
 
@@ -73,9 +73,34 @@ def manifest_granularity(manifest, memo: "dict | None" = None):
         geometry.columns * _steps_of(manifest, memo))
     row = arity * (manifest.span if manifest.body is BodyKind.TCQ else 1)
     col = 1 if block is None else block
-    if len(set(manifest.rates)) > 1 or manifest_releases(manifest):
-        col = lcm(col, geometry.superblock_columns)
-    return row, col
+    canonical = manifest.arrangement is ArrangementMode.BRESENHAM
+    return row, lcm(col, column_period(manifest.rates, geometry.superblock_columns,
+                                       bool(manifest_releases(manifest)), canonical))
+
+
+def column_period(rates, superblock: int, released: bool, canonical: bool) -> int:
+    """The column period a cut of this rate schedule must land on.
+
+    A RELEASE plane places within a superblock (``decode.release_order``), so a
+    released unit cuts on superblocks.  A uniform schedule keeps its quota
+    anywhere.  A mixed schedule keeps it on windows whose rate bits sum to
+    ``root * width``:
+
+    * the canonical Bresenham schedule repeats with the root's denominator
+      ``q`` (``q`` divides 256, because the root is ``q256 / 256``), and a
+      window on multiples of ``q`` is the canonical schedule of its own width.
+      Its quota is exact, its complete superblocks keep theirs, and its shard
+      is still ``BRESENHAM``.  So the period is ``q``, not the superblock;
+    * an importance-placed schedule (``STORED``, tessera#2727) keeps the quota
+      only per complete superblock, so the period is the superblock.
+
+    ``slice_unit`` still checks the quota by arithmetic on every cut.
+    """
+    if released:
+        return superblock
+    if len(set(rates)) < 2:
+        return 1
+    return Fraction(sum(rates), len(rates)).denominator if canonical else superblock
 
 
 def manifest_releases(manifest) -> int:
@@ -214,8 +239,8 @@ def require_compact_cut(wire, rows=None, cols=None,
             f"column {c1} is not a multiple of the column granularity {col_gran}")
     rates = tuple(metadata.rates[c0:c1])
     if len(set(metadata.rates)) > 1:
-        # The rate quota is exact per whole superblock, so a slice on
-        # superblock boundaries keeps it -- but the check is the arithmetic,
+        # The rate quota is exact on the schedule's column period, so a slice on
+        # that period keeps it -- but the check is the arithmetic,
         # never the boundary rule that is supposed to imply it.
         root = Fraction(sum(metadata.rates), len(metadata.rates))
         want = root * (c1 - c0)

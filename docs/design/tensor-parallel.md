@@ -117,15 +117,17 @@ the checks `slice_unit` applies, not asserted beside them.
   handed an `EncodedUnit` and not an artifact, though, and one restricted by
   hand passes no writer at all, which is why the cutter is asked about it.
 
-**Columns.** The scale plane's block, raised to the superblock by releases or a
-mixed rate schedule.
+**Columns.** The scale plane's block, raised by the rate schedule's column
+period (`shard_geometry.column_period`).
 
 | scale plane | column granularity | why |
 |---|---|---|
 | CHANNEL (E4M3 / FP8 route) | **1** | one scale per output row; no column structure at all |
 | LUT (NVFP4 route) | 16 | one nibble per 16 weights along the row |
 | S6B | 32 | a base byte per 32, a nibble per 16 |
-| ...with releases, or a mixed rate schedule | ×→ 256 | the superblock: S9's placement is per superblock, and the rate quota `sum(rates) == root × columns` is exact only on whole superblocks |
+| ...with releases | ×→ 256 | the superblock: S9's placement is per superblock |
+| ...with a canonical Bresenham mix | ×→ q | the root's denominator `q` (a divisor of 256): the schedule repeats with period `q`, and a window on multiples of `q` is the canonical schedule of its own width, so its quota is exact (tessera#2912) |
+| ...with an importance-placed mix | ×→ 256 | the superblock: tessera#2727 keeps the quota only per complete superblock |
 
 The served FP8 route is therefore the cheapest thing in the format to shard:
 column granularity 1, row granularity 1.

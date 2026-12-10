@@ -9675,6 +9675,18 @@ shapes: by arithmetic, 7 boundaries x 14 state bits per column against
 `rows x 4.25` body bits is 1.1% of a 2048-row FP8 unit and 36% of a 64-row
 one.
 
+**The column period of a mixed schedule is derived, not the superblock.**
+`shard_geometry.column_period` is the one home. A RELEASE plane keeps the
+superblock (placement is per superblock). A canonical Bresenham mix repeats
+with the root's denominator `q`, which divides 256, and a window on multiples
+of `q` is the canonical schedule of its own width, so its quota is exact and
+its shard stays `BRESENHAM`. An importance-placed mix (`STORED`, tessera#2727)
+keeps the quota only per complete superblock, so it keeps the superblock.
+`slice_unit` still checks the quota by arithmetic on every cut. Before this,
+every mixed schedule cut only on 256 columns, so the census `2048x512` down
+projections at q256 1088 refused a column cut at TP=4 and TP=8. They now cut
+on `q = 4`. No byte of any artifact moves.
+
 **What is refused, by name, never served by replication.** A rotated unit or
 a straddling scale block, a cut off the granularity, a column cut that breaks
 the quota, RELEASE (its placement ranks a decode of every row of a

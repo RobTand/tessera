@@ -366,3 +366,64 @@ def test_shared_planes_are_whole_and_named(blobs):
         assert {span.plane for span in shared} == SHARED_PLANES
         assert shared[0].offset_bytes == 0 and shared[0].length_bytes == head.region_offset
 
+
+def test_a_bresenham_window_on_its_period_is_the_canonical_schedule():
+    """The arithmetic ``shard_geometry.column_period`` rests on, by brute force:
+    a window of the canonical schedule that starts and ends on multiples of the
+    root's denominator is the canonical schedule of its own width."""
+    from fractions import Fraction
+
+    from tessera.grammar import bresenham_rate_schedule
+
+    checked = 0
+    for q256 in range(257, 2049, 13):        # rate 0 is below the shaped domain
+        root = Fraction(q256, 256)
+        if root.denominator == 1:
+            continue
+        for n in (256, 512, 768, 1536):
+            if (root * n).denominator != 1:
+                continue
+            whole = bresenham_rate_schedule(root, n, cap=None)
+            q = root.denominator
+            for lo in range(0, n, q * max(1, n // (8 * q))):
+                for width in range(q, n - lo + 1, q * max(1, (n - lo) // (4 * q))):
+                    assert whole[lo:lo + width] == bresenham_rate_schedule(root, width, cap=None), (
+                        q256, n, lo, width)
+                    checked += 1
+    assert checked > 1000
+
+
+def test_a_mixed_unit_cuts_on_its_period_and_an_importance_placed_one_on_the_superblock(blobs):
+    """A canonical mix cuts eight ways at 64 columns; the same columns placed
+    by importance (a permutation inside each superblock) keep the superblock."""
+    from fractions import Fraction
+
+    from tessera.manifest import ArrangementMode
+    from tessera.slicing import shard_granularity
+
+    blob = blobs["e4m3-1088/window-channel"]
+    parsed = parse_unit_artifact(blob)
+    manifest = parsed.manifest
+    period = Fraction(manifest.branch.root_q256, 256).denominator
+    assert manifest.arrangement is ArrangementMode.BRESENHAM and period == 4
+    assert shard_granularity(manifest) == shard_granularity(parsed) == (1, period)
+    assert can_shard(parsed, 8, "column")
+
+    cols = manifest.geometry.columns
+    order = [base + 255 - j for base in range(0, cols, 256) for j in range(256)]
+    unit = parsed.unit
+    placed = dataclasses.replace(unit, rates=tuple(unit.rates[j] for j in order),
+                                 body_bits=unit.body_bits[:, order].contiguous())
+    stored = parse_unit_artifact(build_unit_artifact(placed, "placed", parsed.forests,
+                                                     manifest.branch.root_q256, ConvCode(),
+                                                     fixture_id=None)[2])
+    assert stored.manifest.arrangement is ArrangementMode.STORED
+    superblock = manifest.geometry.superblock_columns
+    assert shard_granularity(stored.manifest) == shard_granularity(stored) == (1, superblock)
+    assert can_shard(stored, cols // superblock, "column")
+    assert not can_shard(stored, 8, "column")
+    with pytest.raises(GrammarError, match="granularity 256"):
+        plan_tp_byte_slices(build_unit_artifact(placed, "placed", parsed.forests,
+                                                manifest.branch.root_q256, ConvCode(),
+                                                fixture_id=None)[2],
+                            axis="column", tp_rank=0, tp_size=8)

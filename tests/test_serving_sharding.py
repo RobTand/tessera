@@ -17,9 +17,9 @@ Three properties matter and are asserted directly, against REAL units:
    some unit of the right shape would pass every structural check and serve
    wrong logits.
 3. **A cut the wire cannot express is refused with the granularity.**  A mixed
-   rate schedule confines a column cut to whole 256-column superblocks, and the
-   refusal has to carry ``256`` -- a number the operator can turn into a
-   ``tensor_parallel_size``.
+   rate schedule confines a column cut to its period (the root's denominator
+   under Bresenham), and the refusal has to carry that number -- one the
+   operator can turn into a ``tensor_parallel_size``.
 
 These tests were written for the pre-slicer world, where the seam refused every
 ``tp_size > 1`` and a bare ``object()`` was a sufficient stand-in for a unit
@@ -591,23 +591,28 @@ def test_the_seam_hands_back_a_role_this_rank_holds_entire(units):
 
 @needs_cuda
 def test_the_seam_refuses_a_cut_the_wire_cannot_express_and_names_the_granularity(units):
-    """A mixed rate schedule confines a column cut to whole superblocks.
+    """A mixed Bresenham schedule confines a column cut to its period.
 
-    512 columns over four ranks is 128 each, and the quota ``sum(rates) == root
-    * columns`` is exact only on a 256-column superblock -- so the answer is a
-    refusal carrying the number 256, not a silently wrong quota.
+    The quota ``sum(rates) == root * columns`` is exact on a window of the
+    canonical schedule when the window lands on multiples of the root's
+    denominator (``shard_geometry.column_period``), so a split finer than that
+    is a refusal carrying the number, not a silently wrong quota.
     """
+    from tessera.grammar import root_from_q256
+
     parsed = units["e4m3-mixed"]
-    assert shard_granularity(parsed) == (1, 256)
-    four = _seam_plan(UNIT_ROWS, UNIT_COLS, AXIS_COLUMNS, rank=1, tp=4, shards=4)
+    period = root_from_q256(1000).denominator
+    assert shard_granularity(parsed) == (1, period)
+    ranks = 2 * UNIT_COLS // period          # half a period per rank
+    narrow = _seam_plan(UNIT_ROWS, UNIT_COLS, AXIS_COLUMNS, rank=1, tp=ranks, shards=ranks)
     with pytest.raises(ValueError) as e:
-        _shard_unit_for_rank(parsed, four, four.role("weight"))
+        _shard_unit_for_rank(parsed, narrow, narrow.role("weight"))
     msg = str(e.value)
-    assert "256" in msg and "column" in msg
+    assert str(period) in msg and "column" in msg
     assert "tensor_parallel_size" in msg      # the operator's way out, in the message
-    # ... and two ranks, which the granularity does divide, is not refused.
-    two = _seam_plan(UNIT_ROWS, UNIT_COLS, AXIS_COLUMNS, rank=1, tp=2, shards=2)
-    assert _shard_unit_for_rank(parsed, two, two.role("weight")) is not parsed
+    # ... and a split the period does divide is not refused.
+    four = _seam_plan(UNIT_ROWS, UNIT_COLS, AXIS_COLUMNS, rank=1, tp=4, shards=4)
+    assert _shard_unit_for_rank(parsed, four, four.role("weight")) is not parsed
 
 
 @needs_cuda
@@ -988,11 +993,14 @@ def test_a_malformed_shard_record_is_refused_when_cut_not_when_first_read():
 def test_granularity_is_read_off_the_wire_not_guessed(units):
     """``tessera.layout`` derives these from the body's own packing: arity x
     span under TCQ, one under the window body; the scale block along columns,
-    raised to the superblock by a mixed schedule.  Pinned here so a change to
+    raised to a mixed schedule's period.  Pinned here so a change to
     either has to be a deliberate one."""
     assert shard_granularity(units["e4m3"]) == (1, 1)          # window, CHANNEL plane
     assert shard_granularity(units["e2m1x2"]) == (4, 16)       # arity 2 x span 2, LUT half 16
-    assert shard_granularity(units["e4m3-mixed"]) == (1, 256)  # mixed rates -> superblock
+    from tessera.grammar import root_from_q256
+
+    # A Bresenham mix -> its period, the root's denominator (shard_geometry.column_period).
+    assert shard_granularity(units["e4m3-mixed"]) == (1, root_from_q256(1000).denominator)
 
 
 def test_granularity_is_none_and_the_check_a_no_op_without_the_cutter(monkeypatch):
