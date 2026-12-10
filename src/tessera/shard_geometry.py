@@ -39,10 +39,10 @@ def unsliceable_reason(rotation, block, columns) -> "str | None":
     ``Manifest`` all yield a rotation state, a block width and a column count
     -- so one predicate serves all three.
     """
-    from .diagonals import rotation_block_for
-
     state = RotationState(rotation)
     if state is not RotationState.NONE:
+        from .diagonals import rotation_block_for   # imports torch: only to name the block
+
         return (
             f"refusing to slice a rotated unit: {state.name} rotation is a "
             f"{rotation_block_for(state, columns)}-column block structure a "

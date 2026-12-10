@@ -4,8 +4,10 @@ A Tessera unit is written once and every rank of any ``tensor_parallel_size``
 cuts its own shard (``tessera.slicing``).  This module says which BYTES of
 that one blob the cut reads, so a store (``TierStore``: pinned host RAM, an
 RDMA RAM disk, NVMe) can give each rank its ``1/tp`` of the payload and no
-more.  It reads only the header and the manifest (``container.parse_head``)
-and imports no torch.  ``tessera.tp_assemble`` builds the rank's unit from the
+more.  It reads only the header and the manifest (``container.parse_head``).
+Neither importing it nor planning a cut loads torch
+(``tests/test_tp_byte_slices.py`` plans in a process that blocks it); only
+the refusal of a rotated unit imports ``diagonals`` for its message.  ``tessera.tp_assemble`` builds the rank's unit from the
 fetched spans, bit for bit the unit ``slicing.slice_unit`` cuts from the whole
 blob.
 

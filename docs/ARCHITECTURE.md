@@ -9639,7 +9639,8 @@ declines to make about vLLM's replication rule, which is neither.)
 The artifact stays TP-agnostic and its bytes do not change. What is added is
 the byte map of a cut. `tp_byte_slices.plan_tp_byte_slices(head, *, unit_id,
 axis, tp_rank, tp_size, base_offset=0)` reads the header and the manifest
-alone (`container.parse_head`, no torch) and returns a tuple of
+alone (`container.parse_head`; planning loads no torch, tested in a process
+that blocks it) and returns a tuple of
 `ShardByteSpan(unit_id, axis, tp_rank, tp_size, plane, offset_bytes,
 length_bytes)`: the byte ranges of the shared blob that rank `tp_rank` of
 `tp_size` reads for an equal `row` or `column` cut. `offset_bytes` is

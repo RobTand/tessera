@@ -14,7 +14,10 @@ row 0 and a halo at full depth.
 from __future__ import annotations
 
 import dataclasses
+import os
 import random
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -427,3 +430,34 @@ def test_a_mixed_unit_cuts_on_its_period_and_an_importance_placed_one_on_the_sup
                                                 manifest.branch.root_q256, ConvCode(),
                                                 fixture_id=None)[2],
                             axis="column", tp_rank=0, tp_size=8)
+
+
+#: Plans every cut of a blob in a process where importing torch raises.
+_NO_TORCH = """
+import sys
+
+class Block:
+    def find_spec(self, name, path=None, target=None):
+        if name == "torch" or name.startswith("torch."):
+            raise ImportError("torch is blocked")
+
+sys.meta_path.insert(0, Block())
+from tessera.tp_byte_slices import plan_tp_byte_slices
+
+blob = open(sys.argv[1], "rb").read()
+spans = sum(len(plan_tp_byte_slices(blob, axis=axis, tp_rank=rank, tp_size=tp))
+            for axis in ("row", "column") for tp in (1, 2, 4, 8) for rank in range(tp))
+assert "torch" not in sys.modules
+print(spans)
+"""
+
+
+def test_the_planner_plans_in_a_process_without_torch(blobs, tmp_path):
+    """A store plans spans with no torch: the import closure and the call path."""
+    path = tmp_path / "unit.tessera"
+    path.write_bytes(blobs["e4m3-1088/window-channel"])
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
+    run = subprocess.run([sys.executable, "-c", _NO_TORCH, str(path)], capture_output=True,
+                         text=True, env=env, timeout=300)
+    assert run.returncode == 0, run.stderr
+    assert int(run.stdout) > 0
