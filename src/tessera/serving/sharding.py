@@ -959,6 +959,8 @@ def _shard_unit_for_rank(unit, plan: ShardPlan, role: RoleShard):
         raise ValueError(
             f"rank {plan.tp_rank} of {plan.tp_size} asked for a cut with no axis; plan_shard "
             "reports axis=None only for a module served whole (replicated), which is not cut")
+    rows, columns = _unit_extent(unit)
+    extent = _require_role_extent(plan, role, rows, columns)
     if role.is_whole:
         return unit
     try:
@@ -969,8 +971,6 @@ def _shard_unit_for_rank(unit, plan: ShardPlan, role: RoleShard):
             f"({exc}): rank {plan.tp_rank} of {plan.tp_size} asked for a {plan.axis} slice of a "
             "unit this plugin can only serve whole.  Serve with tensor_parallel_size=1, or "
             "install a Tessera carrying the unit slicer.") from exc
-    rows, columns = _unit_extent(unit)
-    extent = _require_role_extent(plan, role, rows, columns)
     if can_shard(unit, role.shards, plan.axis) is not True:
         raise ValueError(_cannot_cut(unit, plan, role, extent))
     if plan.axis == AXIS_ROWS:
@@ -1217,7 +1217,7 @@ def role_byte_spans(head, plan: ShardPlan, role: RoleShard, *, base_offset: int 
 
 def _require_planned_role(head, plan: ShardPlan, role: RoleShard) -> None:
     """The span path's check of the wire against the plan, before any span."""
-    if plan.axis is not None and not role.is_whole:
+    if plan.axis is not None:                  # a role held whole is checked too
         geometry = head.manifest.geometry
         _require_role_extent(plan, role, int(geometry.rows), int(geometry.columns))
 

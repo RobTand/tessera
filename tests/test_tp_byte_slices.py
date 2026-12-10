@@ -29,7 +29,8 @@ from tessera.errors import GrammarError
 from tessera.export import encode_linear
 from tessera.manifest import BodyKind, ScalePlaneKind
 from tessera.serving.sharding import (AXIS_COLUMNS, AXIS_ROWS, ShardPlan, RoleShard,
-                                      role_byte_spans, shard_parsed_roles, shard_role_from_spans)
+                                      _shard_unit_for_rank, plan_shard, role_byte_spans,
+                                      shard_parsed_roles, shard_role_from_spans)
 from tessera.slicing import can_shard, slice_unit
 from tessera.trellis import ConvCode
 from tessera.tp_assemble import assemble_rank_unit_from_spans
@@ -609,3 +610,27 @@ def test_a_plan_for_another_extent_is_refused_on_the_span_path(blobs):
         role_byte_spans(head, plan, role)
     with pytest.raises(ValueError, match="on the wire but the plan was made for"):
         shard_role_from_spans(head, {}, plan, role)
+
+
+def test_a_role_held_whole_is_checked_against_the_wire_on_both_paths(blobs):
+    """R3: at TP=4 under GQA the k role of 32 rows is held whole by every rank.
+    The seam and the span path both check the wire's extent before they return
+    the role whole: a 32-row wire serves, a 64-row wire is refused."""
+    plan = plan_shard("qkv", roles=[("q_proj", 128), ("k_proj", 32), ("v_proj", 32)],
+                      columns=512, out_partitions=[32, 32, 32], in_size=512, tp_rank=1,
+                      tp_size=4, input_size=512, output_size=384, replicas=(1, 4, 4))
+    role = plan.role("k_proj")
+    assert role.is_whole and role.extent == 32
+    narrow, wide = blobs["e2m1x2-448/window-lut"], blobs["e4m3-1088/window-channel"]
+    assert parse_head(narrow).manifest.geometry.rows == 32
+    assert parse_head(wide).manifest.geometry.rows == 64
+    parsed = parse_unit_artifact(narrow)
+    assert _shard_unit_for_rank(parsed, plan, role) is parsed
+    (whole,) = role_byte_spans(narrow, plan, role)
+    assert shard_role_from_spans(narrow, {whole: narrow}, plan, role).manifest == parsed.manifest
+    with pytest.raises(ValueError, match="64 rows on the wire"):
+        _shard_unit_for_rank(parse_unit_artifact(wide), plan, role)
+    with pytest.raises(ValueError, match="64 rows on the wire"):
+        role_byte_spans(wide, plan, role)
+    with pytest.raises(ValueError, match="64 rows on the wire"):
+        shard_role_from_spans(wide, {}, plan, role)
