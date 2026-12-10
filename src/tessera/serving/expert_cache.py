@@ -10,8 +10,12 @@ the same slots, misses and evictions, step for step, and need no collective
 to agree.
 
 ``ExpertCache`` is one rank's copy of the policy. It adds slot storage that
-holds that rank's ``1/TP`` share of each resident expert, and fills a miss
-through a ``TierStore``. A failed fetch raises, and every later step is
+holds that rank's shard of each resident expert, and fills a miss through a
+``TierStore`` as its layout says. ``PrepackedSplit`` reads the rank's
+contiguous ``1/TP`` of a unit stored in rank order. ``SpanAssembly`` reads the
+rank's spans of a wire (header, planes, halo; T#2912's ``plan_tp_byte_slices``
+shape) and assembles the slot's bytes from them. A raw equal split of a wire is
+not a shard, so there is no default layout. A failed fetch raises, and every later step is
 refused: the policy has already recorded the slot as filled, so a retry
 would read its stale bytes as a hit. The slot buffer is
 declared through ``named_tensors()``, so ``residency.named_resident_tensors``
@@ -24,13 +28,13 @@ from __future__ import annotations
 
 import numbers
 import threading
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Mapping, Sequence
 
 import torch
 
-from .tier_store import TierStore, rank_slice
+from .tier_store import ByteSliceDescriptor, TierStore, rank_slice
 
-__all__ = ["ExpertCache", "ExpertLru"]
+__all__ = ["ExpertCache", "ExpertLru", "PrepackedSplit", "SpanAssembly"]
 
 
 class ExpertLru:
@@ -77,15 +81,57 @@ class ExpertLru:
         return misses
 
 
-class ExpertCache:
-    """One TP rank's slots: the shared policy plus this rank's ``1/TP`` byte share of each resident expert."""
+class PrepackedSplit:
+    """Units stored with their rank shards in rank order: rank ``r`` reads the ``r``-th contiguous ``1/TP``."""
 
-    def __init__(self, store: TierStore, unit_ids: Sequence[str], *, num_slots: int, expert_bytes: int,
-                 tp_rank: int, tp_size: int, device: torch.device | str = "cpu"):
+    def __init__(self, unit_bytes: int):
+        self.unit_bytes = int(unit_bytes)
+
+    def shard_bytes(self, tp_rank: int, tp_size: int) -> int:
+        return rank_slice("unit", self.unit_bytes, tp_rank, tp_size).length_bytes
+
+    def fill(self, store: TierStore, unit_id: str, tp_rank: int, tp_size: int, slot: torch.Tensor) -> list[str]:
+        return [store.read_into(rank_slice(unit_id, self.unit_bytes, tp_rank, tp_size), slot)]
+
+
+class SpanAssembly:
+    """A rank shard made from several spans of a wire.
+
+    ``plan(unit_id, tp_rank, tp_size)`` names the spans; ``assemble`` takes a
+    mapping of each span to its bytes and returns the ``shard_bytes`` bytes the
+    slot holds. Every expert's rank shard must have that size.
+    """
+
+    def __init__(self, plan: Callable[[str, int, int], Sequence[ByteSliceDescriptor]],
+                 assemble: Callable[[Mapping[ByteSliceDescriptor, bytes]], bytes], shard_bytes: int):
+        self.plan, self.assemble, self._shard_bytes = plan, assemble, int(shard_bytes)
+
+    def shard_bytes(self, tp_rank: int, tp_size: int) -> int:
+        return self._shard_bytes
+
+    def fill(self, store: TierStore, unit_id: str, tp_rank: int, tp_size: int, slot: torch.Tensor) -> list[str]:
+        fetched, tiers = {}, []
+        for span in self.plan(unit_id, tp_rank, tp_size):
+            data = torch.empty(span.length_bytes, dtype=torch.uint8)
+            tiers.append(store.read_into(span, data))
+            fetched[span] = data.numpy().tobytes()
+        shard = bytes(self.assemble(fetched))
+        if len(shard) != slot.numel():
+            raise ValueError(f"{unit_id}: assembled rank shard is {len(shard)} B; the slot holds {slot.numel()} B")
+        slot.copy_(torch.frombuffer(bytearray(shard), dtype=torch.uint8))
+        return tiers
+
+
+class ExpertCache:
+    """One TP rank's slots: the shared policy plus this rank's shard of each resident expert."""
+
+    def __init__(self, store: TierStore, unit_ids: Sequence[str], *, num_slots: int,
+                 layout: PrepackedSplit | SpanAssembly, tp_rank: int, tp_size: int,
+                 device: torch.device | str = "cpu"):
         self.policy = ExpertLru(num_slots, len(unit_ids))
-        self.store, self.unit_ids = store, tuple(unit_ids)
-        self.expert_bytes, self.tp_rank, self.tp_size = int(expert_bytes), int(tp_rank), int(tp_size)
-        share = rank_slice(self.unit_ids[0], self.expert_bytes, self.tp_rank, self.tp_size).length_bytes
+        self.store, self.unit_ids, self.layout = store, tuple(unit_ids), layout
+        self.tp_rank, self.tp_size = int(tp_rank), int(tp_size)
+        share = layout.shard_bytes(self.tp_rank, self.tp_size)
         self.slots = torch.empty((num_slots, share), dtype=torch.uint8, device=device)
         self.served_by: dict[str, int] = {}
         self.failed: str | None = None
@@ -109,13 +155,14 @@ class ExpertCache:
         ids = ids.resolve_neg().to("cpu", torch.int64)
         flat = ids.reshape(-1).tolist()
         for expert, slot, _ in self.policy.admit(flat):
-            desc = rank_slice(self.unit_ids[expert], self.expert_bytes, self.tp_rank, self.tp_size)
             try:
-                tier = self.store.read_into(desc, self.slots[slot])
+                tiers = self.layout.fill(self.store, self.unit_ids[expert], self.tp_rank, self.tp_size,
+                                         self.slots[slot])
             except Exception as exc:
                 self.failed = f"{type(exc).__name__}: {exc}"
                 raise
-            self.served_by[tier] = self.served_by.get(tier, 0) + 1
+            for tier in tiers:
+                self.served_by[tier] = self.served_by.get(tier, 0) + 1
         return torch.tensor([self.policy.slot_of[e] for e in flat], dtype=torch.int32).view(ids.shape)
 
     def named_tensors(self):

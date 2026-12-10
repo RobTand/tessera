@@ -1,7 +1,9 @@
 """TP ranks keep one hot/cold expert cache state from the router IDs alone (tessera#2748)."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import inspect
+import struct
 import threading
 
 import pytest
@@ -9,9 +11,10 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from _gated_transport import GatedTransport  # noqa: E402
-from tessera.serving.expert_cache import ExpertCache, ExpertLru  # noqa: E402
+from tessera.serving.expert_cache import ExpertCache, ExpertLru, PrepackedSplit, SpanAssembly  # noqa: E402
 from tessera.serving.residency import named_resident_tensors, resident_storage_bytes  # noqa: E402
-from tessera.serving.tier_store import LoopbackRdmaTransport, RdmaRemoteRamdiskTier, TierStore  # noqa: E402
+from tessera.serving.tier_store import (  # noqa: E402
+    LoopbackRdmaTransport, RdmaRemoteRamdiskTier, TierStore, rank_slice)
 
 NUM_EXPERTS, NUM_SLOTS, EXPERT_BYTES, TOPK, TOKENS = 64, 16, 512, 4, 4
 
@@ -61,7 +64,7 @@ def _rank_cache(units, tp_rank, tp_size):
     tier = RdmaRemoteRamdiskTier(LoopbackRdmaTransport(units), memoryview(bytearray(EXPERT_BYTES)),
                                  bandwidth_bytes_per_s=1.0)
     return ExpertCache(TierStore([tier]), [f"expert.{e}" for e in range(NUM_EXPERTS)], num_slots=NUM_SLOTS,
-                       expert_bytes=EXPERT_BYTES, tp_rank=tp_rank, tp_size=tp_size)
+                       layout=PrepackedSplit(EXPERT_BYTES), tp_rank=tp_rank, tp_size=tp_size)
 
 
 def test_tp_1_2_4_8_ranks_hold_identical_slots_and_rank_shares_rebuild_every_resident_expert():
@@ -112,7 +115,8 @@ def test_a_concurrent_step_cannot_hit_a_slot_whose_fetch_has_not_finished():
     units = {"expert.0": b"A" * EXPERT_BYTES, "expert.1": b"B" * EXPERT_BYTES}
     transport = GatedTransport(units, gated="expert.1")
     tier = RdmaRemoteRamdiskTier(transport, memoryview(bytearray(EXPERT_BYTES)), bandwidth_bytes_per_s=1.0)
-    cache = ExpertCache(TierStore([tier]), list(units), num_slots=1, expert_bytes=EXPERT_BYTES, tp_rank=0, tp_size=1)
+    cache = ExpertCache(TierStore([tier]), list(units), num_slots=1,
+                        layout=PrepackedSplit(EXPERT_BYTES), tp_rank=0, tp_size=1)
     transport.release.set()
     cache.step([0])
     transport.release.clear()
@@ -164,3 +168,87 @@ def test_a_transposed_router_id_tensor_maps_each_id_to_its_slot_in_place():
     slots = cache.step(ids)
     assert slots.shape == ids.shape
     assert all(int(slots[i, j]) == cache.policy.slot_of[int(ids[i, j])] for i in range(3) for j in range(2))
+
+
+# A wire whose rank shard is not a contiguous byte range: an 8-byte header every rank
+# needs, then rows of ROW_BYTES. Rank r's shard is the header plus its rows.
+MAGIC, ROWS, ROW_BYTES = b"TWIR", 32, 16
+
+
+@dataclass(frozen=True)
+class _Span:
+    """The fields of T#2912's ``ShardByteSpan``."""
+
+    unit_id: str
+    axis: str
+    tp_rank: int
+    tp_size: int
+    plane: str
+    offset_bytes: int
+    length_bytes: int
+
+
+def _wire(seed):
+    gen = torch.Generator().manual_seed(seed)
+    body = bytes(torch.randint(0, 256, (ROWS * ROW_BYTES,), generator=gen, dtype=torch.uint8).tolist())
+    return MAGIC + struct.pack("<I", ROWS) + body
+
+
+def _plan(unit_id, tp_rank, tp_size):
+    rows = ROWS // tp_size
+    return (_Span(unit_id, "row", tp_rank, tp_size, "header", 0, 8),
+            _Span(unit_id, "row", tp_rank, tp_size, "body", 8 + tp_rank * rows * ROW_BYTES, rows * ROW_BYTES))
+
+
+def _assemble(fetched):
+    header, body = sorted(fetched, key=lambda span: span.offset_bytes)
+    rows = body.length_bytes // ROW_BYTES
+    return fetched[header][:4] + struct.pack("<I", rows) + fetched[body]
+
+
+def _parse(blob):
+    if blob[:4] != MAGIC:
+        raise ValueError(f"foreign magic {blob[:4]!r}")
+    (rows,) = struct.unpack("<I", blob[4:8])
+    return rows, blob[8:]
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_a_multi_span_wire_shard_is_fetched_assembled_and_parses_on_every_rank(tp_size):
+    wires = {f"expert.{e}": _wire(e) for e in range(4)}
+    shard_bytes = 8 + ROWS // tp_size * ROW_BYTES
+    for rank in range(tp_size):
+        tier = RdmaRemoteRamdiskTier(LoopbackRdmaTransport(wires), memoryview(bytearray(ROWS * ROW_BYTES)),
+                                     bandwidth_bytes_per_s=1.0)
+        cache = ExpertCache(TierStore([tier]), list(wires), num_slots=2, tp_rank=rank, tp_size=tp_size,
+                            layout=SpanAssembly(_plan, _assemble, shard_bytes))
+        assert cache.slots.shape == (2, shard_bytes)
+        for expert in (3, 1):
+            slot = int(cache.step([expert])[0])
+            rows, body = _parse(bytes(cache.slots[slot].tolist()))
+            lo = rank * rows * ROW_BYTES
+            assert rows == ROWS // tp_size and body == wires[f"expert.{expert}"][8 + lo:8 + lo + rows * ROW_BYTES]
+        assert cache.served_by == {"rdma_ramdisk": 4}
+
+
+def test_an_assembled_shard_of_the_wrong_size_is_refused_and_stops_the_cache():
+    wires = {"expert.0": _wire(0), "expert.1": _wire(1)}
+    tier = RdmaRemoteRamdiskTier(LoopbackRdmaTransport(wires), memoryview(bytearray(ROWS * ROW_BYTES)),
+                                 bandwidth_bytes_per_s=1.0)
+    cache = ExpertCache(TierStore([tier]), list(wires), num_slots=1, tp_rank=1, tp_size=2,
+                        layout=SpanAssembly(_plan, _assemble, 8 + ROWS * ROW_BYTES))
+    with pytest.raises(ValueError, match=rf"expert.0: assembled rank shard is {8 + ROWS // 2 * ROW_BYTES} B; "
+                                         rf"the slot holds {8 + ROWS * ROW_BYTES} B"):
+        cache.step([0])
+    with pytest.raises(RuntimeError, match="an earlier fetch failed"):
+        cache.step([1])
+
+
+def test_rank_slice_refuses_a_negative_size_and_serves_an_empty_slice():
+    with pytest.raises(ValueError, match="expert.0: -4 B cannot split evenly for rank 0 of 2"):
+        rank_slice("expert.0", -4, 0, 2)
+    empty = rank_slice("expert.0", 0, 1, 2)
+    assert (empty.offset_bytes, empty.length_bytes) == (0, 0)
+    tier = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"expert.0": b""}), memoryview(bytearray(0)),
+                                 bandwidth_bytes_per_s=1.0)
+    assert TierStore([tier]).read_into(empty, torch.empty(0, dtype=torch.uint8)) == "rdma_ramdisk"

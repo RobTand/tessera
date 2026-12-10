@@ -34,10 +34,10 @@ __all__ = [
 
 
 class ByteSliceDescriptor(Protocol):
-    """The fields a rank-local shard span carries; ``sharding.ShardByteSpan`` fits this shape."""
+    """The fields a rank-local shard span carries; T#2912's ``ShardByteSpan`` fits this shape."""
 
     unit_id: str
-    axis: int
+    axis: str
     tp_rank: int
     tp_size: int
     offset_bytes: int
@@ -47,7 +47,7 @@ class ByteSliceDescriptor(Protocol):
 @dataclass(frozen=True)
 class ByteSlice:
     unit_id: str
-    axis: int
+    axis: str
     tp_rank: int
     tp_size: int
     offset_bytes: int
@@ -55,11 +55,11 @@ class ByteSlice:
 
 
 def rank_slice(unit_id: str, nbytes: int, tp_rank: int, tp_size: int) -> ByteSlice:
-    """Rank ``r``'s contiguous ``1/tp_size`` of a unit split on its leading axis."""
-    if not 0 <= tp_rank < tp_size or nbytes % tp_size:
+    """Rank ``r``'s contiguous ``1/tp_size`` of a prepacked unit: one whose rank shards are stored in rank order."""
+    if nbytes < 0 or not 0 <= tp_rank < tp_size or nbytes % tp_size:
         raise ValueError(f"{unit_id}: {nbytes} B cannot split evenly for rank {tp_rank} of {tp_size}")
     share = nbytes // tp_size
-    return ByteSlice(unit_id, 0, tp_rank, tp_size, tp_rank * share, share)
+    return ByteSlice(unit_id, "prepacked", tp_rank, tp_size, tp_rank * share, share)
 
 
 class TierBackend(Protocol):
@@ -186,7 +186,8 @@ class TierStore:
                              f"slice is {desc.length_bytes} B at offset {desc.offset_bytes}")
         for backend in self.backends:
             if backend.serves(desc):
-                backend.read_into(desc, out)
+                if desc.length_bytes:
+                    backend.read_into(desc, out)
                 return backend.name
         end = desc.offset_bytes + desc.length_bytes
         raise KeyError(f"{desc.unit_id}: no tier holds bytes [{desc.offset_bytes}, {end}) "
