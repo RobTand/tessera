@@ -1967,7 +1967,9 @@ ts_py_library(
         "//src/tessera:serving/sharding",
         "//src/tessera:serving/tied_vocab",
         "//src/tessera:serving_parts",
+        "//src/tessera:slicing",
         "//src/tessera:structure",
+        "//src/tessera:trellis",
         "//src/tessera:unit_artifact",
         "//src/tessera:unit_codec",
         "//src/tessera:window_gemm_grouped",
@@ -3591,6 +3593,8 @@ ts_py_library(
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
+        "test_tp_byte_slice_overhead.py",
+        "test_tp_byte_slices.py",
         "test_transform_refusals.py",
         "test_trellis.py",
         "test_triton_negative_views.py",
@@ -11160,6 +11164,8 @@ ts_py_library(
         "//src/tessera:tcq_fused.py",
         "//src/tessera:tensor_digest.py",
         "//src/tessera:tensor_storage.py",
+        "//src/tessera:tp_assemble.py",
+        "//src/tessera:tp_byte_slices.py",
         "//src/tessera:trellis.py",
         "//src/tessera:two_term_fp8.py",
         "//src/tessera:two_term_fp8_cuda.py",
@@ -11837,6 +11843,8 @@ ts_py_library(
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
+        "test_tp_byte_slice_overhead.py",
+        "test_tp_byte_slices.py",
         "test_transform_refusals.py",
         "test_trellis.py",
         "test_triton_negative_views.py",
@@ -26485,6 +26493,7 @@ ts_py_library(
         "//src/tessera:diagonals",
         "//src/tessera:encoder_identity",
         "//src/tessera:export",
+        "//src/tessera:grammar",
         "//src/tessera:lane_planes",
         "//src/tessera:manifest",
         "//src/tessera:serving/__init__",
@@ -29209,6 +29218,93 @@ ts_py_library(
         "//experiments:step4_cache_preflight",
         "//experiments:step4_capture_driver",
         "//experiments:step4_tp2_peer",
+    ],
+)
+
+ts_py_test(
+    name = "test_tp_byte_slice_overhead",
+    path = "tests/test_tp_byte_slice_overhead.py",
+    library = ":test_tp_byte_slice_overhead_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_tp_byte_slice_overhead.bytes",
+    path = "tests/test_tp_byte_slice_overhead.py",
+    library = ":test_tp_byte_slice_overhead_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_tp_byte_slice_overhead_lib",
+    srcs = [
+        "test_tp_byte_slice_overhead.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:container",
+        "//src/tessera:export",
+        "//src/tessera:tp_byte_slices",
+        "//src/tessera:trellis",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:wire_recipes",
+    ],
+)
+
+ts_py_test(
+    name = "test_tp_byte_slices",
+    path = "tests/test_tp_byte_slices.py",
+    library = ":test_tp_byte_slices_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_tp_byte_slices.bytes",
+    path = "tests/test_tp_byte_slices.py",
+    library = ":test_tp_byte_slices_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_tp_byte_slices_lib",
+    srcs = [
+        "test_tp_byte_slices.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:container",
+        "//src/tessera:decode",
+        "//src/tessera:encode",
+        "//src/tessera:errors",
+        "//src/tessera:export",
+        "//src/tessera:grammar",
+        "//src/tessera:manifest",
+        "//src/tessera:planes",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/sharding",
+        "//src/tessera:slicing",
+        "//src/tessera:tp_assemble",
+        "//src/tessera:tp_byte_slices",
+        "//src/tessera:trellis",
+        "//src/tessera:unit_artifact",
     ],
 )
 

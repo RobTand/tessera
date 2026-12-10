@@ -740,10 +740,14 @@ def test_window_compact_matches_the_packaged_unit_preparers(family, grid_name):
 
 
 @cuda
-@pytest.mark.parametrize("family, grid_name", [("e4m3", "E4M3"), ("value", "BF16")])
+@pytest.mark.parametrize("family, grid_name, q256, tp", [
+    ("e4m3", "E4M3", 1024, 2), ("value", "BF16", 1024, 2),
+    # A Bresenham mix of rates 1 and 2 (root 5/4) cut on its period, narrower than
+    # a superblock.  This lane serves rates 1, 2 and 4 only.
+    ("e4m3", "E4M3", 320, 4), ("e4m3", "E4M3", 320, 8)])
 @pytest.mark.parametrize("axis", ["row", "column"])
-def test_window_compact_tp_cuts_match_the_reference_repack(family, grid_name, axis):
-    """TP2 both ranks: the tile-word body equals ``repack_window_body`` on the
+def test_window_compact_tp_cuts_match_the_reference_repack(family, grid_name, q256, tp, axis):
+    """Every rank: the tile-word body equals ``repack_window_body`` on the
     sliced unit, the row scale is the sliced one, and the row cut's
     ``initial_state`` is the shard's own register -- rank 1 is nonzero."""
     from tessera.alphabet import BF16_GRID, E4M3_GRID
@@ -751,10 +755,10 @@ def test_window_compact_tp_cuts_match_the_reference_repack(family, grid_name, ax
 
     rows, cols = 256, 512
     grid = E4M3_GRID if grid_name == "E4M3" else BF16_GRID
-    blob = _encoded_window(rows, cols, grid, seed=41 + (family == "value"))
+    blob = _encoded_window(rows, cols, grid, seed=41 + (family == "value"), q256=q256)
     wire = parse_compact_wire(blob, device="cuda", name="w")
-    for rank in (0, 1):
-        plan = (_row_plan if axis == "row" else _col_plan)(rows, cols, rank, 2)
+    for rank in range(tp):
+        plan = (_row_plan if axis == "row" else _col_plan)(rows, cols, rank, tp)
         shard = _sliced_window(blob, plan, "w")
         unit = prepare_window_compact(
             wire, device="cuda", family=family, **_cut_kwargs(plan))

@@ -38,10 +38,10 @@ import torch
 
 from ._encode_tables import EncodedUnit
 from .errors import GrammarError
-from .grammar import superblock_count
+from .grammar import bresenham_rate_schedule, superblock_count
 from .manifest import BodyKind, Manifest, RotationState, ScalePlaneKind, scale_block_columns
 from .shard_geometry import (
-    manifest_block_columns, manifest_granularity, manifest_releases,
+    column_period, manifest_block_columns, manifest_granularity, manifest_releases,
     unsliceable_reason as _unsliceable_reason,
 )
 from .trellis import ConvCode
@@ -128,11 +128,12 @@ def shard_granularity(unit, superblock: int = 256, arity: int = 1,
     carries a base plane per 32 and a refinement per 16), 16 under LUT.  A
     CHANNEL plane has no column structure at all -- its scale is one word per
     output row -- so its column granularity is 1, which is what makes the
-    served FP8 route the cheapest one to shard.  Two things raise it to the
-    superblock: a RELEASE plane, whose placement is defined *within* a
-    superblock (see ``decode.release_order``), and a mixed rate schedule,
-    whose quota ``sum(rates) == root * columns`` is only exact on whole
-    superblocks.
+    served FP8 route the cheapest one to shard.  The rate schedule raises it
+    to ``shard_geometry.column_period``: the superblock under a RELEASE plane,
+    whose placement is defined *within* a superblock (see
+    ``decode.release_order``), the root's denominator under a canonical
+    Bresenham mix, and the superblock under an importance-placed one
+    (tessera#2912).
     """
 
     if isinstance(unit, Manifest):
@@ -144,10 +145,9 @@ def shard_granularity(unit, superblock: int = 256, arity: int = 1,
     row = arity * (span if body is BodyKind.TCQ else 1)
     block = _scale_columns_per_row(unit)
     col = 1 if block is None else block
-    mixed = len(set(unit.rates)) > 1
-    if mixed or unit.released_positions:
-        col = lcm(col, superblock)
-    return row, col
+    rates = tuple(unit.rates)
+    canonical = rates == bresenham_rate_schedule(Fraction(sum(rates), len(rates)), len(rates), cap=None)
+    return row, lcm(col, column_period(rates, superblock, bool(unit.released_positions), canonical))
 
 
 def _require_shard_request(tp: int, axis: str) -> None:
@@ -452,8 +452,8 @@ def slice_unit(unit, rows=None, cols=None, *, arity: int = 1, code=None,
 
     rates = tuple(unit.rates[c0:c1])
     if len(set(unit.rates)) > 1:
-        # The rate quota is exact per whole superblock, so a slice on
-        # superblock boundaries keeps it -- but the check is the arithmetic,
+        # The rate quota is exact on the schedule's column period, so a slice on
+        # that period keeps it -- but the check is the arithmetic,
         # never the boundary rule that is supposed to imply it.
         root = Fraction(sum(unit.rates), len(unit.rates))
         want = root * (c1 - c0)

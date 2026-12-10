@@ -430,6 +430,44 @@ def test_a_shard_row_decodes_to_its_parent_sliced(layout_blobs):
         )
 
 
+def test_rank_span_rows_build_the_shard_the_cutter_writes():
+    """Priced == written == served across ranks (tessera#2912).
+
+    Every rank-span row's ``shard`` -- the unit a rank builds from the bytes
+    ``tp_byte_slices`` names, written -- is the shard ``slice_unit`` writes
+    from the whole blob, byte for byte.  The rows reach both axes, every world
+    in ``RANK_SPAN_WORLDS`` and both bodies, read off ``BodyKind``.
+    """
+    from tessera.container import parse_head
+    from tessera.manifest import BodyKind
+    from tessera.slicing import slice_unit
+    from tessera.trellis import ConvCode
+    from tessera.unit_artifact import build_unit_artifact, parse_unit_artifact
+
+    module = _load()
+    reached, bodies = set(), set()
+    for case in module._rank_span_cases():
+        parts = module.encode_rank_span_case(case)
+        parsed = parse_unit_artifact(parts["parent"])
+        bodies.add(parse_head(parts["parent"]).manifest.body)
+        rows, cols = parsed.manifest.geometry.rows, parsed.manifest.geometry.columns
+        for key, payload in parts.items():
+            if not key.endswith("/shard") or isinstance(payload, str):
+                continue
+            axis, world, rank = key.split("/")[:3]
+            tp, rank = int(world[2:]), int(rank[4:])
+            extent = (rows if axis == "row" else cols) // tp
+            cut = (rank * extent, (rank + 1) * extent)
+            shard = slice_unit(parsed, **({"rows": cut} if axis == "row" else {"cols": cut}))
+            want = build_unit_artifact(shard, f"{case.label}.{key[:-len('/shard')]}", parsed.forests,
+                                       case.q256 * case.grid.arity, parsed.code or ConvCode(),
+                                       fixture_id=None)[2]
+            assert payload == want, f"{case.label} {key}: the rank built a different shard"
+            reached.add((axis, tp))
+    assert reached == {(axis, tp) for axis in ("row", "column") for tp in module.RANK_SPAN_WORLDS}
+    assert bodies == set(BodyKind)
+
+
 def _pack_scales_at(real, rule: str):
     """``real`` (``encode._pack_scales``) recompiled from its own text with the rule rewritten."""
     source = inspect.getsource(real)
