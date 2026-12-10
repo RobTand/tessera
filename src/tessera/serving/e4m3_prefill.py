@@ -30,7 +30,8 @@ import dataclasses
 
 import torch
 
-__all__ = ["DecodedE4M3", "FLAG", "MIN_M", "decode_e4m3", "enabled", "prefill_apply"]
+__all__ = ["DecodedE4M3", "FLAG", "MIN_M", "SCALED_MM_MULTIPLE", "decode_e4m3", "enabled",
+           "prefill_apply", "require_scaled_mm_shape"]
 
 E4M3 = torch.float8_e4m3fn
 
@@ -91,8 +92,32 @@ def decode_e4m3(module, *, chunk: int = 1024) -> DecodedE4M3:
     """
     if module.family != "e4m3":
         raise ValueError(f"decode-once serves the E4M3 family, not {module.family!r}")
+    require_scaled_mm_shape(int(module.rows), int(module.columns))
     weight = torch.cat([_decode_role(b, chunk) for b in module.role_bundles])
     return DecodedE4M3(weight=weight.contiguous(), scale=module.row_scale().float().contiguous())
+
+
+#: ``torch._scaled_mm`` refuses a ``mat2`` whose dims are not multiples of 16.
+SCALED_MM_MULTIPLE = 16
+
+
+def require_scaled_mm_shape(rows: int, columns: int) -> None:
+    """Refuse at load a decoded copy :func:`prefill_apply` could not multiply.
+
+    ``mat2`` is the weight's transpose, ``[columns, rows]``, and CUDA's scaled
+    GEMM needs both dims divisible by 16.  A TP shard can be narrower than
+    that (a 320-column Bresenham mix cut 8 ways is 40 columns), and a copy
+    attached anyway would crash on the first prefill at ``M >= MIN_M``.
+    """
+    bad = {name: value for name, value in (("K (columns)", columns), ("N (rows)", rows))
+           if value % SCALED_MM_MULTIPLE}
+    if bad:
+        raise RuntimeError(
+            f"{FLAG}=1 decodes this module for torch._scaled_mm, which needs both weight dims "
+            f"divisible by {SCALED_MM_MULTIPLE}; this rank's module has "
+            + ", ".join(f"{name} = {value}" for name, value in bad.items())
+            + f". Serve with {FLAG}=0, or with a tensor_parallel_size that keeps both dims "
+            f"multiples of {SCALED_MM_MULTIPLE}")
 
 
 def prefill_apply(decoded: DecodedE4M3, xq: torch.Tensor, a_scale: torch.Tensor) -> torch.Tensor:

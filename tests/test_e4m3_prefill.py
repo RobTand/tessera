@@ -404,6 +404,24 @@ def test_load_boundaries_survive_the_current_config_exiting(
         assert held[f"tessera_native.{name}"] is tensor
 
 
+def test_decode_once_refuses_a_shard_scaled_mm_cannot_multiply_at_load(cpu_load_entry, monkeypatch):
+    """R2 #4: a 320-column Bresenham mix cut 8 ways is a 40-column shard, and
+    ``torch._scaled_mm`` needs both weight dims divisible by 16.  The copy is
+    refused at load, before any role is decoded, not at the first prefill."""
+    from tessera.serving import e4m3_prefill
+    from tessera.serving.native_window import PreparedDenseNativeModule
+
+    method, layer, native, _config, decoded_roles = cpu_load_entry(
+        flag="1", mode="resident", vllm_mode="NONE")
+    monkeypatch.setattr(PreparedDenseNativeModule, "columns", property(lambda self: 40))
+    with pytest.raises(RuntimeError, match=rf"{e4m3_prefill.FLAG}=1 .* K \(columns\) = 40"):
+        method.process_weights_after_loading(layer)
+    assert decoded_roles == [] and native.decoded is None
+    e4m3_prefill.require_scaled_mm_shape(64, 48)
+    with pytest.raises(RuntimeError, match=r"N \(rows\) = 40"):
+        e4m3_prefill.require_scaled_mm_shape(40, 48)
+
+
 def test_decode_once_forward_backstop_remains_after_eager_load(cpu_load_entry, monkeypatch):
     from tessera.serving import native_ops
     from tessera.serving.e4m3_prefill import FLAG
