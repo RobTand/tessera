@@ -461,3 +461,39 @@ def test_the_planner_plans_in_a_process_without_torch(blobs, tmp_path):
                          text=True, env=env, timeout=300)
     assert run.returncode == 0, run.stderr
     assert int(run.stdout) > 0
+
+
+def test_a_rate9_window_halo_keeps_its_ninth_bit():
+    """R2 #1: a BF16 window symbol is ``rate`` bits wide.  At R=9, L=18 the
+    halo symbol's ninth bit is part of the start state, so a halo held in
+    uint8 starts the shard from the wrong table index."""
+    from tessera.alphabet import BF16_GRID
+
+    torch.manual_seed(9)
+    template = parse_unit_artifact(encode_linear(
+        torch.randn(32, 64), grid=BF16_GRID, q256=1024, scale_refit=0,
+        trellis_weighting="scale").blob)
+    unit = template.unit
+    generator = torch.Generator().manual_seed(9)
+    table = unit.window_codes[torch.randint(0, unit.window_codes.numel(), (1 << 18,),
+                                            generator=generator)]
+    body = torch.randint(0, 1 << 9, tuple(unit.body_bits.shape), generator=generator,
+                         dtype=torch.int32)
+    wide = dataclasses.replace(unit, rates=(9,) * 64, window_bits=18, window_codes=table,
+                               body_bits=body)
+    blob = build_unit_artifact(wide, "r9", template.forests, 9 * 256, ConvCode(),
+                               fixture_id=None)[2]
+    parsed = parse_unit_artifact(blob)
+    assert parsed.manifest.window_bits == 18 and set(parsed.manifest.rates) == {9}
+    full = reconstruct_unit(parsed.unit, parsed.forests, parsed.code)
+    for tp in (2, 4):
+        for rank in range(1, tp):
+            lo, hi = rank_window(32, rank, tp)
+            assert bool((parsed.unit.body_bits[lo - 2:lo] >= 256).any()), "no ninth bit in the halo"
+            spans = plan_tp_byte_slices(blob, axis="row", tp_rank=rank, tp_size=tp)
+            got = assemble_rank_unit_from_spans(blob, _fetch(blob, spans), axis="row",
+                                                tp_rank=rank, tp_size=tp)
+            want = slice_unit(parsed, rows=(lo, hi))
+            assert torch.equal(got.unit.initial_state, want.initial_state), (tp, rank)
+            assert not _same(got.unit, want), (tp, rank, _same(got.unit, want))
+            assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code), full[lo:hi])

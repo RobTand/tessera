@@ -145,7 +145,9 @@ def _start_state(manifest, halo, rates, s0: int, arity: int, code, device) -> to
         raise GrammarError(
             f"a memory-{code.memory} code needs {code.memory + 1} super-symbols of halo; "
             f"the plan fetched {max(depths) // span}")
-    tail = torch.zeros(max(depths), len(rates), dtype=torch.uint8, device=device)
+    # int32, never uint8: a window symbol is ``rate`` bits wide, and BF16 rates
+    # reach the payload width (a rate-9 symbol's ninth bit is its table index).
+    tail = torch.zeros(max(depths), len(rates), dtype=torch.int32, device=device)
     parts = iter(halo)
     by_rate = defaultdict(list)
     for column, depth in enumerate(depths):
