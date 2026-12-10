@@ -33,6 +33,7 @@ from .host_topology import (
     _LIVE_DL_CAPSULES,
     detect_host_topology,
     dlpack_tensor_from_ptr,
+    require_discrete_mapped_host,
     resolve_mapped_device_pointer,
 )
 
@@ -348,10 +349,7 @@ def build_pinned_embedding_method(
         target_device if target_device is not None else (_configured_device(current) or "cpu")
     )
     topo = detect_host_topology(resolved_device)
-    if not topo.discrete_mapped_host:
-        raise ValueError(
-            f"{prefix}: pinned_host_embedding requires a verified discrete GPU ({topo.reason})"
-        )
+    require_discrete_mapped_host(topo, f"{prefix}: pinned_host_embedding")
     indices = layer.shard_indices
     start = int(indices.org_vocab_start_index)
     stop = int(indices.org_vocab_end_index)
