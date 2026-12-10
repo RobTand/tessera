@@ -187,7 +187,10 @@ def _logit_temperature(layer: LayerData, target_std=2.0):
 def disk_write_guard():
     """Record every write-mode ``open`` / ``os.open`` / ``torch.save`` inside it.
 
-    Not a proof about other processes: it covers this process's Python entry
+    It replaces ``builtins.open``, ``io.open``, ``os.open`` and ``torch.save``
+    process-wide while it runs and restores them on exit, so a write by any
+    thread in that window is recorded.  It is not a proof about other
+    processes or about native writers: it covers this process's Python entry
     points.  ``getrusage`` block counts ride beside it in the receipt.
     """
     attempts = []

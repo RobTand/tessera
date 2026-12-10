@@ -68,7 +68,9 @@ OUTPUT_BYTES = 4        # float32
 
 @dataclass(frozen=True)
 class LayerReceipt:
-    """What one layer's stream did.  Every number is measured, none assumed."""
+    """What one layer's stream did.  Counts are exact.  The byte figures are this
+    module's ledger of its own tensors, not an allocator reading: the temporaries
+    of ``x.T @ x`` and ``@`` are outside it."""
 
     tokens: int
     experts: int

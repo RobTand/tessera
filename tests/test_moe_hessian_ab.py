@@ -28,9 +28,10 @@ def test_specialised_experts_are_served_better_by_their_own_hessian_at_equal_byt
 def test_uniform_routing_is_a_null_control_the_arms_tie_on():
     report = run_layer(synthetic_layer("u", seed=0, routing="uniform", **SHAPE), **RUN)
     (row,) = report["rungs"]
-    assert row["A"]["bytes"] == row["B"]["bytes"]
-    for key, ratio in row["B_over_A"].items():
-        assert ratio == pytest.approx(1.0, abs=1e-3), (key, row)
+    # p = 1/E is exact in binary at E = 4, so H_routed is H_shared to the bit and
+    # both arms encode the same factors: every score and byte count is equal.
+    assert row["A"] == row["B"], row
+    assert set(row["B_over_A"].values()) == {1.0}
 
 
 def test_the_stream_behind_a_run_wrote_nothing_and_says_what_it_held():
