@@ -8355,7 +8355,10 @@ from its settings, as it drops `capture_sha256`, and binds the unit's own
 not move with another unit's vector. Every read of `hout_diags`, and every `for_unit`,
 hands out a fresh copy, so no caller can write to what the identity digested. An unweighted cached unit
 therefore cannot answer a weighted request, and the reverse. Without the map,
-no key is added to any config or identity. A dense row slice
+no key is added to any config or identity. The part-merge guard
+(`experiments/merge_tessera_parts.py`) compares
+`activation_aware.hout_diag_sha256` when every part carries it, and refuses by
+name a merge in which only some parts do. A dense row slice
 (`encode_dense_role`) receives its parent's full vector and is refused at the
 encode by length; slicing `hout_diag` per role is not implemented. The byte
 proof's value matrix (`experiments/audit_byte_baseline.py`) has a `+hout` case
