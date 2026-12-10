@@ -562,3 +562,19 @@ def test_bytes_of_another_artifact_are_refused_at_every_world(blobs):
         shard_role_from_spans(head, {whole: other}, plan, plan.roles[0])
     got = shard_role_from_spans(head, {whole: blob}, plan, plan.roles[0])
     assert got.manifest == head.manifest
+
+
+def test_a_plan_for_another_extent_is_refused_on_the_span_path(blobs):
+    """R2 #5: the span path checks the wire's extent against the role before it
+    turns the role's range into a rank and a world, as the seam does.  A plan
+    for columns [128, 256) of a 256-column role on a 512-column wire would
+    otherwise read columns [256, 512)."""
+    blob = blobs["e4m3-1088/window-channel"]
+    head = parse_head(blob)
+    rows, cols = head.manifest.geometry.rows, head.manifest.geometry.columns
+    plan = _plan(rows, cols // 2, AXIS_COLUMNS, 1, 2)
+    role = plan.roles[0]
+    with pytest.raises(ValueError, match="on the wire but the plan was made for"):
+        role_byte_spans(head, plan, role)
+    with pytest.raises(ValueError, match="on the wire but the plan was made for"):
+        shard_role_from_spans(head, {}, plan, role)

@@ -970,11 +970,7 @@ def _shard_unit_for_rank(unit, plan: ShardPlan, role: RoleShard):
             "unit this plugin can only serve whole.  Serve with tensor_parallel_size=1, or "
             "install a Tessera carrying the unit slicer.") from exc
     rows, columns = _unit_extent(unit)
-    extent = rows if plan.axis == AXIS_ROWS else columns
-    if extent != role.extent:
-        raise ValueError(
-            f"{plan.prefix}: role {role.name!r} is {extent} {plan.axis}s on the wire but the plan "
-            f"was made for {role.extent}; the parsed container and the declared scheme disagree")
+    extent = _require_role_extent(plan, role, rows, columns)
     if can_shard(unit, role.shards, plan.axis) is not True:
         raise ValueError(_cannot_cut(unit, plan, role, extent))
     if plan.axis == AXIS_ROWS:
@@ -1169,6 +1165,28 @@ def shard_parsed_roles(parsed_roles, plan: ShardPlan):
     return out
 
 
+def _require_role_extent(plan: ShardPlan, role: RoleShard, rows: int, columns: int) -> int:
+    """The wire's extent on the plan's axis, refused unless it is the role's.
+
+    ONE HOME for the seam (``_shard_unit_for_rank``) and the span path
+    (``role_byte_spans``): a plan's range is an offset into the role, so a
+    wire of another extent would be cut at the right numbers in the wrong
+    unit.  The range must also be one of ``role.shards`` equal shards, which is
+    what the span path turns into a rank and a world.
+    """
+    extent = rows if plan.axis == AXIS_ROWS else columns
+    if extent != role.extent:
+        raise ValueError(
+            f"{plan.prefix}: role {role.name!r} is {extent} {plan.axis}s on the wire but the plan "
+            f"was made for {role.extent}; the parsed container and the declared scheme disagree")
+    width = role.hi - role.lo
+    if width <= 0 or role.lo % width or width * role.shards != role.extent:
+        raise ValueError(
+            f"{plan.prefix}: role {role.name!r} holds [{role.lo}, {role.hi}) of {role.extent} "
+            f"{plan.axis}s, which is not one of {role.shards} equal shards")
+    return extent
+
+
 def _role_cut(plan: ShardPlan, role: RoleShard) -> dict:
     """The ``(axis, tp_rank, tp_size)`` of one role's equal cut.
 
@@ -1189,9 +1207,19 @@ def role_byte_spans(head, plan: ShardPlan, role: RoleShard, *, base_offset: int 
     its bytes).  A store fetches these spans and nothing else; the rank then
     builds its unit with :func:`shard_role_from_spans`.
     """
+    from tessera.container import parse_head
     from tessera.tp_byte_slices import plan_tp_byte_slices
 
+    head = parse_head(head) if isinstance(head, (bytes, bytearray, memoryview)) else head
+    _require_planned_role(head, plan, role)
     return plan_tp_byte_slices(head, base_offset=base_offset, **_role_cut(plan, role))
+
+
+def _require_planned_role(head, plan: ShardPlan, role: RoleShard) -> None:
+    """The span path's check of the wire against the plan, before any span."""
+    if plan.axis is not None and not role.is_whole:
+        geometry = head.manifest.geometry
+        _require_role_extent(plan, role, int(geometry.rows), int(geometry.columns))
 
 
 def shard_role_from_spans(head, fetched, plan: ShardPlan, role: RoleShard, *,
@@ -1208,6 +1236,7 @@ def shard_role_from_spans(head, fetched, plan: ShardPlan, role: RoleShard, *,
     from tessera.unit_codec import ParsedUnit
 
     head = parse_head(head) if isinstance(head, (bytes, bytearray, memoryview)) else head
+    _require_planned_role(head, plan, role)
     rank = assemble_rank_unit_from_spans(head, fetched, base_offset=base_offset, device=device,
                                          **_role_cut(plan, role))
     if rank.manifest is not None:              # held whole: the parse's own manifest
