@@ -15,7 +15,10 @@ element axis to slice), parses it, and then takes its own shard at the UNIT
 level through ``_shard_unit_for_rank``. A row cut preserves the trellis state
 before its first surviving row in the INITIAL_STATE plane. The cut belongs
 to ``tessera.slicing.slice_unit``, a wire operation, rather than to a serving
-route reaching into planes it does not own.
+route reaching into planes it does not own.  A rank that holds a span reader
+instead of the whole blob asks ``role_byte_spans`` which bytes to fetch and
+builds the same unit with ``shard_role_from_spans`` (tessera#2912); the vLLM
+weight loader still reads the whole ``wire_bytes`` parameter.
 
 AT TP1.  The seam returns the whole unit unchanged -- the same object, so the caller's
 parsed view of it stays valid and the served arithmetic is bit-identical to a
@@ -175,6 +178,8 @@ __all__ = [
     "can_shard",
     "shard_granularity",
     "unsliceable_reason",
+    "role_byte_spans",
+    "shard_role_from_spans",
 ]
 
 #: Why a refused axis is refused.  PROSE, and deliberately not a gate input
@@ -634,8 +639,9 @@ def _cannot_cut(unit, plan: "ShardPlan", role: "RoleShard", extent: int) -> str:
     return (
         f"{plan.prefix}: role {role.name!r} cannot be cut {role.shards} ways on the "
         f"{plan.axis} axis ({extent} {plan.axis}s, granularity {gran}).  A row cut lands on a "
-        "trellis super-symbol and a column cut of a unit carrying a RELEASE plane or a mixed "
-        "rate schedule is confined to whole 256-column superblocks; serve with a "
+        "trellis super-symbol, and a column cut on the scale block and the rate schedule's "
+        "period (shard_geometry.column_period: the superblock under RELEASE or an "
+        "importance-placed mix, the root's denominator under a Bresenham mix); serve with a "
         "tensor_parallel_size that divides it, or with 1.")
 
 
@@ -953,6 +959,8 @@ def _shard_unit_for_rank(unit, plan: ShardPlan, role: RoleShard):
         raise ValueError(
             f"rank {plan.tp_rank} of {plan.tp_size} asked for a cut with no axis; plan_shard "
             "reports axis=None only for a module served whole (replicated), which is not cut")
+    rows, columns = _unit_extent(unit)
+    extent = _require_role_extent(plan, role, rows, columns)
     if role.is_whole:
         return unit
     try:
@@ -963,12 +971,6 @@ def _shard_unit_for_rank(unit, plan: ShardPlan, role: RoleShard):
             f"({exc}): rank {plan.tp_rank} of {plan.tp_size} asked for a {plan.axis} slice of a "
             "unit this plugin can only serve whole.  Serve with tensor_parallel_size=1, or "
             "install a Tessera carrying the unit slicer.") from exc
-    rows, columns = _unit_extent(unit)
-    extent = rows if plan.axis == AXIS_ROWS else columns
-    if extent != role.extent:
-        raise ValueError(
-            f"{plan.prefix}: role {role.name!r} is {extent} {plan.axis}s on the wire but the plan "
-            f"was made for {role.extent}; the parsed container and the declared scheme disagree")
     if can_shard(unit, role.shards, plan.axis) is not True:
         raise ValueError(_cannot_cut(unit, plan, role, extent))
     if plan.axis == AXIS_ROWS:
@@ -1161,3 +1163,86 @@ def shard_parsed_roles(parsed_roles, plan: ShardPlan):
         out.append((name, _reparse_shard(
             parsed, sharded, f"{plan.prefix}.{name}.rank{plan.tp_rank}of{plan.tp_size}")))
     return out
+
+
+def _require_role_extent(plan: ShardPlan, role: RoleShard, rows: int, columns: int) -> int:
+    """The wire's extent on the plan's axis, refused unless it is the role's.
+
+    ONE HOME for the seam (``_shard_unit_for_rank``) and the span path
+    (``role_byte_spans``): a plan's range is an offset into the role, so a
+    wire of another extent would be cut at the right numbers in the wrong
+    unit.  The range must also be one of ``role.shards`` equal shards, which is
+    what the span path turns into a rank and a world.
+    """
+    extent = rows if plan.axis == AXIS_ROWS else columns
+    if extent != role.extent:
+        raise ValueError(
+            f"{plan.prefix}: role {role.name!r} is {extent} {plan.axis}s on the wire but the plan "
+            f"was made for {role.extent}; the parsed container and the declared scheme disagree")
+    width = role.hi - role.lo
+    if width <= 0 or role.lo % width or width * role.shards != role.extent:
+        raise ValueError(
+            f"{plan.prefix}: role {role.name!r} holds [{role.lo}, {role.hi}) of {role.extent} "
+            f"{plan.axis}s, which is not one of {role.shards} equal shards")
+    return extent
+
+
+def _role_cut(plan: ShardPlan, role: RoleShard) -> dict:
+    """The ``(axis, tp_rank, tp_size)`` of one role's equal cut.
+
+    The role's own shard index and count, never the process's: under KV
+    replication ``role.shards`` is smaller than ``plan.tp_size`` and two ranks
+    hold the same range (#32).  A role this rank holds entire is the one
+    ``whole`` span.
+    """
+    if plan.axis is None or role.is_whole:
+        return dict(axis="whole", tp_rank=0, tp_size=1)
+    return dict(axis=plan.axis, tp_rank=role.lo // (role.hi - role.lo), tp_size=role.shards)
+
+
+def role_byte_spans(head, plan: ShardPlan, role: RoleShard, *, base_offset: int = 0):
+    """The ``tp_byte_slices.ShardByteSpan``s of one role's blob this rank reads.
+
+    ``head`` is the blob's header and manifest (``container.parse_head`` or
+    its bytes).  A store fetches these spans and nothing else; the rank then
+    builds its unit with :func:`shard_role_from_spans`.
+    """
+    from tessera.container import parse_head
+    from tessera.tp_byte_slices import plan_tp_byte_slices
+
+    head = parse_head(head) if isinstance(head, (bytes, bytearray, memoryview)) else head
+    _require_planned_role(head, plan, role)
+    return plan_tp_byte_slices(head, base_offset=base_offset, **_role_cut(plan, role))
+
+
+def _require_planned_role(head, plan: ShardPlan, role: RoleShard) -> None:
+    """The span path's check of the wire against the plan, before any span."""
+    if plan.axis is not None:                  # a role held whole is checked too
+        geometry = head.manifest.geometry
+        _require_role_extent(plan, role, int(geometry.rows), int(geometry.columns))
+
+
+def shard_role_from_spans(head, fetched, plan: ShardPlan, role: RoleShard, *,
+                          base_offset: int = 0, device="cpu"):
+    """This rank's ``ParsedUnit`` of one role, from the spans ``role_byte_spans`` named.
+
+    The rank's unit is the one ``_shard_unit_for_rank`` cuts from the whole
+    blob (``tp_assemble``), wrapped as ``shard_parsed_roles`` wraps a cut: the
+    shard's manifest is written only when something reads it.  A role held
+    whole is parsed from its one span with every digest.
+    """
+    from tessera.container import parse_head
+    from tessera.tp_assemble import assemble_rank_unit_from_spans
+    from tessera.unit_codec import ParsedUnit
+
+    head = parse_head(head) if isinstance(head, (bytes, bytearray, memoryview)) else head
+    _require_planned_role(head, plan, role)
+    rank = assemble_rank_unit_from_spans(head, fetched, base_offset=base_offset, device=device,
+                                         **_role_cut(plan, role))
+    if rank.manifest is not None:              # held whole: the parse's own manifest
+        return ParsedUnit(unit=rank.unit, forests=rank.forests, code=rank.code, grid=rank.grid,
+                          manifest=rank.manifest)
+    # A shard: ``tp_assemble`` checked the fetched header is ``head``'s.
+    parent = ParsedUnit(unit=rank.unit, forests=rank.forests, code=rank.code, grid=rank.grid,
+                        manifest=head.manifest)
+    return _reparse_shard(parent, rank.unit, f"{plan.prefix}.{role.name}.rank{plan.tp_rank}of{plan.tp_size}")
