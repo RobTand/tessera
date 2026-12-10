@@ -107,6 +107,9 @@ A checkpoint that declares Tessera `embedding_gather` (`EmbeddingShard`) always 
 `mtp_draft_lifetime._target_load` accepts a prepared `PinnedHostEmbedding` on `target.model.embed_tokens` (validating rank-local row count, hidden width, dtype, device agreement, and dropped staging `weight`) so `Glm5NextMTPModel` shares the target's pinned embedding on discrete GPUs.
 `endpoint_runtime.storage_observation` checks `model.embed_tokens`, `language_model.model.embed_tokens`, and `model.language_model.embed_tokens`, charges `0 B` VRAM in `unique_resident_bytes` for the pinned embedding, and publishes exact host bytes, storage ID, shape, dtype, and topology under `pinned_host_embedding`; `endpoint_runtime.resident_bytes` hashes the pinned host table under `pinned_host:<prefix>:weight` for tamper detection.
 
+Every host tier refuses unified memory through the one function `host_topology.require_discrete_mapped_host`: `build_pinned_embedding_method`, `PartitionedHostGather` and Tier 1 `PinnedHostTier` call it.
+`pinned_embedding.vocab_shard` gives the `VocabParallelEmbedding` row range of a rank (vocabulary padded to 64 rows, then split evenly). `PartitionedHostGather` holds one rank's rows of a host gather table (input embedding, PLE or Engram) and masks global IDs as vLLM does, so the sum over ranks equals the full gather for TP = 1, 2, 4 and 8. Nothing wires a PLE or Engram table to it: the Engram default does not change.
+
 ## Weight tiers, RDMA NUMA placement and the TP expert cache (tessera#2748)
 
 These modules are not wired into a served route. No serve measured them, and they move no bytes.
