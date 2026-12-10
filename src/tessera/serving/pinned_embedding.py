@@ -33,6 +33,7 @@ from .host_topology import (
     _LIVE_DL_CAPSULES,
     detect_host_topology,
     dlpack_tensor_from_ptr,
+    require_discrete_mapped_host,
     resolve_mapped_device_pointer,
 )
 
@@ -40,10 +41,12 @@ __all__ = [
     "ANONYMOUS_EMBEDDING_PREFIX",
     "PINNED_EMBEDDING_DECODER",
     "PINNED_EMBEDDING_KIND",
+    "PartitionedHostGather",
     "PinnedHostEmbedding",
     "build_pinned_embedding_method",
     "install",
     "should_use_pinned_embedding",
+    "vocab_shard",
 ]
 
 PINNED_EMBEDDING_KIND = "pinned_host_embedding"
@@ -238,6 +241,45 @@ class PinnedHostEmbedding(torch.nn.Module):
         return F.embedding(ids.resolve_neg(), self._gather_weight)
 
 
+#: ``vllm.model_executor.layers.vocab_parallel_embedding.DEFAULT_VOCAB_PADDING_SIZE``.
+VOCAB_PADDING = 64
+
+
+def vocab_shard(org_vocab_size: int, tp_rank: int, tp_size: int, pad_to: int = VOCAB_PADDING) -> tuple[int, int]:
+    """Rank ``tp_rank``'s ``[start, stop)`` rows, as ``VocabParallelEmbedding`` shards an unpadded vocabulary."""
+    padded = -(-org_vocab_size // pad_to) * pad_to
+    if not 0 <= tp_rank < tp_size or padded % tp_size:
+        raise ValueError(f"vocabulary of {org_vocab_size} rows padded to {padded} cannot shard "
+                         f"for rank {tp_rank} of {tp_size}")
+    start = tp_rank * (padded // tp_size)
+    return min(start, org_vocab_size), min(start + padded // tp_size, org_vocab_size)
+
+
+class PartitionedHostGather(torch.nn.Module):
+    """One TP rank's rows of a host gather table (input embedding, PLE or Engram), on a discrete GPU only.
+
+    ``forward`` checks every global ID against the whole vocabulary on every
+    rank, empty ranks included, and then masks them as ``VocabParallelEmbedding``
+    does: an ID outside this rank's rows reads local row 0, and its output row
+    is then filled with zeros. The sum over ranks is the full gather.
+    """
+
+    def __init__(self, weight: torch.Tensor, *, tp_rank: int, tp_size: int, target_device: Any,
+                 topology: HostMemoryTopology, pad_to: int = VOCAB_PADDING):
+        super().__init__()
+        require_discrete_mapped_host(topology, "PartitionedHostGather")
+        self.org_vocab_size = int(weight.shape[0])
+        self.start, self.stop = vocab_shard(self.org_vocab_size, tp_rank, tp_size, pad_to)
+        self.table = PinnedHostEmbedding(weight[self.start:self.stop], target_device=target_device,
+                                         topology=topology)
+
+    def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        _require_token_ids(ids, self.org_vocab_size)
+        ids = ids.resolve_neg()
+        inside = (ids >= self.start) & (ids < self.stop)
+        return self.table(inside * (ids - self.start)).masked_fill_(~inside.unsqueeze(-1), 0)
+
+
 def _is_mtp_draft_model_config(vllm_config: Any) -> bool:
     model = getattr(vllm_config, "model_config", None)
     speculative = getattr(vllm_config, "speculative_config", None)
@@ -348,10 +390,7 @@ def build_pinned_embedding_method(
         target_device if target_device is not None else (_configured_device(current) or "cpu")
     )
     topo = detect_host_topology(resolved_device)
-    if not topo.discrete_mapped_host:
-        raise ValueError(
-            f"{prefix}: pinned_host_embedding requires a verified discrete GPU ({topo.reason})"
-        )
+    require_discrete_mapped_host(topo, f"{prefix}: pinned_host_embedding")
     indices = layer.shard_indices
     start = int(indices.org_vocab_start_index)
     stop = int(indices.org_vocab_end_index)

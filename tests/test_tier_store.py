@@ -1,0 +1,211 @@
+"""Bandwidth-ordered tiers serving rank-local byte slices (tessera#2748)."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+import threading
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from _gated_transport import GatedTransport  # noqa: E402
+from tessera.serving.host_topology import HostMemoryTopology  # noqa: E402
+from tessera.serving.tier_store import (  # noqa: E402
+    LoopbackRdmaTransport, PinnedHostTier, RdmaRemoteRamdiskTier, TierStore, rank_slice)
+
+UMA = {
+    "gb10": HostMemoryTopology("cuda:0", "cuda", True, None, False, "unified memory GPU (is_integrated=1): host spill frees 0 B"),
+    "mps": HostMemoryTopology("mps", "mps", True, False, False, "Apple Silicon MPS uses unified memory; host spill frees 0 B"),
+    "cpu": HostMemoryTopology("cpu", "cpu", None, False, False, "device type 'cpu' is not a discrete GPU"),
+}
+
+
+def _units(count=3, nbytes=4096, seed=5):
+    gen = torch.Generator().manual_seed(seed)
+    return {f"expert.{i}": bytes(torch.randint(0, 256, (nbytes,), generator=gen, dtype=torch.uint8).tolist())
+            for i in range(count)}
+
+
+def _rdma_tier(units, staging_bytes=4096, bandwidth=12.5e9, name="rdma_ramdisk"):
+    return RdmaRemoteRamdiskTier(LoopbackRdmaTransport(units), memoryview(bytearray(staging_bytes)),
+                                 bandwidth_bytes_per_s=bandwidth, name=name)
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+def test_rank_slices_tile_the_unit_and_concatenate_to_its_exact_bytes(tp_size):
+    units = _units()
+    store = TierStore([_rdma_tier(units)])
+    for unit_id, data in units.items():
+        parts = []
+        for rank in range(tp_size):
+            desc = rank_slice(unit_id, len(data), rank, tp_size)
+            assert (desc.offset_bytes, desc.length_bytes) == (rank * len(data) // tp_size, len(data) // tp_size)
+            out = torch.empty(desc.length_bytes, dtype=torch.uint8)
+            assert store.read_into(desc, out) == "rdma_ramdisk"
+            parts.append(out)
+        assert torch.equal(torch.cat(parts), torch.frombuffer(bytearray(data), dtype=torch.uint8))
+
+
+def test_an_uneven_split_is_refused_by_unit_name():
+    with pytest.raises(ValueError, match="expert.0: 4097 B cannot split evenly for rank 0 of 2"):
+        rank_slice("expert.0", 4097, 0, 2)
+    with pytest.raises(ValueError, match="rank 2 of 2"):
+        rank_slice("expert.0", 4096, 2, 2)
+
+
+def test_the_fastest_tier_holding_the_unit_serves_and_order_is_by_bandwidth():
+    units = _units()
+    slow = _rdma_tier({"expert.0": units["expert.0"], "expert.1": units["expert.1"]}, bandwidth=1.0, name="slow")
+    fast = _rdma_tier({"expert.0": units["expert.0"]}, bandwidth=2.0, name="fast")
+    store = TierStore([slow, fast])
+    assert store.tiers == ("fast", "slow")
+    out = torch.empty(2048, dtype=torch.uint8)
+    assert store.read_into(rank_slice("expert.0", 4096, 1, 2), out) == "fast"
+    assert store.read_into(rank_slice("expert.1", 4096, 1, 2), out) == "slow"
+    assert torch.equal(out, torch.frombuffer(bytearray(units["expert.1"][2048:]), dtype=torch.uint8))
+    with pytest.raises(KeyError, match=r"expert.2: no tier holds bytes \[0, 2048\) \(fast, slow\)"):
+        store.read_into(rank_slice("expert.2", 4096, 0, 2), out)
+
+
+@dataclass(frozen=True)
+class _ForeignSpan:
+    """Another module's span type with the descriptor's fields, as sharding.ShardByteSpan will be."""
+
+    unit_id: str
+    axis: int
+    tp_rank: int
+    tp_size: int
+    offset_bytes: int
+    length_bytes: int
+
+
+@pytest.mark.parametrize("out, desc, message", [
+    (torch.empty(1024, dtype=torch.int8), _ForeignSpan("expert.0", 0, 0, 4, 0, 1024), "contiguous 1-D torch.uint8"),
+    (torch.empty(2, 512, dtype=torch.uint8), _ForeignSpan("expert.0", 0, 0, 4, 0, 1024), "contiguous 1-D torch.uint8"),
+    (torch.empty(2048, dtype=torch.uint8)[::2], _ForeignSpan("expert.0", 0, 0, 4, 0, 1024), "contiguous 1-D"),
+    (torch.empty(1000, dtype=torch.uint8), _ForeignSpan("expert.0", 0, 0, 4, 0, 1024), "holds 1000 B; slice is 1024 B"),
+    (torch.empty(1024, dtype=torch.uint8), _ForeignSpan("expert.0", 0, 0, 4, -1, 1024), "at offset -1"),
+])
+def test_every_destination_and_span_check_precedes_the_copy(out, desc, message):
+    store = TierStore([_rdma_tier(_units())])
+    before = out.clone()
+    with pytest.raises(ValueError, match=message):
+        store.read_into(desc, out)
+    assert torch.equal(out, before)
+
+
+def test_a_span_past_the_end_of_the_unit_is_held_by_no_tier():
+    store = TierStore([_rdma_tier(_units())])
+    out = torch.empty(1024, dtype=torch.uint8)
+    with pytest.raises(KeyError, match=r"expert.0: no tier holds bytes \[3584, 4608\) \(rdma_ramdisk\)"):
+        store.read_into(_ForeignSpan("expert.0", "row", 3, 4, 3584, 1024), out)
+
+
+def test_a_slice_larger_than_the_fixed_staging_buffer_is_refused():
+    store = TierStore([_rdma_tier(_units(), staging_bytes=1024)])
+    with pytest.raises(ValueError, match="slice of expert.0 is 2048 B; the staging buffer holds 1024 B"):
+        store.read_into(rank_slice("expert.0", 4096, 0, 2), torch.empty(2048, dtype=torch.uint8))
+
+
+def test_a_concurrent_read_cannot_overwrite_staging_before_the_first_read_copies_out():
+    units = {"expert.a": b"A" * 1024, "expert.b": b"B" * 1024}
+    transport = GatedTransport(units, gated="expert.a")
+    store = TierStore([RdmaRemoteRamdiskTier(transport, memoryview(bytearray(1024)), bandwidth_bytes_per_s=1.0)])
+    out_a, out_b = torch.empty(1024, dtype=torch.uint8), torch.empty(1024, dtype=torch.uint8)
+    first = threading.Thread(target=store.read_into, args=(rank_slice("expert.a", 1024, 0, 1), out_a))
+    second = threading.Thread(target=store.read_into, args=(rank_slice("expert.b", 1024, 0, 1), out_b))
+    first.start()
+    assert transport.entered.wait(30)
+    second.start()
+    second.join(0.5)  # unfixed, the second read finishes here and overwrites the shared staging bytes
+    transport.release.set()
+    first.join(30)
+    second.join(30)
+    assert not first.is_alive() and not second.is_alive()
+    assert bytes(out_a.tolist()) == units["expert.a"] and bytes(out_b.tolist()) == units["expert.b"]
+
+
+_DISCRETE = HostMemoryTopology("cuda:0", "cuda", False, True, True, "verified discrete GPU with mapped pinned-host memory")
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_each_rank_pins_only_its_own_spans_and_serves_them_at_global_offsets(monkeypatch, tp_size):
+    from tessera.serving import tier_store
+
+    monkeypatch.setattr(tier_store, "_pinned", lambda nbytes: torch.empty(nbytes, dtype=torch.uint8))
+    units = {k: torch.frombuffer(bytearray(v), dtype=torch.uint8) for k, v in _units(count=3, nbytes=4096).items()}
+    total = sum(t.numel() for t in units.values())
+    for rank in range(tp_size):
+        owned = [rank_slice(unit_id, 4096, rank, tp_size) for unit_id in units]
+        host = PinnedHostTier(_DISCRETE, units, bandwidth_bytes_per_s=2.0, owned=owned)
+        assert sum(t.numel() for _, t in host.named_tensors()) == total // tp_size
+        rdma = _rdma_tier({k: bytes(v.tolist()) for k, v in units.items()}, bandwidth=1.0)
+        store = TierStore([host, rdma])
+        for desc in owned:
+            out = torch.empty(desc.length_bytes, dtype=torch.uint8)
+            assert store.read_into(desc, out) == "pinned_host"
+            assert torch.equal(out, units[desc.unit_id][desc.offset_bytes:desc.offset_bytes + desc.length_bytes])
+        if tp_size > 1:
+            other = rank_slice("expert.0", 4096, (rank + 1) % tp_size, tp_size)
+            assert store.read_into(other, torch.empty(other.length_bytes, dtype=torch.uint8)) == "rdma_ramdisk"
+
+
+@pytest.mark.parametrize("owned", [[(0, 2), (2, 2)], [(2, 2), (0, 2)], [(0, 3), (2, 2)]])
+def test_adjacent_or_overlapping_owned_spans_pin_once_and_serve_a_read_across_their_boundary(monkeypatch, owned):
+    from tessera.serving import tier_store
+
+    monkeypatch.setattr(tier_store, "_pinned", lambda nbytes: torch.empty(nbytes, dtype=torch.uint8))
+    unit = torch.arange(8, dtype=torch.uint8)
+    host = PinnedHostTier(_DISCRETE, {"expert.0": unit}, bandwidth_bytes_per_s=1.0,
+                          owned=[_ForeignSpan("expert.0", "row", 0, 2, off, n) for off, n in owned])
+    assert sum(t.numel() for _, t in host.named_tensors()) == 4
+    out = torch.empty(2, dtype=torch.uint8)
+    assert TierStore([host]).read_into(_ForeignSpan("expert.0", "row", 0, 2, 1, 2), out) == "pinned_host"
+    assert out.tolist() == [1, 2]
+
+
+def test_an_owned_span_outside_its_unit_is_refused_by_name(monkeypatch):
+    from tessera.serving import tier_store
+
+    monkeypatch.setattr(tier_store, "_pinned", lambda nbytes: torch.empty(nbytes, dtype=torch.uint8))
+    with pytest.raises(ValueError, match=r"expert.0: owned span \[3072, 5120\) lies outside the unit's 4096 B"):
+        PinnedHostTier(_DISCRETE, {"expert.0": torch.zeros(4096, dtype=torch.uint8)}, bandwidth_bytes_per_s=1.0,
+                       owned=[_ForeignSpan("expert.0", "row", 1, 2, 3072, 2048)])
+
+
+@pytest.mark.parametrize("kind", sorted(UMA))
+def test_tier1_pinned_host_is_refused_on_unified_memory_before_any_allocation(kind):
+    with pytest.raises(ValueError, match=re.escape(f"TierStore pinned_host requires a verified discrete GPU ({UMA[kind].reason})")):
+        PinnedHostTier(UMA[kind], {"expert.0": torch.zeros(4096, dtype=torch.uint8)}, bandwidth_bytes_per_s=1.0)
+
+
+def test_cuda_live_tier1_and_tier2_serve_bit_exact_rank_slices_into_device_buffers():
+    if not torch.cuda.is_available():
+        pytest.skip("live Tier 1 pinned host check requires a GPU")
+    from tessera.serving.host_topology import detect_host_topology, reset_topology_cache_for_tests
+
+    reset_topology_cache_for_tests()
+    topo = detect_host_topology(torch.device("cuda"))
+    units = _units(count=4, nbytes=1 << 20)
+    tensors = {k: torch.frombuffer(bytearray(v), dtype=torch.uint8) for k, v in units.items()}
+    if getattr(torch.cuda.get_device_properties(0), "is_integrated", 1):
+        assert not topo.discrete_mapped_host
+        with pytest.raises(ValueError, match="requires a verified discrete GPU"):
+            PinnedHostTier(topo, tensors, bandwidth_bytes_per_s=1.0)
+        pytest.skip(f"unified memory GPU: Tier 1 refused ({topo.reason})")
+    assert topo.discrete_mapped_host, f"expected verified discrete mapped host: {topo.reason}"
+    host = PinnedHostTier(topo, {k: tensors[k] for k in ("expert.0", "expert.1")}, bandwidth_bytes_per_s=2.0)
+    assert all(t.is_pinned() for _, t in host.named_tensors())
+    store = TierStore([_rdma_tier(units, staging_bytes=1 << 20, bandwidth=1.0), host])
+    assert store.tiers == ("pinned_host", "rdma_ramdisk")
+    for tp_size in (1, 2, 4):
+        for unit_id in units:
+            parts = []
+            for rank in range(tp_size):
+                desc = rank_slice(unit_id, 1 << 20, rank, tp_size)
+                out = torch.empty(desc.length_bytes, dtype=torch.uint8, device="cuda")
+                served = store.read_into(desc, out)
+                assert served == ("pinned_host" if unit_id in ("expert.0", "expert.1") else "rdma_ramdisk")
+                parts.append(out)
+            assert torch.equal(torch.cat(parts).cpu(), tensors[unit_id])
