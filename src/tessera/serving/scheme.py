@@ -451,6 +451,20 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                 f"{span_text}. Writing it would produce a checkpoint {route} refuses at load. "
                 f"Re-export inside the range, or publish a measured range that contains this "
                 f"rung. " + still_legal)
+        # The reader range is the host decoder's; the native loaders read only
+        # the run tables the family's ``allowable_rungs`` rule admits (BF16:
+        # rates 1..14, one L14 window), so a rung outside the rule is refused
+        # here, not at load (tessera#2931).
+        from .contract import format_entry, rung_allowable
+
+        entry = format_entry(family, contract) or {}     # no formats row: no rule to read
+        if entry.get("allowable_rungs") is not None and not rung_allowable(entry, q256):
+            rule = entry["allowable_rungs"]
+            raise ValueError(
+                f"tessera export {target!r}: q256={q256} on grid {grid!r} is inside the "
+                f"{family} reader range [{low}, {high}] but outside its allowable_rungs rule "
+                f"(range_q256 {rule['range_q256']}, run tables {rule['run_tables']}): no native "
+                f"{structure} loader reads this rung's wire. " + still_legal)
     else:
         refuse_a_family_with_no_expert_route(route, target)
         # THE FORMAT ROW IS THE DENSE READER'S RANGE.  A non-dense structure

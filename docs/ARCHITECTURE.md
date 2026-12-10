@@ -3602,7 +3602,10 @@ one. Rates 15 and 16 are excluded by geometry: their 64 KB and 128 KB tables
 leave the one-table block one word stage and none. v51 also gives
 `TESSERA_BF16_K1` an `allowable_rungs` rule: run tables [1] to [14] and every
 adjacent pair, range 256..3584 (above rate 14 the wire widens its table), nothing
-excluded yet. The rule is family-wide, but coverage is per cell: the routed
+excluded yet. The export gate (`scheme.refuse_unserveable_wire`) reads this rule
+for dense stacks as well as the reader range. So a BF16 rung from 3585 to 4096,
+which the host reader decodes at L15/L16 and the L14 dense loader refuses, is
+refused at export by name (tessera#2931). The rule is family-wide, but coverage is per cell: the routed
 launches read 1..8, so no routed cell can carry a table above [8]. The dense BF16
 cells now cover every rung of 769..1279; the routed ones still cover 1024 alone.
 No cell's rungs reach rate 9, so a dense census at those rates is still needed
