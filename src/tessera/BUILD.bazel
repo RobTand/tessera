@@ -584,6 +584,7 @@ ts_py_library(
         ":unit_artifact",
         ":unit_codec",
         ":window_geometry",
+        ":window_layout",
     ],
 )
 

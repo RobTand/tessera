@@ -561,3 +561,70 @@ def test_pack_bodies_per_unit_schedules_match_pack_body(rows, span):
     batched = pack_bodies(bodies, [r0, r1, r2], span=span)
     separate = [pack_body(b, rs, span=span) for b, rs in zip(bodies, (r0, r1, r2))]
     assert batched == separate
+
+
+def test_require_plannable_unit_layout_refuses_non_adjacent_rates():
+    """#2939: non-adjacent STORED rates (2, 4) with the exact same (sum=640, distinct=2)
+    as q256=640 canonical (2, 3) must be refused by the native run-pair rule before write."""
+    non_adjacent = {
+        "group": "w13", "projection": "gate_proj", "rows": 32, "cols": 256,
+        "rates": (2,) * 192 + (4,) * 64, "window_bits": 14,
+    }
+    assert (sum(non_adjacent["rates"]), len(set(non_adjacent["rates"]))) == (640, 2)
+    with pytest.raises(SystemExit, match="not adjacent"):
+        require_plannable_unit_layout(non_adjacent, 640, "nonadj.weight")
+
+
+def test_require_plannable_unit_layout_honors_fit_tp_size_and_arity():
+    """#2939: post-wire routed layout check enforces the requested fit_tp_size
+    (not hardcoded TP1/TP2), supports E2M1 arity=2, and refuses bad inputs by name."""
+    # 1. 256-col STORED down unit: valid at TP1 (refused at TP2 by 256-col granularity).
+    rows, cols, q256 = 32, 256, 640
+    g = torch.Generator().manual_seed(2939)
+    w = torch.randn(rows, cols, generator=g) * 0.05
+    d_diag = torch.cat([torch.full((64,), 10.0), torch.full((192,), 0.1)])
+    exported_256 = encode_linear(
+        w, grid=E4M3_GRID, q256=q256, name="u256.weight",
+        window_bits=8, scale_refit=0, ldl=torch.eye(cols), ldl_block=cols, ldl_diag=d_diag,
+    )
+    m256 = parse(exported_256.blob).manifest
+    layout_256 = {
+        "group": "w2", "projection": "down_proj", "rows": rows, "cols": cols,
+        "rates": m256.rates, "window_bits": int(m256.window_bits),
+    }
+    require_plannable_unit_layout(layout_256, q256, "u256.weight", manifest=m256, fit_tp_size=1)
+    with pytest.raises(SystemExit, match="TP2 column cut is refused"):
+        require_plannable_unit_layout(layout_256, q256, "u256.weight", manifest=m256, fit_tp_size=2)
+
+    # 2. 512-col STORED down unit: valid at TP1/TP2, refused at TP4 (512 // 4 = 128 < 256).
+    cols512 = 512
+    w512 = torch.randn(rows, cols512, generator=g) * 0.05
+    d512 = torch.cat([torch.full((64,), 10.0), torch.full((192,), 0.1)] * 2)
+    exported_512 = encode_linear(
+        w512, grid=E4M3_GRID, q256=q256, name="u512.weight",
+        window_bits=8, scale_refit=0, ldl=torch.eye(cols512), ldl_block=256, ldl_diag=d512,
+    )
+    m512 = parse(exported_512.blob).manifest
+    layout_512 = {
+        "group": "w2", "projection": "down_proj", "rows": rows, "cols": cols512,
+        "rates": m512.rates, "window_bits": int(m512.window_bits),
+    }
+    require_plannable_unit_layout(layout_512, q256, "u512.weight", manifest=m512, fit_tp_size=2)
+    with pytest.raises(SystemExit, match="TP4 column cut is refused"):
+        require_plannable_unit_layout(layout_512, q256, "u512.weight", manifest=m512, fit_tp_size=4)
+
+    # 3. E2M1 arity=2 per-code root (q256=320 -> root=2.5 -> rates in {2, 3}).
+    e2m1_layout = {
+        "group": "w2", "projection": "down_proj", "rows": 16, "cols": 256,
+        "rates": (3,) * 128 + (2,) * 128, "window_bits": 14,
+    }
+    require_plannable_unit_layout(e2m1_layout, 320, "e2m1.weight", fit_tp_size=1, arity=2)
+
+    # 4. Bad fit_tp_size / arity fail closed by name.
+    with pytest.raises(SystemExit, match="fit_tp_size"):
+        require_plannable_unit_layout(layout_256, q256, "u256.weight", fit_tp_size=True)
+    with pytest.raises(SystemExit, match="fit_tp_size"):
+        require_plannable_unit_layout(layout_256, q256, "u256.weight", fit_tp_size=0)
+    with pytest.raises(SystemExit, match="arity"):
+        require_plannable_unit_layout(layout_256, q256, "u256.weight", fit_tp_size=1, arity=False)
+

@@ -1693,18 +1693,28 @@ def routed_unit_rank_cut(layout: dict, tp_size: int, tp_rank: int) -> dict:
     return cut
 
 
-def require_plannable_unit_layout(layout, q256, target, *, manifest=None):
-    """Refuse a mixed unit whose TP sizes cannot be declared from its rung.
+def require_plannable_unit_layout(layout, q256, target, *, manifest=None,
+                                  fit_tp_size: int = 2, arity: int = 1):
+    """Refuse a routed unit whose TP cuts or rate runs cannot be served from its rung.
 
-    Full/quota-aligned cuts have exact grammar counts for every legal
-    placement. Other cuts are accepted only when the actual verified
-    manifest has the canonical count/stride the loader can preallocate.
-    This runs before the shard is written, never as a late load surprise.
+    Checks TP1 and the requested ``fit_tp_size`` (sorted ``{1, fit_tp_size}``)
+    against the wire grammar's shard granularity, the native lane's adjacent
+    run-pair validator (``window_layout.require_window_rates`` and
+    ``run_pair_values``), and the canonical per-rank word/run counts for
+    ``q256 * arity``. Runs before the shard is written, never as a late load
+    surprise (#2939).
     """
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
+    from tessera.window_layout import (
+        WINDOW_GEMM_RATE_MAX, require_window_rates, run_pair_values, window_column_runs)
 
-    canonical = bresenham_rate_schedule(root_from_q256(q256), int(layout["cols"]), cap=8)
-    for size in (1, 2):
+    if type(fit_tp_size) is not int or fit_tp_size < 1:
+        raise SystemExit(f"{target}: fit_tp_size must be a positive integer, got {fit_tp_size!r}")
+    if type(arity) is not int or arity < 1:
+        raise SystemExit(f"{target}: arity must be a positive integer, got {arity!r}")
+    canonical = bresenham_rate_schedule(
+        root_from_q256(int(q256) * arity), int(layout["cols"]), cap=WINDOW_GEMM_RATE_MAX)
+    for size in sorted({1, fit_tp_size}):
         if manifest is not None and size > 1:
             from tessera.slicing import can_shard, shard_granularity
             axis = "row" if layout["group"] == "w13" else "column"
@@ -1719,6 +1729,15 @@ def require_plannable_unit_layout(layout, q256, target, *, manifest=None):
                 expected = routed_unit_rank_cut(dict(layout, rates=canonical), size, rank)
             except SystemExit as exc:
                 raise SystemExit(f"{target}: TP{size} rank {rank}: {exc}") from exc
+            try:
+                require_window_rates(actual["rates"], rate_max=WINDOW_GEMM_RATE_MAX)
+            except GrammarError as exc:
+                raise SystemExit(f"{target}: TP{size} rank {rank}: {exc}") from exc
+            runs, _ = window_column_runs(actual["rates"])
+            _, pair_reason = run_pair_values(runs, int(actual["cols"]), rate_max=WINDOW_GEMM_RATE_MAX)
+            if pair_reason is not None:
+                raise SystemExit(
+                    f"{target}: TP{size} rank {rank}: {pair_reason}; refusing before the shard write.")
             got = (sum(actual["rates"]), len(set(actual["rates"])))
             want = (sum(expected["rates"]), len(set(expected["rates"])))
             if got != want:
@@ -4436,9 +4455,13 @@ def _main(resources):
                                     f"{unit['tensor']}: the wire's manifest says "
                                     f"{layout['rows']}x{layout['cols']} for a unit exported as "
                                     f"{exported.rows}x{exported.columns}")
-                            if "unit_q256" in stack_spec:
-                                require_plannable_unit_layout(layout, unit_q256, unit["tensor"],
-                                                             manifest=unit_manifest)
+                        from tessera.manifest import ArrangementMode
+                        if ("unit_q256" in stack_spec
+                                or unit_manifest.arrangement is ArrangementMode.STORED):
+                            require_plannable_unit_layout(
+                                layout, unit_q256, unit["tensor"],
+                                manifest=unit_manifest, fit_tp_size=args.fit_tp_size,
+                                arity=unit_grid.arity)
                         if not is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
                             try:
                                 stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(
