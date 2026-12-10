@@ -292,3 +292,39 @@ def test_an_empty_step_admits_nothing_and_still_counts_the_step():
     assert lru.admit([]) == [] and lru.step_index == 1
     with pytest.raises(TypeError, match="router expert IDs must be integers, got bool"):
         lru.admit([True, 0])
+
+
+class _AsyncPinnedBackend:
+    """Copies from page-locked host memory with non_blocking=True, as Tier 1 does."""
+
+    name, bandwidth_bytes_per_s = "async_pinned", 1.0
+
+    def __init__(self, units):
+        self.units = {k: torch.frombuffer(bytearray(v), dtype=torch.uint8).pin_memory() for k, v in units.items()}
+
+    def serves(self, desc):
+        return desc.unit_id in self.units
+
+    def read_into(self, desc, out):
+        out.copy_(self.units[desc.unit_id][desc.offset_bytes:desc.offset_bytes + desc.length_bytes], non_blocking=True)
+
+
+def test_cuda_a_hit_on_another_stream_waits_for_the_pending_fill_of_its_slot():
+    if not torch.cuda.is_available():
+        pytest.skip("cross-stream slot ordering requires a GPU")
+    nbytes = 1 << 20
+    units = {"expert.0": b"A" * nbytes, "expert.1": b"B" * nbytes}
+    cache = ExpertCache(TierStore([_AsyncPinnedBackend(units)]), list(units), num_slots=1,
+                        layout=PrepackedSplit(nbytes), tp_rank=0, tp_size=1, device="cuda")
+    writer, reader = torch.cuda.Stream(), torch.cuda.Stream()
+    stale = 0
+    for i in range(16):
+        expert = (i + 1) % 2
+        with torch.cuda.stream(writer):
+            torch.cuda._sleep(50_000_000)  # holds the fill on the writer stream behind ~20 ms of work
+            cache.step([expert])
+        with torch.cuda.stream(reader):
+            seen = cache.slots[int(cache.step([expert])[0])].clone()
+        torch.cuda.synchronize()
+        stale += int(not bool((seen == ord("A") + expert).all()))
+    assert stale == 0

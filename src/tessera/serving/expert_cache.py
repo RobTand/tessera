@@ -145,12 +145,16 @@ class ExpertCache:
         self.served_by: dict[str, int] = {}
         self.failed: str | None = None
         self._stepping = threading.Lock()
+        self._filled: dict[int, torch.cuda.Event] = {}
 
     def step(self, topk_ids: torch.Tensor | Sequence[int]) -> torch.Tensor:
         """Admit this step's experts, fetch this rank's share of each miss, and map each ID to its slot.
 
         Steps run one at a time: ``admit`` records a miss's slot before its fetch,
         so a concurrent step must not see that slot as a hit until the fetch ends.
+        On a GPU a fill can still be in flight on the stream that enqueued it, so
+        each fill records an event, and the current stream waits on the event of
+        every slot it is about to overwrite or return. No host synchronization.
         """
         with self._stepping:
             return self._step(topk_ids)
@@ -167,7 +171,10 @@ class ExpertCache:
             raise TypeError(f"router expert IDs must be an integer tensor, got {ids.dtype}")
         ids = ids.resolve_neg().to("cpu", torch.int64)
         flat = ids.reshape(-1).tolist()
+        stream = torch.cuda.current_stream(self.slots.device) if self.slots.is_cuda else None
         for expert, slot, _ in self.policy.admit(flat):
+            if stream is not None and slot in self._filled:
+                stream.wait_event(self._filled[slot])
             try:
                 tiers = self.layout.fill(self.store, self.unit_ids[expert], self.tp_rank, self.tp_size,
                                          self.slots[slot])
@@ -176,6 +183,13 @@ class ExpertCache:
                 raise
             for tier in tiers:
                 self.served_by[tier] = self.served_by.get(tier, 0) + 1
+            if stream is not None:
+                self._filled[slot] = torch.cuda.Event()
+                self._filled[slot].record(stream)
+        if stream is not None:
+            for slot in {self.policy.slot_of[e] for e in flat}:
+                if slot in self._filled:
+                    stream.wait_event(self._filled[slot])
         return torch.tensor([self.policy.slot_of[e] for e in flat], dtype=torch.int32, device="cpu").view(ids.shape)
 
     def named_tensors(self):
