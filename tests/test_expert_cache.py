@@ -152,7 +152,7 @@ def test_the_policy_refuses_non_integer_router_ids_before_converting_them(ids, m
     (torch.tensor([[1.9, 0.0]]), TypeError, "router expert IDs must be an integer tensor, got torch.float32"),
     (torch.tensor([[True, False]]), TypeError, "router expert IDs must be an integer tensor, got torch.bool"),
     (torch.tensor([[0, NUM_EXPERTS]]), ValueError, rf"router expert IDs 0..{NUM_EXPERTS} are outside 0..{NUM_EXPERTS - 1}"),
-    ([[1.9, 0]], TypeError, "router expert IDs must be an integer tensor, got torch.float32"),
+    ([[1.9, 0]], TypeError, "router expert IDs must be integers, got float"),
 ])
 def test_the_cache_refuses_float_bool_and_out_of_range_router_ids(ids, error, message):
     cache = _rank_cache(_units(), 0, 2)
@@ -272,3 +272,23 @@ def test_a_zero_byte_assembled_shard_fills_a_zero_byte_slot():
     cache = ExpertCache(TierStore([tier]), ["expert.0"], num_slots=1, tp_rank=0, tp_size=1,
                         layout=SpanAssembly(lambda unit, r, tp: (), lambda fetched: b"", 0))
     assert cache.step([0]).tolist() == [0] and cache.slots.shape == (1, 0) and cache.failed is None
+
+
+@pytest.mark.parametrize("ids", [[True, 0], [[0, 1], [2, False]], [1, 2.0]])
+def test_a_python_sequence_with_a_bool_or_non_integer_is_refused_before_tensor_promotion(ids):
+    cache = _rank_cache(_units(), 0, 2)
+    with pytest.raises(TypeError, match="router expert IDs must be integers, got (bool|float)"):
+        cache.step(ids)
+    assert cache.policy.step_index == 0
+
+
+def test_an_empty_step_admits_nothing_and_still_counts_the_step():
+    cache = _rank_cache(_units(), 0, 2)
+    slots = cache.step([])
+    assert slots.dtype == torch.int32 and slots.shape == (0,)
+    assert cache.policy.step_index == 1 and cache.policy.slot_of == {}
+    assert cache.step([[]]).shape == (1, 0)
+    lru = ExpertLru(num_slots=2, num_experts=8)
+    assert lru.admit([]) == [] and lru.step_index == 1
+    with pytest.raises(TypeError, match="router expert IDs must be integers, got bool"):
+        lru.admit([True, 0])

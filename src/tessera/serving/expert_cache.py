@@ -37,6 +37,15 @@ from .tier_store import ByteSliceDescriptor, TierStore, rank_slice
 __all__ = ["ExpertCache", "ExpertLru", "PrepackedSplit", "SpanAssembly"]
 
 
+def _require_integer_ids(ids, nested: bool = False) -> None:
+    """Refuse a bool or non-integer router ID (in nested lists when ``nested``) before a tensor promotes it."""
+    for e in ids:
+        if nested and isinstance(e, (list, tuple)):
+            _require_integer_ids(e, nested)
+        elif isinstance(e, bool) or not isinstance(e, numbers.Integral):
+            raise TypeError(f"router expert IDs must be integers, got {type(e).__name__}")
+
+
 class ExpertLru:
     """Least-recently-used slot assignment keyed on ``(last step used, expert ID)``."""
 
@@ -51,9 +60,7 @@ class ExpertLru:
     def admit(self, topk_ids: Iterable[int]) -> list[tuple[int, int, int | None]]:
         """Make this step's experts resident; return ``(expert, slot, evicted expert)`` per miss."""
         ids = list(topk_ids)
-        for e in ids:
-            if isinstance(e, bool) or not isinstance(e, numbers.Integral):
-                raise TypeError(f"router expert IDs must be integers, got {type(e).__name__}")
+        _require_integer_ids(ids)
         wanted = sorted({int(e) for e in ids})
         if wanted and not 0 <= wanted[0] <= wanted[-1] < self.num_experts:
             raise ValueError(f"router expert IDs {wanted[0]}..{wanted[-1]} are outside 0..{self.num_experts - 1}")
@@ -151,7 +158,11 @@ class ExpertCache:
     def _step(self, topk_ids) -> torch.Tensor:
         if self.failed is not None:
             raise RuntimeError(f"expert cache rank {self.tp_rank}: an earlier fetch failed ({self.failed})")
-        ids = torch.as_tensor(topk_ids, device="cpu")
+        if isinstance(topk_ids, (list, tuple)):
+            _require_integer_ids(topk_ids, nested=True)
+            ids = torch.tensor(topk_ids, dtype=torch.int64, device="cpu")
+        else:
+            ids = torch.as_tensor(topk_ids, device="cpu")
         if ids.dtype.is_floating_point or ids.dtype.is_complex or ids.dtype == torch.bool:
             raise TypeError(f"router expert IDs must be an integer tensor, got {ids.dtype}")
         ids = ids.resolve_neg().to("cpu", torch.int64)
