@@ -57,7 +57,7 @@ from itertools import accumulate
 
 from .container import ParsedHead, parse_head, plane_ranges
 from .errors import GrammarError
-from .manifest import BodyKind, Manifest, check_scale_plane_shape
+from .manifest import BodyKind, Manifest, ScalePlaneKind, check_scale_plane_shape
 from .planes import PlaneKind
 from .shard_geometry import _steps_of, manifest_block_columns, manifest_granularity, unsliceable_reason
 from .trellis import replayable_codes
@@ -266,16 +266,28 @@ def _require_cuttable(head: ParsedHead, axis: str, tp_size: int):
     # Every plane a rank reads is whole, checked before a byte is fetched: the
     # spans index a dense plane, so a short or malformed count would read past
     # the plane's content into the next one.
-    check_scale_plane_shape(manifest.scale_plane.kind, lambda kind: elements.get(kind, 0), geometry)
-    whole = {PlaneKind.SCALE_BASE: geometry.positions // geometry.group_weights,
-             PlaneKind.SCALE_REFINE: geometry.positions // geometry.half_weights,
-             PlaneKind.DIAG_SV: geometry.rows, PlaneKind.DIAG_SU: geometry.columns}
+    # A plane this unit requires is whole even at count zero: the base of S6b
+    # and MX, LUT's index plane, CHANNEL's row scale, and each diagonal when
+    # the other is present (``unit_codec._read_diagonals`` reads them as a pair).
+    kind_of = manifest.scale_plane.kind
+    count = {kind: elements.get(kind, 0) for kind in PlaneKind}
+    required = {
+        PlaneKind.SCALE_BASE: kind_of in (ScalePlaneKind.S6B, ScalePlaneKind.MX),
+        PlaneKind.SCALE_REFINE: kind_of is ScalePlaneKind.LUT,
+        PlaneKind.DIAG_SV: kind_of is ScalePlaneKind.CHANNEL or bool(count[PlaneKind.DIAG_SU]),
+        PlaneKind.DIAG_SU: kind_of is not ScalePlaneKind.CHANNEL and bool(count[PlaneKind.DIAG_SV]),
+    }
+    whole = {PlaneKind.DIAG_SV: geometry.rows, PlaneKind.DIAG_SU: geometry.columns,
+             PlaneKind.SCALE_BASE: geometry.positions // geometry.group_weights,
+             PlaneKind.SCALE_REFINE: geometry.positions // geometry.half_weights}
     for kind, want in whole.items():
-        if elements.get(kind) and elements[kind] != want:
+        if (count[kind] or required[kind]) and count[kind] != want:
             raise GrammarError(
-                f"{kind.name} holds {elements[kind]} of the {want} elements a whole plane "
-                "carries: a rank reads its window of whole planes, so a prefix terminal is "
-                "cut with slicing.slice_unit from the whole blob")
+                f"{kind.name} holds {count[kind]} of the {want} elements a whole plane "
+                f"carries on this {kind_of.name} unit: a rank reads its window of whole "
+                "planes, so a prefix terminal or an unpaired diagonal is cut with "
+                "slicing.slice_unit from the whole blob")
+    check_scale_plane_shape(kind_of, count.get, geometry)
     extent = geometry.rows if axis == "row" else geometry.columns
     granularity = manifest_granularity(manifest)[0 if axis == "row" else 1]
     if extent % tp_size or (extent // tp_size) % granularity:

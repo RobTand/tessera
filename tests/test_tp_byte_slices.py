@@ -500,12 +500,19 @@ def test_a_rate9_window_halo_keeps_its_ninth_bit():
 
 
 def _with_full_count(blob, kind, count):
-    """``blob``'s head with the full terminal declaring ``count`` elements of ``kind``."""
+    """``blob``'s head with the full terminal declaring ``count`` elements of ``kind``.
+
+    A count of zero also zeroes every later plane: a terminal is a prefix of
+    the wire order, and ``Manifest`` refuses a later plane after an empty one.
+    """
     head = parse_head(blob)
     manifest = head.manifest
     full = max(manifest.terminals, key=lambda terminal: terminal.exact_bytes)
     counts = list(full.plane_elements)
-    counts[manifest.plane_order.index(kind)] = count
+    index = manifest.plane_order.index(kind)
+    counts[index] = count
+    if not count:
+        counts[index:] = [0] * (len(counts) - index)
     terminals = tuple(dataclasses.replace(t, plane_elements=tuple(counts)) if t is full else t
                       for t in manifest.terminals)
     return dataclasses.replace(head, manifest=dataclasses.replace(manifest, terminals=terminals))
@@ -513,7 +520,13 @@ def _with_full_count(blob, kind, count):
 
 @pytest.mark.parametrize("label, kind, change, message", [
     ("e2m1-256/tcq-s6b", "SCALE_REFINE", lambda n: n // 2, "prefix terminal"),
-    ("e4m3-1024/window-mx", "SCALE_BASE", lambda n: n - 4, "MX scale plane holds one E8M0"),
+    ("e4m3-1024/window-mx", "SCALE_BASE", lambda n: n - 4, "SCALE_BASE holds"),
+    # R3: a required plane at count zero, and a diagonal without its pair.
+    ("e2m1-256/tcq-s6b", "SCALE_BASE", lambda n: 0, "SCALE_BASE holds 0"),
+    ("e4m3-1024/window-mx", "SCALE_BASE", lambda n: 0, "SCALE_BASE holds 0"),
+    ("e2m1-320/tcq-lut", "SCALE_REFINE", lambda n: 0, "SCALE_REFINE holds 0"),
+    ("e4m3-1088/window-channel", "DIAG_SV", lambda n: 0, "DIAG_SV holds 0"),
+    ("e2m1-256/tcq-diag", "DIAG_SV", lambda n: 0, "DIAG_SV holds 0"),
 ])
 def test_a_plane_that_is_not_whole_is_refused_before_a_span_is_planned(
         blobs, label, kind, change, message):
@@ -532,6 +545,24 @@ def test_a_plane_that_is_not_whole_is_refused_before_a_span_is_planned(
         with pytest.raises(GrammarError, match=message):
             plan_tp_byte_slices(head, axis=axis, tp_rank=1, tp_size=2)
 
+
+def test_a_diagonal_sv_without_its_su_is_not_a_manifest(blobs):
+    """R3: DIAG_SU precedes DIAG_SV on the wire, so a terminal with DIAG_SV and
+    no DIAG_SU is not a prefix and ``Manifest`` refuses it before a planner sees
+    it.  The planner's pairing check is the second refusal, for DIAG_SU without
+    DIAG_SV, which a prefix can express (``DIAG_SV holds 0`` above)."""
+    from tessera.errors import ManifestError
+    from tessera.planes import PlaneKind
+
+    head = parse_head(blobs["e2m1-256/tcq-diag"])
+    manifest = head.manifest
+    full = max(manifest.terminals, key=lambda terminal: terminal.exact_bytes)
+    counts = list(full.plane_elements)
+    counts[manifest.plane_order.index(PlaneKind.DIAG_SU)] = 0
+    with pytest.raises(ManifestError, match="not a prefix: DIAG_SV"):
+        dataclasses.replace(manifest, terminals=tuple(
+            dataclasses.replace(t, plane_elements=tuple(counts)) if t is full else t
+            for t in manifest.terminals))
 
 def _twin(label, seed):
     grid, q256, rows, cols, extra = CASES[label]
