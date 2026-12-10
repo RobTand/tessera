@@ -37,12 +37,27 @@ def clone(torch, obj):
     if isinstance(obj, (tuple, list)):
         items = [clone(torch, o) for o in obj]
         return type(obj)(*items) if hasattr(obj, "_fields") else type(obj)(items)
+    if isinstance(obj, dict):
+        return {k: clone(torch, v) for k, v in obj.items()}
     if hasattr(obj, "__dataclass_fields__"):
         copy = object.__new__(type(obj))
         for key, value in vars(obj).items():
             object.__setattr__(copy, key, clone(torch, value))
         return copy
     return obj
+
+
+def tensors(torch, obj):
+    """Every device tensor that clone() would copy."""
+    if isinstance(obj, torch.Tensor):
+        return [obj] if obj.is_cuda else []
+    if isinstance(obj, partial):
+        obj = (obj.func, *obj.args, *obj.keywords.values())
+    elif isinstance(obj, dict):
+        obj = tuple(obj.values())
+    elif hasattr(obj, "__dataclass_fields__"):
+        obj = tuple(vars(obj).values())
+    return [t for o in obj for t in tensors(torch, o)] if isinstance(obj, (tuple, list)) else []
 
 
 def digest(torch, out):
@@ -59,7 +74,18 @@ def copies(torch, lane, m, k, n, cold_bytes):
     inputs = ((x,) if lane == "rdna_regdirect_bf16" else quant.e2m1_group16_ue4m3_static(x, 1.)
               if lane == "rdna_regdirect_a4" else quant.fp8_per_token_dynamic(x))
     weight = logical - 2 * m * n - sum(t.nbytes for t in inputs)
-    calls = [fn] + [clone(torch, fn) for _ in range(max(1, -(-cold_bytes // weight)) - 1)]
+    before = torch.cuda.memory_allocated()
+    # rdna_window keeps its prepared planes in a native object that clone() cannot copy, so each of its
+    # copies is a new fixture from the same seed.
+    make = (lambda: suite.workload(torch, lane, m, k, n)[0]) if lane == "rdna_window" else partial(clone, torch, fn)
+    calls = [fn] + [make() for _ in range(max(1, -(-cold_bytes // weight)) - 1)]
+    # A cold row is cold only if every copy owns its weight storage: the clones together allocate at least
+    # their weight bytes, and no device tensor of a copy shares storage with the first copy.
+    if torch.cuda.memory_allocated() - before < (len(calls) - 1) * weight:
+        raise AssertionError(f"{lane}: {len(calls) - 1} copies allocated less than their {weight}-byte weights")
+    first = {t.untyped_storage().data_ptr() for t in tensors(torch, fn)}
+    if any(t.untyped_storage().data_ptr() in first for call in calls[1:] for t in tensors(torch, call)):
+        raise AssertionError(f"{lane}: a copy shares device storage with the first copy")
     # Each copy runs once eagerly: its host-side index check runs here, not inside graph capture.
     if len({digest(torch, call()) for call in calls}) != 1:
         raise AssertionError(f"{lane} M={m} K={k} N={n}: cloned weights changed the output")
