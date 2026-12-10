@@ -257,9 +257,18 @@ def test_a_hout_diag_binds_every_identity_and_its_absence_adds_nothing(reference
     for routed in (False, True):
         bound = _identity(weighted, grid, q256, routed=routed)
         assert bound["calibration"]["hout_diag"] == tensor_digest.tensor_identity(hout)
-        assert bound["calibration"]["settings"]["hout_diag_sha256"]
+        # Per unit, not per map: another unit's vector cannot move this identity.
+        assert "hout_diag_sha256" not in bound["calibration"]["settings"]
+        assert weighted.config_block()["hout_diag_sha256"]
         assert bound != _identity(plain, grid, q256, routed=routed)
+    handed = weighted.for_unit("a.weight", 4)["row_weight"]
+    assert torch.equal(handed, hout)
+    handed.mul_(3)                  # a caller's write cannot reach the next encode
     assert torch.equal(weighted.for_unit("a.weight", 4)["row_weight"], hout)
+    other = {n: hout * (2.0 if n == "b" else 1.0) for n in H}
+    assert _identity(ActivationSource(H, payload["provenance"], refit_objective="hessian",
+                                      ldlq_sigma=None, hout_diags=other), grid, q256) == \
+        _identity(weighted, grid, q256), "unit a's identity moved with unit b's vector"
     # The source holds its own copy: a later write by the caller is not what
     # the identity digested, so it cannot reach the encode either.
     before = _identity(weighted, grid, q256)

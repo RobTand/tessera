@@ -741,7 +741,7 @@ class ActivationSource:
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
         if self.hout_diags is not None:
             self.hout_identity(key)     # the refusal, by name
-            kwargs["row_weight"] = self.hout_diags[key]
+            kwargs["row_weight"] = self.hout_diags[key].clone()
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,

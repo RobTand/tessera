@@ -188,6 +188,9 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         # Paths and prose are not calibration identity. Every numerical setting
         # in the owner's config remains, including trailing objectives/sweeps.
         settings.pop("note", None)
+        # The whole-map digest would tie this unit to every other unit's
+        # vector; ``calibration.hout_diag`` binds this unit's own.
+        settings.pop("hout_diag_sha256", None)
         settings["hessian"] = {key: activation.provenance[key] for key in HESSIAN_IDENTITY}
         calibration = _calibration(activation, name, settings, hessian)
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
