@@ -1,0 +1,40 @@
+clang++: warning: argument unused during compilation: '--hip-link' [-Wunused-command-line-argument]
+target,kernel,static_LDS,private_bytes,SGPR_spills,VGPR_spills,VGPRs,wave_size,WMMA
+gfx1201,_ZN7tessera4rdna17route_pack_kernelENS0_9RoutePackE,0,0,0,0,40,32,-
+gfx1201,_ZN7tessera4rdna22topk_route_pack_kernelENS0_9TopkRouteENS0_9RoutePackE,0,0,0,0,68,32,-
+gfx1201,_ZN7tessera4rdna18topk_select_kernelENS0_9TopkRouteEPiPf,0,0,0,0,84,32,-
+gfx1201,_ZN7tessera4rdna14regdirect_bf1618gather_rows_kernelENS1_6ParamsENS0_10GatherArgsE,0,0,0,0,59,32,-
+gfx1201,_Z13reference_expPff,0,0,0,0,5,32,-
+gfx1201,_ZN7tessera4rdna17sum_routes_kernelILi8EEEvPKtS3_Ptiiij,0,0,0,0,23,32,-
+gfx1201,_ZN7tessera4rdna17sum_routes_kernelILi4EEEvPKtS3_Ptiiij,0,0,0,0,15,32,-
+gfx1201,_ZN7tessera4rdna17sum_routes_kernelILi1EEEvPKtS3_Ptiiij,0,0,0,0,10,32,-
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi1ELi1ELi1ELb1ELb0EEEvNS1_6ParamsEj,0,0,0,0,83,32,-
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi1ELi1ELi1ELb0ELb1EEEvNS1_6ParamsEj,0,0,0,0,107,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi1ELi1ELi1ELb0ELb0EEEvNS1_6ParamsEj,0,0,0,0,112,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi1ELi1ELi2ELb0ELb1EEEvNS1_6ParamsEj,0,0,0,0,138,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi1ELi1ELi2ELb0ELb0EEEvNS1_6ParamsEj,0,0,0,0,142,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi1ELi1ELi4ELb0ELb1EEEvNS1_6ParamsEj,0,0,0,0,178,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi1ELi1ELi4ELb0ELb0EEEvNS1_6ParamsEj,0,0,0,0,186,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi1ELi1ELb1ELb0EEEvNS1_6ParamsEj,0,0,0,0,102,32,-
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi1ELi1ELb0ELb1EEEvNS1_6ParamsEj,0,0,0,0,118,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi1ELi1ELb0ELb0EEEvNS1_6ParamsEj,0,0,0,0,123,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi1ELi2ELb0ELb1EEEvNS1_6ParamsEj,0,0,0,0,162,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi1ELi2ELb0ELb0EEEvNS1_6ParamsEj,0,0,0,0,172,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi2ELi1ELb1ELb0EEEvNS1_6ParamsEj,0,0,0,0,102,32,-
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi2ELi1ELb0ELb1EEEvNS1_6ParamsEj,0,0,0,0,118,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi2ELi1ELb0ELb0EEEvNS1_6ParamsEj,0,0,0,0,123,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi2ELi2ELb0ELb1EEEvNS1_6ParamsEj,0,0,0,0,162,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf166kernelILi2ELi2ELi2ELb0ELb0EEEvNS1_6ParamsEj,0,0,0,0,172,32,v_wmma_f32_16x16x16_bf16
+gfx1201,_ZN7tessera4rdna14regdirect_bf1613reduce_splitsILi1ELi4EEEvNS1_6ParamsEij,0,0,0,0,50,32,-
+gfx1201,_ZN7tessera4rdna14regdirect_bf1613reduce_splitsILi1ELi1EEEvNS1_6ParamsEij,0,0,0,0,22,32,-
+gfx1201,_ZN7tessera4rdna14regdirect_bf1613reduce_splitsILi2ELi4EEEvNS1_6ParamsEij,0,0,0,0,54,32,-
+gfx1201,_ZN7tessera4rdna14regdirect_bf1613reduce_splitsILi2ELi1EEEvNS1_6ParamsEij,0,0,0,0,24,32,-
+sum_routes_kernel gfx1201 V=8 VGPRs=23 SGPRs=40 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+sum_routes_kernel gfx1201 V=4 VGPRs=15 SGPRs=40 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+sum_routes_kernel gfx1201 V=1 VGPRs=10 SGPRs=42 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+route route_pack_kernel VGPRs=40 SGPRs=40 static_LDS=0 private=0 spills=0,0 wave=32
+route topk_route_pack_kernel VGPRs=68 SGPRs=45 static_LDS=0 private=0 spills=0,0 wave=32
+route topk_select_kernel VGPRs=84 SGPRs=47 static_LDS=0 private=0 spills=0,0 wave=32
+gather_rows_kernel gfx1201 L=None VGPRs=59 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0 wave=32
+device=gfx1201 wave=32 processors=32
+PASS exact_comparisons=21223949 banded_comparisons=0 total_comparisons=21223949

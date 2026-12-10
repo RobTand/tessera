@@ -1,0 +1,11 @@
+f0aa8e73bf2d6fecab61cb4b82880a76af197578 False 2.11.0+rocm7.2.4.git5fbd98f3 7.2.53211
+w13 M=1  grid=  8192 n=  36 kernel_median=  38.80 us active_experts~  10.0 weight=  10.0 MiB   271.3 GB/s  TFLOP/s=0.865
+w13 M=4  grid= 32768 n=  36 kernel_median= 126.02 us active_experts~  40.2 weight=  40.2 MiB   334.1 GB/s  TFLOP/s=1.065
+w13 M=8  grid= 65536 n=  36 kernel_median= 208.68 us active_experts~  69.0 weight=  69.0 MiB   346.8 GB/s  TFLOP/s=1.286
+w13 M=16 grid=131072 n=  36 kernel_median= 377.32 us active_experts~ 130.5 weight= 130.5 MiB   362.7 GB/s  TFLOP/s=1.423
+w13 M=32 grid=196608 n=  36 kernel_median= 695.60 us active_experts~ 213.3 weight= 213.3 MiB   321.6 GB/s  TFLOP/s=1.544
+w2 M=1  grid= 32768 n= 132 kernel_median=  23.54 us active_experts~  10.1 weight=   5.1 MiB   225.6 GB/s  TFLOP/s=0.713
+w2 M=4  grid=131072 n= 132 kernel_median=  64.12 us active_experts~  40.5 weight=  20.3 MiB   331.3 GB/s  TFLOP/s=1.047
+w2 M=8  grid=262144 n= 100 kernel_median= 101.46 us active_experts~  69.6 weight=  34.8 MiB   359.9 GB/s  TFLOP/s=1.323
+w2 M=16 grid=524288 n= 100 kernel_median= 179.06 us active_experts~ 131.7 weight=  65.8 MiB   385.6 GB/s  TFLOP/s=1.499
+w2 M=32 grid=786432 n= 100 kernel_median= 292.32 us active_experts~ 215.2 weight= 107.6 MiB   386.1 GB/s  TFLOP/s=1.837

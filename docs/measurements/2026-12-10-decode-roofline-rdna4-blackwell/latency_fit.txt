@@ -1,0 +1,23 @@
+Least-squares latency = fixed + weight_bytes / marginal rate over the four shapes, per lane and M.
+Sources: bench_head.json (regdirect lanes), window_cold.json (rdna_window; the bench_head.json window rows shared storage across copies).
+lane M | bits/weight | cold: fixed us, marginal GB/s, R2 | hot: fixed us, marginal GB/s, R2
+rdna_regdirect       M=1  | 5.02 b/w |    8.07 us   412.8 GB/s R2=0.978 |    7.25 us   440.0 GB/s R2=0.961
+rdna_regdirect       M=4  | 5.02 b/w |    8.04 us   414.3 GB/s R2=0.937 |    6.82 us   425.0 GB/s R2=0.947
+rdna_regdirect       M=8  | 5.02 b/w |    8.58 us   416.7 GB/s R2=0.978 |    7.20 us   423.3 GB/s R2=0.952
+rdna_regdirect       M=16 | 5.02 b/w |    8.19 us   397.1 GB/s R2=0.952 |    7.94 us   432.6 GB/s R2=0.961
+rdna_regdirect       M=32 | 5.02 b/w |   13.69 us   363.6 GB/s R2=0.984 |   10.64 us   415.7 GB/s R2=0.991
+rdna_regdirect_bf16  M=1  | 5.02 b/w |    5.89 us   283.7 GB/s R2=0.957 |    6.34 us   307.8 GB/s R2=0.971
+rdna_regdirect_bf16  M=4  | 5.02 b/w |    6.20 us   283.4 GB/s R2=0.936 |    6.41 us   308.4 GB/s R2=0.968
+rdna_regdirect_bf16  M=8  | 5.02 b/w |    6.37 us   279.5 GB/s R2=0.960 |    6.49 us   304.8 GB/s R2=0.963
+rdna_regdirect_bf16  M=16 | 5.02 b/w |    7.17 us   285.9 GB/s R2=0.965 |    6.89 us   305.8 GB/s R2=0.972
+rdna_regdirect_bf16  M=32 | 5.02 b/w |   12.93 us   297.4 GB/s R2=0.999 |   11.32 us   320.4 GB/s R2=0.991
+rdna_regdirect_a4    M=1  | 2.51 b/w |    6.95 us   166.3 GB/s R2=0.949 |    6.47 us   168.8 GB/s R2=0.951
+rdna_regdirect_a4    M=4  | 2.51 b/w |    6.66 us   161.3 GB/s R2=0.955 |    5.88 us   160.8 GB/s R2=0.951
+rdna_regdirect_a4    M=8  | 2.51 b/w |    6.89 us   159.0 GB/s R2=0.954 |    6.59 us   162.1 GB/s R2=0.952
+rdna_regdirect_a4    M=16 | 2.51 b/w |    7.78 us   161.7 GB/s R2=0.965 |    6.71 us   158.1 GB/s R2=0.939
+rdna_regdirect_a4    M=32 | 2.51 b/w |   16.86 us   142.7 GB/s R2=0.948 |   13.74 us   135.4 GB/s R2=0.965
+rdna_window          M=1  | 4.04 b/w |    5.08 us    26.6 GB/s R2=0.705 |    3.52 us    28.0 GB/s R2=0.748
+rdna_window          M=4  | 4.04 b/w |    4.94 us    26.6 GB/s R2=0.699 |    4.89 us    28.3 GB/s R2=0.750
+rdna_window          M=8  | 4.04 b/w |    4.36 us    26.4 GB/s R2=0.705 |    0.14 us    27.0 GB/s R2=0.739
+rdna_window          M=16 | 4.04 b/w |    4.76 us    26.4 GB/s R2=0.706 |   -1.95 us    26.9 GB/s R2=0.738
+rdna_window          M=32 | 4.04 b/w |    6.13 us    25.7 GB/s R2=0.713 |   -0.56 us    26.2 GB/s R2=0.771
