@@ -11,7 +11,7 @@ import pytest
 import torch
 
 from tessera.errors import GrammarError
-from tessera.moe_hessian_streaming import (DEFAULT_EPS, convex_eps, stream_layer,
+from tessera.moe_hessian_streaming import (DEFAULT_EPS, _finalize, convex_eps, stream_layer,
                                            stream_layers)
 
 F32 = torch.finfo(torch.float32).eps
@@ -122,6 +122,19 @@ def test_output_is_float32_exactly_symmetric_and_psd():
         assert torch.equal(H, H.T)
         eigs = torch.linalg.eigvalsh(H.double())
         assert float(eigs.min()) >= -D * F32 * float(eigs.max())
+
+
+def test_finalize_symmetrises_an_accumulator_that_is_not_symmetric():
+    """BLAS hands back a symmetric ``x.T @ x`` bit for bit, so the stream above cannot
+    show the symmetrisation; an asymmetric accumulator fed to the step itself can."""
+    g = torch.Generator().manual_seed(2)
+    shared = torch.randn(D, D, generator=g, dtype=torch.float64)
+    routed = torch.randn(D, D, generator=g, dtype=torch.float64)
+    mass, eps = 3.0, 0.25
+    blend = (1 - eps) * routed / mass + eps * shared
+    out = _finalize(shared, routed, mass, eps)
+    assert torch.equal(out, out.T)
+    assert torch.allclose(out, 0.5 * (blend + blend.T), rtol=0, atol=8 * torch.finfo(torch.float64).eps)
 
 
 def test_a_specialised_expert_keeps_its_mass_in_its_own_subspace():
