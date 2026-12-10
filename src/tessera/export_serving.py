@@ -180,7 +180,7 @@ from tessera.export import (  # noqa: E402
 from tessera.fused import pack_fused, parse_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
-    PAYLOAD_FAMILY_BY_ROUTE, cell_activation_contract, cell_covers_rung,
+    PAYLOAD_FAMILY_BY_ROUTE, cell_covers_rung,
     classify_construction, construction_entry, is_lm_head_weight,
     format_entry, load_serving_contract, mapped_head_owner, offered_head_owners, output_partitions,
     require_head_source_names, require_stock_target_names)
@@ -923,7 +923,8 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
                  allow_unserveable: bool = False, overrides: "list | None" = None,
                  structure: str = STRUCTURE_DENSE, research_selected=None,
                  research_records: "list | None" = None,
-                 platforms: "frozenset[str] | None" = None):
+                 platforms: "frozenset[str] | None" = None,
+                 activation_contract: "str | None" = None):
     """The recipe this plugin build publishes a decode for, or a refusal.
 
     THE SEAM IS HERE, and it is the export-time half of the load-time gate.
@@ -983,7 +984,8 @@ def check_recipe(grid, q256: int, where: "str | None" = None, *,
         # grid, with the winner decided by dict order (#51).
         refuse_unserveable_wire(grid.name, q256, recipe.body.name, recipe.scale_plane.name,
                                 family=family_for(grid), span=recipe.span, target=target,
-                                structure=structure, platforms=platforms)
+                                structure=structure, platforms=platforms,
+                                activation_contract=activation_contract)
     except ValueError as exc:
         if not allow_unserveable:
             raise SystemExit(
@@ -3422,9 +3424,17 @@ def _main(resources):
                 structure = (STRUCTURE_ROUTED_MOE if name in stacks or name in packed_stacks
                              else STRUCTURE_DENSE)
                 if name not in selected_heads:
+                    act = None
+                    if structure == STRUCTURE_ROUTED_MOE:
+                        fam = family_for(g)
+                        if fam is not None:
+                            try:
+                                act = module_activation_contract(fam, spec, name)
+                            except ValueError as exc:
+                                raise SystemExit(str(exc)) from exc
                     check_recipe(g, int(spec["q256"]), where=name, structure=structure,
                                  allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
-                                 platforms=serves_on,
+                                 platforms=serves_on, activation_contract=act,
                                  research_selected=(research_execution.config
                                                     if research_execution is not None else None),
                                  research_records=research_gate_records)
@@ -3533,7 +3543,7 @@ def _main(resources):
                 rung = expert_unit_q256(record, unit)
                 check_recipe(grid, rung, where=unit["tensor"], structure=STRUCTURE_ROUTED_MOE,
                              allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
-                             platforms=serves_on,
+                             platforms=serves_on, activation_contract=record["activation_contract"],
                              research_selected=(research_execution.config
                                                 if research_execution is not None else None),
                              research_records=research_gate_records)
@@ -4253,8 +4263,9 @@ def _main(resources):
                            "attested_by": [
                                cell["id"] for cell in attested_cells(
                                    PAYLOAD_FAMILY_BY_ROUTE[record["family"]],
-                                   STRUCTURE_ROUTED_MOE, platforms=serves_on)
-                               if cell_activation_contract(cell) == record["activation_contract"] and cell_covers_rung(
+                                   STRUCTURE_ROUTED_MOE, platforms=serves_on,
+                                   activation_contract=record["activation_contract"])
+                               if cell_covers_rung(
                                    cell, int(record["q256"]),
                                    format_entry(PAYLOAD_FAMILY_BY_ROUTE[record["family"]]))],
                            "source_layout": record["source_layout"], "native_library": record["native_library"],

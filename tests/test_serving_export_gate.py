@@ -670,3 +670,56 @@ def test_every_dense_rung_the_exporter_accepts_is_a_window_the_loader_instantiat
             with pytest.raises(SystemExit, match="allowable_rungs"):
                 EXPORT.check_recipe(grid, q256, where=f"BF16@q{q256}")
         EXPORT.check_recipe(grid, 3584, where="BF16@q3584")
+
+
+def test_routed_e4m3_gate_isolates_t1_and_t2_activation_contracts():
+    """#2940: routed E4M3 export admission filters lane_eligibility cells by
+    activation_contract so T2 regdirect admits only {512, 768, 1024, 1280}
+    and T1 never borrows T2 cells (R512 / R1280)."""
+    from tessera.serving.contract import cell_activation_contract
+    from tessera.serving.scheme import STRUCTURE_ROUTED_MOE, attested_cells
+
+    t1 = "fp8_per_token_dynamic"
+    t2 = "e4m3_per_row_unfloored_t2"
+
+    t1_cells = attested_cells("TESSERA_E4M3_K1", STRUCTURE_ROUTED_MOE, activation_contract=t1)
+    t2_cells = attested_cells("TESSERA_E4M3_K1", STRUCTURE_ROUTED_MOE, activation_contract=t2)
+    assert t1_cells and all(cell_activation_contract(c) == t1 for c in t1_cells)
+    assert t2_cells and all(cell_activation_contract(c) == t2 for c in t2_cells)
+
+    # T2 admits strictly {512, 768, 1024, 1280} and refuses T1-only fractional rungs (e.g. 784, 896).
+    for q in (512, 768, 1024, 1280):
+        assert refuse_unserveable_wire(
+            "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
+            target=f"t2@{q}", structure=STRUCTURE_ROUTED_MOE, activation_contract=t2,
+        ) == "TESSERA_FP8"
+    for q in (784, 896, 1264):
+        with pytest.raises(ValueError, match=t2):
+            refuse_unserveable_wire(
+                "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
+                target=f"t2@{q}", structure=STRUCTURE_ROUTED_MOE, activation_contract=t2,
+            )
+        with pytest.raises(SystemExit, match=t2):
+            EXPORT.check_recipe(
+                GRIDS["E4M3"], q, where=f"stack.t2@{q}",
+                structure=STRUCTURE_ROUTED_MOE, activation_contract=t2,
+            )
+
+    # T1 refuses T2-only rungs (512, 1280) and admits its own attested band (768..1264).
+    for q in (512, 1280):
+        with pytest.raises(ValueError, match=t1):
+            refuse_unserveable_wire(
+                "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
+                target=f"t1@{q}", structure=STRUCTURE_ROUTED_MOE, activation_contract=t1,
+            )
+        with pytest.raises(SystemExit, match=t1):
+            EXPORT.check_recipe(
+                GRIDS["E4M3"], q, where=f"stack.t1@{q}",
+                structure=STRUCTURE_ROUTED_MOE, activation_contract=t1,
+            )
+    for q in (768, 784, 1024, 1264):
+        assert refuse_unserveable_wire(
+            "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
+            target=f"t1@{q}", structure=STRUCTURE_ROUTED_MOE, activation_contract=t1,
+        ) == "TESSERA_FP8"
+

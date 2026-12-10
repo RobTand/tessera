@@ -350,13 +350,18 @@ def refuse_a_family_with_no_expert_route(route: str, target: str) -> None:
 def attested_cells(family: str, structure: str,
                    contract: "Mapping | None" = None, *,
                    device_backed: bool = True,
-                   platforms: "frozenset[str] | None" = None) -> "list[dict]":
+                   platforms: "frozenset[str] | None" = None,
+                   activation_contract: "str | None" = None) -> "list[dict]":
     """The ``lane_eligibility`` cells that attest ``(family, structure)``.
 
     ``platforms`` names the platforms the caller serves on (an export's priced
     platforms); a cell on another platform attests nothing there. ``None`` means
     the CUDA platforms -- what every caller meant before a non-CUDA platform
     carried cells -- so a caller that does not say never reads an RDNA cell.
+    When ``activation_contract`` is given, only cells matching
+    ``contract.cell_activation_contract`` are returned so distinct operators
+    (e.g. FP8 T1 window vs FP8 T2 regdirect) never cross-admit each other's
+    rungs (#2940).
 
     Returns complete cells in contract order, including ``qualification``
     and ``evidence.grade``. Read them together: ``device_qualified`` with
@@ -378,8 +383,8 @@ def attested_cells(family: str, structure: str,
     ``route_status`` this build cannot read is refused by name rather than
     counted on one side of a question the document did not answer.
     """
-    from .contract import (cell_is_device_backed, load_serving_contract,
-                           refuse_unevaluated_predicates)
+    from .contract import (cell_activation_contract, cell_is_device_backed,
+                           load_serving_contract, refuse_unevaluated_predicates)
 
     payload = load_serving_contract() if contract is None else contract
     if platforms is None:
@@ -387,7 +392,8 @@ def attested_cells(family: str, structure: str,
                               if entry["backend"] == "cuda")
     cells = [cell for cell in payload["lane_eligibility"]["cells"]
              if cell["family"] == family and cell["structure"] == structure
-             and cell["platform"] in platforms]
+             and cell["platform"] in platforms
+             and (activation_contract is None or cell_activation_contract(cell) == activation_contract)]
     for cell in cells:
         refuse_unevaluated_predicates(cell, f"lane_eligibility cell {cell.get('id')}")
     wanted = bool(device_backed)
@@ -400,7 +406,8 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                             span: "int | None" = None, target: str,
                             structure: str = STRUCTURE_DENSE,
                             contract: "Mapping | None" = None,
-                            platforms: "frozenset[str] | None" = None) -> str:
+                            platforms: "frozenset[str] | None" = None,
+                            activation_contract: "str | None" = None) -> str:
     """Refuse bytes outside the published serving reader contract.
 
     ``family`` identifies the consuming route. ``structure`` selects dense
@@ -477,14 +484,17 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
         # A cell that attests a toolchain is not one of these: see
         # ``attested_cells`` on the qualification, and the branch below, which
         # names those cells rather than reporting the pair as unattested.
-        cells = attested_cells(family, structure, contract, platforms=platforms)
+        cells = attested_cells(family, structure, contract, platforms=platforms,
+                               activation_contract=activation_contract)
+        op_note = "" if activation_contract is None else f" with activation_contract={activation_contract!r}"
         if not cells:
             compiled_only = attested_cells(family, structure, contract, device_backed=False,
-                                           platforms=platforms)
+                                           platforms=platforms,
+                                           activation_contract=activation_contract)
             if compiled_only:
                 raise ValueError(
                     f"tessera export {target!r}: the {structure} cells of runtime_contract.json "
-                    f"for {family} state the pair and no serve -- "
+                    f"for {family}{op_note} state the pair and no serve -- "
                     + "; ".join(f"{cell['id']} is {cell['qualification']}/{cell['route_status']}, evidence.grade={cell['evidence']['grade']}"
                                 for cell in compiled_only)
                     + f". A cell attests a serve only when a device ran the route, so this "
@@ -493,7 +503,7 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                     "that these bytes were ever served. " + still_legal)
             raise ValueError(
                 f"tessera export {target!r}: no lane_eligibility cell in runtime_contract.json "
-                f"attests {family} served as structure {structure!r}, so this build promises "
+                f"attests {family}{op_note} served as structure {structure!r}, so this build promises "
                 f"no rung for a {structure} stack on grid {grid!r}. A cell is published when a "
                 f"container receipt covers the structure on a runtime image; absence is "
                 f"'unattested', which an export that declares the structure cannot ship on. "
@@ -512,7 +522,7 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                 for cell in cells)
             raise ValueError(
                 f"tessera export {target!r}: q256={q256} on grid {grid!r} is outside the rungs "
-                f"the {structure} cells of runtime_contract.json attest for {family} "
+                f"the {structure} cells of runtime_contract.json attest for {family}{op_note} "
                 f"({rungs}: {per_cell}). route_only does not attest arithmetic. The format row's reader range is the dense route's; "
                 f"a {structure} stack is served by a different consuming kernel and is "
                 f"attested only at the rungs its own cells cover: their census rungs, and the "

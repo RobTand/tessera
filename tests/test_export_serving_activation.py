@@ -394,8 +394,10 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
     if override:
         export.main()
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
-        refusal, = manifest["serving_gate"]["unserveable_overrides"]
-        assert module in refusal["target"] and operator in refusal["refusal"]
+        overrides = manifest["serving_gate"]["unserveable_overrides"]
+        expected = 2 if routed and grid == "E4M3" else 1
+        assert len(overrides) == expected, overrides
+        assert all(module in refusal["target"] and operator in refusal["refusal"] for refusal in overrides)
         if routed:
             assert manifest["modules"][module]["attested_by"] == []
             if operator == FP8_T2:

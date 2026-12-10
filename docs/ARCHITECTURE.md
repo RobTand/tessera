@@ -9986,7 +9986,9 @@ takes `structure` and, for `routed_moe`, first refuses a route
 `MOE_BUILDERS` has no builder for (`refuse_a_family_with_no_expert_route`,
 the one home for that rule at plan, gate and load) and then reads the
 union of `rungs_q256` over the DEVICE-BACKED `lane_eligibility` cells of that
-structure (`scheme.attested_cells`) rather than the row's range -- since lane
+structure (`scheme.attested_cells`, filtered by `activation_contract` when
+supplied so distinct routed operators such as FP8 T1 window and FP8 T2 regdirect
+never cross-admit each other's rungs, #2940) rather than the row's range -- since lane
 schema v11 the rungs those cells COVER, their census rungs and the allowable
 rungs of their run tables (`contract.cell_covers_rung`). A cell is
 selected on the facts it states about itself -- `qualification` and
