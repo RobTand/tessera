@@ -8305,9 +8305,11 @@ are row-local), and each block's own target. It moves only the decisions that
 rows share:
 
 - **Trellis branch metric, both bodies.** Rows share each column's Viterbi
-  state. The per-position weight is `w_r * scale^2` under
-  `trellis_weighting="scale"` and `w_r` under `"none"`, normalised again per
-  column so that fp32 path costs stay O(1). The window body (reference, Triton
+  state. Under `trellis_weighting="scale"` the path minimises
+  the source-amplitude squared error weighted by `w_r` (branch weight
+  `w_r * scale^2`); under `"none"` it minimises the scale-normalised error
+  weighted by `w_r` (branch weight `w_r`). Both are normalised again per column
+  so that fp32 path costs stay O(1). The window body (reference, Triton
   and native) and `viterbi_columns` already take per-position weights, so
   `window_viterbi.py` and every kernel are unchanged.
 - **CHANNEL binade.** `channel_global` takes the weighted lower median,
@@ -8324,7 +8326,9 @@ rows share:
   refuses a row weight when a 16-weight block crosses a row
   (`cols % half != 0`). Without a row weight the plain refit is the
   balanced-coordinate fit, and the metric refit keeps the tessera#231 `sv^2`,
-  byte for byte.
+  byte for byte. The new table is still proposed by the separable second-order
+  fit (`_fit_lut`), an approximation older than this change; the accept test on
+  the full weighted quadratic decides between it and the table the unit has.
 
 Four decisions that rows share stay **unweighted**: the initial amax LUT table
 (`_pack_scales_lut`), the fractional-rung column placement
@@ -8363,7 +8367,10 @@ name a merge in which only some parts do. A dense row slice
 encodes, whatever the vector's length; slicing `hout_diag` per role is not
 implemented. The byte
 proof's value matrix (`experiments/audit_byte_baseline.py`) has a `+hout` case
-on each plane, each body, and the plain and metric LUT refits.
+on the two planes it encodes, CHANNEL and LUT, on both bodies, and on the plain
+and metric LUT refits. S6b and MX have no `+hout` value case; the uniform-weight
+parity and batch-identity tests (`tests/test_channel_plane.py`,
+`tests/test_batched_encode_identity.py`) cover them.
 
 Measured as a screen only (decoded-wire KL in Transformers, not a serve):
 `docs/measurements/2026-12-10-hout-diag-row-weight-qwen3-0.6b.md`. On
