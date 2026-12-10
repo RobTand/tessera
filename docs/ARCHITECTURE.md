@@ -8359,8 +8359,9 @@ no key is added to any config or identity. The part-merge guard
 (`experiments/merge_tessera_parts.py`) compares
 `activation_aware.hout_diag_sha256` when every part carries it, and refuses by
 name a merge in which only some parts do. A dense row slice
-(`encode_dense_role`) receives its parent's full vector and is refused at the
-encode by length; slicing `hout_diag` per role is not implemented. The byte
+(`encode_dense_role`) of a source with `hout_diags` is refused by name before it
+encodes, whatever the vector's length; slicing `hout_diag` per role is not
+implemented. The byte
 proof's value matrix (`experiments/audit_byte_baseline.py`) has a `+hout` case
 on each plane, each body, and the plain and metric LUT refits.
 

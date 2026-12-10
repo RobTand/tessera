@@ -1324,6 +1324,32 @@ def test_hessian_v1_seal_header_has_a_single_owner():
         "3e7fe0e4ca2c3d45fe7ffc386211dcf42127e673c5b13e1071e3f24f42e07a1f")
 
 
+def test_a_weighted_dense_row_slice_is_refused_by_name():
+    """tessera#2909: a row slice reads the parent's ``hout_diag`` key.  Pre-fix
+    (58f6a3713) a 64-row vector under the 128-row parent's key passed the
+    encoder's length check for BOTH 64-row slices and was encoded as if it
+    were each slice's own weight: ``Failed: DID NOT RAISE <class
+    'tessera.errors.GrammarError'>``."""
+    export = _exporter()
+    parent = "gdn.qkv.weight"
+    weight = torch.randn(128, 128, generator=torch.Generator().manual_seed(2909)).bfloat16()
+    provenance = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 32}
+
+    def source(rows):
+        return ActivationSource({"gdn.qkv": torch.eye(128)}, provenance, ldlq_sigma=None,
+                                hout_diags={"gdn.qkv": torch.linspace(1.0, 2.0, rows)})
+
+    for rows in (64, 128):
+        for offset in (0, 64):
+            with pytest.raises(GrammarError, match="dense row slice"):
+                export.encode_dense_role(weight[offset:offset + 64], parent,
+                                         f"{parent}[{offset}:{offset + 64}]", E4M3_GRID, 1024,
+                                         activation=source(rows), device="cpu", verify=False)
+    # The parent whole keeps its weight.
+    export.encode_dense_role(weight, parent, parent, E4M3_GRID, 1024,
+                             activation=source(128), device="cpu", verify=False)
+
+
 def test_cached_dense_slice_identity_rejects_substitutions(tmp_path):
     from tessera.serving.dense_ownership import Member
 

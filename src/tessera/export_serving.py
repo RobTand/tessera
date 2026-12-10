@@ -2766,6 +2766,14 @@ def dense_role_weight(weight, part):
 
 
 def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, verify):
+    # A row slice reads its parent's ``hout_diag``, a vector of the parent's
+    # rows.  Encoding it would need the slice of that vector and an identity
+    # bound to the slice; neither exists, so a weighted slice is refused here,
+    # by name, whatever the vector's length (tessera#2909).
+    if name != tensor and activation is not None and activation.hout_diags is not None:
+        raise GrammarError(
+            f"{name}: a dense row slice of {tensor} cannot take the parent's hout_diag; "
+            "encode the parent whole or export without hout_diags")
     recipe = served_recipe(grid, q256)
     weight = weight.to(device, torch.float32).contiguous()
     # Row slices share the source tensor's input Hessian.
