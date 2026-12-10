@@ -260,3 +260,52 @@ def test_streaming_writes_nothing_to_disk(monkeypatch):
     stream_layers([("l0", _batches(x, p)), ("l1", _batches(x, p))], width=D, experts=E,
                   sink=lambda *a: None, budget_bytes=3 * 8 * D * D + 4 * D * D + 8 * D * D)
     assert attempts == []
+
+
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128, torch.bool, torch.int64])
+@pytest.mark.parametrize("field", ["inputs", "routing_weights"])
+def test_a_dtype_that_is_not_real_floating_is_refused_before_any_cast(dtype, field):
+    """A float64 cast would drop a complex tensor's imaginary part and turn ints into numbers."""
+    x, p = _tokens()
+    x, p = (x.to(dtype), p) if field == "inputs" else (x, p.to(dtype))
+    with pytest.raises(GrammarError, match=f"{field}: dtype"):
+        _run(x, p)
+
+
+def test_a_hessian_that_overflows_float32_never_reaches_the_sink():
+    x, p = _tokens()
+    x = torch.full_like(x, 2.0 ** 64)          # finite, but x^2 = 2^128 is past float32's range
+    seen = []
+    with pytest.raises(GrammarError, match=r"H_e: expert 0"):
+        stream_layer(_batches(x, p), width=D, experts=E, sink=lambda e, H: seen.append(H))
+    assert seen == []
+
+
+def test_the_stream_builds_no_autograd_graph():
+    x, p = _tokens()
+    x.requires_grad_(True)
+    out, _ = _run(x, p)
+    assert all(not H.requires_grad and H.grad_fn is None for H in out.values())
+
+
+def test_a_chunk_pass_casts_only_its_own_routing_columns():
+    """Per batch the float64 copies are x [n, D] and the chunk's p [n, chunk], not p [n, E]."""
+    x, p = _tokens()
+    chunk = 1
+    budget = 3 * 8 * D * D + 4 * D * D + chunk * 8 * D * D
+    _, receipt = _run(x, p, budget_bytes=budget)
+    assert receipt.chunk == chunk
+    expected = 0
+    for i in range(0, N, 70):
+        xb, pb = x[i:i + 70], p[i:i + 70]
+        for e in range(E):
+            hits = int((pb[:, e] > 0).sum())
+            expected = max(expected, 8 * xb.shape[0] * (D + chunk) + 16 * D * hits)
+    assert receipt.peak_batch_bytes == expected
+
+
+def test_a_routed_mass_that_overflows_float64_is_refused_by_field():
+    x, p = _tokens()
+    p = torch.full((N, E), 1e307, dtype=torch.float64)     # each finite; their sum is not
+    with pytest.raises(GrammarError, match="routing_weights: the routed mass"):
+        _run(x, p)

@@ -37,6 +37,7 @@ import json
 import os
 import resource
 import sys
+import threading
 import time
 
 import torch
@@ -46,7 +47,7 @@ from .compensate import block_ldl, regularize_hessian
 from .decode import reconstruct_unit
 from .errors import GrammarError
 from .export import DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA, encode_linears_planes
-from .moe_hessian_streaming import DEFAULT_EPS, convex_eps, stream_layers
+from .moe_hessian_streaming import DEFAULT_EPS, convex_eps, require_batch, stream_layers
 
 SCHEMA = "tessera.moe_hessian_ab.v1"
 #: Rungs of the arity-1 E2M1 grid that land at 2.02 / 2.52 / 2.76 bpp.
@@ -121,19 +122,56 @@ def synthetic_layer(name, *, seed, experts=8, width=256, inter=64, rank=24, topk
 # Quantize one arm, score it.
 # --------------------------------------------------------------------------
 
-def _quantize(layer: LayerData, factors, *, q256, block, scale_refit):
-    """gate/up of every expert against its own LDL factor.  Returns (gate_q, up_q, bytes)."""
+def _factor(H, block):
+    return block_ldl(regularize_hessian(H, sigma_reg=DEFAULT_LDLQ_SIGMA), block)
+
+
+def _encode_expert(layer, expert, factor, rungs, *, block, scale_refit):
+    """gate and up of one expert against ``factor`` at every rung: ``{q256: (recon [2,...], bytes, bpp)}``."""
+    weights = [layer.gate[expert].bfloat16(), layer.up[expert].bfloat16()]
+    out = {}
+    for q256 in rungs:
+        encoded = encode_linears_planes(
+            weights, grid=E2M1_GRID, q256=q256, verify=False, scale_refit=scale_refit,
+            ldl=[factor, factor], ldl_block=block)
+        recon = torch.stack([reconstruct_unit(unit, forests, DEFAULT_CODE).float()
+                             for _, unit, forests in encoded])
+        out[q256] = (recon, sum(exported.exact_bytes for exported, _, _ in encoded),
+                     float(encoded[0][0].bpp))
+    return out
+
+
+def _run_arm(layer: LayerData, eps, rungs, *, shared_factor, block, scale_refit, budget_bytes):
+    """Stream the layer and encode each expert inside the sink.
+
+    Each expert's ``H_e`` and LDL factor die when its sink call returns, so the
+    factors alive at once are one, not ``E``.  ``shared_factor`` (arm A, every
+    ``H_e`` is ``H_shared``) factors the layer's one Hessian once, and refuses a
+    later expert whose Hessian is not that one.
+    """
     experts = layer.gate.shape[0]
-    weights = [layer.gate[e].bfloat16() for e in range(experts)] + \
-              [layer.up[e].bfloat16() for e in range(experts)]
-    encoded = encode_linears_planes(
-        weights, grid=E2M1_GRID, q256=q256, verify=False, scale_refit=scale_refit,
-        ldl=list(factors) * 2, ldl_block=block)
-    recon = torch.stack([reconstruct_unit(unit, forests, DEFAULT_CODE).float()
-                         for _, unit, forests in encoded])
-    nbytes = [exported.exact_bytes for exported, _, _ in encoded]
-    bpp = float(encoded[0][0].bpp)
-    return recon[:experts], recon[experts:], nbytes, bpp
+    done, cached = {}, {}
+
+    def sink(_, expert, H):
+        if shared_factor:
+            if not cached:
+                cached["H"], cached["L"] = H, _factor(H, block)
+            elif not torch.equal(H, cached["H"]):
+                raise GrammarError(f"expert {expert}'s Hessian is not the layer's shared one")
+            factor = cached["L"]
+        else:
+            factor = _factor(H, block)
+        done[expert] = _encode_expert(layer, expert, factor, rungs, block=block, scale_refit=scale_refit)
+
+    with disk_write_guard() as attempts:
+        receipts = stream_layers([(layer.name, layer.calibration)], width=layer.gate.shape[2],
+                                 experts=experts, sink=sink, eps=eps, budget_bytes=budget_bytes)
+    arm = {}
+    for q256 in rungs:
+        arm[q256] = (torch.stack([done[e][q256][0][0] for e in range(experts)]),
+                     torch.stack([done[e][q256][0][1] for e in range(experts)]),
+                     sum(done[e][q256][1] for e in range(experts)), done[0][q256][2])
+    return arm, receipts[layer.name], attempts
 
 
 def _silu(v):
@@ -146,10 +184,11 @@ def _score(layer: LayerData, gate_q, up_q, temperature=None):
     rows = 0
     logits_ref = []
     for x, p in layer.heldout():
+        require_batch(x, p, layer.gate.shape[2], layer.gate.shape[0])
         x, p = x.double(), p.double()
         y = torch.zeros_like(x)
         yq = torch.zeros_like(x)
-        for e in range(p.shape[1]):
+        for e in range(layer.gate.shape[0]):
             hit = torch.nonzero(p[:, e] > 0).flatten()
             if hit.numel() == 0:
                 continue
@@ -172,6 +211,8 @@ def _score(layer: LayerData, gate_q, up_q, temperature=None):
             kl += float((torch.softmax(ref, 1) *
                          (torch.log_softmax(ref, 1) - torch.log_softmax(got, 1))).sum())
         rows += x.shape[0]
+    if rows == 0:
+        raise GrammarError(f"{layer.name}: the held-out source yielded no tokens")
     if temperature is None:
         return torch.cat(logits_ref).std().item()
     return {"gate_up_err": num / den, "layer_err": out_num / out_den, "kl": kl / rows}
@@ -183,75 +224,101 @@ def _logit_temperature(layer: LayerData, target_std=2.0):
     return target_std / _score(layer, zero, zero, temperature=None)
 
 
+_GUARD_LOCK = threading.Lock()
+_GUARD = {"lists": [], "originals": None}
+
+
+def _record(entry):
+    for attempts in tuple(_GUARD["lists"]):
+        attempts.append(entry)
+
+
+def _install_guard():
+    originals = _GUARD["originals"] = {
+        "builtins.open": builtins.open, "io.open": io.open, "os.open": os.open,
+        "torch.save": torch.save}
+
+    def opened(real):
+        def wrapper(file, mode="r", *a, **k):
+            if set(str(mode)) & set("wax+"):
+                _record(("open", str(file), str(mode)))
+            return real(file, mode, *a, **k)
+        return wrapper
+
+    def os_opened(path, flags, *a, **k):
+        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
+            _record(("os.open", str(path), flags))
+        return originals["os.open"](path, flags, *a, **k)
+
+    def saved(obj, f, *a, **k):
+        _record(("torch.save", str(f), None))
+        return originals["torch.save"](obj, f, *a, **k)
+
+    builtins.open = opened(originals["builtins.open"])
+    io.open = opened(originals["io.open"])
+    os.open, torch.save = os_opened, saved
+
+
+def _remove_guard():
+    originals, _GUARD["originals"] = _GUARD["originals"], None
+    builtins.open, io.open = originals["builtins.open"], originals["io.open"]
+    os.open, torch.save = originals["os.open"], originals["torch.save"]
+
+
 @contextmanager
 def disk_write_guard():
     """Record every write-mode ``open`` / ``os.open`` / ``torch.save`` inside it.
 
-    It replaces ``builtins.open``, ``io.open``, ``os.open`` and ``torch.save``
-    process-wide while it runs and restores them on exit, so a write by any
-    thread in that window is recorded.  It is not a proof about other
-    processes or about native writers: it covers this process's Python entry
-    points.  ``getrusage`` block counts ride beside it in the receipt.
+    The first context to enter installs the wrappers over ``builtins.open``,
+    ``io.open``, ``os.open`` and ``torch.save``, each saved and restored on its
+    own; the last to leave restores them.  Contexts may nest or overlap across
+    threads, and each one's list holds the writes made between its own entry and
+    exit, by any thread.  It is not a proof about other processes or about
+    native writers: it covers this process's Python entry points.
+    ``getrusage`` block counts ride beside it in the receipt.
     """
     attempts = []
-    real = {"open": builtins.open, "os": os.open, "save": torch.save}
-
-    def opened(file, mode="r", *a, **k):
-        if set(str(mode)) & set("wax+"):
-            attempts.append(("open", str(file), str(mode)))
-        return real["open"](file, mode, *a, **k)
-
-    def os_opened(path, flags, *a, **k):
-        if flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT):
-            attempts.append(("os.open", str(path), flags))
-        return real["os"](path, flags, *a, **k)
-
-    def saved(obj, f, *a, **k):
-        attempts.append(("torch.save", str(f), None))
-        return real["save"](obj, f, *a, **k)
-
-    builtins.open, io.open, os.open, torch.save = opened, opened, os_opened, saved
+    with _GUARD_LOCK:
+        if not _GUARD["lists"]:
+            _install_guard()
+        _GUARD["lists"].append(attempts)
     try:
         yield attempts
     finally:
-        builtins.open, io.open, os.open, torch.save = real["open"], real["open"], real["os"], real["save"]
+        with _GUARD_LOCK:
+            _GUARD["lists"][:] = [a for a in _GUARD["lists"] if a is not attempts]   # by identity: two empty lists are equal
+            if not _GUARD["lists"]:
+                _remove_guard()
 
 
-def _factors(layer: LayerData, eps, block, budget_bytes):
-    """Stream the layer; each expert's H becomes its LDL factor at once."""
-    width = layer.gate.shape[2]
-    out = {}
-
-    def sink(_, expert, H):
-        out[expert] = block_ldl(regularize_hessian(H, sigma_reg=DEFAULT_LDLQ_SIGMA), block)
-
-    with disk_write_guard() as attempts:
-        receipts = stream_layers([(layer.name, layer.calibration)], width=width,
-                                 experts=layer.gate.shape[0], sink=sink, eps=eps,
-                                 budget_bytes=budget_bytes)
-    receipt = receipts[layer.name]
-    return [out[e] for e in range(layer.gate.shape[0])], receipt, attempts
+def _rungs(rungs):
+    """Materialise ``rungs`` once: a one-shot iterator is spent after one layer."""
+    rungs = tuple(rungs)
+    if not rungs or any(type(q) is not int or q < 1 for q in rungs) or len(set(rungs)) != len(rungs):
+        raise GrammarError(f"rungs must be a non-empty set of distinct positive integers, got {rungs!r}")
+    return rungs
 
 
 def run_layer(layer: LayerData, *, eps=DEFAULT_EPS, rungs=DEFAULT_RUNGS,
               block=DEFAULT_LDLQ_BLOCK, scale_refit=4, budget_bytes=None) -> dict:
     """A against B on one layer at every rung; bytes are checked equal."""
+    rungs = _rungs(rungs)
     temperature = _logit_temperature(layer)
     ru0 = resource.getrusage(resource.RUSAGE_SELF)
-    factors = {"A": None, "B": None}
-    streams = {}
+    arms, streams = {}, {}
     for arm, arm_eps in (("A", 1.0), ("B", eps)):
-        factors[arm], receipt, attempts = _factors(layer, arm_eps, block, budget_bytes)
+        arms[arm], receipt, attempts = _run_arm(
+            layer, arm_eps, rungs, shared_factor=arm == "A", block=block,
+            scale_refit=scale_refit, budget_bytes=budget_bytes)
         streams[arm] = {**receipt.__dict__, "disk_write_attempts": len(attempts)}
     ru1 = resource.getrusage(resource.RUSAGE_SELF)
     rows = []
     for q256 in rungs:
         row = {"q256": q256}
         for arm in ("A", "B"):
-            gate_q, up_q, nbytes, bpp = _quantize(
-                layer, factors[arm], q256=q256, block=block, scale_refit=scale_refit)
+            gate_q, up_q, nbytes, bpp = arms[arm][q256]
             row[arm] = _score(layer, gate_q, up_q, temperature)
-            row[arm]["bytes"] = sum(nbytes)
+            row[arm]["bytes"] = nbytes
             row["bpp"] = bpp
         if row["A"]["bytes"] != row["B"]["bytes"]:
             raise GrammarError(f"{layer.name} q256 {q256}: arm bytes differ "
@@ -262,10 +329,19 @@ def run_layer(layer: LayerData, *, eps=DEFAULT_EPS, rungs=DEFAULT_RUNGS,
             "ru_oublock_delta": ru1.ru_oublock - ru0.ru_oublock, "ru_maxrss": ru1.ru_maxrss}
 
 
-def run_ab(layers: Iterable[LayerData], **kwargs) -> dict:
+def run_ab(layers: Iterable[LayerData], *, rungs=DEFAULT_RUNGS, **kwargs) -> dict:
     """The gate: every layer, every rung.  ``B_wins`` needs B strictly below A on
-    ``gate_up_err`` and ``kl`` at every rung of every layer."""
-    reports = [run_layer(layer, **kwargs) for layer in layers]
+    ``gate_up_err`` and ``kl`` at every rung of every layer, and refuses to be
+    true over no rows: at least one layer, and every requested ``(layer, rung)``
+    row present."""
+    rungs = _rungs(rungs)
+    reports = [run_layer(layer, rungs=rungs, **kwargs) for layer in layers]
+    if not reports:
+        raise GrammarError("no layers: an A/B over nothing has no verdict")
+    for report in reports:
+        if tuple(r["q256"] for r in report["rungs"]) != rungs:
+            raise GrammarError(f"{report['layer']}: rows {[r['q256'] for r in report['rungs']]} "
+                               f"are not the requested rungs {list(rungs)}")
     wins = all(r["B_over_A"][k] < 1.0 for rep in reports for r in rep["rungs"]
                for k in ("gate_up_err", "kl"))
     return {"schema": SCHEMA, "label": "screen: held-out layer error and a logit-KL proxy; "
@@ -296,13 +372,15 @@ def main(argv=None):
         raise GrammarError("pass --eps or --token-eps, not both")
     eps = DEFAULT_EPS if args.eps is None and args.token_eps is None else (
         args.eps if args.eps is not None else convex_eps(args.token_eps))
+    if args.layers < 1:
+        raise GrammarError("--layers must be at least 1")
     layers = (synthetic_layer(
         f"synthetic-{args.routing}-{i}", seed=args.seed + i, experts=args.experts,
         width=args.width, inter=args.inter, rank=args.rank, topk=args.topk,
         calib_tokens=args.calib_tokens, heldout_tokens=args.heldout_tokens,
         routing=args.routing) for i in range(args.layers))
     started = time.time()
-    report = run_ab(layers, eps=eps, rungs=tuple(int(r) for r in args.rungs.split(",")),
+    report = run_ab(layers, eps=eps, rungs=tuple(int(r) for r in args.rungs.split(",") if r.strip()),
                     budget_bytes=args.budget_bytes, scale_refit=args.scale_refit)
     report["seconds"] = round(time.time() - started, 1)
     with open(args.out, "w") as handle:

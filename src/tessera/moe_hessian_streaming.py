@@ -55,7 +55,8 @@ import torch
 
 from .errors import GrammarError
 
-__all__ = ["DEFAULT_EPS", "LayerReceipt", "convex_eps", "stream_layer", "stream_layers"]
+__all__ = ["DEFAULT_EPS", "LayerReceipt", "convex_eps", "require_batch", "stream_layer",
+           "stream_layers"]
 
 #: ExLlamaV3's documented typical affinity eps (a token weight, not a blend
 #: fraction); issue #2910 states the blend with the same number.  The default
@@ -119,39 +120,52 @@ class _Ledger:
             self.live -= nbytes
 
 
-def _batch(x, r, width, experts, device, ledger):
-    if (not isinstance(x, torch.Tensor) or x.ndim != 2 or x.shape[1] != width or
-            not isinstance(r, torch.Tensor) or r.shape != (x.shape[0], experts)):
-        raise GrammarError(
-            f"a batch is (inputs [n, {width}], routing_weights [n, {experts}]); got "
-            f"{tuple(getattr(x, 'shape', ()))} and {tuple(getattr(r, 'shape', ()))}")
-    x64, r64 = x.to(device, torch.float64), r.to(device, torch.float64)
-    if not bool(torch.isfinite(x64).all()):
+def require_batch(x, r, width, experts):
+    """Refuse a malformed ``(inputs, routing_weights)`` batch, naming the field.
+
+    One rule for every consumer of a layer's tokens (this stream and the A/B
+    gate's held-out scoring).  The dtype is checked before any cast, because a
+    cast to float64 drops a complex tensor's imaginary part and turns bool and
+    integer inputs into numbers nobody captured.
+    """
+    for field, tensor in (("inputs", x), ("routing_weights", r)):
+        if not isinstance(tensor, torch.Tensor):
+            raise GrammarError(f"{field}: expected a tensor, got {type(tensor).__name__}")
+        if not tensor.dtype.is_floating_point:
+            raise GrammarError(f"{field}: dtype must be a real floating type, got {tensor.dtype}")
+    if x.ndim != 2 or x.shape[1] != width:
+        raise GrammarError(f"inputs: expected [n, {width}], got {tuple(x.shape)}")
+    if r.shape != (x.shape[0], experts):
+        raise GrammarError(f"routing_weights: expected [{x.shape[0]}, {experts}] to match "
+                           f"inputs and experts, got {tuple(r.shape)}")
+    if not bool(torch.isfinite(x).all()):
         raise GrammarError("inputs: calibration inputs hold NaN or Inf")
-    if not bool(torch.isfinite(r64).all()) or bool((r64 < 0).any()):
+    if not bool(torch.isfinite(r).all()) or bool((r < 0).any()):
         raise GrammarError("routing_weights: routing weights must be finite and non-negative")
-    ledger.hold(ACCUMULATOR_BYTES * (x64.numel() + r64.numel()), batch=True)
-    return x64, r64
 
 
 def _pass(batches, width, experts, lo, hi, shared, routed, mass, count, device, ledger):
     """One walk of the cached inputs, accumulating experts ``[lo, hi)``."""
     tokens = 0
     for x, r in batches():
-        x64, r64 = _batch(x, r, width, experts, device, ledger)
+        require_batch(x, r, width, experts)
+        x64, r64 = x.to(device, torch.float64), r[:, lo:hi].to(device, torch.float64)
         batch_bytes = ACCUMULATOR_BYTES * (x64.numel() + r64.numel())
+        ledger.hold(batch_bytes, batch=True)
         tokens += x64.shape[0]
         if shared is not None:
             shared += x64.T @ x64
         for e in range(lo, hi):
-            rows = torch.nonzero(r64[:, e] > 0).flatten()
+            rows = torch.nonzero(r64[:, e - lo] > 0).flatten()
             if rows.numel() == 0:
                 continue
-            xs, w = x64.index_select(0, rows), r64[rows, e]
+            xs, w = x64.index_select(0, rows), r64[rows, e - lo]
             ledger.hold(ACCUMULATOR_BYTES * 2 * xs.numel(), batch=True)
             routed[e - lo] += (xs * w[:, None]).T @ xs
             ledger.release(ACCUMULATOR_BYTES * 2 * xs.numel(), batch=True)
             mass[e] += float(w.sum())
+            if not math.isfinite(mass[e]):
+                raise GrammarError(f"routing_weights: the routed mass of expert {e} overflows float64")
             count[e] += int(rows.numel())
         ledger.release(batch_bytes, batch=True)
     return tokens
@@ -167,6 +181,7 @@ def _finalize(shared_mean, routed, mass, eps):
     return symmetric.mul_(0.5)
 
 
+@torch.no_grad()
 def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor]]], *,
                  width: int, experts: int,
                  sink: Callable[[int, torch.Tensor], None],
@@ -225,6 +240,10 @@ def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor
             H = _finalize(shared_mean, routed[e - lo], mass[e], eps)
             out = H.float()
             del H
+            if not bool(torch.isfinite(out).all()):
+                raise GrammarError(
+                    f"H_e: expert {e}'s Hessian is not finite in float32 (inputs or routing "
+                    f"weights too large for float32 output, or float64 accumulation overflowed)")
             ledger.release(2 * square)
             sink(e, out)
             del out

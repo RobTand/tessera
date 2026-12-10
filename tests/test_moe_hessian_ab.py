@@ -3,14 +3,21 @@
 Runs the real LDLQ encoder.  ``scale_refit=0`` because this file tests the
 wiring and the arms' bookkeeping, not refit quality (AGENTS.md).
 """
+import builtins
+import dataclasses
+import io
 import json
 import os
+import threading
+import weakref
 
 import pytest
 import torch
 
+import tessera.moe_hessian_ab as ab
+
 from tessera.errors import GrammarError
-from tessera.moe_hessian_ab import (disk_write_guard, main, run_layer, synthetic_layer)
+from tessera.moe_hessian_ab import (disk_write_guard, main, run_ab, run_layer, synthetic_layer)
 
 SHAPE = dict(experts=4, width=256, inter=32, rank=32, calib_tokens=1024, heldout_tokens=1024)
 RUN = dict(rungs=(320,), scale_refit=0)
@@ -74,3 +81,151 @@ def test_the_cli_writes_a_verdict_and_refuses_two_epsilons(tmp_path):
 def test_a_layer_that_cannot_hold_its_experts_is_refused():
     with pytest.raises(GrammarError, match="do not fit"):
         synthetic_layer("x", seed=0, experts=16, width=256, rank=32)
+
+
+TINY = dict(SHAPE, calib_tokens=256, heldout_tokens=256)
+
+
+# --- an A/B over nothing has no verdict --------------------------------------
+
+def test_no_layers_or_no_rungs_has_no_verdict():
+    with pytest.raises(GrammarError, match="no layers"):
+        run_ab([], **RUN)
+    layer = synthetic_layer("s", seed=0, **TINY)
+    for rungs in ((), iter(())):
+        with pytest.raises(GrammarError, match="rungs"):
+            run_ab([layer], rungs=rungs, scale_refit=0)
+    with pytest.raises(GrammarError, match="rungs"):
+        run_ab([layer], rungs=(320, 320), scale_refit=0)
+
+
+def test_a_one_shot_rung_iterator_serves_every_layer():
+    layers = [synthetic_layer(f"s{i}", seed=i, **TINY) for i in range(2)]
+    report = run_ab(layers, rungs=iter((320,)), scale_refit=0)
+    assert [[r["q256"] for r in rep["rungs"]] for rep in report["layers"]] == [[320], [320]]
+
+
+def test_the_cli_refuses_zero_layers_and_an_empty_rung_list(tmp_path):
+    out = str(tmp_path / "v.json")
+    with pytest.raises(GrammarError, match="--layers"):
+        main(["--layers", "0", "--out", out])
+    with pytest.raises(GrammarError, match="rungs"):
+        main(["--layers", "1", "--rungs", "", "--out", out])
+    assert not os.path.exists(out)
+
+
+@pytest.mark.parametrize("source", ["calibration", "heldout"])
+def test_an_empty_token_source_is_refused(source):
+    layer = dataclasses.replace(synthetic_layer("s", seed=0, **TINY), **{source: lambda: iter(())})
+    with pytest.raises(GrammarError, match="no calibration tokens|held-out source"):
+        run_layer(layer, **RUN)
+
+
+# --- held-out batches are checked against the layer ---------------------------
+
+def _heldout(layer, mutate):
+    def source():
+        for x, p in layer.heldout():
+            yield mutate(x.clone(), p.clone())
+    return dataclasses.replace(layer, heldout=source)
+
+
+@pytest.mark.parametrize("name, mutate, field", [
+    ("extra expert column", lambda x, p: (x, torch.cat([p, p[:, :1]], 1)), "routing_weights"),
+    ("missing expert column", lambda x, p: (x, p[:, :-1]), "routing_weights"),
+    ("narrow inputs", lambda x, p: (x[:, :-1], p), "inputs"),
+    ("negative weight", lambda x, p: (x, p.index_put_((torch.tensor([0]), torch.tensor([1])), torch.tensor(-0.5))), "routing_weights"),
+    ("nan weight", lambda x, p: (x, p.index_put_((torch.tensor([0]), torch.tensor([1])), torch.tensor(float("nan")))), "routing_weights"),
+    ("nan input", lambda x, p: (x.index_put_((torch.tensor([0]), torch.tensor([1])), torch.tensor(float("nan"))), p), "inputs"),
+    ("complex input", lambda x, p: (x.to(torch.complex64), p), "inputs"),
+])
+def test_a_malformed_heldout_batch_is_refused_by_field(name, mutate, field):
+    layer = _heldout(synthetic_layer("s", seed=0, **TINY), mutate)
+    with pytest.raises(GrammarError, match=field):
+        run_layer(layer, **RUN)
+
+
+# --- factors live one at a time ------------------------------------------------
+
+def test_a_run_holds_one_ldl_factor_at_a_time_and_factors_the_shared_hessian_once(monkeypatch):
+    real, born, live = ab.block_ldl, [], []
+
+    def watching(H, block):
+        L = real(H, block)
+        born.append(1)
+        live.append(sum(ref() is not None for ref in refs))
+        refs.append(weakref.ref(L))
+        return L
+
+    refs = []
+    monkeypatch.setattr(ab, "block_ldl", watching)
+    layer = synthetic_layer("s", seed=0, **TINY)
+    run_layer(layer, **RUN)
+    experts = layer.gate.shape[0]
+    assert len(born) == 1 + experts                    # arm A once, arm B once per expert
+    assert max(live) == 0                              # each is gone before the next is made
+
+
+# --- the write guard ----------------------------------------------------------
+
+def test_the_guard_restores_each_callable_to_its_own_original(monkeypatch):
+    real_open = builtins.open
+    distinct = lambda *a, **k: real_open(*a, **k)  # noqa: E731 - an io.open that is not builtins.open
+    monkeypatch.setattr(io, "open", distinct)
+    before = (builtins.open, io.open, os.open, torch.save)
+    assert io.open is not builtins.open
+    with disk_write_guard():
+        pass
+    assert (builtins.open, io.open, os.open, torch.save) == before
+
+
+def test_nested_guards_share_one_install_and_the_outer_keeps_recording(tmp_path):
+    before = (builtins.open, io.open, os.open, torch.save)
+    path = str(tmp_path / "x")
+    with disk_write_guard() as outer:
+        with disk_write_guard() as inner:
+            open(path, "w").close()
+        assert len(inner) == 1 and len(outer) == 1
+        open(path, "a").close()                       # the outer guard is still live
+    assert len(outer) == 2 and len(inner) == 1
+    assert (builtins.open, io.open, os.open, torch.save) == before
+
+
+def test_overlapping_guards_on_two_threads_restore_the_originals_once(tmp_path):
+    before = (builtins.open, io.open, os.open, torch.save)
+    a_in, b_in, a_out = threading.Event(), threading.Event(), threading.Event()
+    seen = {}
+
+    def first():
+        with disk_write_guard() as attempts:
+            a_in.set()
+            assert b_in.wait(30)
+        a_out.set()
+        seen["a"] = attempts
+
+    def second():
+        assert a_in.wait(30)
+        with disk_write_guard() as attempts:
+            b_in.set()
+            assert a_out.wait(30)                      # the first guard has already exited
+            open(str(tmp_path / "y"), "w").close()
+        seen["b"] = attempts
+
+    threads = [threading.Thread(target=first), threading.Thread(target=second)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(60)
+    assert (builtins.open, io.open, os.open, torch.save) == before
+    assert seen["a"] == [] and len(seen["b"]) == 1      # the write happened after the first exit
+
+
+def test_a_guard_restores_the_originals_when_its_body_raises():
+    before = (builtins.open, io.open, os.open, torch.save)
+    with pytest.raises(RuntimeError, match="boom"):
+        with disk_write_guard():
+            raise RuntimeError("boom")
+    assert (builtins.open, io.open, os.open, torch.save) == before
+    with disk_write_guard() as attempts:                # and the next one starts clean
+        pass
+    assert attempts == []
