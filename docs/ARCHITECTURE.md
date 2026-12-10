@@ -8374,9 +8374,11 @@ parity and batch-identity tests (`tests/test_channel_plane.py`,
 
 Measured as a screen only (decoded-wire KL in Transformers, not a serve):
 `docs/measurements/2026-12-10-hout-diag-row-weight-qwen3-0.6b.md`. On
-Qwen3-0.6B at matched bytes, KL against the BF16 teacher fell to 0.79x at
-2.01 bpp, 0.84x to 0.90x at 2.75 bpp and 0.93x at 3.51 bpp, and to 0.87x on
-the 4.57 bpp E4M3 control. The served gate on Qwen4-35B-A3B is not measured.
+Qwen3-0.6B at matched plane bytes and matched blob length, the current encoder
+lowered KL against the BF16 teacher to 0.79x at 2.01 bpp (E2M1x2, all layers)
+and to 0.87x on the 4.57 bpp E4M3 CHANNEL control (7 layers). An earlier
+encoder measured 0.84x to 0.93x at 2.75 to 3.51 bpp; those rungs were not
+re-run. The served gate on Qwen4-35B-A3B is not measured.
 
 ### 3.2 Exact campaign unit intake (explicit, not a serving qualification)
 
