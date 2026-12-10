@@ -258,7 +258,8 @@ def vocab_shard(org_vocab_size: int, tp_rank: int, tp_size: int, pad_to: int = V
 class PartitionedHostGather(torch.nn.Module):
     """One TP rank's rows of a host gather table (input embedding, PLE or Engram), on a discrete GPU only.
 
-    ``forward`` takes global IDs and masks them as ``VocabParallelEmbedding``
+    ``forward`` checks every global ID against the whole vocabulary on every
+    rank, empty ranks included, and then masks them as ``VocabParallelEmbedding``
     does: an ID outside this rank's rows reads local row 0, and its output row
     is then filled with zeros. The sum over ranks is the full gather.
     """
@@ -267,11 +268,13 @@ class PartitionedHostGather(torch.nn.Module):
                  topology: HostMemoryTopology, pad_to: int = VOCAB_PADDING):
         super().__init__()
         require_discrete_mapped_host(topology, "PartitionedHostGather")
-        self.start, self.stop = vocab_shard(int(weight.shape[0]), tp_rank, tp_size, pad_to)
+        self.org_vocab_size = int(weight.shape[0])
+        self.start, self.stop = vocab_shard(self.org_vocab_size, tp_rank, tp_size, pad_to)
         self.table = PinnedHostEmbedding(weight[self.start:self.stop], target_device=target_device,
                                          topology=topology)
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
+        _require_token_ids(ids, self.org_vocab_size)
         ids = ids.resolve_neg()
         inside = (ids >= self.start) & (ids < self.stop)
         return self.table(inside * (ids - self.start)).masked_fill_(~inside.unsqueeze(-1), 0)

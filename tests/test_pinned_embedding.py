@@ -981,6 +981,28 @@ def test_partitioned_host_gather_tp_1_2_4_8_matches_each_rank_and_sums_to_the_fu
         assert torch.equal(total, full[ids]), (vocab, tp)
 
 
+@pytest.mark.parametrize("bad", [-1, 130])
+@pytest.mark.parametrize("tp, rank", [(1, 0), (8, 3), (8, 7)])
+def test_partitioned_host_gather_refuses_ids_outside_the_global_vocabulary_on_every_rank(tp, rank, bad):
+    from tessera.serving.pinned_embedding import PartitionedHostGather
+
+    gather = PartitionedHostGather(torch.zeros(130, 8, dtype=torch.bfloat16), tp_rank=rank, tp_size=tp,
+                                   target_device="cpu", topology=_DISCRETE)
+    with pytest.raises(RuntimeError, match="embedding token ID outside vocabulary"):
+        gather(torch.tensor([0, bad, 5], dtype=torch.int64))
+
+
+def test_an_empty_rank_still_refuses_float_ids_and_zeroes_valid_ids_it_does_not_own():
+    from tessera.serving.pinned_embedding import PartitionedHostGather
+
+    gather = PartitionedHostGather(torch.ones(130, 8, dtype=torch.bfloat16), tp_rank=7, tp_size=8,
+                                   target_device="cpu", topology=_DISCRETE)
+    assert gather.start == gather.stop == 130
+    with pytest.raises(ValueError, match="embedding token IDs require int32 or int64, got torch.float32"):
+        gather(torch.tensor([0.0, 5.0]))
+    assert torch.equal(gather(torch.tensor([0, 129])), torch.zeros(2, 8, dtype=torch.bfloat16))
+
+
 @pytest.mark.parametrize("reason", [
     "unified memory GPU (is_integrated=1): host spill frees 0 B",
     "Apple Silicon MPS uses unified memory; host spill frees 0 B",
