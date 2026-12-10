@@ -64,7 +64,7 @@ def test_the_fastest_tier_holding_the_unit_serves_and_order_is_by_bandwidth():
     assert store.read_into(rank_slice("expert.0", 4096, 1, 2), out) == "fast"
     assert store.read_into(rank_slice("expert.1", 4096, 1, 2), out) == "slow"
     assert torch.equal(out, torch.frombuffer(bytearray(units["expert.1"][2048:]), dtype=torch.uint8))
-    with pytest.raises(KeyError, match=r"expert.2: no tier holds this unit \(fast, slow\)"):
+    with pytest.raises(KeyError, match=r"expert.2: no tier holds bytes \[0, 2048\) \(fast, slow\)"):
         store.read_into(rank_slice("expert.2", 4096, 0, 2), out)
 
 
@@ -85,7 +85,6 @@ class _ForeignSpan:
     (torch.empty(2, 512, dtype=torch.uint8), _ForeignSpan("expert.0", 0, 0, 4, 0, 1024), "contiguous 1-D torch.uint8"),
     (torch.empty(2048, dtype=torch.uint8)[::2], _ForeignSpan("expert.0", 0, 0, 4, 0, 1024), "contiguous 1-D"),
     (torch.empty(1000, dtype=torch.uint8), _ForeignSpan("expert.0", 0, 0, 4, 0, 1024), "holds 1000 B; slice is 1024 B"),
-    (torch.empty(1024, dtype=torch.uint8), _ForeignSpan("expert.0", 0, 3, 4, 3584, 1024), "ends past the unit's 4096 B"),
     (torch.empty(1024, dtype=torch.uint8), _ForeignSpan("expert.0", 0, 0, 4, -1, 1024), "at offset -1"),
 ])
 def test_every_destination_and_span_check_precedes_the_copy(out, desc, message):
@@ -94,6 +93,13 @@ def test_every_destination_and_span_check_precedes_the_copy(out, desc, message):
     with pytest.raises(ValueError, match=message):
         store.read_into(desc, out)
     assert torch.equal(out, before)
+
+
+def test_a_span_past_the_end_of_the_unit_is_held_by_no_tier():
+    store = TierStore([_rdma_tier(_units())])
+    out = torch.empty(1024, dtype=torch.uint8)
+    with pytest.raises(KeyError, match=r"expert.0: no tier holds bytes \[3584, 4608\) \(rdma_ramdisk\)"):
+        store.read_into(_ForeignSpan("expert.0", "row", 3, 4, 3584, 1024), out)
 
 
 def test_a_slice_larger_than_the_fixed_staging_buffer_is_refused():
@@ -118,6 +124,40 @@ def test_a_concurrent_read_cannot_overwrite_staging_before_the_first_read_copies
     second.join(30)
     assert not first.is_alive() and not second.is_alive()
     assert bytes(out_a.tolist()) == units["expert.a"] and bytes(out_b.tolist()) == units["expert.b"]
+
+
+_DISCRETE = HostMemoryTopology("cuda:0", "cuda", False, True, True, "verified discrete GPU with mapped pinned-host memory")
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_each_rank_pins_only_its_own_spans_and_serves_them_at_global_offsets(monkeypatch, tp_size):
+    from tessera.serving import tier_store
+
+    monkeypatch.setattr(tier_store, "_pinned", lambda nbytes: torch.empty(nbytes, dtype=torch.uint8))
+    units = {k: torch.frombuffer(bytearray(v), dtype=torch.uint8) for k, v in _units(count=3, nbytes=4096).items()}
+    total = sum(t.numel() for t in units.values())
+    for rank in range(tp_size):
+        owned = [rank_slice(unit_id, 4096, rank, tp_size) for unit_id in units]
+        host = PinnedHostTier(_DISCRETE, units, bandwidth_bytes_per_s=2.0, owned=owned)
+        assert sum(t.numel() for _, t in host.named_tensors()) == total // tp_size
+        rdma = _rdma_tier({k: bytes(v.tolist()) for k, v in units.items()}, bandwidth=1.0)
+        store = TierStore([host, rdma])
+        for desc in owned:
+            out = torch.empty(desc.length_bytes, dtype=torch.uint8)
+            assert store.read_into(desc, out) == "pinned_host"
+            assert torch.equal(out, units[desc.unit_id][desc.offset_bytes:desc.offset_bytes + desc.length_bytes])
+        if tp_size > 1:
+            other = rank_slice("expert.0", 4096, (rank + 1) % tp_size, tp_size)
+            assert store.read_into(other, torch.empty(other.length_bytes, dtype=torch.uint8)) == "rdma_ramdisk"
+
+
+def test_an_owned_span_outside_its_unit_is_refused_by_name(monkeypatch):
+    from tessera.serving import tier_store
+
+    monkeypatch.setattr(tier_store, "_pinned", lambda nbytes: torch.empty(nbytes, dtype=torch.uint8))
+    with pytest.raises(ValueError, match=r"expert.0: owned span \[3072, 5120\) lies outside the unit's 4096 B"):
+        PinnedHostTier(_DISCRETE, {"expert.0": torch.zeros(4096, dtype=torch.uint8)}, bandwidth_bytes_per_s=1.0,
+                       owned=[_ForeignSpan("expert.0", "row", 1, 2, 3072, 2048)])
 
 
 @pytest.mark.parametrize("kind", sorted(UMA))

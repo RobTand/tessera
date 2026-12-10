@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import threading
-from typing import Mapping, Protocol
+from typing import Iterable, Mapping, Protocol
 
 import torch
 
@@ -66,33 +66,56 @@ class TierBackend(Protocol):
     name: str
     bandwidth_bytes_per_s: float
 
-    def unit_bytes(self, unit_id: str) -> int | None: ...
+    def serves(self, desc: ByteSliceDescriptor) -> bool: ...
 
     def read_into(self, desc: ByteSliceDescriptor, out: torch.Tensor) -> None: ...
 
 
+def _pinned(nbytes: int) -> torch.Tensor:
+    return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+
+
 class PinnedHostTier:
-    """Tier 1: units in page-locked host memory, copied host-to-device per slice."""
+    """Tier 1: byte spans in page-locked host memory, copied host-to-device per slice.
+
+    ``owned`` names the spans this rank serves; only those bytes are pinned, so
+    ``TP`` workers together pin each unit once. Without it the whole unit is pinned.
+    """
 
     def __init__(self, topology: HostMemoryTopology, units: Mapping[str, torch.Tensor], *,
-                 bandwidth_bytes_per_s: float, name: str = "pinned_host"):
+                 bandwidth_bytes_per_s: float, owned: Iterable[ByteSliceDescriptor] | None = None,
+                 name: str = "pinned_host"):
         require_discrete_mapped_host(topology, f"TierStore {name}")
         self.name, self.bandwidth_bytes_per_s = name, float(bandwidth_bytes_per_s)
-        self._units = {}
+        owned = None if owned is None else tuple(owned)
+        self._spans: dict[str, list[tuple[int, torch.Tensor]]] = {}
         for unit_id, data in units.items():
             flat = data.detach().contiguous().view(-1).view(torch.uint8)
-            self._units[unit_id] = torch.empty(flat.numel(), dtype=torch.uint8, pin_memory=True).copy_(flat)
+            ranges = [(0, flat.numel())] if owned is None else [
+                (span.offset_bytes, span.length_bytes) for span in owned if span.unit_id == unit_id]
+            for offset, length in ranges:
+                if offset < 0 or length < 0 or offset + length > flat.numel():
+                    raise ValueError(f"{unit_id}: owned span [{offset}, {offset + length}) lies outside "
+                                     f"the unit's {flat.numel()} B")
+                self._spans.setdefault(unit_id, []).append((offset, _pinned(length).copy_(flat[offset:offset + length])))
 
-    def unit_bytes(self, unit_id: str) -> int | None:
-        unit = self._units.get(unit_id)
-        return None if unit is None else unit.numel()
+    def _span(self, desc: ByteSliceDescriptor):
+        for offset, pinned in self._spans.get(desc.unit_id, ()):
+            if offset <= desc.offset_bytes and desc.offset_bytes + desc.length_bytes <= offset + pinned.numel():
+                return offset, pinned
+        return None
+
+    def serves(self, desc: ByteSliceDescriptor) -> bool:
+        return self._span(desc) is not None
 
     def read_into(self, desc: ByteSliceDescriptor, out: torch.Tensor) -> None:
-        start = desc.offset_bytes
-        out.copy_(self._units[desc.unit_id][start:start + desc.length_bytes], non_blocking=True)
+        offset, pinned = self._span(desc)
+        start = desc.offset_bytes - offset
+        out.copy_(pinned[start:start + desc.length_bytes], non_blocking=True)
 
     def named_tensors(self):
-        return ((f"unit.{unit_id}", unit) for unit_id, unit in self._units.items())
+        return ((f"unit.{unit_id}.{offset}", pinned)
+                for unit_id, spans in self._spans.items() for offset, pinned in spans)
 
 
 class RdmaTransport(Protocol):
@@ -131,8 +154,9 @@ class RdmaRemoteRamdiskTier:
         self._staged = torch.frombuffer(self._staging, dtype=torch.uint8) if self._staging.nbytes else None
         self._staging_owner = threading.Lock()
 
-    def unit_bytes(self, unit_id: str) -> int | None:
-        return self._transport.unit_bytes(unit_id)
+    def serves(self, desc: ByteSliceDescriptor) -> bool:
+        size = self._transport.unit_bytes(desc.unit_id)
+        return size is not None and desc.offset_bytes + desc.length_bytes <= size
 
     def read_into(self, desc: ByteSliceDescriptor, out: torch.Tensor) -> None:
         if desc.length_bytes > self._staging.nbytes:
@@ -144,7 +168,7 @@ class RdmaRemoteRamdiskTier:
 
 
 class TierStore:
-    """Eligible backends in descending bandwidth; a read uses the fastest one that holds the unit."""
+    """Eligible backends in descending bandwidth; a read uses the fastest one that holds its bytes."""
 
     def __init__(self, backends):
         self.backends = tuple(sorted(backends, key=lambda b: (-b.bandwidth_bytes_per_s, b.name)))
@@ -161,11 +185,9 @@ class TierStore:
             raise ValueError(f"{desc.unit_id}: destination holds {out.numel()} B; "
                              f"slice is {desc.length_bytes} B at offset {desc.offset_bytes}")
         for backend in self.backends:
-            size = backend.unit_bytes(desc.unit_id)
-            if size is None:
-                continue
-            if desc.offset_bytes + desc.length_bytes > size:
-                raise ValueError(f"{desc.unit_id}: slice ends past the unit's {size} B in {backend.name}")
-            backend.read_into(desc, out)
-            return backend.name
-        raise KeyError(f"{desc.unit_id}: no tier holds this unit ({', '.join(self.tiers) or 'no tiers'})")
+            if backend.serves(desc):
+                backend.read_into(desc, out)
+                return backend.name
+        end = desc.offset_bytes + desc.length_bytes
+        raise KeyError(f"{desc.unit_id}: no tier holds bytes [{desc.offset_bytes}, {end}) "
+                       f"({', '.join(self.tiers) or 'no tiers'})")
