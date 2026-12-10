@@ -267,7 +267,12 @@ def _weighted_lower_median(mass: "list[float]") -> int:
     lo, hi = 0, len(mass) - 1
     while lo < hi:
         mid = (lo + hi) // 2
-        if math.fsum(mass[:mid + 1] + [-m for m in mass[mid + 1:]]) >= 0:
+        terms = mass[:mid + 1] + [-m for m in mass[mid + 1:]]
+        try:
+            diff = math.fsum(terms)
+        except OverflowError:
+            diff = math.fsum(math.ldexp(m, -100) for m in terms)
+        if diff >= 0:
             hi = mid
         else:
             lo = mid + 1

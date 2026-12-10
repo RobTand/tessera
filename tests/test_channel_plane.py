@@ -622,7 +622,7 @@ def test_a_constant_row_weight_is_no_weight():
     assert check_row_weight(torch.ones(3), 3) is None
     assert check_row_weight(torch.full((3,), 0.37, dtype=torch.float64), 3) is None
     rw = check_row_weight(torch.tensor([1.0, 2.0, 2.0], dtype=torch.float64), 3)
-    assert rw.dtype == torch.float64 and rw.tolist() == [0.5, 1.0, 1.0]
+    assert rw.dtype == torch.float64 and rw.tolist() == [1.0, 2.0, 2.0]
 
 
 def test_the_weighted_binade_centres_the_fisher_mass_and_holds_the_top_row():
@@ -793,6 +793,12 @@ def test_the_weighted_binade_is_decided_exactly():
     light = torch.tensor([1e12, 1e12, 1e-12], dtype=torch.float64)
     assert channel_global(scales, light) == 2.0
     assert _channel_globals(torch.stack([scales, scales]), [None, light]) == [2.0, 2.0]
+    # Pre-fix (dfdd0f4c9) dividing by peak ``3`` rounded ``1/3`` and ``2/3``
+    # down before ``fsum``, returning ``4.0`` instead of exact lower median ``2.0``.
+    exact_half = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+    assert channel_global(scales, exact_half) == 2.0
+    assert channel_global(scales, exact_half * (2.0 ** 106)) == 2.0
+    assert channel_global(scales, torch.tensor([0.5e308, 1.0e308, 1.5e308], dtype=torch.float64)) == 2.0
 
 
 def test_a_weighted_binade_lands_on_a_ratio_the_wire_can_write():

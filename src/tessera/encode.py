@@ -23,6 +23,7 @@ The pass order is forced by what each stage needs:
 from __future__ import annotations
 
 import collections
+import math
 import os
 import threading
 from contextlib import contextmanager
@@ -3373,7 +3374,7 @@ def _encode_unit_steps(
     step and runs each round's passes as one (``_run_pass``); the generator's
     return value is the ``EncodedUnit``.  Not an entry point: ``encode_unit``
     and ``encode_units`` are, and ``row_weight`` arrives through
-    ``check_row_weight``: float64 on the host, non-constant, peak 1, or ``None``.
+    ``check_row_weight``: exact float64 on the host, non-constant, or ``None``.
     """
     if weights.ndim != 2:
         raise GrammarError(f"expected a 2-D weight, got shape {tuple(weights.shape)}")
@@ -3449,17 +3450,19 @@ def _encode_unit_steps(
     work = apply_diagonals(rotated, fitted) if fitted else rotated
     # The source objective's row weight in the working basis: a balanced row's
     # error is ``sv_r`` times its source error, so ``w_r`` becomes ``w_r sv_r^2``.
-    # Products and the renormalisation run in float64 on a weight whose peak is
-    # already 1, so no finite input overflows and ``c * w`` writes the bytes
-    # ``w`` writes.  The trellis and the LUT refit read one fp32 copy, every
-    # value at most 1 and at least fp32's smallest normal -- below it a row
-    # would round to a free one.
+    # Without diagonals, ``row_weight`` stays exact un-divided float64 for
+    # CHANNEL's exact median; with diagonals, an exact power-of-two exponent
+    # shift avoids overflow in ``w * sv^2`` without rounding a single mantissa
+    # bit.  The trellis and the LUT refit read one peak-normalised fp32 copy in
+    # ``[fp32 tiny, 1]``.
     row_weight32 = None
     if row_weight is not None:
         if fitted is not None:
+            shift = -math.frexp(float(row_weight.max()))[1]
+            row_weight = torch.ldexp(row_weight, torch.tensor(shift, dtype=torch.int32))
             row_weight = row_weight * fitted.sv.to("cpu", torch.float64).pow(2)
-            row_weight = row_weight / row_weight.max()
-        row_weight32 = row_weight.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny).to(device)
+        rw = row_weight / row_weight.max()
+        row_weight32 = rw.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny).to(device)
     # One refusal for every body and scale plane (tessera#2841).
     finite = work.isfinite().all()
     if not ((yield _FiniteCheck(finite)) if _batched else bool(finite)):

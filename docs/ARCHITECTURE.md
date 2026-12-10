@@ -8294,10 +8294,11 @@ producer reads it before it copies anything. It refuses by name, checks at the
 input's own precision (widened exactly to float64), and returns `None` for an
 empty or a constant vector, because `c * L` has the minimisers of `L`. The objective becomes
 `sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T`. With segment-2a diagonals the
-working-basis factor is `w_r * sv_r^2`. The weight is divided by its peak in
-float64 before any product, and `w * sv^2` is renormalised in float64, so no
-finite weight overflows and `2^k w` writes the bytes `w` writes. The trellis
-and the LUT refit read one fp32 copy whose values lie in `[fp32 tiny, 1]`.
+working-basis factor is `w_r * sv_r^2`. `check_row_weight` keeps exact un-divided
+float64 masses so CHANNEL's weighted lower median (`math.fsum`) sees exact input
+ratios with zero rounding; with segment-2a diagonals, an exact power-of-two
+`ldexp` shift avoids overflow in `w * sv^2` without rounding any mantissa bit.
+The trellis and the LUT refit read one peak-normalised fp32 copy in `[fp32 tiny, 1]`.
 
 A positive per-row factor cancels in every per-row decision: the CHANNEL row
 refit, its accept test and its floor, the S6b and MX block refits (their blocks
