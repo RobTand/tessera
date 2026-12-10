@@ -1239,6 +1239,24 @@ def parse_tessera_blob_for_scheme(blob: bytes, scheme: Mapping, target: str, dev
     return _parse_container(blob, declared, target, device, expect_bytes=declared["wire_bytes"])
 
 
+def _require_expert_identity(unit_id: str, logical: int, role: str, target: str) -> None:
+    """Refuse a container whose manifest names another expert or projection.
+
+    The writer stamps each routed unit with its source tensor,
+    ``<stack>.<global expert>.<projection>[.weight]`` (``routed_role_wire``).
+    The stack prefix is not compared: a runtime may load the stack under
+    another module name.  The global expert id and the canonical projection are.
+    """
+    parts = unit_id.removesuffix(".weight").rsplit(".", 2)
+    if (len(parts) != 3 or not parts[1].isdigit() or int(parts[1]) != int(logical)
+            or MOE_SHARD_PROJECTIONS.get(parts[2], parts[2]) != role):
+        raise ValueError(
+            f"tessera target {target!r}: the {role} container's manifest unit_id is "
+            f"{unit_id!r}, not global expert {logical}'s {role}. The storage slot holds "
+            "another expert's or another projection's wire; refusing rather than serving "
+            "its weights in this expert's place")
+
+
 def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
                              device="cuda", expect_bytes: "int | None" = None,
                              memo: "dict | None" = None) -> list:
@@ -1275,6 +1293,9 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
                           half=int(meta.manifest.geometry.half_weights))
         _require_role_facts(actual, _role_expected(declared, member, member_q256),
                             target, member.name)
+        if "logical_expert" in declared:
+            _require_expert_identity(meta.manifest.branch.unit_id, declared["logical_expert"],
+                                     member.name, target)
         out.append((member.name, wire))
     return out
 
@@ -1315,7 +1336,7 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
 
 
 def expert_role_declarations(declared_group: Mapping, *,
-                             expert: int = 0) -> "list[dict]":
+                             expert: int = 0, logical: "int | None" = None) -> "list[dict]":
     """One single-member declaration per projection, in the group's row order,
     resolved for ONE expert.
 
@@ -1333,6 +1354,11 @@ def expert_role_declarations(declared_group: Mapping, *,
     row here so each container is checked against its own unit's declaration.
     Uniform groups resolve the same row for every storage expert. Mixed groups
     resolve the explicitly indexed storage row before any byte is validated.
+
+    ``logical`` is the GLOBAL expert id the storage slot holds
+    (``expert_ids[expert]``).  An intake passes it, and the compact reader
+    then binds each container's manifest ``unit_id`` to that expert and
+    projection, so a sibling's valid wire cannot fill the slot (tessera#2906).
     """
     matrix = declared_group.get("expert_role_q256")
     if matrix is not None:
@@ -1354,6 +1380,7 @@ def expert_role_declarations(declared_group: Mapping, *,
             "columns": declared_group["columns"], "rows": int(rows),
             "roles": [(str(name), int(rows))], "role_q256": [int(rung)],
             "q256": int(rung), "wire_stride": declared_group["wire_stride"],
+            **({} if logical is None else {"logical_expert": int(logical)}),
         })
     return out
 

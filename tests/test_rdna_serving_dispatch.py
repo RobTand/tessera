@@ -904,7 +904,7 @@ def test_route_level_rdna_moe_intake_refusals_and_dispatch_wiring(monkeypatch):
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, ctx="": "gfx1201")
 
     cuda_dev = torch.device("cuda:0")
-    monkeypatch.setattr(moe_route, "expert_role_declarations", lambda group, expert: [SimpleNamespace()])
+    monkeypatch.setattr(moe_route, "expert_role_declarations", lambda group, expert, logical=None: [SimpleNamespace()])
     monkeypatch.setattr(moe_route, "_compact_expert_units", lambda *a, **k: ("gate_proj", SimpleNamespace(rep=None)))
 
     flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)

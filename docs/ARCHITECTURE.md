@@ -10458,6 +10458,14 @@ At load, `expert_classes.validate_gate_up_schedule` checks each class's gate/up
 schedule at the per-code root `2 * q256 / 256` (`arity=2`), the root that
 `_profile_schedule` checks against the stored runs. So a class below q256 256
 (rates 1 and 1/2) loads (tessera#2906).
+Each routed intake (NVFP4 `_ExpertIntake.take`, FP8/BF16
+`_RankLocalPackedIntake.load`) resolves a slot's declaration with
+`expert_role_declarations(..., logical=expert_ids[storage])`. The compact
+reader then requires the container's manifest `unit_id` to name that global
+expert and the declared projection (`<stack>.<expert>.<projection>[.weight]`,
+w1/w2/w3 spellings included; the stack prefix is not compared). So a sibling
+expert's valid wire of the same shape and rung is refused, not served in the
+slot (tessera#2906 audit P0).
 For a mixed stack, the intake preallocates the word and run count of each expert
 at the cut tail of the CUDA lane (`moe_route._mixed_axis_word_runs(tail=TAIL_TUPLES)`).
 Each class reads its own run pair, chunk descriptors, tile stride and cut tail
