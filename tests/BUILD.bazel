@@ -3575,6 +3575,7 @@ ts_py_library(
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
+        "test_tp_byte_slice_overhead.py",
         "test_tp_byte_slices.py",
         "test_transform_refusals.py",
         "test_trellis.py",
@@ -11776,6 +11777,7 @@ ts_py_library(
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
+        "test_tp_byte_slice_overhead.py",
         "test_tp_byte_slices.py",
         "test_transform_refusals.py",
         "test_trellis.py",
@@ -29000,6 +29002,45 @@ ts_py_library(
         "//experiments:step4_cache_preflight",
         "//experiments:step4_capture_driver",
         "//experiments:step4_tp2_peer",
+    ],
+)
+
+ts_py_test(
+    name = "test_tp_byte_slice_overhead",
+    path = "tests/test_tp_byte_slice_overhead.py",
+    library = ":test_tp_byte_slice_overhead_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_tp_byte_slice_overhead.bytes",
+    path = "tests/test_tp_byte_slice_overhead.py",
+    library = ":test_tp_byte_slice_overhead_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_tp_byte_slice_overhead_lib",
+    srcs = [
+        "test_tp_byte_slice_overhead.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:container",
+        "//src/tessera:export",
+        "//src/tessera:tp_byte_slices",
+        "//src/tessera:trellis",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:wire_recipes",
     ],
 )
 

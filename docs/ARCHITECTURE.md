@@ -9716,7 +9716,8 @@ control flips one bit inside a span and the result moves. Each rank's CPU
 bit. `experiments/audit_byte_baseline.py`'s `rank_span` matrix pins the bytes
 each rank reads and the shard it builds, and
 `tests/test_audit_byte_baseline.py` holds every row's shard to the cutter's.
-Not measured here: a served multi-rank run from
+`tests/test_tp_byte_slice_overhead.py` prints the rank read amplification on
+the Qwen4 census shapes. Not measured here: a served multi-rank run from
 spans, and the issue's dual-Spark TP=2 acceptance gate.
 
 ### 3.9 The MX scale plane is priced, written and decoded, and served by nothing
