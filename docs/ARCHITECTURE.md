@@ -8325,6 +8325,22 @@ unweighted bytes. `tests/test_channel_plane.py` pins this for every
 serving contract and `encoder_profile_id` do not move: no fixture encode passes
 a row weight.
 
+The producer interface is `ActivationSource.hout_diags`: one `[out_features]`
+vector per unit name, the same keys as `hessians` (PACT Stage 1's per-Linear
+output Fisher diagonal). The source copies each vector once to private fp32
+CPU storage, so the bytes it digests are the bytes the encode reads.
+`for_unit` returns the vector as `row_weight`, and refuses a unit that the map
+does not name. When the map is present, `config_block` records
+`hout_diag_sha256` over the whole map, and the cached-unit identity
+(`encoding_input_identity`, digested and committed modes) binds the unit's own
+`calibration.hout_diag` digest beside its Hessian. An unweighted cached unit
+therefore cannot answer a weighted request, and the reverse. Without the map,
+no key is added to any config or identity. A dense row slice
+(`encode_dense_role`) receives its parent's full vector and is refused at the
+encode by length; slicing `hout_diag` per role is not implemented. The byte
+proof's value matrix (`experiments/audit_byte_baseline.py`) has a `+hout` case
+on each plane, each body, and the plain and metric LUT refits.
+
 ### 3.2 Exact campaign unit intake (explicit, not a serving qualification)
 
 `python -m tessera.producer_plan` reads source headers and an explicit

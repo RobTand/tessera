@@ -397,6 +397,15 @@ class ActivationSource:
     ``{plane: bool}`` -- because a sweep off the LUT plane is refused rather
     than ignored, so one bool over a mixed-plane checkpoint cannot be true.
     All three ride into the exported config and the merge guard compares them.
+
+    ``hout_diags`` maps the same unit names to each unit's output-channel
+    Fisher diagonal ``[out_features]`` -- PACT Stage 1's per-Linear vector --
+    and ``for_unit`` hands it to the encoder as ``row_weight``
+    (``encode_unit``).  A unit it does not name is refused, as a missing H
+    is.  The tensors are copied once, here, to private fp32 CPU storage, so
+    the bytes the identity digests (``hout_identity``) are the bytes the
+    encode reads.  ``None`` adds nothing to ``config_block`` or to any
+    identity: an unweighted source is the source that was always here.
     """
 
     hessians: "Mapping[str, torch.Tensor]"
@@ -407,6 +416,7 @@ class ActivationSource:
     refit_reach_floor: bool = False
     refit_objective_trailing: "str | Mapping | None" = None
     refit_gauss_seidel: "bool | Mapping" = False
+    hout_diags: "Mapping[str, torch.Tensor] | None" = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.provenance, dict):
@@ -471,6 +481,34 @@ class ActivationSource:
                                         "refit_objective_trailing"))
         object.__setattr__(self, "refit_gauss_seidel",
                            _coerce_refit_gauss_seidel(self.refit_gauss_seidel))
+        if self.hout_diags is not None:
+            bad = sorted(str(k) for k, v in self.hout_diags.items() if not isinstance(v, torch.Tensor))
+            if bad:
+                raise GrammarError(f"hout_diags maps unit names to tensors; {bad[:5]} are not")
+            from .tensor_digest import tensor_identity
+
+            frozen = {k: v.detach().to("cpu", torch.float32).clone() for k, v in self.hout_diags.items()}
+            identities = {k: tensor_identity(v) for k, v in frozen.items()}
+            digest = hashlib.sha256()
+            for key in sorted(identities):
+                digest.update(b"\0" + key.encode() + b"\0" + identities[key]["sha256"].encode())
+            object.__setattr__(self, "hout_diags", MappingProxyType(frozen))
+            object.__setattr__(self, "_hout", (identities, digest.hexdigest()))
+
+    def hout_identity(self, key: str) -> "dict | None":
+        """The digest of the unit's ``hout_diag``, or ``None`` when this source has none.
+
+        Bound into every cached-unit identity beside the Hessian's, so a unit
+        encoded without the weight cannot answer a request made with it, and
+        the reverse.
+        """
+        if self.hout_diags is None:
+            return None
+        if key not in self.hout_diags:
+            raise GrammarError(
+                f"no hout_diag for {key!r}: this source weights output rows, and "
+                "encoding one unit unweighted would price a different artifact")
+        return dict(self._hout[0][key])
 
     @staticmethod
     def unit_name(tensor_name: str) -> str:
@@ -701,6 +739,9 @@ class ActivationSource:
                     diagonal = torch.ones_like(h) if zero_hessian else h / h.mean()
                 kwargs[field] = diagonal.pow(float(choice.removeprefix("h^")))
         kwargs["refit_gauss_seidel"] = self.gauss_seidel_for(scale_plane)
+        if self.hout_diags is not None:
+            self.hout_identity(key)     # the refusal, by name
+            kwargs["row_weight"] = self.hout_diags[key]
         return kwargs
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
@@ -1199,6 +1240,7 @@ class ActivationSource:
                                    if isinstance(self.refit_gauss_seidel, bool)
                                    else dict(self.refit_gauss_seidel)),
             "hessian": dict(self.provenance, capture_sha256=self.capture_sha256()),
+            **({} if self.hout_diags is None else {"hout_diag_sha256": self._hout[1]}),
             "note": "encoder-side only: the wire, the decoder and the lane are "
                     "unchanged, but this encode is not reproducible from the "
                     "weights alone -- it needs this Hessian.",

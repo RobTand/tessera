@@ -189,13 +189,19 @@ def encoding_input_identity(weight, unit_name: str, grid, q256: int, *,
         # in the owner's config remains, including trailing objectives/sweeps.
         settings.pop("note", None)
         settings["hessian"] = {key: activation.provenance[key] for key in HESSIAN_IDENTITY}
-        calibration = {"settings": settings, "hessian": hessian}
+        calibration = _calibration(activation, name, settings, hessian)
     return _json_copy({"schema": ENCODING_INPUT_SCHEMA, "unit": name,
                        "source": tensor_digest.tensor_identity(weight), "calibration": calibration,
                        "recipe": {"grid": grid.name, "q256": q256,
                                   **served_recipe(grid, q256, structure).to_config()},
                        "encoder_source_sha256": encoder_source_sha256(),
                        "encoder_fixture_id": encoder_fixture_id().hex()})
+
+
+def _calibration(activation, name, settings, hessian):
+    # The unit's output Fisher weight binds beside its H, present or absent.
+    hout = activation.hout_identity(name)
+    return {"settings": settings, "hessian": hessian, **({} if hout is None else {"hout_diag": hout})}
 
 
 def dense_cache_key(part):
@@ -360,7 +366,7 @@ class CachedUnitIdentity:
         commitment = hessians.commitment(name)
         if commitment["shape"] != [weight.shape[1], weight.shape[1]]:
             raise ValueError(f"{name}: cached unit Hessian shape disagrees with columns")
-        identity["calibration"] = {"settings": self._settings, "hessian": commitment}
+        identity["calibration"] = _calibration(self.activation, name, self._settings, commitment)
         return _json_copy(identity)
 
     def record(self) -> dict:
