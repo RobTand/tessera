@@ -1765,6 +1765,20 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "hout_diag_ab",
+    srcs = [
+        "hout_diag_ab.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:activation_source",
+        "//src/tessera:alphabet",
+        "//src/tessera:export",
+        "//src/tessera:unit_codec",
+    ],
+)
+
+ts_py_library(
     name = "hybrid_prefix_cache_probe",
     srcs = [
         "hybrid_prefix_cache_probe.py",
