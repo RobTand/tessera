@@ -2907,6 +2907,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/tier_store",
+    srcs = [
+        "serving/tier_store.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/host_topology",
+    ],
+)
+
+ts_py_library(
     name = "serving/timing_panel",
     srcs = [
         "serving/timing_panel.py",

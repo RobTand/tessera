@@ -241,6 +241,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_tcq_graph.py": "imports torch",
     "tests/test_tcq_viterbi_cuda.py": "imports torch",
     "tests/test_tied_vocab_serving.py": "imports torch",
+    "tests/test_tier_store.py": "skips without torch",
     "tests/test_transform_refusals.py": "skips without torch",
     "tests/test_triton_negative_views.py": "imports torch",
     "tests/test_two_term_fp8_cuda.py": "imports torch",

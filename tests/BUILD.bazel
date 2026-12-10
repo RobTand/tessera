@@ -3571,6 +3571,7 @@ ts_py_library(
         "test_tessera_producer_plan.py",
         "test_test_imports.py",
         "test_tied_vocab_serving.py",
+        "test_tier_store.py",
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
@@ -5855,6 +5856,7 @@ ts_py_library(
         "//src/tessera:serving/storage",
         "//src/tessera:serving/telemetry",
         "//src/tessera:serving/tied_vocab",
+        "//src/tessera:serving/tier_store",
         "//src/tessera:serving/timing_panel",
         "//src/tessera:serving/topology",
         "//src/tessera:serving/weights_mapper",
@@ -11771,6 +11773,7 @@ ts_py_library(
         "test_tessera_producer_plan.py",
         "test_test_imports.py",
         "test_tied_vocab_serving.py",
+        "test_tier_store.py",
         "test_tl3_harness_table.py",
         "test_tp2_reference_kl_514.py",
         "test_tp2_run_plan_bootstrap_env.py",
@@ -12352,6 +12355,7 @@ ts_py_library(
         "//src/tessera:serving/stock_nvfp4_t2.py",
         "//src/tessera:serving/storage.py",
         "//src/tessera:serving/tied_vocab.py",
+        "//src/tessera:serving/tier_store.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -15788,6 +15792,7 @@ ts_py_library(
         "//src/tessera:serving/storage.py",
         "//src/tessera:serving/telemetry.py",
         "//src/tessera:serving/tied_vocab.py",
+        "//src/tessera:serving/tier_store.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -26144,6 +26149,7 @@ ts_py_library(
         "//src/tessera:serving/stock_nvfp4_native.py",
         "//src/tessera:serving/storage.py",
         "//src/tessera:serving/tied_vocab.py",
+        "//src/tessera:serving/tier_store.py",
         "//src/tessera:serving/timing_panel.py",
         "//src/tessera:serving/topology.py",
         "//src/tessera:serving/weights_mapper.py",
@@ -28922,6 +28928,41 @@ ts_py_library(
         ":export_moe_write_support",
         ":serving_dispatch_support",
         ":window_nvfp4_serving_support",
+    ],
+)
+
+ts_py_test(
+    name = "test_tier_store",
+    path = "tests/test_tier_store.py",
+    library = ":test_tier_store_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_tier_store.bytes",
+    path = "tests/test_tier_store.py",
+    library = ":test_tier_store_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_tier_store_lib",
+    srcs = [
+        "test_tier_store.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/host_topology",
+        "//src/tessera:serving/tier_store",
     ],
 )
 
