@@ -11,8 +11,9 @@ to agree.
 
 ``ExpertCache`` is one rank's copy of the policy. It adds slot storage that
 holds that rank's ``1/TP`` share of each resident expert, and fills a miss
-through a ``TierStore``. A failed fetch raises: a skipped fetch would leave
-this rank's slot stale while the policy says it is filled. The slot buffer is
+through a ``TierStore``. A failed fetch raises, and every later step is
+refused: the policy has already recorded the slot as filled, so a retry
+would read its stale bytes as a hit. The slot buffer is
 declared through ``named_tensors()``, so ``residency.named_resident_tensors``
 charges it.
 
@@ -81,14 +82,21 @@ class ExpertCache:
         share = rank_slice(self.unit_ids[0], self.expert_bytes, self.tp_rank, self.tp_size).length_bytes
         self.slots = torch.empty((num_slots, share), dtype=torch.uint8, device=device)
         self.served_by: dict[str, int] = {}
+        self.failed: str | None = None
 
     def step(self, topk_ids: torch.Tensor | Sequence[int]) -> torch.Tensor:
         """Admit this step's experts, fetch this rank's share of each miss, and map each ID to its slot."""
+        if self.failed is not None:
+            raise RuntimeError(f"expert cache rank {self.tp_rank}: an earlier fetch failed ({self.failed})")
         ids = torch.as_tensor(topk_ids, dtype=torch.int64).cpu()
         flat = ids.view(-1).tolist()
         for expert, slot, _ in self.policy.admit(flat):
             desc = rank_slice(self.unit_ids[expert], self.expert_bytes, self.tp_rank, self.tp_size)
-            tier = self.store.read_into(desc, self.slots[slot])
+            try:
+                tier = self.store.read_into(desc, self.slots[slot])
+            except Exception as exc:
+                self.failed = f"{type(exc).__name__}: {exc}"
+                raise
             self.served_by[tier] = self.served_by.get(tier, 0) + 1
         return torch.tensor([self.policy.slot_of[e] for e in flat], dtype=torch.int32).view(ids.shape)
 

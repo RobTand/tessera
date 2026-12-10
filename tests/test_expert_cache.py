@@ -102,3 +102,5 @@ def test_a_failed_fetch_raises_instead_of_leaving_a_stale_slot():
     cache = _rank_cache(units, 0, 2)
     with pytest.raises(KeyError, match=r"expert.5: no tier holds this unit"):
         cache.step(torch.tensor([[5, 6]]))
+    with pytest.raises(RuntimeError, match=r"expert cache rank 0: an earlier fetch failed \(KeyError: .expert.5: no tier"):
+        cache.step(torch.tensor([[5, 6]]))
