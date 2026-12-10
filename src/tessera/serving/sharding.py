@@ -1210,8 +1210,10 @@ def shard_role_from_spans(head, fetched, plan: ShardPlan, role: RoleShard, *,
     head = parse_head(head) if isinstance(head, (bytes, bytearray, memoryview)) else head
     rank = assemble_rank_unit_from_spans(head, fetched, base_offset=base_offset, device=device,
                                          **_role_cut(plan, role))
+    if rank.manifest is not None:              # held whole: the parse's own manifest
+        return ParsedUnit(unit=rank.unit, forests=rank.forests, code=rank.code, grid=rank.grid,
+                          manifest=rank.manifest)
+    # A shard: ``tp_assemble`` checked the fetched header is ``head``'s.
     parent = ParsedUnit(unit=rank.unit, forests=rank.forests, code=rank.code, grid=rank.grid,
                         manifest=head.manifest)
-    if _role_cut(plan, role)["tp_size"] == 1:
-        return parent
     return _reparse_shard(parent, rank.unit, f"{plan.prefix}.{role.name}.rank{plan.tp_rank}of{plan.tp_size}")

@@ -497,3 +497,34 @@ def test_a_rate9_window_halo_keeps_its_ninth_bit():
             assert torch.equal(got.unit.initial_state, want.initial_state), (tp, rank)
             assert not _same(got.unit, want), (tp, rank, _same(got.unit, want))
             assert torch.equal(reconstruct_unit(got.unit, got.forests, got.code), full[lo:hi])
+
+
+def _twin(label, seed):
+    grid, q256, rows, cols, extra = CASES[label]
+    torch.manual_seed(seed)
+    return encode_linear(torch.randn(rows, cols), grid=grid, q256=q256, scale_refit=0,
+                         trellis_weighting="scale", **extra).blob
+
+
+def test_bytes_of_another_artifact_are_refused_at_every_world(blobs):
+    """R2 #3: an artifact of equal lengths is not this one.  Its header (TP>1)
+    or its whole blob (TP=1) is refused, never read under the planned manifest."""
+    label = "e4m3-1088/window-channel"
+    blob, other = blobs[label], _twin(label, 1234)
+    head, other_head = parse_head(blob), parse_head(other)
+    assert len(blob) == len(other) and head.region_offset == other_head.region_offset
+    assert head.manifest.manifest_digest() != other_head.manifest.manifest_digest()
+    for axis in AXES:
+        spans = plan_tp_byte_slices(head, axis=axis, tp_rank=1, tp_size=2)
+        with pytest.raises(GrammarError, match="not the artifact the spans were planned on"):
+            assemble_rank_unit_from_spans(head, _fetch(other, spans), axis=axis, tp_rank=1,
+                                          tp_size=2)
+    (whole,) = plan_tp_byte_slices(head, axis="row", tp_rank=0, tp_size=1)
+    with pytest.raises(GrammarError, match="not the artifact the spans were planned on"):
+        assemble_rank_unit_from_spans(head, {whole: other}, axis="row", tp_rank=0, tp_size=1)
+    rows, cols = head.manifest.geometry.rows, head.manifest.geometry.columns
+    plan = _plan(rows, cols, AXIS_ROWS, 0, 1)
+    with pytest.raises(GrammarError, match="not the artifact the spans were planned on"):
+        shard_role_from_spans(head, {whole: other}, plan, plan.roles[0])
+    got = shard_role_from_spans(head, {whole: blob}, plan, plan.roles[0])
+    assert got.manifest == head.manifest

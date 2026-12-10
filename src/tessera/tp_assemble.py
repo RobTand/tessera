@@ -24,7 +24,7 @@ from .alphabet import AnchorForest, PayloadGrid
 from .container import ParsedHead, parse_head
 from .diagonals import Diagonals
 from .errors import GrammarError
-from .manifest import BodyKind
+from .manifest import BodyKind, Manifest
 from .planes import PlaneKind
 from .slicing import _initial_state
 from .tp_byte_slices import HALO_PLANE, halo_steps, plan_segments, rank_window
@@ -46,14 +46,16 @@ class RankUnit:
     """A rank's unit and the tables it decodes against.
 
     ``unit`` is the ``SlicedUnit`` (a whole ``EncodedUnit`` at ``tp_size ==
-    1``).  There is no manifest: a shard's manifest exists only when it is
-    written (``serving.sharding._reparse_shard``).
+    1``).  ``manifest`` is the verified whole unit's at ``tp_size == 1`` and
+    ``None`` for a shard, whose manifest exists only when it is written
+    (``serving.sharding._reparse_shard``).
     """
 
     unit: object
     forests: "dict[int, AnchorForest] | PayloadGrid"
     code: "ConvCode | None"
     grid: PayloadGrid
+    manifest: "Manifest | None" = None
 
 
 def _bits(parts) -> bytes:
@@ -87,7 +89,11 @@ def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_
         planes[segment.span.plane].append((bytes(data), segment.bit_skip, segment.bit_len))
     if tp_size == 1:
         parsed = parse_unit_artifact(planes["whole"][0][0], device=device)
-        return RankUnit(parsed.unit, parsed.forests, parsed.code, parsed.grid)
+        _require_planned(head, parsed.manifest, head.region_offset, head.region_bytes, "blob")
+        return RankUnit(parsed.unit, parsed.forests, parsed.code, parsed.grid, parsed.manifest)
+    fetched_head = parse_head(planes["header"][0][0])
+    _require_planned(head, fetched_head.manifest, fetched_head.region_offset,
+                     fetched_head.region_bytes, "header")
     manifest = head.manifest
     geometry = manifest.geometry
     rows, cols = geometry.rows, geometry.columns
@@ -130,6 +136,23 @@ def assemble_rank_unit_from_spans(head, fetched, *, axis: str, tp_rank: int, tp_
         parent_columns=cols, parent_digest=manifest.manifest_digest(), release_counts=(),
         state_bits=state_bits)
     return RankUnit(unit, forests, code, grid)
+
+
+def _require_planned(head: ParsedHead, manifest, region_offset: int, region_bytes: int,
+                     what: str) -> None:
+    """Refuse fetched bytes that are not the artifact the spans were planned on.
+
+    The plan reads offsets off ``head``.  A fetched header or blob of another
+    artifact can have the same lengths, and its planes would then be read
+    under this manifest's geometry and attributed to this manifest's digest.
+    """
+    planned = (head.manifest.manifest_digest(), head.region_offset, head.region_bytes)
+    got = (manifest.manifest_digest(), region_offset, region_bytes)
+    if got != planned:
+        raise GrammarError(
+            f"the fetched {what} is not the artifact the spans were planned on: manifest "
+            f"{got[0].hex()[:16]} with a {got[2]}-byte region at {got[1]}, planned "
+            f"{planned[0].hex()[:16]} with a {planned[2]}-byte region at {planned[1]}")
 
 
 def _start_state(manifest, halo, rates, s0: int, arity: int, code, device) -> torch.Tensor:
