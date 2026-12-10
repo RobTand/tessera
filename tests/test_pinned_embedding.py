@@ -1004,10 +1004,12 @@ def test_cuda_live_partitioned_host_gather_tp_1_2_4_bit_exact_and_graph_replay()
     topo = detect_host_topology(torch.device("cuda"))
     gen = torch.Generator().manual_seed(7)
     full = torch.randn(1000, 256, generator=gen, dtype=torch.float32).bfloat16()
-    if not topo.discrete_mapped_host:
+    if getattr(torch.cuda.get_device_properties(0), "is_integrated", 1):
+        assert not topo.discrete_mapped_host
         with pytest.raises(ValueError, match="requires a verified discrete GPU"):
             PartitionedHostGather(full, tp_rank=0, tp_size=1, target_device="cuda", topology=topo)
         pytest.skip(f"unified memory GPU: host gather refused ({topo.reason})")
+    assert topo.discrete_mapped_host, f"expected verified discrete mapped host: {topo.reason}"
     ids = _gather_ids(1000, device="cuda")
     reference = full.to("cuda")[ids]
     for tp in (1, 2, 4):

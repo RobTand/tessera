@@ -115,10 +115,12 @@ def test_cuda_live_tier1_and_tier2_serve_bit_exact_rank_slices_into_device_buffe
     topo = detect_host_topology(torch.device("cuda"))
     units = _units(count=4, nbytes=1 << 20)
     tensors = {k: torch.frombuffer(bytearray(v), dtype=torch.uint8) for k, v in units.items()}
-    if not topo.discrete_mapped_host:
+    if getattr(torch.cuda.get_device_properties(0), "is_integrated", 1):
+        assert not topo.discrete_mapped_host
         with pytest.raises(ValueError, match="requires a verified discrete GPU"):
             PinnedHostTier(topo, tensors, bandwidth_bytes_per_s=1.0)
         pytest.skip(f"unified memory GPU: Tier 1 refused ({topo.reason})")
+    assert topo.discrete_mapped_host, f"expected verified discrete mapped host: {topo.reason}"
     host = PinnedHostTier(topo, {k: tensors[k] for k in ("expert.0", "expert.1")}, bandwidth_bytes_per_s=2.0)
     assert all(t.is_pinned() for _, t in host.named_tensors())
     store = TierStore([_rdma_tier(units, staging_bytes=1 << 20, bandwidth=1.0), host])
