@@ -9116,8 +9116,10 @@ through `c10::ArrayRef`; the legacy entry passes a view of its live Tensor
 parameter, without creating an owning vector or copying a Tensor handle.
 The module entry borrows the vectors already owned by its pybind call (#913).
 Under `TESSERA_DENSE_MODULE_LAUNCH=1`, one
-launch on the E4M3 libraries takes the module's roles (at most `MAX_ROLES` = 8 per launch,
-`routed_fused.dense_forward_roles`): their 128-row blocks are one item list that
+launch on the E4M3 libraries takes each contiguous run of sibling roles that
+share `(tile_words, slot_words)` (at most `MAX_ROLES` = 8 per launch,
+`routed_fused.dense_forward_roles`, #2941; uniform-rung modules remain one
+launch): their 128-row blocks are one item list that
 `dense_k_split(..., blocks=)` prices as a whole, and a K split is reduced in the
 kernel -- the last split of a tile to arrive (a per-tile arrival count) sums the
 S partials in split order and applies the epilogue, bitwise the reduce launch's
