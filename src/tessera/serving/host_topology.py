@@ -30,6 +30,7 @@ __all__ = [
     "discrete_mapped_host_capable",
     "dlpack_tensor_from_ptr",
     "resolve_mapped_device_pointer",
+    "require_discrete_mapped_host",
     "reset_topology_cache_for_tests",
 ]
 
@@ -199,6 +200,17 @@ class HostMemoryTopology:
             "discrete_mapped_host": self.discrete_mapped_host,
             "reason": self.reason,
         }
+
+
+def require_discrete_mapped_host(topology: HostMemoryTopology, owner: str) -> None:
+    """Refuse host-memory serving for ``owner`` unless ``topology`` is a verified discrete GPU.
+
+    On unified memory a host copy frees 0 B and doubles memory use, so every
+    host tier (pinned embedding, PLE gather, Tier 1 pinned host) calls this one
+    refusal.
+    """
+    if not topology.discrete_mapped_host:
+        raise ValueError(f"{owner} requires a verified discrete GPU ({topology.reason})")
 
 
 _TOPOLOGY_CACHE: dict[str, HostMemoryTopology] = {}

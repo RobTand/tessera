@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-09T11:26:27Z",
+ "generated": "2026-12-10T15:07:56Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -1352,8 +1352,8 @@
     "title": "[P1] Consolidate validation and strict-JSON helpers: _require x17, _fail x14, _integer, _mapping, _bound, _load_json x10, exact_object and duplicate-key rejection"
    },
    "1301": {
-    "state": "OPEN",
-    "title": "[P1] Consolidate digests: about 89 hash helpers and 28 distinct canonical-JSON encodings -> one digests module with named encoding profiles"
+    "state": "CLOSED",
+    "title": "[P3] Consolidate digests: about 89 hash helpers and 28 distinct canonical-JSON encodings -> one digests module with named encoding profiles"
    },
    "1302": {
     "state": "CLOSED",
@@ -6860,20 +6860,20 @@
     "title": "[P1] Refresh the digest census and assign exact consumer contracts"
    },
    "2541": {
-    "state": "OPEN",
-    "title": "[P1] Consolidate value identities by exact consumer contract"
+    "state": "CLOSED",
+    "title": "[P3] Consolidate value identities by exact consumer contract"
    },
    "2542": {
-    "state": "OPEN",
-    "title": "[P1] Consolidate bounded-read and tensor identities by consumer contract"
+    "state": "CLOSED",
+    "title": "[P3] Consolidate bounded-read and tensor identities by consumer contract"
    },
    "2543": {
-    "state": "OPEN",
-    "title": "[P1] Resolve standalone digest consumers by deployment contract"
+    "state": "CLOSED",
+    "title": "[P3] Resolve standalone digest consumers by deployment contract"
    },
    "2544": {
-    "state": "OPEN",
-    "title": "[P1] Independently audit complete digest coverage before parent closure"
+    "state": "CLOSED",
+    "title": "[P3] Independently audit complete digest coverage before parent closure"
    },
    "2545": {
     "state": "CLOSED",
@@ -7324,8 +7324,8 @@
     "title": "[P1] Tensor leaf: consolidate tensor identity sites onto tensor_digests (#2638)"
    },
    "2646": {
-    "state": "OPEN",
-    "title": "[P1] Route 20 byte-digest calls through bytes_sha256hex"
+    "state": "CLOSED",
+    "title": "[P3] Route 20 byte-digest calls through bytes_sha256hex"
    },
    "2647": {
     "state": "CLOSED",
@@ -9173,7 +9173,7 @@
    },
    "3061": {
     "state": "OPEN",
-    "title": "[P1] Remove logical duplication across the PrismaQuant codebase"
+    "title": "[P3] Remove logical duplication across the PrismaQuant codebase"
    },
    "3062": {
     "state": "CLOSED",
@@ -20592,7 +20592,7 @@
     "title": "#5467 Speed up Tessera footprint/format pricing and B2 CPU test suites"
    },
    "5631": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Migrate four tr3_kl_fidelity callers off tools/gold_measurement_fidelity.py pass-through re-export"
    },
    "5632": {
@@ -20756,7 +20756,7 @@
     "title": "merge queue: merged #5608, #5640: [P1] Integrate Tessera T=2 contract v72, v3 row_terms_v1 probes, and lane eligibility (#5602 Order 2) (+1 more)"
    },
    "5669": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Package the gate selector with the graph_impact_imports Bazel library"
    },
    "567": {
@@ -21245,7 +21245,7 @@
    },
    "5779": {
     "state": "OPEN",
-    "title": "[P2] PACT v2: tee up TP=n for larger models"
+    "title": "[P1] PACT v2: tee up TP=n for larger models"
    },
    "578": {
     "state": "CLOSED",
@@ -22340,7 +22340,7 @@
     "title": "Pin Tessera contract v86 (d4cc54645c), attest v84 native_libraries, and align dense pricing"
    },
    "6024": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Exact 4-decoder FP8 dense library map & native_libraries fingerprint polish (follow-up from #6023)"
    },
    "6025": {
@@ -22352,7 +22352,7 @@
     "title": "Split prequeue shard time by measured pool rate and start all shards at once"
    },
    "6027": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Charge an unscaled streamed layer window R+2X, not the scale decode planes (#5978 b)"
    },
    "6028": {
@@ -22440,7 +22440,7 @@
     "title": "merge queue: merged #6030: Tighten routed class fit-arm and class_count evidence (#6014)"
    },
    "6047": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Exact 4-decoder FP8 dense library map; refuse unknown decoders (#6024)"
    },
    "6048": {
@@ -22564,19 +22564,19 @@
     "title": "Remove the python engine mode from allocator-core, anchored-cost and joint-quanta"
    },
    "6076": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Dedupe JSON validation helpers onto existing owners (#3061)"
    },
    "6077": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] Stage 2/4 crashes with KeyError on embedding_format/mtp_formats PACT plans + wire_bytes/priced_workload/bpp mismatch"
    },
    "6078": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] tools/kl_ab.py reports '(matched, validated)' when both arms have residency_readable=False"
    },
    "6079": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] production_recache.py deletes MTP activation_max_abs scales unobserved by replay, shipping 1.0 placeholder at export"
    },
    "608": {
@@ -22584,7 +22584,7 @@
     "title": "Remove COST reads of historical wire bodies"
    },
    "6080": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P1] route.census and route.trace gates read installed runtime_contract.json without require_exact_tessera_runtime_pin"
    },
    "6081": {
@@ -22592,7 +22592,7 @@
     "title": "Record and test the Bzlmod modeling-source path policy"
    },
    "6082": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Share the joint transition receipt lifecycle in the base (PQ #3061)"
    },
    "6083": {
@@ -22604,15 +22604,15 @@
     "title": "merge queue: merged #6075: Remove the python engine mode from allocator-core, anchored-cost and joint-quanta"
    },
    "6085": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Follow what handwritten tools/bazel files load when a production module loads them"
    },
    "6086": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] experiments/pq267_native_panel.py passes three retired aura_cost CLI flags"
    },
    "6087": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "refactor(kneedle): one normalized-chord index for the allocator and the validated frontier (Refs #3061)"
    },
    "6088": {
@@ -22620,7 +22620,7 @@
     "title": "merge queue: merged #6081: Record and test the Bzlmod modeling-source path policy"
    },
    "6089": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Wave 2 PQ-B1: Rust parity and footprint Viterbi cache test speedups (#6031)"
    },
    "609": {
@@ -22628,7 +22628,7 @@
     "title": "Bind COST render loads to prepared SHA receipts"
    },
    "6090": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Refuse route.census and route.trace on contract bytes the serving pin does not bind (#6080)"
    },
    "6091": {
@@ -22636,20 +22636,36 @@
     "title": "merge queue: merged #6083: chore: remove dead re-exports, dead test helpers and a stale CLI hint (#5759, #5740, #5731)"
    },
    "6092": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Retire the pre-#5975 Rust-engine skip guards in 4 parity test files"
    },
    "6093": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] allocator_solver.py: negative excess DP IndexError at fine bit_precision and per-rank double-charge of row activation_bytes under BOUNDARY_V1"
    },
    "6094": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] rust/crates/pq-joint-quanta-rs/src/pysum.rs: py_sum([-0.0]) returns -0.0 instead of +0.0"
    },
    "6095": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Retire the pre-#5975 Rust-engine skip guards in the parity tests"
+   },
+   "6096": {
+    "state": "CLOSED",
+    "title": "Keep calibrated scales the recache replay does not observe (#6079)"
+   },
+   "6097": {
+    "state": "CLOSED",
+    "title": "kl_ab: refuse an arm whose residency_readable is not true (#6078)"
+   },
+   "6098": {
+    "state": "CLOSED",
+    "title": "Tests: share catalog, packed-union and campaign fixtures (Wave 2 PQ-B2)"
+   },
+   "6099": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6087: refactor(kneedle): one normalized-chord index for the allocator and the validated frontier (Refs #3061)"
    },
    "61": {
     "state": "CLOSED",
@@ -22659,41 +22675,433 @@
     "state": "CLOSED",
     "title": "Expose GLM53 NoPE runtime flags in the TR3 scorer"
    },
+   "6100": {
+    "state": "CLOSED",
+    "title": "Measure and price PACT plans that have embedding and MTP sidecars (#6077)"
+   },
+   "6101": {
+    "state": "CLOSED",
+    "title": "fix(pq-joint-quanta-rs): py_sum zero sums are +0.0 as CPython sum (#6094)"
+   },
+   "6102": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6090: Refuse route.census and route.trace on contract bytes the serving pin does not bind (#6080)"
+   },
+   "6103": {
+    "state": "CLOSED",
+    "title": "Correct two edge defects in allocator_solver (#6093)"
+   },
+   "6104": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6097: kl_ab: refuse an arm whose residency_readable is not true (#6078)"
+   },
+   "6105": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6089: Wave 2 PQ-B1: Rust parity and footprint Viterbi cache test speedups (#6031)"
+   },
+   "6106": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6096: Keep calibrated scales the recache replay does not observe (#6079)"
+   },
+   "6107": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6098: Tests: share catalog, packed-union and campaign fixtures (Wave 2 PQ-B2)"
+   },
+   "6108": {
+    "state": "CLOSED",
+    "title": "[P2] Enforce exact Tessera serving runtime pin in serving_profiles._load_pinned_lane_tables and tessera_lane.allocation_rung_allowability"
+   },
+   "6109": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6100: Measure and price PACT plans that have embedding and MTP sidecars (#6077)"
+   },
    "611": {
     "state": "CLOSED",
     "title": "Expose GLM53 NoPE runtime flags in TR3 scorer"
+   },
+   "6110": {
+    "state": "CLOSED",
+    "title": "Retire the pre-#5975 Rust-engine skip guards in 6 more parity test files"
+   },
+   "6111": {
+    "state": "CLOSED",
+    "title": "Refresh gate_durations.json from a post-merge record (Refs #6005)"
+   },
+   "6112": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6076: Dedupe JSON validation helpers onto existing owners (#3061)"
+   },
+   "6113": {
+    "state": "CLOSED",
+    "title": "Retire the pq267 native panel probe step (#6086)"
+   },
+   "6114": {
+    "state": "CLOSED",
+    "title": "Share the gold serve-image resolver in gold_engine_options (#3061)"
+   },
+   "6115": {
+    "state": "CLOSED",
+    "title": "Exact Tessera pin parity in route-status and allowability readers (#6108)"
+   },
+   "6116": {
+    "state": "CLOSED",
+    "title": "Retire the pre-#5975 Rust-engine skip guards in 6 more parity test files"
+   },
+   "6117": {
+    "state": "CLOSED",
+    "title": "recache: a preserved activation max-abs alias of a measured owner makes recipe_activation_max_abs refuse"
+   },
+   "6118": {
+    "state": "CLOSED",
+    "title": "tessera_route_receipt: check the runtime pin on one read of the contract bytes, before the parse"
+   },
+   "6119": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6103: Correct two edge defects in allocator_solver (#6093)"
    },
    "612": {
     "state": "CLOSED",
     "title": "Bound retained joint COST windows and seal their actual read schedule"
    },
+   "6120": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6095: Retire the pre-#5975 Rust-engine skip guards in the parity tests"
+   },
+   "6121": {
+    "state": "CLOSED",
+    "title": "Compare recipe owners when recache preserves unobserved scales (#6117)"
+   },
+   "6122": {
+    "state": "CLOSED",
+    "title": "Check the Tessera pin on one read of the contract bytes (#6118)"
+   },
+   "6123": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6116: Retire the pre-#5975 Rust-engine skip guards in 6 more parity test files"
+   },
+   "6124": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6101: fix(pq-joint-quanta-rs): py_sum zero sums are +0.0 as CPython sum (#6094)"
+   },
+   "6125": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6113: Retire the pq267 native panel probe step (#6086)"
+   },
+   "6126": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6115: Exact Tessera pin parity in route-status and allowability readers (#6108)"
+   },
+   "6127": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6114: Share the gold serve-image resolver in gold_engine_options (#3061)"
+   },
+   "6128": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6121: Compare recipe owners when recache preserves unobserved scales (#6117)"
+   },
+   "6129": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6082: Share the joint transition receipt lifecycle in the base (PQ #3061)"
+   },
    "613": {
     "state": "CLOSED",
     "title": "Key the GLM-5.3 probe to census rows and close census wires without a joint handoff"
+   },
+   "6130": {
+    "state": "CLOSED",
+    "title": "Import tr3_kl_fidelity from prismaquant.measurement_fidelity (#5631)"
+   },
+   "6131": {
+    "state": "CLOSED",
+    "title": "Route 14 tool sorted-json calls onto digests profiles (#1301 slice 2)"
+   },
+   "6132": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6122: Check the Tessera pin on one read of the contract bytes (#6118)"
+   },
+   "6133": {
+    "state": "CLOSED",
+    "title": "Use digests.is_sha256hex for bare SHA-256 checks in seven modules (#3061)"
+   },
+   "6134": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6130: Import tr3_kl_fidelity from prismaquant.measurement_fidelity (#5631)"
+   },
+   "6135": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6131: Route 14 tool sorted-json calls onto digests profiles (#1301 slice 2)"
+   },
+   "6136": {
+    "state": "CLOSED",
+    "title": "Route slice-1 package JSON writers onto digests profiles; close #2646"
+   },
+   "6137": {
+    "state": "CLOSED",
+    "title": "[P3] Rewrite README.md for PACT v2, Rust engines, hardware tiering, and Bazel/BuildBuddy CI"
+   },
+   "6138": {
+    "state": "CLOSED",
+    "title": "refactor: five strict-JSON readers use contract_checks.strict_json_loads"
+   },
+   "6139": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6133: Use digests.is_sha256hex for bare SHA-256 checks in seven modules (#3061)"
    },
    "614": {
     "state": "CLOSED",
     "title": "Test the sealed COST read schedule inside real streamed retained COST"
    },
+   "6140": {
+    "state": "CLOSED",
+    "title": "docs: rewrite README.md for PACT v2, Rust engines, hardware tiering, and Bazel CI (#6137)"
+   },
+   "6141": {
+    "state": "CLOSED",
+    "title": "Route five package modules onto digest owners (#2542 slice 3)"
+   },
+   "6142": {
+    "state": "CLOSED",
+    "title": "Share the gold LLM loading in gold_engine_options (#3061)"
+   },
+   "6143": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6111: Refresh gate_durations.json from a post-merge record (Refs #6005)"
+   },
+   "6144": {
+    "state": "CLOSED",
+    "title": "Route 14 tool hashlib calls onto digests owners (#2542)"
+   },
+   "6145": {
+    "state": "CLOSED",
+    "title": "Route 24 tool bench digest calls onto digests owners (#2542)"
+   },
+   "6146": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6142: Share the gold LLM loading in gold_engine_options (#3061)"
+   },
+   "6147": {
+    "state": "CLOSED",
+    "title": "[P2+] Wave 3 stage2 and export-arm repeat static route uploads, per-operator GPU waits and serial NFS link calls"
+   },
+   "6148": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6138: refactor: five strict-JSON readers use contract_checks.strict_json_loads"
+   },
+   "6149": {
+    "state": "CLOSED",
+    "title": "[P1] Stage 1 layer-major waits on row reads and plane I/O while the GPU has no work (Qwen4-35B Wave 2)"
+   },
    "615": {
     "state": "CLOSED",
     "title": "E4M3 first-artifact arm cannot export: census interpolated-rung guard is uncalled, and visual BF16 rows reach the Tessera planner"
+   },
+   "6150": {
+    "state": "CLOSED",
+    "title": "Remove repeated Wave 3 stage2 and export-arm work"
+   },
+   "6151": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6136: Route slice-1 package JSON writers onto digests profiles; close #2646"
+   },
+   "6152": {
+    "state": "CLOSED",
+    "title": "[P1] Stage 1 layer-major: parallel row reads, group write-behind, one cotangent slot (#6149)"
+   },
+   "6153": {
+    "state": "CLOSED",
+    "title": "Route 18 standalone and gold-producer digest calls onto digests profiles (#2543)"
+   },
+   "6154": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6140: docs: rewrite README.md for PACT v2, Rust engines, hardware tiering, and Bazel CI (#6137)"
+   },
+   "6155": {
+    "state": "CLOSED",
+    "title": "[P2+] Qwen4 full attention: a per-query Python loop in the image's indexer costs 0.79 s for each 8 x 512 layer call"
+   },
+   "6156": {
+    "state": "CLOSED",
+    "title": "[P2+] Qwen4 QSA indexer: skip the per-query key selection loop where it changes nothing (#6155)"
+   },
+   "6157": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6150: Remove repeated Wave 3 stage2 and export-arm work"
+   },
+   "6158": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6141: Route five package modules onto digest owners (#2542 slice 3)"
+   },
+   "6159": {
+    "state": "CLOSED",
+    "title": "Move four package files onto digests owners (#1301, #2541)"
    },
    "616": {
     "state": "CLOSED",
     "title": "Wire the census LOO-band guard and project the planner layer config (E4M3 first artifact)"
    },
+   "6160": {
+    "state": "OPEN",
+    "title": "Harden select_visible_keys install guard to check POSITIONAL_OR_KEYWORD kinds"
+   },
+   "6161": {
+    "state": "CLOSED",
+    "title": "[P1] Wave 3 PACT blockers: CPU-only embedding export, missing Rust engine mount, double solve replay"
+   },
+   "6162": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6156: [P2+] Qwen4 QSA indexer: skip the per-query key selection loop where it changes nothing (#6155)"
+   },
+   "6163": {
+    "state": "OPEN",
+    "title": "Capture caller CUDA stream / event in LayerMajor _Overlap.put for non-default stream safety"
+   },
+   "6164": {
+    "state": "CLOSED",
+    "title": "[P1] Wave 3 PACT blockers: Spark GPU export-arm, Rust engine mount, one solve replay"
+   },
+   "6165": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6152: [P1] Stage 1 layer-major: parallel row reads, group write-behind, one cotangent slot (#6149)"
+   },
+   "6166": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6144: Route 14 tool hashlib calls onto digests owners (#2542)"
+   },
+   "6167": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6145: Route 24 tool bench digest calls onto digests owners (#2542)"
+   },
+   "6168": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6153: Route 18 standalone and gold-producer digest calls onto digests profiles (#2543)"
+   },
+   "6169": {
+    "state": "CLOSED",
+    "title": "[P2] Harden CUDA export per-arm catalog mounts, frozen package sidecar audit, and launcher rust_root overlap check"
+   },
    "617": {
     "state": "CLOSED",
     "title": "Hash uncached source shards in parallel"
+   },
+   "6170": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6164: [P1] Wave 3 PACT blockers: Spark GPU export-arm, Rust engine mount, one solve replay"
+   },
+   "6171": {
+    "state": "OPEN",
+    "title": "[P2] Stage 1: a priced reverse layer takes 357 s at 25-47 W and the log does not show where (Qwen4-35B, after #6152 and #6156)"
+   },
+   "6172": {
+    "state": "CLOSED",
+    "title": "[P0] Stage 1 refuses a scored lm_head at sequence_batch 8: the head pass and its memory charge scale with the batch"
+   },
+   "6173": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6159: Move four package files onto digests owners (#1301, #2541)"
+   },
+   "6174": {
+    "state": "CLOSED",
+    "title": "[P0] Stage 1: run the output head one sequence per call and charge it for one (#6172)"
+   },
+   "6175": {
+    "state": "CLOSED",
+    "title": "[P2] Harden CUDA export mounts and package sidecar audit; freeze arms on the IO pool"
+   },
+   "6176": {
+    "state": "CLOSED",
+    "title": "Ratchet duplication baseline and publish #2544 digest closure audit (#1301)"
+   },
+   "6177": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6176: Ratchet duplication baseline and publish #2544 digest closure audit (#1301)"
+   },
+   "6178": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6174: [P0] Stage 1: run the output head one sequence per call and charge it for one (#6172)"
+   },
+   "6179": {
+    "state": "CLOSED",
+    "title": "[P1] PACT `package` and `compare-variants` refuse `optimum` Stage 3 cases, so Qwen4 Wave 4 cannot package"
    },
    "618": {
     "state": "CLOSED",
     "title": "build_source_checkpoint_identity hashes uncached source shards serially"
    },
+   "6180": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6175: [P2] Harden CUDA export mounts and package sidecar audit; freeze arms on the IO pool"
+   },
+   "6181": {
+    "state": "CLOSED",
+    "title": "[P1] Package and compare verified `optimum` Stage 3 cases (#6179)"
+   },
+   "6182": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6085: Follow what handwritten tools/bazel files load when a production module loads them"
+   },
+   "6183": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6181: [P1] Package and compare verified `optimum` Stage 3 cases (#6179)"
+   },
+   "6184": {
+    "state": "CLOSED",
+    "title": "[P1] The plan serving image has stale Tessera 5d683aa93ccb, and no stage accepts an audited serving-image upgrade"
+   },
+   "6185": {
+    "state": "CLOSED",
+    "title": "Serve an audited upgrade of the plan serving image, and verify cached units with their producer (#6184)"
+   },
+   "6186": {
+    "state": "OPEN",
+    "title": "[P2] Split/compact 1.19 GB wire_catalog.json (F11) and avoid Stage 4 NFS teacher-window copies (F12)"
+   },
+   "6187": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6047: Exact 4-decoder FP8 dense library map; refuse unknown decoders (#6024)"
+   },
+   "6188": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6185: Serve an audited upgrade of the plan serving image, and verify cached units with their producer (#6184)"
+   },
+   "6189": {
+    "state": "CLOSED",
+    "title": "Pin Tessera contract v87 for the Qwen4 serving image"
+   },
    "619": {
     "state": "CLOSED",
     "title": "Pin the routed E2M1_K2 admission to the pinned Tessera contract (A4 class on GLM-5.3-Flash)"
+   },
+   "6190": {
+    "state": "CLOSED",
+    "title": "Pin Tessera contract v87 for the Qwen4 serving image"
+   },
+   "6191": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6190: Pin Tessera contract v87 for the Qwen4 serving image"
+   },
+   "6192": {
+    "state": "CLOSED",
+    "title": "Prune packaged catalog/ shards to frontier-referenced (block, format) entries"
+   },
+   "6193": {
+    "state": "CLOSED",
+    "title": "Prune catalog shards to the union of edition frontiers"
+   },
+   "6194": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6193: Prune catalog shards to the union of edition frontiers"
+   },
+   "6195": {
+    "state": "OPEN",
+    "title": "[P2] Stage 2 placements: emit multi-transition blocked placements covering all reachable cross-family structural edges"
+   },
+   "6196": {
+    "state": "OPEN",
+    "title": "[P1] On-policy / self-sampled calibration & disjoint held-out eval traces for PACT campaigns"
+   },
+   "6197": {
+    "state": "OPEN",
+    "title": "[P2] Platform-agnostic UMA-aware memory/cache tiering (Host Pinned RAM / 100G RDMA / NVMe spill + optional companion PLE)"
    },
    "62": {
     "state": "CLOSED",
@@ -27834,7 +28242,7 @@
     "title": "merge queue: merged #1763: #1571 [P2] Bound CPU audit and compile test cost under the PB inventory runtime"
    },
    "1776": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Reuse AST scans during Bazel generation"
    },
    "1777": {
@@ -29658,7 +30066,7 @@
     "title": "[P1] Add exporter-owned activation_contract in serving_plan.v1, tessera_activation_v1 old-reader refusal, and mixed-checkpoint wire reuse (Order 3)"
    },
    "2186": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "#1184 [P2] Keep single receipt owner; refuse empty traces, unbound intake, and silent conflict drops"
    },
    "2187": {
@@ -31114,7 +31522,7 @@
     "title": "[P2] Initialize the standalone serving package before a merge"
    },
    "2513": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Prevent xdist workers from racing on the Bazel TL3b diagnostic snapshot"
    },
    "2514": {
@@ -31234,7 +31642,7 @@
     "title": "[P1] Reach parser rounds canonical ratios before checking exact representability"
    },
    "2540": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Route census _capability_or_none reads device capability from ordinal 0 instead of current_device()"
    },
    "2541": {
@@ -31270,7 +31678,7 @@
     "title": "merge queue: merged #2546: perf(tcq_fused): coalesced CUDA C++ coset TCQ trellis path and Triton barrier fix (Wave-4 PR 1)"
    },
    "2549": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] FusedRoutedWindowMoE retains unread 8 B `counters` buffer on one-class uniform adapters after #2412 C1"
    },
    "255": {
@@ -31394,7 +31802,7 @@
     "title": "[P2] Cached-input identity reads and hashes each Hessian again for each format in wire-shard"
    },
    "2577": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Three test helpers each write the Hessian reference document"
    },
    "2578": {
@@ -31458,7 +31866,7 @@
     "title": "[P2] Serving-lane JIT build directories omit the torch and Python versions"
    },
    "2591": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Bazel evidence drops relative import_module constants without failing closed"
    },
    "2592": {
@@ -31598,7 +32006,7 @@
     "title": "Harden Metal plane validators and cover widened Qwen4 harvesting rungs (Refs #2567)"
    },
    "2622": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] vocab_swap writes trellis_input_global_scale as scalar () instead of (1,) like export_serving"
    },
    "2623": {
@@ -31658,7 +32066,7 @@
     "title": "merge queue: checking #2601 on master (47e1091), stacked on #2597 and #2582"
    },
    "2636": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Write TL3b xdist snapshot from controller only and fail closed on worker loss (Fixes #2513)"
    },
    "2637": {
@@ -31790,7 +32198,7 @@
     "title": "RDNA4 BF16 DPP row_shr decode and multi-role strided direct-write (#2482)"
    },
    "2666": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] wire._columns_from_packed silently coerces float rates (e.g. 2.0) to int64 instead of raising TypeError"
    },
    "2667": {
@@ -31822,7 +32230,7 @@
     "title": "[P2] Measure dense_k_split_bandwidth on small-row non-wide roles at M > 128 (prefill regime)"
    },
    "2673": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Pass library= to dense_k_split in bench/oracle helpers and isolate TESSERA_ROUTED_FUSED_WIDE in unit test"
    },
    "2674": {
@@ -32290,7 +32698,7 @@
     "title": "Fix two RDNA gates that are red on ROCm 7.2.4 / gfx1201 (#2600, #2544)"
    },
    "2779": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Batch block_ldl's per-block triangular solves into one call (Refs #2461)"
    },
    "278": {
@@ -32402,7 +32810,7 @@
     "title": "Keep an installed vLLM's utils module under the MoE protocol stubs (#2709)"
    },
    "2803": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P3] Give the routed FP8 T2 TP1 refusal one home (cross-repo caller)"
    },
    "2804": {
@@ -32534,7 +32942,7 @@
     "title": "merge queue: merged #2831: Refresh full target durations from post-merge run 48269679138 (#2605)"
    },
    "2833": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Refuse a BODY rate that is not an integer at both ends (Fixes #2666)"
    },
    "2834": {
@@ -32542,11 +32950,11 @@
     "title": "Project nothing for zero routes in the routed E2M1 lane (Fixes #2639)"
    },
    "2835": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Leave out bytes-lane targets that cannot collect a test without torch (#2806)"
    },
    "2836": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Serve Metal dense M > 4 by P1 and remove the dense P2 path (1.08\u20132.84\u00d7 in the mlx-lm regime)"
    },
    "2837": {
@@ -32554,11 +32962,11 @@
     "title": "merge queue: merged #2834: Project nothing for zero routes in the routed E2M1 lane (Fixes #2639)"
    },
    "2838": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Price the dense split at each launch's library in the benches and pin it (Fixes #2673)"
    },
    "2839": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "Wave 2 TS-B1: share audit trellis solves, dense bundles, refit-free guard fixtures (#2806)"
    },
    "284": {
@@ -32566,36 +32974,264 @@
     "title": "Post-merge audit prose batch; FUSED_INPUT_SCALE_ULP is declared policy (#283)"
    },
    "2840": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Harden span-1 replay_body for memory >= 9 and refuse S6B (base=254, d=1) fp32 overflow"
    },
    "2841": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Harden CHANNEL scale landing overflow, S6B all-zero group amax, and unified TCQ non-finite refusal"
    },
    "2842": {
-    "state": "OPEN",
+    "state": "CLOSED",
     "title": "[P2] Guard CUDA E2M1 LUT bytes to 0..126 finite UE4M3 range and handle exact peak in matched_reach"
+   },
+   "2843": {
+    "state": "CLOSED",
+    "title": "[P3] gate_budget.json keeps a slow budget for the removed joined-encode [2] case"
+   },
+   "2844": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2838: Price the dense split at each launch's library in the benches and pin it (Fixes #2673)"
+   },
+   "2845": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2833 on master (34e585d), stacked on #2838"
+   },
+   "2846": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2836 on master (a4ba5b2), stacked on #2833"
+   },
+   "2847": {
+    "state": "CLOSED",
+    "title": "[P3] Schema D2 states the refinement nibble order opposite to the SCALE_REFINE plane bytes"
+   },
+   "2848": {
+    "state": "CLOSED",
+    "title": "fix(wire): guard span-1 replay_body for memory >= 9 and refuse S6B (254, d=1) overflow (#2840)"
+   },
+   "2849": {
+    "state": "CLOSED",
+    "title": "Share identical trellis solves across routed pricing exports"
    },
    "285": {
     "state": "CLOSED",
     "title": "[P3] build_forest on the 65536-value / arity-2 serialisable grids reached ~73 GB RSS; cell and allocation not characterised"
    },
+   "2850": {
+    "state": "CLOSED",
+    "title": "fix(encode): refuse CHANNEL landing overflow, handle all-zero S6B groups, and unify non-finite check (#2841)"
+   },
+   "2851": {
+    "state": "CLOSED",
+    "title": "Replay baseline CPU window solves in the encoder identity's moved-digest tests (Refs #2806)"
+   },
+   "2852": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2833 on master (34e585d), stacked on #2838"
+   },
+   "2853": {
+    "state": "CLOSED",
+    "title": "fix(e2m1): guard CUDA LUT bytes to 0..126 finite UE4M3 and handle exact peak in matched_reach (#2842)"
+   },
+   "2854": {
+    "state": "CLOSED",
+    "title": "Drop stale gate budgets (#2843) and use scale_refit=0 on passthrough fixture (Refs #2806)"
+   },
+   "2855": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2839 + #2851 + #2835 together on master (a4ba5b2), stacked on #2833 and #2836"
+   },
+   "2856": {
+    "state": "CLOSED",
+    "title": "[P0] A finite CHANNEL row whose fp32 rms overflows lands on the 2^-14 floor with no error"
+   },
+   "2857": {
+    "state": "CLOSED",
+    "title": "[P2] The byte-baseline audit has no S6b row with an all-zero group"
+   },
+   "2858": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2836 + #2835 + #2839 + #2851 together on master (a4ba5b2)"
+   },
+   "2859": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2850, #2848: fix(encode): refuse CHANNEL landing overflow, handle all-zero S6B groups, and unify non-finite check (#2841) (+1 more)"
+   },
    "286": {
     "state": "CLOSED",
     "title": "[P0] Supplied FP32 diagonals pass the invertibility guard before FP16 serialization changes their meaning"
+   },
+   "2860": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2836, #2835, #2839, #2851: Serve Metal dense M > 4 by P1 and remove the dense P2 path (1.08\u20132.84\u00d7 in the mlx-lm regime) (+3 more)"
+   },
+   "2861": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2853, #2849: fix(e2m1): guard CUDA LUT bytes to 0..126 finite UE4M3 and handle exact peak in matched_reach (#2842) (+1 more)"
+   },
+   "2862": {
+    "state": "CLOSED",
+    "title": "[P2] A gate_budget.json edit reruns every Bazel test target"
+   },
+   "2863": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2833 on master (edbcdfc), stacked on #2853 and #2849"
+   },
+   "2864": {
+    "state": "OPEN",
+    "title": "[P2] test_joined_expert...[5] times out at 535.5 s under BuildBuddy contention and dequeues merge batches"
+   },
+   "2865": {
+    "state": "CLOSED",
+    "title": "[P3] Hosted gate_run.py runner has no caller since the Bazel gate"
+   },
+   "2866": {
+    "state": "CLOSED",
+    "title": "Keep gate_budget.json out of every test target's inputs"
+   },
+   "2867": {
+    "state": "CLOSED",
+    "title": "fix(census): read current_device() in _capability_or_none instead of ordinal 0 (#2540)"
+   },
+   "2868": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2833: Refuse a BODY rate that is not an integer at both ends (Fixes #2666)"
+   },
+   "2869": {
+    "state": "CLOSED",
+    "title": "Memoize repeated CPU trellis solves in tied-vocab and FP8 t2 tests"
    },
    "287": {
     "state": "CLOSED",
     "title": "[P1] Public PlanePromotion construction publishes failed eligibility checks as promoted"
    },
+   "2870": {
+    "state": "CLOSED",
+    "title": "fix(encode): overflow-safe CHANNEL rms, S6b zero-group byte baseline, and D2 nibble doc (#2856, #2857, #2847)"
+   },
+   "2871": {
+    "state": "OPEN",
+    "title": "[P3] A nonzero CHANNEL row whose fp32 squares underflow gets rms 0 and lands on the 2^-14 floor with no error"
+   },
+   "2872": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2869: Memoize repeated CPU trellis solves in tied-vocab and FP8 t2 tests"
+   },
+   "2873": {
+    "state": "CLOSED",
+    "title": "[P2] Cache and optimize pure-Python GAUSSIAN_SOURCE fallback in src/tessera/alphabet.py (bit-exact)"
+   },
+   "2874": {
+    "state": "CLOSED",
+    "title": "Memoize repeated CPU trellis solves in merged linear partitions tests"
+   },
+   "2875": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2866: Keep gate_budget.json out of every test target's inputs"
+   },
+   "2876": {
+    "state": "CLOSED",
+    "title": "alphabet: cache GAUSSIAN_SOURCE unit quantiles, stop bisection at its fixed point"
+   },
+   "2877": {
+    "state": "CLOSED",
+    "title": "Keep the dense GEMV to M = 8 on units at least 2048 rows and cols"
+   },
+   "2878": {
+    "state": "OPEN",
+    "title": "[P1] TCQ body has no non-finite cost refusal; CUDA J=1 kernel reads past the anchor table on NaN"
+   },
+   "2879": {
+    "state": "CLOSED",
+    "title": "Move the CPU trellis memo into a leaf test module"
+   },
    "288": {
     "state": "CLOSED",
     "title": "[P2] Valid zero-KL controls produce an undefined infinite ratio and nonstandard JSON receipts"
    },
+   "2880": {
+    "state": "OPEN",
+    "title": "Refuse a non-finite TCQ path cost; keep the J=1 CUDA traceback in its table (#2878)"
+   },
+   "2881": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #2877 on master (bb10e65)"
+   },
+   "2882": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2870: fix(encode): overflow-safe CHANNEL rms, S6b zero-group byte baseline, and D2 nibble doc (#2856, #2857, #2847)"
+   },
+   "2883": {
+    "state": "CLOSED",
+    "title": "[P3] pytest_population.require_population has no caller after the hosted gate retired"
+   },
+   "2884": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2877: Keep the dense GEMV to M = 8 on units at least 2048 rows and cols"
+   },
+   "2885": {
+    "state": "CLOSED",
+    "title": "Retire the hosted gate_run.py runner and gate_actions.py aggregator"
+   },
+   "2886": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2854, #2874, #2879, #2876: Drop stale gate budgets (#2843) and use scale_refit=0 on passthrough fixture (Refs #2806) (+3 more)"
+   },
+   "2887": {
+    "state": "CLOSED",
+    "title": "test: one writer for the Hessian reference document"
+   },
+   "2888": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2867: fix(census): read current_device() in _capability_or_none instead of ordinal 0 (#2540)"
+   },
+   "2889": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2885: Retire the hosted gate_run.py runner and gate_actions.py aggregator"
+   },
    "289": {
     "state": "CLOSED",
     "title": "Say what a ratio over a zero control is, once, and in JSON"
+   },
+   "2890": {
+    "state": "CLOSED",
+    "title": "Give the routed FP8 T2 TP1 refusal one home"
+   },
+   "2891": {
+    "state": "CLOSED",
+    "title": "Refresh gate timings from Bazel test.xml receipts"
+   },
+   "2892": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2887: test: one writer for the Hessian reference document"
+   },
+   "2893": {
+    "state": "CLOSED",
+    "title": "refactor: delete unused require_population and inline is_controller"
+   },
+   "2894": {
+    "state": "CLOSED",
+    "title": "[P3] Rewrite README.md for contract v86, multi-architecture backends, Rust engines, and Bazel/BuildBuddy CI"
+   },
+   "2895": {
+    "state": "CLOSED",
+    "title": "[P2] decode_controller refusal of a wrong role, schema or type has no test"
+   },
+   "2896": {
+    "state": "CLOSED",
+    "title": "docs: rewrite README.md for contract v86, multi-architecture backends, Rust engines, and Bazel CI (#2894)"
+   },
+   "2897": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2890: Give the routed FP8 T2 TP1 refusal one home"
+   },
+   "2898": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2891: Refresh gate timings from Bazel test.xml receipts"
+   },
+   "2899": {
+    "state": "CLOSED",
+    "title": "Bazel evidence: resolve relative import_module constants, reuse the scanner"
    },
    "29": {
     "state": "CLOSED",
@@ -32605,17 +33241,77 @@
     "state": "CLOSED",
     "title": "[P1] conftest's xdist-only pytest_testnodedown hook breaks collection without xdist; CI 'pure' job red since 23288e1"
    },
+   "2900": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2893: refactor: delete unused require_population and inline is_controller"
+   },
+   "2901": {
+    "state": "OPEN",
+    "title": "[P2] tessera-graph-rs refuses an unmatched relative importer name by panic, which a backtrace can clip"
+   },
+   "2902": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2896: docs: rewrite README.md for contract v86, multi-architecture backends, Rust engines, and Bazel CI (#2894)"
+   },
+   "2903": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2899: Bazel evidence: resolve relative import_module constants, reuse the scanner"
+   },
    "2904": {
     "state": "OPEN",
     "title": "[P1] Support TESSERA_LOAD_BUILT retained loader for tessera_multi_term_nvfp4 (nvfp4_quant.py)"
+   },
+   "2905": {
+    "state": "OPEN",
+    "title": "[P1] Accept embed_tokens in --cached-units and support blob-path cached-unit manifests"
    },
    "2906": {
     "state": "OPEN",
     "title": "[P1] FusedRoutedE2M1MoE.from_bundles calls validate_gate_up_schedule without E2M1 arity=2 (crashes on q256 < 256)"
    },
+   "2907": {
+    "state": "CLOSED",
+    "title": "Contract v87: publish Qwen4 GB10 serving and construction receipts"
+   },
+   "2908": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2907: Contract v87: publish Qwen4 GB10 serving and construction receipts"
+   },
+   "2909": {
+    "state": "OPEN",
+    "title": "[P1] Output-channel Fisher (hout_diag) row weighting through scale_channel and window_viterbi (extending encode.py row_weight)"
+   },
    "291": {
     "state": "CLOSED",
     "title": "[P1] Finalize each worker source identity before xdist sends workerfinished"
+   },
+   "2910": {
+    "state": "OPEN",
+    "title": "[P2] Streaming routing-weighted per-expert MoE Hessians (eps + router_weight) \u2014 2-layer A/B gate"
+   },
+   "2911": {
+    "state": "OPEN",
+    "title": "[P2] Blackwell (sm_120/sm_121) & RDNA4 decode kernel ncu roofline audit + strict FP32 epilogue scale folding"
+   },
+   "2912": {
+    "state": "OPEN",
+    "title": "[P2] TP-agnostic tile-boundary wire sharding (Tensor.narrow layout for TP=1/2/4/8)"
+   },
+   "2913": {
+    "state": "OPEN",
+    "title": "[P2] Pinned-host mapping fails closed on the gfx1201 serve image: hipHostGetDevicePointer is RTLD_LOCAL"
+   },
+   "2914": {
+    "state": "OPEN",
+    "title": "[P2] encoder_fixture_id has no hout_diag fixture, so weighted-encode arithmetic is invisible to the behaviour identity"
+   },
+   "2915": {
+    "state": "OPEN",
+    "title": "[P2] rocprofv3 hardware counters read 0 on celestia gfx1201 (SQ, GL2C, derived); only SQ_WAVES/SQ_BUSY_CYCLES/GRBM_GUI_ACTIVE work"
+   },
+   "2916": {
+    "state": "OPEN",
+    "title": "[P2] Encoder bytes on gfx1201 differ from the pinned encoder-identity digests (test_slice_unit)"
    },
    "292": {
     "state": "CLOSED",

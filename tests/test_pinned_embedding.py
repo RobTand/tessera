@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import mmap
+import re
 import sys
 import types
 from types import SimpleNamespace
@@ -927,3 +928,130 @@ def test_cuda_live_topology_and_discrete_uva_graph_replay(monkeypatch):
             graph.replay()
             assert torch.equal(static_out, ref_gpu[static_ids.long()])
         del graph, static_out, static_ids, layer, method
+
+
+_DISCRETE = SimpleNamespace(
+    device="cuda:0", backend="cuda", is_integrated=False,
+    can_map_host_memory=True, discrete_mapped_host=True, reason="verified discrete GPU",
+)
+
+
+@pytest.mark.parametrize("org, tp, pad_to, expected", [
+    (1000, 1, 64, [(0, 1000)]),
+    (1000, 8, 64, [(0, 128), (128, 256), (256, 384), (384, 512), (512, 640), (640, 768), (768, 896), (896, 1000)]),
+    (130, 8, 64, [(0, 24), (24, 48), (48, 72), (72, 96), (96, 120), (120, 130), (130, 130), (130, 130)]),
+    (96, 2, 64, [(0, 64), (64, 96)]),
+])
+def test_vocab_shard_reproduces_vllm_padded_vocabulary_ranges(org, tp, pad_to, expected):
+    from tessera.serving.pinned_embedding import vocab_shard
+
+    assert [vocab_shard(org, rank, tp, pad_to) for rank in range(tp)] == expected
+
+
+def test_vocab_shard_refuses_a_padded_vocabulary_that_does_not_divide():
+    from tessera.serving.pinned_embedding import vocab_shard
+
+    with pytest.raises(ValueError, match="vocabulary of 64 rows padded to 64 cannot shard for rank 0 of 3"):
+        vocab_shard(64, 0, 3)
+
+
+def _gather_ids(vocab, device="cpu"):
+    edges = sorted({0, 1, vocab - 1, *range(23, vocab, 24), *range(24, vocab, 24), *range(127, vocab, 128)})
+    return torch.tensor(edges[: (len(edges) // 4) * 4], dtype=torch.int64, device=device).view(4, -1)
+
+
+@pytest.mark.parametrize("vocab", [1000, 130])
+def test_partitioned_host_gather_tp_1_2_4_8_matches_each_rank_and_sums_to_the_full_table(vocab):
+    from tessera.serving.pinned_embedding import PartitionedHostGather, vocab_shard
+
+    gen = torch.Generator().manual_seed(vocab)
+    full = torch.randn(vocab, 64, generator=gen, dtype=torch.float32).bfloat16()
+    ids = _gather_ids(vocab)
+    for tp in (1, 2, 4, 8):
+        total = torch.zeros(*ids.shape, 64, dtype=torch.bfloat16)
+        for rank in range(tp):
+            gather = PartitionedHostGather(full, tp_rank=rank, tp_size=tp, target_device="cpu", topology=_DISCRETE)
+            start, stop = vocab_shard(vocab, rank, tp)
+            expected = torch.zeros(*ids.shape, 64, dtype=torch.bfloat16)
+            owned = (ids >= start) & (ids < stop)
+            expected[owned] = full[ids[owned]]
+            out = gather(ids)
+            assert torch.equal(out, expected), (vocab, tp, rank)
+            total += out
+        assert torch.equal(total, full[ids]), (vocab, tp)
+
+
+@pytest.mark.parametrize("bad", [-1, 130])
+@pytest.mark.parametrize("tp, rank", [(1, 0), (8, 3), (8, 7)])
+def test_partitioned_host_gather_refuses_ids_outside_the_global_vocabulary_on_every_rank(tp, rank, bad):
+    from tessera.serving.pinned_embedding import PartitionedHostGather
+
+    gather = PartitionedHostGather(torch.zeros(130, 8, dtype=torch.bfloat16), tp_rank=rank, tp_size=tp,
+                                   target_device="cpu", topology=_DISCRETE)
+    with pytest.raises(RuntimeError, match="embedding token ID outside vocabulary"):
+        gather(torch.tensor([0, bad, 5], dtype=torch.int64))
+
+
+def test_an_empty_rank_still_refuses_float_ids_and_zeroes_valid_ids_it_does_not_own():
+    from tessera.serving.pinned_embedding import PartitionedHostGather
+
+    gather = PartitionedHostGather(torch.ones(130, 8, dtype=torch.bfloat16), tp_rank=7, tp_size=8,
+                                   target_device="cpu", topology=_DISCRETE)
+    assert gather.start == gather.stop == 130
+    with pytest.raises(ValueError, match="embedding token IDs require int32 or int64, got torch.float32"):
+        gather(torch.tensor([0.0, 5.0]))
+    assert torch.equal(gather(torch.tensor([0, 129])), torch.zeros(2, 8, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("reason", [
+    "unified memory GPU (is_integrated=1): host spill frees 0 B",
+    "Apple Silicon MPS uses unified memory; host spill frees 0 B",
+])
+def test_partitioned_host_gather_is_refused_on_unified_memory(reason):
+    from tessera.serving.pinned_embedding import PartitionedHostGather
+
+    uma = SimpleNamespace(discrete_mapped_host=False, reason=reason)
+    with pytest.raises(ValueError, match=re.escape(f"PartitionedHostGather requires a verified discrete GPU ({reason})")):
+        PartitionedHostGather(torch.zeros(128, 8, dtype=torch.bfloat16), tp_rank=0, tp_size=1,
+                              target_device="cpu", topology=uma)
+
+
+def test_cuda_live_partitioned_host_gather_tp_1_2_4_bit_exact_and_graph_replay():
+    if not torch.cuda.is_available():
+        pytest.skip("live partitioned host gather requires a GPU")
+    from tessera.serving.host_topology import detect_host_topology, reset_topology_cache_for_tests
+    from tessera.serving.pinned_embedding import PartitionedHostGather
+
+    reset_topology_cache_for_tests()
+    topo = detect_host_topology(torch.device("cuda"))
+    gen = torch.Generator().manual_seed(7)
+    full = torch.randn(1000, 256, generator=gen, dtype=torch.float32).bfloat16()
+    if getattr(torch.cuda.get_device_properties(0), "is_integrated", 1):
+        assert not topo.discrete_mapped_host
+        with pytest.raises(ValueError, match="requires a verified discrete GPU"):
+            PartitionedHostGather(full, tp_rank=0, tp_size=1, target_device="cuda", topology=topo)
+        pytest.skip(f"unified memory GPU: host gather refused ({topo.reason})")
+    assert topo.discrete_mapped_host, f"expected verified discrete mapped host: {topo.reason}"
+    ids = _gather_ids(1000, device="cuda")
+    reference = full.to("cuda")[ids]
+    for tp in (1, 2, 4):
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_allocated()
+        gathers = [PartitionedHostGather(full, tp_rank=r, tp_size=tp, target_device="cuda", topology=topo)
+                   for r in range(tp)]
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == before, "the host table must hold no device memory"
+        assert torch.equal(sum(g(ids) for g in gathers), reference), tp
+    static_ids = ids.clone()
+    gathers[-1](static_ids)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = gathers[-1](static_ids)
+    for shift in (0, 250, 999):
+        static_ids.copy_((ids + shift) % 1000)
+        graph.replay()
+        owned = (static_ids >= gathers[-1].start) & (static_ids < gathers[-1].stop)
+        expected = torch.zeros_like(reference)
+        expected[owned] = full.to("cuda")[static_ids[owned]]
+        assert torch.equal(static_out, expected), shift

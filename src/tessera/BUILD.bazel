@@ -1175,6 +1175,33 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "moe_hessian_ab",
+    srcs = [
+        "moe_hessian_ab.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":compensate",
+        ":decode",
+        ":errors",
+        ":export",
+        ":moe_hessian_streaming",
+    ],
+)
+
+ts_py_library(
+    name = "moe_hessian_streaming",
+    srcs = [
+        "moe_hessian_streaming.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "moe_layout",
     srcs = [
         "moe_layout.py",
@@ -2088,6 +2115,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/expert_cache",
+    srcs = [
+        "serving/expert_cache.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/tier_store",
+    ],
+)
+
+ts_py_library(
     name = "serving/ext",
     srcs = [
         "serving/ext.py",
@@ -2614,6 +2653,13 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "serving/rdma_numa",
+    srcs = [
+        "serving/rdma_numa.py",
+    ],
+)
+
+ts_py_library(
     name = "serving/rdna_a4_dispatch",
     srcs = [
         "serving/rdna_a4_dispatch.py",
@@ -2899,6 +2945,18 @@ ts_py_library(
         ":vocab_gather",
         ":vocab_geometry",
         ":window_gemm",
+    ],
+)
+
+ts_py_library(
+    name = "serving/tier_store",
+    srcs = [
+        "serving/tier_store.py",
+    ],
+    deps = [
+        ":__init__",
+        ":serving/__init__",
+        ":serving/host_topology",
     ],
 )
 
