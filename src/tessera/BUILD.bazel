@@ -1175,6 +1175,33 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "moe_hessian_ab",
+    srcs = [
+        "moe_hessian_ab.py",
+    ],
+    deps = [
+        ":__init__",
+        ":alphabet",
+        ":compensate",
+        ":decode",
+        ":errors",
+        ":export",
+        ":moe_hessian_streaming",
+    ],
+)
+
+ts_py_library(
+    name = "moe_hessian_streaming",
+    srcs = [
+        "moe_hessian_streaming.py",
+    ],
+    deps = [
+        ":__init__",
+        ":errors",
+    ],
+)
+
+ts_py_library(
     name = "moe_layout",
     srcs = [
         "moe_layout.py",
