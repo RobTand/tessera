@@ -357,6 +357,9 @@ class CachedUnitIdentity:
 
     def _call_derive(self, weight, unit_name: str, unit, grid, q256: int, *,
                      activation, row_slice=None, parent_rows=None) -> dict:
+        if row_slice is not None and weight.shape[0] != row_slice[1]:
+            name = ActivationSource.unit_name(unit_name)
+            raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
         if row_slice is None and parent_rows is None:
             return self._derive(weight, unit_name, unit, grid, q256, activation=activation)
         import inspect
@@ -365,7 +368,7 @@ class CachedUnitIdentity:
         if accepts_slice:
             return self._derive(weight, unit_name, unit, grid, q256,
                                 activation=activation, row_slice=row_slice, parent_rows=parent_rows)
-        if row_slice is not None and activation is not None and activation.hout_diags is not None:
+        if row_slice is not None and (activation is None or activation.hout_diags is not None):
             from .errors import GrammarError
             raise GrammarError(f"{unit_name}: producer identity factory does not support weighted row slices")
         return self._derive(weight, unit_name, unit, grid, q256, activation=activation)
@@ -398,7 +401,14 @@ class CachedUnitIdentity:
         return full
 
     def _committed(self, weight, unit_name, unit, grid, q256, *, row_slice=None, parent_rows=None):
-        identity = self._call_derive(weight, unit_name, unit, grid, q256, activation=None)
+        if row_slice is not None and weight.shape[0] != row_slice[1]:
+            name = ActivationSource.unit_name(unit_name)
+            raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
+        weighted = self.activation.hout_diags is not None
+        identity = self._call_derive(
+            weight, unit_name, unit, grid, q256, activation=None,
+            row_slice=row_slice if weighted else None,
+            parent_rows=parent_rows if weighted else None)
         name = identity["unit"]
         hessians = self.activation.hessians
         if name not in hessians:

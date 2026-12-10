@@ -373,5 +373,23 @@ def test_row_slice_hout_diag_binds_exact_slice_in_digested_and_committed_modes(r
         unsliced = encoding_input_identity(WEIGHT[:half], "a.weight", grid, q256, activation=src)
         with pytest.raises(ValueError, match="hout_diag shape"):
             dense_role_input_identity(unsliced, _part(0), rows, input_global_scale=None)
+        # tessera#2937: committed mode after witness must match digested mode refusals on
+        # weight/slice row mismatch and on a producer identity factory lacking row_slice support.
+        with pytest.raises(ValueError, match="weight rows"):
+            committed(WEIGHT[:half - 1], "a.weight", None, grid, q256,
+                      row_slice=(0, half), parent_rows=rows)
+        committed_no_slice = CachedUnitIdentity(
+            lambda w, name, unit, g, q, *, activation: encoding_input_identity(w, name, g, q, activation=activation),
+            ActivationSource.from_capture(handoff, canonical_capture=CANONICAL_CAPTURE,
+                                          refit_objective="hessian", ldlq_sigma=None,
+                                          hout_diags={n: hout for n in H}),
+            mode="committed")
+        try:
+            committed_no_slice(WEIGHT, "a.weight", None, grid, q256)
+            with pytest.raises(GrammarError, match="weighted row slices"):
+                committed_no_slice(WEIGHT[:half], "a.weight", None, grid, q256,
+                                   row_slice=(0, half), parent_rows=rows)
+        finally:
+            committed_no_slice.activation.hessians.close()
     finally:
         committed.activation.hessians.close()

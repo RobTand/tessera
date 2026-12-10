@@ -143,25 +143,67 @@ def population_digest(model_sha256: str, test_sha256: str, ids: torch.Tensor) ->
     }).encode()).hexdigest()
 
 
+def _load_split_stamp(split: Path) -> dict:
+    stamp = split / "calibration.sha256"
+    if not stamp.is_file():
+        raise ValueError(f"{split}: calibration_sha256 stamp is missing")
+    try:
+        manifest = json.loads(stamp.read_text())
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{split}: calibration_sha256 stamp is corrupt: {exc}") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("units"), dict) or not manifest["units"]:
+        raise ValueError(f"{split}: calibration_sha256 stamp is malformed")
+    return manifest
+
+
+def verify_calibration_shard(split: Path, unit: str) -> None:
+    """Verify ``split / f'{unit}.pt'`` and ``provenance.json`` against ``calibration.sha256``."""
+    manifest = _load_split_stamp(split)
+    prov = split / "provenance.json"
+    if not prov.is_file() or file_sha256(prov) != manifest.get("provenance_sha256"):
+        raise ValueError(f"{split}: provenance.json digest disagrees with calibration_sha256 stamp")
+    want = manifest["units"].get(unit)
+    shard = split / f"{unit}.pt"
+    if want is None or not shard.is_file() or file_sha256(shard) != want:
+        raise ValueError(f"{split}: shard {unit}.pt digest disagrees with calibration_sha256 stamp")
+
+
 def prepare_calibration_split(out: Path) -> str:
-    """Split ``calibration.pt`` into per-unit files bound to its SHA-256, refusing stale splits."""
+    """Split ``calibration.pt`` into per-unit files bound by SHA-256, refusing stale or tampered splits."""
     cal_path = out / "calibration.pt"
     cal_sha = file_sha256(cal_path)
     split = out / "cal"
     stamp = split / "calibration.sha256"
-    if (split / "provenance.json").exists():
-        recorded = stamp.read_text().strip() if stamp.exists() else None
-        if recorded != cal_sha:
+    if (split / "provenance.json").exists() or stamp.exists():
+        manifest = _load_split_stamp(split)
+        if manifest.get("calibration_sha256") != cal_sha:
             raise ValueError(
-                f"{split}: calibration_sha256 disagrees with {cal_path}: {recorded!r} vs {cal_sha!r}"
+                f"{split}: calibration_sha256 disagrees with {cal_path}: "
+                f"{manifest.get('calibration_sha256')!r} vs {cal_sha!r}"
             )
+        prov = split / "provenance.json"
+        if not prov.is_file() or file_sha256(prov) != manifest.get("provenance_sha256"):
+            raise ValueError(f"{split}: provenance.json digest disagrees with calibration_sha256 stamp")
+        for unit, want in sorted(manifest["units"].items()):
+            shard = split / f"{unit}.pt"
+            if not shard.is_file() or file_sha256(shard) != want:
+                raise ValueError(f"{split}: shard {unit}.pt digest disagrees with calibration_sha256 stamp")
         return cal_sha
     split.mkdir(exist_ok=True)
     cal = torch.load(cal_path)
-    for n in cal["H"]:
-        torch.save({"H": cal["H"][n], "hout": cal["hout"][n]}, split / f"{n}.pt")
-    (split / "provenance.json").write_text(json.dumps(cal["provenance"]))
-    stamp.write_text(cal_sha + "\n")
+    units_sha = {}
+    for n in sorted(cal["H"]):
+        shard = split / f"{n}.pt"
+        torch.save({"H": cal["H"][n], "hout": cal["hout"][n]}, shard)
+        units_sha[n] = file_sha256(shard)
+    prov = split / "provenance.json"
+    prov.write_text(json.dumps(cal["provenance"]))
+    manifest = {
+        "calibration_sha256": cal_sha,
+        "provenance_sha256": file_sha256(prov),
+        "units": units_sha,
+    }
+    stamp.write_text(json.dumps(manifest, sort_keys=True) + "\n")
     del cal
     return cal_sha
 
@@ -200,6 +242,8 @@ def _encode_task(task):
     spec, arm, names, path, setup = task
     grid_name, q256 = spec.split(":")
     grid, q256 = grid_for_name(grid_name), int(q256)
+    for n in names:
+        verify_calibration_shard(_W["cal"], n)
     cal = {n: torch.load(_W["cal"] / f"{n}.pt") for n in names}
     provenance = json.loads((_W["cal"] / "provenance.json").read_text())
     source = ActivationSource({n: cal[n]["H"] for n in names}, provenance,
