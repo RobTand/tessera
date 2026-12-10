@@ -87,6 +87,31 @@ def test_shard_to_hca_mapping_for_equal_and_unequal_rank_and_hca_counts(tmp_path
     assert [[topo.hca_for(rank, tp_size, shard).name for shard in range(4)] for rank in range(tp_size)] == expected
 
 
+def test_a_missing_distance_row_keeps_the_hca_node_first_without_a_key_error(tmp_path):
+    root = _sysfs(tmp_path, SNC2_DISTANCES, (0, 0, 1, 1), (8, 8, 8, 8), [("rocep134s0", 2, [ACTIVE])])
+    (root / "devices/system/node/node2/distance").unlink()
+    topo = discover(root)
+    hca = topo.active_hcas[0]
+    assert topo.nodes[2].distance == {}
+    assert topo.preferred_nodes(hca) == (2, 3, 0, 1)
+    placed = topo.place(hca, 10 * GIB)
+    assert placed.nodes == ((2, 8 * GIB), (3, 2 * GIB))
+    assert placed.distances == (None, None) and placed.zero_cross_socket is True
+
+
+def test_thread_pinning_never_asks_for_a_cpu_outside_the_current_affinity_mask(tmp_path, monkeypatch):
+    topo = _dual(tmp_path)
+    near, far = topo.active_hcas
+    requested = []
+    monkeypatch.setattr(rdma_numa.os, "sched_getaffinity", lambda pid: {0, 1, 2, 40, 55}, raising=False)
+    monkeypatch.setattr(rdma_numa.os, "sched_setaffinity", lambda pid, cpus: requested.append(set(cpus)), raising=False)
+    assert pin_thread_to_hca(topo, near) == (0, 1, 2)
+    assert requested == [{0, 1, 2}]
+    with pytest.raises(ValueError, match="rocep134s0: no allowed CPU is local to NUMA node 2"):
+        pin_thread_to_hca(topo, far)
+    assert requested == [{0, 1, 2}]
+
+
 def test_preference_is_socket_then_distance_and_placement_stays_on_the_hca_socket(tmp_path):
     topo = _dual(tmp_path)
     near, far = topo.active_hcas
@@ -177,6 +202,6 @@ def test_live_slabs_land_every_page_on_their_node_and_each_hca_places_locally():
         if local:
             before = os.sched_getaffinity(0)
             try:
-                assert set(pin_thread_to_hca(topo, hca, allowed=before)) == local == os.sched_getaffinity(0)
+                assert set(pin_thread_to_hca(topo, hca)) == local == os.sched_getaffinity(0)
             finally:
                 os.sched_setaffinity(0, before)

@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import ctypes
 import errno
+import math
 import mmap
 import os
 from pathlib import Path
@@ -74,7 +75,7 @@ class Hca:
 class Placement:
     hca: str
     nodes: tuple[tuple[int, int], ...]
-    distances: tuple[int, ...]
+    distances: tuple[int | None, ...]
     zero_cross_socket: bool
 
     def as_dict(self) -> dict:
@@ -109,12 +110,17 @@ class RdmaNumaTopology:
         return hcas[(tp_rank + (0 if dedicated else shard_index)) % len(hcas)]
 
     def preferred_nodes(self, hca: Hca) -> tuple[int, ...]:
-        """The HCA's socket first, then distance, then node ID; node order alone when locality is unknown."""
+        """The HCA's socket first, then distance, then node ID; node order alone when locality is unknown.
+
+        A node absent from the HCA node's distance row sorts after every known
+        distance; the HCA's own node always comes first.
+        """
         home = self.nodes.get(hca.numa_node) if hca.numa_node is not None else None
         if home is None:
             return tuple(sorted(self.nodes))
         return tuple(sorted(self.nodes, key=lambda n: (
-            home.socket is None or self.nodes[n].socket != home.socket, home.distance[n], n)))
+            home.socket is None or self.nodes[n].socket != home.socket,
+            n != home.id, home.distance.get(n, math.inf), n)))
 
     def place(self, hca: Hca, nbytes: int, free: Mapping[int, int] | None = None) -> Placement:
         """Fill ``nbytes`` in preference order; a remote socket takes only what the local one cannot."""
@@ -133,7 +139,7 @@ class RdmaNumaTopology:
         local = home is not None and home.socket is not None and all(
             self.nodes[node].socket == home.socket for node, _ in taken)
         return Placement(hca.name, tuple(taken),
-                         tuple(home.distance[n] for n, _ in taken) if home else (), local)
+                         tuple(home.distance.get(n) for n, _ in taken) if home else (), local)
 
 
 def _read(path: Path) -> str | None:
@@ -191,11 +197,10 @@ def discover(root: str | os.PathLike = "/sys") -> RdmaNumaTopology:
     return RdmaNumaTopology(nodes, tuple(hcas))
 
 
-def pin_thread_to_hca(topology: RdmaNumaTopology, hca: Hca, allowed: Iterable[int] | None = None) -> tuple[int, ...]:
-    """Bind the calling thread to the CPUs of the HCA's node (within ``allowed``); refuse an empty set."""
+def pin_thread_to_hca(topology: RdmaNumaTopology, hca: Hca) -> tuple[int, ...]:
+    """Bind the calling thread to the CPUs of the HCA's node that its affinity mask allows; refuse an empty set."""
     node = topology.nodes.get(hca.numa_node) if hca.numa_node is not None else None
-    cpus = set(node.cpus if node else ())
-    cpus &= set(allowed) if allowed is not None else cpus
+    cpus = set(node.cpus) & os.sched_getaffinity(0) if node and node.cpus else set()
     if not cpus:
         raise ValueError(f"{hca.name}: no allowed CPU is local to NUMA node {hca.numa_node}")
     os.sched_setaffinity(0, cpus)
