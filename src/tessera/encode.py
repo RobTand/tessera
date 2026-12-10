@@ -3039,8 +3039,11 @@ def encode_unit(
     bodies; ``w`` times the ``"scale"`` weight, or ``w`` alone under
     ``"none"``, normalised per column), the CHANNEL plane's binade
     (``scale_channel.channel_global``) and the LUT plane's sixteen-entry
-    table with its cross-row accept test, plain or metric-aware.  ``None``,
-    and any constant vector, is the unweighted encode byte for byte.
+    table with its cross-row accept test, plain or metric-aware.  Four
+    shared decisions stay unweighted: the initial amax LUT table, the
+    fractional-rung column placement, the ``fit_diagonals`` column factor and
+    the release order.  ``None``, and any constant vector, is the unweighted
+    encode byte for byte.
     Encoder-side: no byte of the wire's grammar moves.
 
     ``span`` is the trellis super-symbol length (``viterbi_columns``) and

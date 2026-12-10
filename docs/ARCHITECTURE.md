@@ -8314,7 +8314,13 @@ rows share:
   refuses a row weight when a 16-weight block crosses a row
   (`cols % half != 0`). Without a row weight the plain refit is the
   balanced-coordinate fit, and the metric refit keeps the tessera#231 `sv^2`,
-  byte for byte. The initial amax table (`_pack_scales_lut`) is not weighted.
+  byte for byte.
+
+Four decisions that rows share stay **unweighted**: the initial amax LUT table
+(`_pack_scales_lut`), the fractional-rung column placement
+(`column_importance_tensor`, tessera#2727), the segment-2a column factor
+(`fit_diagonals`) and the release order. The screen below ran with the
+placement active on its fractional rungs.
 
 `encode_units` keeps each unit's own weight through the joined calls, so a unit
 in a batch is the unit alone, field for field. Under `"none"`, a batch that
