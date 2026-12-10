@@ -10447,6 +10447,10 @@ The finalizer builds `FusedRoutedE2M1MoE` and releases the intake owner.
 An NVFP4 stack can hold more than one expert class (tessera#2726), on CUDA,
 for T1 and T2. `dispatch_spec.e2m1_expert_rate_reason` requires only gate and
 up to have the same rung for each expert. Equal expert rows form one storage class.
+At load, `expert_classes.validate_gate_up_schedule` checks each class's gate/up
+schedule at the per-code root `2 * q256 / 256` (`arity=2`), the root that
+`_profile_schedule` checks against the stored runs. So a class below q256 256
+(rates 1 and 1/2) loads (tessera#2906).
 For a mixed stack, the intake preallocates the word and run count of each expert
 at the cut tail of the CUDA lane (`moe_route._mixed_axis_word_runs(tail=TAIL_TUPLES)`).
 Each class reads its own run pair, chunk descriptors, tile stride and cut tail

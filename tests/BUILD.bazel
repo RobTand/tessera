@@ -7149,8 +7149,10 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:expert_classes",
         "//src/tessera:export_serving",
+        "//src/tessera:grammar",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
