@@ -69,6 +69,24 @@ def test_each_rank_reads_through_hca_rank_mod_n_and_tp1_stripes_shards(tmp_path,
             "rocep55s0", "rocep134s0", "rocep55s0", "rocep134s0"]
 
 
+def _quad(tmp_path):
+    return _dual(tmp_path, hcas=[(f"mlx5_{n}", n, [ACTIVE]) for n in range(4)])
+
+
+@pytest.mark.parametrize("hcas, tp_size, expected", [
+    # Ranks outnumber HCAs: each rank stripes its shards, starting at HCA rank % n.
+    (2, 4, [["rocep55s0", "rocep134s0"] * 2, ["rocep134s0", "rocep55s0"] * 2] * 2),
+    # One rank: its shards stripe over every HCA.
+    (2, 1, [["rocep55s0", "rocep134s0"] * 2]),
+    # As many or more HCAs than ranks: every shard of rank r uses HCA r % n.
+    (2, 2, [["rocep55s0"] * 4, ["rocep134s0"] * 4]),
+    (4, 2, [["mlx5_0"] * 4, ["mlx5_1"] * 4]),
+])
+def test_shard_to_hca_mapping_for_equal_and_unequal_rank_and_hca_counts(tmp_path, hcas, tp_size, expected):
+    topo = _dual(tmp_path) if hcas == 2 else _quad(tmp_path)
+    assert [[topo.hca_for(rank, tp_size, shard).name for shard in range(4)] for rank in range(tp_size)] == expected
+
+
 def test_preference_is_socket_then_distance_and_placement_stays_on_the_hca_socket(tmp_path):
     topo = _dual(tmp_path)
     near, far = topo.active_hcas

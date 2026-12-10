@@ -94,14 +94,19 @@ class RdmaNumaTopology:
         return tuple(sorted(live, key=lambda h: (h.numa_node is None, h.numa_node or 0, h.name)))
 
     def hca_for(self, tp_rank: int, tp_size: int, shard_index: int = 0) -> Hca:
-        """Rank ``r`` reads through HCA ``r % n``; with fewer ranks than HCAs its shards stripe over the rest."""
+        """The HCA that serves shard ``shard_index`` of rank ``tp_rank``.
+
+        With ``1 < tp_size <= n`` HCAs, every shard of rank ``r`` uses HCA ``r % n``.
+        With one rank, or more ranks than HCAs, a rank's shards stripe over the
+        HCAs, starting at HCA ``r % n``.
+        """
         hcas = self.active_hcas
         if not hcas:
             raise LookupError("no InfiniBand/RoCE HCA has an active port")
         if not 0 <= tp_rank < tp_size:
             raise ValueError(f"tp_rank {tp_rank} is outside tp_size {tp_size}")
-        step = 0 if tp_size >= len(hcas) else shard_index * tp_size
-        return hcas[(tp_rank + step) % len(hcas)]
+        dedicated = 1 < tp_size <= len(hcas)
+        return hcas[(tp_rank + (0 if dedicated else shard_index)) % len(hcas)]
 
     def preferred_nodes(self, hca: Hca) -> tuple[int, ...]:
         """The HCA's socket first, then distance, then node ID; node order alone when locality is unknown."""
