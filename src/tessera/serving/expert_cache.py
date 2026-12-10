@@ -22,6 +22,7 @@ MoE layer per step, and that copy is not CUDA-graph capturable.
 """
 from __future__ import annotations
 
+import numbers
 import threading
 from typing import Iterable, Sequence
 
@@ -45,7 +46,11 @@ class ExpertLru:
 
     def admit(self, topk_ids: Iterable[int]) -> list[tuple[int, int, int | None]]:
         """Make this step's experts resident; return ``(expert, slot, evicted expert)`` per miss."""
-        wanted = sorted({int(e) for e in topk_ids})
+        ids = list(topk_ids)
+        for e in ids:
+            if isinstance(e, bool) or not isinstance(e, numbers.Integral):
+                raise TypeError(f"router expert IDs must be integers, got {type(e).__name__}")
+        wanted = sorted({int(e) for e in ids})
         if wanted and not 0 <= wanted[0] <= wanted[-1] < self.num_experts:
             raise ValueError(f"router expert IDs {wanted[0]}..{wanted[-1]} are outside 0..{self.num_experts - 1}")
         if len(wanted) > self.num_slots:
@@ -98,8 +103,11 @@ class ExpertCache:
     def _step(self, topk_ids) -> torch.Tensor:
         if self.failed is not None:
             raise RuntimeError(f"expert cache rank {self.tp_rank}: an earlier fetch failed ({self.failed})")
-        ids = torch.as_tensor(topk_ids, dtype=torch.int64).cpu()
-        flat = ids.view(-1).tolist()
+        ids = torch.as_tensor(topk_ids)
+        if ids.dtype.is_floating_point or ids.dtype.is_complex or ids.dtype == torch.bool:
+            raise TypeError(f"router expert IDs must be an integer tensor, got {ids.dtype}")
+        ids = ids.resolve_neg().to("cpu", torch.int64)
+        flat = ids.reshape(-1).tolist()
         for expert, slot, _ in self.policy.admit(flat):
             desc = rank_slice(self.unit_ids[expert], self.expert_bytes, self.tp_rank, self.tp_size)
             try:

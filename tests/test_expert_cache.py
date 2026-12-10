@@ -133,3 +133,34 @@ def test_a_concurrent_step_cannot_hit_a_slot_whose_fetch_has_not_finished():
     second.join(30)
     assert not first.is_alive() and not second.is_alive()
     assert seen["bytes"] == units["expert.1"]
+
+
+@pytest.mark.parametrize("ids, message", [
+    ([1.9, -0.5], "router expert IDs must be integers, got float"),
+    ([True, 0], "router expert IDs must be integers, got bool"),
+])
+def test_the_policy_refuses_non_integer_router_ids_before_converting_them(ids, message):
+    with pytest.raises(TypeError, match=message):
+        ExpertLru(num_slots=2, num_experts=8).admit(ids)
+
+
+@pytest.mark.parametrize("ids, error, message", [
+    (torch.tensor([[1.9, 0.0]]), TypeError, "router expert IDs must be an integer tensor, got torch.float32"),
+    (torch.tensor([[True, False]]), TypeError, "router expert IDs must be an integer tensor, got torch.bool"),
+    (torch.tensor([[0, NUM_EXPERTS]]), ValueError, rf"router expert IDs 0..{NUM_EXPERTS} are outside 0..{NUM_EXPERTS - 1}"),
+    ([[1.9, 0]], TypeError, "router expert IDs must be an integer tensor, got torch.float32"),
+])
+def test_the_cache_refuses_float_bool_and_out_of_range_router_ids(ids, error, message):
+    cache = _rank_cache(_units(), 0, 2)
+    with pytest.raises(error, match=message):
+        cache.step(ids)
+    assert cache.policy.slot_of == {} and cache.policy.step_index == 0
+
+
+def test_a_transposed_router_id_tensor_maps_each_id_to_its_slot_in_place():
+    cache = _rank_cache(_units(), 0, 2)
+    ids = torch.tensor([[3, 9, 4], [9, 5, 3]], dtype=torch.int32).t()
+    assert not ids.is_contiguous()
+    slots = cache.step(ids)
+    assert slots.shape == ids.shape
+    assert all(int(slots[i, j]) == cache.policy.slot_of[int(ids[i, j])] for i in range(3) for j in range(2))
