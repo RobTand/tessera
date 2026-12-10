@@ -151,6 +151,20 @@ def test_each_rank_pins_only_its_own_spans_and_serves_them_at_global_offsets(mon
             assert store.read_into(other, torch.empty(other.length_bytes, dtype=torch.uint8)) == "rdma_ramdisk"
 
 
+@pytest.mark.parametrize("owned", [[(0, 2), (2, 2)], [(2, 2), (0, 2)], [(0, 3), (2, 2)]])
+def test_adjacent_or_overlapping_owned_spans_pin_once_and_serve_a_read_across_their_boundary(monkeypatch, owned):
+    from tessera.serving import tier_store
+
+    monkeypatch.setattr(tier_store, "_pinned", lambda nbytes: torch.empty(nbytes, dtype=torch.uint8))
+    unit = torch.arange(8, dtype=torch.uint8)
+    host = PinnedHostTier(_DISCRETE, {"expert.0": unit}, bandwidth_bytes_per_s=1.0,
+                          owned=[_ForeignSpan("expert.0", "row", 0, 2, off, n) for off, n in owned])
+    assert sum(t.numel() for _, t in host.named_tensors()) == 4
+    out = torch.empty(2, dtype=torch.uint8)
+    assert TierStore([host]).read_into(_ForeignSpan("expert.0", "row", 0, 2, 1, 2), out) == "pinned_host"
+    assert out.tolist() == [1, 2]
+
+
 def test_an_owned_span_outside_its_unit_is_refused_by_name(monkeypatch):
     from tessera.serving import tier_store
 

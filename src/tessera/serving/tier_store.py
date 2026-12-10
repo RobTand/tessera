@@ -79,7 +79,10 @@ class PinnedHostTier:
     """Tier 1: byte spans in page-locked host memory, copied host-to-device per slice.
 
     ``owned`` names the spans this rank serves; only those bytes are pinned, so
-    ``TP`` workers together pin each unit once. Without it the whole unit is pinned.
+    ``TP`` workers together pin each unit once. Adjacent or overlapping spans
+    of a unit are coalesced into one allocation, so a read across their
+    boundary is served and no byte is pinned twice. Without ``owned`` the whole
+    unit is pinned.
     """
 
     def __init__(self, topology: HostMemoryTopology, units: Mapping[str, torch.Tensor], *,
@@ -93,11 +96,17 @@ class PinnedHostTier:
             flat = data.detach().contiguous().view(-1).view(torch.uint8)
             ranges = [(0, flat.numel())] if owned is None else [
                 (span.offset_bytes, span.length_bytes) for span in owned if span.unit_id == unit_id]
-            for offset, length in ranges:
+            merged: list[list[int]] = []
+            for offset, length in sorted(ranges):
                 if offset < 0 or length < 0 or offset + length > flat.numel():
                     raise ValueError(f"{unit_id}: owned span [{offset}, {offset + length}) lies outside "
                                      f"the unit's {flat.numel()} B")
-                self._spans.setdefault(unit_id, []).append((offset, _pinned(length).copy_(flat[offset:offset + length])))
+                if merged and offset <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], offset + length)
+                else:
+                    merged.append([offset, offset + length])
+            for start, end in merged:
+                self._spans.setdefault(unit_id, []).append((start, _pinned(end - start).copy_(flat[start:end])))
 
     def _span(self, desc: ByteSliceDescriptor):
         for offset, pinned in self._spans.get(desc.unit_id, ()):
