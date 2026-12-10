@@ -59,7 +59,9 @@ __all__ = [
     "SCHEMA_MINORS_READ",
     "serialize",
     "parse",
+    "parse_head",
     "ParsedArtifact",
+    "ParsedHead",
     "plane_ranges",
     "verify_plane_region",
 ]
@@ -334,16 +336,28 @@ class ParsedArtifact:
         )
 
 
-def parse(data: bytes) -> ParsedArtifact:
-    """Parse an artifact from **bytes only**, fail-closed.
+@dataclass(frozen=True)
+class ParsedHead:
+    """The header and manifest of an artifact, read without its plane region.
 
-    The payload digests are always checked.  There used to be a
-    `verify_payload_digest=False` that turned off every plane digest and the
-    padding-canonicality check together; nothing ever passed it, and an off
-    switch on a fail-closed parser is a way for one caller to read bytes no
-    other reader would accept.  A legal truncation is still not a digest
-    failure: it necessarily has a different payload digest, so the whole-
-    artifact digest is compared only when the plane region is complete.
+    ``region_offset`` is the byte where the plane region starts and
+    ``region_bytes`` is the size the header declares for it.  A reader that
+    fetches byte ranges (``tessera.tp_byte_slices``) needs these facts before
+    it reads any plane byte.
+    """
+
+    manifest: Manifest
+    schema_minor: int
+    region_offset: int
+    region_bytes: int
+
+
+def parse_head(data: bytes) -> ParsedHead:
+    """Parse the header and the manifest from a prefix of an artifact, fail-closed.
+
+    ``data`` holds at least the header and the manifest; plane bytes after
+    them are ignored.  This checks no plane digest: ``parse`` does that over
+    the whole region.
     """
     if len(data) < HEADER_BYTES:
         raise SchemaError(f"artifact shorter than a {HEADER_BYTES}-byte header")
@@ -366,7 +380,23 @@ def parse(data: bytes) -> ParsedArtifact:
             f"header declares schema minor {minor} but the manifest needs "
             f"{manifest.schema_minor}"
         )
+    return ParsedHead(manifest, minor, manifest_end, region_bytes)
 
+
+def parse(data: bytes) -> ParsedArtifact:
+    """Parse an artifact from **bytes only**, fail-closed.
+
+    The payload digests are always checked.  There used to be a
+    `verify_payload_digest=False` that turned off every plane digest and the
+    padding-canonicality check together; nothing ever passed it, and an off
+    switch on a fail-closed parser is a way for one caller to read bytes no
+    other reader would accept.  A legal truncation is still not a digest
+    failure: it necessarily has a different payload digest, so the whole-
+    artifact digest is compared only when the plane region is complete.
+    """
+    head = parse_head(data)
+    manifest, region_bytes = head.manifest, head.region_bytes
+    manifest_end = head.region_offset
     plane_region = data[manifest_end:]
     if len(plane_region) != region_bytes:
         # A legal truncation shortens the region; the header still declares the
@@ -388,7 +418,7 @@ def parse(data: bytes) -> ParsedArtifact:
         )
     terminal = matches[0]
 
-    side_bytes = HEADER_BYTES + manifest_bytes
+    side_bytes = manifest_end
     account_terminal(
         manifest, terminal, side_bytes=side_bytes, physical_bytes=len(plane_region)
     )

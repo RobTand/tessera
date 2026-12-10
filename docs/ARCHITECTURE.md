@@ -9466,7 +9466,8 @@ than close #285.
 
 ### 3.8 A tensor-parallel rank serves the slice its layer's contract names
 
-The artifact is TP-agnostic: every rank loads the whole container, and
+The artifact is TP-agnostic: every rank loads the whole container (or only
+its own byte spans of it, section 3.8a), and
 `serving.sharding.plan_shard` decides which rows or columns of each role
 this rank serves before `shard_parsed_roles` cuts them (`slicing.slice_unit`)
 and the route's kernel runs on the slice. Priced == written == served holds
@@ -9647,6 +9648,93 @@ this section: it declares `schema_minor` and a derived `tp_agnostic`, and the
 loader gates on them. That declaration is about the bytes and is
 derived from them, so it is exactly the kind of statement this paragraph
 declines to make about vLLM's replication rule, which is neither.)
+
+### 3.8a A rank can read only its own bytes of the one blob (tessera#2912)
+
+The artifact stays TP-agnostic and its bytes do not change. What is added is
+the byte map of a cut. `tp_byte_slices.plan_tp_byte_slices(head, *, unit_id,
+axis, tp_rank, tp_size, base_offset=0)` reads the header and the manifest
+alone (`container.parse_head`; planning loads no torch, tested in a process
+that blocks it) and returns a tuple of
+`ShardByteSpan(unit_id, axis, tp_rank, tp_size, plane, offset_bytes,
+length_bytes)`: the byte ranges of the shared blob that rank `tp_rank` of
+`tp_size` reads for an equal `row` or `column` cut. `offset_bytes` is
+absolute in the store's blob (`base_offset` is where the unit starts).
+`tp_assemble.assemble_rank_unit_from_spans(head, fetched, ...)` builds the
+rank's unit from those spans alone, and it is the unit `slicing.slice_unit`
+cuts from the whole blob, field for field and written byte for byte. The
+planes go through `unit_codec._unit_fields`, the whole-unit reader's own
+builder, and the start state through `slicing._initial_state`, the cutter's
+own replay. `serving.sharding.role_byte_spans` and `shard_role_from_spans`
+are the same pair for one role of a `ShardPlan`. They ask with the role's own
+shard index and count (`role.lo // width`, `role.shards`), never the process
+rank, so KV replication keeps its #32 rule.
+
+**No single contiguous `1/tp` span exists, by the layout.** BODY is
+column-major bit streams and the block scale planes are row-major. A column
+cut reads one BODY span and one span per output row of each block plane. A
+row cut reads one BODY span per column and one span of each block plane.
+DIAG_SU (DIAG_SV, or a CHANNEL row scale) is one span on the axis it indexes
+and is read whole on the other. `header`, `alphabet` and `descendant` are read
+whole by every rank (`tp_byte_slices.SHARED_PLANES`).
+
+**A row cut reads a halo.** A whole unit stores no trellis state at any row.
+The state at `r0 > 0` is a function of the last rows of each column's stream,
+so a row cut also reads those rows (`plane == "body_halo"`): `ceil(window_bits
+/ rate)` steps of a WINDOW column, `memory + 1` super-symbols of a TCQ column
+at the largest memory order a reader resolves (`trellis.replayable_codes`;
+the manifest does not name the code). The halo is the only span on which a
+rank reads bytes that another rank holds exclusively
+(`tests/test_tp_byte_slices.py`). Storing the boundary states instead would
+be a wire change, and it misses the issue's 0.1% target on the census
+shapes: by arithmetic, 7 boundaries x 14 state bits per column against
+`rows x 4.25` body bits is 1.1% of a 2048-row FP8 unit and 36% of a 64-row
+one.
+
+**The column period of a mixed schedule is derived, not the superblock.**
+`shard_geometry.column_period` is the one home. A RELEASE plane keeps the
+superblock (placement is per superblock). A canonical Bresenham mix repeats
+with the root's denominator `q`, which divides 256, and a window on multiples
+of `q` is the canonical schedule of its own width, so its quota is exact and
+its shard stays `BRESENHAM`. An importance-placed mix (`STORED`, tessera#2727)
+keeps the quota only per complete superblock, so it keeps the superblock.
+`slice_unit` still checks the quota by arithmetic on every cut. Before this,
+every mixed schedule cut only on 256 columns, so the census `2048x512` down
+projections at q256 1088 refused a column cut at TP=4 and TP=8. They now cut
+on `q = 4`. No byte of any artifact moves.
+
+**What is refused, by name, never served by replication.** A rotated unit or
+a straddling scale block, a cut off the granularity, a column cut that breaks
+the quota, RELEASE (its placement ranks a decode of every row of a
+superblock), a non-empty COMPLETION, a parent that is already a shard, a blob
+that is not the full terminal, and an axis other than `row`/`column` above one
+rank. `plan_tp_byte_slices` admits exactly the cuts `slicing.can_shard`
+admits on every other unit (`tests/test_tp_byte_slices.py`).
+
+**Integrity.** Every digest on the wire covers a whole plane or region, so a
+rank that holds part of a plane verifies none of them. The store verifies the
+blob once with `container.parse` when it stages it. The assembler runs the
+window-local checks: scale words (`unit_codec._require_scale_words`),
+diagonal invertibility, the grid and rate schedule. At `tp_size == 1` the
+plan is one `whole` span and the reader is `parse_unit_artifact` with every
+digest. The vLLM loader still reads the whole `wire_bytes` parameter: no
+served path reads spans yet, and TierStore (5b) is the consumer this
+contract is for.
+
+**Evidence.** `tests/test_tp_byte_slices.py` poisons every byte of the store
+outside a rank's spans and requires the built unit to equal `slice_unit`'s
+over every `dataclasses.fields` entry, its decode to equal the TP=1 decode
+sliced, and its written bytes to equal the cutter's shard bytes. It covers
+both bodies, all four scale planes, the segment-2a diagonals, arity 2, mixed
+schedules, a clipped halo and a full one, at TP=2, 4 and 8 on both axes. A
+control flips one bit inside a span and the result moves. Each rank's CPU
+`x @ W_r.T` equals the same product over the TP=1 decode's slice, bit for
+bit. `experiments/audit_byte_baseline.py`'s `rank_span` matrix pins the bytes
+each rank reads and the shard it builds, and
+`tests/test_audit_byte_baseline.py` holds every row's shard to the cutter's.
+`tests/test_tp_byte_slice_overhead.py` prints the rank read amplification on
+the Qwen4 census shapes. Not measured here: a served multi-rank run from
+spans, and the issue's dual-Spark TP=2 acceptance gate.
 
 ### 3.9 The MX scale plane is priced, written and decoded, and served by nothing
 

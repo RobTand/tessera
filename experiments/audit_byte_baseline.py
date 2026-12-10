@@ -440,6 +440,89 @@ def layout_hashes() -> dict:
     return out
 
 
+class RankSpanCase(NamedTuple):
+    """One whole unit whose rank spans are the condition (tessera#2912).
+
+    ``tp_byte_slices`` names the bytes of one shared blob each rank of
+    TP=2, 4 and 8 reads, and ``tp_assemble`` builds the rank's shard from
+    them.  A row pins, per axis, world and rank, the bytes the rank reads (its
+    spans in plan order) and the shard it builds, written.  A move localises
+    to the planner (``read``) or to the assembler (``shard``); the
+    tests hold every ``shard`` to the one ``slice_unit`` writes from the whole
+    blob, which is priced == written == served across ranks.
+    """
+
+    label: str
+    grid: PayloadGrid
+    q256: int
+    rows: int
+    cols: int
+    # Read, never mutated -- see ValueCase.encode.
+    encode: "MappingProxyType" = MappingProxyType({})
+
+
+RANK_SPAN_WORLDS = (2, 4, 8)
+
+
+def _rank_span_cases():
+    g2 = tuple_grid(E2M1_GRID, 2)
+    return [
+        # The shipping FP8 wire at a Bresenham mix (root 17/4): WINDOW, CHANNEL.
+        RankSpanCase("e4m3-1088-512c/window-channel", E4M3_GRID, 1088, 64, 512),
+        # WINDOW over LUT at arity 2 and a mix: a halo clipped by row 0 at TP=8.
+        RankSpanCase("e2m1x2-448-512c/window-lut", g2, 448, 32, 512),
+        # TCQ span 2 over LUT with a mix.
+        RankSpanCase("e2m1-320-512c/tcq-lut", E2M1_GRID, 320, 64, 512),
+        # S6b, the plane no recipe selects and every reader decodes.
+        RankSpanCase("e2m1-256-512c/tcq-s6b", E2M1_GRID, 256, 64, 512,
+                     MappingProxyType({"scale_plane": ScalePlaneKind.S6B})),
+    ]
+
+
+def encode_rank_span_case(case: RankSpanCase) -> "dict[str, bytes | str]":
+    """``parent``, then ``<axis>/tp<n>/rank<r>/read`` and ``.../shard`` per rank.
+
+    A world the planner refuses is a ``REFUSED ...`` string, as everywhere in
+    this harness: a refusal is part of the baseline.
+    """
+    from tessera.tp_assemble import assemble_rank_unit_from_spans
+    from tessera.tp_byte_slices import plan_tp_byte_slices
+    from tessera.trellis import ConvCode
+    from tessera.unit_artifact import build_unit_artifact
+
+    torch.manual_seed(zlib.crc32(case.label.encode()) & 0xFFFF)
+    blob = encode_linear(torch.randn(case.rows, case.cols), grid=case.grid, q256=case.q256,
+                         trellis_weighting="scale", scale_refit=0, **case.encode).blob
+    out = {"parent": blob}
+    for axis in ("row", "column"):
+        for tp in RANK_SPAN_WORLDS:
+            for rank in range(tp):
+                key = f"{axis}/tp{tp}/rank{rank}"
+                try:
+                    spans = plan_tp_byte_slices(blob, axis=axis, tp_rank=rank, tp_size=tp)
+                except Exception as exc:        # a refusal is part of the baseline
+                    out[f"{key}/read"] = out[f"{key}/shard"] = f"REFUSED {type(exc).__name__}: {exc}"
+                    continue
+                fetched = {span: blob[span.offset_bytes:span.offset_bytes + span.length_bytes]
+                           for span in spans}
+                built = assemble_rank_unit_from_spans(blob, fetched, axis=axis, tp_rank=rank,
+                                                      tp_size=tp)
+                out[f"{key}/read"] = b"".join(fetched[span] for span in spans)
+                out[f"{key}/shard"] = build_unit_artifact(
+                    built.unit, f"{case.label}.{key}", built.forests, case.q256 * case.grid.arity,
+                    built.code or ConvCode(), fixture_id=None)[2]
+    return out
+
+
+def rank_span_hashes() -> dict:
+    out = {}
+    for case in _rank_span_cases():
+        for key, payload in encode_rank_span_case(case).items():
+            out[f"{case.label}/{key}"] = (
+                payload if isinstance(payload, str) else hashlib.sha256(payload).hexdigest())
+    return out
+
+
 #: ``(label, grid factory, q256, rows, cols, released, cut)`` for the RELEASE
 #: plane.  512 columns is a whole number of superblocks and 640 and 320 are not,
 #: which is the only distinction the release quota draws.  ``cut`` is the shard
@@ -1168,6 +1251,7 @@ def main() -> int:
         "encode": encode_hashes(),
         "layout": layout_hashes(),
         "release": release_hashes(),
+        "rank_span": rank_span_hashes(),
         "resident": resident_hashes(),
         "fragment": fragment_hashes(),
         "batch": batch_hashes(),
@@ -1192,6 +1276,7 @@ def main() -> int:
               f"({len(report['encode']) - value} shape, {value} value), "
               f"{len(report['layout'])} layout rows, "
               f"{len(report['release'])} release rows, "
+              f"{len(report['rank_span'])} rank-span rows, "
               f"{len(report['resident'])} resident rows, "
               f"{len(report.get('batch', {}))} batch rows, "
               f"{len(report['substack'])} sub-stack rows, "
