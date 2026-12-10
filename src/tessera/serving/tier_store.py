@@ -182,7 +182,8 @@ class PinnedHostTier:
             raise KeyError(f"{self.name}: {desc.unit_id} span [{desc.offset_bytes}, {desc.offset_bytes + desc.length_bytes}) is absent")
         offset, pinned = span
         start = desc.offset_bytes - offset
-        out.copy_(pinned[start:start + desc.length_bytes], non_blocking=True)
+        if desc.length_bytes:
+            out.copy_(pinned[start:start + desc.length_bytes], non_blocking=True)
 
     def named_tensors(self):
         return ((f"unit.{unit_id}.{offset}", pinned)
@@ -192,7 +193,9 @@ class PinnedHostTier:
 class RdmaTransport(Protocol):
     """A one-sided ``RDMA_READ`` of ``into``'s length from ``unit_id`` at ``offset`` into a registered buffer.
 
-    Transports serving generation-bound spans also expose ``unit_generation(unit_id) -> bytes | None``.
+    Transports serving generation-bound spans also expose ``unit_generation(unit_id) -> bytes | None``
+    and atomic ``read_generation(unit_id, generation, offset, into) -> None``, which binds the read
+    to the requested generation rather than relying on an earlier check.
     """
 
     def unit_bytes(self, unit_id: str) -> int | None: ...
@@ -204,18 +207,38 @@ class LoopbackRdmaTransport:
     """An in-process remote RAM disk: the same read contract, served from local bytes."""
 
     def __init__(self, units: Mapping[str, bytes], *, generations: Mapping[str, bytes] | None = None):
-        self._units = {unit_id: memoryview(bytes(data)) for unit_id, data in units.items()}
-        self._generations = _normalize_generations(generations, self._units.keys(), "loopback_rdma")
+        norm = _normalize_generations(generations, units.keys(), "loopback_rdma")
+        self._entries: dict[str, tuple[memoryview, bytes | None]] = {
+            unit_id: (memoryview(bytes(data)), norm.get(unit_id)) for unit_id, data in units.items()
+        }
 
     def unit_bytes(self, unit_id: str) -> int | None:
-        unit = self._units.get(unit_id)
-        return None if unit is None else unit.nbytes
+        entry = self._entries.get(unit_id)
+        return None if entry is None else entry[0].nbytes
 
     def unit_generation(self, unit_id: str) -> bytes | None:
-        return self._generations.get(unit_id)
+        entry = self._entries.get(unit_id)
+        return None if entry is None else entry[1]
 
     def read(self, unit_id: str, offset: int, into: memoryview) -> None:
-        into[:] = self._units[unit_id][offset:offset + into.nbytes]
+        data, _ = self._entries[unit_id]
+        if offset < 0 or offset + into.nbytes > data.nbytes:
+            raise ValueError(f"loopback_rdma: {unit_id} read [{offset}, {offset + into.nbytes}) "
+                             f"lies outside {data.nbytes} B")
+        into[:] = data[offset:offset + into.nbytes]
+
+    def read_generation(self, unit_id: str, generation: bytes, offset: int, into: memoryview) -> None:
+        """Atomically verify ``generation`` against the unit's immutable handle and copy the slice."""
+        want = _require_generation_bytes(generation, f"loopback_rdma {unit_id}")
+        entry = self._entries.get(unit_id)
+        if entry is None:
+            raise KeyError(f"loopback_rdma: {unit_id} is absent")
+        data, have = entry
+        _require_generation_match("loopback_rdma", unit_id, have, want)
+        if offset < 0 or offset + into.nbytes > data.nbytes:
+            raise ValueError(f"loopback_rdma: {unit_id} read [{offset}, {offset + into.nbytes}) "
+                             f"lies outside {data.nbytes} B")
+        into[:] = data[offset:offset + into.nbytes]
 
 
 class RdmaRemoteRamdiskTier:
@@ -236,8 +259,12 @@ class RdmaRemoteRamdiskTier:
         return _backend_generation(self._transport, unit_id)
 
     def _holds_bytes(self, desc: ByteSliceDescriptor) -> bool:
-        if not _generation_matches(self.unit_generation(desc.unit_id), _want_generation(desc)):
-            return False
+        want = _want_generation(desc)
+        if want is not None:
+            if not callable(getattr(self._transport, "read_generation", None)):
+                return False
+            if not _generation_matches(self.unit_generation(desc.unit_id), want):
+                return False
         size = self._transport.unit_bytes(desc.unit_id)
         return size is not None and desc.offset_bytes >= 0 and desc.length_bytes >= 0 and desc.offset_bytes + desc.length_bytes <= size
 
@@ -245,13 +272,23 @@ class RdmaRemoteRamdiskTier:
         return desc.length_bytes <= self._staging.nbytes and self._holds_bytes(desc)
 
     def read_into(self, desc: ByteSliceDescriptor, out: torch.Tensor) -> None:
-        _require_generation_match(self.name, desc.unit_id, self.unit_generation(desc.unit_id), _want_generation(desc))
+        want = _want_generation(desc)
+        reader = None
+        if want is not None:
+            reader = getattr(self._transport, "read_generation", None)
+            if not callable(reader):
+                raise ValueError(f"{self.name}: transport does not support generation-bound "
+                                 f"read_generation for {desc.unit_id}")
         if desc.length_bytes > self._staging.nbytes:
             raise ValueError(f"{self.name}: slice of {desc.unit_id} is {desc.length_bytes} B; "
                              f"the staging buffer holds {self._staging.nbytes} B")
         with self._staging_owner:
-            self._transport.read(desc.unit_id, desc.offset_bytes, self._staging[:desc.length_bytes])
-            out.copy_(self._staged[:desc.length_bytes])
+            if want is not None:
+                reader(desc.unit_id, want, desc.offset_bytes, self._staging[:desc.length_bytes])
+            elif desc.length_bytes:
+                self._transport.read(desc.unit_id, desc.offset_bytes, self._staging[:desc.length_bytes])
+            if desc.length_bytes:
+                out.copy_(self._staged[:desc.length_bytes])
 
 
 class TierStore:
@@ -276,7 +313,7 @@ class TierStore:
             if want is not None and _backend_generation(backend, desc.unit_id) != want:
                 continue
             if backend.serves(desc):
-                if desc.length_bytes:
+                if desc.length_bytes or want is not None:
                     backend.read_into(desc, out)
                 return backend.name
         for backend in self.backends:

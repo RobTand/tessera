@@ -86,3 +86,46 @@ def test_cross_tier_stale_generation_rank_assembly_is_refused_and_matching_gener
     with pytest.raises(KeyError, match="for generation"):
         TierStore([prefix_tier, unattested_tier]).read_into(
             payload_span, torch.empty(payload_span.length_bytes, dtype=torch.uint8))
+
+
+def test_mid_fetch_transport_refresh_cannot_mix_generations():
+    """R1 P0 reproducer (Flux f7bF6iPRbYs): publishing a second verified blob
+    mid-fetch between generation check and transport read must fail closed."""
+    fresh, stale = _encode_pair()
+    fresh_head = parse_head(fresh)
+    uid = fresh_head.manifest.branch.unit_id
+    fresh_gen = verified_unit_generation(fresh)
+    stale_gen = verified_unit_generation(stale)
+    spans = plan_tp_byte_slices(fresh_head, axis="column", tp_rank=0, tp_size=2)
+    assert len(spans) >= 2
+
+    class _MidFetchRefreshTransport(LoopbackRdmaTransport):
+        def __init__(self):
+            super().__init__({uid: fresh}, generations={uid: fresh_gen})
+            self.reads = 0
+            self.checks_on_final = 0
+
+        def unit_generation(self, unit_id):
+            got = super().unit_generation(unit_id)
+            if self.reads == len(spans) - 1:
+                self.checks_on_final += 1
+                if self.checks_on_final == 2:
+                    self._entries[uid] = (memoryview(stale), stale_gen)
+            return got
+
+        def read_generation(self, unit_id, generation, offset, into):
+            super().read_generation(unit_id, generation, offset, into)
+            self.reads += 1
+
+    transport = _MidFetchRefreshTransport()
+    store = TierStore([RdmaRemoteRamdiskTier(
+        transport, memoryview(bytearray(len(fresh))),
+        bandwidth_bytes_per_s=1.0, name="refreshing")])
+    for i, span in enumerate(spans):
+        buf = torch.empty(span.length_bytes, dtype=torch.uint8)
+        if i < len(spans) - 1:
+            assert store.read_into(span, buf) == "refreshing"
+        else:
+            with pytest.raises(ValueError, match=f"generation is {stale_gen.hex()[:16]}; requested {fresh_gen.hex()[:16]}"):
+                store.read_into(span, buf)
+    assert transport.reads == len(spans) - 1 and transport.checks_on_final == 2

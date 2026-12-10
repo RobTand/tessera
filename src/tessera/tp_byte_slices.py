@@ -57,7 +57,7 @@ from fractions import Fraction
 from itertools import accumulate
 
 from .container import ParsedHead, parse, parse_head, plane_ranges
-from .errors import GrammarError
+from .errors import GrammarError, TruncationError
 from .manifest import BodyKind, Manifest, ScalePlaneKind, check_scale_plane_shape
 from .planes import PlaneKind
 from .shard_geometry import _steps_of, manifest_block_columns, manifest_granularity, unsliceable_reason
@@ -103,8 +103,25 @@ class ShardByteSpan:
 
 
 def verified_unit_generation(blob: bytes) -> bytes:
-    """Verify a Tessera artifact once with ``container.parse`` and return its manifest digest."""
-    return parse(blob).manifest.manifest_digest()
+    """Verify a complete Tessera artifact once with ``container.parse`` and return its manifest digest.
+
+    Refuses legal prefix terminals or truncated artifacts: only the full terminal
+    matching the header's declared plane-region length verifies ``manifest.payload_digest``.
+    """
+    head = parse_head(blob)
+    full = max(head.manifest.terminals, key=lambda terminal: terminal.exact_bytes)
+    want_bytes = head.region_offset + full.exact_bytes
+    if head.region_bytes != full.exact_bytes or len(blob) != want_bytes:
+        raise TruncationError(
+            f"{head.manifest.branch.unit_id}: expected complete {want_bytes}-byte artifact "
+            f"(header declares {head.region_bytes} B, full terminal is {full.exact_bytes} B), "
+            f"got {len(blob)} B")
+    parsed = parse(blob)
+    if parsed.terminal != full or len(parsed.plane_region) != head.region_bytes:
+        raise TruncationError(
+            f"{head.manifest.branch.unit_id}: artifact is not the full terminal "
+            f"({len(parsed.plane_region)} of {full.exact_bytes} plane bytes)")
+    return parsed.manifest.manifest_digest()
 
 
 def verified_generations(units: Mapping[str, bytes]) -> dict[str, bytes]:

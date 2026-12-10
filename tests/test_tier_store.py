@@ -186,6 +186,56 @@ def test_generation_bound_reads_skip_stale_or_unattested_tiers_and_refuse_when_n
                        bandwidth_bytes_per_s=1.0, owned=[header], generations={"u": gen_stale})
 
 
+def test_rdma_generation_read_is_atomic_and_refuses_transport_without_read_generation():
+    from tessera.serving import tier_store
+
+    gen_v1, gen_v2 = b"gen-v1-digest-00", b"gen-v2-digest-00"
+    v1_bytes, v2_bytes = b"AAAAAAAA", b"BBBBBBBB"
+    span_v1 = tier_store.ByteSlice("u", "row", 0, 1, 0, 8, generation=gen_v1)
+
+    # A transport with unit_generation + read but NO atomic read_generation is ineligible fail-closed.
+    class _UncheckedReadTransport:
+        def unit_bytes(self, unit_id): return len(v1_bytes) if unit_id == "u" else None
+        def unit_generation(self, unit_id): return gen_v1 if unit_id == "u" else None
+        def read(self, unit_id, offset, into): into[:] = v2_bytes[offset:offset + into.nbytes]
+
+    unchecked = RdmaRemoteRamdiskTier(_UncheckedReadTransport(), memoryview(bytearray(8)),
+                                      bandwidth_bytes_per_s=2.0, name="unchecked")
+    assert not unchecked.serves(span_v1)
+    out = torch.zeros(8, dtype=torch.uint8)
+    with pytest.raises(KeyError, match=f"for generation {gen_v1.hex()[:16]}"):
+        TierStore([unchecked]).read_into(span_v1, out)
+    with pytest.raises(ValueError, match="read_generation"):
+        unchecked.read_into(span_v1, out)
+    assert out.tolist() == [0] * 8
+
+    # A transport that refreshes after serves()/unit_generation() and before read_generation() refuses cleanly.
+    class _RefreshingTransport(LoopbackRdmaTransport):
+        def __init__(self):
+            super().__init__({"u": v1_bytes}, generations={"u": gen_v1})
+            self.checks = 0
+
+        def unit_generation(self, unit_id):
+            got = super().unit_generation(unit_id)
+            self.checks += 1
+            if self.checks == 2:  # right after TierStore + serves() check, before read_into executes
+                self._entries["u"] = (memoryview(v2_bytes), gen_v2)
+            return got
+
+    refreshing = RdmaRemoteRamdiskTier(_RefreshingTransport(), memoryview(bytearray(8)),
+                                       bandwidth_bytes_per_s=2.0, name="refreshing")
+    with pytest.raises(ValueError, match=f"generation is {gen_v2.hex()[:16]}; requested {gen_v1.hex()[:16]}"):
+        TierStore([refreshing]).read_into(span_v1, out)
+    assert out.tolist() == [0] * 8
+
+    # Zero-byte generation-bound spans also invoke atomic read_generation (cannot slip past a refresh).
+    zero_span = tier_store.ByteSlice("u", "row", 0, 1, 0, 0, generation=gen_v1)
+    refreshing_zero = RdmaRemoteRamdiskTier(_RefreshingTransport(), memoryview(bytearray(0)),
+                                            bandwidth_bytes_per_s=2.0, name="refreshing_zero")
+    with pytest.raises(ValueError, match=f"generation is {gen_v2.hex()[:16]}; requested {gen_v1.hex()[:16]}"):
+        TierStore([refreshing_zero]).read_into(zero_span, torch.empty(0, dtype=torch.uint8))
+
+
 def test_a_concurrent_read_cannot_overwrite_staging_before_the_first_read_copies_out():
     units = {"expert.a": b"A" * 1024, "expert.b": b"B" * 1024}
     transport = GatedTransport(units, gated="expert.a")

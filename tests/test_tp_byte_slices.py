@@ -657,6 +657,42 @@ def test_planned_spans_carry_manifest_digest_and_assembler_refuses_unversioned_k
     with pytest.raises(SchemaError, match="payload digest"):
         verified_unit_generation(tampered)
 
+    # R1 P1: a legal prefix terminal accepted by container.parse must be refused by verified_unit_generation.
+    import hashlib
+    from fractions import Fraction
+    from tessera.container import parse as container_parse, serialize
+    from tessera.errors import TruncationError
+    from tessera.planes import PlaneKind
+
+    parsed_fresh = container_parse(fresh)
+    manifest = parsed_fresh.manifest
+    full_term = parsed_fresh.terminal
+    region = parsed_fresh.plane_region
+    diag_idx = manifest.plane_order.index(PlaneKind.DIAG_SV)
+    assert full_term.plane_elements[diag_idx] > 0
+    prefix_counts = list(full_term.plane_elements)
+    prefix_counts[diag_idx:] = [0] * (len(prefix_counts) - diag_idx)
+    prefix_bytes = sum(desc.byte_length(cnt) for desc, cnt in zip(manifest.planes, prefix_counts))
+    assert 0 < prefix_bytes < full_term.exact_bytes
+    prefix_term = dataclasses.replace(
+        full_term,
+        slot_id="prefix",
+        plane_elements=tuple(prefix_counts),
+        exact_bytes=prefix_bytes,
+        exact_bpp=Fraction(8 * prefix_bytes, manifest.geometry.quantizable_params),
+        payload_digest=hashlib.sha256(region[:prefix_bytes]).digest(),
+    )
+    two_term = dataclasses.replace(manifest, terminals=(prefix_term, full_term))
+    full_two_blob = serialize(two_term, region)
+    full_two_head = parse_head(full_two_blob)
+    prefix_blob = full_two_blob[:full_two_head.region_offset + prefix_bytes]
+    assert container_parse(prefix_blob).terminal == prefix_term
+    assert verified_unit_generation(full_two_blob) == two_term.manifest_digest()
+    with pytest.raises(TruncationError, match="expected complete"):
+        verified_unit_generation(prefix_blob)
+    with pytest.raises(TruncationError, match="expected complete"):
+        verified_generations({uid: prefix_blob})
+
     spans = plan_tp_byte_slices(fresh_head, axis="column", tp_rank=0, tp_size=2)
     assert spans and all(span.generation == fresh_gen for span in spans)
     (whole_span,) = plan_tp_byte_slices(fresh_head, axis="whole", tp_rank=0, tp_size=1)
