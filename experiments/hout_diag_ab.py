@@ -23,12 +23,12 @@ import time
 from multiprocessing import get_context
 from pathlib import Path
 
-import pyarrow.parquet as pq
 import torch
 import torch.nn.functional as F
 
 
 def token_chunks(model_dir, parquet, count, seq):
+    import pyarrow.parquet as pq
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(model_dir)
@@ -99,6 +99,24 @@ def _worker_init(model_dir, out, threads):
     _W["cal"] = Path(out) / "cal"
 
 
+def paired(x: dict, y: dict) -> dict:
+    """The paired statistics of arm ``x`` (``none``) and arm ``y`` (``hout``).
+
+    ``matched_bytes`` certifies both the priced plane bytes and the
+    serialised blob length, unit by unit.
+    """
+    diff = [b - c for c, b in zip(x["kl_per_seq"], y["kl_per_seq"])]
+    mean = sum(diff) / len(diff)
+    sd = math.sqrt(sum((v - mean) ** 2 for v in diff) / (len(diff) - 1))
+    plane = x["unit_plane_bytes_sha256"] == y["unit_plane_bytes_sha256"]
+    blob = x["unit_blob_bytes_sha256"] == y["unit_blob_bytes_sha256"]
+    return {"matched_plane_bytes": plane, "matched_blob_bytes": blob, "matched_bytes": plane and blob,
+            "blobs_differ": x["blobs_sha256"] != y["blobs_sha256"],
+            "delta_kl_mean": mean, "delta_kl_stderr": sd / math.sqrt(len(diff)),
+            "kl_ratio": y["kl_mean"] / x["kl_mean"],
+            "hout_better_seqs": sum(v < 0 for v in diff), "seqs": len(diff)}
+
+
 def _encode_task(task):
     from tessera.activation_source import ActivationSource
     from tessera.alphabet import grid_for_name
@@ -121,8 +139,8 @@ def _encode_task(task):
         d = read_unit_artifact(exported.blob)
         assert d.shape == w.shape
         decoded[n] = d.float()
-        meta[n] = {"bytes": exported.exact_bytes, "params": w.numel(),
-                   "sha256": hashlib.sha256(exported.blob).hexdigest()}
+        meta[n] = {"plane_bytes": exported.exact_bytes, "blob_bytes": len(exported.blob),
+                   "params": w.numel(), "sha256": hashlib.sha256(exported.blob).hexdigest()}
     torch.save(decoded, path.with_suffix(".pt"))
     path.with_suffix(".json").write_text(json.dumps(meta))
     return f"{spec}/{arm} {names[0]} x{len(names)} {time.time() - t0:.0f}s"
@@ -200,12 +218,18 @@ def evaluate(a):
                 agree += int((t.argmax(-1) == s.argmax(-1)).sum())
             for n in done:                      # restore BF16 for the next arm
                 units[n].weight.copy_(teacher.get_submodule(n).weight)
-            total = sum(v["bytes"] for v in meta.values())
+            total = sum(v["plane_bytes"] for v in meta.values())
             params = sum(v["params"] for v in meta.values())
+
+            def per_unit(field):
+                return hashlib.sha256(json.dumps(
+                    {n: v[field] for n, v in sorted(meta.items())}).encode()).hexdigest()
+
             report[f"{tag}/{arm}"] = {
                 "units": len(done), "bytes": total, "bpp": 8 * total / params,
-                "unit_bytes_sha256": hashlib.sha256(json.dumps(
-                    {n: v["bytes"] for n, v in sorted(meta.items())}).encode()).hexdigest(),
+                "blob_bytes": sum(v["blob_bytes"] for v in meta.values()),
+                "unit_plane_bytes_sha256": per_unit("plane_bytes"),
+                "unit_blob_bytes_sha256": per_unit("blob_bytes"),
                 "blobs_sha256": hashlib.sha256(json.dumps(
                     {n: v["sha256"] for n, v in sorted(meta.items())}).encode()).hexdigest(),
                 "kl_mean": sum(per_seq) / len(per_seq), "kl_per_seq": per_seq,
@@ -215,15 +239,7 @@ def evaluate(a):
                   f"top1 {r['top1']:.4f}", flush=True)
         x, y = report.get(f"{tag}/none"), report.get(f"{tag}/hout")
         if x and y:
-            diff = [b - c for c, b in zip(x["kl_per_seq"], y["kl_per_seq"])]
-            mean = sum(diff) / len(diff)
-            sd = math.sqrt(sum((v - mean) ** 2 for v in diff) / (len(diff) - 1))
-            report[f"{tag}/paired"] = {
-                "matched_bytes": x["bytes"] == y["bytes"] and x["unit_bytes_sha256"] == y["unit_bytes_sha256"],
-                "blobs_differ": x["blobs_sha256"] != y["blobs_sha256"],
-                "delta_kl_mean": mean, "delta_kl_stderr": sd / math.sqrt(len(diff)),
-                "kl_ratio": y["kl_mean"] / x["kl_mean"],
-                "hout_better_seqs": sum(v < 0 for v in diff), "seqs": len(diff)}
+            report[f"{tag}/paired"] = paired(x, y)
             print(f"{tag}/paired: {report[f'{tag}/paired']}", flush=True)
         report_path.write_text(json.dumps(report, indent=1))
 

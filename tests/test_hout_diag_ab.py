@@ -1,0 +1,44 @@
+"""The tessera#2909 A/B driver's pairing: what a paired result certifies.
+
+``experiments/hout_diag_ab.py`` pairs a ``none`` arm with a ``hout`` arm.
+These tests drive its pure pairing logic with hand-built report entries; the
+encodes and the KL themselves need a model and are not run here.
+"""
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+_spec = importlib.util.spec_from_file_location(
+    "hout_diag_ab", Path(__file__).resolve().parents[1] / "experiments" / "hout_diag_ab.py")
+ab = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ab)
+
+SETUP = {"model_sha256": "m" * 64, "calibration_sha256": "c" * 64,
+         "encoder_source_sha256": "e" * 64, "rung": "E2M1x2:448"}
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value).encode()).hexdigest()
+
+
+def _arm(kl, *, plane=(10, 10), blob=(20, 20), setup=None, population="p" * 64):
+    return {"setup": dict(SETUP, **(setup or {})), "population": population,
+            "kl_per_seq": kl, "kl_mean": sum(kl) / len(kl), "blobs_sha256": _digest(kl),
+            "unit_plane_bytes_sha256": _digest(plane), "unit_blob_bytes_sha256": _digest(blob)}
+
+
+def test_matched_bytes_needs_equal_blob_lengths_too():
+    """Equal plane bytes are not equal artifacts: a CHANNEL global's ratio
+    can take another varint length.  Pre-fix (58f6a3713) ``matched_bytes``
+    read ``exact_bytes`` alone, and the driver had no ``paired``:
+    ``AttributeError: module 'hout_diag_ab' has no attribute 'paired'``."""
+    none = _arm([1.0, 2.0, 3.0])
+    same = ab.paired(none, _arm([0.5, 1.5, 2.0]))
+    assert same["matched_plane_bytes"] and same["matched_blob_bytes"] and same["matched_bytes"]
+    assert same["hout_better_seqs"] == 3 and same["seqs"] == 3
+    longer = ab.paired(none, _arm([0.5, 1.5, 2.0], blob=(20, 21)))
+    assert longer["matched_plane_bytes"] and not longer["matched_blob_bytes"]
+    assert not longer["matched_bytes"]
