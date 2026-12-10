@@ -1,0 +1,13 @@
+rocprofv3 counter liveness on celestia gfx1201: nonzero dispatches / dispatches, per pass, all kernels.
+
+## torch process (bench_rdna_decode_roofline profile mode at f0aa8e73b, 4 lanes x 4 shapes x M=1..32)
+pass_1 SQ_BUSY_CYCLES=42848/42848 SQ_INSTS_LDS=0/42848 SQ_INSTS_VALU=0/42848 SQ_INST_CYCLES_VALU=0/42848 SQ_INST_CYCLES_VMEM=0/42848 SQ_WAIT_INST_ANY=0/42848 SQ_WAVES=42848/42848 SQ_WAVE_CYCLES=0/42848
+pass_2 GRBM_GUI_ACTIVE=42848/42848 SQ_INSTS_FLAT=0/42848 SQ_INSTS_SALU=0/42848 SQ_INSTS_SMEM=0/42848 WAVE_DEP_WAIT=0/42848 WAVE_ISSUE_WAIT=0/42848
+pass_3 GL2C_HIT_sum=0/42848 GL2C_MISS_sum=0/42848
+pass_4 GL2C_EA_RDREQ_128B_sum=0/42848 GL2C_EA_RDREQ_32B_sum=0/42848 GL2C_EA_RDREQ_64B_sum=0/42848
+pass_5 MemUnitBusy=0/42848 VALUBusy=0/42848
+pass_6 LDSBankConflict=0/42848 OccupancyPercent=0/42848
+
+## standalone HIP binary tests/csrc/test_rdna_regdirect.hip (no torch), hipcc 7.14.60850
+pass_1 SQ_INSTS_LDS=0/28987 SQ_INSTS_VALU=0/28987 SQ_WAVES=28987/28987 SQ_WAVE_CYCLES=0/28987
+pass_2 GL2C_HIT_sum=0/28987 GL2C_MISS_sum=0/28987

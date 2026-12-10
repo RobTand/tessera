@@ -1,0 +1,171 @@
+{
+  "schema": "tessera.rdna-decode-roofline.v1",
+  "device": "AMD Radeon RX 9070 XT",
+  "arch": "gfx1201",
+  "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+  "hip": "7.2.53211",
+  "cold_mib": 256,
+  "commit": "6aa1059f66d70592575d497871bf42db05223698",
+  "dirty": false,
+  "csrc": {
+    "rdna_quant.cu": "e1dbc70db4a4384499c10a3d2f1e3b3f26a1846277ac10c90799625b08106a54",
+    "rdna_quant.cuh": "97bcdefb9ae352d1605ca1b368725031ba72c6a4afa485279f4db555a5e21206",
+    "rdna_regdirect.cu": "e4fc45a6ac2148974dc8b85dbb9e19f8f3f48f681f289ec9a5a2a306de6c6d4b",
+    "rdna_regdirect.cuh": "2671cec2ee8de33f9ddd8a2390ce29b9df73011fd01a70b164e580320dd01973",
+    "rdna_regdirect_a4.cu": "2f505777b8de2201ccda9d8ca5b18b582be168e7ec353e1816113f7ba95d79bc",
+    "rdna_regdirect_a4.cuh": "809474e04c6754791b70fae53f1de05e753b59b00e6888b7abdc95db163d8059",
+    "rdna_regdirect_bf16.cu": "ec44041ab93bd293cefc5ec51cf988dc53a73df277e37cf9b5fb3de5041f582e",
+    "rdna_regdirect_bf16.cuh": "04812a2aea375d493da72679e463d975e02edd818e8f22354fd3e057aa44fbc0",
+    "rdna_regdirect_common.cuh": "7e734ced97126766adcc99c7c5303a51be0f14c78b8efc0c226138edba2c3d09",
+    "rdna_window.cu": "ea0233911a1522a4d4eb8f23a2242642415aa904f4a2a39030ab7ee825d69299",
+    "rdna_window_prepare.cuh": "7d3860ef74708b85ad11d145439a6c2c60b93919cd186afb31921275d6c69751",
+    "rdna_window_reader.cuh": "b05b214259afc512e15b0aa6cbc17500107e99c4738ace432469ee9f8b49ad1b",
+    "rdna_wmma.cuh": "61c658aa3a8e60e7844e28f0d3e1b40fe7050724f12a66351d4cd5b06b224464"
+  },
+  "stream": {
+    "kind": "copy",
+    "bytes_moved": 2147483648,
+    "median_us": 4116.471767425537,
+    "gb_per_s": 521.6806453024813
+  },
+  "rows": [
+    {
+      "lane": "rdna_regdirect",
+      "n": 2048,
+      "k": 2048,
+      "m": 1,
+      "copies": 102,
+      "weight_bytes": 2634772,
+      "logical_bytes": 2640920,
+      "flops": 8388608,
+      "sha256": "b9c655d37f19daff11798508c6905af1b6aa274a0e06c65e2c85ea942d54c92d",
+      "cold_us": 14.239813767227472,
+      "hot_us": 13.159789144992828,
+      "cold_gb_per_s": 185.02854342546624,
+      "hot_gb_per_s": 200.21384620759713,
+      "board": {
+        "seconds": 2.000672930967994,
+        "calls": 137088,
+        "samples": 22,
+        "joules": 464.93070202486706,
+        "mean_watts": 232.38716075391577
+      },
+      "gflop_per_j": 2.4734384898558344
+    },
+    {
+      "lane": "rdna_regdirect",
+      "n": 6144,
+      "k": 2048,
+      "m": 1,
+      "copies": 35,
+      "weight_bytes": 7894036,
+      "logical_bytes": 7908376,
+      "flops": 25165824,
+      "sha256": "2b649a6e0cce98c8434ea5c1c968e2849981cfd4c32c3edb54daccd022eab05e",
+      "cold_us": 27.850207260676793,
+      "hot_us": 26.648327708244324,
+      "cold_gb_per_s": 283.4462209243956,
+      "hot_gb_per_s": 296.23007066059847,
+      "board": {
+        "seconds": 2.0070944009930827,
+        "calls": 69440,
+        "samples": 32,
+        "joules": 589.003680520982,
+        "mean_watts": 293.4608756965049
+      },
+      "gflop_per_j": 2.9668996584440674
+    },
+    {
+      "lane": "rdna_regdirect_bf16",
+      "n": 2048,
+      "k": 2048,
+      "m": 1,
+      "copies": 102,
+      "weight_bytes": 2638868,
+      "logical_bytes": 2647060,
+      "flops": 8388608,
+      "sha256": "350f00d811fc2237006a562593b08ef72633a14eefa42c7d3872d0798437eed9",
+      "cold_us": 16.162965811935127,
+      "hot_us": 15.138867311179638,
+      "cold_gb_per_s": 163.26632319245493,
+      "hot_gb_per_s": 174.31079523705637,
+      "board": {
+        "seconds": 2.0240593400085345,
+        "calls": 124032,
+        "samples": 20,
+        "joules": 541.357262628444,
+        "mean_watts": 267.4611617988242
+      },
+      "gflop_per_j": 1.9219393536983138
+    },
+    {
+      "lane": "rdna_regdirect_bf16",
+      "n": 6144,
+      "k": 2048,
+      "m": 1,
+      "copies": 34,
+      "weight_bytes": 7898132,
+      "logical_bytes": 7914516,
+      "flops": 25165824,
+      "sha256": "5ede8bcb7b1db31a4ec6da69b4e2d075587ed30b00749b32667df9f493efabe4",
+      "cold_us": 35.40232251672184,
+      "hot_us": 33.79056230187416,
+      "cold_gb_per_s": 223.0964365761432,
+      "hot_gb_per_s": 233.7378090793694,
+      "board": {
+        "seconds": 2.0732111310353503,
+        "calls": 58752,
+        "samples": 28,
+        "joules": 620.0143396140484,
+        "mean_watts": 299.0599125832479
+      },
+      "gflop_per_j": 2.3846908001650013
+    },
+    {
+      "lane": "rdna_regdirect_a4",
+      "n": 2048,
+      "k": 2048,
+      "m": 1,
+      "copies": 204,
+      "weight_bytes": 1315880,
+      "logical_bytes": 1321128,
+      "flops": 8388608,
+      "sha256": "0a4a9e2a427ad04d842258775c2cece1f3de044918309dd10fda1bba0c619aea",
+      "cold_us": 14.795749795203115,
+      "hot_us": 14.058226719498634,
+      "cold_gb_per_s": 88.93635119638327,
+      "hot_gb_per_s": 93.60213249192277,
+      "board": {
+        "seconds": 2.1200844810227863,
+        "calls": 143616,
+        "samples": 12,
+        "joules": 565.2922856325458,
+        "mean_watts": 266.63667919489393
+      },
+      "gflop_per_j": 2.131177723714967
+    },
+    {
+      "lane": "rdna_regdirect_a4",
+      "n": 6144,
+      "k": 2048,
+      "m": 1,
+      "copies": 69,
+      "weight_bytes": 3937320,
+      "logical_bytes": 3950760,
+      "flops": 25165824,
+      "sha256": "8388ab6b45164aeb928f1ddeb64a8da1dd5f7e1a044a3d212075b5309da82fa5",
+      "cold_us": 32.832567242608555,
+      "hot_us": 31.925249844789505,
+      "cold_gb_per_s": 119.92117372077843,
+      "hot_gb_per_s": 123.32934022887865,
+      "board": {
+        "seconds": 2.032790749974083,
+        "calls": 61824,
+        "samples": 15,
+        "joules": 597.875044407876,
+        "mean_watts": 294.11539009388866
+      },
+      "gflop_per_j": 2.6023028014438805
+    }
+  ]
+}

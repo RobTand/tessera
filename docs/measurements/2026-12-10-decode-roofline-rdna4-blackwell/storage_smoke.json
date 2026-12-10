@@ -1,0 +1,29 @@
+{
+ "verdict": "PASS",
+ "rows": {
+  "rdna_regdirect": {
+   "copies": 4,
+   "weight_bytes": 2634772,
+   "unique_weight_bytes": 2634772,
+   "negative_control": "caught: rdna_regdirect: copy 1 shares a weight storage with an earlier copy"
+  },
+  "rdna_regdirect_bf16": {
+   "copies": 4,
+   "weight_bytes": 2638868,
+   "unique_weight_bytes": 2638868,
+   "negative_control": "caught: rdna_regdirect_bf16: copy 1 shares a weight storage with an earlier copy"
+  },
+  "rdna_regdirect_a4": {
+   "copies": 7,
+   "weight_bytes": 1315880,
+   "unique_weight_bytes": 1315880,
+   "negative_control": "caught: rdna_regdirect_a4: copy 1 shares a weight storage with an earlier copy"
+  },
+  "rdna_window": {
+   "copies": 4,
+   "weight_bytes": 2126336,
+   "unique_weight_bytes": 2126336,
+   "negative_control": "caught: rdna_window: copy 1 shares a weight storage with an earlier copy"
+  }
+ }
+}

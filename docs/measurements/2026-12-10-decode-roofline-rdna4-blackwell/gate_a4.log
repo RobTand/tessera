@@ -1,0 +1,211 @@
+arch,L,projections,tables,M_tiles,dump,static_LDS_bytes,VGPRs_used,next_free_VGPR,private_bytes,SGPR_spills,VGPR_spills,SGPRs_used,waves_per_SIMD,output,kernel
+gfx1201,10,1,1,1,0,0,67,67,0,0,0,66,16,bf16,dense_kernel
+gfx1201,11,1,1,1,0,0,68,68,0,0,0,72,16,bf16,dense_kernel
+gfx1201,12,1,1,1,0,0,67,67,0,0,0,72,16,bf16,dense_kernel
+gfx1201,13,1,1,1,0,0,67,67,0,0,0,66,16,bf16,dense_kernel
+gfx1201,14,1,1,1,0,0,68,68,0,0,0,66,16,bf16,dense_kernel
+gfx1201,10,1,1,2,0,0,83,83,0,0,0,66,16,bf16,dense_kernel
+gfx1201,11,1,1,2,0,0,84,84,0,0,0,74,16,bf16,dense_kernel
+gfx1201,12,1,1,2,0,0,83,83,0,0,0,74,16,bf16,dense_kernel
+gfx1201,13,1,1,2,0,0,83,83,0,0,0,66,16,bf16,dense_kernel
+gfx1201,14,1,1,2,0,0,84,84,0,0,0,66,16,bf16,dense_kernel
+gfx1201,10,1,1,4,0,0,113,113,0,0,0,68,12,bf16,dense_kernel
+gfx1201,11,1,1,4,0,0,115,115,0,0,0,76,12,bf16,dense_kernel
+gfx1201,12,1,1,4,0,0,113,113,0,0,0,76,12,bf16,dense_kernel
+gfx1201,13,1,1,4,0,0,113,113,0,0,0,68,12,bf16,dense_kernel
+gfx1201,14,1,1,4,0,0,114,114,0,0,0,68,12,bf16,dense_kernel
+gfx1201,10,2,1,1,0,0,97,97,0,0,0,72,12,bf16,dense_kernel
+gfx1201,11,2,1,1,0,0,98,98,0,0,0,80,12,bf16,dense_kernel
+gfx1201,12,2,1,1,0,0,97,97,0,0,0,80,12,bf16,dense_kernel
+gfx1201,13,2,1,1,0,0,97,97,0,0,0,72,12,bf16,dense_kernel
+gfx1201,14,2,1,1,0,0,98,98,0,0,0,72,12,bf16,dense_kernel
+gfx1201,10,2,1,2,0,0,125,125,0,0,0,72,10,bf16,dense_kernel
+gfx1201,11,2,1,2,0,0,126,126,0,0,0,80,10,bf16,dense_kernel
+gfx1201,12,2,1,2,0,0,125,125,0,0,0,80,10,bf16,dense_kernel
+gfx1201,13,2,1,2,0,0,125,125,0,0,0,72,10,bf16,dense_kernel
+gfx1201,14,2,1,2,0,0,126,126,0,0,0,72,10,bf16,dense_kernel
+gfx1201,10,2,1,4,0,0,185,185,0,0,0,72,8,bf16,dense_kernel
+gfx1201,11,2,1,4,0,0,186,186,0,0,0,80,8,bf16,dense_kernel
+gfx1201,12,2,1,4,0,0,185,185,0,0,0,80,8,bf16,dense_kernel
+gfx1201,13,2,1,4,0,0,185,185,0,0,0,72,8,bf16,dense_kernel
+gfx1201,14,2,1,4,0,0,186,186,0,0,0,72,8,bf16,dense_kernel
+gfx1201,10,2,2,1,0,0,97,97,0,0,0,72,12,bf16,dense_kernel
+gfx1201,11,2,2,1,0,0,97,97,0,0,0,80,12,bf16,dense_kernel
+gfx1201,12,2,2,1,0,0,97,97,0,0,0,80,12,bf16,dense_kernel
+gfx1201,13,2,2,1,0,0,98,98,0,0,0,72,12,bf16,dense_kernel
+gfx1201,14,2,2,1,0,0,98,98,0,0,0,72,12,bf16,dense_kernel
+gfx1201,10,2,2,2,0,0,125,125,0,0,0,72,10,bf16,dense_kernel
+gfx1201,11,2,2,2,0,0,125,125,0,0,0,80,10,bf16,dense_kernel
+gfx1201,12,2,2,2,0,0,125,125,0,0,0,80,10,bf16,dense_kernel
+gfx1201,13,2,2,2,0,0,126,126,0,0,0,72,10,bf16,dense_kernel
+gfx1201,14,2,2,2,0,0,126,126,0,0,0,72,10,bf16,dense_kernel
+gfx1201,10,2,2,4,0,0,185,185,0,0,0,72,8,bf16,dense_kernel
+gfx1201,11,2,2,4,0,0,185,185,0,0,0,80,8,bf16,dense_kernel
+gfx1201,12,2,2,4,0,0,185,185,0,0,0,80,8,bf16,dense_kernel
+gfx1201,13,2,2,4,0,0,186,186,0,0,0,72,8,bf16,dense_kernel
+gfx1201,14,2,2,4,0,0,186,186,0,0,0,72,8,bf16,dense_kernel
+gfx1201,10,2,1,1,0,0,98,98,0,0,0,72,12,quant,dense_kernel
+gfx1201,11,2,1,1,0,0,99,99,0,0,0,80,12,quant,dense_kernel
+gfx1201,12,2,1,1,0,0,98,98,0,0,0,80,12,quant,dense_kernel
+gfx1201,13,2,1,1,0,0,98,98,0,0,0,72,12,quant,dense_kernel
+gfx1201,14,2,1,1,0,0,99,99,0,0,0,72,12,quant,dense_kernel
+gfx1201,10,2,1,2,0,0,126,126,0,0,0,72,10,quant,dense_kernel
+gfx1201,11,2,1,2,0,0,127,127,0,0,0,80,10,quant,dense_kernel
+gfx1201,12,2,1,2,0,0,126,126,0,0,0,80,10,quant,dense_kernel
+gfx1201,13,2,1,2,0,0,126,126,0,0,0,72,10,quant,dense_kernel
+gfx1201,14,2,1,2,0,0,127,127,0,0,0,72,10,quant,dense_kernel
+gfx1201,10,2,1,4,0,0,186,186,0,0,0,72,8,quant,dense_kernel
+gfx1201,11,2,1,4,0,0,187,187,0,0,0,80,8,quant,dense_kernel
+gfx1201,12,2,1,4,0,0,186,186,0,0,0,80,8,quant,dense_kernel
+gfx1201,13,2,1,4,0,0,186,186,0,0,0,72,8,quant,dense_kernel
+gfx1201,14,2,1,4,0,0,187,187,0,0,0,72,8,quant,dense_kernel
+gfx1201,10,2,2,1,0,0,98,98,0,0,0,72,12,quant,dense_kernel
+gfx1201,11,2,2,1,0,0,98,98,0,0,0,80,12,quant,dense_kernel
+gfx1201,12,2,2,1,0,0,98,98,0,0,0,80,12,quant,dense_kernel
+gfx1201,13,2,2,1,0,0,99,99,0,0,0,72,12,quant,dense_kernel
+gfx1201,14,2,2,1,0,0,99,99,0,0,0,72,12,quant,dense_kernel
+gfx1201,10,2,2,2,0,0,126,126,0,0,0,72,10,quant,dense_kernel
+gfx1201,11,2,2,2,0,0,126,126,0,0,0,80,10,quant,dense_kernel
+gfx1201,12,2,2,2,0,0,126,126,0,0,0,80,10,quant,dense_kernel
+gfx1201,13,2,2,2,0,0,127,127,0,0,0,72,10,quant,dense_kernel
+gfx1201,14,2,2,2,0,0,127,127,0,0,0,72,10,quant,dense_kernel
+gfx1201,10,2,2,4,0,0,186,186,0,0,0,72,8,quant,dense_kernel
+gfx1201,11,2,2,4,0,0,186,186,0,0,0,80,8,quant,dense_kernel
+gfx1201,12,2,2,4,0,0,186,186,0,0,0,80,8,quant,dense_kernel
+gfx1201,13,2,2,4,0,0,187,187,0,0,0,72,8,quant,dense_kernel
+gfx1201,14,2,2,4,0,0,187,187,0,0,0,72,8,quant,dense_kernel
+gfx1201,10,1,1,1,1,0,44,44,0,0,0,60,16,dump,kernel
+gfx1201,11,1,1,1,1,0,44,44,0,0,0,68,16,dump,kernel
+gfx1201,12,1,1,1,1,0,44,44,0,0,0,68,16,dump,kernel
+gfx1201,13,1,1,1,1,0,44,44,0,0,0,60,16,dump,kernel
+gfx1201,14,1,1,1,1,0,43,43,0,0,0,59,16,dump,kernel
+gfx1201,10,1,1,1,0,0,69,69,0,0,0,78,16,bf16,kernel
+gfx1201,11,1,1,1,0,0,70,70,0,0,0,88,16,bf16,kernel
+gfx1201,12,1,1,1,0,0,70,70,0,0,0,88,16,bf16,kernel
+gfx1201,13,1,1,1,0,0,69,69,0,0,0,78,16,bf16,kernel
+gfx1201,14,1,1,1,0,0,68,68,0,0,0,78,16,bf16,kernel
+gfx1201,10,1,1,2,0,0,88,88,0,0,0,80,16,bf16,kernel
+gfx1201,11,1,1,2,0,0,89,89,0,0,0,88,16,bf16,kernel
+gfx1201,12,1,1,2,0,0,89,89,0,0,0,88,16,bf16,kernel
+gfx1201,13,1,1,2,0,0,88,88,0,0,0,80,16,bf16,kernel
+gfx1201,14,1,1,2,0,0,87,87,0,0,0,78,16,bf16,kernel
+gfx1201,10,1,1,4,0,0,119,119,0,0,0,82,12,bf16,kernel
+gfx1201,11,1,1,4,0,0,120,120,0,0,0,92,12,bf16,kernel
+gfx1201,12,1,1,4,0,0,120,120,0,0,0,92,12,bf16,kernel
+gfx1201,13,1,1,4,0,0,119,119,0,0,0,82,12,bf16,kernel
+gfx1201,14,1,1,4,0,0,119,119,0,0,0,82,12,bf16,kernel
+gfx1201,10,2,1,1,1,0,66,66,0,0,0,64,16,dump,kernel
+gfx1201,11,2,1,1,1,0,66,66,0,0,0,71,16,dump,kernel
+gfx1201,12,2,1,1,1,0,66,66,0,0,0,72,16,dump,kernel
+gfx1201,13,2,1,1,1,0,66,66,0,0,0,64,16,dump,kernel
+gfx1201,14,2,1,1,1,0,65,65,0,0,0,63,16,dump,kernel
+gfx1201,10,2,1,1,0,0,99,99,0,0,0,80,12,bf16,kernel
+gfx1201,11,2,1,1,0,0,101,101,0,0,0,90,12,bf16,kernel
+gfx1201,12,2,1,1,0,0,101,101,0,0,0,90,12,bf16,kernel
+gfx1201,13,2,1,1,0,0,99,99,0,0,0,80,12,bf16,kernel
+gfx1201,14,2,1,1,0,0,98,98,0,0,0,80,12,bf16,kernel
+gfx1201,10,2,1,2,0,0,127,127,0,0,0,80,10,bf16,kernel
+gfx1201,11,2,1,2,0,0,129,129,0,0,0,90,10,bf16,kernel
+gfx1201,12,2,1,2,0,0,129,129,0,0,0,90,10,bf16,kernel
+gfx1201,13,2,1,2,0,0,127,127,0,0,0,80,10,bf16,kernel
+gfx1201,14,2,1,2,0,0,126,126,0,0,0,80,10,bf16,kernel
+gfx1201,10,2,1,4,0,0,187,187,0,0,0,80,8,bf16,kernel
+gfx1201,11,2,1,4,0,0,189,189,0,0,0,90,8,bf16,kernel
+gfx1201,12,2,1,4,0,0,189,189,0,0,0,90,8,bf16,kernel
+gfx1201,13,2,1,4,0,0,187,187,0,0,0,80,8,bf16,kernel
+gfx1201,14,2,1,4,0,0,186,186,0,0,0,80,8,bf16,kernel
+gfx1201,10,2,2,1,1,0,66,66,0,0,0,64,16,dump,kernel
+gfx1201,11,2,2,1,1,0,66,66,0,0,0,72,16,dump,kernel
+gfx1201,12,2,2,1,1,0,66,66,0,0,0,72,16,dump,kernel
+gfx1201,13,2,2,1,1,0,65,65,0,0,0,63,16,dump,kernel
+gfx1201,14,2,2,1,1,0,65,65,0,0,0,63,16,dump,kernel
+gfx1201,10,2,2,1,0,0,99,99,0,0,0,80,12,bf16,kernel
+gfx1201,11,2,2,1,0,0,101,101,0,0,0,90,12,bf16,kernel
+gfx1201,12,2,2,1,0,0,101,101,0,0,0,90,12,bf16,kernel
+gfx1201,13,2,2,1,0,0,98,98,0,0,0,80,12,bf16,kernel
+gfx1201,14,2,2,1,0,0,98,98,0,0,0,80,12,bf16,kernel
+gfx1201,10,2,2,2,0,0,127,127,0,0,0,80,10,bf16,kernel
+gfx1201,11,2,2,2,0,0,129,129,0,0,0,90,10,bf16,kernel
+gfx1201,12,2,2,2,0,0,129,129,0,0,0,90,10,bf16,kernel
+gfx1201,13,2,2,2,0,0,126,126,0,0,0,80,10,bf16,kernel
+gfx1201,14,2,2,2,0,0,126,126,0,0,0,80,10,bf16,kernel
+gfx1201,10,2,2,4,0,0,187,187,0,0,0,80,8,bf16,kernel
+gfx1201,11,2,2,4,0,0,189,189,0,0,0,90,8,bf16,kernel
+gfx1201,12,2,2,4,0,0,189,189,0,0,0,90,8,bf16,kernel
+gfx1201,13,2,2,4,0,0,186,186,0,0,0,80,8,bf16,kernel
+gfx1201,14,2,2,4,0,0,186,186,0,0,0,80,8,bf16,kernel
+gfx1201,10,2,1,1,0,0,100,100,0,0,0,80,12,quant,kernel
+gfx1201,11,2,1,1,0,0,102,102,0,0,0,90,12,quant,kernel
+gfx1201,12,2,1,1,0,0,102,102,0,0,0,90,12,quant,kernel
+gfx1201,13,2,1,1,0,0,100,100,0,0,0,80,12,quant,kernel
+gfx1201,14,2,1,1,0,0,99,99,0,0,0,80,12,quant,kernel
+gfx1201,10,2,1,2,0,0,128,128,0,0,0,80,10,quant,kernel
+gfx1201,11,2,1,2,0,0,130,130,0,0,0,90,10,quant,kernel
+gfx1201,12,2,1,2,0,0,130,130,0,0,0,90,10,quant,kernel
+gfx1201,13,2,1,2,0,0,128,128,0,0,0,80,10,quant,kernel
+gfx1201,14,2,1,2,0,0,127,127,0,0,0,80,10,quant,kernel
+gfx1201,10,2,1,4,0,0,188,188,0,0,0,80,8,quant,kernel
+gfx1201,11,2,1,4,0,0,190,190,0,0,0,90,8,quant,kernel
+gfx1201,12,2,1,4,0,0,190,190,0,0,0,90,8,quant,kernel
+gfx1201,13,2,1,4,0,0,188,188,0,0,0,80,8,quant,kernel
+gfx1201,14,2,1,4,0,0,187,187,0,0,0,80,8,quant,kernel
+gfx1201,10,2,2,1,0,0,100,100,0,0,0,80,12,quant,kernel
+gfx1201,11,2,2,1,0,0,102,102,0,0,0,90,12,quant,kernel
+gfx1201,12,2,2,1,0,0,102,102,0,0,0,90,12,quant,kernel
+gfx1201,13,2,2,1,0,0,99,99,0,0,0,80,12,quant,kernel
+gfx1201,14,2,2,1,0,0,99,99,0,0,0,80,12,quant,kernel
+gfx1201,10,2,2,2,0,0,128,128,0,0,0,80,10,quant,kernel
+gfx1201,11,2,2,2,0,0,130,130,0,0,0,90,10,quant,kernel
+gfx1201,12,2,2,2,0,0,130,130,0,0,0,90,10,quant,kernel
+gfx1201,13,2,2,2,0,0,127,127,0,0,0,80,10,quant,kernel
+gfx1201,14,2,2,2,0,0,127,127,0,0,0,80,10,quant,kernel
+gfx1201,10,2,2,4,0,0,188,188,0,0,0,80,8,quant,kernel
+gfx1201,11,2,2,4,0,0,190,190,0,0,0,90,8,quant,kernel
+gfx1201,12,2,2,4,0,0,190,190,0,0,0,90,8,quant,kernel
+gfx1201,13,2,2,4,0,0,187,187,0,0,0,80,8,quant,kernel
+gfx1201,14,2,2,4,0,0,187,187,0,0,0,80,8,quant,kernel
+gfx1201,10,1,1,1,0,0,69,69,0,0,0,80,16,partials,kernel
+gfx1201,11,1,1,1,0,0,70,70,0,0,0,86,16,partials,kernel
+gfx1201,12,1,1,1,0,0,70,70,0,0,0,86,16,partials,kernel
+gfx1201,13,1,1,1,0,0,69,69,0,0,0,80,16,partials,kernel
+gfx1201,14,1,1,1,0,0,68,68,0,0,0,78,16,partials,kernel
+gfx1201,10,1,1,2,0,0,85,85,0,0,0,80,16,partials,kernel
+gfx1201,11,1,1,2,0,0,86,86,0,0,0,88,16,partials,kernel
+gfx1201,12,1,1,2,0,0,86,86,0,0,0,88,16,partials,kernel
+gfx1201,13,1,1,2,0,0,85,85,0,0,0,80,16,partials,kernel
+gfx1201,14,1,1,2,0,0,84,84,0,0,0,80,16,partials,kernel
+gfx1201,10,1,1,4,0,0,114,114,0,0,0,82,12,partials,kernel
+gfx1201,11,1,1,4,0,0,115,115,0,0,0,90,12,partials,kernel
+gfx1201,12,1,1,4,0,0,115,115,0,0,0,90,12,partials,kernel
+gfx1201,13,1,1,4,0,0,114,114,0,0,0,84,12,partials,kernel
+gfx1201,14,1,1,4,0,0,113,113,0,0,0,82,12,partials,kernel
+token_sum reducer gfx1201 V=4 VGPRs=62 SGPRs=64 LDS=0
+quant reducer gfx1201 V=4 VGPRs=55 SGPRs=60 LDS=0
+reducer gfx1201 P=1 V=4 VGPRs=50 SGPRs=70 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+reducer gfx1201 P=2 V=4 VGPRs=54 SGPRs=62 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+token_sum reducer gfx1201 V=1 VGPRs=31 SGPRs=66 LDS=0
+quant reducer gfx1201 V=1 VGPRs=24 SGPRs=60 LDS=0
+reducer gfx1201 P=1 V=1 VGPRs=22 SGPRs=70 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+reducer gfx1201 P=2 V=1 VGPRs=24 SGPRs=58 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+sum_routes_kernel gfx1201 V=8 VGPRs=23 SGPRs=40 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+sum_routes_kernel gfx1201 V=4 VGPRs=15 SGPRs=40 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+sum_routes_kernel gfx1201 V=1 VGPRs=10 SGPRs=42 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0
+route route_pack_kernel VGPRs=40 SGPRs=40 static_LDS=0 private=0 spills=0,0 wave=32
+route topk_route_pack_kernel VGPRs=68 SGPRs=45 static_LDS=0 private=0 spills=0,0 wave=32
+route topk_select_kernel VGPRs=84 SGPRs=47 static_LDS=0 private=0 spills=0,0 wave=32
+gather_rows_kernel gfx1201 L=10 VGPRs=39 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0 wave=32
+gather_rows_kernel gfx1201 L=11 VGPRs=39 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0 wave=32
+gather_rows_kernel gfx1201 L=12 VGPRs=39 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0 wave=32
+gather_rows_kernel gfx1201 L=13 VGPRs=39 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0 wave=32
+gather_rows_kernel gfx1201 L=14 VGPRs=39 LDS=0 private=0 SGPR_spills=0 VGPR_spills=0 wave=32
+PASS gfx1201: 180 producer variants passed the ISA and resource checks
+device=gfx1201 wave=32 wgps=32
+scale decode: 256 bytes match, NaN 0x7f -> 0xfe00, 0xff -> 0xfe00
+dense N=K=4096 L=10 M=64 BM=32 SK=2 blocks=128 scale_table=1
+dense N=K=4096 L=10 M=128 BM=64 SK=2 blocks=128 scale_table=1
+dense N=K=4096 L=12 M=64 BM=32 SK=2 blocks=128 scale_table=1
+dense N=K=4096 L=12 M=128 BM=64 SK=2 blocks=128 scale_table=1
+dense N=K=4096 L=14 M=64 BM=32 SK=2 blocks=128 scale_table=0
+dense N=K=4096 L=14 M=128 BM=64 SK=1 blocks=128 scale_table=1
+PASS dense and persistent Down, GateUp and GateQuant parity
+PASS 24318463 E2M1 nibbles and BF16 outputs
