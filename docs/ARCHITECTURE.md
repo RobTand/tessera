@@ -7715,6 +7715,14 @@ placement with deterministic post-LDL importance placement
   zero wire-format, kernel, or serving-contract changes. When the placed
   schedule differs from canonical Bresenham, `unit_codec._arrangement_for`
   records `ArrangementMode.STORED` in the manifest header.
+  A STORED manifest also writes the rate vector (`Manifest` encode,
+  `writer.uint_seq(self.rates)`): one byte for each column plus the length
+  prefix. So the unit is `columns + 2` bytes larger at 128 to 16,383 columns,
+  and the plane region does not change. On Qwen3-0.6B at E2M1x2 q256 448 that
+  is +1,026 B on a 1,024-column unit of 541,382 B (+0.19 %). The manifest
+  records count them in `container_bytes` and `blob_bytes`. They are not in
+  `wire_bytes` or the unit's bpp, which count the plane region
+  (`ExportedUnit.exact_bytes`).
 - **Batched parity, cached intake, and encoder identity.** `encode.encode_units`
   and `wire.pack_bodies` accept per-unit rate schedules so batched
   `encode_linears` stays byte-for-byte identical to single-unit `encode_linear`
