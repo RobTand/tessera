@@ -52,14 +52,59 @@ class ByteSlice:
     tp_size: int
     offset_bytes: int
     length_bytes: int
+    generation: bytes | None = None
 
 
-def rank_slice(unit_id: str, nbytes: int, tp_rank: int, tp_size: int) -> ByteSlice:
+def _require_generation_bytes(value, owner: str) -> bytes:
+    if not isinstance(value, (bytes, bytearray, memoryview)) or len(value) == 0:
+        raise ValueError(f"{owner}: generation must be non-empty bytes")
+    return bytes(value)
+
+
+def _want_generation(desc: ByteSliceDescriptor) -> bytes | None:
+    gen = getattr(desc, "generation", None)
+    return None if gen is None else _require_generation_bytes(gen, desc.unit_id)
+
+
+def _normalize_generations(generations: Mapping[str, bytes] | None, unit_ids: Iterable[str],
+                           owner: str) -> dict[str, bytes]:
+    if generations is None:
+        return {}
+    present = set(unit_ids)
+    out: dict[str, bytes] = {}
+    for unit_id, gen in generations.items():
+        clean = _require_generation_bytes(gen, f"{owner} {unit_id}")
+        if unit_id in present:
+            out[unit_id] = clean
+    return out
+
+
+def _backend_generation(backend, unit_id: str) -> bytes | None:
+    fn = getattr(backend, "unit_generation", None)
+    if fn is None:
+        return None
+    val = fn(unit_id)
+    return None if val is None else _require_generation_bytes(val, f"{getattr(backend, 'name', 'tier')} {unit_id}")
+
+
+def _generation_matches(have: bytes | None, want: bytes | None) -> bool:
+    return want is None or (have is not None and have == want)
+
+
+def _require_generation_match(owner: str, unit_id: str, have: bytes | None, want: bytes | None) -> None:
+    if not _generation_matches(have, want):
+        got = "absent" if have is None else have.hex()[:16]
+        raise ValueError(f"{owner}: {unit_id} generation is {got}; requested {want.hex()[:16]}")
+
+
+def rank_slice(unit_id: str, nbytes: int, tp_rank: int, tp_size: int, *,
+               generation: bytes | None = None) -> ByteSlice:
     """Rank ``r``'s contiguous ``1/tp_size`` of a prepacked unit: one whose rank shards are stored in rank order."""
     if nbytes < 0 or not 0 <= tp_rank < tp_size or nbytes % tp_size:
         raise ValueError(f"{unit_id}: {nbytes} B cannot split evenly for rank {tp_rank} of {tp_size}")
+    clean_gen = None if generation is None else _require_generation_bytes(generation, unit_id)
     share = nbytes // tp_size
-    return ByteSlice(unit_id, "prepacked", tp_rank, tp_size, tp_rank * share, share)
+    return ByteSlice(unit_id, "prepacked", tp_rank, tp_size, tp_rank * share, share, clean_gen)
 
 
 class TierBackend(Protocol):
@@ -82,15 +127,23 @@ class PinnedHostTier:
     ``TP`` workers together pin each unit once. Adjacent or overlapping spans
     of a unit are coalesced into one allocation, so a read across their
     boundary is served and no byte is pinned twice. Without ``owned`` the whole
-    unit is pinned.
+    unit is pinned. ``generations`` binds each staged unit to its verified
+    digest so generation-bound reads cannot cross generations.
     """
 
     def __init__(self, topology: HostMemoryTopology, units: Mapping[str, torch.Tensor], *,
                  bandwidth_bytes_per_s: float, owned: Iterable[ByteSliceDescriptor] | None = None,
+                 generations: Mapping[str, bytes] | None = None,
                  name: str = "pinned_host"):
         require_discrete_mapped_host(topology, f"TierStore {name}")
         self.name, self.bandwidth_bytes_per_s = name, float(bandwidth_bytes_per_s)
+        self._generations = _normalize_generations(generations, units.keys(), name)
         owned = None if owned is None else tuple(owned)
+        if owned is not None:
+            for span in owned:
+                span_gen = _want_generation(span)
+                if span_gen is not None and span.unit_id in units:
+                    _require_generation_match(self.name, span.unit_id, self._generations.get(span.unit_id), span_gen)
         self._spans: dict[str, list[tuple[int, torch.Tensor]]] = {}
         for unit_id, data in units.items():
             flat = data.detach().contiguous().view(-1).view(torch.uint8)
@@ -108,17 +161,26 @@ class PinnedHostTier:
             for start, end in merged:
                 self._spans.setdefault(unit_id, []).append((start, _pinned(end - start).copy_(flat[start:end])))
 
+    def unit_generation(self, unit_id: str) -> bytes | None:
+        return self._generations.get(unit_id)
+
     def _span(self, desc: ByteSliceDescriptor):
+        if desc.offset_bytes < 0 or desc.length_bytes < 0:
+            return None
         for offset, pinned in self._spans.get(desc.unit_id, ()):
             if offset <= desc.offset_bytes and desc.offset_bytes + desc.length_bytes <= offset + pinned.numel():
                 return offset, pinned
         return None
 
     def serves(self, desc: ByteSliceDescriptor) -> bool:
-        return self._span(desc) is not None
+        return _generation_matches(self._generations.get(desc.unit_id), _want_generation(desc)) and self._span(desc) is not None
 
     def read_into(self, desc: ByteSliceDescriptor, out: torch.Tensor) -> None:
-        offset, pinned = self._span(desc)
+        _require_generation_match(self.name, desc.unit_id, self._generations.get(desc.unit_id), _want_generation(desc))
+        span = self._span(desc)
+        if span is None:
+            raise KeyError(f"{self.name}: {desc.unit_id} span [{desc.offset_bytes}, {desc.offset_bytes + desc.length_bytes}) is absent")
+        offset, pinned = span
         start = desc.offset_bytes - offset
         out.copy_(pinned[start:start + desc.length_bytes], non_blocking=True)
 
@@ -128,7 +190,10 @@ class PinnedHostTier:
 
 
 class RdmaTransport(Protocol):
-    """A one-sided ``RDMA_READ`` of ``into``'s length from ``unit_id`` at ``offset`` into a registered buffer."""
+    """A one-sided ``RDMA_READ`` of ``into``'s length from ``unit_id`` at ``offset`` into a registered buffer.
+
+    Transports serving generation-bound spans also expose ``unit_generation(unit_id) -> bytes | None``.
+    """
 
     def unit_bytes(self, unit_id: str) -> int | None: ...
 
@@ -138,12 +203,16 @@ class RdmaTransport(Protocol):
 class LoopbackRdmaTransport:
     """An in-process remote RAM disk: the same read contract, served from local bytes."""
 
-    def __init__(self, units: Mapping[str, bytes]):
+    def __init__(self, units: Mapping[str, bytes], *, generations: Mapping[str, bytes] | None = None):
         self._units = {unit_id: memoryview(bytes(data)) for unit_id, data in units.items()}
+        self._generations = _normalize_generations(generations, self._units.keys(), "loopback_rdma")
 
     def unit_bytes(self, unit_id: str) -> int | None:
         unit = self._units.get(unit_id)
         return None if unit is None else unit.nbytes
+
+    def unit_generation(self, unit_id: str) -> bytes | None:
+        return self._generations.get(unit_id)
 
     def read(self, unit_id: str, offset: int, into: memoryview) -> None:
         into[:] = self._units[unit_id][offset:offset + into.nbytes]
@@ -163,11 +232,20 @@ class RdmaRemoteRamdiskTier:
         self._staged = torch.frombuffer(self._staging, dtype=torch.uint8) if self._staging.nbytes else None
         self._staging_owner = threading.Lock()
 
-    def serves(self, desc: ByteSliceDescriptor) -> bool:
+    def unit_generation(self, unit_id: str) -> bytes | None:
+        return _backend_generation(self._transport, unit_id)
+
+    def _holds_bytes(self, desc: ByteSliceDescriptor) -> bool:
+        if not _generation_matches(self.unit_generation(desc.unit_id), _want_generation(desc)):
+            return False
         size = self._transport.unit_bytes(desc.unit_id)
-        return size is not None and desc.offset_bytes + desc.length_bytes <= size
+        return size is not None and desc.offset_bytes >= 0 and desc.length_bytes >= 0 and desc.offset_bytes + desc.length_bytes <= size
+
+    def serves(self, desc: ByteSliceDescriptor) -> bool:
+        return desc.length_bytes <= self._staging.nbytes and self._holds_bytes(desc)
 
     def read_into(self, desc: ByteSliceDescriptor, out: torch.Tensor) -> None:
+        _require_generation_match(self.name, desc.unit_id, self.unit_generation(desc.unit_id), _want_generation(desc))
         if desc.length_bytes > self._staging.nbytes:
             raise ValueError(f"{self.name}: slice of {desc.unit_id} is {desc.length_bytes} B; "
                              f"the staging buffer holds {self._staging.nbytes} B")
@@ -193,11 +271,21 @@ class TierStore:
         if out.numel() != desc.length_bytes or desc.offset_bytes < 0:
             raise ValueError(f"{desc.unit_id}: destination holds {out.numel()} B; "
                              f"slice is {desc.length_bytes} B at offset {desc.offset_bytes}")
+        want = _want_generation(desc)
         for backend in self.backends:
+            if want is not None and _backend_generation(backend, desc.unit_id) != want:
+                continue
             if backend.serves(desc):
                 if desc.length_bytes:
                     backend.read_into(desc, out)
                 return backend.name
+        for backend in self.backends:
+            if isinstance(backend, RdmaRemoteRamdiskTier) and backend._holds_bytes(desc):
+                raise ValueError(f"{backend.name}: slice of {desc.unit_id} is {desc.length_bytes} B; "
+                                 f"the staging buffer holds {backend._staging.nbytes} B")
         end = desc.offset_bytes + desc.length_bytes
+        if want is not None:
+            raise KeyError(f"{desc.unit_id}: no tier holds bytes [{desc.offset_bytes}, {end}) "
+                           f"for generation {want.hex()[:16]} ({', '.join(self.tiers) or 'no tiers'})")
         raise KeyError(f"{desc.unit_id}: no tier holds bytes [{desc.offset_bytes}, {end}) "
                        f"({', '.join(self.tiers) or 'no tiers'})")

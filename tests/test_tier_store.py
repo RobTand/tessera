@@ -108,6 +108,84 @@ def test_a_slice_larger_than_the_fixed_staging_buffer_is_refused():
         store.read_into(rank_slice("expert.0", 4096, 0, 2), torch.empty(2048, dtype=torch.uint8))
 
 
+def test_a_fast_rdma_tier_with_too_small_staging_falls_through_to_a_slower_tier():
+    units = {"u": b"01234567"}
+    fast = _rdma_tier(units, staging_bytes=4, bandwidth=2.0, name="fast")
+    slow = _rdma_tier(units, staging_bytes=8, bandwidth=1.0, name="slow")
+    span = rank_slice("u", 8, 0, 1)
+    assert not fast.serves(span)
+    assert slow.serves(span)
+    out = torch.empty(8, dtype=torch.uint8)
+    assert TierStore([fast, slow]).read_into(span, out) == "slow"
+    assert bytes(out.tolist()) == b"01234567"
+
+
+def test_generation_bound_reads_skip_stale_or_unattested_tiers_and_refuse_when_none_match(monkeypatch):
+    from tessera.serving import tier_store
+
+    monkeypatch.setattr(tier_store, "_pinned", lambda nbytes: torch.empty(nbytes, dtype=torch.uint8))
+    fresh_bytes, stale_bytes = b"FRESH_HD" + b"FRESH_BD", b"STALE_HD" + b"STALE_BD"
+    gen_fresh, gen_stale = b"gen-fresh-digest", b"gen-stale-digest"
+    header = tier_store.ByteSlice("u", "row", 0, 2, 0, 8, generation=gen_fresh)
+    body = tier_store.ByteSlice("u", "row", 0, 2, 8, 8, generation=gen_fresh)
+
+    # Positive control: matching generation across Tier 1 (header) and Tier 2 (full) succeeds.
+    fast_fresh = PinnedHostTier(_DISCRETE, {"u": torch.frombuffer(bytearray(fresh_bytes), dtype=torch.uint8)},
+                                bandwidth_bytes_per_s=2.0, owned=[header],
+                                generations={"u": gen_fresh}, name="fast_fresh")
+    slow_fresh = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"u": fresh_bytes}, generations={"u": gen_fresh}),
+                                       memoryview(bytearray(16)), bandwidth_bytes_per_s=1.0, name="slow_fresh")
+    out_h, out_b = torch.empty(8, dtype=torch.uint8), torch.empty(8, dtype=torch.uint8)
+    ok_store = TierStore([fast_fresh, slow_fresh])
+    assert ok_store.read_into(header, out_h) == "fast_fresh"
+    assert ok_store.read_into(body, out_b) == "slow_fresh"
+    assert bytes(out_h.tolist()) == b"FRESH_HD" and bytes(out_b.tolist()) == b"FRESH_BD"
+
+    # Negative control: Tier 1 holds fresh header, Tier 2 holds stale full unit -> body read fails closed.
+    slow_stale = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"u": stale_bytes}, generations={"u": gen_stale}),
+                                       memoryview(bytearray(16)), bandwidth_bytes_per_s=1.0, name="slow_stale")
+    mixed_store = TierStore([fast_fresh, slow_stale])
+    assert mixed_store.read_into(header, out_h) == "fast_fresh"
+    assert not slow_stale.serves(body)
+    with pytest.raises(KeyError, match=f"u: no tier holds bytes \\[8, 16\\) for generation {gen_fresh.hex()[:16]}"):
+        mixed_store.read_into(body, out_b)
+
+    # Unattested Tier 2 and unattested custom TierBackend are refused fail-closed for generation-bound reads.
+    slow_unattested = _rdma_tier({"u": stale_bytes}, staging_bytes=16, bandwidth=1.0, name="unattested")
+    assert not slow_unattested.serves(body)
+    with pytest.raises(KeyError, match="for generation"):
+        TierStore([fast_fresh, slow_unattested]).read_into(body, out_b)
+
+    class _LegacyBackend:
+        name, bandwidth_bytes_per_s = "legacy", 3.0
+        def serves(self, desc): return True
+        def read_into(self, desc, out): out.fill_(0)
+
+    with pytest.raises(KeyError, match="for generation"):
+        TierStore([_LegacyBackend()]).read_into(body, out_b)
+
+    # Staging capacity diagnostic never blames a wrong-generation tier.
+    small_stale = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"u": stale_bytes}, generations={"u": gen_stale}),
+                                        memoryview(bytearray(4)), bandwidth_bytes_per_s=2.0, name="small_stale")
+    small_fresh = RdmaRemoteRamdiskTier(LoopbackRdmaTransport({"u": fresh_bytes}, generations={"u": gen_fresh}),
+                                        memoryview(bytearray(4)), bandwidth_bytes_per_s=1.0, name="small_fresh")
+    with pytest.raises(KeyError, match="for generation"):
+        TierStore([small_stale]).read_into(body, out_b)
+    with pytest.raises(ValueError, match="small_fresh: slice of u is 8 B; the staging buffer holds 4 B"):
+        TierStore([small_stale, small_fresh]).read_into(body, out_b)
+
+    # Direct read_into, empty generation, and owned/generations mismatch all fail closed.
+    with pytest.raises(ValueError, match="generation"):
+        slow_stale.read_into(body, out_b)
+    with pytest.raises(ValueError, match="generation"):
+        fast_fresh.read_into(tier_store.ByteSlice("u", "row", 0, 2, 0, 8, generation=gen_stale), out_h)
+    with pytest.raises(ValueError, match="non-empty bytes"):
+        ok_store.read_into(tier_store.ByteSlice("u", "row", 0, 2, 0, 8, generation=b""), out_h)
+    with pytest.raises(ValueError, match="generation"):
+        PinnedHostTier(_DISCRETE, {"u": torch.frombuffer(bytearray(fresh_bytes), dtype=torch.uint8)},
+                       bandwidth_bytes_per_s=1.0, owned=[header], generations={"u": gen_stale})
+
+
 def test_a_concurrent_read_cannot_overwrite_staging_before_the_first_read_copies_out():
     units = {"expert.a": b"A" * 1024, "expert.b": b"B" * 1024}
     transport = GatedTransport(units, gated="expert.a")

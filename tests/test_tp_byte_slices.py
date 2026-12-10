@@ -634,3 +634,38 @@ def test_a_role_held_whole_is_checked_against_the_wire_on_both_paths(blobs):
         role_byte_spans(wide, plan, role)
     with pytest.raises(ValueError, match="64 rows on the wire"):
         shard_role_from_spans(wide, {}, plan, role)
+
+
+def test_planned_spans_carry_manifest_digest_and_assembler_refuses_unversioned_keys(blobs):
+    """tessera#2933 (P0-2): every planned ShardByteSpan binds its parent
+    manifest_digest, verified_unit_generation checks the full payload digest,
+    and assemble_rank_unit_from_spans refuses unversioned or wrong-generation keys."""
+    from tessera.errors import SchemaError
+    from tessera.tp_byte_slices import verified_generations, verified_unit_generation
+
+    label = "e4m3-1088/window-channel"
+    fresh, stale = blobs[label], _twin(label, 2933)
+    fresh_head, stale_head = parse_head(fresh), parse_head(stale)
+    uid = fresh_head.manifest.branch.unit_id
+    fresh_gen = verified_unit_generation(fresh)
+    stale_gen = verified_unit_generation(stale)
+    assert fresh_gen == fresh_head.manifest.manifest_digest()
+    assert stale_gen == stale_head.manifest.manifest_digest() and fresh_gen != stale_gen
+    assert verified_generations({uid: fresh}) == {uid: fresh_gen}
+
+    tampered = fresh[:fresh_head.region_offset] + stale[stale_head.region_offset:]
+    with pytest.raises(SchemaError, match="payload digest"):
+        verified_unit_generation(tampered)
+
+    spans = plan_tp_byte_slices(fresh_head, axis="column", tp_rank=0, tp_size=2)
+    assert spans and all(span.generation == fresh_gen for span in spans)
+    (whole_span,) = plan_tp_byte_slices(fresh_head, axis="whole", tp_rank=0, tp_size=1)
+    assert whole_span.generation == fresh_gen
+
+    fetched = _fetch(fresh, spans)
+    unversioned = {dataclasses.replace(s, generation=None): b for s, b in fetched.items()}
+    with pytest.raises(GrammarError, match="was not fetched whole: absent"):
+        assemble_rank_unit_from_spans(fresh_head, unversioned, axis="column", tp_rank=0, tp_size=2)
+    wrong_gen = {dataclasses.replace(s, generation=stale_gen): b for s, b in fetched.items()}
+    with pytest.raises(GrammarError, match="was not fetched whole: absent"):
+        assemble_rank_unit_from_spans(fresh_head, wrong_gen, axis="column", tp_rank=0, tp_size=2)

@@ -51,11 +51,12 @@ blob that is not the full terminal.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import accumulate
 
-from .container import ParsedHead, parse_head, plane_ranges
+from .container import ParsedHead, parse, parse_head, plane_ranges
 from .errors import GrammarError
 from .manifest import BodyKind, Manifest, ScalePlaneKind, check_scale_plane_shape
 from .planes import PlaneKind
@@ -69,6 +70,8 @@ __all__ = [
     "ShardByteSpan",
     "plan_tp_byte_slices",
     "plan_segments",
+    "verified_unit_generation",
+    "verified_generations",
 ]
 
 #: ``whole`` is the one span of a world of one; ``row``/``column`` are
@@ -96,6 +99,17 @@ class ShardByteSpan:
     plane: str
     offset_bytes: int
     length_bytes: int
+    generation: bytes | None = None
+
+
+def verified_unit_generation(blob: bytes) -> bytes:
+    """Verify a Tessera artifact once with ``container.parse`` and return its manifest digest."""
+    return parse(blob).manifest.manifest_digest()
+
+
+def verified_generations(units: Mapping[str, bytes]) -> dict[str, bytes]:
+    """Verify every Tessera blob in ``units`` and map each ``unit_id`` to its manifest digest."""
+    return {str(unit_id): verified_unit_generation(blob) for unit_id, blob in units.items()}
 
 
 @dataclass(frozen=True)
@@ -153,6 +167,7 @@ def plan_segments(head, *, unit_id: "str | None" = None, axis: str, tp_rank: int
     """
     head = _head(head)
     manifest = head.manifest
+    generation = manifest.manifest_digest()
     unit_id = manifest.branch.unit_id if unit_id is None else str(unit_id)
     tp_rank, tp_size = int(tp_rank), int(tp_size)
     if tp_size < 1 or not 0 <= tp_rank < tp_size:
@@ -161,7 +176,7 @@ def plan_segments(head, *, unit_id: "str | None" = None, axis: str, tp_rank: int
         raise GrammarError(f"axis is one of {AXES}, got {axis!r}")
     if tp_size == 1:
         total = head.region_offset + head.region_bytes
-        return [Segment(ShardByteSpan(unit_id, "whole", 0, 1, "whole", base_offset, total),
+        return [Segment(ShardByteSpan(unit_id, "whole", 0, 1, "whole", base_offset, total, generation),
                         0, 8 * total)]
     if axis == "whole":
         raise GrammarError(f"a world of {tp_size} ranks cuts a row or a column axis, not 'whole'")
@@ -189,7 +204,7 @@ def plan_segments(head, *, unit_id: "str | None" = None, axis: str, tp_rank: int
                 f"the {plane} span at bits [{bit}, {bit + length}) leaves the plane's "
                 f"content [{low}, {high})")
         first, end = bit // 8, -(-(bit + length) // 8)
-        out.append(Segment(ShardByteSpan(unit_id, axis, tp_rank, tp_size, plane, first, end - first),
+        out.append(Segment(ShardByteSpan(unit_id, axis, tp_rank, tp_size, plane, first, end - first, generation),
                            bit - 8 * first, length, index))
 
     add("header", 8 * base_offset, 8 * head.region_offset)
