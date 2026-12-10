@@ -1,0 +1,73 @@
+  Marketing Name:          AMD Radeon RX 9070 XT              
+  Vendor Name:             AMD                                
+--
+  Cache Info:              
+    L1:                      32(0x20) KB                        
+    L2:                      8192(0x2000) KB                    
+    L3:                      65536(0x10000) KB                  
+  Chip ID:                 30032(0x7550)                      
+--
+  Max Clock Freq. (MHz):   2400                               
+  BDFID:                   768                                
+--
+  Compute Unit:            64                                 
+  SIMDs per CU:            2                                  
+--
+  Wavefront Size:          32(0x20)                           
+  Workgroup Max Size:      1024(0x400)                        
+GPU: 0
+    BUS:
+        BDF: 0000:03:00.0
+        MAX_PCIE_WIDTH: 16
+        MAX_PCIE_SPEED: 32 GT/s
+        PCIE_LEVELS:
+            0: (2.5 GT/s, 16)
+            1: (16.0 GT/s, 16)
+            2: (32.0 GT/s, 16)
+        PCIE_INTERFACE_VERSION: Gen 5
+        SLOT_TYPE: CEM
+    VRAM:
+        TYPE: GDDR6
+        VENDOR: HYNIX
+        SIZE: 16304 MB
+        BIT_WIDTH: 256
+        MAX_BANDWIDTH: N/A 
+    CLOCK:
+        SYS:
+            CURRENT_LEVEL: 1
+            FREQUENCY_LEVELS:
+                LEVEL 0: 500 MHz
+                LEVEL 1: 1296 MHz
+                LEVEL 2: 2400 MHz
+        MEM:
+            CURRENT_LEVEL: 2
+            FREQUENCY_LEVELS:
+                LEVEL 0: 96 MHz
+                LEVEL 1: 456 MHz
+                LEVEL 2: 772 MHz
+                LEVEL 3: 875 MHz
+                LEVEL 4: 1124 MHz
+                LEVEL 5: 1258 MHz
+        DF:
+            CURRENT_LEVEL: 1
+            FREQUENCY_LEVELS:
+                LEVEL 0: 313 MHz
+                LEVEL 1: 1437 MHz
+                LEVEL 2: 2400 MHz
+        SOC:
+            CURRENT_LEVEL: 1
+            FREQUENCY_LEVELS:
+                LEVEL 0: 417 MHz
+                LEVEL 1: 800 MHz
+                LEVEL 2: 1476 MHz
+        DCEF:
+            CURRENT_LEVEL: 1
+            FREQUENCY_LEVELS:
+                LEVEL 0: 147 MHz
+                LEVEL 1: 243 MHz
+                LEVEL 2: 1800 MHz
+        VCLK0: N/A
+        VCLK1: N/A
+        DCLK0: N/A
+        DCLK1: N/A
+
