@@ -292,13 +292,10 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     f"{full_intermediate} at TP{self._tp_size}. Runtime padding or a cut "
                     "the sidecar's geometry does not divide into is refused.")
             local = full_intermediate // self._tp_size
-            from .scheme import e2m1_shape_reason
-            for projection, rows_local, cols_local in (("gate_proj", local, hidden),
-                                                        ("down_proj", hidden, local)):
-                reason = e2m1_shape_reason(rows_local, cols_local,
-                                           structure=STRUCTURE_ROUTED_MOE, projection=projection)
-                if reason is not None:
-                    raise ValueError(f"tessera target {prefix!r} rank {self._tp_rank}: {reason}")
+            from .dispatch_spec import e2m1_rank_shape_reason
+            reason = e2m1_rank_shape_reason(hidden, full_intermediate, self._tp_size)
+            if reason is not None:
+                raise ValueError(f"tessera target {prefix!r} rank {self._tp_rank}: {reason}")
             n_rows = 2 * local
 
             # The zero-byte wire parameters carry the loaders.  ``RoutedExperts.load_weights`` calls

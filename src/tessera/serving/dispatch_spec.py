@@ -135,6 +135,20 @@ def e2m1_shape_reason(rows: int, columns: int, *, structure: str = STRUCTURE_DEN
     return None
 
 
+def e2m1_rank_shape_reason(hidden: int, intermediate: int, tp_size: int) -> "str | None":
+    """The native FP4 shape rule on one TP rank of a routed stack: gate/up
+    hold ``intermediate // tp`` rows, down that many input columns.  The
+    loader and the export fit both ask it, so a fit the loader refuses is
+    refused at export (tessera#2906 audit)."""
+    local = int(intermediate) // int(tp_size)
+    for projection, rows, columns in (("gate_proj", local, hidden), ("down_proj", hidden, local)):
+        reason = e2m1_shape_reason(rows, columns, structure=STRUCTURE_ROUTED_MOE,
+                                   projection=projection)
+        if reason is not None:
+            return f"{projection}: {reason}"
+    return None
+
+
 def mainloop_column_reason(family: str, columns: int) -> str | None:
     multiple = ROUTES[family]["columns_multiple"]
     if columns % multiple:

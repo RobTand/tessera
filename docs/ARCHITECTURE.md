@@ -8919,7 +8919,11 @@ The roles retain separate LUTs and share one frozen four-byte activation global 
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local
 geometry before costly preparation. K is a multiple of 64 and at least
 256. Dense rows are a positive multiple of 32. Routed gate/up rows are a
-multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
+multiple of 128; down rows are a multiple of 256. A routed rank applies it
+through `dispatch_spec.e2m1_rank_shape_reason` (gate/up hold `intermediate / tp`
+rows, down that many columns). The loader and the export fit
+(`check_native_class_geometry --fit-tp-size`) both call it, so a 512-wide stack is
+refused at export at TP4 and TP8, not at load. Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
 

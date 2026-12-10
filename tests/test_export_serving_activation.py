@@ -541,3 +541,20 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
     assert digests[0] == digests[1]
     # One rank: a routed T2 stack is refused at --fit-tp-size above one (#2406).
     assert [a - b for a, b in zip(*ranks)] == [3 * 4 + 2 * 4]
+
+
+def test_fit_tp_refuses_the_e2m1_rank_shape_the_loader_refuses():
+    """A 512-wide E2M1 stack leaves 128 down columns per rank at TP4, under the
+    native launch's 256.  The loader refuses it on the GPU; the export fit refuses
+    it first, with the loader's own rule (Tier 2 audit P1)."""
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (512, 512) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 512, "moe_intermediate_size": 512, "num_experts": 1}
+    record = export.project_expert_plan(
+        shapes, config, {stack: {"grid": "E2M1x2", "q256": 1024}})["stacks"][stack]
+    for tp in (1, 2):
+        export.check_native_class_geometry(record, fit_tp_size=tp)
+    # The loader's order: gate/up rows (128 multiple) first, then down columns (>= 256).
+    for tp, why in ((4, "TP4 down_proj: 128 columns"), (8, "TP8 gate_proj: 64 rows")):
+        with pytest.raises(SystemExit, match=why):
+            export.check_native_class_geometry(record, fit_tp_size=tp)
