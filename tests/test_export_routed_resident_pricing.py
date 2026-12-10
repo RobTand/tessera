@@ -626,22 +626,28 @@ def test_glm_per_rank_pricing_matches_the_measured_load_bench():
     assert manifest_before // tp > 1.9 * bf16
 
 
-@pytest.mark.parametrize("q256", [448, 896, 1024])
+#: q256 below 256 (rates 1 and 1/2, tessera#2906), off the 64 grid on step 16
+#: (272, 416, 608), and the existing two-run and one-run rungs.
+_E2M1_OWNER_Q256 = (128, 192, 272, 416, 448, 608, 896, 1024)
+
+
+@pytest.mark.parametrize("rungs", [(q, q) for q in _E2M1_OWNER_Q256]
+                         + [tuple(sorted((q, 640))) for q in _E2M1_OWNER_Q256]
+                         + [(128, 272, 608, 1024)], ids=str)
 @pytest.mark.parametrize("tp_size", [1, 2])
 @pytest.mark.parametrize("tables", ["one", "per_expert"])
-@pytest.mark.parametrize("class_count", [1, 2])
-def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, q256, tp_size, tables, class_count):
+def test_e2m1_routed_owner_matches_exported_accounting(monkeypatch, rungs, tp_size, tables):
     """Priced == served for TESSERA_NVFP4 routed MoE: gs13 and gs2 (+8 B), no counter table.
-    Two classes (tessera#2726) keep each expert's own rate and cut tail and add the int32
-    storage inverse the route holds."""
+    Several classes (tessera#2726) keep each expert's own rate and cut tail and add the int32
+    storage inverse the route holds.  Every class's gate/up schedule is the per-code
+    (E2M1x2, arity 2) root's, so a class below q256 256 loads (tessera#2906)."""
     from fractions import Fraction
     from tessera import routed_fused_e2m1 as fp4
     from tessera.compact_prep import WindowLutUnit
     from tessera.native_window_moe import WindowUnitAxis
     from tessera.serving import nvfp4_moe_route
 
-    hidden, inter, experts = 512, 512, 2
-    rungs = (q256, q256) if class_count == 1 else tuple(sorted((q256, 640)))
+    hidden, inter, experts, class_count = 512, 512, len(rungs), len(set(rungs))
     classes = [{"start": s, "end": s + 1, "q256": {"w13": [q, q], "w2": [q]}} for s, q in enumerate(rungs)]
     if class_count == 1:
         classes = [{"start": 0, "end": experts, "q256": classes[0]["q256"]}]

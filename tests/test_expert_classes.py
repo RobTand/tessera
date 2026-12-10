@@ -165,3 +165,37 @@ def test_original_plan_reconciliation_and_storage_mismatch():
         with pytest.raises(ValueError, match=error):
             validate_explicit_plan(plan, {stack: bad_record}, groups)
 
+
+
+@pytest.mark.parametrize("q256", [128, 192, 272, 416, 608, 1024])
+def test_e2m1_gate_up_schedule_reads_the_per_code_root(q256):
+    """An E2M1x2 code is two weights: the schedule is ``2 * q256 / 256``'s (tessera#2906).
+    Below q256 256 the per-weight root is under rate 1 and has no schedule at all."""
+    from fractions import Fraction
+
+    from tessera.errors import GrammarError
+    from tessera.expert_classes import validate_gate_up_schedule
+    from tessera.grammar import rate_set
+
+    validate_gate_up_schedule(q256, q256, 512, arity=2)
+    assert rate_set(Fraction(2 * q256, 256), cap=8)[0] >= 1
+    if q256 < 256:
+        with pytest.raises(GrammarError, match="rate 0"):
+            validate_gate_up_schedule(q256, q256, 512)
+
+
+@pytest.mark.parametrize("gate,up", [(272, 288), (128, 192), (1008, 1024)])
+def test_e2m1_unequal_gate_up_refuses(gate, up):
+    """Gate and up share one tile stride, so unequal per-code roots refuse by name."""
+    from tessera.expert_classes import validate_gate_up_schedule
+
+    with pytest.raises(ValueError, match="unservable_gate_up_schedule"):
+        validate_gate_up_schedule(gate, up, 512, arity=2)
+
+
+@pytest.mark.parametrize("arity", [0, -1, 2.0, True])
+def test_gate_up_schedule_refuses_a_non_integer_arity_by_name(arity):
+    from tessera.expert_classes import validate_gate_up_schedule
+
+    with pytest.raises(ValueError, match="arity must be an integer >= 1"):
+        validate_gate_up_schedule(512, 512, 512, arity=arity)
