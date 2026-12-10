@@ -241,7 +241,7 @@ _plan_for.cache_clear = _plan_cache_clear
 #: The keys of ``ActivationSource.for_unit`` that are one tensor PER UNIT, and
 #: so travel to ``encode_units`` as a sequence; every other key it emits is
 #: an encoder setting the batch shares and must agree across the units.
-_PER_UNIT_KEYS = ("ldl", "ldl_diag", "refit_metric", "refit_metric_trailing")
+_PER_UNIT_KEYS = ("ldl", "ldl_diag", "refit_metric", "refit_metric_trailing", "row_weight")
 
 
 #: The per-unit mapping keys the JOINED trellis must share: encoder settings
@@ -372,6 +372,7 @@ def encode_linears_planes(
     refit_gauss_seidel: bool = False,
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
+    row_weight: "Sequence[torch.Tensor | None] | None" = None,
 ) -> "list[tuple[ExportedUnit, EncodedUnit, object]]":
     """``encode_linear_planes`` over a batch of same-shape weights at one rung.
 
@@ -386,7 +387,7 @@ def encode_linears_planes(
 
     Per-unit inputs come one of two ways, never both:
 
-    * ``ldl`` / ``refit_metric`` / ``refit_metric_trailing`` as sequences of
+    * ``ldl`` / ``refit_metric`` / ``refit_metric_trailing`` / ``row_weight`` as sequences of
       ``len(weights)`` (``None`` for the sequence means ``None`` for every
       unit), with ``ldl_block`` and the refit flags shared; or
     * ``per_unit``: one mapping per weight, each exactly what
@@ -417,10 +418,11 @@ def encode_linears_planes(
             or ldl_diag is not None
             or refit_metric is not None
             or refit_metric_trailing is not None
+            or row_weight is not None
         ):
             raise ValueError(
                 "per_unit carries each unit's ldl / ldl_diag / refit_metric / "
-                "refit_metric_trailing; pass one spelling, not both"
+                "refit_metric_trailing / row_weight; pass one spelling, not both"
             )
         per_unit = [dict(m) for m in per_unit]
         if len(per_unit) != count:
@@ -429,6 +431,7 @@ def encode_linears_planes(
         ldl_diag = [m.pop("ldl_diag", None) for m in per_unit]
         refit_metric = [m.pop("refit_metric", None) for m in per_unit]
         refit_metric_trailing = [m.pop("refit_metric_trailing", None) for m in per_unit]
+        row_weight = [m.pop("row_weight", None) for m in per_unit]
         for key in sorted(set().union(*(m.keys() for m in per_unit))):
             missing = [name for name, m in zip(names, per_unit) if key not in m]
             if missing:
@@ -560,6 +563,7 @@ def encode_linears_planes(
         refit_gauss_seidel=refit_gauss_seidel,
         refit_lut_exact=refit_lut_exact,
         refit_coupled_landing=refit_coupled_landing,
+        row_weight=row_weight,
     )
     # Packing reads the tensors, so it runs here, on the thread that owns them.
     # Framing, hashing and the byte parse are bytes alone and run on a bounded
@@ -670,6 +674,7 @@ def encode_linear_planes(
     refit_gauss_seidel: bool = False,
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
+    row_weight: "torch.Tensor | None" = None,
 ) -> "tuple[ExportedUnit, EncodedUnit, object]":
     """Encode one ``[out_features, in_features]`` weight to artifact bytes.
 
@@ -728,6 +733,9 @@ def encode_linear_planes(
     ``None`` there is this same uniform schedule, and the merge guard compares
     the leg it records.
 
+    ``row_weight`` is the unit's output-channel Fisher diagonal
+    (``encode_unit``); ``ActivationSource.hout_diags`` carries it per unit.
+
     ``verify`` reads the bytes back and compares to the encoder's own
     reconstruction.  It is on by default and costs one decode: the guarantee
     that the shipped bytes mean what the surrogate priced is worth more than
@@ -747,4 +755,5 @@ def encode_linear_planes(
         refit_gauss_seidel=refit_gauss_seidel,
         refit_lut_exact=refit_lut_exact,
         refit_coupled_landing=refit_coupled_landing,
+        row_weight=[row_weight],
     )[0]

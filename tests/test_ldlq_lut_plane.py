@@ -169,23 +169,31 @@ def _cost(work, units, effective, half, M):
     return float(((e @ M) * e).sum())
 
 
-def test_the_shared_table_fit_reads_the_output_row_weights():
+@pytest.mark.parametrize("metric", ["hessian", None])
+def test_the_shared_table_fit_reads_the_output_row_weights(metric):
     """tessera#231: under segment-2a diagonals the source output loss weights
     row ``r``'s working-coordinate quadratic by ``sv_r^2``.  Every per-row
     decision cancels the factor, but the sixteen-entry table is SHARED across
     rows, so the fit and the candidate comparison must read the weights --
     otherwise the plane is chosen for the balanced coordinates, not the
-    objective."""
+    objective.
+
+    tessera#2909 puts the output Fisher weight on the same argument, and the
+    plain refit (no metric) now reads it too.  Pre-fix the plain arm raised
+    ``GrammarError: row_weight carries the metric-aware refit's source-basis
+    sv^2 factors``."""
     rows = 12
     work, units, half, table, index, eff, glob = _lut_fixture(
         seed=21, rows=rows, cols=256)
-    H = _hessian(cols=256, seed=21, device="cpu", coupling=4.0)
+    H = (_hessian(cols=256, seed=21, device="cpu", coupling=4.0) if metric
+         else torch.eye(256))
+    metric = H if metric else None
     rw = torch.ones(rows)
     rw[:2] = 1e4                    # two rows dominate the true objective
     plain = _refit_scales_lut(work, units, half, table, index, eff, glob,
-                              metric=H)
+                              metric=metric)
     weighted = _refit_scales_lut(work, units, half, table, index, eff, glob,
-                                 metric=H, row_weight=rw)
+                                 metric=metric, row_weight=rw)
 
     def weighted_cost(effective):
         e = work - effective.reshape(rows, -1).repeat_interleave(
@@ -228,6 +236,25 @@ def test_encode_unit_weights_the_shared_fit_by_the_diagonal_rows(monkeypatch):
     encode_unit(w, forest, (3,) * 64, code, scale_plane=ScalePlaneKind.LUT,
                 refit_metric=H, scale_refit=1)
     assert seen and seen[-1] is None
+    # tessera#2909: an output Fisher weight reaches both refits, times sv^2
+    # under diagonals, and alone without them.
+    rw = torch.linspace(0.5, 4.0, 16)
+    for diagonals, metric in ((True, H), (True, None), (False, None)):
+        seen.clear()
+        unit = encode_unit(w, forest, (3,) * 64, code, scale_plane=ScalePlaneKind.LUT,
+                           with_diagonals=diagonals, refit_metric=metric, scale_refit=1,
+                           row_weight=rw)
+        sv2 = unit.diagonals.sv.float().pow(2) if diagonals else 1.0
+        assert seen and torch.equal(seen[-1], rw * sv2)
+
+
+def test_a_row_weighted_plain_refit_refuses_a_half_across_two_rows():
+    """One factor per half needs each half inside one row; a flat reshape
+    across rows would weight a straddling half by neither row."""
+    work, units, half, table, index, eff, glob = _lut_fixture(seed=3, rows=4, cols=24)
+    with pytest.raises(GrammarError, match="not a multiple of 16"):
+        _refit_scales_lut(work, units, half, table, index, eff, glob,
+                          row_weight=torch.linspace(1, 2, 4))
 
 
 def test_an_identity_metric_is_the_plain_refit():

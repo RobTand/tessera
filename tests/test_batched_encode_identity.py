@@ -380,10 +380,11 @@ _BATCH_CASES = [
 ]
 
 
+@pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "hout"])
 @pytest.mark.parametrize("label,grid,rates_of,kw,cols,with_ldl,dtype", _BATCH_CASES,
                          ids=[c[0] for c in _BATCH_CASES])
 def test_three_units_through_the_batched_pass_are_each_unit_alone(
-        label, grid, rates_of, kw, cols, with_ldl, dtype):
+        label, grid, rates_of, kw, cols, with_ldl, dtype, weighted):
     """``encode_units`` at B=3 against ``encode_unit`` per unit, every
     ``EncodedUnit`` field, across both bodies, all four scale planes, arity 1
     and 2, completion level 0 and above it, span 1 and 2, slice and tensor
@@ -391,6 +392,9 @@ def test_three_units_through_the_batched_pass_are_each_unit_alone(
     (tessera#2472).
 
     The invariant the batched pass must keep, so it passes on the base too.
+    The ``hout`` arm gives each unit its own output Fisher ``row_weight``
+    (tessera#2909); pre-fix it failed with ``TypeError: encode_unit() got an
+    unexpected keyword argument 'row_weight'``.
     """
     from tessera.alphabet import build_forest
     from tessera.manifest import ScalePlaneKind
@@ -404,14 +408,42 @@ def test_three_units_through_the_batched_pass_are_each_unit_alone(
     ldl = [_cpu_ldl(s, cols=cols) for s in (31, 32, 33)] if with_ldl else [None] * 3
     if with_ldl:
         kw["ldl_block"] = CPU_BLOCK
-    alone = [encode_unit(w, forest, rates, DEFAULT_CODE, ldl=l, **kw)
-             for w, l in zip(weights, ldl)]
+    rws = [(torch.randn(rows, generator=torch.Generator().manual_seed(s)) * 1.5).exp()
+           for s in (51, 52, 53)]
+    alone = [encode_unit(w, forest, rates, DEFAULT_CODE, ldl=l, **kw,
+                         **(dict(row_weight=r) if weighted else {}))
+             for w, l, r in zip(weights, ldl, rws)]
     together = encode_units(weights, forest, rates, DEFAULT_CODE,
-                            ldl=ldl if with_ldl else None, **kw)
+                            ldl=ldl if with_ldl else None, **kw,
+                            **(dict(row_weight=rws) if weighted else {}))
     assert len(together) == 3
     for one, batched in zip(alone, together):
         _same_unit(one, batched)
     assert not torch.equal(together[0].codes, together[1].codes)
+
+
+def test_a_none_weighted_batch_refuses_to_mix_weighted_and_unweighted_units():
+    """Under ``trellis_weighting="none"`` an unweighted unit has no branch
+    weight at all, so it cannot share a joined call with a weighted one."""
+    from tessera.alphabet import build_forest
+    from tessera.manifest import ScalePlaneKind
+
+    rates = (3,) * CPU_COLS
+    forest = build_forest(3, grid=E2M1_GRID)
+    weights = [_cpu_weights(s) for s in (1, 2)]
+    rows = weights[0].shape[0]
+    kw = dict(completion=0, scale_plane=ScalePlaneKind.LUT, scale_refit=1)
+    mixed = [None, torch.linspace(1.0, 2.0, rows)]
+    with pytest.raises(GrammarError, match="runs one branch metric"):
+        encode_units(weights, forest, rates, DEFAULT_CODE, row_weight=mixed, **kw)
+    # A constant weight is no weight, so it batches with an unweighted unit.
+    encode_units(weights, forest, rates, DEFAULT_CODE, row_weight=[None, torch.ones(rows)], **kw)
+    # Under the scale weighting every unit has a branch weight already.
+    batched = encode_units(weights, forest, rates, DEFAULT_CODE, row_weight=mixed,
+                           trellis_weighting="scale", **kw)
+    for w, r, unit in zip(weights, mixed, batched):
+        _same_unit(encode_unit(w, forest, rates, DEFAULT_CODE, row_weight=r,
+                               trellis_weighting="scale", **kw), unit)
 
 
 def test_a_unit_added_to_the_batch_adds_no_per_block_work():

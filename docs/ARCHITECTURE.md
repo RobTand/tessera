@@ -7662,7 +7662,7 @@ and 2, completion level 0 and above, span 1 and 2, and the reach floor.
 The batched entry points are `export.encode_linears_planes` /
 `export.encode_linears`: one recipe and one set of forests
 for the batch, per-unit inputs either as sequences (`ldl`, `ldl_diag`, `refit_metric`,
-`refit_metric_trailing`) or as `per_unit`, one `ActivationSource.for_unit`
+`refit_metric_trailing`, `row_weight`) or as `per_unit`, one `ActivationSource.for_unit`
 mapping per weight, whose non-tensor keys (`ldl_block`, `refit_reach_floor`,
 `refit_gauss_seidel`) must agree across the batch, including presence: each
 shared key is present in every mapping or omitted from every mapping. A
@@ -8282,6 +8282,48 @@ otherwise, selected at build time -- but wsl-gpu was offline (stale offer,
 receipt exists and `fused_available()` still refuses HIP. The guard's removal
 is gated on that receipt, not on the spelling; a wrong guess in the spelling
 can only break the deliberate verification run, never a default encode.
+
+### 3.1d Output-channel Fisher row weight (tessera#2909)
+
+`encode_unit(row_weight=...)` and `encode_units(row_weight=[...])` take one
+unit's output-channel Fisher diagonal `hout_diag`: `[rows]`, finite, strictly
+positive, not an `is_neg()` view. `scale_channel.check_row_weight` is the one
+home of that rule. It refuses by name, and it returns `None` for a constant
+vector, because `c * L` has the minimisers of `L`. The objective becomes
+`sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T`. With segment-2a diagonals the
+working-basis factor is `w_r * sv_r^2`.
+
+A positive per-row factor cancels in every per-row decision: the CHANNEL row
+refit, its accept test and its floor, the S6b and MX block refits (their blocks
+are row-local), and each block's own target. It moves only the decisions that
+rows share:
+
+- **Trellis branch metric, both bodies.** Rows share each column's Viterbi
+  state. The per-position weight is `w_r * scale^2` under
+  `trellis_weighting="scale"` and `w_r` under `"none"`, normalised again per
+  column so that fp32 path costs stay O(1). The window body (reference, Triton
+  and native) and `viterbi_columns` already take per-position weights, so
+  `window_viterbi.py` and every kernel are unchanged.
+- **CHANNEL binade.** `channel_global` takes the weighted lower median. Under
+  unit weights the cumulative sums are exact integers, so the rank is the
+  unweighted `(n - 1) // 2`. A weighted binade too low for the loudest row is
+  raised to the smallest binade that holds that row. A weight never refuses a
+  tensor that the unweighted global accepts.
+- **LUT table.** The sixteen-entry fit and the cost between tables carry the
+  weight on the plain refit and on the metric-aware refit. The plain refit
+  refuses a row weight when a 16-weight block crosses a row
+  (`cols % half != 0`). Without a row weight the plain refit is the
+  balanced-coordinate fit, and the metric refit keeps the tessera#231 `sv^2`,
+  byte for byte. The initial amax table (`_pack_scales_lut`) is not weighted.
+
+`encode_units` keeps each unit's own weight through the joined calls, so a unit
+in a batch is the unit alone, field for field. Under `"none"`, a batch that
+mixes weighted and unweighted units is refused, because one has a branch weight
+and the other has none. `row_weight=None` and a constant vector write the
+unweighted bytes. `tests/test_channel_plane.py` pins this for every
+`ScalePlaneKind` x `BodyKind` x weighting. The wire grammar, the decoder, the
+serving contract and `encoder_profile_id` do not move: no fixture encode passes
+a row weight.
 
 ### 3.2 Exact campaign unit intake (explicit, not a serving qualification)
 

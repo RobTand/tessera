@@ -42,6 +42,7 @@ __all__ = [
     "default_channel_sigma",
     "channel_global",
     "check_refit_metric",
+    "check_row_weight",
     "land_channel_scale",
     "initial_channel_scale",
     "refit_channel_scale",
@@ -175,7 +176,35 @@ def check_refit_metric(metric: torch.Tensor, cols: int) -> torch.Tensor:
     return metric
 
 
-def channel_global(scale: torch.Tensor) -> float:
+def check_row_weight(row_weight: "torch.Tensor | None", rows: int) -> "torch.Tensor | None":
+    """Refuse a row weight that is not this unit's; return it as fp32, or ``None``.
+
+    ``row_weight`` is the output-channel Fisher diagonal ``hout_diag``: the
+    objective ``sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T`` weights row
+    ``r`` by ``w_r``.  It is ``[rows]``, finite and strictly positive -- a zero
+    row would be free to quantise to anything, a negative one would reward
+    error -- and not a lazily negated view, which raw reads would see unsigned.
+
+    A constant vector returns ``None``.  ``c * L`` has the minimisers ``L``
+    has, so every decision -- each row's refit, the shared binade, the shared
+    LUT table, every trellis argmin -- is the unweighted one, and ``None`` is
+    the one spelling that makes the bytes the unweighted bytes by construction
+    rather than by the rounding of ``c / c``.
+    """
+    if row_weight is None:
+        return None
+    if not isinstance(row_weight, torch.Tensor) or row_weight.ndim != 1 or row_weight.numel() != rows:
+        shape = tuple(row_weight.shape) if isinstance(row_weight, torch.Tensor) else type(row_weight).__name__
+        raise GrammarError(f"row_weight holds one positive factor per output row: {shape} for {rows} rows")
+    if row_weight.is_neg():
+        raise GrammarError("row_weight is a lazily negated view; resolve_neg() it before encoding")
+    w = row_weight.detach().float()
+    if not bool((w.isfinite() & (w > 0)).all()):
+        raise GrammarError("row_weight must be finite and strictly positive in every row")
+    return None if bool((w == w[0]).all()) else w
+
+
+def channel_global(scale: torch.Tensor, row_weight: "torch.Tensor | None" = None) -> float:
     """A power of two that puts the median row scale near one.
 
     fp16 holds five decades; a global keeps every row's stored word normal
@@ -192,24 +221,44 @@ def channel_global(scale: torch.Tensor) -> float:
 
     A finite row scale above ``65504`` times this binade has no fp16 word over
     it, and is refused here, where the global is decided (tessera#2841).
+
+    ``row_weight`` (``check_row_weight``) makes the median the **weighted**
+    lower median: the binade centres the rows that carry half the output
+    Fisher mass, not half the rows.  A row word keeps a full fp16 mantissa
+    anywhere between ``2^-14`` and ``65504``, so the global decides only which
+    rows fall off the normal range; under a weight those are the rows the
+    objective prices least.  The top row is a constraint, not a preference:
+    a weighted binade too low to hold it is raised to the smallest that does,
+    so a weight never refuses a tensor the unweighted global accepts.
     """
-    return _channel_globals(scale.reshape(1, -1))[0]
+    return _channel_globals(scale.reshape(1, -1), [check_row_weight(row_weight, scale.numel())])[0]
 
 
-def _channel_globals(scales):
-    # Sorting puts invalid rows last. Integer ranks select the same lower
-    # median as positive.median(), without a variable-length boolean index.
+def _channel_globals(scales, row_weights=None):
+    # Sorting puts invalid rows last.  The lower median is the first rank whose
+    # cumulative weight reaches half the total: under unit weights the sums are
+    # exact integers and that rank is ``(n - 1) // 2``, positive.median()'s.
     if not scales.shape[1]:
         return [1.0] * scales.shape[0]
     if not scales.is_floating_point():
         scales = scales.double()
     positive = scales.isfinite() & (scales > 0)
-    ordered = scales.masked_fill(~positive, float("inf")).sort(dim=1).values
+    ordered, order = scales.masked_fill(~positive, float("inf")).sort(dim=1)
     last = (positive.sum(dim=1, keepdim=True) - 1).clamp_min(0)
+    weighted = [w is not None for w in (row_weights or ())]
+    if any(weighted):
+        mass = torch.stack([torch.ones(scales.shape[1], dtype=torch.float64, device=scales.device)
+                            if w is None else w.to(scales.device, torch.float64) for w in row_weights])
+        mass = mass.masked_fill(~positive, 0).gather(1, order).cumsum(dim=1)
+        middle = (mass < mass[:, -1:] * 0.5).sum(dim=1, keepdim=True)
+    else:
+        middle = last // 2
     # The median and the loudest row leave the device in one host read.
-    picked = ordered.gather(1, torch.cat([last // 2, last], dim=1)).tolist()
+    picked = ordered.gather(1, torch.cat([middle, last], dim=1)).tolist()
     globals_ = [2.0 ** math.floor(math.log2(m)) if math.isfinite(m) else 1.0 for m, _ in picked]
     for unit, ((_, top), g) in enumerate(zip(picked, globals_)):
+        if unit < len(weighted) and weighted[unit] and _FP16_MAX * g < top < math.inf:
+            globals_[unit] = g = 2.0 ** math.ceil(math.log2(top / _FP16_MAX))
         if _FP16_MAX * g < top < math.inf:
             loud = int((positive[unit] & (scales[unit].double() > _FP16_MAX * g)).sum())
             raise GrammarError(
@@ -223,6 +272,7 @@ class _ChannelInit(NamedTuple):
     work: torch.Tensor
     sigma: float
     reach: float | None
+    row_weight: torch.Tensor | None = None
 
 
 class _ChannelRefit(NamedTuple):
@@ -265,7 +315,8 @@ def land_channel_scale(
 
 
 def initial_channel_scale(
-    work: torch.Tensor, sigma: float, reach: "float | None" = None
+    work: torch.Tensor, sigma: float, reach: "float | None" = None,
+    row_weight: "torch.Tensor | None" = None,
 ) -> "tuple[torch.Tensor, torch.Tensor, float]":
     """The initial plane: every row's RMS lands on ``sigma`` grid units, and
     every **raised** row's largest weight lands at or inside the body's
@@ -320,10 +371,13 @@ def initial_channel_scale(
     0.0955) with plain error 0.0742 -> 0.0704; a global lower sigma moved
     nothing.
 
+    ``row_weight`` moves only the shared binade (``channel_global``): every
+    row's start is its own, and a per-row factor cancels in it.
+
     Returns ``(stored fp16 [rows], effective fp32 [rows], global)``.
     """
     targets = _initial_targets(work, sigma, reach)
-    global_scale = channel_global(targets[0])
+    global_scale = channel_global(targets[0], row_weight)
     stored, effective = _land_initial(*targets, global_scale, _bump_below_floor)
     return stored, effective, global_scale
 
@@ -475,6 +529,12 @@ def refit_channel_scale(
     trellis, which no later step recovers (``initial_channel_scale``).  The
     bound is applied after the guard, so a row is never left both clipping and
     "improved".
+
+    There is no ``row_weight``: under ``sum_r w_r L_r`` a row's step, its
+    accept test and its floor all compare that row's own ``L_r`` against
+    itself, so a positive ``w_r`` cancels in each.  The shared global is
+    fixed at the initial plane, which is where a row weight enters
+    (``initial_channel_scale``).
     """
     A, B = _refit_quadratic(work, units, metric)
     return _land_refit(A, B, stored, floor, global_scale, _bump_below_floor)
@@ -542,8 +602,9 @@ def _land_batch(inputs, globals_, land):
 
 
 def _run_channel_inits(reqs):
-    inputs = [_initial_targets(*r) for r in reqs]
-    globals_ = _channel_globals(torch.stack([scale for scale, _, _ in inputs]))
+    inputs = [_initial_targets(r.work, r.sigma, r.reach) for r in reqs]
+    globals_ = _channel_globals(torch.stack([scale for scale, _, _ in inputs]),
+                                [r.row_weight for r in reqs])
     return [(*pair, g) for pair, g in zip(_land_batch(inputs, globals_, _land_initial), globals_)]
 
 
