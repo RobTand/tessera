@@ -1,0 +1,3 @@
+W4A8 2048x6144 M=1 under rocprofv3 --kernel-trace, commit f0aa8e73bf2d6fecab61cb4b82880a76af197578: graph cold_us=26.99 hot_us=26.91
+tessera::rdna::regdirect::kernel<12, 1, 1, 1, false>: dispatches=80484 median_us=17.88
+tessera::rdna::regdirect::reduce_splits<1, 4>: dispatches=80484 median_us=1.52

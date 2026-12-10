@@ -1,0 +1,57 @@
+{
+  "schema": "tessera.rdna-decode-roofline.v1",
+  "mode": "bench",
+  "device": "AMD Radeon RX 9070 XT",
+  "arch": "gfx1201",
+  "torch": "2.11.0+rocm7.2.4.git5fbd98f3",
+  "hip": "7.2.53211",
+  "cold_mib": 256,
+  "commit": "f0aa8e73bf2d6fecab61cb4b82880a76af197578",
+  "dirty": false,
+  "csrc": {
+    "rdna_quant.cu": "e1dbc70db4a4384499c10a3d2f1e3b3f26a1846277ac10c90799625b08106a54",
+    "rdna_quant.cuh": "97bcdefb9ae352d1605ca1b368725031ba72c6a4afa485279f4db555a5e21206",
+    "rdna_regdirect.cu": "e4fc45a6ac2148974dc8b85dbb9e19f8f3f48f681f289ec9a5a2a306de6c6d4b",
+    "rdna_regdirect.cuh": "2671cec2ee8de33f9ddd8a2390ce29b9df73011fd01a70b164e580320dd01973",
+    "rdna_regdirect_a4.cu": "2f505777b8de2201ccda9d8ca5b18b582be168e7ec353e1816113f7ba95d79bc",
+    "rdna_regdirect_a4.cuh": "809474e04c6754791b70fae53f1de05e753b59b00e6888b7abdc95db163d8059",
+    "rdna_regdirect_bf16.cu": "ec44041ab93bd293cefc5ec51cf988dc53a73df277e37cf9b5fb3de5041f582e",
+    "rdna_regdirect_bf16.cuh": "04812a2aea375d493da72679e463d975e02edd818e8f22354fd3e057aa44fbc0",
+    "rdna_regdirect_common.cuh": "7e734ced97126766adcc99c7c5303a51be0f14c78b8efc0c226138edba2c3d09",
+    "rdna_window.cu": "ea0233911a1522a4d4eb8f23a2242642415aa904f4a2a39030ab7ee825d69299",
+    "rdna_window_prepare.cuh": "7d3860ef74708b85ad11d145439a6c2c60b93919cd186afb31921275d6c69751",
+    "rdna_window_reader.cuh": "b05b214259afc512e15b0aa6cbc17500107e99c4738ace432469ee9f8b49ad1b",
+    "rdna_wmma.cuh": "61c658aa3a8e60e7844e28f0d3e1b40fe7050724f12a66351d4cd5b06b224464"
+  },
+  "rows": [
+    {
+      "lane": "rdna_regdirect",
+      "n": 2048,
+      "k": 6144,
+      "m": 1,
+      "copies": 35,
+      "weight_bytes": 7879700,
+      "logical_bytes": 7889944,
+      "flops": 25165824,
+      "sha256": "344e425beb1bfbad032fde02f2b74e2ff7feb61e38f37fe5c73c6b1bb0e60b37",
+      "cold_us": 26.991864613124303,
+      "hot_us": 26.907969266176224,
+      "cold_gb_per_s": 291.92870196039144,
+      "hot_gb_per_s": 292.8388954979563,
+      "board": {
+        "seconds": 2.0453082349849865,
+        "calls": 76160,
+        "samples": 35,
+        "joules": 575.3903073515685,
+        "mean_watts": 281.32205088187703
+      },
+      "gflop_per_j": 3.3310070248870614
+    }
+  ],
+  "stream": {
+    "kind": "copy",
+    "bytes_moved": 2147483648,
+    "median_us": 3939.49818611145,
+    "gb_per_s": 545.1160392891844
+  }
+}
