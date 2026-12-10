@@ -116,6 +116,8 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_mhc_fusion.py": "imports torch",
     "tests/test_mhc_fusion_cuda.py": "imports torch",
     "tests/test_mla_build_reuse.py": "skips without torch",
+    "tests/test_moe_hessian_ab.py": "imports torch",
+    "tests/test_moe_hessian_streaming.py": "imports torch",
     "tests/test_mtp_draft_lifetime.py": "imports torch",
     "tests/test_multi_term_nvfp4.py": "imports torch",
     "tests/test_multi_term_nvfp4_cuda.py": "imports torch",
