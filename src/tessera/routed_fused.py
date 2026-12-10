@@ -1950,6 +1950,33 @@ def dense_forward_t2(role, x, a_scale, out, counter, *, zeroed=False, executed=N
 def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, zeroed=False, executed=None):
     if not roles:
         return
+    # Group roles by (tile_words, slot_words) to allow mixed-rung sibling roles
+    groups = []
+    current_group = []
+    for role in roles:
+        if not role.fp8:
+            raise ValueError("dense_forward_roles takes roles of one E4M3 library")
+        if current_group:
+            first = current_group[0]
+            if role.library != first.library or role.cols != first.cols or (role.tile_words, role.slot_words) != (first.tile_words, first.slot_words):
+                groups.append(current_group)
+                current_group = [role]
+            else:
+                current_group.append(role)
+        else:
+            current_group = [role]
+    if current_group:
+        groups.append(current_group)
+
+    if len(groups) > 1:
+        # Launch per group
+        offset = 0
+        for group in groups:
+            sub_out = out[:, offset:offset+sum(r.rows for r in group)] if two_term else out[offset:offset+sum(r.rows for r in group)]
+            _dense_roles(group, x, a_scale, sub_out, fixup=fixup, two_term=two_term, counter_slot=counter_slot, zeroed=zeroed, executed=executed)
+            offset += sum(r.rows for r in group)
+        return
+
     first = roles[0]
     for role in roles:
         if not role.fp8 or role.library != first.library:
