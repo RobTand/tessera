@@ -71,6 +71,23 @@ def test_split_reuse_population_shape_and_unequal_kl_counts_refuse(tmp_path):
     torch.save(cal, tmp_path / "calibration.pt")
     sha1 = ab.prepare_calibration_split(tmp_path)
     assert ab.prepare_calibration_split(tmp_path) == sha1
+    # tessera#2937: mutating a split shard or provenance.json while calibration.pt stays intact refuses.
+    shard_path = tmp_path / "cal" / "u.pt"
+    orig_shard = shard_path.read_bytes()
+    torch.save({"H": torch.eye(4), "hout": torch.ones(4) * 9.0}, shard_path)
+    with pytest.raises(ValueError, match="u"):
+        ab.prepare_calibration_split(tmp_path)
+    with pytest.raises(ValueError, match="u"):
+        ab.verify_calibration_shard(tmp_path / "cal", "u")
+    shard_path.write_bytes(orig_shard)
+    assert ab.prepare_calibration_split(tmp_path) == sha1
+    prov_path = tmp_path / "cal" / "provenance.json"
+    orig_prov = prov_path.read_bytes()
+    prov_path.write_text(json.dumps({"n": 999}))
+    with pytest.raises(ValueError, match="provenance"):
+        ab.prepare_calibration_split(tmp_path)
+    prov_path.write_bytes(orig_prov)
+    assert ab.prepare_calibration_split(tmp_path) == sha1
     cal2 = {"H": {"u": torch.eye(4) * 2.0}, "hout": {"u": torch.ones(4)}, "provenance": {"n": 2}}
     torch.save(cal2, tmp_path / "calibration.pt")
     with pytest.raises(ValueError, match="calibration_sha256"):

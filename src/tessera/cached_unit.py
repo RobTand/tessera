@@ -356,16 +356,24 @@ class CachedUnitIdentity:
                         **{k: v for k, v in owner.binding().items() if k != "schema"}}
 
     def _call_derive(self, weight, unit_name: str, unit, grid, q256: int, *,
-                     activation, row_slice=None, parent_rows=None) -> dict:
+                     activation, row_slice=None, parent_rows=None,
+                     weighted_row_slice: bool = False) -> dict:
+        if row_slice is not None and weight.shape[0] != row_slice[1]:
+            name = ActivationSource.unit_name(unit_name)
+            raise ValueError(f"{name}: weight rows {weight.shape[0]} differ from row_slice {row_slice!r}")
         if row_slice is None and parent_rows is None:
             return self._derive(weight, unit_name, unit, grid, q256, activation=activation)
         import inspect
         params = inspect.signature(self._derive).parameters
         accepts_slice = "row_slice" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        need_slice = weighted_row_slice or (
+            row_slice is not None and activation is not None and activation.hout_diags is not None)
         if accepts_slice:
-            return self._derive(weight, unit_name, unit, grid, q256,
-                                activation=activation, row_slice=row_slice, parent_rows=parent_rows)
-        if row_slice is not None and activation is not None and activation.hout_diags is not None:
+            extra = {"row_slice": row_slice, "parent_rows": parent_rows}
+            if "weighted_row_slice" in params:
+                extra["weighted_row_slice"] = need_slice
+            return self._derive(weight, unit_name, unit, grid, q256, activation=activation, **extra)
+        if need_slice:
             from .errors import GrammarError
             raise GrammarError(f"{unit_name}: producer identity factory does not support weighted row slices")
         return self._derive(weight, unit_name, unit, grid, q256, activation=activation)
@@ -398,7 +406,10 @@ class CachedUnitIdentity:
         return full
 
     def _committed(self, weight, unit_name, unit, grid, q256, *, row_slice=None, parent_rows=None):
-        identity = self._call_derive(weight, unit_name, unit, grid, q256, activation=None)
+        need_slice = bool(row_slice is not None and self.activation.hout_diags is not None)
+        identity = self._call_derive(weight, unit_name, unit, grid, q256, activation=None,
+                                     row_slice=row_slice, parent_rows=parent_rows,
+                                     weighted_row_slice=need_slice)
         name = identity["unit"]
         hessians = self.activation.hessians
         if name not in hessians:
@@ -993,12 +1004,21 @@ class ProducerCachedUnitIdentities:
     """Keep each historical factory and its H commitment witness separate."""
 
     def __init__(self, bundle, producers, derive, activation, *, mode="committed"):
+        import inspect
+
         self.bundle, self.producers = bundle, producers
         if set(producers) != set(bundle.producer_packages):
             raise ValueError("cached unit identity producers differ from the bound bundle")
+        accepts_weighted = "weighted_row_slice" in inspect.signature(derive).parameters
         self.identities = {
             seal: CachedUnitIdentity(
-                lambda *args, _producer=producer, **kwargs: derive(_producer, *args, **kwargs),
+                (lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None,
+                        parent_rows=None, weighted_row_slice=False, _producer=producer:
+                 derive(_producer, weight, unit_name, unit, grid, q256, activation=activation,
+                        row_slice=row_slice, parent_rows=parent_rows,
+                        weighted_row_slice=weighted_row_slice))
+                if accepts_weighted else
+                (lambda *args, _producer=producer, **kwargs: derive(_producer, *args, **kwargs)),
                 activation, mode=mode)
             for seal, producer in producers.items()}
         self.established = "per_producer"

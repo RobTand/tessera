@@ -2289,7 +2289,8 @@ def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict):
 
 
 def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
-                          activation=None, row_slice=None, parent_rows=None):
+                          activation=None, row_slice=None, parent_rows=None,
+                          weighted_row_slice: bool = False):
     """Derive original inputs under the exact producer that wrote the receipt.
 
     The structure is the one this exporter serves the unit AS: a projected
@@ -2328,7 +2329,7 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
         if "row_slice" in params:
             kwargs["row_slice"] = row_slice
             kwargs["parent_rows"] = parent_rows
-        elif row_slice is not None and activation is not None and activation.hout_diags is not None:
+        elif row_slice is not None and (weighted_row_slice or (activation is not None and activation.hout_diags is not None)):
             raise ValueError(
                 f"{unit_name}: the historical producer that wrote this receipt does not support "
                 "weighted dense row slices")
@@ -2808,10 +2809,21 @@ def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, v
             raise GrammarError(
                 f"{name}: a dense row slice of {tensor} requires row_slice=(row_offset, source_rows) "
                 "to slice the parent's hout_diag")
-        if row_slice is not None and weight.shape[0] != row_slice[1]:
-            raise GrammarError(
-                f"{name}: dense row slice weight has {weight.shape[0]} rows, differing from "
-                f"row_slice {row_slice!r} (padded slices cannot take hout_diag)")
+        if row_slice is not None:
+            if parent_rows is None:
+                raise GrammarError(
+                    f"{name}: weighted dense row slice {row_slice!r} of {tensor} requires parent_rows")
+            if weight.shape[0] != row_slice[1]:
+                raise GrammarError(
+                    f"{name}: dense row slice weight has {weight.shape[0]} rows, differing from "
+                    f"row_slice {row_slice!r} (padded slices cannot take hout_diag)")
+            off, length = row_slice
+            expected = f"{tensor}[{off}:{off + length}]"
+            full_slice = (off == 0 and length == parent_rows)
+            if name != expected and not (full_slice and name == tensor):
+                raise GrammarError(
+                    f"{name}: dense row slice name disagrees with tensor {tensor!r} and "
+                    f"row_slice {row_slice!r} (expected {expected!r})")
     recipe = served_recipe(grid, q256)
     weight = weight.to(device, torch.float32).contiguous()
     # Row slices share the source tensor's input Hessian and slice its parent hout_diag.
@@ -4074,9 +4086,11 @@ def _main(resources):
                    "input_scales_sha256": input_scales_sha256, "layers": args.layers,
                    "default_grid": default_grid.name, "default_q256": args.q256}
         dense_identity = CachedUnitIdentity(
-            lambda weight, name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
+            lambda weight, name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None,
+                   weighted_row_slice=False:
                 cached_input_identity(None, weight, name, unit, grid, q256,
-                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
+                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows,
+                                      weighted_row_slice=weighted_row_slice),
             activation, mode=args.cached_hessian_identity)
 
         def identity_for(weight, module, part, grid, q256):
@@ -4112,9 +4126,11 @@ def _main(resources):
         # own identity factory, with the calibration H identity established
         # the way ``--cached-hessian-identity`` says and recorded below.
         cached_identity = CachedUnitIdentity(
-            lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None:
+            lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None,
+                   weighted_row_slice=False:
                 cached_input_identity(historical_producer, weight, unit_name, unit, grid, q256,
-                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows),
+                                      activation=activation, row_slice=row_slice, parent_rows=parent_rows,
+                                      weighted_row_slice=weighted_row_slice),
             activation, mode=args.cached_hessian_identity)
         if cached_units.producer_packages:
             from tessera.cached_unit import ProducerCachedUnitIdentities

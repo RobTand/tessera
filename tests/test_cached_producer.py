@@ -1357,6 +1357,19 @@ def test_a_weighted_dense_row_slice_requires_bounds_and_matches_slice():
                 export.encode_dense_role(weight[offset:offset + 64], parent,
                                          f"{parent}[{offset}:{offset + 64}]", E4M3_GRID, 1024,
                                          activation=source(vec), device="cpu", verify=False)
+    # tessera#2937: weighted dense row slices require explicit parent_rows and a matching slice name.
+    with pytest.raises(GrammarError, match="requires parent_rows"):
+        export.encode_dense_role(weight[:64], parent, f"{parent}[0:64]", E4M3_GRID, 1024,
+                                 activation=source(hout_full[:64]), device="cpu", verify=False,
+                                 row_slice=(0, 64))
+    with pytest.raises(GrammarError, match="disagrees with"):
+        export.encode_dense_role(weight[:64], parent, f"{parent}[64:128]", E4M3_GRID, 1024,
+                                 activation=source(hout_full), device="cpu", verify=False,
+                                 row_slice=(0, 64), parent_rows=128)
+    with pytest.raises(GrammarError, match="disagrees with"):
+        export.encode_dense_role(weight[:64], parent, parent, E4M3_GRID, 1024,
+                                 activation=source(hout_full), device="cpu", verify=False,
+                                 row_slice=(0, 64), parent_rows=128)
     # A short 64-row vector under a 128-row parent key is STILL refused at BOTH
     # offsets when parent_rows=128 is validated.
     for offset in (0, 64):
@@ -1395,7 +1408,7 @@ def test_a_weighted_dense_row_slice_requires_bounds_and_matches_slice():
                              parent_rows=128)
 
 
-def test_export_serving_cli_hout_diags_and_cached_units(tmp_path, calibrated_wires, monkeypatch):
+def test_export_serving_cli_hout_diags_and_cached_units(tmp_path, calibrated_wires, monkeypatch, capsys):
     """tessera#2909: ``export_serving --hout-diags PATH`` loads per-unit
     safetensors row weights into ``ActivationSource`` so ``--cached-units``
     accepts matching weighted units and refuses missing or mismatched weights.
@@ -1416,14 +1429,15 @@ def test_export_serving_cli_hout_diags_and_cached_units(tmp_path, calibrated_wir
     with pytest.raises(GrammarError, match="carries no tensors"):
         exporter.load_hout_diags(empty)
 
-    # CLI refusal: --hout-diags without --hessian.
+    # CLI refusal: --hout-diags without --hessian (positional <src> <out> reaches line 3240).
     hout_path = tmp_path / "hout.safetensors"
     save_file({"u": torch.tensor([1.0, 2.0])}, str(hout_path))
     monkeypatch.setattr(sys, "argv", [
-        "export_serving.py", "--src", str(tmp_path), "--out", str(tmp_path / "o"),
+        "export_serving.py", str(tmp_path), str(tmp_path / "o"),
         "--hout-diags", str(hout_path)])
     with pytest.raises(SystemExit):
         exporter.main()
+    assert "--hout-diags requires --hessian" in capsys.readouterr().err
 
     # End-to-end cached-units round-trip with --hessian + --hout-diags.
     run_root = tmp_path / "run"
@@ -1463,6 +1477,37 @@ def test_export_serving_cli_hout_diags_and_cached_units(tmp_path, calibrated_wir
     manifest_out = json.loads((out_ok / "tessera_serving_manifest.json").read_text())
     assert manifest_out["activation_aware"]["hout_diag_sha256"]
     assert manifest_out["cached_units"]["hessian_identity"]["established"] == "committed"
+
+    # tessera#2937: committed mode must refuse a historical producer lacking row_slice support
+    # after witnessing an unsliced unit first, matching digested mode.
+    from types import SimpleNamespace
+    first_key = next(iter(case["logical"]))
+    first_w = case["logical"][first_key][0]
+    def _legacy_dense_identity(weight, unit_name, grid, q256, *, activation=None):
+        return api.encoding_input_identity(weight, unit_name, grid, q256, activation=activation)
+    legacy_producer = SimpleNamespace(
+        dense_identity=_legacy_dense_identity,
+        input_identity=api.unit_input_identity,
+        grid_for_name=lambda name: E4M3_GRID,
+    )
+    act_hist = ActivationSource.from_capture(case["handoff"], canonical_capture=CANONICAL_CAPTURE,
+                                             hout_diags=hout_map)
+    try:
+        for mode in ("digested", "committed"):
+            cid = api.CachedUnitIdentity(
+                lambda weight, unit_name, unit, grid, q256, *, activation, row_slice=None, parent_rows=None, weighted_row_slice=False:
+                    exporter.cached_input_identity(
+                        legacy_producer, weight, unit_name, unit, grid, q256,
+                        activation=activation, row_slice=row_slice, parent_rows=parent_rows,
+                        weighted_row_slice=weighted_row_slice),
+                act_hist, mode=mode)
+            cid(first_w, first_key + ".weight", None, E4M3_GRID, 1024)
+            half = first_w.shape[0] // 2
+            with pytest.raises(ValueError, match="historical producer.*weighted dense row slices"):
+                cid(first_w[:half], first_key + ".weight", None, E4M3_GRID, 1024,
+                    row_slice=(0, half), parent_rows=first_w.shape[0])
+    finally:
+        act_hist.hessians.close()
 
 
 def test_cached_dense_slice_identity_rejects_substitutions(tmp_path):
