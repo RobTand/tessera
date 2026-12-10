@@ -31,6 +31,18 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "_gated_transport",
+    srcs = [
+        "_gated_transport.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/tier_store",
+    ],
+)
+
+ts_py_library(
     name = "_jit_output_check",
     srcs = [
         "_jit_output_check.py",
@@ -2984,6 +2996,7 @@ ts_py_library(
         ":files/fixtures",
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_gated_transport.py",
         "_jit_output_check.py",
         "_metal_fixtures.py",
         "_metal_synth.py",
@@ -7086,6 +7099,7 @@ ts_py_library(
         "//src/tessera:serving/expert_cache",
         "//src/tessera:serving/residency",
         "//src/tessera:serving/tier_store",
+        ":_gated_transport",
     ],
 )
 
@@ -11227,6 +11241,7 @@ ts_py_library(
     data = [
         "_endpoint_fixture.py",
         "_endpoint_runtime_fixture.py",
+        "_gated_transport.py",
         "_jit_output_check.py",
         "_metal_fixtures.py",
         "_metal_synth.py",
@@ -29005,6 +29020,7 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/host_topology",
         "//src/tessera:serving/tier_store",
+        ":_gated_transport",
     ],
 )
 

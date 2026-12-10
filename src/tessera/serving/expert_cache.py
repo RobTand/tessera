@@ -22,6 +22,7 @@ MoE layer per step, and that copy is not CUDA-graph capturable.
 """
 from __future__ import annotations
 
+import threading
 from typing import Iterable, Sequence
 
 import torch
@@ -83,9 +84,18 @@ class ExpertCache:
         self.slots = torch.empty((num_slots, share), dtype=torch.uint8, device=device)
         self.served_by: dict[str, int] = {}
         self.failed: str | None = None
+        self._stepping = threading.Lock()
 
     def step(self, topk_ids: torch.Tensor | Sequence[int]) -> torch.Tensor:
-        """Admit this step's experts, fetch this rank's share of each miss, and map each ID to its slot."""
+        """Admit this step's experts, fetch this rank's share of each miss, and map each ID to its slot.
+
+        Steps run one at a time: ``admit`` records a miss's slot before its fetch,
+        so a concurrent step must not see that slot as a hit until the fetch ends.
+        """
+        with self._stepping:
+            return self._step(topk_ids)
+
+    def _step(self, topk_ids) -> torch.Tensor:
         if self.failed is not None:
             raise RuntimeError(f"expert cache rank {self.tp_rank}: an earlier fetch failed ({self.failed})")
         ids = torch.as_tensor(topk_ids, dtype=torch.int64).cpu()

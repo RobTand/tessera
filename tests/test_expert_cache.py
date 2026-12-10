@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import inspect
+import threading
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
+from _gated_transport import GatedTransport  # noqa: E402
 from tessera.serving.expert_cache import ExpertCache, ExpertLru  # noqa: E402
 from tessera.serving.residency import named_resident_tensors, resident_storage_bytes  # noqa: E402
 from tessera.serving.tier_store import LoopbackRdmaTransport, RdmaRemoteRamdiskTier, TierStore  # noqa: E402
@@ -104,3 +106,30 @@ def test_a_failed_fetch_raises_instead_of_leaving_a_stale_slot():
         cache.step(torch.tensor([[5, 6]]))
     with pytest.raises(RuntimeError, match=r"expert cache rank 0: an earlier fetch failed \(KeyError: .expert.5: no tier"):
         cache.step(torch.tensor([[5, 6]]))
+
+
+def test_a_concurrent_step_cannot_hit_a_slot_whose_fetch_has_not_finished():
+    units = {"expert.0": b"A" * EXPERT_BYTES, "expert.1": b"B" * EXPERT_BYTES}
+    transport = GatedTransport(units, gated="expert.1")
+    tier = RdmaRemoteRamdiskTier(transport, memoryview(bytearray(EXPERT_BYTES)), bandwidth_bytes_per_s=1.0)
+    cache = ExpertCache(TierStore([tier]), list(units), num_slots=1, expert_bytes=EXPERT_BYTES, tp_rank=0, tp_size=1)
+    transport.release.set()
+    cache.step([0])
+    transport.release.clear()
+    seen = {}
+
+    def second_step():
+        slot = int(cache.step([1])[0])
+        seen["bytes"] = bytes(cache.slots[slot].tolist())
+
+    first = threading.Thread(target=cache.step, args=([1],))
+    second = threading.Thread(target=second_step)
+    first.start()
+    assert transport.entered.wait(30)
+    second.start()
+    second.join(0.5)  # unfixed, the second step reads a hit on the slot the first step is still filling
+    transport.release.set()
+    first.join(30)
+    second.join(30)
+    assert not first.is_alive() and not second.is_alive()
+    assert seen["bytes"] == units["expert.1"]

@@ -9,6 +9,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from _gated_transport import GatedTransport  # noqa: E402
 from tessera.serving.host_topology import HostMemoryTopology  # noqa: E402
 from tessera.serving.tier_store import (  # noqa: E402
     LoopbackRdmaTransport, PinnedHostTier, RdmaRemoteRamdiskTier, TierStore, rank_slice)
@@ -101,23 +102,9 @@ def test_a_slice_larger_than_the_fixed_staging_buffer_is_refused():
         store.read_into(rank_slice("expert.0", 4096, 0, 2), torch.empty(2048, dtype=torch.uint8))
 
 
-class _GatedTransport(LoopbackRdmaTransport):
-    """Holds a read of ``gated`` inside the transport, after the bytes landed in staging, until ``release``."""
-
-    def __init__(self, units, gated):
-        super().__init__(units)
-        self.gated, self.entered, self.release = gated, threading.Event(), threading.Event()
-
-    def read(self, unit_id, offset, into):
-        super().read(unit_id, offset, into)
-        if unit_id == self.gated:
-            self.entered.set()
-            assert self.release.wait(30), "test gate never released"
-
-
 def test_a_concurrent_read_cannot_overwrite_staging_before_the_first_read_copies_out():
     units = {"expert.a": b"A" * 1024, "expert.b": b"B" * 1024}
-    transport = _GatedTransport(units, gated="expert.a")
+    transport = GatedTransport(units, gated="expert.a")
     store = TierStore([RdmaRemoteRamdiskTier(transport, memoryview(bytearray(1024)), bandwidth_bytes_per_s=1.0)])
     out_a, out_b = torch.empty(1024, dtype=torch.uint8), torch.empty(1024, dtype=torch.uint8)
     first = threading.Thread(target=store.read_into, args=(rank_slice("expert.a", 1024, 0, 1), out_a))
