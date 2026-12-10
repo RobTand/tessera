@@ -1035,6 +1035,21 @@ def _resolve_window_grid(
     return grid
 
 
+def _require_scale_words(plane, chunks, geometry) -> None:
+    """Refuse an illegal scale word in the block planes ``chunks`` holds.
+
+    The words are checked where they lie, so a rank that holds only its own
+    window of the planes (``tp_assemble``) runs the same check on that window.
+    """
+    require_legal_scale_base(
+        chunks.get(PlaneKind.SCALE_BASE, b""), "artifact SCALE_BASE plane",
+        chunks.get(PlaneKind.SCALE_REFINE, b""), geometry.group_weights // geometry.half_weights)
+    if plane.kind is ScalePlaneKind.LUT and len(plane.table) < 16:
+        if any(max(byte >> 4, byte & 15) >= len(plane.table)
+               for byte in set(chunks.get(PlaneKind.SCALE_REFINE, b""))):
+            raise GrammarError(f"SCALE_REFINE index outside the {len(plane.table)}-entry LUT")
+
+
 def _check_scale_plane_shape(plane_kind: ScalePlaneKind, elements, geometry) -> None:
     """The terminal's scale-plane shape rules, before any value is read.
 
@@ -1219,14 +1234,8 @@ def _metadata_from_container(art: ParsedArtifact, device, memo: "dict | None" = 
             release_counts = release_quota(manifest.plane(PlaneKind.RELEASE).element_count, cols, superblock)
         require_release_counts(release_counts, rows, cols, superblock)
     _check_scale_plane_shape(plane.kind, elements, geometry)
-    require_legal_scale_base(
-        chunks.get(PlaneKind.SCALE_BASE, b""), "artifact SCALE_BASE plane",
-        chunks.get(PlaneKind.SCALE_REFINE, b""), geometry.group_weights // geometry.half_weights)
+    _require_scale_words(plane, chunks, geometry)
     diagonals = _read_diagonals(plane, chunks, rows, cols)
-    if plane.kind is ScalePlaneKind.LUT and len(plane.table) < 16:
-        if any(max(byte >> 4, byte & 15) >= len(plane.table)
-               for byte in set(chunks.get(PlaneKind.SCALE_REFINE, b""))):
-            raise GrammarError(f"SCALE_REFINE index outside the {len(plane.table)}-entry LUT")
     cap = grid.payload_bits if body is BodyKind.WINDOW else grid.rate_cap
     validate_rate_schedule(rates, manifest.branch.root, cap, memo=memo)
     if rows % grid.arity:
@@ -1300,28 +1309,82 @@ def _parse_container_artifact(
     return _expand_unit(_metadata_from_container(art, device, memo=memo), device)
 
 
-def _expand_unit(metadata, device, decode_memo=None):
-    if metadata.body is BodyKind.WINDOW:
-        return _window_unit(metadata, device, decode_memo=decode_memo)
-    return _tcq_unit(metadata, device)
+def _expand_unit(metadata, device, decode_memo=None) -> ParsedUnit:
+    """``parse_unit_artifact`` after the metadata: every plane a decode reads,
+    expanded over the unit's whole extent."""
+    manifest = metadata.manifest
+    geometry = manifest.geometry
+    fields = _unit_fields(
+        metadata, device, rows=geometry.rows, cols=geometry.columns,
+        rates=metadata.rates, widths=metadata.widths, chunks=metadata.chunks,
+        elements=_plane_element_lookup(manifest, metadata.terminal),
+        decode_memo=decode_memo,
+    )
+    return ParsedUnit(unit=_as_unit(metadata, device, fields), forests=metadata.forests,
+                      code=metadata.code, grid=metadata.grid, manifest=manifest)
 
 
-def _tcq_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
-    """``parse_unit_artifact``'s TCQ half: the metadata plus every plane a
-    decode reads, expanded exactly as the materialising reader always did."""
-    manifest, terminal = metadata.manifest, metadata.terminal
-    geometry, rates = manifest.geometry, manifest.rates
-    rows, cols = geometry.rows, geometry.columns
-    chunks = metadata.chunks
-    code, grid, forests = metadata.code, metadata.grid, metadata.forests
-    plane = manifest.scale_plane
-    span = manifest.span
+#: The compact preparer and its tests read a window body by this name.
+_window_unit = _expand_unit
+
+
+def _unit_fields(metadata, device, *, rows, cols, rates, widths, chunks, elements,
+                 decode_memo=None) -> dict:
+    """The ``EncodedUnit`` fields of a ``rows x cols`` window whose planes ``chunks`` holds.
+
+    THE ONE HOME of how a plane becomes a field.  The whole-unit reader passes
+    the unit's own extent; ``tp_assemble`` passes one rank's window of fetched
+    bytes, so a rank that never held the whole blob builds its planes exactly
+    as the whole-unit reader does.  ``elements(kind)`` is the element count of
+    each scale plane in ``chunks``.
+
+    A window body has no anchors, no TCQ codes and no completion words: it
+    decodes from BODY and the table (``decode._decode_window``), and its
+    writer packs zero-width COMPLETION without reading the plane
+    (``wire.pack_levels``).  One shared zero-stride view stands in for all
+    three -- 8 bytes, not three int64 planes of ``steps * cols`` words each
+    (tessera#502).  It reads as zeros everywhere a plane is read (shape,
+    ``any``, ``torch.equal``, indexing, ``slice_unit``); nothing writes these
+    fields, and a write across its shared elements raises.
+    """
+    manifest, grid = metadata.manifest, metadata.grid
+    geometry, plane = manifest.geometry, manifest.scale_plane
     steps = rows // grid.arity
-    wire = manifest.plane_order
+    window = metadata.body is BodyKind.WINDOW
+    table = _decode_window_table(metadata, device, decode_memo) if window else None
     seed, wsigma, csigma = _reach_attrs(manifest)
-    scales = _read_scale_planes(plane, chunks, terminal, geometry, device, wire)
-    unit = _as_unit(metadata, device, dict(
+    scales = _read_scale_planes(plane, chunks, elements, rows,
+                                rows * cols // geometry.half_weights, device)
+    fields = dict(
         rates=rates,
+        release_index=torch.zeros(0, dtype=torch.long, device=device),
+        release_code=torch.zeros(0, dtype=torch.long, device=device),
+        sse=0.0,
+        rotation=manifest.branch.rotation,
+        # Derived from the same canonical rule the encoder used; the writer
+        # refuses any unit this derivation would not reproduce (tessera#210).
+        rotation_block=rotation_block_for(manifest.branch.rotation, cols),
+        group=geometry.group_weights,
+        half=geometry.half_weights,
+        # The reach spellings the manifest carries, so a shard cut from this
+        # parse rebuilds under the parent's profile id (``build_unit_artifact``
+        # reads them off the unit).  A manifest with no reach record yields
+        # the defaults, which bind nothing.
+        window_seed=seed,
+        window_sigma=wsigma,
+        channel_sigma=csigma,
+        **scales,
+    )
+    if window:
+        zeros = torch.zeros((), dtype=torch.long, device=device).expand(steps, cols)
+        return dict(
+            fields, anchors=zeros, codes=zeros, completion_bits=zeros, completion_limit=0,
+            body_bits=unpack_body(chunks[PlaneKind.BODY], rates, steps, device, 1),
+            span=1, body=BodyKind.WINDOW, window_bits=manifest.window_bits, window_codes=table,
+        )
+    span = manifest.span
+    return dict(
+        fields,
         anchors=torch.zeros(steps, cols, dtype=torch.long, device=device),
         codes=torch.zeros(steps, cols, dtype=torch.long, device=device),
         body_bits=unpack_body(chunks[PlaneKind.BODY], rates, steps, device, span),
@@ -1332,31 +1395,13 @@ def _tcq_unit(metadata: ParsedMetadata, device) -> ParsedUnit:
         # the header minor's to say (``manifest.layout``): level-major from
         # minor 7, per-position words before it.
         completion_bits=(
-            unpack_levels(chunks[PlaneKind.COMPLETION], metadata.widths, steps, device)
+            unpack_levels(chunks[PlaneKind.COMPLETION], widths, steps, device)
             if manifest.layout is PlaneLayout.LADDER
-            else unpack_body(chunks[PlaneKind.COMPLETION], metadata.widths, steps, device).long()
+            else unpack_body(chunks[PlaneKind.COMPLETION], widths, steps, device).long()
         ),
-        release_index=torch.zeros(0, dtype=torch.long, device=device),
-        release_code=torch.zeros(0, dtype=torch.long, device=device),
-        sse=0.0,
         completion_limit=metadata.completion_limit,
-        rotation=manifest.branch.rotation,
-        # Derived from the same canonical rule the encoder used; the writer
-        # refuses any unit this derivation would not reproduce (tessera#210).
-        rotation_block=rotation_block_for(manifest.branch.rotation, cols),
-        group=geometry.group_weights,
-        half=geometry.half_weights,
         span=span,
-        # The reach spellings the manifest carries, so a shard cut from this
-        # parse rebuilds under the parent's profile id (``build_unit_artifact``
-        # reads them off the unit).  A manifest with no reach record yields
-        # the defaults, which bind nothing.
-        window_seed=seed,
-        window_sigma=wsigma,
-        channel_sigma=csigma,
-        **scales,
-    ))
-    return ParsedUnit(unit=unit, forests=forests, code=code, grid=grid, manifest=manifest)
+    )
 
 
 def _decode_window_table(metadata, device, memo):
@@ -1374,57 +1419,6 @@ def _decode_window_table(metadata, device, memo):
     return cached[1]
 
 
-def _window_unit(metadata: ParsedMetadata, device, *, decode_memo=None) -> ParsedUnit:
-    """``parse_unit_artifact``'s WINDOW half: the table off the ALPHABET plane,
-    ranges checked by the metadata reader, plus the planes a decode installs."""
-    manifest, terminal = metadata.manifest, metadata.terminal
-    geometry, rates = manifest.geometry, manifest.rates
-    rows, cols = geometry.rows, geometry.columns
-    chunks = metadata.chunks
-    grid = metadata.grid
-    window_bits = manifest.window_bits
-    plane = manifest.scale_plane
-    wire = manifest.plane_order
-    steps = rows // grid.arity
-    table = _decode_window_table(metadata, device, decode_memo)
-    seed, wsigma, csigma = _reach_attrs(manifest)
-    scales = _read_scale_planes(plane, chunks, terminal, geometry, device, wire)
-    # A window body has no anchors, no TCQ codes and no completion words: it
-    # decodes from BODY and the table (``decode._decode_window``), and its
-    # writer packs zero-width COMPLETION without reading the plane
-    # (``wire.pack_levels``).  One shared zero-stride view stands in for all
-    # three -- 8 bytes, not three int64 planes of ``steps * cols`` words each
-    # (tessera#502).  It reads as zeros everywhere a plane is read (shape,
-    # ``any``, ``torch.equal``, indexing, ``slice_unit``); nothing writes these
-    # fields, and a write across its shared elements raises.
-    zeros = torch.zeros((), dtype=torch.long, device=device).expand(steps, cols)
-    unit = _as_unit(metadata, device, dict(
-        rates=rates,
-        anchors=zeros,
-        codes=zeros,
-        body_bits=unpack_body(chunks[PlaneKind.BODY], rates, steps, device, 1),
-        completion_bits=zeros,
-        release_index=torch.zeros(0, dtype=torch.long, device=device),
-        release_code=torch.zeros(0, dtype=torch.long, device=device),
-        sse=0.0,
-        completion_limit=0,
-        rotation=manifest.branch.rotation,
-        # Derived, not assumed: one rule for both body parsers (tessera#210).
-        rotation_block=rotation_block_for(manifest.branch.rotation, cols),
-        group=geometry.group_weights,
-        half=geometry.half_weights,
-        span=1,
-        body=BodyKind.WINDOW,
-        window_bits=window_bits,
-        window_codes=table,
-        window_seed=seed,
-        window_sigma=wsigma,
-        channel_sigma=csigma,
-        **scales,
-    ))
-    return ParsedUnit(unit=unit, forests=grid, code=None, grid=grid, manifest=manifest)
-
-
 def _require_plane_grid(kind: ScalePlaneKind, grid: PayloadGrid) -> None:
     """The reader's half of a plane kind's grid rule, after the grid resolves.
 
@@ -1440,12 +1434,9 @@ def _require_plane_grid(kind: ScalePlaneKind, grid: PayloadGrid) -> None:
         require_mx_grid(grid, purpose="reading an MX scale plane")
 
 
-def _read_scale_planes(plane, chunks, terminal, geometry, device, order) -> dict:
-    """Read the scale fields after the metadata reader checks their planes."""
-    def elements(kind: PlaneKind) -> int:
-        return terminal.plane_elements[order.index(kind)]
-
-    rows = geometry.rows
+def _read_scale_planes(plane, chunks, elements, rows: int, halves: int, device) -> dict:
+    """Read the scale fields of ``rows`` output rows and ``halves`` half-blocks
+    after the metadata reader checks their planes."""
     n_base, n_refine = elements(PlaneKind.SCALE_BASE), elements(PlaneKind.SCALE_REFINE)
     empty = torch.zeros(0, dtype=torch.uint8, device=device)
     if plane.kind is ScalePlaneKind.CHANNEL:
@@ -1475,7 +1466,6 @@ def _read_scale_planes(plane, chunks, terminal, geometry, device, order) -> dict
             NORMATIVE_ELEMENT_BITS[PlaneKind.SCALE_BASE], device,
         )
         scale_lut = None
-    halves = geometry.positions // geometry.half_weights
     width = NORMATIVE_ELEMENT_BITS[PlaneKind.SCALE_REFINE]
     if n_refine == halves:
         scale_refine = unpack_uniform(
