@@ -19,8 +19,9 @@
   "wait": 44,
   "salu": 34,
   "valu_other": 65,
+  "other": 17,
   "blocks": 9,
-  "instructions": 161
+  "instructions": 178
  },
  {
   "kernel": "void tessera::rdna::regdirect_bf16::kernel<1, 1, 2, false, false>(tessera::rdna::regdirect_bf16::Params, unsigned int)",
@@ -42,8 +43,9 @@
   "wait": 59,
   "salu": 42,
   "valu_other": 103,
+  "other": 44,
   "blocks": 18,
-  "instructions": 249
+  "instructions": 293
  },
  {
   "kernel": "void tessera::rdna::regdirect_bf16::kernel<1, 1, 4, false, false>(tessera::rdna::regdirect_bf16::Params, unsigned int)",
@@ -65,8 +67,9 @@
   "wait": 251,
   "salu": 187,
   "valu_other": 302,
+  "other": 98,
   "blocks": 36,
-  "instructions": 866
+  "instructions": 964
  },
  {
   "kernel": "void tessera::rdna::regdirect_bf16::kernel<2, 1, 1, false, false>(tessera::rdna::regdirect_bf16::Params, unsigned int)",
@@ -88,8 +91,9 @@
   "wait": 29,
   "salu": 26,
   "valu_other": 35,
+  "other": 17,
   "blocks": 9,
-  "instructions": 117
+  "instructions": 134
  },
  {
   "kernel": "void tessera::rdna::regdirect_bf16::kernel<2, 1, 2, false, false>(tessera::rdna::regdirect_bf16::Params, unsigned int)",
@@ -111,7 +115,8 @@
   "wait": 78,
   "salu": 42,
   "valu_other": 121,
+  "other": 44,
   "blocks": 18,
-  "instructions": 304
+  "instructions": 348
  }
 ]

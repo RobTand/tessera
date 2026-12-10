@@ -19,8 +19,9 @@
   "wait": 14,
   "salu": 4,
   "valu_other": 60,
+  "other": 11,
   "blocks": 1,
-  "instructions": 107
+  "instructions": 118
  },
  {
   "kernel": "void tessera::rdna::a4::dense_kernel<12, 1, 1, 2>(tessera::rdna::a4::Params, unsigned int, tessera::rdna::a4::FastDiv)",
@@ -42,8 +43,9 @@
   "wait": 15,
   "salu": 3,
   "valu_other": 73,
+  "other": 19,
   "blocks": 1,
-  "instructions": 130
+  "instructions": 149
  },
  {
   "kernel": "void tessera::rdna::a4::dense_kernel<12, 1, 1, 4>(tessera::rdna::a4::Params, unsigned int, tessera::rdna::a4::FastDiv)",
@@ -65,8 +67,9 @@
   "wait": 26,
   "salu": 8,
   "valu_other": 111,
+  "other": 36,
   "blocks": 4,
-  "instructions": 204
+  "instructions": 240
  },
  {
   "kernel": "void tessera::rdna::a4::dense_kernel<12, 2, 1, 1>(tessera::rdna::a4::Params, unsigned int, tessera::rdna::a4::FastDiv)",
@@ -88,8 +91,9 @@
   "wait": 22,
   "salu": 4,
   "valu_other": 100,
+  "other": 7,
   "blocks": 1,
-  "instructions": 175
+  "instructions": 182
  },
  {
   "kernel": "void tessera::rdna::a4::dense_kernel<12, 2, 1, 2>(tessera::rdna::a4::Params, unsigned int, tessera::rdna::a4::FastDiv)",
@@ -111,8 +115,9 @@
   "wait": 25,
   "salu": 5,
   "valu_other": 119,
+  "other": 3,
   "blocks": 1,
-  "instructions": 209
+  "instructions": 212
  },
  {
   "kernel": "void tessera::rdna::a4::dense_kernel<12, 2, 1, 4>(tessera::rdna::a4::Params, unsigned int, tessera::rdna::a4::FastDiv)",
@@ -134,7 +139,8 @@
   "wait": 30,
   "salu": 5,
   "valu_other": 157,
+  "other": 3,
   "blocks": 1,
-  "instructions": 274
+  "instructions": 277
  }
 ]
