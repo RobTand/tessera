@@ -44,7 +44,7 @@ from tessera.grammar import bresenham_rate_schedule, root_from_q256
 from tessera.manifest import BodyKind, Manifest, ScalePlane, ScalePlaneKind
 from tessera.planes import PlaneKind, PlaneLayout
 from tessera.scale_channel import (
-    _ChannelInit, _initial_targets, _run_channel_inits, channel_global,
+    _ChannelInit, _initial_targets, _run_channel_inits, channel_global, check_row_weight,
     default_channel_sigma, initial_channel_scale, refit_channel_scale)
 from tessera.trellis import ConvCode
 from tessera.unit_artifact import build_unit_artifact, encoder_profile_id, read_unit_artifact
@@ -548,3 +548,265 @@ def test_refit_keeps_an_improvement_smaller_than_the_loss_ulp(device):
     old_loss = (work.double() - stored.double().reshape(-1, 1)).square().sum()
     new_loss = (work.double() - effective.double().reshape(-1, 1)).square().sum()
     assert new_loss < old_loss
+
+
+# ---------------------------------------- output Fisher row weight (#2909)
+#
+# Pre-fix, on e9e959e00, every test below fails at import or at the first
+# call: ``ImportError: cannot import name 'check_row_weight' from
+# 'tessera.scale_channel'``.
+
+
+def _row_weight(rows, seed=7):
+    g = torch.Generator().manual_seed(seed)
+    return (torch.randn(rows, generator=g) * 1.5).exp()
+
+
+@pytest.mark.parametrize("bad,field", [
+    (torch.ones(4, 1), "one positive factor"),
+    (torch.ones(5), "one positive factor"),
+    ([1.0] * 4, "one positive factor"),
+    (torch.tensor([1.0, float("nan"), 1.0, 2.0]), "finite and strictly positive"),
+    (torch.tensor([1.0, float("inf"), 1.0, 2.0]), "finite and strictly positive"),
+    (torch.tensor([1.0, 0.0, 1.0, 2.0]), "finite and strictly positive"),
+    (torch.tensor([1.0, -1.0, 1.0, 2.0]), "finite and strictly positive"),
+    (torch._neg_view(-torch.arange(1.0, 5.0)), "lazily negated"),
+    (torch.tensor([True, True, False, True]), "real floating-point"),
+    (torch.arange(1, 5), "real floating-point"),
+    (torch.tensor([1 + 3j, 2 + 4j, 1 + 0j, 2 + 0j]), "real floating-point"),
+], ids=["rank", "length", "list", "nan", "inf", "zero", "negative", "is_neg",
+        "bool", "integer", "complex"])
+def test_a_row_weight_that_is_not_this_units_is_refused_by_name(bad, field):
+    """One rule on every entry point: the direct check, the encoder, and the
+    producer's ``ActivationSource`` (which may not know the row count yet).
+    Pre-fix (58f6a3713) the producer cloned before checking, so a positive
+    ``is_neg`` view was accepted there, and ``bool``/integer/complex weights
+    were cast to fp32 instead of refused:
+    ``Failed: DID NOT RAISE <class 'tessera.errors.GrammarError'>``."""
+    from tessera.export import ActivationSource
+
+    with pytest.raises(GrammarError, match=field):
+        check_row_weight(bad, 4)
+    w = _weights(rows=4, cols=64)
+    with pytest.raises(GrammarError, match=field):
+        encode_unit(w, E4M3_GRID, (3,) * 64, CODE, body=WINDOW, window_bits=8,
+                    scale_plane=CHANNEL, scale_refit=1, row_weight=bad)
+    if not (isinstance(bad, torch.Tensor) and bad.ndim == 1 and bad.numel() == 5):
+        with pytest.raises(GrammarError, match=field):
+            ActivationSource({"a": torch.eye(64)}, _PROVENANCE, hout_diags={"a": bad})
+
+
+_PROVENANCE = {"text_sha256": "0" * 64, "fit_tokens": 1024, "fit_ids_sha256": "1" * 64}
+
+
+def test_an_empty_row_weight_is_none():
+    """Pre-fix (58f6a3713): ``IndexError: index 0 is out of bounds for
+    dimension 0 with size 0``."""
+    assert check_row_weight(torch.empty(0), 0) is None
+
+
+def test_a_row_weight_is_read_at_its_own_precision():
+    """Pre-fix (58f6a3713) the check cast to fp32 before comparing, so a
+    float64 weight differing below fp32's resolution collapsed to ``None``."""
+    from tessera.export import ActivationSource
+
+    fine = torch.tensor([1.0, 1.0 + 2.0 ** -32], dtype=torch.float64)
+    assert check_row_weight(fine, 2) is not None
+    held = ActivationSource({"a": torch.eye(64)}, _PROVENANCE, hout_diags={"a": fine})
+    assert held.hout_identity("a")["dtype"] == "torch.float64"
+
+
+def test_a_constant_row_weight_is_no_weight():
+    """``c * L`` has ``L``'s minimisers, so a constant vector is ``None``."""
+    assert check_row_weight(None, 3) is None
+    assert check_row_weight(torch.ones(3), 3) is None
+    assert check_row_weight(torch.full((3,), 0.37, dtype=torch.float64), 3) is None
+    rw = check_row_weight(torch.tensor([1.0, 2.0, 2.0], dtype=torch.float64), 3)
+    assert rw.dtype == torch.float64 and rw.tolist() == [1.0, 2.0, 2.0]
+
+
+def test_the_weighted_binade_centres_the_fisher_mass_and_holds_the_top_row():
+    quiet, loud = [2.0 ** -10] * 10, [1.0] * 3
+    scales = torch.tensor(quiet + loud)
+    assert channel_global(scales) == 2.0 ** -10
+    assert channel_global(scales, torch.ones(13)) == channel_global(scales)
+    assert channel_global(scales, torch.tensor([1.0] * 10 + [100.0] * 3)) == 1.0
+    # A weighted binade too low for the loudest row is raised to hold it,
+    # never refused: the unweighted global accepts this tensor.
+    scales = torch.tensor([2.0 ** -20] * 3 + quiet + [32.0])
+    heavy_quiet = torch.tensor([100.0] * 3 + [1.0] * 11)
+    assert channel_global(scales) == 2.0 ** -10
+    assert channel_global(scales[:-1], heavy_quiet[:-1]) == 2.0 ** -20
+    assert channel_global(scales, heavy_quiet) == 2.0 ** -10
+    # The batch spelling agrees unit by unit, weighted beside unweighted.
+    from tessera.scale_channel import _channel_globals
+
+    stacked = torch.stack([scales, scales])
+    assert _channel_globals(stacked, [None, heavy_quiet]) == [2.0 ** -10] * 2
+    assert _channel_globals(stacked[:, :-1], [None, heavy_quiet[:-1]]) == [2.0 ** -10, 2.0 ** -20]
+
+
+def _plane_body_unit(plane, body, weighting, row_weight, rows=16, cols=64):
+    grid = {CHANNEL: E4M3_GRID, ScalePlaneKind.MX: E4M3_GRID,
+            ScalePlaneKind.LUT: E2M1_GRID, ScalePlaneKind.S6B: E2M1_GRID}[plane]
+    rates = (3,) * cols
+    forest = grid if body is WINDOW else _forests(grid, rates)
+    w = _weights(rows=rows, cols=cols, seed=11)
+    w[2] *= 9.0
+    return encode_unit(w, forest, rates, CODE, body=body,
+                       window_bits=8 if body is WINDOW else 0, scale_plane=plane,
+                       scale_refit=2, completion=0, trellis_weighting=weighting,
+                       row_weight=row_weight)
+
+
+def _same_encode(a, b):
+    import dataclasses
+
+    for field in dataclasses.fields(a):
+        x, y = getattr(a, field.name), getattr(b, field.name)
+        if isinstance(x, torch.Tensor) or isinstance(y, torch.Tensor):
+            if x is None or y is None or not torch.equal(x, y):
+                return False
+        elif dataclasses.is_dataclass(x) and dataclasses.is_dataclass(y):
+            if not _same_encode(x, y):
+                return False
+        elif x != y:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("weighting", ["none", "scale"])
+@pytest.mark.parametrize("body", list(BodyKind), ids=[b.name for b in BodyKind])
+@pytest.mark.parametrize("plane", list(ScalePlaneKind), ids=[p.name for p in ScalePlaneKind])
+def test_a_uniform_row_weight_is_the_unweighted_encode_on_every_plane_and_body(
+        plane, body, weighting):
+    """``ones`` and ``c * ones`` write the ``None`` unit field for field; a
+    non-uniform weight moves it, so the argument is wired, not dropped."""
+    rows = 16
+    plain = _plane_body_unit(plane, body, weighting, None, rows)
+    for uniform in (torch.ones(rows), torch.full((rows,), 3.25)):
+        assert _same_encode(plain, _plane_body_unit(plane, body, weighting, uniform, rows))
+    assert not _same_encode(plain, _plane_body_unit(plane, body, weighting, _row_weight(rows), rows))
+
+
+@pytest.mark.parametrize("plane,body", [(CHANNEL, WINDOW), (ScalePlaneKind.LUT, BodyKind.TCQ)],
+                         ids=["channel-window", "lut-tcq"])
+def test_the_row_weight_lowers_the_error_it_weights(plane, body):
+    """The objective ``sum_r w_r ||W_r - W_hat_r||^2``: rows share each
+    column's trellis path, so weighting a few rows buys them error the
+    unweighted encode spends elsewhere -- and the bytes stay readable."""
+    rows, cols = 64, 128
+    rw = torch.ones(rows)
+    rw[:8] = 1e3
+    grid = E4M3_GRID if plane is CHANNEL else E2M1_GRID
+    rates = (3,) * cols
+    forest = grid if body is WINDOW else _forests(grid, rates)
+    w = _weights(rows=rows, cols=cols, seed=12)
+
+    def weighted_error(row_weight):
+        unit = encode_unit(w, forest, rates, CODE, body=body,
+                           window_bits=8 if body is WINDOW else 0, scale_plane=plane,
+                           scale_refit=2, completion=0, trellis_weighting="scale",
+                           row_weight=row_weight)
+        _, _, blob = build_unit_artifact(unit, "u", forest, 3 * 256, CODE, fixture_id=None)
+        recovered = read_unit_artifact(blob)
+        assert torch.equal(recovered, reconstruct_unit(unit, forest, CODE))
+        return float(((w - recovered.float()).pow(2).sum(dim=1) * rw).sum())
+
+    assert weighted_error(rw) < weighted_error(None)
+
+
+def test_an_export_with_hout_diags_writes_weighted_bytes_and_says_so(tmp_path):
+    """The export path end to end: ``export_checkpoint`` hands each unit its
+    ``hout_diag`` through ``ActivationSource.for_unit``, the bytes move, and
+    the config names the map; without the map the config has no such key.
+    Pre-fix: ``TypeError: ActivationSource.__init__() got an unexpected
+    keyword argument 'hout_diags'``."""
+    from tessera.export import ActivationSource, load_tessera_weight
+
+    w = _weights(rows=32, cols=256, seed=13)
+    x = torch.randn(1024, 256, generator=torch.Generator().manual_seed(14))
+    provenance = {"text_sha256": "0" * 64, "fit_tokens": 1024, "fit_ids_sha256": "1" * 64}
+    written = {}
+    sources = {arm: ActivationSource({"a": x.T @ x / 1024}, provenance, ldlq_sigma=None,
+                                     hout_diags=hout)
+               for arm, hout in (("none", None), ("hout", {"a": _row_weight(32)}))}
+
+    def export(arm, out):
+        export_checkpoint({"a": w}, {"a": 4 * 256}, tmp_path / out, grid=E4M3_GRID,
+                          scale_refit=1, body=WINDOW, window_bits=8, scale_plane=CHANNEL,
+                          activation=sources[arm])
+        return (read_checkpoint_config(tmp_path / out)["activation_aware"],
+                load_tessera_weight(tmp_path / out, "a"))
+
+    for arm in sources:
+        written[arm] = export(arm, arm)
+    assert "hout_diag_sha256" not in written["none"][0]
+    assert written["hout"][0]["hout_diag_sha256"]
+    assert not torch.equal(written["none"][1], written["hout"][1])
+    # A caller's in-place write through ``hout_diags`` reaches neither the
+    # bytes nor the config.  Pre-fix (58f6a3713) the write rewrote the held
+    # vector, so the re-export wrote other bytes under the same
+    # ``hout_diag_sha256``.
+    held = sources["hout"].hout_diags["a"]
+    held.copy_(held.flip(0))
+    again = export("hout", "hout-after-write")
+    assert again[0] == written["hout"][0]
+    assert torch.equal(again[1], written["hout"][1])
+
+
+@pytest.mark.parametrize("body", list(BodyKind), ids=[b.name for b in BodyKind])
+def test_a_power_of_two_rescale_of_the_row_weight_writes_the_same_bytes(body):
+    """``w``, ``2^106 w`` and ``2^-106 w`` are one objective, and every input
+    here is finite (the largest, ``1000 * 2^106``, is far inside fp32).
+    Pre-fix (58f6a3713) ``w * sv^2`` ran in fp32 before any normalisation, so
+    with ``sv = 128`` the ``2^106`` arm's working weight overflowed to
+    ``inf`` and wrote other bytes."""
+    from tessera.diagonals import Diagonals
+
+    rows, cols = 16, 64
+    rates = (3,) * cols
+    forest = E2M1_GRID if body is WINDOW else _forests(E2M1_GRID, rates)
+    w = _weights(rows=rows, cols=cols, seed=15)
+    diagonals = Diagonals(sv=torch.full((rows,), 128.0, dtype=torch.float16),
+                          su=torch.ones(cols, dtype=torch.float16))
+    base = torch.logspace(0, 3, rows)
+
+    def encode(row_weight):
+        return encode_unit(w, forest, rates, CODE, body=body,
+                           window_bits=8 if body is WINDOW else 0,
+                           scale_plane=ScalePlaneKind.LUT, scale_refit=2, completion=0,
+                           trellis_weighting="scale", diagonals=diagonals,
+                           row_weight=row_weight)
+
+    plain = encode(base)
+    for factor in (2.0 ** 106, 2.0 ** -106):
+        assert _same_encode(plain, encode(base * factor)), factor
+
+
+def test_the_weighted_binade_is_decided_exactly():
+    """Pre-fix (58f6a3713) the weighted rank came from a float cumsum, which
+    absorbed ``1e-12`` into ``2e12`` and picked row 0: ``assert 1.0 == 2.0``."""
+    from tessera.scale_channel import _channel_globals
+
+    scales = torch.tensor([1.0, 2.0, 4.0])
+    light = torch.tensor([1e12, 1e12, 1e-12], dtype=torch.float64)
+    assert channel_global(scales, light) == 2.0
+    assert _channel_globals(torch.stack([scales, scales]), [None, light]) == [2.0, 2.0]
+    # Pre-fix (dfdd0f4c9) dividing by peak ``3`` rounded ``1/3`` and ``2/3``
+    # down before ``fsum``, returning ``4.0`` instead of exact lower median ``2.0``.
+    exact_half = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
+    assert channel_global(scales, exact_half) == 2.0
+    assert channel_global(scales, exact_half * (2.0 ** 106)) == 2.0
+    assert channel_global(scales, torch.tensor([0.5e308, 1.0e308, 1.5e308], dtype=torch.float64)) == 2.0
+
+
+def test_a_weighted_binade_lands_on_a_ratio_the_wire_can_write():
+    """Pre-fix (58f6a3713) a weighted median at ``2^-70`` became a global
+    whose ratio the manifest cannot write, where the unweighted global wrote
+    cleanly."""
+    deep = torch.tensor([2.0 ** -70, 2.0 ** -60, 2.0 ** -60])
+    assert channel_global(deep) == 2.0 ** -60          # unweighted: unchanged
+    landed = channel_global(deep, torch.tensor([100.0, 1.0, 1.0]))
+    assert landed == 2.0 ** -63
+    ScalePlane.channel(landed)                          # the manifest's own check

@@ -167,6 +167,9 @@ class ValueCase(NamedTuple):
     encode: "MappingProxyType" = MappingProxyType({})
     rows: int = 16
     cols: int = 128
+    # tessera#2909: give the source a non-constant output Fisher ``hout_diag``
+    # for the unit -- seeded, so the digest is a function of the code alone.
+    hout: bool = False
 
 
 # The value matrix.  Each case names a condition the shape matrix cannot
@@ -210,6 +213,17 @@ def _value_cases():
         # argmin has more than one descendant to choose between.
         ValueCase("e2m1-256-128c/completion", E2M1_GRID, 256,
                   dict(ldlq_sigma=None), dict(completion=2)),
+        # The output Fisher row weight (tessera#2909) on each decision rows
+        # share: the CHANNEL binade under the window trellis with LDLQ, the
+        # LUT table under its metric refit and under its plain refit, and the
+        # TCQ trellis with its completion argmin.
+        ValueCase("e4m3-1024-128c/hessian+ldlq+hout", E4M3_GRID, 1024, dict(), hout=True),
+        ValueCase("e2m1x2-sub-512-128c/h1+hout", g2, 512,
+                  dict(ldlq_sigma=None), hout=True),
+        ValueCase("e2m1x2-sub-512-128c/plain+hout", g2, 512,
+                  dict(ldlq_sigma=None, refit_objective="plain"), hout=True),
+        ValueCase("e2m1-256-128c/completion+hout", E2M1_GRID, 256,
+                  dict(ldlq_sigma=None), dict(completion=2), hout=True),
     ]
 
 
@@ -248,7 +262,11 @@ def encode_value_case(case: ValueCase, slice_payload: dict) -> str:
     H = slice_payload["H"][: case.cols, : case.cols].float()
     unit = slice_payload["unit"]
     provenance = {f: slice_payload[f] for f in HESSIAN_IDENTITY}
-    source = ActivationSource({unit: H}, provenance, **case.source)
+    hout = None
+    if case.hout:
+        g = torch.Generator().manual_seed(zlib.crc32(case.label.encode()) & 0xFFFF)
+        hout = {unit: (torch.randn(case.rows, generator=g) * 1.5).exp()}
+    source = ActivationSource({unit: H}, provenance, hout_diags=hout, **case.source)
     # The plane comes from the resolved recipe and is never re-derived: an
     # objective chosen for a plane the encode is not on prices a different
     # artifact than it ships.

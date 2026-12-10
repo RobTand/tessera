@@ -36,12 +36,15 @@ from typing import NamedTuple
 import torch
 
 from .alphabet import GAUSSIAN_SOURCE, GridCacheKey, PayloadGrid, grid_cache_key
+from .canonical import fits_uint
 from .errors import GrammarError
+from .row_weight import check_row_weight
 
 __all__ = [
     "default_channel_sigma",
     "channel_global",
     "check_refit_metric",
+    "check_row_weight",
     "land_channel_scale",
     "initial_channel_scale",
     "refit_channel_scale",
@@ -53,6 +56,10 @@ __all__ = [
 _FP16_MAX = 65504.0
 #: The exponent field of an fp32 word: alone, it is the value's binade.
 _FP32_EXPONENT = 0x7F800000
+#: The largest ``|e|`` for which the manifest can write a global ``2^e``: it
+#: writes the exact ratio, so ``2^|e|`` must be a varint the codec holds.
+#: Read off ``canonical.fits_uint``, the codec's one statement of its range.
+_WIRE_EXPONENT = next(k for k in range(4096) if not fits_uint(2 ** (k + 1)))
 
 
 @lru_cache(maxsize=32)
@@ -175,7 +182,7 @@ def check_refit_metric(metric: torch.Tensor, cols: int) -> torch.Tensor:
     return metric
 
 
-def channel_global(scale: torch.Tensor) -> float:
+def channel_global(scale: torch.Tensor, row_weight: "torch.Tensor | None" = None) -> float:
     """A power of two that puts the median row scale near one.
 
     fp16 holds five decades; a global keeps every row's stored word normal
@@ -192,24 +199,53 @@ def channel_global(scale: torch.Tensor) -> float:
 
     A finite row scale above ``65504`` times this binade has no fp16 word over
     it, and is refused here, where the global is decided (tessera#2841).
+
+    ``row_weight`` (``check_row_weight``) makes the median the **weighted**
+    lower median: the binade centres the rows that carry half the output
+    Fisher mass, not half the rows.  A row word keeps a full fp16 mantissa
+    anywhere between ``2^-14`` and ``65504``, so the global decides only which
+    rows fall off the normal range; under a weight those are the rows the
+    objective prices least.  The top row is a constraint, not a preference:
+    a weighted binade too low to hold it is raised to the smallest that does,
+    so a weight never refuses a tensor the unweighted global accepts.  The
+    weighted rank is decided exactly (``_weighted_lower_median``): a sum in
+    float would absorb a light row into a heavy one and pick the wrong
+    binade.  And the weighted binade is kept on the wire: one whose ratio the
+    codec cannot write is moved to the nearest binade it can
+    (``_WIRE_EXPONENT``), still holding the top row.
     """
-    return _channel_globals(scale.reshape(1, -1))[0]
+    return _channel_globals(scale.reshape(1, -1), [check_row_weight(row_weight, scale.numel())])[0]
 
 
-def _channel_globals(scales):
-    # Sorting puts invalid rows last. Integer ranks select the same lower
-    # median as positive.median(), without a variable-length boolean index.
+def _channel_globals(scales, row_weights=None):
+    # Sorting puts invalid rows last.  The lower median is the first rank whose
+    # cumulative weight reaches half the total: under unit weights the sums are
+    # exact integers and that rank is ``(n - 1) // 2``, positive.median()'s.
     if not scales.shape[1]:
         return [1.0] * scales.shape[0]
     if not scales.is_floating_point():
         scales = scales.double()
     positive = scales.isfinite() & (scales > 0)
-    ordered = scales.masked_fill(~positive, float("inf")).sort(dim=1).values
+    ordered, order = scales.masked_fill(~positive, float("inf")).sort(dim=1)
     last = (positive.sum(dim=1, keepdim=True) - 1).clamp_min(0)
+    weighted = [w is not None for w in (row_weights or ())]
+    middle = last // 2
+    if any(weighted):
+        order_host, positive_host = order.cpu(), positive.cpu()
+        middle = middle.cpu()
+        for unit, w in enumerate(row_weights):
+            if w is not None:
+                mass = w.to("cpu", torch.float64).masked_fill(~positive_host[unit], 0)
+                middle[unit, 0] = _weighted_lower_median(mass[order_host[unit]].tolist())
+        middle = middle.to(scales.device)
     # The median and the loudest row leave the device in one host read.
-    picked = ordered.gather(1, torch.cat([last // 2, last], dim=1)).tolist()
+    picked = ordered.gather(1, torch.cat([middle, last], dim=1)).tolist()
     globals_ = [2.0 ** math.floor(math.log2(m)) if math.isfinite(m) else 1.0 for m, _ in picked]
     for unit, ((_, top), g) in enumerate(zip(picked, globals_)):
+        if unit < len(weighted) and weighted[unit]:
+            if _FP16_MAX * g < top < math.inf:
+                g = 2.0 ** math.ceil(math.log2(top / _FP16_MAX))
+            globals_[unit] = g = _wire_binade(g, top)
         if _FP16_MAX * g < top < math.inf:
             loud = int((positive[unit] & (scales[unit].double() > _FP16_MAX * g)).sum())
             raise GrammarError(
@@ -219,10 +255,48 @@ def _channel_globals(scales):
     return globals_
 
 
+def _weighted_lower_median(mass: "list[float]") -> int:
+    """The first rank whose prefix mass reaches the rest, decided exactly.
+
+    ``mass`` is in ascending scale order.  Rank ``k`` qualifies when
+    ``sum(mass[:k+1]) >= sum(mass[k+1:])``.  ``math.fsum`` rounds the exact
+    sum correctly, so the sign of the difference is the exact sign, and no
+    ratio between weights can absorb one into another.  The predicate is
+    monotone in ``k``, so a bisection finds the first rank.
+    """
+    lo, hi = 0, len(mass) - 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        terms = mass[:mid + 1] + [-m for m in mass[mid + 1:]]
+        try:
+            diff = math.fsum(terms)
+        except OverflowError:
+            diff = math.fsum(math.ldexp(m, -100) for m in terms)
+        if diff >= 0:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def _wire_binade(g: float, top: float) -> float:
+    """The binade nearest ``g`` that the wire can write and that holds ``top``.
+
+    ``g`` itself when no such binade exists; the manifest then refuses it by
+    name, as it refuses an unweighted global out of range.
+    """
+    e = round(math.log2(g))
+    landed = min(max(e, -_WIRE_EXPONENT), _WIRE_EXPONENT)
+    if landed != e and not _FP16_MAX * 2.0 ** landed < top < math.inf:
+        return 2.0 ** landed
+    return g
+
+
 class _ChannelInit(NamedTuple):
     work: torch.Tensor
     sigma: float
     reach: float | None
+    row_weight: torch.Tensor | None = None
 
 
 class _ChannelRefit(NamedTuple):
@@ -265,7 +339,8 @@ def land_channel_scale(
 
 
 def initial_channel_scale(
-    work: torch.Tensor, sigma: float, reach: "float | None" = None
+    work: torch.Tensor, sigma: float, reach: "float | None" = None,
+    row_weight: "torch.Tensor | None" = None,
 ) -> "tuple[torch.Tensor, torch.Tensor, float]":
     """The initial plane: every row's RMS lands on ``sigma`` grid units, and
     every **raised** row's largest weight lands at or inside the body's
@@ -320,10 +395,13 @@ def initial_channel_scale(
     0.0955) with plain error 0.0742 -> 0.0704; a global lower sigma moved
     nothing.
 
+    ``row_weight`` moves only the shared binade (``channel_global``): every
+    row's start is its own, and a per-row factor cancels in it.
+
     Returns ``(stored fp16 [rows], effective fp32 [rows], global)``.
     """
     targets = _initial_targets(work, sigma, reach)
-    global_scale = channel_global(targets[0])
+    global_scale = channel_global(targets[0], row_weight)
     stored, effective = _land_initial(*targets, global_scale, _bump_below_floor)
     return stored, effective, global_scale
 
@@ -475,6 +553,12 @@ def refit_channel_scale(
     trellis, which no later step recovers (``initial_channel_scale``).  The
     bound is applied after the guard, so a row is never left both clipping and
     "improved".
+
+    There is no ``row_weight``: under ``sum_r w_r L_r`` a row's step, its
+    accept test and its floor all compare that row's own ``L_r`` against
+    itself, so a positive ``w_r`` cancels in each.  The shared global is
+    fixed at the initial plane, which is where a row weight enters
+    (``initial_channel_scale``).
     """
     A, B = _refit_quadratic(work, units, metric)
     return _land_refit(A, B, stored, floor, global_scale, _bump_below_floor)
@@ -542,8 +626,9 @@ def _land_batch(inputs, globals_, land):
 
 
 def _run_channel_inits(reqs):
-    inputs = [_initial_targets(*r) for r in reqs]
-    globals_ = _channel_globals(torch.stack([scale for scale, _, _ in inputs]))
+    inputs = [_initial_targets(r.work, r.sigma, r.reach) for r in reqs]
+    globals_ = _channel_globals(torch.stack([scale for scale, _, _ in inputs]),
+                                [r.row_weight for r in reqs])
     return [(*pair, g) for pair, g in zip(_land_batch(inputs, globals_, _land_initial), globals_)]
 
 

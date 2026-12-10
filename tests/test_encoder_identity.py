@@ -201,8 +201,8 @@ def test_identity_sees_upward_landing_of_an_unraised_boundary(
 
     current = sc.initial_channel_scale
 
-    def upward_for_every_below_floor(work, sigma, reach=None):
-        stored, effective, global_scale = current(work, sigma, reach=reach)
+    def upward_for_every_below_floor(work, sigma, reach=None, row_weight=None):
+        stored, effective, global_scale = current(work, sigma, reach=reach, row_weight=row_weight)
         if reach is None:
             return stored, effective, global_scale
         floor = work.float().abs().amax(dim=1) / float(reach)

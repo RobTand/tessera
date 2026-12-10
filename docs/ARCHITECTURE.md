@@ -7677,7 +7677,7 @@ and 2, completion level 0 and above, span 1 and 2, and the reach floor.
 The batched entry points are `export.encode_linears_planes` /
 `export.encode_linears`: one recipe and one set of forests
 for the batch, per-unit inputs either as sequences (`ldl`, `ldl_diag`, `refit_metric`,
-`refit_metric_trailing`) or as `per_unit`, one `ActivationSource.for_unit`
+`refit_metric_trailing`, `row_weight`) or as `per_unit`, one `ActivationSource.for_unit`
 mapping per weight, whose non-tensor keys (`ldl_block`, `refit_reach_floor`,
 `refit_gauss_seidel`) must agree across the batch, including presence: each
 shared key is present in every mapping or omitted from every mapping. A
@@ -8297,6 +8297,111 @@ otherwise, selected at build time -- but wsl-gpu was offline (stale offer,
 receipt exists and `fused_available()` still refuses HIP. The guard's removal
 is gated on that receipt, not on the spelling; a wrong guess in the spelling
 can only break the deliberate verification run, never a default encode.
+
+### 3.1d Output-channel Fisher row weight (tessera#2909)
+
+`encode_unit(row_weight=...)` and `encode_units(row_weight=[...])` take one
+unit's output-channel Fisher diagonal `hout_diag`: `[rows]`, a real
+floating-point tensor, finite, strictly positive, not an `is_neg()` view.
+`row_weight.check_row_weight` is the one home of that rule; `encode_units`,
+`scale_channel.channel_global` and `ActivationSource` all read it, and the
+producer reads it before it copies anything. It refuses by name, checks at the
+input's own precision (widened exactly to float64), and returns `None` for an
+empty or a constant vector, because `c * L` has the minimisers of `L`. The objective becomes
+`sum_r w_r (W_r - W_hat_r) H (W_r - W_hat_r)^T`. With segment-2a diagonals the
+working-basis factor is `w_r * sv_r^2`. `check_row_weight` keeps exact un-divided
+float64 masses so CHANNEL's weighted lower median (`math.fsum`) sees exact input
+ratios with zero rounding; with segment-2a diagonals, an exact power-of-two
+`ldexp` shift avoids overflow in `w * sv^2` without rounding any mantissa bit.
+The trellis and the LUT refit read one peak-normalised fp32 copy in `[fp32 tiny, 1]`.
+
+A positive per-row factor cancels in every per-row decision: the CHANNEL row
+refit, its accept test and its floor, the S6b and MX block refits (their blocks
+are row-local), and each block's own target. It moves only the decisions that
+rows share:
+
+- **Trellis branch metric, both bodies.** Rows share each column's Viterbi
+  state. Under `trellis_weighting="scale"` the path minimises
+  the source-amplitude squared error weighted by `w_r` (branch weight
+  `w_r * scale^2`); under `"none"` it minimises the scale-normalised error
+  weighted by `w_r` (branch weight `w_r`). Both are normalised again per column
+  so that fp32 path costs stay O(1). The window body (reference, Triton
+  and native) and `viterbi_columns` already take per-position weights, so
+  `window_viterbi.py` and every kernel are unchanged.
+- **CHANNEL binade.** `channel_global` takes the weighted lower median,
+  decided exactly: the first rank whose prefix mass reaches the rest, by the
+  sign of a `math.fsum` difference, so no weight ratio absorbs one row into
+  another. An unweighted unit keeps the rank `(n - 1) // 2`. A weighted binade
+  too low for the loudest row is raised to the smallest binade that holds that
+  row. A weighted binade whose ratio the codec cannot write is moved to the
+  nearest one it can (read off `canonical.fits_uint`: `2^-63` to `2^63`), still
+  holding that row. A weight never refuses a
+  tensor that the unweighted global accepts.
+- **LUT table.** The sixteen-entry fit and the cost between tables carry the
+  weight on the plain refit and on the metric-aware refit. The plain refit
+  refuses a row weight when a 16-weight block crosses a row
+  (`cols % half != 0`). Without a row weight the plain refit is the
+  balanced-coordinate fit, and the metric refit keeps the tessera#231 `sv^2`,
+  byte for byte. The new table is still proposed by the separable second-order
+  fit (`_fit_lut`), an approximation older than this change; the accept test on
+  the full weighted quadratic decides between it and the table the unit has.
+
+Four decisions that rows share stay **unweighted**: the initial amax LUT table
+(`_pack_scales_lut`), the fractional-rung column placement
+(`column_importance_tensor`, tessera#2727), the segment-2a column factor
+(`fit_diagonals`) and the release order. The screen below ran with the
+placement active on its fractional rungs.
+
+`encode_units` keeps each unit's own weight through the joined calls, so a unit
+in a batch is the unit alone, field for field. Under `"none"`, a batch that
+mixes weighted and unweighted units is refused, because one has a branch weight
+and the other has none. `row_weight=None` and a constant vector write the
+unweighted bytes. `tests/test_channel_plane.py` pins this for every
+`ScalePlaneKind` x `BodyKind` x weighting. The wire grammar, the decoder, the
+serving contract and `encoder_profile_id` do not move: no fixture encode passes
+a row weight.
+
+The producer interface is `ActivationSource.hout_diags`: one `[out_features]`
+vector per unit name, the same keys as `hessians` (PACT Stage 1's per-Linear
+output Fisher diagonal). The source checks each vector by the same rule, then copies
+it once to private CPU storage at its own dtype, so the bytes it digests are the
+bytes the encode reads.
+`for_unit` returns the vector as `row_weight`, and refuses a unit that the map
+does not name. When the map is present, `config_block` records
+`hout_diag_sha256` over the whole map. The cached-unit identity
+(`encoding_input_identity`, digested and committed modes) drops that map digest
+from its settings, as it drops `capture_sha256`, and binds the unit's own
+`calibration.hout_diag` digest beside its Hessian, so one unit's identity does
+not move with another unit's vector. Every read of `hout_diags`, and every `for_unit`,
+hands out a fresh copy, so no caller can write to what the identity digested. An unweighted cached unit
+therefore cannot answer a weighted request, and the reverse. Without the map,
+no key is added to any config or identity. The part-merge guard (`experiments/merge_tessera_parts.py`) compares
+`activation_aware.hout_diag_sha256` when every part carries it, and refuses by
+name a merge in which only some parts do. `tessera.export_serving` accepts
+`--hout-diags PATH` (requires `--hessian`), loading a safetensors map keyed by
+`ActivationSource.unit_name(tensor)` (parent source name without `.weight`) and
+forwarding it into `ActivationSource.from_capture`. Dense row slices (such as
+DeltaNet `in_proj_qkv` slices) pass explicit `row_slice=(row_offset, source_rows)`
+and `parent_rows=total_rows` through `ActivationSource.for_unit`,
+`ActivationSource.hout_identity`, `encoding_input_identity`, `CachedUnitIdentity`,
+and `encode_dense_role`, validating parent length against `parent_rows`, slicing
+`hout_diag[row_offset : row_offset + source_rows]`, and binding the exact sliced
+digest into `calibration.hout_diag` (while refusing padded weighted slices,
+unsliced parent identities, and direct `encode_dense_role` slice calls that omit
+`row_slice`). The byte
+proof's value matrix (`experiments/audit_byte_baseline.py`) has a `+hout` case
+on the two planes it encodes, CHANNEL and LUT, on both bodies, and on the plain
+and metric LUT refits. S6b and MX have no `+hout` value case; the uniform-weight
+parity and batch-identity tests (`tests/test_channel_plane.py`,
+`tests/test_batched_encode_identity.py`) cover them.
+
+Measured as a screen only (decoded-wire KL in Transformers, not a serve):
+`docs/measurements/2026-12-10-hout-diag-row-weight-qwen3-0.6b.md`. On
+Qwen3-0.6B at matched plane bytes and matched blob length, the current encoder
+lowered KL against the BF16 teacher to 0.79x at 2.01 bpp (E2M1x2, all layers)
+and to 0.87x on the 4.57 bpp E4M3 CHANNEL control (7 layers). An earlier
+encoder measured 0.84x to 0.93x at 2.75 to 3.51 bpp; those rungs were not
+re-run. The served gate on Qwen4-35B-A3B is not measured.
 
 ### 3.2 Exact campaign unit intake (explicit, not a serving qualification)
 

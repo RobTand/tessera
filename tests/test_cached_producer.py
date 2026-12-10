@@ -1324,6 +1324,147 @@ def test_hessian_v1_seal_header_has_a_single_owner():
         "3e7fe0e4ca2c3d45fe7ffc386211dcf42127e673c5b13e1071e3f24f42e07a1f")
 
 
+def test_a_weighted_dense_row_slice_requires_bounds_and_matches_slice():
+    """tessera#2909: a row slice reads the parent's ``hout_diag`` key.
+
+    - Without ``row_slice``, ``encode_dense_role`` refuses a split dense role by
+      name (prevents silent reuse of a short vector under the parent key).
+    - With ``row_slice=(offset, rows), parent_rows=total_rows``, a short vector
+      under the parent key is STILL refused at every offset, a padded slice is
+      refused, and a valid parent vector slices ``[offset:offset + rows]``
+      bit-identically to standalone ``encode_linear_planes``.
+    """
+    from tessera.export import encode_linear_planes, served_recipe
+    from tessera.serving.dense_ownership import Member
+
+    export = _exporter()
+    parent = "gdn.qkv.weight"
+    weight = torch.randn(128, 128, generator=torch.Generator().manual_seed(2909)).bfloat16()
+    provenance = {"text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 32}
+    hout_full = torch.cat([torch.linspace(1.0, 2.0, 64), torch.linspace(5.0, 10.0, 64)])
+    eye = torch.eye(128)
+
+    def source(vec):
+        return ActivationSource({"gdn.qkv": eye}, provenance, ldlq_sigma=None,
+                                hout_diags={"gdn.qkv": vec})
+
+    plain_source = ActivationSource({"gdn.qkv": eye}, provenance, ldlq_sigma=None)
+
+    # Calling encode_dense_role on a slice WITHOUT row_slice refuses fail-closed.
+    for vec in (hout_full[:64], hout_full):
+        for offset in (0, 64):
+            with pytest.raises(GrammarError, match="dense row slice"):
+                export.encode_dense_role(weight[offset:offset + 64], parent,
+                                         f"{parent}[{offset}:{offset + 64}]", E4M3_GRID, 1024,
+                                         activation=source(vec), device="cpu", verify=False)
+    # A short 64-row vector under a 128-row parent key is STILL refused at BOTH
+    # offsets when parent_rows=128 is validated.
+    for offset in (0, 64):
+        with pytest.raises(GrammarError, match="differs from parent rows 128"):
+            export.encode_dense_role(weight[offset:offset + 64], parent,
+                                     f"{parent}[{offset}:{offset + 64}]", E4M3_GRID, 1024,
+                                     activation=source(hout_full[:64]), device="cpu", verify=False,
+                                     row_slice=(offset, 64), parent_rows=128)
+    # A padded weighted dense slice is refused by name.
+    with pytest.raises(GrammarError, match="padded"):
+        export._dense_hout_slice(Member("q", parent, 0, 63, padding_rows=1), 128, source(hout_full))
+    with pytest.raises(GrammarError, match="padded"):
+        export.encode_dense_role(weight[:64], parent, f"{parent}[0:63]", E4M3_GRID, 1024,
+                                 activation=source(hout_full), device="cpu", verify=False,
+                                 row_slice=(0, 63), parent_rows=128)
+    # Valid parent vector + explicit row_slice matches standalone encode bit-for-bit.
+    recipe = served_recipe(E4M3_GRID, 1024)
+    for offset in (0, 64):
+        name = f"{parent}[{offset}:{offset + 64}]"
+        sliced_w = weight[offset:offset + 64]
+        sliced_out = export.encode_dense_role(
+            sliced_w, parent, name, E4M3_GRID, 1024,
+            activation=source(hout_full), device="cpu", verify=False,
+            row_slice=(offset, 64), parent_rows=128)[0].blob
+        direct_extra = plain_source.for_unit(parent, 128, "cpu", scale_plane=recipe.scale_plane)
+        direct_out = encode_linear_planes(
+            sliced_w.float().contiguous(), grid=E4M3_GRID, q256=1024, name=name,
+            body=recipe.body, span=recipe.span, scale_plane=recipe.scale_plane,
+            window_bits=recipe.window_bits, window_seed=recipe.window_seed,
+            window_sigma=recipe.window_sigma, channel_sigma=recipe.channel_sigma,
+            verify=False, row_weight=hout_full[offset:offset + 64], **direct_extra)[0].blob
+        assert sliced_out == direct_out
+    # The parent whole keeps its weight.
+    export.encode_dense_role(weight, parent, parent, E4M3_GRID, 1024,
+                             activation=source(hout_full), device="cpu", verify=False,
+                             parent_rows=128)
+
+
+def test_export_serving_cli_hout_diags_and_cached_units(tmp_path, calibrated_wires, monkeypatch):
+    """tessera#2909: ``export_serving --hout-diags PATH`` loads per-unit
+    safetensors row weights into ``ActivationSource`` so ``--cached-units``
+    accepts matching weighted units and refuses missing or mismatched weights.
+    Pre-fix (dfdd0f4c9): ``--hout-diags`` was an unrecognized CLI flag."""
+    import sys
+    from safetensors.torch import save_file
+
+    exporter, api = _exporter(), _api()
+    # Loader refusals: missing path, corrupt file, empty safetensors.
+    with pytest.raises(GrammarError, match="does not exist"):
+        exporter.load_hout_diags(tmp_path / "missing.safetensors")
+    bad = tmp_path / "corrupt.safetensors"
+    bad.write_bytes(b"not-safetensors")
+    with pytest.raises(GrammarError, match="failed to read safetensors"):
+        exporter.load_hout_diags(bad)
+    empty = tmp_path / "empty.safetensors"
+    save_file({}, str(empty))
+    with pytest.raises(GrammarError, match="carries no tensors"):
+        exporter.load_hout_diags(empty)
+
+    # CLI refusal: --hout-diags without --hessian.
+    hout_path = tmp_path / "hout.safetensors"
+    save_file({"u": torch.tensor([1.0, 2.0])}, str(hout_path))
+    monkeypatch.setattr(sys, "argv", [
+        "export_serving.py", "--src", str(tmp_path), "--out", str(tmp_path / "o"),
+        "--hout-diags", str(hout_path)])
+    with pytest.raises(SystemExit):
+        exporter.main()
+
+    # End-to-end cached-units round-trip with --hessian + --hout-diags.
+    run_root = tmp_path / "run"
+    run_root.mkdir()
+    case = _calibrated_packed_export(run_root, calibrated_wires, monkeypatch, "out_first_chunked")
+    hout_map = {k: torch.linspace(1.0, 2.0, v[0].shape[0], dtype=torch.float32)
+                for k, v in case["logical"].items()}
+    save_file(hout_map, str(hout_path))
+    act_w = ActivationSource.from_capture(case["handoff"], canonical_capture=CANONICAL_CAPTURE,
+                                          hout_diags=hout_map)
+    try:
+        for key, rec in case["manifest"]["units"].items():
+            rec["identity"]["calibration"]["hout_diag"] = act_w.hout_identity(key)
+        case["manifest_path"].write_text(json.dumps(case["manifest"]))
+    finally:
+        act_w.hessians.close()
+
+    base_argv = list(sys.argv)
+
+    def _argv_for(out_dir, *extra):
+        return [*(str(out_dir) if a == str(case["out"]) else a for a in base_argv), *extra]
+
+    # Without --hout-diags, every weighted cached unit is refused.
+    monkeypatch.setattr(sys, "argv", _argv_for(run_root / "out_missing"))
+    with pytest.raises(ValueError, match="calibration"):
+        exporter.main()
+    # With mismatched --hout-diags, refusal fires by calibration identity.
+    wrong_path = tmp_path / "wrong_hout.safetensors"
+    save_file({k: v.flip(0).contiguous() for k, v in hout_map.items()}, str(wrong_path))
+    monkeypatch.setattr(sys, "argv", _argv_for(run_root / "out_wrong", "--hout-diags", str(wrong_path)))
+    with pytest.raises(ValueError, match="calibration"):
+        exporter.main()
+    # With matching --hout-diags, every cached unit is accepted and manifest stamps hout_diag_sha256.
+    out_ok = run_root / "out_ok"
+    monkeypatch.setattr(sys, "argv", _argv_for(out_ok, "--hout-diags", str(hout_path)))
+    exporter.main()
+    manifest_out = json.loads((out_ok / "tessera_serving_manifest.json").read_text())
+    assert manifest_out["activation_aware"]["hout_diag_sha256"]
+    assert manifest_out["cached_units"]["hessian_identity"]["established"] == "committed"
+
+
 def test_cached_dense_slice_identity_rejects_substitutions(tmp_path):
     from tessera.serving.dense_ownership import Member
 
