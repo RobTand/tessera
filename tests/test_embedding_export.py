@@ -4,6 +4,9 @@ import json
 import sys
 import threading
 
+from cached_producer_support import _distinct_producer
+from tessera.historical_producer import load_historical_producer
+
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
@@ -50,7 +53,11 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
     path.chmod(0o444)
     before = path.stat()
 
-    identity = cached_unit.encoding_input_identity(weight, key, export_serving.grid_for(grid), q256)
+    historical = None
+    if owner == "model.language_model.embed_tokens":
+        package, seal = _distinct_producer(tmp_path / "producer")
+        historical = load_historical_producer(package, seal)
+    identity = export_serving.cached_input_identity(historical, weight, key, None, export_serving.grid_for(grid), q256)
     assert identity["calibration"] is None
     record = cached_unit.make_unit_record(member.blob, identity, filename=path.name)
     record["file"] = str(path)
@@ -58,7 +65,14 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
     cache.parent.mkdir()
     manifest = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {owner: record}}
     def adopt(destination, *extra):
-        cache.write_text(json.dumps(manifest))
+        doc = manifest
+        if historical:
+            child = cache.parent / "child.json"
+            child.write_text(json.dumps(doc))
+            doc = {"schema": cached_unit.COMPOSED_CACHE_SCHEMA, "source": manifest["source"], "children": [{
+                "manifest": {"path": str(child), "sha256": hashlib.sha256(child.read_bytes()).hexdigest()},
+                "producer_package": {"path": str(package), "sha256": seal}}]}
+        cache.write_text(json.dumps(doc))
         run_export(monkeypatch, src, destination, plan, "--cached-units", cache, *extra)
 
     monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: pytest.fail("embedding re-encoded"))
@@ -75,8 +89,16 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
     assert json.dumps(actual, separators=(",", ":")).encode() == (reference / name).read_bytes()
     assert path.stat().st_ctime_ns == before.st_ctime_ns and path.stat().st_nlink == 1
 
+    if historical:
+        assert set(receipt["producer_packages"]) == {seal}
     if owner != "model.embed_tokens":
         return
+    with monkeypatch.context() as patch:
+        def refuse_decode(*args, **kwargs):
+            raise ValueError("embedding decode failed")
+        patch.setattr(embedding_export, "read_unit_artifact", refuse_decode)
+        with pytest.raises(ValueError, match="embedding decode failed"):
+            adopt(tmp_path / "verify-without-twin")
     for index, (field, changed, reason) in enumerate((
             ("source", {**identity["source"], "sha256": "0" * 64}, "source identity"),
             ("calibration", {}, "calibration identity"),
@@ -103,7 +125,7 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
         adopt(tmp_path / "missing")
 
 
-@pytest.mark.parametrize("fail_read", [False, True])
+@pytest.mark.parametrize("fail_read", [False, True, None])
 def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
     keys = ("first", "second", "third", "fourth")
     store = tmp_path / "wires"
@@ -142,7 +164,7 @@ def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
         if fail_read:
             with pytest.raises(ValueError, match="first read failed"):
                 intake.take(*tasks[0])
-        else:
+        elif fail_read is False:
             assert b"".join(intake.take(*task) for task in tasks) == b"abcd"
         assert intake.peak_in_flight_bytes == 2
     finally:

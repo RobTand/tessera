@@ -6347,7 +6347,9 @@ ts_py_library(
         "//src/tessera:embedding_export",
         "//src/tessera:export_serving",
         "//src/tessera:fused",
+        "//src/tessera:historical_producer",
         "//src/tessera:serving_parts",
+        ":cached_producer_support",
     ],
 )
 
