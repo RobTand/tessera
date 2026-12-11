@@ -957,6 +957,8 @@ class CachedUnitBundle:
         policy_bound, served = manifest["served_activation_policy"], manifest["served_activations"]
         if not isinstance(served, dict) or not set(served) <= set(units):
             raise ValueError("rooted cached unit served activation coverage differs")
+        if any(name in EMBEDDING_OWNERS for name in served):
+            raise ValueError("weight-only embedding cannot bind a served activation scale")
         if policy_bound is None:
             # Sliced receipts bind the static scale when the plan requires one.
             adopted = (units[name]["identity"] for name in adoptions)
@@ -967,7 +969,12 @@ class CachedUnitBundle:
             if served or added_a4:
                 raise ValueError("served activation values lack their bound policy")
         else:
-            expected = judge.served_activations(_bound_document(policy_bound), adoptions, units)
+            activation_adoptions = {name: value for name, value in adoptions.items()
+                                    if name not in EMBEDDING_OWNERS}
+            activation_units = {name: value for name, value in units.items()
+                                if name not in EMBEDDING_OWNERS}
+            expected = judge.served_activations(
+                _bound_document(policy_bound), activation_adoptions, activation_units)
             if served != expected:
                 raise ValueError("selected served activations differ from bound executed groups")
         self.served_activation_policy, self.served_activations = policy_bound, _json_copy(served)
@@ -1000,13 +1007,32 @@ class CachedUnitBundle:
                 raise ValueError(f"{name}: exported activation scale differs from the bound served policy")
 
 
+def _read_regular_file_bytes(path: Path, *, error_message: str) -> bytes:
+    """Open ``path`` without following any symlink component and read a regular file."""
+    try:
+        descriptor = _open_following_no_link(path)
+    except ValueError as error:
+        raise ValueError(f"{error_message}: {path}") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{error_message}: {path}")
+        with open(descriptor, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(descriptor)
+
+
 def _bound_document(bound):
     if not isinstance(bound, dict) or set(bound) != {"path", "sha256"}:
         raise ValueError("cached unit authority needs an exact path/SHA256 binding")
-    path = Path(bound["path"])
-    if not path.is_absolute() or path.is_symlink():
+    raw_path = bound["path"]
+    if (not isinstance(raw_path, str) or not raw_path.startswith("/")
+            or raw_path.startswith("//") or os.path.normpath(raw_path) != raw_path
+            or raw_path == "/"):
         raise ValueError("cached unit authority must name an absolute regular file")
-    raw = path.read_bytes()
+    raw = _read_regular_file_bytes(
+        Path(raw_path), error_message="cached unit authority must name an absolute regular file")
     if hashlib.sha256(raw).hexdigest() != bound["sha256"]:
         raise ValueError("cached unit authority SHA256 differs")
     return json.loads(raw, object_pairs_hook=unique_json_pairs)
@@ -1044,5 +1070,23 @@ class ProducerCachedUnitIdentities:
                               for seal, identity in sorted(self.identities.items())}}
 
 
+def read_manifest_snapshot(path: Path) -> tuple[dict, str]:
+    """Read a cached-unit manifest once, returning ``(document, raw_sha256)``.
+
+    Partition identity stamping and bundle construction consume these exact
+    bytes so a replacement between digest and parse cannot split them.
+    """
+    descriptor = os.open(os.fspath(path), os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"cached unit manifest must be a regular file: {path}")
+        with open(descriptor, "rb", closefd=False) as handle:
+            raw = handle.read()
+    finally:
+        os.close(descriptor)
+    return json.loads(raw, object_pairs_hook=unique_json_pairs), hashlib.sha256(raw).hexdigest()
+
+
 def read_manifest(path: Path) -> dict:
-    return json.loads(Path(path).read_text(), object_pairs_hook=unique_json_pairs)
+    return read_manifest_snapshot(path)[0]

@@ -4026,6 +4026,10 @@ def _main(resources):
             source_digest_cache = SourceDigestCache(args.source_digest_cache, source=args.src)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
+    cached_manifest = cached_manifest_sha256 = None
+    if cache_path is not None:
+        from tessera.cached_unit import read_manifest_snapshot
+        cached_manifest, cached_manifest_sha256 = read_manifest_snapshot(cache_path)
     if args.partition:
         options = {key: value for key, value in vars(args).items()
                    if key not in {"src", "out", "partition", "partition_runtime_image",
@@ -4055,14 +4059,15 @@ def _main(resources):
         # The authority file's digest also binds the canonical capture it
         # defines: the file is self-contained and ``producer_authority.load``
         # executes those bytes, keyed by this same digest.  The input-scales
-        # digest is the snapshot's instead: the same bytes the roles consume,
-        # not a second read of a mutable path.
+        # and cached-manifest digests are the snapshots' instead: the same
+        # bytes the roles and bundle consume, not a second read of a mutable
+        # path.
         for key in ("hessian", "producer_authority"):
             path = getattr(args, key)
             options[key + "_sha256"] = sha256_file(path) if path else None
         options["input_scales_sha256"] = input_scales_sha256
         if cache_path is not None:
-            options[cache_scope + "_sha256"] = sha256_file(cache_path)
+            options[cache_scope + "_sha256"] = cached_manifest_sha256
         # The manifest write at the end of the run serializes these; check
         # them now, before the source shards hash or one unit encodes.
         try:
@@ -4192,7 +4197,7 @@ def _main(resources):
                 raise ValueError("--dense-cache requires a local dense role cache")
             dense_cache = CachedUnitBundle(document, args.dense_cache.parent, dense_keys, source)
     if cache_path is not None:
-        cached_units = CachedUnitBundle(read_manifest(cache_path),
+        cached_units = CachedUnitBundle(cached_manifest,
                                         cache_path.parent, cache_unit_names, source, optional_units=optional_units,
                                         encoder_source_proof_mode=args.cached_encoder_source_proof_mode,
                                         authority=producer_authority)

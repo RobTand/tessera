@@ -135,7 +135,7 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
         adopt(tmp_path / "missing")
 
 
-@pytest.mark.parametrize("fail_read", [False, True, None])
+@pytest.mark.parametrize("fail_read", [False, "first", "trailing", None])
 def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
     keys = ("first", "second", "third", "fourth")
     store = tmp_path / "wires"
@@ -152,8 +152,10 @@ def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
     tasks = [(None, key, key) for key in keys]
     first_started = threading.Event()
     second_ready = threading.Event()
-    if fail_read:
+    if fail_read == "first":
         (store / "first.tessera").write_bytes(b"x")
+    elif fail_read == "trailing":
+        (store / "fourth.tessera").write_bytes(b"x")
     started, workers = [], set()
 
     def read(handle, shard, name, key):
@@ -175,15 +177,71 @@ def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
         intake.prime()
         assert second_ready.wait(30)
         assert sorted(started) == ["first", "second"]
-        if fail_read:
+        if fail_read == "first":
             with pytest.raises(ValueError, match="first.tessera.*size/sha256"):
                 intake.take(*tasks[0])
+        elif fail_read == "trailing":
+            assert b"".join(intake.take(*task) for task in tasks[:3]) == b"abc"
+            with pytest.raises(ValueError, match="fourth.tessera.*size/sha256"):
+                intake.take(*tasks[3])
         elif fail_read is False:
             assert b"".join(intake.take(*task) for task in tasks) == b"abcd"
         assert intake.peak_in_flight_bytes == 2
     finally:
         intake.close()
     assert workers and all(not worker.is_alive() for worker in workers)
+
+
+def test_partition_cached_manifest_uses_one_snapshot(tmp_path, monkeypatch):
+    import os
+
+    owner = "model.embed_tokens"
+    key = owner + ".weight"
+    src, fresh_out, part_out = (tmp_path / name for name in ("src", "fresh", "part"))
+    src.mkdir()
+    weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(31)).bfloat16()
+    save_file({key: weight, "lm_head.weight": weight.flip([0])}, src / "model.safetensors")
+    (src / "config.json").write_text(json.dumps(dict(architectures=["Qwen3ForCausalLM"], hidden_size=64,
+                                                     vocab_size=96, tie_word_embeddings=False)))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({key: dict(grid="BF16", q256=1024), "lm_head.weight": "PASSTHROUGH"}))
+    run_export(monkeypatch, src, fresh_out, plan)
+    wire = load_file(fresh_out / "model.safetensors")[owner + ".wire_bytes"]
+    member, = parse_fused(wire.numpy().tobytes())
+    blob_path = tmp_path / "embed.tessera"
+    blob_path.write_bytes(member.blob)
+    identity = export_serving.cached_input_identity(None, weight, key, None, export_serving.grid_for("BF16"), 1024)
+    record = cached_unit.make_unit_record(member.blob, identity, filename=str(blob_path))
+    manifest_v1 = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {owner: record}}
+    raw_v1 = json.dumps(manifest_v1, indent=2).encode()
+    expected_raw_sha256 = hashlib.sha256(raw_v1).hexdigest()
+    expected_canonical_sha256 = cached_unit._manifest_sha256(manifest_v1)
+
+    cache = tmp_path / "manifest.json"
+    cache.write_bytes(raw_v1)
+    manifest_v2 = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {}}
+    swapped = []
+    real_export_identity = export_serving.export_identity
+
+    def swap_manifest(*args, **kwargs):
+        replacement = tmp_path / "manifest.replacement.json"
+        replacement.write_text(json.dumps(manifest_v2))
+        replacement.replace(cache)
+        swapped.append(True)
+        return real_export_identity(*args, **kwargs)
+
+    monkeypatch.setattr(export_serving, "export_identity", swap_manifest)
+    run_export(monkeypatch, src, part_out, plan, "--cached-units", cache,
+               "--partition", "0/1", "--partition-runtime-image", "tessera/test@sha256:" + "0" * 64)
+    assert swapped == [True]
+    part_manifest = json.loads((part_out / export_serving.WIRE_MANIFEST_NAME).read_text())
+    assert part_manifest["export_partition"]["identity"]["options"]["cached_units_sha256"] == expected_raw_sha256
+    assert part_manifest["cached_units"]["manifest_sha256"] == expected_canonical_sha256
+
+    fifo = tmp_path / "manifest.fifo"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="regular file"):
+        cached_unit.read_manifest(fifo)
 
 
 def test_cached_embedding_refuses_rank_one_diagonals(tmp_path, monkeypatch):
