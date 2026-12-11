@@ -8313,7 +8313,13 @@ loader built, and with `--triton-hsaco` the Triton code objects of the cost kern
 FMA-family opcode or float WMMA in either slot of a dual-issue line, in a kernel
 or in any other function in `.text`; at least one instruction per kernel;
 wave32, fp32 denormals kept, round to nearest even, no scratch in a native
-kernel, and static plus dynamic LDS inside 64 KiB.
+kernel, and static plus dynamic LDS inside 64 KiB. A native kernel's dynamic LDS
+is the value of the source constant that bounds its launches
+(`kSmemScratchBytes`, `kHotChoiceSmemBytes`, `kBf16SmemBytes`). A Triton
+kernel's is the `shared` of the `<kernel>.json` launch metadata beside its code
+object, which Triton's AMD driver passes to `hipModuleLaunchKernel`. The gate
+stops when that file is missing, because Triton's LDS is one external array
+and the code object alone reads 0 bytes.
 
 On gfx1201 the fused paths are the reference bit for bit: the window,
 TCQ and LUT-elimination GPU suites pass under `--strict-cuda`, and

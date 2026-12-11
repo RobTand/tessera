@@ -15,12 +15,20 @@ text goes through the gate's own parser and checks: a contraction in slot 2 of
 a dual-issue line, a float WMMA, or a contraction in a function that is not a
 kernel (a device function the compiler did not inline) fails the gate, and a
 kernel with no instruction fails it too.
+
+The LDS budget is 64 KiB of static plus dynamic LDS. A Triton kernel's dynamic
+LDS is the ``shared`` of its launch metadata, which must exist. A native
+kernel's is the value of the constant in its source that bounds its launches,
+so raising ``kSmemScratchBytes`` past the budget fails the gate.
 """
+import json
 from pathlib import Path
+import re
 
 import pytest
 
-from csrc.check_hip_producer_isa import CONTRACTED, judge, mnemonics, triton_code_objects
+from csrc.check_hip_producer_isa import (CONTRACTED, DYNAMIC_LDS, SRC, judge, mnemonics, native_dynamic,
+                                         triton_code_objects, triton_dynamic)
 
 FLOAT_MULTIPLY_ADD = (
     "v_fma_f32", "v_fmac_f32_e32", "v_fmac_f32_e64", "v_fmac_f32_dpp", "v_dual_fmac_f32",
@@ -103,3 +111,32 @@ def test_exact_kernels_and_helpers_pass_the_gate():
 
 def test_a_kernel_with_no_instruction_fails_the_gate():
     assert failures(disassembly(("other", ["s_endpgm"]))) == ["t k: no instruction disassembled"]
+
+
+def test_a_triton_kernel_holds_the_lds_its_launch_metadata_requests(tmp_path):
+    hsaco, text = tmp_path / "_run_best.hsaco", disassembly(("_run_best", KERNEL))
+    for shared, expected in ((1024, []), (40 * 1024, ["t _run_best: LDS 30720 static + 40960 dynamic exceeds 65536"])):
+        hsaco.with_suffix(".json").write_text(json.dumps({"name": "_run_best", "shared": shared}))
+        assert failures(text, (kernel("_run_best", static=30 * 1024),), triton_dynamic(hsaco)) == expected
+
+
+def test_a_triton_kernel_without_launch_metadata_fails_closed(tmp_path):
+    with pytest.raises(SystemExit, match="no Triton launch metadata _run_best.json"):
+        triton_dynamic(tmp_path / "_run_best.hsaco")
+
+
+@pytest.mark.parametrize("source", DYNAMIC_LDS)
+def test_every_native_lds_bound_is_a_constant_of_its_source(source):
+    assert native_dynamic(source, (SRC / "tessera" / "csrc" / source).read_text())[1] == []
+
+
+def test_raising_a_native_lds_constant_raises_the_audited_lds():
+    general = kernel("_ZN12_GLOBAL__N_126tcq_viterbi_general_kernelILi1ELi2ELb1EEEvNS_4ArgsE", static=2048)
+    text = disassembly((general[".name"], KERNEL))
+    source = (SRC / "tessera" / "csrc" / "tcq_viterbi.cu").read_text()
+    raised, count = re.subn(r"(?m)^(constexpr int64_t kSmemScratchBytes = )[^;]+;", r"\g<1>80 * 1024;", source)
+    assert count == 1
+    for text_of_source, expected in ((source, []), (raised, [f"t {general['.name']}: LDS 2048 static + 81920 "
+                                                              "dynamic exceeds 65536"])):
+        dynamic, bad = native_dynamic("tcq_viterbi.cu", text_of_source)
+        assert bad == [] and failures(text, (general,), dynamic) == expected

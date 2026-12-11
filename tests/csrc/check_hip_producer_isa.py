@@ -14,7 +14,11 @@ legacy or DX9-zero multiply, in either slot of a dual-issue line, and neither ma
 function in the code object's ``.text`` (a device function the compiler did not inline).
 Each kernel must disassemble to at least one instruction, run wave32 with fp32 denormals
 kept and round-to-nearest-even, and fit its static LDS plus the largest dynamic LDS its
-launches request in 64 KiB.  A native kernel must also use no scratch.  Triton spills are
+launches request in 64 KiB.  A native kernel's dynamic LDS is the value, in its source, of
+the constant that bounds its launches (``DYNAMIC_LDS``).  A Triton kernel's is the
+``shared`` of the launch metadata ``<kernel>.json`` beside its code object, which must exist:
+Triton's LDS is one external array, so the code object alone reads 0 bytes.  A native
+kernel must also use no scratch.  Triton spills are
 reported, not refused: the tests that pin the shipping tiles hold them
 (``test_the_step_kernel_spills_at_no_rate_the_wire_can_carry``,
 ``test_no_kernel_spills_on_the_shipping_shapes``), and a cache also holds the tiles that
@@ -22,7 +26,11 @@ other tests force.  Prints one CSV row per kernel and per other function, and ex
 on any failure.
 """
 import argparse
+import ast
 from collections import Counter
+import contextlib
+import json
+import operator
 from pathlib import Path
 import re
 import subprocess
@@ -31,17 +39,21 @@ from tempfile import TemporaryDirectory
 
 #: Workgroup LDS on gfx10..gfx12 (RDNA ISA reference guides).
 LDS_BYTES = 64 * 1024
-#: Per source: the nonzero dynamic-LDS arguments of its kernel launches, and the largest
-#: request of each kernel that one of them reaches.  A launch argument outside the set fails.
+#: Per source: the nonzero dynamic-LDS arguments of its kernel launches, and per kernel the
+#: source constant that bounds every request that reaches it.  A launch argument outside the
+#: set fails, and each bound is read from the source, so raising the constant raises the audit.
 DYNAMIC_LDS = {
-    "window_viterbi.cu": ({"dyn_bytes", "kBf16SmemBytes"},          # kStates * 2 bytes, BF16 tables
-                          ((r"viterbi_a1_kernelINS_6A1SpecILi\d+ELi\d+ELi\d+ELb1E", 32 * 1024),
-                           (r"viterbi_wide_kernel", 32 * 1024))),
+    "window_viterbi.cu": ({"dyn_bytes", "kBf16SmemBytes"},          # dyn_bytes is kBf16SmemBytes or 0
+                          ((r"viterbi_a1_kernelINS_6A1SpecILi\d+ELi\d+ELi\d+ELb1E", "kBf16SmemBytes"),
+                           (r"viterbi_wide_kernel", "kBf16SmemBytes"))),
     "tcq_viterbi.cu": ({"dyn", "static_cast<size_t>(supers * 16 * 8)", "static_cast<size_t>(supers * 8 * 8)"},
-                       ((r"tcq_viterbi_general_kernel", 40 * 1024),   # kSmemScratchBytes
-                        (r"tcq_viterbi_hot_kernelILi\d+ELb1E", 32 * 1024))),   # kHotChoiceSmemBytes
+                       ((r"tcq_viterbi_general_kernel", "kSmemScratchBytes"),        # dyn is per_col <= it
+                        (r"tcq_viterbi_hot_kernelILi\d+ELb1E", "kHotChoiceSmemBytes"))),   # supers * BC * 8 <= it
     "lut_fused.cu": (set(), ()),
 }
+#: The operators of a namespace-scope integer ``constexpr`` in the native sources.
+OPERATORS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+             ast.FloorDiv: operator.floordiv, ast.LShift: operator.lshift}
 SRC = Path(__file__).resolve().parents[2] / "src"
 PREFIX = {"window_viterbi.cu": "tessera_window_viterbi", "tcq_viterbi.cu": "tessera_tcq_viterbi",
           "lut_fused.cu": "tessera_lut_fused"}
@@ -90,18 +102,53 @@ def dynamic_arguments(text):
     return {a[2] for a in args if len(a) == 4 and a[2] != "0"}
 
 
+def constants(text):
+    """``{name: value}`` of each namespace-scope integer ``constexpr`` of a ``.cu`` source.
+
+    Each value is evaluated from the source's own expression: integer literals, earlier
+    constants, ``+ - * / <<``, ``static_cast`` and ``sizeof`` of a fixed-width integer.
+    """
+    def value(node):
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.Name):
+            return values[node.id]
+        if isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
+            return OPERATORS[type(node.op)](value(node.left), value(node.right))
+        raise ValueError(ast.dump(node))
+
+    values = {}
+    for name, expression in re.findall(r"(?m)^constexpr [\w:]+ (\w+) = ([^;]+);", text):
+        expression = re.sub(r"sizeof\(u?int(\d+)_t\)", lambda m: str(int(m[1]) // 8),
+                            re.sub(r"static_cast<\w+>", "", expression)).replace("/", "//")
+        with contextlib.suppress(KeyError, ValueError, SyntaxError):
+            values[name] = value(ast.parse(expression, mode="eval").body)
+    return values
+
+
 def native_dynamic(source, text):
-    """``((kernel pattern, bytes), ...)``: the dynamic LDS each kernel of ``source`` requests, and the failures."""
-    arguments, dynamic = DYNAMIC_LDS[source]
+    """``((kernel pattern, bytes), ...)``: the most dynamic LDS each kernel of ``source`` may request, the
+    value in ``text`` of the constant that bounds its launches, and the failures."""
+    arguments, bounds = DYNAMIC_LDS[source]
+    values, failures = constants(text), []
     if (found := dynamic_arguments(text)) != arguments:
-        return dynamic, [f"{source}: dynamic LDS launch arguments {sorted(found)}, "
-                         f"DYNAMIC_LDS reads {sorted(arguments)}"]
-    return dynamic, []
+        failures.append(f"{source}: dynamic LDS launch arguments {sorted(found)}, "
+                        f"DYNAMIC_LDS reads {sorted(arguments)}")
+    failures += [f"{source}: {name} is not an integer constexpr" for _, name in bounds if name not in values]
+    return tuple((pattern, values[name]) for pattern, name in bounds if name in values), failures
 
 
 def triton_dynamic(hsaco):
-    """The dynamic LDS of the launches of a Triton code object: none is read."""
-    return ()
+    """The dynamic LDS of every launch of a Triton code object.
+
+    It is ``shared`` in the launch metadata Triton writes beside the code object, which Triton's
+    AMD driver passes to ``hipModuleLaunchKernel`` as the dynamic LDS.  Missing metadata stops the
+    audit: the code object's static LDS does not hold Triton's LDS array.
+    """
+    meta = hsaco.with_suffix(".json")
+    if not meta.is_file():
+        raise SystemExit(f"{hsaco}: no Triton launch metadata {meta.name}, so its dynamic LDS is unknown")
+    return (("", json.loads(meta.read_text())["shared"]),)
 
 
 def mnemonics(disassembly):
