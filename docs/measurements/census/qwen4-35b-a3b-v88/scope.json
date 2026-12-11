@@ -1,0 +1,122 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "model_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "runtime_image": "192.168.1.107:5000/prismaquant/spark-vllm-nccl230@sha256:bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d",
+  "kernel_build": "legacy-toolchain/0.1.dev1+gdae9b505a/2.14.0+cu130",
+  "tessera_commit": "980c6d76b3535192a0153ba3d639df8ab67ee441",
+  "serving_source_sha256": "914fda95f27f49952c1134b73f889fee2fcc080108dd716838e726d9a7c2c8bf",
+  "tp_size": 1,
+  "ep": false,
+  "residency": "resident",
+  "execution_mode": "eager",
+  "graph_mode": "none",
+  "notes": {
+    "e4m3_t1_full_band": "Adds full-band E4M3 T1 (fp8_per_token_dynamic) sm_121 dense [256..2048, +1088] and routed_moe [256..2048] step-128 + mixed {w13:768, w2:1024} cells (closes RobTand/tessera#2940).",
+    "e2m1_routed_full_band": "E2M1 T2 routed_moe now spans full [128..1024] step-64 including R128 and R192 (unblocked by RobTand/tessera#2906 / #2949) + mixed {w13:640, w2:896}.",
+    "cuda_graph_smoke": "Live GB10 multi-class E2M1 PDL CUDA-graph replay (14/14 passed, incl. R128, T1/T2) and vLLM plugin multi-class E4M3/BF16 CUDA-graph replay (48/48 passed) verified on image bb9a79c4 (Flux f7cbtJZhXrF, f7cUfmPwCvb)."
+  },
+  "construction_censuses": [
+    {
+      "file": "qwen4-35b-a3b-bb9a79c4.json",
+      "architecture": "Qwen4MoeForConditionalGeneration",
+      "host": "sparklina",
+      "flux_job": "f7cS8sZrV9R",
+      "sha256": "58be6e60e0ccb155c678ba3f2b6a312cc2649deebafae7119976ad5cc076b0a7"
+    },
+    {
+      "file": "qwen4-35b-a3b-mtp-bb9a79c4.json",
+      "architecture": "Qwen4ExpMTP",
+      "host": "sparklina",
+      "flux_job": "f7cS8sZrV9R",
+      "sha256": "6b9d63801e9c682d634f3557a0e7e8289c1e4f696f147d9cc02687e9873a9b9c"
+    }
+  ],
+  "ladder_arms": [
+    {
+      "arm": "bf16-ladder",
+      "host": "sparky",
+      "flux_job": "f7cbtJZhXrF",
+      "sha256": {
+        "census.json": "f07e302d26ba1fa8e829aee4fa7458ac4e2cf54cb741dce04c92e87065bda9e5",
+        "census-trace.json": "79ec0f405de6f4b749301f258c61b643f2b34eab41c052861148c3d3c384c5a2",
+        "config.json": "49c60791febb0d5ad54b4d5dd113ad40994865195a7531ab5bf4c8035b66dd04"
+      }
+    },
+    {
+      "arm": "e4m3-t1-ladder",
+      "host": "sparky",
+      "flux_job": "f7cbtJZhXrF",
+      "sha256": {
+        "census.json": "ea5fb2b43cfd5df86251c6ad10929bb057e03bc9582263d4175b31bb36dbca5c",
+        "census-trace.json": "0c3f27c757da3ed1a68846b661fd958e6b517a1be0aeb9029bf3ac89aafd27b7",
+        "config.json": "d7782a6a024a77185a0d2cb342f225e9d59f329ce023f0c5f9ffea75ee9afbce"
+      }
+    },
+    {
+      "arm": "e4m3-t2-ladder",
+      "host": "sparklina",
+      "flux_job": "f7cS8sZrV9R",
+      "sha256": {
+        "census.json": "957b220326ef49c07d719ebb3a9124b72ea6c241570b69725fadd3fec04755c4",
+        "census-trace.json": "14a9b7fef58eeaec5d107a6abcf417c3396c75db1b9ac59a9c5d48e03d14f97e",
+        "config.json": "52c51288f080189061c84ed7c0b27bbf2cf45b49baa29e283bd50ab66cba5de4"
+      }
+    },
+    {
+      "arm": "e2m1-t2-ladder",
+      "host": "sparklina",
+      "flux_job": "f7cS8sZrV9R",
+      "sha256": {
+        "census.json": "0dd09c2f674f9737d39661a5e8c768c4c49425971319de6d5fe32b8a05935524",
+        "census-trace.json": "67a0c583358bb7a89fb2f76e52b6dc386b9dc7eb668d7ddba6105e2d5cb70a2d",
+        "config.json": "0d5c564915acfee2ccfd459c05df73f2bca61e4befe66c5b328057be59f31a04"
+      }
+    }
+  ],
+  "lm_head_arms": [
+    {
+      "arm": "bf16-lm-head",
+      "host": "sparklina",
+      "flux_job": "f7cqN3xWhbu",
+      "sha256": {
+        "lm_head_receipt.json": "5eaa4f2f48aac95c2a0e7cdc39d0540794f7fc4c2451f3dc12546663e7428e84",
+        "route-decode.json": "cf85bc52f6a5eb894387f45b1e0e233f52b2dcc15c3d6669ef2a8726a5456bae",
+        "route-batch.json": "d4832b92976fe7918bcbda9a68afe12df912f98f48765e898582b113732b85af",
+        "config.json": "d94f8215f121d472d606bb9cf0e434f9f4c50e64bdb41f30adbc4456e1329610"
+      }
+    },
+    {
+      "arm": "e4m3-t1-lm-head",
+      "host": "sparklina",
+      "flux_job": "f7cqN3xWhbu",
+      "sha256": {
+        "lm_head_receipt.json": "c67a435f25d4901000e1bf4bcca5647b6871cb66051615d51925c488ea9e97db",
+        "route-decode.json": "157c84401bae1e3301331f9d90f3da7b9bfee3527ed3b016245d74d318e6a363",
+        "route-batch.json": "5a27f4b8ec847d8ac988c94f8a9a38c6552aefea9d7d154af422dccae2351189",
+        "config.json": "f87948505b2e72fcadb167444bab161e78d9c8c9bab1d3678a71a02e64badb26"
+      }
+    },
+    {
+      "arm": "e4m3-t2-lm-head",
+      "host": "sparky",
+      "flux_job": "f7dJH5KaWtP",
+      "sha256": {
+        "lm_head_receipt.json": "a1800d0e90480421e5c0d68fd2eb2137fdd67a8ec60d431b6339ebf3def61e81",
+        "route-decode.json": "b95c5619f8f9825eb6a9ecf8d830d157085e61c4e99ed34c041706fd4726c880",
+        "route-batch.json": "43e7375b00be3e83eacc4d456b6ea3f93fd2e2420064b43c87b0f80e112032b0",
+        "config.json": "48ff2e8c91056e473b2306ffef5a48d15f86e47691ab329a5f8027803d05cc58"
+      }
+    },
+    {
+      "arm": "e2m1-t2-lm-head",
+      "host": "sparklina",
+      "flux_job": "f7cqN3xWhbu",
+      "sha256": {
+        "lm_head_receipt.json": "163f5a45b9941f12bb6f169d98410489ddbe5da2a2f02921ccedb93b5e91382c",
+        "route-decode.json": "3044220433d62dfbab319700d89e18c04a74b780246a14d6dbc17df98b88b170",
+        "route-batch.json": "52345e6f096001d0bc255c4dd09ec21b143876c41969de975d1c3c6e8feeafcc",
+        "config.json": "4f26e7c667e0b84a5aa61cdc3101e7e109281ea15ab0c67e3eff26cf1bd9dcad"
+      }
+    }
+  ]
+}

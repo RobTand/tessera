@@ -26,6 +26,11 @@ filegroup(
 )
 
 filegroup(
+    name = "files/docs/measurements/census/qwen4-35b-a3b-v88",
+    srcs = glob(["docs/measurements/census/qwen4-35b-a3b-v88/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
+)
+
+filegroup(
     name = "files/docs/measurements/construction",
     srcs = glob(["docs/measurements/construction/**"], exclude = ["**/BUILD.bazel", "bazel-*/**", "*bazel-remote-grpc.log", "*execution_log.binpb.zst", ".pytest_cache/**", "**/__pycache__/**", "**/*.pyc"]),
 )

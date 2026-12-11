@@ -3259,6 +3259,15 @@ _QWEN4_TP1_V83_LAUNCHES = (
      "tessera::routed_fused_window_e2m1_t2", "native_routed_fused_window_e2m1_t2"),
 )
 
+_QWEN4_TP1_V88_EXTRA_LAUNCHES = (
+    ("e4m3-t1-ladder", "TESSERA_E4M3_K1", "fp8_per_token_dynamic", "dense",
+     ("decode", "batch"), tuple(sorted(set(range(256, 2049, 128)) | {1088})),
+     "tessera::fused_window_dense", "native_fused_window_dense_e4m3mma"),
+    ("e4m3-t1-ladder", "TESSERA_E4M3_K1", "fp8_per_token_dynamic", "routed_moe",
+     ("decode", "batch"), tuple(range(256, 2049, 128)),
+     "tessera.routed_fused.FusedRoutedWindowMoE.__call__", "native_routed_window_classes_e4m3mma"),
+)
+
 _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
     "platform": "sm_121",
     "family": family,
@@ -3291,7 +3300,10 @@ _SCOPED_EXECUTION_RECEIPTS = _HISTORICAL_EXECUTION_RECEIPTS + tuple({
 } for version, digest in (
     (83, "8bcb14650818f5daccea56b97d8d25193f1d7ecd2d4acbd3b79fb9be39ae5799"),
     (87, "a9f987fdbd3e4493973ca4715eeb707620ef7d4fb3c8c391a0a9b7d730fbb70d"),
-) for arm, family, operator, structure, regimes, rungs, symbol, decoder in _QWEN4_TP1_V83_LAUNCHES)
+    (88, "bb9a79c4709c1d2aed234b486b17175bac662764ac40e210b53794b63532259d"),
+) for arm, family, operator, structure, regimes, rungs, symbol, decoder in (
+    _QWEN4_TP1_V83_LAUNCHES + (_QWEN4_TP1_V88_EXTRA_LAUNCHES if version == 88 else ())
+))
 
 
 def _receipt_executes_at_rung(cell: Mapping[str, Any], rung: int) -> set:
