@@ -7868,9 +7868,10 @@ traceback as the path that runs stores it, the int64 state column and one fp32
 cost front (`_viterbi_window_cpu` also holds working fronts and tournament
 buffers, under 2% of the traceback at `lm_head`). The reference and Triton use
 `uint8` through R = 8 and `int32` above it. In the fused plan, `_back_row` supplies the element count
-and dtype for both allocation and chunk sizing. Native CUDA stores two
-predecessors per byte through R = 4, one per byte through R = 8, then one
-per `int16` at R = 9..14. The native binding checks the row shape and dtype.
+and dtype for both allocation and chunk sizing. Native CUDA stores eight
+predecessors per byte at R = 1, four at R = 2, two through R = 4, one per
+byte through R = 8, then one per `int16` at R = 9..14
+(`window_cost.traceback_bits`). The native binding checks the row shape and dtype.
 An explicit `chunk` is validated by `window_cost.require_window_chunk` (refusing non-positive or
 non-int values with `GrammarError`) and otherwise used as given. States do not
 change at any chunk. A call whose 512 columns fit the budget keeps chunk 512,
@@ -7881,7 +7882,8 @@ reference and native traceback sizes can give different chunk boundaries.
 The boundaries affect rounding of the SSE sum. Each column keeps its states.
 At `lm_head`, the reference and Triton take 8, 16, 33, 65, 126 and 239 columns
 at arity 1 and R = 3 to 8, and 33, 66, 130, 253 and 476 columns at arity 2 and
-R = 4 to 8; the a1 kernel takes 16, 33 and 33 at R = 3, 4 and 5. Each chunk
+R = 4 to 8; the a1 kernel takes 16, 16, 16, 33 and 33 at R = 1 to 5, and the
+a2_u8 kernel 33 at R = 1 and 2 (tessera#2957). Each chunk
 holds at most 4.20 GB of traceback. The issue's GB10 Hessian smoke (q256 1088,
 R = 4 and 5, 32-column LDLQ blocks) stays in one chunk per call; a 32-column
 R = 3 call on that shape now runs as two. `WINDOW_CHUNK_BYTES` bounds per-chunk Viterbi scratch only; non-scratch pass
@@ -7915,7 +7917,7 @@ VRAM and finite SSE, and `[248320, 256]` at `R = 5` (`default_chunk = 33`) in
 `encode_linear` whole-pass peak memory on a 24 GB board remains unmeasured.
 
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
-shipping `L = 14` window rungs (`R in 2..14` at arity 1 and `R in 3..8` at
+shipping `L = 14` window rungs (`R in 1..14` at arity 1 and `R in 1..8` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
 holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
 which both the CUDA kernel and any reference/Triton fallback derive their
@@ -7928,8 +7930,9 @@ first-minimal argmin reduction, winning cost writeout, and in-CTA traceback
 inside one CTA per column group while reading and bounds-checking
 `(goff, loff, m)` from `plan.ctl` (trapping fail-closed on out-of-range
 descriptors) so persistent CUDA graph capture and replay stay identical.
-Every rate with `2^R <= 16` nibble-packs 4-bit backpointers at both arities
-(halving traceback VRAM and DRAM writes). Arity 1 at `R in 2..5` selects one launch specialization per `(R, BC)` (`A1Spec` in
+Every rate with `2^R <= 16` packs backpointers below a byte at both arities
+(`pred_bits`: R bits at R <= 2, a nibble at R = 3 and 4), which divides
+traceback VRAM and DRAM writes by 8, 4 and 2. Arity 1 at `R in 2..5` selects one launch specialization per `(R, BC)` (`A1Spec` in
 `window_viterbi.cu`), overlays the final-step reduction scratch on the class
 minima so static shared memory is exactly `BUFS * BC * LOW * 4` bytes, and
 hoists the uniform per-CTA exact-BF16 check outside the unrolled fan loop
@@ -7977,7 +7980,7 @@ warps. The final step reduces across the block. Each block stages a 32 KiB
 table if every FP32 entry has an exact BF16 representation and reads the
 original FP32 values otherwise. The indexed E2M1 pair has eight payload bits.
 On eligible CUDA inputs, `impl="auto"` selects native C++ at L = 14 for
-`a1` at R = 2..14 and indexed `a2_u8` at R = 3..8. If the native kernel is
+`a1` at R = 1..14 and indexed `a2_u8` at R = 1..8. If the native kernel is
 unavailable, auto selects Triton through `WINDOW_FUSED_MAX_RATE = 11` and
 the torch reference above it. An explicit `TESSERA_WINDOW_FUSED_MAX_RATE`
 sets the auto cap for both backends. Explicit `impl="fused"` ignores the cap.
@@ -8053,11 +8056,12 @@ sets the split: `K = LOW / THREADS` when `LOW >= THREADS`, else
 `BF = THREADS / LOW` and `K = 1`. Partition minima combine in ascending order
 with a strict `<`, so the first minimal predecessor wins. Class minima are
 double-buffered only when `BF = 1` and both buffers fit. A `static_assert` holds
-static shared memory at or below 48 KiB per spec, with no dynamic shared memory.
+static shared memory at or below 48 KiB per spec, with no dynamic shared memory
+(at R >= 3; tessera#2957 below gives R <= 2 dynamic shared memory).
 Arity 1 at `R = 2` is a new `A1Spec` of the unchanged `viterbi_a1_kernel` (1024
 threads, `K = 4`, FP32 `__ldg`, 32 KiB). `_select_cuda_kind` routes `a1` at
-`R in 2..14` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`), and `_cuda_bc` caps `BC`
-at 2 for `R <= 3`. On CPU, `tests/test_window_viterbi_cuda.py` reads the
+`R in 2..14` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`; both from R = 1 since
+tessera#2957), and `_cuda_bc` caps `BC` at 2 for `R <= 3` (at 1 for R = 1). On CPU, `tests/test_window_viterbi_cuda.py` reads the
 `(kind, rate, bc)` arms from `window_viterbi.cu` and requires routing and
 `_cuda_bc` to reach exactly those arms; `tests/test_window_viterbi_fast.py`
 forces the original 2 GiB traceback guard onto Triton and adds a 2.15 GiB CUDA
@@ -8138,6 +8142,30 @@ Receipts:
   re-run. The `--strict-cuda` byte-baseline audit did not run on CUDA in either
   cited GB10 job; only the CPU `test_audit_byte_baseline.bytes` target ran
   (`f16a108d`).
+
+**L = 14 at R = 1 and 2 in CUDA C++ (2026-12-11, tessera#2957).** `a1` at
+R = 1 (BF16 and E4M3 q256 256, and the R = 1 share of q256 384) and indexed
+`a2_u8` at R = 1 and 2 (E2M1 q256 128 and 256) ran Triton, which stores a byte
+per predecessor. On GB10 the `lm_head [248320, 2048]` BF16 q256 256 format
+took 3,115 s at 14 W (tessera#2957). `viterbi_fan_kernel` now runs these
+rates. `FanOf` gives R <= 2 one thread per traceback byte, `LOW * R / 8 = 1024`
+threads, so a thread owns `LOW / 1024` classes (8 at R = 1, 4 at R = 2) and
+packs their R-bit predecessors least significant first into the one byte it
+alone writes (`store_preds`, `load_pred`). A row is 1024 bytes at both rates;
+`a1` R = 2 (`viterbi_a1_kernel`) moves from nibbles to the same 2-bit rows. At
+R = 1 a thread's eight classes fall in four predecessor classes, `pidx + k / 2`.
+A 1024-thread CTA double-buffers its class minima in dynamic shared memory
+(`FanSpec::DYN`, set past the 48 KiB static limit): 64 KiB at `a1` R = 1,
+82 KiB with the 18 KiB code table at `a2_u8` R = 1 and at R = 2 `BC = 2`, and
+50 KiB at `a2_u8` R = 2 `BC = 1`. A `static_assert` holds each spec under the
+99 KiB per-block opt-in of sm_86, sm_89, sm_120 and sm_121, and
+`__launch_bounds__(1024, 1)` leaves 64 registers a thread. R = 1 runs one
+column per CTA. At `lm_head` the default chunk under the 4 GiB budget rises
+from 2 columns (Triton) to 16 at `a1` R = 1 and 2, and to 33 at `a2_u8` R = 1
+and 2. Not measured: the speedup, and execution on any GPU;
+`tests/test_window_viterbi_cuda.py` holds the bit-exact launch-shape, slow-path
+and non-finite tests for every new `(kind, rate, bc)` arm, which a GPU run
+must execute.
 
 **Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
 `tcq_fused.viterbi_columns_fused` now JIT-builds

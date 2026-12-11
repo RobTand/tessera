@@ -206,7 +206,7 @@ def test_the_traceback_offset_survives_a_two_gigabyte_predecessor_buffer(monkeyp
     the cheapest shape that crosses 2^31 on Triton (511 * 1032 * 4096 = 2.16e9):
     it costs a 2.2 GB buffer and a few seconds, and it fails loudly on an int32
     offset while every other case here passes.  Force Triton explicitly because
-    L=14 R=2 now routes to the nibble-packed CUDA C++ kernel when loaded.
+    L=14 R=2 now routes to the 2-bit-packed CUDA C++ kernel when loaded.
     """
     monkeypatch.setattr(wv, "_cuda_ext", lambda device: None)
     L, R, arity, rows, cols, chunk = 14, 2, 1, 1032, 512, 512
@@ -220,9 +220,9 @@ def test_the_traceback_offset_survives_a_two_gigabyte_predecessor_buffer(monkeyp
 
 
 def test_the_cuda_traceback_offset_survives_a_two_gigabyte_predecessor_buffer(monkeypatch):
-    """The CUDA C++ L=14 R=2 kernel nibble-packs backpointers (2048 B/row instead
+    """The CUDA C++ L=14 R=2 kernel packs 2-bit backpointers (1024 B/row instead
     of Triton's 4096), so crossing 2^31 bytes on the CUDA C++ path requires
-    ``steps >= 2053`` at chunk 512 (``511 * 2056 * 2048 = 2.15e9``)."""
+    ``steps >= 4105`` at chunk 512 (``511 * 4112 * 1024 = 2.15e9``)."""
     dev = torch.device("cuda")
     status, payload = wv._cuda_ext_status(dev)
     if status == "no_toolchain":
@@ -230,7 +230,7 @@ def test_the_cuda_traceback_offset_survives_a_two_gigabyte_predecessor_buffer(mo
     assert status == "loaded", f"CUDA C++ window_viterbi extension failed to build: {payload!r}"
     monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
     monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
-    L, R, arity, rows, cols, chunk = 14, 2, 1, 2056, 512, 512
+    L, R, arity, rows, cols, chunk = 14, 2, 1, 4112, 512, 512
     kind = wv._select_cuda_kind(dev, L, R, arity, False)
     assert kind == "a1"
     with monkeypatch.context() as mp:

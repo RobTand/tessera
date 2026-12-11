@@ -252,12 +252,15 @@ def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int) -> int:
 
     Keeps at least one CTA per SM on narrow widths and scales up to four
     columns per CTA on wide batches (two columns at ``R <= 3``, whose
-    per-column class buffer is at least 2048 floats; at arity-1 ``R=4``,
-    ``BC=4`` begins at ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns,
-    i.e. at least ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column
-    groups).
+    per-column class buffer is at least 2048 floats; one at ``R = 1``, whose
+    two 8192-float buffers already take 64 KiB of the 99 KiB a CTA can hold;
+    at arity-1 ``R=4``, ``BC=4`` begins at
+    ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns, i.e. at least
+    ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column groups).
     """
     sm = max(1, int(sm_count))
+    if rate == 1:
+        return 1
     if rate <= 3:
         return 2 if width >= 2 * sm else 1
     if cuda_kind == "a1" and rate == 4:
@@ -844,7 +847,7 @@ def _triton_override_active() -> bool:
 
 #: The L=14 rates ``window_viterbi.cu`` compiles, per CUDA C++ kernel kind:
 #: arity 1 over a dense FP32 table, arity 2 over an ``IndexedWindowTable``.
-_CUDA_RATES = {"a1": range(2, 15), "a2_u8": range(3, 9)}
+_CUDA_RATES = {"a1": range(1, 15), "a2_u8": range(1, 9)}
 
 
 def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,

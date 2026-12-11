@@ -8,9 +8,10 @@ columns, or the most columns whose scratch on the path that runs fits
 
 The CPU tests read the chunk where each entry point gives it to its trellis,
 and run the real chunk policy. A column's scratch, counted from the allocation
-sites, is its traceback (``steps * low`` predecessors: a nibble in the CUDA C++
-kernels to R = 4, one byte to R = 8, then two bytes in CUDA C++ or four in
-torch and Triton), its int64 state column and one fp32 cost front of ``2^L``. The CUDA tests run only on a GPU box.
+sites, is its traceback (``steps * low`` predecessors: R bits in the CUDA C++
+kernels to R = 2 and a nibble to R = 4, one byte to R = 8, then two bytes in
+CUDA C++ or four in torch and Triton), its int64 state column and one fp32 cost
+front of ``2^L``. The CUDA tests run only on a GPU box.
 """
 from __future__ import annotations
 
@@ -30,12 +31,14 @@ class _Stop(Exception):
     pass
 
 
+def _native_row(low, rate):
+    """CUDA C++ traceback bytes per step: R bits to R = 2, a nibble to R = 4, a byte, then int16."""
+    return low * (rate if rate <= 2 else 4 if rate <= 4 else 8 if rate <= 8 else 16) // 8
+
+
 def _column_bytes(steps, window_bits, rate, native=False):
     low = 1 << (window_bits - rate)
-    if rate <= 8:
-        back = low // 2 if native and rate <= 4 else low
-    else:
-        back = low * (2 if native else 4)
+    back = _native_row(low, rate) if native else low * (1 if rate <= 8 else 4)
     return steps * back + steps * 8 + 4 * (1 << window_bits)
 
 
@@ -70,10 +73,15 @@ LM_HEAD_CHUNKS = [
 # (entry, fused kernel, arity, rate, chunk): the reference and Triton store a
 # byte; the CUDA C++ kernels pack R <= 4 in nibbles, so at a1 R = 4 a column is
 # 248320 * (512 + 8) + 4 * 16384 bytes (chunk 33) and at a2_u8 R = 4 a column is
-# 124160 * (512 + 8) + 4 * 16384 bytes (chunk 66).
+# 124160 * (512 + 8) + 4 * 16384 bytes (chunk 66). They pack R = 1 and 2 in R
+# bits, 1024 bytes a step: an a1 column is 248320 * (1024 + 8) + 4 * 16384 bytes
+# (chunk 16, against 2 on the reference's 8192-byte R = 1 rows) and an a2_u8
+# column is 124160 * (1024 + 8) + 4 * 16384 bytes (chunk 33).
 PATHS = ([("encode", None, *case) for case in LM_HEAD_CHUNKS]
          + [("fused", None, *case) for case in LM_HEAD_CHUNKS]
-         + [("fused", "a1", 1, 3, 16), ("fused", "a1", 1, 4, 33),
+         + [("fused", "a1", 1, 1, 16), ("fused", "a1", 1, 2, 16),
+            ("fused", "a2_u8", 2, 1, 33), ("fused", "a2_u8", 2, 2, 33),
+            ("fused", "a1", 1, 3, 16), ("fused", "a1", 1, 4, 33),
             ("fused", "a1", 1, 5, 33), ("fused", "a2_u8", 2, 4, 66),
             ("fused", "a2_u8", 2, 7, 253),
             ("fused", "a1", 1, 9, 239), ("fused", "a1", 1, 10, 429)])
@@ -120,8 +128,7 @@ def test_every_fused_plan_layout_of_lm_head_fits_the_budget(monkeypatch, entry, 
     if kind is None:                                  # Triton: back + front_all
         assert nmax * steps * low + nmax * 4 * (1 << L) <= BUDGET
     else:                                             # CUDA: back + states_buf
-        row = low // 2 if rate <= 4 else low * (2 if rate > 8 else 1)
-        assert nmax * steps * row + nmax * steps * 8 <= BUDGET
+        assert nmax * steps * _native_row(low, rate) + nmax * steps * 8 <= BUDGET
 
 
 #: (arity, bytes of one column at L = 8, R = 3 over 24 rows): 24 * (32 + 8) + 4 * 256
@@ -229,8 +236,13 @@ def _record_chunks(monkeypatch):
 #: kernels pack R <= 4 in nibbles: at a1 R = 4 a column is 64 * (512 + 8) +
 #: 65536 = 98,816 bytes and (4 * 131,584 - 1) // 98,816 = 5; at a2_u8 R = 4 a
 #: column is 32 * (512 + 8) + 65536 = 82,176 bytes and (4 * 98,560 - 1) //
-#: 82,176 = 4.
+#: 82,176 = 4. They pack R = 2 in 2 bits: at a1 R = 2 a column is 64 * (1024 +
+#: 8) + 65536 = 131,584 bytes and (4 * 328,192 - 1) // 131,584 = 9; at a2_u8
+#: R = 2 a column is 32 * (1024 + 8) + 65536 = 98,560 bytes and
+#: (4 * 196,864 - 1) // 98,560 = 7.
 CUDA = [
+    (1, 2, 64 * (4096 + 8) + 65536, 9, "a1"),
+    (2, 2, 32 * (4096 + 8) + 65536, 7, "a2_u8"),
     (1, 4, 64 * (1024 + 8) + 65536, 5, "a1"),
     (1, 5, 64 * (512 + 8) + 65536, 3, "a1"),
     (1, 6, 64 * (256 + 8) + 65536, 3, "a1"),
@@ -273,7 +285,7 @@ def test_cuda_capped_default_chunk_is_the_reference_bit_for_bit(monkeypatch, gra
     wv.window_plan_cache_clear()
 
 
-@pytest.mark.parametrize("rate,chunk", [(3, 16), (4, 33), (5, 33)])
+@pytest.mark.parametrize("rate,chunk", [(1, 16), (2, 16), (3, 16), (4, 33), (5, 33)])
 def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate, chunk):
     """The issue's rows at 40 columns: the old default took all 40 at 127-254 MB each."""
     _cuda_ext()
@@ -294,7 +306,7 @@ def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate,
         torch.cuda.synchronize()
         out = states.numel() * states.element_size()
         assert torch.cuda.max_memory_allocated() - base <= BUDGET + out + (16 << 20)
-        assert seen == [chunk]                          # the a1 kernel's nibble or byte traceback
+        assert seen == [chunk]                          # the a1 kernel's 1-, 2-, 4- or 8-bit traceback
         whole, _ = encode.viterbi_window(targets, vectors, L, rate, chunk=40, want_sse=False)
         assert torch.equal(states, whole) and (states >= 0).all()
     finally:

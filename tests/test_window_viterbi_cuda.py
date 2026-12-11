@@ -35,10 +35,11 @@ _ARITY = {"a1": 1, "a2_u8": 2}
 #: Every compiled launch shape, as ``(kind, rate, bc)``.
 _LAUNCHES = sorted((kind, rate, bc) for kind, rates in _TABLE.items()
                    for rate, bcs in rates.items() for bc in bcs)
-#: Dense BF16 reaches the window width. The indexed E2M1 pair has eight payload bits.
+#: From R = 1 (q256 256 dense, 128 indexed) to the window width for dense BF16 and to
+#: the indexed E2M1 pair's eight payload bits.
 _LADDER = {
-    "a1": range(2, min(14, BF16_GRID.payload_bits) + 1),
-    "a2_u8": range(3, tuple_grid(E2M1_GRID, 2).payload_bits + 1),
+    "a1": range(1, min(14, BF16_GRID.payload_bits) + 1),
+    "a2_u8": range(1, tuple_grid(E2M1_GRID, 2).payload_bits + 1),
 }
 
 
@@ -204,7 +205,10 @@ def test_cuda_plan_packs_backpointers_as_the_kernels_read_them(monkeypatch):
             low = (1 << 14) >> rate
             expected_dtype = torch.int16 if rate > 8 else torch.uint8
             assert plan.back.dtype == expected_dtype, (kind, rate)
-            assert tuple(plan.back.shape) == (8, 4, low // 2 if (1 << rate) <= 16 else low), (kind, rate)
+            # R bits through R = 2, a nibble through R = 4, a byte through R = 8, then 16 bits.
+            bits = rate if rate <= 2 else 4 if rate <= 4 else 8 if rate <= 8 else 16
+            assert tuple(plan.back.shape[:2]) == (8, 4), (kind, rate)
+            assert plan.back.shape[2] * plan.back.element_size() == low * bits // 8, (kind, rate)
             row_bytes = plan.back.nbytes // (8 * 4)
             assert wv._back_row_bytes(kind, 1 << rate, low) == row_bytes
             allocated = sum(t.nbytes for slot in plan.__slots__
@@ -253,6 +257,11 @@ def _shape(monkeypatch, kind: str, rate: int, bc: int, tail: bool) -> tuple[int,
 
 
 @pytest.mark.parametrize("rate,bc,rows,exact_bf16,tail", [
+    (1, 1, 1, True, False),     # 1-bit traceback, steps == 1
+    (1, 1, 32, True, False),    # dynamic double buffer, odd transition count
+    (1, 1, 33, False, True),    # even transition count + partial chunk tail
+    (2, 1, 33, True, False),    # 2-bit traceback, double buffer
+    (2, 2, 32, False, True),    # 2-bit traceback, single buffer + partial chunk tail
     (3, 1, 1, True, False),     # steps == 1
     (3, 1, 32, True, False),
     (3, 2, 32, True, False),    # BF16 smem, full fan unroll, 2 CTAs/SM
@@ -528,7 +537,7 @@ def test_native_bindings_refuse_invalid_alignment_shape_and_overlap():
     with pytest.raises(RuntimeError, match="non-negated"):
         ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost._neg_view(), 4, 4, 1)
     with pytest.raises(RuntimeError, match="supports rate"):
-        ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost, 1, 4, 1)
+        ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost, 0, 4, 1)
     with pytest.raises(RuntimeError, match="back shape mismatch"):
         ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost, 6, 4, 1)
     with pytest.raises(RuntimeError, match="int16"):
@@ -548,7 +557,7 @@ def test_native_bindings_refuse_invalid_alignment_shape_and_overlap():
     with pytest.raises(RuntimeError, match="non-negated"):
         ext.viterbi_a2_u8_fused(tuples2, None, codes, vec2, ctl, back7, states, fcost._neg_view(), 7, 4, 1)
     with pytest.raises(RuntimeError, match="supports rate"):
-        ext.viterbi_a2_u8_fused(tuples2, None, codes, vec2, ctl, back7, states, fcost, 2, 4, 1)
+        ext.viterbi_a2_u8_fused(tuples2, None, codes, vec2, ctl, back7, states, fcost, 9, 4, 1)
     with pytest.raises(RuntimeError, match="back shape mismatch"):
         ext.viterbi_a2_u8_fused(tuples2, None, codes, vec2, ctl, back7, states, fcost, 4, 4, 1)
     nibble_backing = torch.zeros(4 * 4 * 512 + 1, device=dev, dtype=torch.uint8)
