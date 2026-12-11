@@ -7819,7 +7819,7 @@ This avoids a `torch.nonzero` sync per block per pass.
 The former six-batch rule forced wide LDLQ calls to capture hundreds of graphs per pass.
 By default, `_plan_for_call` keeps a persistent plan on the second call for a shape, including wide shapes.
 `TESSERA_WINDOW_GRAPH=0` keeps every call eager. A value of `1` requests a persistent plan on the first call.
-Each thread keeps up to 64 plans. Before allocation, it drains the least recently used plans to fit the 4 GiB window scratch budget.
+Each thread keeps up to 64 plans. Before allocation, it drains the least recently used plans to fit the window scratch budget of the plan's device (`window_cost.window_chunk_bytes`).
 If a single plan exceeds that budget, the cache holds it alone.
 
 The pass never waits on the device between chunks (2026-09-11). On the GLM
@@ -7865,15 +7865,18 @@ weights-only export gives `viterbi_window` all columns of a tensor in one call.
 At `lm_head [248320, 2048]` the fixed default of 512 columns asked for a
 65.1 GB traceback, and the export ran out of memory on GB10. `chunk=None` is now
 `window_cost.window_chunk(steps, 2^L, row_bytes)`: 512 columns, or the most
-columns whose scratch fits `WINDOW_CHUNK_BYTES` (4 GiB), and at least one. One
+columns whose scratch fits the budget, and at least one. The budget was
+`WINDOW_CHUNK_BYTES` (4 GiB) everywhere; it still is off CUDA, and a CUDA device
+now budgets its own memory (tessera#2957, below). One
 column's scratch model is `steps * (row_bytes + 8) + 4 * 2^L` bytes: the
 traceback as the path that runs stores it, the int64 state column and one fp32
 cost front (`_viterbi_window_cpu` also holds working fronts and tournament
 buffers, under 2% of the traceback at `lm_head`). The reference and Triton use
 `uint8` through R = 8 and `int32` above it. In the fused plan, `_back_row` supplies the element count
-and dtype for both allocation and chunk sizing. Native CUDA stores two
-predecessors per byte through R = 4, one per byte through R = 8, then one
-per `int16` at R = 9..14. The native binding checks the row shape and dtype.
+and dtype for both allocation and chunk sizing. Native CUDA stores eight
+predecessors per byte at R = 1, four at R = 2, two through R = 4, one per
+byte through R = 8, then one per `int16` at R = 9..14
+(`window_cost.traceback_bits`). The native binding checks the row shape and dtype.
 An explicit `chunk` is validated by `window_cost.require_window_chunk` (refusing non-positive or
 non-int values with `GrammarError`) and otherwise used as given. States do not
 change at any chunk. A call whose 512 columns fit the budget keeps chunk 512,
@@ -7884,7 +7887,8 @@ reference and native traceback sizes can give different chunk boundaries.
 The boundaries affect rounding of the SSE sum. Each column keeps its states.
 At `lm_head`, the reference and Triton take 8, 16, 33, 65, 126 and 239 columns
 at arity 1 and R = 3 to 8, and 33, 66, 130, 253 and 476 columns at arity 2 and
-R = 4 to 8; the a1 kernel takes 16, 33 and 33 at R = 3, 4 and 5. Each chunk
+R = 4 to 8; the a1 kernel takes 16, 16, 16, 33 and 33 at R = 1 to 5, and the
+a2_u8 kernel 33 at R = 1 and 2 (tessera#2957). Each chunk
 holds at most 4.20 GB of traceback. The issue's GB10 Hessian smoke (q256 1088,
 R = 4 and 5, 32-column LDLQ blocks) stays in one chunk per call; a 32-column
 R = 3 call on that shape now runs as two. `WINDOW_CHUNK_BYTES` bounds per-chunk Viterbi scratch only; non-scratch pass
@@ -7918,7 +7922,7 @@ VRAM and finite SSE, and `[248320, 256]` at `R = 5` (`default_chunk = 33`) in
 `encode_linear` whole-pass peak memory on a 24 GB board remains unmeasured.
 
 **Producer-only CUDA C++ fused window Viterbi (2026-12-04, tessera#2472).** For the
-shipping `L = 14` window rungs (`R in 2..14` at arity 1 and `R in 3..8` at
+shipping `L = 14` window rungs (`R in 1..14` at arity 1 and `R in 1..8` at
 arity 2 when `encode` supplies an authoritative 256-entry `IndexedWindowTable`
 holding private cloned `uint8` codes and `[256, 2]` float32 grid vectors, from
 which both the CUDA kernel and any reference/Triton fallback derive their
@@ -7931,8 +7935,9 @@ first-minimal argmin reduction, winning cost writeout, and in-CTA traceback
 inside one CTA per column group while reading and bounds-checking
 `(goff, loff, m)` from `plan.ctl` (trapping fail-closed on out-of-range
 descriptors) so persistent CUDA graph capture and replay stay identical.
-Every rate with `2^R <= 16` nibble-packs 4-bit backpointers at both arities
-(halving traceback VRAM and DRAM writes). Arity 1 at `R in 2..5` selects one launch specialization per `(R, BC)` (`A1Spec` in
+Every rate with `2^R <= 16` packs backpointers below a byte at both arities
+(`pred_bits`: R bits at R <= 2, a nibble at R = 3 and 4), which divides
+traceback VRAM and DRAM writes by 8, 4 and 2. Arity 1 at `R in 2..5` selects one launch specialization per `(R, BC)` (`A1Spec` in
 `window_viterbi.cu`), overlays the final-step reduction scratch on the class
 minima so static shared memory is exactly `BUFS * BC * LOW * 4` bytes, and
 hoists the uniform per-CTA exact-BF16 check outside the unrolled fan loop
@@ -7980,7 +7985,7 @@ warps. The final step reduces across the block. Each block stages a 32 KiB
 table if every FP32 entry has an exact BF16 representation and reads the
 original FP32 values otherwise. The indexed E2M1 pair has eight payload bits.
 On eligible CUDA inputs, `impl="auto"` selects native C++ at L = 14 for
-`a1` at R = 2..14 and indexed `a2_u8` at R = 3..8. If the native kernel is
+`a1` at R = 1..14 and indexed `a2_u8` at R = 1..8. If the native kernel is
 unavailable, auto selects Triton through `WINDOW_FUSED_MAX_RATE = 11` and
 the torch reference above it. An explicit `TESSERA_WINDOW_FUSED_MAX_RATE`
 sets the auto cap for both backends. Explicit `impl="fused"` ignores the cap.
@@ -8056,11 +8061,12 @@ sets the split: `K = LOW / THREADS` when `LOW >= THREADS`, else
 `BF = THREADS / LOW` and `K = 1`. Partition minima combine in ascending order
 with a strict `<`, so the first minimal predecessor wins. Class minima are
 double-buffered only when `BF = 1` and both buffers fit. A `static_assert` holds
-static shared memory at or below 48 KiB per spec, with no dynamic shared memory.
+static shared memory at or below 48 KiB per spec, with no dynamic shared memory
+(at R >= 3; tessera#2957 below gives R <= 2 dynamic shared memory).
 Arity 1 at `R = 2` is a new `A1Spec` of the unchanged `viterbi_a1_kernel` (1024
 threads, `K = 4`, FP32 `__ldg`, 32 KiB). `_select_cuda_kind` routes `a1` at
-`R in 2..14` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`), and `_cuda_bc` caps `BC`
-at 2 for `R <= 3`. On CPU, `tests/test_window_viterbi_cuda.py` reads the
+`R in 2..14` and `a2_u8` at `R in 3..8` (`_CUDA_RATES`; both from R = 1 since
+tessera#2957), and `_cuda_bc` caps `BC` at 2 for `R <= 3` (at 1 for R = 1). On CPU, `tests/test_window_viterbi_cuda.py` reads the
 `(kind, rate, bc)` arms from `window_viterbi.cu` and requires routing and
 `_cuda_bc` to reach exactly those arms; `tests/test_window_viterbi_fast.py`
 forces the original 2 GiB traceback guard onto Triton and adds a 2.15 GiB CUDA
@@ -8141,6 +8147,91 @@ Receipts:
   re-run. The `--strict-cuda` byte-baseline audit did not run on CUDA in either
   cited GB10 job; only the CPU `test_audit_byte_baseline.bytes` target ran
   (`f16a108d`).
+
+**L = 14 at R = 1 and 2 in CUDA C++ (2026-12-11, tessera#2957).** `a1` at
+R = 1 (BF16 and E4M3 q256 256, and the R = 1 share of q256 384) and indexed
+`a2_u8` at R = 1 and 2 (E2M1 q256 128 and 256) ran Triton, which stores a byte
+per predecessor. On GB10 the `lm_head [248320, 2048]` BF16 q256 256 format
+took 3,115 s at 14 W (tessera#2957). `viterbi_fan_kernel` now runs these
+rates. `FanOf` gives R <= 2 one thread per traceback byte, `LOW * R / 8 = 1024`
+threads, so a thread owns `LOW / 1024` classes (8 at R = 1, 4 at R = 2) and
+packs their R-bit predecessors least significant first into the one byte it
+alone writes (`store_preds`, `load_pred`). A row is 1024 bytes at both rates;
+`a1` R = 2 (`viterbi_a1_kernel`) moves from nibbles to the same 2-bit rows. At
+R = 1 a thread's eight classes fall in four predecessor classes, `pidx + k / 2`.
+A 1024-thread CTA double-buffers its class minima in dynamic shared memory
+(`FanSpec::DYN`, set past the 48 KiB static limit): 64 KiB at `a1` R = 1,
+82 KiB with the 18 KiB code table at `a2_u8` R = 1 and at R = 2 `BC = 2`, and
+50 KiB at `a2_u8` R = 2 `BC = 1`. A `static_assert` holds each spec under the
+99 KiB per-block opt-in of sm_86, sm_89, sm_120 and sm_121, and
+`__launch_bounds__(1024, 1)` leaves 64 registers a thread. Before selecting a
+native kernel or `BC`, Python checks the device's `shared_memory_per_block_optin`
+(`_cuda_smem_bytes`), narrowing `a2_u8` R = 2 to `BC = 1` (50 KiB) or falling
+back to Triton when even `BC = 1` exceeds the limit (e.g. Turing's 64 KiB for
+`a2_u8` R = 1). Automatic dispatch routes non-FP32 default dtypes
+(`torch.get_default_dtype() != torch.float32`) to the reference path, and
+explicit fused calls fail closed by name. R = 1 runs one
+column per CTA. At `lm_head` the default chunk under the 4 GiB budget rises
+from 2 columns (Triton) to 16 at `a1` R = 1, from 8 (nibble rows) to 16 at
+`a1` R = 2, and from 4 and 8 (Triton) to 33 at `a2_u8` R = 1 and 2. Not measured: the speedup, and execution on any GPU;
+`tests/test_window_viterbi_cuda.py` holds the bit-exact launch-shape, slow-path
+and non-finite tests for every new `(kind, rate, bc)` arm, which a GPU run
+must execute.
+
+**A CUDA device budgets its own window scratch (2026-12-11, tessera#2957).**
+The fixed 4 GiB budget held `lm_head` at R = 1 to two columns a chunk on
+GB10's 120 GiB of unified memory: two CTAs on 48 SMs, sixteen chunks for each
+32-column LDLQ block. `window_cost.window_chunk_bytes(device)` is now the live
+budget for default chunks and retained plans. Off CUDA it is
+`WINDOW_CHUNK_BYTES`. On CUDA it reads a quarter of the memory
+`torch.cuda.mem_get_info` currently reports free whenever new scratch is sized,
+and `_plan_for_call` tracks retained plan bytes across threads per device so
+concurrent encoder workers share that device allowance rather than multiplying
+it. Default-chunk persistent plan keys omit the transient chunk count so
+steady-state hits replay without cache thrashing while misses and plan growths
+recheck live free memory (shrinking the physical chunk under later VRAM
+pressure instead of OOMing). The budget reads memory,
+never a platform name. With 112 GiB free, an `lm_head` a1 R = 1 chunk is 117
+columns (a 32-column block in one chunk); with 6 GiB free it shrinks to 6
+columns (7 GiB free: 7, under the old constant's 16). Both entry points pass
+the targets' device. The encoder asks for no SSE (`want_sse=False`), so the
+chunk moves no state and no shipped byte. A caller that asks for the SSE gets a
+float whose rounding follows the chunk.
+`tests/test_window_chunk.py` pins the live derivation on injected memory
+figures, cross-thread reservation accounting, and the entry points' device on
+CPU. Its CUDA tests inject the 4 GiB budget.
+Not measured: peak memory of a whole pass under the new budget.
+
+**One persistent window plan holds every width of its shape (2026-12-11,
+tessera#2957).** A fractional rate such as BF16 q256 384 splits each LDLQ
+block's columns between R = 1 and R = 2, in widths that follow the `hdiag`
+placement and so change from block to block. The plan key held the width, so
+each width was a new shape: eager on its first call, then a separate capture.
+On GB10 `in_proj_qkvz` encoded at q256 384 in 12.78 s, against 8.36 s at
+q256 256. `_plan_for_call` now keys a plan without its width. A persistent
+plan holds `_plan_cols(cols, chunk)` columns: the next power of two, or whole
+chunks if that is fewer. Every call no wider than that runs on it; a wider
+call drains and releases the old plan before allocating its successor (so old
+and new tracebacks do not overlap in VRAM), rebuilding at most once per power
+of two while `cols <= chunk` (or per whole-chunk step once `cols > chunk`). A
+call narrower than its plan runs the plan's descriptor rows up to its last
+column. These are the rows `_layout` gives the call's own width, and only the
+last row's count shrinks. `_WindowPlan.load_ctl` writes that count into `ctl`
+with a device fill, with no upload and no host sync. `bind` validates every
+source shape before queueing any async copy into the first `cols` of the plan's
+inputs, `viterbi_window_fused` records the completion event in a `finally`
+block even on error exits, and `capture` warms on the call's first
+descriptor. The kernels index columns at the plan's stride and read only
+active columns, so the columns past a call's own are never read. The 18
+Qwen4 MoE rungs now share 26 native plans across both row counts, not 30.
+Their owned tensors total 406,810,480 bytes at LDLQ width 32 and
+6,491,878,120 at width 512. `tests/test_window_chunk.py` drives the real
+call loop on CPU through a stand-in kernel. It checks that every call width
+runs `_layout`'s descriptors for that width, that the plan is reused, and
+that the SSE is the reference float, with NaN past the call's columns.
+`tests/test_window_viterbi_cuda.py` checks the same on the native kernels at
+R = 1 and 2: states and SSE bit for bit, two captures for seven widths, and
+NaN in the columns past each call. Not measured: the time saved.
 
 **Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
 `tcq_fused.viterbi_columns_fused` now JIT-builds

@@ -7,7 +7,8 @@ from .errors import GrammarError, NonFiniteWindowCost
 
 #: The column batch of a window Viterbi call that names no ``chunk``.
 WINDOW_CHUNK = 512
-#: The most scratch bytes one default chunk holds (tessera#2566).
+#: The most scratch bytes one default chunk holds off CUDA (tessera#2566); a
+#: CUDA device budgets its own memory (``window_chunk_bytes``).
 #: Cuts ``lm_head [248320, 2048]`` traceback scratch from 65.10 GB to <= 4.20 GB
 #: per chunk, keeps the GB10 Hessian smoke's 32-column LDLQ blocks at q256 1088
 #: (R = 4 and 5) in one chunk per call (the CUDA a1 kernel holds 33 columns),
@@ -23,11 +24,22 @@ def traceback_dtype(fan: int) -> torch.dtype:
     return torch.uint8 if fan <= 256 else torch.int32
 
 
-def traceback_row_bytes(fan: int, low: int, *, nibble: bool = False) -> int:
+def traceback_bits(fan: int, *, native: bool = False) -> int:
+    """Bits one stored predecessor takes on a window Viterbi path.
+
+    The reference and Triton store ``traceback_dtype``. Native CUDA packs R
+    bits through R = 2 (``fan = 4``), a nibble through ``fan = 16``, a byte
+    through ``fan = 256``, then 16 bits. ``pred_bits`` in
+    ``csrc/window_viterbi.cu`` states the same rule.
+    """
+    if not native:
+        return 8 * traceback_dtype(fan).itemsize
+    return fan.bit_length() - 1 if fan <= 4 else 4 if fan <= 16 else 8 if fan <= 256 else 16
+
+
+def traceback_row_bytes(fan: int, low: int, *, native: bool = False) -> int:
     """Traceback bytes per step and column on one window Viterbi path."""
-    if nibble:
-        return low // 2
-    return low * traceback_dtype(fan).itemsize
+    return low * traceback_bits(fan, native=native) // 8
 
 
 def require_window_chunk(chunk: int) -> int:
@@ -39,19 +51,50 @@ def require_window_chunk(chunk: int) -> int:
     return chunk
 
 
-def window_chunk(steps: int, size: int, back_row_bytes: int) -> int:
+def require_float32_default_dtype() -> None:
+    """Refuse non-float32 default dtypes before launching fp32 fused kernels."""
+    if torch.get_default_dtype() != torch.float32:
+        raise GrammarError(
+            f"fused window Viterbi accumulates in float32, not default dtype {torch.get_default_dtype()}"
+        )
+
+
+def window_chunk_bytes(device=None) -> int:
+    """The live scratch budget of one default chunk, and of retained plans, on ``device``.
+
+    Off CUDA it is ``WINDOW_CHUNK_BYTES``. On a CUDA device it is a quarter of
+    the memory ``torch.cuda.mem_get_info`` currently reports free, rechecked
+    whenever new scratch is sized so later memory pressure shrinks the default
+    chunk instead of exhausting VRAM. The budget reads the device's memory,
+    never a platform name, on unified and discrete memory alike.
+    """
+    if device is None or torch.device(device).type != "cuda":
+        return WINDOW_CHUNK_BYTES
+    return max(0, _cuda_chunk_bytes(torch.device(device)))
+
+
+def _cuda_chunk_bytes(device) -> int:
+    free, _total = torch.cuda.mem_get_info(device)
+    return free // 4
+
+
+def window_chunk(steps: int, size: int, back_row_bytes: int, device=None,
+                 *, budget_bytes: int | None = None) -> int:
     """The default chunk: ``WINDOW_CHUNK`` columns, or fewer when their scratch exceeds the budget.
 
     A column's scratch is its traceback (``steps * back_row_bytes``, as the
     path that runs stores it), its int64 state column and one fp32 cost front
-    of ``size`` states. The chunk is at least one column.
+    of ``size`` states. The budget is ``window_chunk_bytes(device)`` unless
+    ``budget_bytes`` is supplied explicitly. The chunk is at least one column.
 
-    Native CUDA stores a nibble per predecessor at R <= 4 and int16 (2 bytes)
-    at R >= 9. The reference uses one byte and int32 (4 bytes), respectively.
-    Different chunk limits preserve states but can change how the SSE sum rounds.
+    ``traceback_bits`` gives the stored predecessor: native CUDA packs R bits
+    at R <= 2, a nibble at R <= 4 and int16 at R >= 9, where the reference
+    stores one byte, one byte and int32. Different chunk limits preserve
+    states but can change how the SSE sum rounds.
     """
+    budget = window_chunk_bytes(device) if budget_bytes is None else max(0, int(budget_bytes))
     column = steps * (back_row_bytes + 8) + 4 * size
-    return max(1, min(WINDOW_CHUNK, WINDOW_CHUNK_BYTES // column))
+    return max(1, min(WINDOW_CHUNK, budget // column))
 
 
 class WindowCost:

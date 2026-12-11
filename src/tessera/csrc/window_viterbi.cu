@@ -9,15 +9,17 @@
  *     per-CTA with zero host sync via __syncthreads_and) with vectorized FP32
  *     read-only loads for non-BF16 tables on R in {3, 5}.  R in {2, 4} read the
  *     FP32 table directly via __ldg.
- *   - Arity 2, R in 3..8, and arity 1, R in 6..8 (``viterbi_fan_kernel``):
+ *   - Arity 2, R in 1..8, and arity 1, R = 1 and R in 6..8 (``viterbi_fan_kernel``):
  *     threads split each column's classes and fan (FanSpec); arity 2 stages the
  *     16 KiB uint8 code table + 2 KiB float2 256-entry grid vectors in shared
- *     memory, arity 1 reads the FP32 table via __ldg.
+ *     memory, arity 1 reads the FP32 table via __ldg.  At R <= 2 a 1024-thread
+ *     CTA double-buffers its class minima in dynamic shared memory.
  *
  *   - Arity 1, R in 9..14 (viterbi_wide_kernel): lanes reduce one class
  *     across the fan and store its predecessor in a 16-bit word.
  *
- * Every rate with 2^R <= 16 nibble-packs 4-bit backpointers.
+ * A stored predecessor takes R bits through R = 2 and a nibble through R = 4
+ * (``pred_bits``); each thread packs whole bytes of them.
  *
  * Every kernel fuses all T-1 step transitions, the final step, exact
  * first-minimal argmin reduction, final winning cost writeout, and in-CTA
@@ -59,6 +61,52 @@ __device__ __forceinline__ float path_cost_exact(float prev, float br) {
 
 __device__ __forceinline__ float bf16_u16_to_f32(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+// Bits one stored predecessor takes: R bits through R = 2, a nibble through R = 4, a byte
+// through R = 8, then a 16-bit word (viterbi_wide_kernel).  window_cost.traceback_bits states
+// the same rule.
+__host__ __device__ constexpr int pred_bits(int rate) {
+    return rate <= 2 ? rate : rate <= 4 ? 4 : rate <= 8 ? 8 : 16;
+}
+
+// The smallest per-block shared memory opt-in of the SM 8.x+ parts (sm_86, sm_89, sm_120 and
+// sm_121 allow 99 KiB; sm_80 and sm_90 allow more).
+constexpr int kMaxBlockSmem = 99 * 1024;
+
+// Store one thread's K consecutive class predecessors (classes li0 .. li0 + K - 1, li0 = K * lt)
+// in a traceback row: a byte each, or packed least significant first into one K * BITS-bit word
+// at word index lt.  Each thread writes whole bytes that no other thread writes.
+template <int BITS, int K>
+__device__ __forceinline__ void store_preds(uint8_t* row, int lt, int li0, const uint8_t (&p)[K]) {
+    if constexpr (BITS == 8) {
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            row[li0 + k] = p[k];
+        }
+    } else {
+        constexpr int WORD = K * BITS;
+        static_assert(WORD == 8 || WORD == 16 || WORD == 32, "a thread packs whole bytes of predecessors");
+        using W = std::conditional_t<WORD == 8, uint8_t, std::conditional_t<WORD == 16, uint16_t, uint32_t>>;
+        uint32_t word = 0;
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            word |= static_cast<uint32_t>(p[k]) << (BITS * k);
+        }
+        reinterpret_cast<W*>(row)[lt] = static_cast<W>(word);
+    }
+}
+
+// The predecessor of class li in the row at col + row_off that store_preds wrote.
+template <int BITS>
+__device__ __forceinline__ int load_pred(const uint8_t* col, int64_t row_off, int li) {
+    if constexpr (BITS == 8) {
+        return col[row_off + li];
+    } else {
+        constexpr int PER_BYTE_LOG2 = BITS == 4 ? 1 : BITS == 2 ? 2 : 3;
+        const uint8_t byte = col[row_off + (li >> PER_BYTE_LOG2)];
+        return (byte >> (BITS * (li & ((1 << PER_BYTE_LOG2) - 1)))) & ((1 << BITS) - 1);
+    }
 }
 
 bool ranges_overlap(const torch::Tensor& a, const torch::Tensor& b) {
@@ -182,8 +230,8 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
     static_assert(K * THREADS == LOW, "THREADS must divide LOW");
     static_assert(K == 2 || K == 4, "vectorized loads, stores and nibble packing cover K in {2, 4}");
     static_assert(K <= FAN, "K <= FAN guarantees all K states share one pidx");
-    constexpr bool NIBBLE = (FAN <= 16);
-    constexpr int BACK_ROW_BYTES = NIBBLE ? (LOW / 2) : LOW;
+    constexpr int BITS = pred_bits(RATE);
+    constexpr int BACK_ROW_BYTES = LOW * BITS / 8;
     constexpr int SHR_SHIFT = kWindowBits - 2 * RATE;
     constexpr int BUFS = S::DBL_BUF ? 2 : 1;
     using Vec = std::conditional_t<K == 4, float4, float2>;
@@ -231,17 +279,8 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
             best_s[0][c][li] = (li == 0) ? 0.0f : INFINITY;
         }
         if (cl < m) {
-            uint8_t* b0 = back + static_cast<int64_t>(loff + cl) * stride_col_back;
-            if constexpr (NIBBLE && K == 2) {
-                b0[tid] = 0;
-            } else if constexpr (NIBBLE) {
-                reinterpret_cast<uint16_t*>(b0)[tid] = 0;
-            } else {
-                #pragma unroll
-                for (int k = 0; k < K; ++k) {
-                    b0[li0 + k] = 0;
-                }
-            }
+            const uint8_t zero[K] = {};
+            store_preds<BITS, K>(back + static_cast<int64_t>(loff + cl) * stride_col_back, tid, li0, zero);
         }
     }
 
@@ -378,21 +417,8 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
             }
             std::memcpy(&best_s[nxt][c][li0], &v, sizeof(Vec));
             if (cl < m) {
-                uint8_t* brow = back + static_cast<int64_t>(loff + cl) * stride_col_back + row_off;
-                if constexpr (NIBBLE && K == 2) {
-                    brow[tid] = static_cast<uint8_t>((p_acc[c][1] << 4) | p_acc[c][0]);
-                } else if constexpr (NIBBLE) {
-                    reinterpret_cast<uint16_t*>(brow)[tid] = static_cast<uint16_t>(
-                        static_cast<uint16_t>(p_acc[c][0])
-                        | (static_cast<uint16_t>(p_acc[c][1]) << 4)
-                        | (static_cast<uint16_t>(p_acc[c][2]) << 8)
-                        | (static_cast<uint16_t>(p_acc[c][3]) << 12));
-                } else {
-                    #pragma unroll
-                    for (int k = 0; k < K; ++k) {
-                        brow[li0 + k] = p_acc[c][k];
-                    }
-                }
+                store_preds<BITS, K>(back + static_cast<int64_t>(loff + cl) * stride_col_back + row_off,
+                                     tid, li0, p_acc[c]);
             }
         }
         __syncthreads();
@@ -495,13 +521,7 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
             for (int t = steps - 1; t >= 0; --t) {
                 states_out[static_cast<int64_t>(t) * nmax + lcol] = static_cast<int64_t>(s);
                 const int lowbits = s >> RATE;
-                int p;
-                if constexpr (NIBBLE) {
-                    const uint8_t byte = bcol[static_cast<int64_t>(t) * BACK_ROW_BYTES + (lowbits >> 1)];
-                    p = (lowbits & 1) ? (byte >> 4) : (byte & 0xF);
-                } else {
-                    p = static_cast<int>(bcol[static_cast<int64_t>(t) * BACK_ROW_BYTES + lowbits]);
-                }
+                const int p = load_pred<BITS>(bcol, static_cast<int64_t>(t) * BACK_ROW_BYTES, lowbits);
                 s = (p << (kWindowBits - RATE)) | lowbits;
             }
         }
@@ -832,18 +852,38 @@ struct FanSpec {
     static constexpr int BF = LOW >= THREADS ? 1 : THREADS / LOW;
     static constexpr int TABLE_BYTES = ARITY == 2 ? kStates + 256 * static_cast<int>(sizeof(float2)) : 0;
     static constexpr int PART_BYTES = BF > 1 ? BC * BF * LOW * 5 : 0;
+    static constexpr int MIN_BLOCKS = THREADS == 1024 ? 1 : 2;
     // A second buffer of class minima removes the barrier before the minima are written
     // when one thread owns a class (BF = 1).  With BF > 1 the partition combine already
-    // runs between two barriers, after every read of the buffer it rewrites.
-    static constexpr bool DBL_BUF = BF == 1 && TABLE_BYTES + 2 * BC * LOW * 4 <= 48 * 1024;
+    // runs between two barriers, after every read of the buffer it rewrites.  A 1024-thread
+    // CTA fills the thread budget of a 1536-thread SM alone, so its second buffer costs no
+    // residency there.
+    static constexpr bool DBL_BUF = BF == 1 && (THREADS == 1024 || TABLE_BYTES + 2 * BC * LOW * 4 <= 48 * 1024);
     static constexpr int BUFS = DBL_BUF ? 2 : 1;
-    static_assert(TABLE_BYTES + BUFS * BC * LOW * 4 + PART_BYTES <= 48 * 1024,
-                  "static shared memory per CTA is capped at 48 KiB");
+    static constexpr int SMEM_BYTES = TABLE_BYTES + BUFS * BC * LOW * 4 + PART_BYTES;
+    // Past the 48 KiB static limit the class minima and the code table are dynamic shared memory.
+    static constexpr bool DYN = SMEM_BYTES > 48 * 1024;
+    static_assert(!DYN || BF == 1, "dynamic shared memory holds no partition scratch");
+    static_assert(SMEM_BYTES <= kMaxBlockSmem, "shared memory per CTA must fit every SM 8.x+ opt-in");
 };
 
-// The launch shape a (arity, rate, BC) runs: 256 threads at four columns per CTA, else 512.
+// The launch shape a (arity, rate, BC) runs.  At R <= 2 one thread stores one traceback byte
+// (LOW * R / 8 = 1024 threads); above, 256 threads at four columns per CTA, else 512.
 template <int ARITY, int RATE, int BC>
-using FanOf = FanSpec<ARITY, RATE, BC, BC == 4 ? 256 : 512>;
+using FanOf = FanSpec<ARITY, RATE, BC,
+                      RATE <= 2 ? (kStates >> RATE) * pred_bits(RATE) / 8 : BC == 4 ? 256 : 512>;
+
+// A fan spec's class minima: a static array, or the start of dynamic shared memory.
+template <typename S>
+__device__ __forceinline__ auto& fan_minima() {
+    if constexpr (S::DYN) {
+        extern __shared__ __align__(16) float fan_dyn_smem[];
+        return *reinterpret_cast<float (*)[S::BUFS][S::BC][S::LOW]>(fan_dyn_smem);
+    } else {
+        __shared__ __align__(16) float minima[S::BUFS][S::BC][S::LOW];
+        return minima;
+    }
+}
 
 // One step's column targets: arity 1 reads row ``at``, arity 2 rows ``at`` and ``at + cols``.
 template <bool HAS_W>
@@ -915,7 +955,8 @@ struct CodeTable {
         if constexpr (K == 1) {
             tv[0] = at(off);
         } else {
-            using W = std::conditional_t<K == 2, uint16_t, uint32_t>;
+            static_assert(K <= 8, "one word holds at most eight codes");
+            using W = std::conditional_t<K == 2, uint16_t, std::conditional_t<K == 4, uint32_t, uint64_t>>;
             W word;
             std::memcpy(&word, codes + off, sizeof(W));
             #pragma unroll
@@ -934,15 +975,24 @@ struct DenseTable {
         return __ldg(tbl + st);
     }
 
+    // The values of states off .. off + K - 1: one load, or K / 4 float4 loads (off % K == 0).
     template <int K>
     __device__ __forceinline__ void row(float (&tv)[K], int off) const {
-        static_assert(K == 1, "arity-1 fan specs give each thread one class");
-        tv[0] = at(off);
+        if constexpr (K == 1) {
+            tv[0] = at(off);
+        } else {
+            static_assert(K % 4 == 0, "arity-1 rows load whole float4s");
+            #pragma unroll
+            for (int i = 0; i < K; i += 4) {
+                const float4 v = __ldg(reinterpret_cast<const float4*>(tbl + off + i));
+                tv[i] = v.x; tv[i + 1] = v.y; tv[i + 2] = v.z; tv[i + 3] = v.w;
+            }
+        }
     }
 };
 
 template <typename S, bool HAS_W>
-__global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
+__global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_fan_kernel(
     const float* __restrict__ xptr,          // [steps, ARITY, cols]
     const float* __restrict__ wptr,          // [steps, ARITY, cols] or nullptr when !HAS_W
     const float* __restrict__ tbl_f32,       // arity 1: [16384]; arity 2: nullptr
@@ -977,19 +1027,22 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
     constexpr int BF = S::BF;
     constexpr int LT = LOW / K;
     constexpr int F_PER = S::FAN / BF;
-    constexpr bool NIBBLE = S::FAN <= 16;
-    constexpr int BACK_ROW_BYTES = NIBBLE ? (LOW / 2) : LOW;
+    constexpr int BITS = pred_bits(RATE);
+    constexpr int BACK_ROW_BYTES = LOW * BITS / 8;
     using Vt = std::conditional_t<ARITY == 1, float, float2>;
     static_assert(ARITY == 1 || ARITY == 2, "arity 1 reads an FP32 table, arity 2 uint8 codes");
     static_assert(BF * LT == THREADS && F_PER * BF == S::FAN, "THREADS splits classes and fan exactly");
-    static_assert(BF == 1 || K == 1, "a fan partition owns one class");
-    static_assert(K == 1 || K == 2 || K == 4, "code loads, minima stores and nibble packing cover K in {1, 2, 4}");
-    static_assert(K <= S::FAN, "K <= FAN keeps a thread's K states in one predecessor class");
-    static_assert(!NIBBLE || K >= 2, "a nibble-packed backpointer byte holds two classes of one thread");
+    static_assert(BF == 1 || (K == 1 && BITS == 8), "a fan partition owns one class and stores a byte");
+    static_assert(K == 1 || K == 2 || K == 4 || K == 8, "code loads and minima stores cover K in {1, 2, 4, 8}");
+    // A thread's K states are one predecessor class (K <= FAN) or K / FAN whole classes: the
+    // classes of states off .. off + K - 1 are pidx + k / FAN when FAN divides off = f * LOW + li0.
+    static_assert(K <= S::FAN || (K % S::FAN == 0 && LOW % S::FAN == 0),
+                  "a thread's K states span whole predecessor classes");
+    constexpr int NP = K > S::FAN ? K / S::FAN : 1;
     static_assert(LOW >= 64 && THREADS <= 1024, "final-step reduction scratch needs 64 floats per column");
     static_assert(kStates <= (1 << 23), "state index must fit in normal-float mantissa bits");
 
-    __shared__ __align__(16) float best_s[S::BUFS][BC][LOW];
+    auto& best_s = fan_minima<S>();
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lt = tid % LT;
@@ -1012,8 +1065,18 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
         }
         table = DenseTable{tbl_f32};
     } else {
-        __shared__ __align__(16) uint8_t codes_s[kStates];
-        __shared__ __align__(16) float2 vec_s[256];
+        uint8_t* codes_s;
+        float2* vec_s;
+        if constexpr (S::DYN) {
+            // Dynamic layout: class minima, then the 16 KiB codes, then the grid vectors.
+            codes_s = reinterpret_cast<uint8_t*>(&best_s) + sizeof(best_s);
+            vec_s = reinterpret_cast<float2*>(codes_s + kStates);
+        } else {
+            __shared__ __align__(16) uint8_t codes_static[kStates];
+            __shared__ __align__(16) float2 vec_static[256];
+            codes_s = codes_static;
+            vec_s = vec_static;
+        }
         for (int idx = tid * 4; idx < kStates; idx += THREADS * 4) {
             *reinterpret_cast<uint32_t*>(codes_s + idx) = *reinterpret_cast<const uint32_t*>(codes_in + idx);
         }
@@ -1078,10 +1141,13 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
             constexpr bool SAFE = decltype(safe_tag)::value;
             const int off = f * LOW + li0;
             const int pidx = off >> RATE;
-            float prev_c[BC];
+            float prev_c[BC][NP];
             #pragma unroll
             for (int c = 0; c < BC; ++c) {
-                prev_c[c] = best_s[cur][c][pidx];
+                #pragma unroll
+                for (int j = 0; j < NP; ++j) {
+                    prev_c[c][j] = best_s[cur][c][pidx + j];
+                }
             }
             Vt tv[K];
             table.template row<K>(tv, off);
@@ -1090,11 +1156,12 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
                 #pragma unroll
                 for (int c = 0; c < BC; ++c) {
                     const float br = branch_cost<HAS_W>(xv[c], wv[c], tv[k]);
+                    const float prev = prev_c[c][k / S::FAN];
                     float cand;
                     if constexpr (SAFE) {
-                        cand = __fadd_rn(prev_c[c], br);
+                        cand = __fadd_rn(prev, br);
                     } else {
-                        cand = path_cost_exact(prev_c[c], br);
+                        cand = path_cost_exact(prev, br);
                     }
                     if (cand < b_acc[c][k]) {
                         b_acc[c][k] = cand;
@@ -1127,28 +1194,18 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
                 if constexpr (K == 1) {
                     best_s[nxt][c][li0] = b_acc[c][0];
                 } else {
-                    using Vec = std::conditional_t<K == 4, float4, float2>;
-                    Vec v;
-                    std::memcpy(&v, b_acc[c], sizeof(Vec));
-                    std::memcpy(&best_s[nxt][c][li0], &v, sizeof(Vec));
-                }
-                const int cl = c_local0 + c;
-                if (cl < m) {
-                    uint8_t* brow = back + static_cast<int64_t>(loff + cl) * stride_col_back + row_off;
-                    if constexpr (NIBBLE && K == 2) {
-                        brow[lt] = static_cast<uint8_t>((p_acc[c][1] << 4) | p_acc[c][0]);
-                    } else if constexpr (NIBBLE) {
-                        reinterpret_cast<uint16_t*>(brow)[lt] = static_cast<uint16_t>(
-                            static_cast<uint16_t>(p_acc[c][0])
-                            | (static_cast<uint16_t>(p_acc[c][1]) << 4)
-                            | (static_cast<uint16_t>(p_acc[c][2]) << 8)
-                            | (static_cast<uint16_t>(p_acc[c][3]) << 12));
-                    } else {
-                        #pragma unroll
-                        for (int k = 0; k < K; ++k) {
-                            brow[li0 + k] = p_acc[c][k];
-                        }
+                    using Vec = std::conditional_t<K == 2, float2, float4>;
+                    constexpr int VW = sizeof(Vec) / sizeof(float);
+                    #pragma unroll
+                    for (int i = 0; i < K; i += VW) {
+                        Vec v;
+                        std::memcpy(&v, &b_acc[c][i], sizeof(Vec));
+                        std::memcpy(&best_s[nxt][c][li0 + i], &v, sizeof(Vec));
                     }
+                }
+                if (c_local0 + c < m) {
+                    store_preds<BITS, K>(back + static_cast<int64_t>(loff + c_local0 + c) * stride_col_back + row_off,
+                                         lt, li0, p_acc[c]);
                 }
             }
         } else {
@@ -1276,13 +1333,7 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
             for (int t = steps - 1; t >= 0; --t) {
                 states_out[static_cast<int64_t>(t) * nmax + lcol] = static_cast<int64_t>(s);
                 const int lowbits = s >> RATE;
-                int p;
-                if constexpr (NIBBLE) {
-                    const uint8_t byte = bcol[static_cast<int64_t>(t) * BACK_ROW_BYTES + (lowbits >> 1)];
-                    p = (lowbits & 1) ? (byte >> 4) : (byte & 0xF);
-                } else {
-                    p = static_cast<int>(bcol[static_cast<int64_t>(t) * BACK_ROW_BYTES + lowbits]);
-                }
+                const int p = load_pred<BITS>(bcol, static_cast<int64_t>(t) * BACK_ROW_BYTES, lowbits);
                 s = (p << (kWindowBits - RATE)) | lowbits;
             }
         }
@@ -1473,14 +1524,21 @@ template <typename S>
 void dispatch_fan(
     const float* xptr, const float* wptr, const float* tbl, const uint8_t* codes, const float2* vec2,
     const int32_t* ctl, uint8_t* back, int64_t* out, float* fcost,
-    int cols, int steps, int nmax, int width, bool has_w, cudaStream_t stream
+    int cols, int steps, int nmax, int width, bool has_w, int dev_idx, cudaStream_t stream
 ) {
     const int blocks = (width + S::BC - 1) / S::BC;
+    constexpr int dyn_bytes = S::DYN ? S::SMEM_BYTES : 0;
     if (has_w) {
-        viterbi_fan_kernel<S, true><<<blocks, S::THREADS, 0, stream>>>(
+        static std::atomic<uint64_t> configured_w{0};
+        auto fn = viterbi_fan_kernel<S, true>;
+        ensure_dyn_smem(configured_w, fn, dev_idx, dyn_bytes);
+        fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
             xptr, wptr, tbl, codes, vec2, ctl, back, out, fcost, cols, steps, nmax, width);
     } else {
-        viterbi_fan_kernel<S, false><<<blocks, S::THREADS, 0, stream>>>(
+        static std::atomic<uint64_t> configured_nw{0};
+        auto fn = viterbi_fan_kernel<S, false>;
+        ensure_dyn_smem(configured_nw, fn, dev_idx, dyn_bytes);
+        fn<<<blocks, S::THREADS, dyn_bytes, stream>>>(
             xptr, nullptr, tbl, codes, vec2, ctl, back, out, fcost, cols, steps, nmax, width);
     }
 }
@@ -1542,7 +1600,7 @@ struct Launch {
 };
 
 // The checks both bindings share: targets, weights, descriptor, the three outputs (each
-// backpointer row nibble-packed while 2^rate <= 16), and that no output overlaps an input.
+// backpointer row packed at pred_bits(rate)), and that no output overlaps an input.
 // Each binding checks its own table tensors first; tbl_a and tbl_b name them here.
 Launch checked_launch(
     const torch::Tensor& tuples, const c10::optional<torch::Tensor>& wrows, const torch::Tensor& ctl,
@@ -1584,11 +1642,11 @@ Launch checked_launch(
                 && nmax64 >= 0 && nmax64 <= kMaxDim,
                 "tensor dimensions exceed int32 kernel bounds");
     TORCH_CHECK(width >= 0 && width <= nmax64, "width must be in [0, nmax]");
-    const int low = kStates >> rate;
-    const bool nibble = (int64_t{1} << rate) <= 16;
-    TORCH_CHECK(back.size(1) == steps64 && back.size(2) == (nibble ? low / 2 : low),
+    const int bits = pred_bits(static_cast<int>(rate));
+    TORCH_CHECK(back.size(1) == steps64
+                && back.size(2) * back.element_size() == int64_t{kStates >> rate} * bits / 8,
                 "back shape mismatch for arity-", arity, " rate ", rate);
-    if (nibble || rate > 8) {
+    if (bits != 8) {
         TORCH_CHECK(reinterpret_cast<uintptr_t>(back.data_ptr()) % 2 == 0,
                     "back buffer must be 2-byte aligned");
     }
@@ -1614,7 +1672,7 @@ void viterbi_a1_fused(
     int64_t width,
     int64_t bc
 ) {
-    TORCH_CHECK(rate >= 2 && rate <= kWindowBits, "viterbi_a1_fused supports rate in 2..14, got ", rate);
+    TORCH_CHECK(rate >= 1 && rate <= kWindowBits, "viterbi_a1_fused supports rate in 1..14, got ", rate);
     TORCH_CHECK(table.device() == tuples.device() && table.is_contiguous() && table.dtype() == torch::kFloat32
                 && !table.is_neg() && table.numel() == kStates,
                 "table must be contiguous non-negated float32[16384] on tuples device");
@@ -1638,7 +1696,7 @@ void viterbi_a1_fused(
         dispatch_fan<decltype(spec)>(
             tuples.data_ptr<float>(), l.wptr, table.data_ptr<float>(), nullptr, nullptr, ctl.data_ptr<int32_t>(),
             back.data_ptr<uint8_t>(), states_out.data_ptr<int64_t>(), final_cost.data_ptr<float>(),
-            l.cols, l.steps, l.nmax, l.width, wrows.has_value(), stream);
+            l.cols, l.steps, l.nmax, l.width, wrows.has_value(), dev_idx, stream);
     };
     auto wide = [&]<int R, int B>() {
         const int blocks = (l.width + B - 1) / B;
@@ -1651,7 +1709,10 @@ void viterbi_a1_fused(
     // A1Spec<RATE, BC, THREADS, BF16 smem, double buffer, full fan unroll, min CTAs/SM>.
     // Shared memory per CTA = class minima (BUFS * BC * LOW * 4) + 32 KiB when BF16.
     // Rates 6..8 (LOW <= 256) split the fan across threads instead: FanOf<1, RATE, BC>.
-    if (rate == 2 && bc == 2) {
+    // Rate 1 takes FanOf<1, 1, 1>: 1024 threads, eight classes each, 64 KiB of dynamic minima.
+    if (rate == 1 && bc == 1) {
+        fan(FanOf<1, 1, 1>{});
+    } else if (rate == 2 && bc == 2) {
         run(A1Spec<2, 2, 1024, false, false, true, 1>{});  // 32 KiB
     } else if (rate == 2 && bc == 1) {
         run(A1Spec<2, 1, 1024, false, true, true, 1>{});   // 32 KiB (double buffer)
@@ -1727,7 +1788,7 @@ void viterbi_a1_fused(
         wide.operator()<14, 1>();
     } else {
         TORCH_CHECK(false, "viterbi_a1_fused rate=", rate, " does not support bc=", bc,
-                    " (rates 2, 3: bc in {1, 2}; rates 4..14: bc in {1, 2, 4})");
+                    " (rate 1: bc 1; rates 2, 3: bc in {1, 2}; rates 4..14: bc in {1, 2, 4})");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1745,7 +1806,7 @@ void viterbi_a2_u8_fused(
     int64_t width,
     int64_t bc
 ) {
-    TORCH_CHECK(rate >= 3 && rate <= 8, "viterbi_a2_u8_fused supports rate in 3..8, got ", rate);
+    TORCH_CHECK(rate >= 1 && rate <= 8, "viterbi_a2_u8_fused supports rate in 1..8, got ", rate);
     TORCH_CHECK(codes_u8.device() == tuples.device() && codes_u8.is_contiguous() && codes_u8.dtype() == torch::kUInt8
                 && !codes_u8.is_neg() && codes_u8.numel() == kStates,
                 "codes_u8 must be contiguous non-negated uint8[16384] on tuples device");
@@ -1762,15 +1823,23 @@ void viterbi_a2_u8_fused(
         return;
     }
     c10::cuda::CUDAGuard device_guard(tuples.device());
-    auto stream = at::cuda::getCurrentCUDAStream(tuples.device().index()).stream();
+    const int dev_idx = tuples.device().index();
+    auto stream = at::cuda::getCurrentCUDAStream(dev_idx).stream();
     auto run = [&](auto spec) {
         dispatch_fan<decltype(spec)>(
             tuples.data_ptr<float>(), l.wptr, nullptr, codes_u8.data_ptr<uint8_t>(),
             reinterpret_cast<const float2*>(vec2.data_ptr<float>()), ctl.data_ptr<int32_t>(),
             back.data_ptr<uint8_t>(), states_out.data_ptr<int64_t>(), final_cost.data_ptr<float>(),
-            l.cols, l.steps, l.nmax, l.width, wrows.has_value(), stream);
+            l.cols, l.steps, l.nmax, l.width, wrows.has_value(), dev_idx, stream);
     };
-    if (rate == 3 && bc == 2) {
+    // Rates 1 and 2 run 1024-thread CTAs, one traceback byte a thread, on dynamic shared memory.
+    if (rate == 1 && bc == 1) {
+        run(FanOf<2, 1, 1>{});
+    } else if (rate == 2 && bc == 2) {
+        run(FanOf<2, 2, 2>{});
+    } else if (rate == 2 && bc == 1) {
+        run(FanOf<2, 2, 1>{});
+    } else if (rate == 3 && bc == 2) {
         run(FanOf<2, 3, 2>{});
     } else if (rate == 3 && bc == 1) {
         run(FanOf<2, 3, 1>{});
@@ -1818,7 +1887,7 @@ void viterbi_a2_u8_fused(
         run(FanOf<2, 8, 1>{});
     } else {
         TORCH_CHECK(false, "viterbi_a2_u8_fused rate=", rate, " does not support bc=", bc,
-                    " (rate 3: bc in {1, 2}; rates 4..8: bc in {1, 2, 4})");
+                    " (rate 1: bc 1; rates 2, 3: bc in {1, 2}; rates 4..8: bc in {1, 2, 4})");
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

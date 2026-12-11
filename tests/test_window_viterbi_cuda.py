@@ -35,10 +35,11 @@ _ARITY = {"a1": 1, "a2_u8": 2}
 #: Every compiled launch shape, as ``(kind, rate, bc)``.
 _LAUNCHES = sorted((kind, rate, bc) for kind, rates in _TABLE.items()
                    for rate, bcs in rates.items() for bc in bcs)
-#: Dense BF16 reaches the window width. The indexed E2M1 pair has eight payload bits.
+#: From R = 1 (q256 256 dense, 128 indexed) to the window width for dense BF16 and to
+#: the indexed E2M1 pair's eight payload bits.
 _LADDER = {
-    "a1": range(2, min(14, BF16_GRID.payload_bits) + 1),
-    "a2_u8": range(3, tuple_grid(E2M1_GRID, 2).payload_bits + 1),
+    "a1": range(1, min(14, BF16_GRID.payload_bits) + 1),
+    "a2_u8": range(1, tuple_grid(E2M1_GRID, 2).payload_bits + 1),
 }
 
 
@@ -204,7 +205,10 @@ def test_cuda_plan_packs_backpointers_as_the_kernels_read_them(monkeypatch):
             low = (1 << 14) >> rate
             expected_dtype = torch.int16 if rate > 8 else torch.uint8
             assert plan.back.dtype == expected_dtype, (kind, rate)
-            assert tuple(plan.back.shape) == (8, 4, low // 2 if (1 << rate) <= 16 else low), (kind, rate)
+            # R bits through R = 2, a nibble through R = 4, a byte through R = 8, then 16 bits.
+            bits = rate if rate <= 2 else 4 if rate <= 4 else 8 if rate <= 8 else 16
+            assert tuple(plan.back.shape[:2]) == (8, 4), (kind, rate)
+            assert plan.back.shape[2] * plan.back.element_size() == low * bits // 8, (kind, rate)
             row_bytes = plan.back.nbytes // (8 * 4)
             assert wv._back_row_bytes(kind, 1 << rate, low) == row_bytes
             allocated = sum(t.nbytes for slot in plan.__slots__
@@ -227,10 +231,40 @@ def test_cuda_bc_r4_moves_to_bc4_only_when_each_sm_gets_two_ctas():
         assert wv._cuda_bc("a1", 4, sm - 1, sm) == narrow
 
 
+def test_cuda_smem_optin_gates_low_rate_routing_and_bc(monkeypatch):
+    """Per-block opt-in shared memory gates native routing and caps BC (e.g. Turing 64 KiB)."""
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: object())
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    cuda0 = torch.device("cuda", 0)
+    # Turing (sm_75): 65,536 B opt-in fits a1 R=1 (64 KiB) and a2_u8 R=2 BC=1 (50 KiB),
+    # but refuses a2_u8 R=1 (82 KiB -> Triton fallback) and caps a2_u8 R=2 to BC=1.
+    turing = SimpleNamespace(multi_processor_count=40, shared_memory_per_block=49152,
+                             shared_memory_per_block_optin=65536)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: turing)
+    assert wv._select_cuda_kind(cuda0, 14, 1, 1, False) == "a1"
+    assert wv._select_cuda_kind(cuda0, 14, 1, 2, True) is None
+    assert wv._select_cuda_kind(cuda0, 14, 2, 2, True) == "a2_u8"
+    assert wv._cuda_bc("a2_u8", 2, 512, turing.multi_processor_count,
+                       max_smem=wv._device_max_smem_optin(cuda0)) == 1
+    # Ampere / Blackwell: 101,376 B opt-in admits every low-rate arm including BC=2.
+    ampere = SimpleNamespace(multi_processor_count=48, shared_memory_per_block=49152,
+                             shared_memory_per_block_optin=101376)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: ampere)
+    assert wv._select_cuda_kind(cuda0, 14, 1, 1, False) == "a1"
+    assert wv._select_cuda_kind(cuda0, 14, 1, 2, True) == "a2_u8"
+    assert wv._select_cuda_kind(cuda0, 14, 2, 2, True) == "a2_u8"
+    assert wv._cuda_bc("a2_u8", 2, 512, ampere.multi_processor_count,
+                       max_smem=wv._device_max_smem_optin(cuda0)) == 2
+
+
 def _cols_for(kind: str, rate: int, bc: int, sm: int) -> int:
-    """A column count whose batch width selects ``bc`` for ``(kind, rate)`` on ``sm`` SMs."""
+    """A column count whose batch width (including persistent-plan rounding) selects ``bc``."""
     if bc == 1:
-        return max(1, sm - 1)
+        if sm <= 1:
+            return 1
+        # Keep the largest power of two strictly below sm so _plan_cols rounding stays at bc=1.
+        return 1 << ((sm - 1).bit_length() - 1)
     if bc == 2:
         return 2 * sm + 1
     return (4 * wv._A1_R4_BC4_MIN_CTAS_PER_SM if (kind, rate) == ("a1", 4) else 4) * sm + 5
@@ -239,20 +273,31 @@ def _cols_for(kind: str, rate: int, bc: int, sm: int) -> int:
 def _shape(monkeypatch, kind: str, rate: int, bc: int, tail: bool) -> tuple[int, int]:
     """``(cols, chunk)`` that run the ``(kind, rate, bc)`` launch shape, with a 60-column tail batch."""
     dev = torch.device("cuda")
-    sm = torch.cuda.get_device_properties(dev).multi_processor_count
+    props = torch.cuda.get_device_properties(dev)
+    sm = props.multi_processor_count
+    max_smem = wv._device_max_smem_optin(dev)
     base = _cols_for(kind, rate, bc, sm)
     low = (1 << 14) >> rate
     # High-SM GPUs with small L2 (e.g. 108 SMs / 40 MiB L2) cap R=4 width below
     # 8 * sm under the default L2 budget; raise the test-local budget so the
     # fixture always reaches the intended (rate, bc) specialization.
-    monkeypatch.setattr(wv, "_L2_BUDGET", max(wv._l2_budget(dev), base * 2 * low * 4))
     cols, chunk = (base + 60, base) if tail else (base, max(base, 512))
-    width = wv._layout(dev, low, cols, chunk)[1]
-    assert wv._cuda_bc(kind, rate, width, sm) == bc, (kind, rate, bc, cols, chunk, width)
+    plan_cols = wv._plan_cols(cols, chunk)
+    monkeypatch.setattr(wv, "_L2_BUDGET", max(wv._l2_budget(dev), max(base, plan_cols) * 2 * low * 4))
+    for w_cols in (cols, plan_cols):
+        width = wv._layout(dev, low, w_cols, chunk)[1]
+        assert wv._cuda_bc(kind, rate, width, sm, max_smem=max_smem) == bc, (
+            kind, rate, bc, cols, plan_cols, chunk, width
+        )
     return cols, chunk
 
 
 @pytest.mark.parametrize("rate,bc,rows,exact_bf16,tail", [
+    (1, 1, 1, True, False),     # 1-bit traceback, steps == 1
+    (1, 1, 32, True, False),    # dynamic double buffer, odd transition count
+    (1, 1, 33, False, True),    # even transition count + partial chunk tail
+    (2, 1, 33, True, False),    # 2-bit traceback, double buffer
+    (2, 2, 32, False, True),    # 2-bit traceback, single buffer + partial chunk tail
     (3, 1, 1, True, False),     # steps == 1
     (3, 1, 32, True, False),
     (3, 2, 32, True, False),    # BF16 smem, full fan unroll, 2 CTAs/SM
@@ -528,7 +573,7 @@ def test_native_bindings_refuse_invalid_alignment_shape_and_overlap():
     with pytest.raises(RuntimeError, match="non-negated"):
         ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost._neg_view(), 4, 4, 1)
     with pytest.raises(RuntimeError, match="supports rate"):
-        ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost, 1, 4, 1)
+        ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost, 0, 4, 1)
     with pytest.raises(RuntimeError, match="back shape mismatch"):
         ext.viterbi_a1_fused(tuples, None, table, ctl, back, states, fcost, 6, 4, 1)
     with pytest.raises(RuntimeError, match="int16"):
@@ -548,7 +593,7 @@ def test_native_bindings_refuse_invalid_alignment_shape_and_overlap():
     with pytest.raises(RuntimeError, match="non-negated"):
         ext.viterbi_a2_u8_fused(tuples2, None, codes, vec2, ctl, back7, states, fcost._neg_view(), 7, 4, 1)
     with pytest.raises(RuntimeError, match="supports rate"):
-        ext.viterbi_a2_u8_fused(tuples2, None, codes, vec2, ctl, back7, states, fcost, 2, 4, 1)
+        ext.viterbi_a2_u8_fused(tuples2, None, codes, vec2, ctl, back7, states, fcost, 9, 4, 1)
     with pytest.raises(RuntimeError, match="back shape mismatch"):
         ext.viterbi_a2_u8_fused(tuples2, None, codes, vec2, ctl, back7, states, fcost, 4, 4, 1)
     nibble_backing = torch.zeros(4 * 4 * 512 + 1, device=dev, dtype=torch.uint8)
@@ -601,3 +646,41 @@ def test_cuda_a2_u8_works_under_inference_mode(monkeypatch, rate):
         got_st, got_sse = viterbi_window(targets, indexed, 14, rate, weights=weights, impl="fused")
     assert torch.equal(got_st, ref_st)
     assert got_sse.hex() == ref_sse.hex()
+
+
+@pytest.mark.parametrize("kind,rate", [("a1", 1), ("a1", 2), ("a2_u8", 1), ("a2_u8", 2)])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_cuda_fractional_widths_replay_one_plan_past_a_poisoned_tail(monkeypatch, kind, rate, weighted):
+    """A fractional rate gives each LDLQ block's columns to two rates in widths that vary
+    by block (tessera#2957). One captured plan per shape holds the widest call so far,
+    rounded up to a power of two; every narrower call replays it. The plan's columns past
+    a call's own hold NaN here and never reach the states, the SSE or the non-finite flag."""
+    _require_cuda_ext()
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    wv.window_plan_cache_clear()
+    steps, chunk, widest, graphs = 9, 32, 0, set()
+    try:
+        for cols in (13, 19, 7, 32, 1, 16, 31):
+            targets, table, weights = _inputs(kind, rate, steps, cols, seed=2957 + cols)
+            w = weights if weighted else None
+            ref_st, ref_sse = viterbi_window(targets, table, 14, rate, weights=w, chunk=chunk,
+                                             impl="reference")
+            got_st, got_sse = viterbi_window(targets, table, 14, rate, weights=w, chunk=chunk,
+                                             impl="fused")
+            flag = torch.zeros((), device="cuda", dtype=torch.bool)
+            quiet, none = viterbi_window(targets, table, 14, rate, weights=w, chunk=chunk,
+                                         impl="fused", want_sse=False, nonfinite=flag)
+            assert torch.equal(got_st, ref_st) and got_sse.hex() == ref_sse.hex(), cols
+            assert torch.equal(quiet, ref_st) and none is None and not flag.item(), cols
+            widest = max(widest, cols)
+            plan, = wv._window_maps()[0].values()
+            assert plan.cuda_kind == kind and plan.cols == 1 << (widest - 1).bit_length()
+            graphs.add(plan.graph)
+            for held in (plan.tuples, plan.wrows):
+                if held is not None:
+                    held[:, :, cols:] = float("nan")
+        assert len(graphs) == 2          # 13 captures 16 columns, 19 captures 32
+    finally:
+        wv.window_plan_cache_clear()

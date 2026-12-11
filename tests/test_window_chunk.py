@@ -4,13 +4,16 @@ A weights-only export gives ``viterbi_window`` all columns of a tensor in one
 call. At ``lm_head [248320, 2048]`` the old default of 512 columns asked for a
 65.1 GB traceback. ``chunk=None`` is now ``window_cost.window_chunk``: 512
 columns, or the most columns whose scratch on the path that runs fits
-``WINDOW_CHUNK_BYTES``. The code uses an explicit ``chunk`` as given.
+``window_chunk_bytes(device)`` -- ``WINDOW_CHUNK_BYTES`` off CUDA, a quarter of
+the memory a CUDA device reports free (tessera#2957). The code uses an explicit
+``chunk`` as given.
 
 The CPU tests read the chunk where each entry point gives it to its trellis,
 and run the real chunk policy. A column's scratch, counted from the allocation
-sites, is its traceback (``steps * low`` predecessors: a nibble in the CUDA C++
-kernels to R = 4, one byte to R = 8, then two bytes in CUDA C++ or four in
-torch and Triton), its int64 state column and one fp32 cost front of ``2^L``. The CUDA tests run only on a GPU box.
+sites, is its traceback (``steps * low`` predecessors: R bits in the CUDA C++
+kernels to R = 2 and a nibble to R = 4, one byte to R = 8, then two bytes in
+CUDA C++ or four in torch and Triton), its int64 state column and one fp32 cost
+front of ``2^L``. The CUDA tests run only on a GPU box.
 """
 from __future__ import annotations
 
@@ -30,12 +33,14 @@ class _Stop(Exception):
     pass
 
 
+def _native_row(low, rate):
+    """CUDA C++ traceback bytes per step: R bits to R = 2, a nibble to R = 4, a byte, then int16."""
+    return low * (rate if rate <= 2 else 4 if rate <= 4 else 8 if rate <= 8 else 16) // 8
+
+
 def _column_bytes(steps, window_bits, rate, native=False):
     low = 1 << (window_bits - rate)
-    if rate <= 8:
-        back = low // 2 if native and rate <= 4 else low
-    else:
-        back = low * (2 if native else 4)
+    back = _native_row(low, rate) if native else low * (1 if rate <= 8 else 4)
     return steps * back + steps * 8 + 4 * (1 << window_bits)
 
 
@@ -70,10 +75,15 @@ LM_HEAD_CHUNKS = [
 # (entry, fused kernel, arity, rate, chunk): the reference and Triton store a
 # byte; the CUDA C++ kernels pack R <= 4 in nibbles, so at a1 R = 4 a column is
 # 248320 * (512 + 8) + 4 * 16384 bytes (chunk 33) and at a2_u8 R = 4 a column is
-# 124160 * (512 + 8) + 4 * 16384 bytes (chunk 66).
+# 124160 * (512 + 8) + 4 * 16384 bytes (chunk 66). They pack R = 1 and 2 in R
+# bits, 1024 bytes a step: an a1 column is 248320 * (1024 + 8) + 4 * 16384 bytes
+# (chunk 16, against 2 on the reference's 8192-byte R = 1 rows) and an a2_u8
+# column is 124160 * (1024 + 8) + 4 * 16384 bytes (chunk 33).
 PATHS = ([("encode", None, *case) for case in LM_HEAD_CHUNKS]
          + [("fused", None, *case) for case in LM_HEAD_CHUNKS]
-         + [("fused", "a1", 1, 3, 16), ("fused", "a1", 1, 4, 33),
+         + [("fused", "a1", 1, 1, 16), ("fused", "a1", 1, 2, 16),
+            ("fused", "a2_u8", 2, 1, 33), ("fused", "a2_u8", 2, 2, 33),
+            ("fused", "a1", 1, 3, 16), ("fused", "a1", 1, 4, 33),
             ("fused", "a1", 1, 5, 33), ("fused", "a2_u8", 2, 4, 66),
             ("fused", "a2_u8", 2, 7, 253),
             ("fused", "a1", 1, 9, 239), ("fused", "a1", 1, 10, 429)])
@@ -101,6 +111,292 @@ def test_an_explicit_chunk_is_used_as_given(monkeypatch, entry):
     assert _chunk_of(entry, monkeypatch, tall, vectors, 5, chunk=None) == 33
 
 
+GIB = 1 << 30
+
+
+@pytest.mark.parametrize("free,total,blocks", [
+    (112 * GIB, 120 * GIB, 1),    # unified memory: one 32-column LDLQ block in one chunk
+    (15 * GIB, 16 * GIB, 3),      # a 16 GB card: 15 columns, under the 4 GiB constant's 16
+    (7 * GIB, 8 * GIB, 5),        # an 8 GB card: 7 columns
+    (6 * GIB, 8 * GIB, 6),        # tighter free memory: 6 columns
+])
+def test_a_cuda_budget_is_a_quarter_of_the_memory_its_device_reports_free(monkeypatch, free,
+                                                                           total, blocks):
+    """The CUDA chunk budget reads live free memory, never a platform name or stale snapshot.
+
+    ``blocks`` is the number of chunks a 32-column ``lm_head`` block takes on the
+    a1 R = 1 kernel (1024-byte rows).
+    """
+    dev = torch.device("cuda", 0)
+    current = [free]
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (current[0], total))
+    budget = window_cost.window_chunk_bytes(dev)
+    chunk = window_cost.window_chunk(LM_HEAD_ROWS, 1 << L, 1024, dev)
+    assert budget == free // 4
+    column = _column_bytes(LM_HEAD_ROWS, L, 1, native=True)
+    assert chunk * column <= budget < (chunk + 1) * column
+    assert -(-32 // chunk) == blocks
+    # Later memory pressure shrinks the live default chunk rather than reusing a stale sample.
+    current[0] = 6 * GIB
+    assert window_cost.window_chunk_bytes(dev) == (6 * GIB) // 4
+    assert window_cost.window_chunk(LM_HEAD_ROWS, 1 << L, 1024, dev) == 6
+    for off_cuda in (None, torch.device("cpu"), torch.device("meta")):
+        assert window_cost.window_chunk_bytes(off_cuda) == window_cost.WINDOW_CHUNK_BYTES
+
+
+def test_r1_codex_regressions_default_dtype_bind_growth_and_concurrent_budget(monkeypatch):
+    """Regression coverage for #2957 Codex R1 P0-1, P0-2, P1-3 and P1-4 on CPU."""
+    from types import SimpleNamespace
+    import threading
+    import weakref
+
+    # P0-1: float64 default dtype must route impl="auto" to reference and fail closed on fused.
+    prev_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        targets = torch.tensor([[4096.0], [1.0]], dtype=torch.float32)
+        table = torch.zeros(1 << 4, 1, dtype=torch.float32)
+        table[2, 0] = 1.0
+        st, _ = encode.viterbi_window(targets, table, 4, 1, impl="auto")
+        assert st.squeeze(1).tolist() == [1, 2]
+        with pytest.raises(GrammarError, match="float32"):
+            wv.viterbi_window_fused(targets, table, 4, 1)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    # P0-2 & P1-3: bind pre-validates shapes before copying, records completion on error,
+    # and plan growth releases old plan buffers BEFORE allocating the successor.
+    class Ext:
+        def viterbi_a1_fused(self, tuples, wrows, table, ctl, back, states, final, rate, width, bc):
+            goff, loff, m = ctl.tolist()
+            states[:, loff:loff + m] = 0
+            final[loff:loff + m] = 0.0
+
+    done_calls = []
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: Ext())
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    monkeypatch.setattr(wv._WindowPlan, "capture", lambda plan, *m: None)
+    monkeypatch.setattr(wv._WindowPlan, "record_done", lambda plan: done_calls.append(id(plan)))
+    monkeypatch.setattr(wv._WindowPlan, "drain", lambda plan: None)
+    wv.window_plan_cache_clear()
+    try:
+        vectors = torch.zeros(1 << L, 1)
+        wv.viterbi_window_fused(torch.ones(4, 16), vectors, L, 2, weights=torch.ones(4, 16), chunk=32)
+        plan, = wv._window_maps()[0].values()
+        plan.tuples.fill_(7.0)
+        before_done = len(done_calls)
+        with pytest.raises(RuntimeError):
+            wv.viterbi_window_fused(torch.full((4, 8), 3.0), vectors, L, 2,
+                                    weights=torch.ones(3, 8), chunk=32)
+        assert torch.equal(plan.tuples, torch.full_like(plan.tuples, 7.0)), \
+            "failed bind must not queue a target copy before validating weights"
+        assert len(done_calls) == before_done + 1, \
+            "persistent plan must record completion even when bind raises"
+
+        # P1-3: old traceback buffer must be dead BEFORE successor allocates via torch.empty.
+        old_ref = weakref.ref(plan.back)
+        del plan
+        real_empty = torch.empty
+        saw_dead_before_alloc = []
+
+        def checked_empty(*args, **kwargs):
+            saw_dead_before_alloc.append(old_ref() is None)
+            return real_empty(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "empty", checked_empty)
+            wv.viterbi_window_fused(torch.ones(4, 17), vectors, L, 2,
+                                    weights=torch.ones(4, 17), chunk=32)
+        assert saw_dead_before_alloc and saw_dead_before_alloc[0], \
+            "old plan must be released before allocating its wider successor"
+    finally:
+        wv.window_plan_cache_clear()
+
+    # P1-4: default-chunk cache hit stays stable when live free memory dips slightly,
+    # and cross-thread reservations subtract from another thread's available default budget.
+    wv.window_plan_cache_clear()
+    dev = torch.device("cpu")
+    try:
+        column = _column_bytes(4, L, 2, native=True)
+        # First thread caches a persistent plan sized to 32 columns, recording its retained bytes.
+        with monkeypatch.context() as patch:
+            patch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 32 * column)
+            plan_t1, _ = wv._plan_for_call(
+                device=dev, rows=4, cols=16, arity=1, size=1 << L, rate=2,
+                chunk=32, has_weights=False, cuda_kind="a1", default_chunk=True)
+        assert plan_t1.chunk == 32 and wv._retained_bytes(dev) == plan_t1.buffer_bytes
+        # A second call with default_chunk=True under tighter transient memory still hits plan_t1.
+        with monkeypatch.context() as patch:
+            patch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 6 * column)
+            plan_hit, _ = wv._plan_for_call(
+                device=dev, rows=4, cols=12, arity=1, size=1 << L, rate=2,
+                chunk=6, has_weights=False, cuda_kind="a1", default_chunk=True)
+        assert plan_hit is plan_t1 and plan_hit.chunk == 32
+        # A concurrent second thread sees thread 1's retained bytes against the shared device cap.
+        other_chunks = []
+
+        def worker():
+            wv.window_plan_cache_clear()
+            plans_t2, _ = wv._window_maps()
+            other_ret = max(0, wv._retained_bytes(dev)
+                            - wv._thread_retained_bytes(plans_t2, dev))
+            assert other_ret == plan_t1.buffer_bytes
+            budget = max(0, (plan_t1.buffer_bytes + 3 * column) - other_ret)
+            other_chunks.append(window_cost.window_chunk(4, 1 << L, 1024,
+                                                         dev, budget_bytes=budget))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=10)
+        assert not t.is_alive() and other_chunks == [3]
+    finally:
+        wv.window_plan_cache_clear()
+        assert wv._retained_bytes(dev) == 0
+
+
+def test_r2_codex_regressions_warm_join_worker_exit_and_concurrent_first_plan(monkeypatch):
+    """Regression coverage for #2957 Codex R2 P0-2 warm join and P1-4 exit/in-flight reservation."""
+    from contextlib import nullcontext
+    import gc
+    from types import SimpleNamespace
+    import threading
+
+    class Ext:
+        def viterbi_a1_fused(self, tuples, wrows, table, ctl, back, states, final, rate, width, bc):
+            pass
+
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: Ext())
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    wv.window_plan_cache_clear()
+    dev = torch.device("cpu")
+
+    # 1. P0-2: warm-up failure inside capture() must still join warm onto current stream.
+    events = []
+
+    class FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            events.append(f"{self.name}.wait({other.name})")
+
+    current = FakeStream("current")
+    warm = FakeStream("warm")
+    plan = wv._WindowPlan(
+        device=dev, rows=4, cols=8, arity=1, size=1 << L, rate=2, chunk=8,
+        has_weights=False, owns_input=True, cuda_kind="a1")
+
+    def fail_mid_warm():
+        events.append("step_queued")
+        raise RuntimeError("final launch failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "device", lambda d: nullcontext())
+        patch.setattr(torch.cuda, "current_stream", lambda d: current)
+        patch.setattr(torch.cuda, "Stream", lambda device=None: warm)
+        patch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+        patch.setattr(wv._WindowPlan, "one_batch", lambda self: fail_mid_warm())
+        with pytest.raises(RuntimeError, match="final launch failed"):
+            plan.capture(8)
+    assert events == ["warm.wait(current)", "step_queued", "current.wait(warm)"]
+    del plan
+
+    # 2. P1-4: worker exiting without cache clear must not deadlock scan and must drop retained bytes.
+    def exit_without_clear():
+        wv._plan_for_call(
+            device=dev, rows=4, cols=16, arity=1, size=1 << L, rate=2,
+            chunk=16, has_weights=False, cuda_kind="a1", default_chunk=False)
+
+    t_exit = threading.Thread(target=exit_without_clear)
+    t_exit.start()
+    t_exit.join(timeout=10)
+    assert not t_exit.is_alive()
+    gc.collect()
+    assert wv._retained_bytes(dev) == 0
+
+    # 3. P1-4: two concurrent first-time workers reserve bytes before allocation so worker 2 shrinks,
+    # and a failed allocation releases its in-flight reservation cleanly.
+    column = _column_bytes(64, L, 2, native=True)
+    shared_budget = 7 * column
+    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", shared_budget)
+    monkeypatch.setattr(wv._WindowPlan, "drain", lambda p: None)
+
+    t1_in_alloc = threading.Event()
+    release_t1 = threading.Event()
+    t1_tid = []
+    results = {}
+    real_empty = torch.empty
+
+    def gated_empty(*args, **kwargs):
+        if t1_tid and threading.get_ident() == t1_tid[0] and not t1_in_alloc.is_set():
+            t1_in_alloc.set()
+            assert release_t1.wait(timeout=10)
+        return real_empty(*args, **kwargs)
+
+    def run_worker(tag, hold_alloc=False):
+        try:
+            if hold_alloc:
+                t1_tid.append(threading.get_ident())
+            p, _ = wv._plan_for_call(
+                device=dev, rows=64, cols=16, arity=1, size=1 << L, rate=2,
+                chunk=7, has_weights=False, cuda_kind="a1", default_chunk=True)
+            results[tag] = (p.chunk, p.buffer_bytes)
+        finally:
+            wv.window_plan_cache_clear()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", gated_empty)
+        t1 = threading.Thread(target=run_worker, args=("t1", True))
+        t1.start()
+        assert t1_in_alloc.wait(timeout=10)
+        # While T1 holds its in-flight reservation before publishing, T2 allocates a competing plan.
+        t2 = threading.Thread(target=run_worker, args=("t2", False))
+        t2.start()
+        t2.join(timeout=10)
+        release_t1.set()
+        t1.join(timeout=10)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert results["t1"][0] == 7
+    expected_t2_chunk = max(1, (shared_budget - results["t1"][1]) // column)
+    assert results["t2"][0] == expected_t2_chunk < results["t1"][0]
+    assert results["t1"][1] + results["t2"][1] <= shared_budget
+    assert wv._retained_bytes(dev) == 0
+
+    # Failed allocation releases its in-flight reservation cleanly.
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("oom")))
+        with pytest.raises(RuntimeError, match="oom"):
+            wv._plan_for_call(
+                device=dev, rows=64, cols=16, arity=1, size=1 << L, rate=2,
+                chunk=7, has_weights=False, cuda_kind="a1", default_chunk=True)
+    assert wv._retained_bytes(dev) == 0
+
+
+@pytest.mark.parametrize("entry", ["encode", "fused"])
+def test_both_entry_points_budget_the_targets_device(monkeypatch, entry):
+    """The default chunk is sized from the budget of the device the targets are on."""
+    asked = []
+
+    def budget(device):
+        asked.append(device)
+        return 3 * _column_bytes(LM_HEAD_ROWS, L, 5)
+
+    monkeypatch.setattr(window_cost, "window_chunk_bytes", budget)
+    targets = torch.zeros(LM_HEAD_ROWS, 2)
+    assert _chunk_of(entry, monkeypatch, targets, torch.zeros(1 << L, 1), 5) == 3
+    assert asked == [targets.device]
+
+
 @pytest.mark.parametrize("entry,kind,arity,rate,expected",
                          [path for path in PATHS if path[0] == "fused"])
 def test_every_fused_plan_layout_of_lm_head_fits_the_budget(monkeypatch, entry, kind,
@@ -120,8 +416,7 @@ def test_every_fused_plan_layout_of_lm_head_fits_the_budget(monkeypatch, entry, 
     if kind is None:                                  # Triton: back + front_all
         assert nmax * steps * low + nmax * 4 * (1 << L) <= BUDGET
     else:                                             # CUDA: back + states_buf
-        row = low // 2 if rate <= 4 else low * (2 if rate > 8 else 1)
-        assert nmax * steps * row + nmax * steps * 8 <= BUDGET
+        assert nmax * steps * _native_row(low, rate) + nmax * steps * 8 <= BUDGET
 
 
 #: (arity, bytes of one column at L = 8, R = 3 over 24 rows): 24 * (32 + 8) + 4 * 256
@@ -229,8 +524,13 @@ def _record_chunks(monkeypatch):
 #: kernels pack R <= 4 in nibbles: at a1 R = 4 a column is 64 * (512 + 8) +
 #: 65536 = 98,816 bytes and (4 * 131,584 - 1) // 98,816 = 5; at a2_u8 R = 4 a
 #: column is 32 * (512 + 8) + 65536 = 82,176 bytes and (4 * 98,560 - 1) //
-#: 82,176 = 4.
+#: 82,176 = 4. They pack R = 2 in 2 bits: at a1 R = 2 a column is 64 * (1024 +
+#: 8) + 65536 = 131,584 bytes and (4 * 328,192 - 1) // 131,584 = 9; at a2_u8
+#: R = 2 a column is 32 * (1024 + 8) + 65536 = 98,560 bytes and
+#: (4 * 196,864 - 1) // 98,560 = 7.
 CUDA = [
+    (1, 2, 64 * (4096 + 8) + 65536, 9, "a1"),
+    (2, 2, 32 * (4096 + 8) + 65536, 7, "a2_u8"),
     (1, 4, 64 * (1024 + 8) + 65536, 5, "a1"),
     (1, 5, 64 * (512 + 8) + 65536, 3, "a1"),
     (1, 6, 64 * (256 + 8) + 65536, 3, "a1"),
@@ -248,7 +548,7 @@ def test_cuda_capped_default_chunk_is_the_reference_bit_for_bit(monkeypatch, gra
     monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
     monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
     monkeypatch.setenv(wv._GRAPH_ENV, graph)
-    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 4 * column - 1)   # three columns
+    monkeypatch.setattr(window_cost, "_cuda_chunk_bytes", lambda device: 4 * column - 1)   # three columns
     wv.window_plan_cache_clear()
     g = torch.Generator().manual_seed(2566 + rate)
     targets = torch.randn(64, 11, generator=g).cuda()
@@ -273,13 +573,14 @@ def test_cuda_capped_default_chunk_is_the_reference_bit_for_bit(monkeypatch, gra
     wv.window_plan_cache_clear()
 
 
-@pytest.mark.parametrize("rate,chunk", [(3, 16), (4, 33), (5, 33)])
+@pytest.mark.parametrize("rate,chunk", [(1, 16), (2, 16), (3, 16), (4, 33), (5, 33)])
 def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate, chunk):
     """The issue's rows at 40 columns: the old default took all 40 at 127-254 MB each."""
     _cuda_ext()
     monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
     monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
     monkeypatch.setenv(wv._GRAPH_ENV, "0")
+    monkeypatch.setattr(window_cost, "_cuda_chunk_bytes", lambda device: BUDGET)
     wv.window_plan_cache_clear()
     try:
         g = torch.Generator().manual_seed(rate)
@@ -294,9 +595,66 @@ def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate,
         torch.cuda.synchronize()
         out = states.numel() * states.element_size()
         assert torch.cuda.max_memory_allocated() - base <= BUDGET + out + (16 << 20)
-        assert seen == [chunk]                          # the a1 kernel's nibble or byte traceback
+        assert seen == [chunk]                          # the a1 kernel's 1-, 2-, 4- or 8-bit traceback
         whole, _ = encode.viterbi_window(targets, vectors, L, rate, chunk=40, want_sse=False)
         assert torch.equal(states, whole) and (states >= 0).all()
+    finally:
+        wv.window_plan_cache_clear()
+
+
+def test_a_persistent_plan_holds_every_narrower_call_of_its_shape(monkeypatch):
+    """A fractional rate gives one LDLQ block's columns to two rates in widths that vary
+    by block (tessera#2957). The plan key holds no width: a persistent plan holds the
+    next power of two of columns (or whole chunks), every narrower call of its shape runs
+    on it, and a wider call builds its successor. Each call runs exactly the batches
+    ``_layout`` gives its own width, reads only its own columns -- the columns past them
+    are NaN here -- and gets its own states and SSE back.
+    """
+    from types import SimpleNamespace
+
+    launches, captured = [], []
+
+    class Ext:
+        """The native kernel's ABI: each column's states are its index, its cost its first target."""
+
+        def viterbi_a1_fused(self, tuples, wrows, table, ctl, back, states, final, rate, width, bc):
+            goff, loff, m = ctl.tolist()
+            launches.append((goff, loff, m))
+            assert tuples[:, :, goff:goff + m].isfinite().all()
+            states[:, loff:loff + m] = torch.arange(goff, goff + m)
+            final[loff:loff + m] = tuples[0, 0, goff:goff + m]
+
+    low = 1 << (L - 2)
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: Ext())
+    monkeypatch.setattr(wv, "_L2_BUDGET", 2 * low * 4 * 4)           # four columns a batch
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    monkeypatch.setattr(wv._WindowPlan, "capture", lambda plan, *m: captured.append((plan, m)))
+    monkeypatch.setattr(wv._WindowPlan, "record_done", lambda plan: None)
+    vectors = torch.zeros(1 << L, 1)
+    g = torch.Generator().manual_seed(2957)
+    rows, chunk, widths, ran_on = 3, 6, (13, 9, 16, 3, 1, 17, 11, 6), []
+    wv.window_plan_cache_clear()
+    try:
+        for cols in widths:
+            targets = torch.randn(rows, cols, generator=g)
+            launches.clear()
+            states, sse = wv.viterbi_window_fused(targets, vectors, L, 2, chunk=chunk)
+            assert launches == wv._layout(torch.device("cpu"), low, cols, chunk)[2], cols
+            assert torch.equal(states, torch.arange(cols).expand(rows, cols))
+            expected = sum(float(part.sum()) for part in targets[0].split(chunk))
+            assert sse.hex() == expected.hex()
+            plan, = wv._window_maps()[0].values()
+            ran_on.append(plan)
+            plan.tuples[:, :, cols:] = float("nan")
+        # 13 builds a 16-column plan and 17 an 18-column one (three whole chunks).
+        assert [p.cols for p in ran_on] == [16] * 5 + [18] * 3
+        assert len(set(map(id, ran_on))) == 2
+        # The stub keeps no graph, so every call warms: on its own first batch.
+        assert [m for _, m in captured] == [(min(4, cols),) for cols in widths]
     finally:
         wv.window_plan_cache_clear()
 
@@ -324,11 +682,9 @@ def test_moe_plan_residency_and_lru(monkeypatch, columns):
                                  has_weights=True, cuda_kind=kind,
                                  gvec_rows=256 if arity == 2 else 0)[0]
 
-    keys = [(rows, arity, rate, cols)
+    keys = [(rows, arity, rate, columns)
             for rows in (512, 2048)
-            for arity, rates, cols in ((1, range(2, 9), columns),
-                                       (1, range(2, 6), columns // 2),
-                                       (2, range(3, 9), columns))
+            for arity, rates in ((1, range(2, 9)), (2, range(3, 9)))
             for rate in rates]
     try:
         made = [plan(*key) for key in keys]
@@ -338,7 +694,11 @@ def test_moe_plan_residency_and_lru(monkeypatch, columns):
         if columns == 32:
             assert len(drained) == 0
             assert [plan(*key) for key in keys] == made
-            assert len(plans) == len(made) == 34
+            # The rungs that run R = 2..5 at half width replay the full-width plan.
+            assert all(plan(rows, 1, rate, columns // 2) is plan(rows, 1, rate, columns)
+                       for rows in (512, 2048) for rate in range(2, 6))
+            assert [plan(*key) for key in keys] == made
+            assert len(plans) == len(made) == 26
             for rows in range(1, 65 - len(keys)):
                 plan(rows, 1, 8, 1)
             assert plan(*keys[0]) is made[0]
