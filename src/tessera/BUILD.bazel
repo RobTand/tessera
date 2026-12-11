@@ -3503,6 +3503,7 @@ ts_py_library(
         "window_viterbi.py",
     ],
     data = [
+        "csrc/hip_compat.cuh",
         "csrc/window_viterbi.cu",
     ],
     deps = [

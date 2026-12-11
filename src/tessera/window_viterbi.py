@@ -120,9 +120,9 @@ class IndexedWindowTable:
 
 #: Producer-only CUDA C++ fused window Viterbi source (relative to ``tessera``).
 _CUDA_SOURCE_REL = "csrc/window_viterbi.cu"
-#: The HIP spellings of the CUDA idioms in every producer ``.cu``; a ROCm
-#: build force-includes it and a CUDA build never reads it (tessera#481).
-_HIP_COMPAT = "hip_compat.cuh"
+#: The HIP spellings of the CUDA idioms in every producer ``.cu``, beside each
+#: of them; a ROCm build force-includes it and a CUDA build never reads it (tessera#481).
+_HIP_COMPAT = Path("csrc/hip_compat.cuh")
 _CUDA_EXT_LOCK = threading.Lock()
 _CUDA_EXT_CACHE: dict[str, tuple[str, object]] = {}
 
@@ -225,7 +225,7 @@ def _load_cuda_extension(
     if compiler is None or ninja is None:
         missing = [n for n, p in (("hipcc" if hip else "nvcc", compiler), ("ninja", ninja)) if p is None]
         return "no_toolchain", f"missing {', '.join(missing)}"
-    sources = [src_path, src_path.with_name(_HIP_COMPAT)] if hip else [src_path]
+    sources = [src_path, src_path.with_name(_HIP_COMPAT.name)] if hip else [src_path]
     with _CUDA_PATH_LOCK:
         saved = {name: os.environ.get(name) for name in ("PATH", "PYTORCH_ROCM_ARCH")}
         try:
@@ -252,7 +252,7 @@ def _load_cuda_extension(
                     if hip:
                         for path in sources:
                             shutil.copyfile(path, build_dir / path.name)
-                    cflags, cuda_cflags = _native_flags(target, build_dir / _HIP_COMPAT)
+                    cflags, cuda_cflags = _native_flags(target, build_dir / _HIP_COMPAT.name)
                     mod = load(
                         name=mod_name,
                         sources=[str(build_dir / src_path.name if hip else src_path)],

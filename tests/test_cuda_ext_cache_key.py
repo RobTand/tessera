@@ -140,3 +140,11 @@ def test_a_hip_build_targets_the_device_arch_without_contraction(tmp_path, monke
     count = len(calls)
     refused = status()
     assert refused[0] == "no_toolchain" and "wave32" in refused[1] and len(calls) == count
+
+
+@pytest.mark.parametrize("module", [window_viterbi, lut_fused, tcq_fused], ids=lambda m: m.__name__)
+def test_the_hip_header_ships_beside_each_producer_source(module):
+    """A HIP build reads ``hip_compat.cuh`` from beside the ``.cu`` it compiles, so the header is
+    data of ``window_viterbi``.  Bazel runfiles hold only declared data, so this fails there when
+    the BUILD target leaves the header out (tessera#481)."""
+    assert module._cuda_source_path().with_name(Path(window_viterbi._HIP_COMPAT).name).is_file()
