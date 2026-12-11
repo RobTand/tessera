@@ -966,11 +966,10 @@ def _fan_tile(fan: int, low: int, bl: int, bc: int, warps: int, props,
 
 def _back_row(cuda_kind, fan: int, low: int):
     """Return the number of elements and their dtype for one traceback row."""
-    if cuda_kind is not None:
-        if fan > 256:
-            return low, torch.int16
-        return traceback_row_bytes(fan, low, nibble=fan <= 16), torch.uint8
-    return low, traceback_dtype(fan)
+    if cuda_kind is None:
+        return low, traceback_dtype(fan)
+    row = traceback_row_bytes(fan, low, native=True)
+    return (row // 2, torch.int16) if fan > 256 else (row, torch.uint8)
 
 
 def _back_row_bytes(cuda_kind, fan: int, low: int) -> int:

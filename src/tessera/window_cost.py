@@ -23,11 +23,21 @@ def traceback_dtype(fan: int) -> torch.dtype:
     return torch.uint8 if fan <= 256 else torch.int32
 
 
-def traceback_row_bytes(fan: int, low: int, *, nibble: bool = False) -> int:
+def traceback_bits(fan: int, *, native: bool = False) -> int:
+    """Bits one stored predecessor takes on a window Viterbi path.
+
+    The reference and Triton store ``traceback_dtype``. Native CUDA packs a
+    nibble through ``fan = 16``, a byte through ``fan = 256``, then 16 bits.
+    ``pred_bits`` in ``csrc/window_viterbi.cu`` states the same rule.
+    """
+    if not native:
+        return 8 * traceback_dtype(fan).itemsize
+    return 4 if fan <= 16 else 8 if fan <= 256 else 16
+
+
+def traceback_row_bytes(fan: int, low: int, *, native: bool = False) -> int:
     """Traceback bytes per step and column on one window Viterbi path."""
-    if nibble:
-        return low // 2
-    return low * traceback_dtype(fan).itemsize
+    return low * traceback_bits(fan, native=native) // 8
 
 
 def require_window_chunk(chunk: int) -> int:

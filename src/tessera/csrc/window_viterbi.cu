@@ -61,6 +61,47 @@ __device__ __forceinline__ float bf16_u16_to_f32(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
 }
 
+// Bits one stored predecessor takes: a nibble through 2^R = 16, a byte through 2^R = 256,
+// then a 16-bit word (viterbi_wide_kernel).  window_cost.traceback_bits states the same rule.
+__host__ __device__ constexpr int pred_bits(int rate) {
+    return rate <= 4 ? 4 : rate <= 8 ? 8 : 16;
+}
+
+// Store one thread's K consecutive class predecessors (classes li0 .. li0 + K - 1, li0 = K * lt)
+// in a traceback row: a byte each, or packed least significant first into one K * BITS-bit word
+// at word index lt.  Each thread writes whole bytes that no other thread writes.
+template <int BITS, int K>
+__device__ __forceinline__ void store_preds(uint8_t* row, int lt, int li0, const uint8_t (&p)[K]) {
+    if constexpr (BITS == 8) {
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            row[li0 + k] = p[k];
+        }
+    } else {
+        constexpr int WORD = K * BITS;
+        static_assert(WORD == 8 || WORD == 16 || WORD == 32, "a thread packs whole bytes of predecessors");
+        using W = std::conditional_t<WORD == 8, uint8_t, std::conditional_t<WORD == 16, uint16_t, uint32_t>>;
+        uint32_t word = 0;
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            word |= static_cast<uint32_t>(p[k]) << (BITS * k);
+        }
+        reinterpret_cast<W*>(row)[lt] = static_cast<W>(word);
+    }
+}
+
+// The predecessor of class li in the row at col + row_off that store_preds wrote.
+template <int BITS>
+__device__ __forceinline__ int load_pred(const uint8_t* col, int64_t row_off, int li) {
+    if constexpr (BITS == 8) {
+        return col[row_off + li];
+    } else {
+        constexpr int PER_BYTE_LOG2 = BITS == 4 ? 1 : BITS == 2 ? 2 : 3;
+        const uint8_t byte = col[row_off + (li >> PER_BYTE_LOG2)];
+        return (byte >> (BITS * (li & ((1 << PER_BYTE_LOG2) - 1)))) & ((1 << BITS) - 1);
+    }
+}
+
 bool ranges_overlap(const torch::Tensor& a, const torch::Tensor& b) {
     const size_t na = static_cast<size_t>(a.numel()) * a.element_size();
     const size_t nb = static_cast<size_t>(b.numel()) * b.element_size();
@@ -182,8 +223,8 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
     static_assert(K * THREADS == LOW, "THREADS must divide LOW");
     static_assert(K == 2 || K == 4, "vectorized loads, stores and nibble packing cover K in {2, 4}");
     static_assert(K <= FAN, "K <= FAN guarantees all K states share one pidx");
-    constexpr bool NIBBLE = (FAN <= 16);
-    constexpr int BACK_ROW_BYTES = NIBBLE ? (LOW / 2) : LOW;
+    constexpr int BITS = pred_bits(RATE);
+    constexpr int BACK_ROW_BYTES = LOW * BITS / 8;
     constexpr int SHR_SHIFT = kWindowBits - 2 * RATE;
     constexpr int BUFS = S::DBL_BUF ? 2 : 1;
     using Vec = std::conditional_t<K == 4, float4, float2>;
@@ -231,17 +272,8 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
             best_s[0][c][li] = (li == 0) ? 0.0f : INFINITY;
         }
         if (cl < m) {
-            uint8_t* b0 = back + static_cast<int64_t>(loff + cl) * stride_col_back;
-            if constexpr (NIBBLE && K == 2) {
-                b0[tid] = 0;
-            } else if constexpr (NIBBLE) {
-                reinterpret_cast<uint16_t*>(b0)[tid] = 0;
-            } else {
-                #pragma unroll
-                for (int k = 0; k < K; ++k) {
-                    b0[li0 + k] = 0;
-                }
-            }
+            const uint8_t zero[K] = {};
+            store_preds<BITS, K>(back + static_cast<int64_t>(loff + cl) * stride_col_back, tid, li0, zero);
         }
     }
 
@@ -378,21 +410,8 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
             }
             std::memcpy(&best_s[nxt][c][li0], &v, sizeof(Vec));
             if (cl < m) {
-                uint8_t* brow = back + static_cast<int64_t>(loff + cl) * stride_col_back + row_off;
-                if constexpr (NIBBLE && K == 2) {
-                    brow[tid] = static_cast<uint8_t>((p_acc[c][1] << 4) | p_acc[c][0]);
-                } else if constexpr (NIBBLE) {
-                    reinterpret_cast<uint16_t*>(brow)[tid] = static_cast<uint16_t>(
-                        static_cast<uint16_t>(p_acc[c][0])
-                        | (static_cast<uint16_t>(p_acc[c][1]) << 4)
-                        | (static_cast<uint16_t>(p_acc[c][2]) << 8)
-                        | (static_cast<uint16_t>(p_acc[c][3]) << 12));
-                } else {
-                    #pragma unroll
-                    for (int k = 0; k < K; ++k) {
-                        brow[li0 + k] = p_acc[c][k];
-                    }
-                }
+                store_preds<BITS, K>(back + static_cast<int64_t>(loff + cl) * stride_col_back + row_off,
+                                     tid, li0, p_acc[c]);
             }
         }
         __syncthreads();
@@ -495,13 +514,7 @@ __global__ void __launch_bounds__(S::THREADS, S::MIN_BLOCKS) viterbi_a1_kernel(
             for (int t = steps - 1; t >= 0; --t) {
                 states_out[static_cast<int64_t>(t) * nmax + lcol] = static_cast<int64_t>(s);
                 const int lowbits = s >> RATE;
-                int p;
-                if constexpr (NIBBLE) {
-                    const uint8_t byte = bcol[static_cast<int64_t>(t) * BACK_ROW_BYTES + (lowbits >> 1)];
-                    p = (lowbits & 1) ? (byte >> 4) : (byte & 0xF);
-                } else {
-                    p = static_cast<int>(bcol[static_cast<int64_t>(t) * BACK_ROW_BYTES + lowbits]);
-                }
+                const int p = load_pred<BITS>(bcol, static_cast<int64_t>(t) * BACK_ROW_BYTES, lowbits);
                 s = (p << (kWindowBits - RATE)) | lowbits;
             }
         }
@@ -977,15 +990,14 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
     constexpr int BF = S::BF;
     constexpr int LT = LOW / K;
     constexpr int F_PER = S::FAN / BF;
-    constexpr bool NIBBLE = S::FAN <= 16;
-    constexpr int BACK_ROW_BYTES = NIBBLE ? (LOW / 2) : LOW;
+    constexpr int BITS = pred_bits(RATE);
+    constexpr int BACK_ROW_BYTES = LOW * BITS / 8;
     using Vt = std::conditional_t<ARITY == 1, float, float2>;
     static_assert(ARITY == 1 || ARITY == 2, "arity 1 reads an FP32 table, arity 2 uint8 codes");
     static_assert(BF * LT == THREADS && F_PER * BF == S::FAN, "THREADS splits classes and fan exactly");
-    static_assert(BF == 1 || K == 1, "a fan partition owns one class");
+    static_assert(BF == 1 || (K == 1 && BITS == 8), "a fan partition owns one class and stores a byte");
     static_assert(K == 1 || K == 2 || K == 4, "code loads, minima stores and nibble packing cover K in {1, 2, 4}");
     static_assert(K <= S::FAN, "K <= FAN keeps a thread's K states in one predecessor class");
-    static_assert(!NIBBLE || K >= 2, "a nibble-packed backpointer byte holds two classes of one thread");
     static_assert(LOW >= 64 && THREADS <= 1024, "final-step reduction scratch needs 64 floats per column");
     static_assert(kStates <= (1 << 23), "state index must fit in normal-float mantissa bits");
 
@@ -1132,23 +1144,9 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
                     std::memcpy(&v, b_acc[c], sizeof(Vec));
                     std::memcpy(&best_s[nxt][c][li0], &v, sizeof(Vec));
                 }
-                const int cl = c_local0 + c;
-                if (cl < m) {
-                    uint8_t* brow = back + static_cast<int64_t>(loff + cl) * stride_col_back + row_off;
-                    if constexpr (NIBBLE && K == 2) {
-                        brow[lt] = static_cast<uint8_t>((p_acc[c][1] << 4) | p_acc[c][0]);
-                    } else if constexpr (NIBBLE) {
-                        reinterpret_cast<uint16_t*>(brow)[lt] = static_cast<uint16_t>(
-                            static_cast<uint16_t>(p_acc[c][0])
-                            | (static_cast<uint16_t>(p_acc[c][1]) << 4)
-                            | (static_cast<uint16_t>(p_acc[c][2]) << 8)
-                            | (static_cast<uint16_t>(p_acc[c][3]) << 12));
-                    } else {
-                        #pragma unroll
-                        for (int k = 0; k < K; ++k) {
-                            brow[li0 + k] = p_acc[c][k];
-                        }
-                    }
+                if (c_local0 + c < m) {
+                    store_preds<BITS, K>(back + static_cast<int64_t>(loff + c_local0 + c) * stride_col_back + row_off,
+                                         lt, li0, p_acc[c]);
                 }
             }
         } else {
@@ -1276,13 +1274,7 @@ __global__ void __launch_bounds__(S::THREADS, 2) viterbi_fan_kernel(
             for (int t = steps - 1; t >= 0; --t) {
                 states_out[static_cast<int64_t>(t) * nmax + lcol] = static_cast<int64_t>(s);
                 const int lowbits = s >> RATE;
-                int p;
-                if constexpr (NIBBLE) {
-                    const uint8_t byte = bcol[static_cast<int64_t>(t) * BACK_ROW_BYTES + (lowbits >> 1)];
-                    p = (lowbits & 1) ? (byte >> 4) : (byte & 0xF);
-                } else {
-                    p = static_cast<int>(bcol[static_cast<int64_t>(t) * BACK_ROW_BYTES + lowbits]);
-                }
+                const int p = load_pred<BITS>(bcol, static_cast<int64_t>(t) * BACK_ROW_BYTES, lowbits);
                 s = (p << (kWindowBits - RATE)) | lowbits;
             }
         }
@@ -1584,11 +1576,11 @@ Launch checked_launch(
                 && nmax64 >= 0 && nmax64 <= kMaxDim,
                 "tensor dimensions exceed int32 kernel bounds");
     TORCH_CHECK(width >= 0 && width <= nmax64, "width must be in [0, nmax]");
-    const int low = kStates >> rate;
-    const bool nibble = (int64_t{1} << rate) <= 16;
-    TORCH_CHECK(back.size(1) == steps64 && back.size(2) == (nibble ? low / 2 : low),
+    const int bits = pred_bits(static_cast<int>(rate));
+    TORCH_CHECK(back.size(1) == steps64
+                && back.size(2) * back.element_size() == int64_t{kStates >> rate} * bits / 8,
                 "back shape mismatch for arity-", arity, " rate ", rate);
-    if (nibble || rate > 8) {
+    if (bits != 8) {
         TORCH_CHECK(reinterpret_cast<uintptr_t>(back.data_ptr()) % 2 == 0,
                     "back buffer must be 2-byte aligned");
     }
