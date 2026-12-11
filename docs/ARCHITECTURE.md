@@ -14,7 +14,7 @@ The sidecar declares `embedding_gather` and one `embed_tokens` role in a standar
 Each rank keeps the bits for its original vocabulary rows and the WINDOW history at its cut.
 Each lookup reads the window ending at the requested tuple. T4 selects the row within the E2M1 pair and applies the LUT16 group scale using a pre-registered `group_offsets` buffer (priced in `EmbeddingLayout.resident_bytes`, avoiding per-call `torch.arange` allocation during CUDA-graph capture).
 T8 and T16 apply the channel scale. The reader checks the BODY bit count, the LUT scale count and each index in a short LUT before taking a rank slice.
-The gather casts the result to the embedding output dtype.
+The exporter and loader use the same embedding layout check. It refuses release positions, rotations and rank-one diagonal factors that the packed gather cannot apply. The gather casts the result to the embedding output dtype.
 vLLM masks nonlocal IDs and reduces rank outputs. The loader's forward hook checks the global range and resolves lazy-negative ID views before the compiled mask reads them. Padding has no wire rows.
 
 The manifest counts the serialized container and each rank's resident tensor bytes. Pricing rounds the vocabulary up to a multiple of 64 and divides it evenly across TP ranks.

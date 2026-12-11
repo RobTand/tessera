@@ -7,7 +7,6 @@ from ..compact_prep import _nibble_at, _window_codes, _window_cut_state, gather_
 from ..embedding_layout import EmbeddingLayout
 from ..vocab_geometry import embedding_partition, require_untied_embedding
 from .._encode_tables import grid_vector_table
-from ..lane_planes import require_no_post_decode_transforms
 from ..planes import PlaneKind
 from ..wire import scales_from_lut, unpack_fp16
 from .scheme import STRUCTURE_EMBEDDING, parse_compact_blob_for_scheme
@@ -34,8 +33,6 @@ class EmbeddingShard(torch.nn.Module):
     def __init__(self, meta, start, stop, device, dtype):
         super().__init__()
         layout = EmbeddingLayout(meta, start, stop)
-        require_no_post_decode_transforms(release_positions=meta.release_positions,
-                                         diagonals=meta.has_diagonals, rotation=meta.rotation)
         self.rows, self.columns = stop - start, meta.columns
         self.dtype = dtype
         self.arity, self.phase = meta.grid.arity, start % meta.grid.arity
