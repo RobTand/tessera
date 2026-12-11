@@ -503,7 +503,7 @@ def fused_available() -> bool:
 #: HIP second: the AMDGCN lane multiply ``v_mul_f32``, opaque for the same
 #: reason, under that backend's register class.  On gfx1201 (Triton 3.7.0,
 #: ROCm 7.2.4) the window, TCQ and LUT kernels it compiles hold no float
-#: multiply-add (``tests/csrc/check_hip_producer_isa.py --triton-cache``) and
+#: multiply-add (``tests/csrc/check_hip_producer_isa.py --triton-hsaco``) and
 #: match the reference bit for bit (tessera#481).
 _MUL_ASM_NVPTX = ("mul.f32 $0, $1, $2;", "=f,f,f")
 _MUL_ASM_HIP = ("v_mul_f32 $0, $1, $2;", "=v,v,v")

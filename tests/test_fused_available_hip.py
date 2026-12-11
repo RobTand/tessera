@@ -82,7 +82,7 @@ def test_the_hip_build_selects_the_amdgcn_spelling(monkeypatch):
     ``_mul_asm`` is what ``_build`` splices into ``_mul``; on a ROCm build it
     must answer the AMDGCN lane multiply under that backend's register class,
     never the NVPTX template whose ``"f"`` constraint aborts the Triton JIT on
-    gfx1201.  ``tests/csrc/check_hip_producer_isa.py --triton-cache`` audits
+    gfx1201.  ``tests/csrc/check_hip_producer_isa.py --triton-hsaco`` audits
     the code objects that spelling compiles to.
     """
     monkeypatch.setattr(torch.version, "hip", "7.2.4", raising=False)

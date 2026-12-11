@@ -3,10 +3,10 @@
 Native: build ``window_viterbi.cu``, ``lut_fused.cu`` and ``tcq_viterbi.cu`` for ``arch``
 through ``window_viterbi._load_cuda_extension`` (the loader and flags the encoder runs)
 and audit the code object inside each built library.  No device is needed.
-Triton: ``--triton-cache DIR`` also audits every code object there of a kernel that the
-three modules' ``_build`` returns.  Other Triton kernels in the cache (wire packing, for
-example) are not cost arithmetic; an integer division by a runtime value lowers to a float
-reciprocal and an FMA there, exactly.
+Triton: ``--triton-hsaco PATH...`` also audits each named code object of a kernel that the
+three modules' ``_build`` returns (a Triton cache keeps ``<hash>/<kernel>.hsaco``; the caller
+lists them).  Other Triton kernels (wire packing, for example) are not cost arithmetic; an
+integer division by a runtime value lowers to a float reciprocal and an FMA there, exactly.
 
 Each kernel must hold no float multiply-add (``v_fma*``, ``v_fmac*``, ``v_mad*_f*``,
 ``v_dot*``, the dual-issue and SALU spellings) and no legacy or DX9-zero multiply,
@@ -124,18 +124,18 @@ def cost_kernels():
     return {getattr(kernel, "fn", kernel).__name__ for kernel in built}
 
 
-def triton_code_objects(root, names):
-    """Every ``*.hsaco`` under ``root`` of a kernel in ``names``; none is a failure."""
-    objects = sorted(path for path in root.rglob("*.hsaco") if path.stem in names)
+def triton_code_objects(paths, names):
+    """The code objects in ``paths`` of a kernel in ``names``; none is a failure."""
+    objects = sorted(path for path in paths if path.suffix == ".hsaco" and path.stem in names)
     if not objects:
-        raise SystemExit(f"--triton-cache {root}: no code object of {sorted(names)}, so nothing would be audited")
+        raise SystemExit(f"--triton-hsaco: no code object of {sorted(names)}, so nothing would be audited")
     return objects
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", help="bare gfx target, e.g. gfx1201")
-    parser.add_argument("--triton-cache", type=Path, help="also audit every *.hsaco under this directory")
+    parser.add_argument("--triton-hsaco", type=Path, nargs="+", help="also audit these Triton code objects")
     args = parser.parse_args()
     src = Path(__file__).resolve().parents[2] / "src"
     sys.path.insert(0, str(src))
@@ -156,7 +156,7 @@ def main():
             got, bad = audit(code_object(Path(module.__file__), args.arch, tmp), args.arch, dynamic, source)
             rows += got
             failures += bad
-        for hsaco in triton_code_objects(args.triton_cache, cost_kernels()) if args.triton_cache else ():
+        for hsaco in triton_code_objects(args.triton_hsaco, cost_kernels()) if args.triton_hsaco else ():
             got, bad = audit(hsaco, args.arch, (), f"triton:{hsaco.parent.name}", spills_fail=False)
             rows += got
             failures += bad
