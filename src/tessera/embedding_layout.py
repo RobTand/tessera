@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .manifest import BodyKind, ScalePlaneKind
+from .shard_geometry import require_no_post_decode_transforms
 from .unit_codec import ParsedMetadata
 
 
@@ -15,6 +16,8 @@ class EmbeddingLayout:
 
     def __post_init__(self):
         meta = self.meta
+        require_no_post_decode_transforms(release_positions=meta.release_positions,
+                                         diagonals=meta.has_diagonals, rotation=meta.rotation)
         if not 0 <= self.start <= self.stop <= meta.rows:
             raise ValueError(f"embedding rows [{self.start}, {self.stop}) outside vocabulary {meta.rows}")
         if meta.body != BodyKind.WINDOW or not 1 <= meta.manifest.window_bits <= 16:

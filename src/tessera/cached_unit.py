@@ -39,7 +39,7 @@ from .wire_recipes import WireRecipe, served_recipe
 from .grammar import bresenham_rate_schedule
 from .manifest import BodyKind, ContainerClass, RotationState, body_rate_cap
 from .checkpoint_identity import unique_json_pairs
-from .structure import STRUCTURE_DENSE, STRUCTURES
+from .structure import EMBEDDING_OWNERS, STRUCTURE_DENSE, STRUCTURES
 from . import tensor_digest
 from .tensor_digest import digest_host_tensor, host_fingerprint, tensor_identity
 from .unit_artifact import _reach_attrs, build_unit_artifact, encoder_profile_id
@@ -498,16 +498,18 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
         raise ValueError("cached unit projection geometry disagrees with source identity")
     artifact = parse(blob)
     manifest = artifact.manifest
-    if projected or "dense_role" in identity or "dense_slice" in identity:
-        if projected:
-            unit_id = identity["projection"]["tensor"]
-        elif "dense_role" in identity:
-            unit_id = identity["dense_role"]["wire_unit_id"]
-        else:
-            unit_id = identity["unit"]
-        if manifest.branch.unit_id != unit_id:
-            raise ValueError(f"cached unit wire unit_id {manifest.branch.unit_id!r} "
-                             f"differs from planned unit {unit_id!r}")
+    unit_id = manifest.branch.unit_id
+    if projected:
+        unit_id = identity["projection"]["tensor"]
+    elif "dense_role" in identity:
+        unit_id = identity["dense_role"]["wire_unit_id"]
+    elif "dense_slice" in identity:
+        unit_id = identity["unit"]
+    elif identity["unit"] in EMBEDDING_OWNERS:
+        unit_id = identity["unit"] + ".weight"
+    if manifest.branch.unit_id != unit_id:
+        raise ValueError(f"cached unit wire unit_id {manifest.branch.unit_id!r} "
+                         f"differs from planned unit {unit_id!r}")
     recipe_spec = identity["recipe"]
     grid = grid_for_name(recipe_spec["grid"])
     q256 = recipe_spec["q256"]
@@ -583,7 +585,7 @@ def _check_wire(blob: bytes, identity: dict) -> ParsedArtifact:
 def make_unit_record(blob: bytes, identity: dict, *, filename: str) -> dict:
     """Record a just-produced unit using the same validator as export intake."""
     _check_wire(blob, identity)
-    return {"file": _unit_file(filename), "blob_sha256": hashlib.sha256(blob).hexdigest(),
+    return {"file": _unit_file(filename, absolute=True), "blob_sha256": hashlib.sha256(blob).hexdigest(),
             "blob_bytes": len(blob), "identity": _json_copy(identity)}
 
 
@@ -625,15 +627,18 @@ def _observed_wire_reader():
 ObservedWire, _observed_digest = _observed_wire_reader()
 
 
+def _check_blob(blob, record, observed_wire):
+    digest = hashlib.sha256(blob).hexdigest() if observed_wire is None else _observed_digest(blob, observed_wire)
+    if record["blob_bytes"] != len(blob) or record["blob_sha256"] != digest:
+        raise ValueError(f"{record['file']}: cached unit blob size/sha256 mismatch")
+
+
 def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
                         observed_wire: ObservedWire | None) -> ParsedArtifact:
     if set(record) != {"file", "blob_sha256", "blob_bytes", "identity"}:
         raise ValueError("cached unit record has missing or unknown fields")
     _unit_file(record["file"], absolute=True)
-    digest = None if observed_wire is None else _observed_digest(blob, observed_wire)
-    if record["blob_bytes"] != len(blob) or record["blob_sha256"] != (
-            digest if digest is not None else hashlib.sha256(blob).hexdigest()):
-        raise ValueError("cached unit blob size/sha256 mismatch")
+    _check_blob(blob, record, observed_wire)
     observed = record["identity"]
     if not isinstance(observed, dict) or set(observed) != set(expected_identity):
         raise ValueError(f"{expected_identity['unit']}: cached unit input identity fields differ")
@@ -701,10 +706,10 @@ def _manifest_sha256(manifest: dict) -> str:
         manifest, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def _require_unit_coverage(units, expected_units):
+def _require_unit_coverage(units, expected_units, optional_units):
     if not isinstance(units, dict):
         raise ValueError("cached unit bundle needs a unit roster")
-    expected_units = set(expected_units)
+    expected_units = set(expected_units) | (units.keys() & optional_units)
     if units.keys() != expected_units:
         raise ValueError("cached unit bundle coverage differs from the complete producer plan: "
                          f"missing {sorted(expected_units - units.keys())}, "
@@ -715,7 +720,8 @@ class CachedUnitBundle:
     """Closed unit roster; all filenames/source bindings checked before reads."""
 
     def __init__(self, manifest: dict, directory: Path, expected_units: set[str], source: dict,
-                 *, encoder_source_proof_mode: str = "strict", authority: ReuseAuthority | None = None):
+                 *, optional_units=frozenset(), encoder_source_proof_mode: str = "strict",
+                 authority: ReuseAuthority | None = None):
         if encoder_source_proof_mode not in ("strict", "permissive"):
             raise ValueError("cached unit encoder_source_proof_mode must be strict or permissive")
         if authority is not None and not isinstance(authority, ReuseAuthority):
@@ -755,17 +761,19 @@ class CachedUnitBundle:
         self.encoder_adoptions = {}
         self.served_activation_policy, self.served_activations = None, {}
         if composed:
-            self._bind_composed(manifest, expected_units)
+            self._bind_composed(manifest, expected_units, optional_units)
             self.manifest_sha256 = _manifest_sha256(manifest)
             return
         units = manifest["units"]
-        _require_unit_coverage(units, expected_units)
+        _require_unit_coverage(units, expected_units, optional_units)
         self.roots = {"legacy": self.directory}
         self.unit_roots = dict.fromkeys(units, "legacy")
         if rooted:
             self._bind_rooted(manifest, units)
         files = set()
         for key, record in units.items():
+            if type(record.get("blob_bytes")) is not int or record["blob_bytes"] < 0:
+                raise ValueError(f"{key}: cached unit blob_bytes must be a nonnegative integer")
             name = _unit_file(record["file"], absolute=not rooted)
             location = self.roots[self.unit_roots[key]] / name
             if location in files:
@@ -777,8 +785,12 @@ class CachedUnitBundle:
         self.manifest_sha256 = _manifest_sha256(manifest)
 
     def read(self, key: str) -> tuple[bytes, dict]:
+        return self.read_observed(key)[:2]
+
+    def read_observed(self, key: str) -> tuple[bytes, dict, ObservedWire]:
+        """Read and hash once. The wire verifier can reuse the observation."""
         if self.children:
-            return self.children[key].read(key)
+            return self.children[key].read_observed(key)
         record = self.units[key]
         path = self.roots[self.unit_roots[key]] / record["file"]
         descriptor = _open_following_no_link(path)
@@ -787,16 +799,16 @@ class CachedUnitBundle:
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"cached unit file is not a regular file: {path}")
             if info.st_size != record["blob_bytes"]:
-                raise ValueError("cached unit blob size/sha256 mismatch")
+                raise ValueError(f"{path}: cached unit blob size/sha256 mismatch")
             with open(descriptor, "rb", closefd=False) as wire:
                 blob = wire.read(info.st_size + 1)
         finally:
             os.close(descriptor)
-        if len(blob) != record["blob_bytes"]:
-            raise ValueError("cached unit blob size/sha256 mismatch")
-        return blob, record
+        observation = ObservedWire(blob)
+        _check_blob(blob, record, observation)
+        return blob, record, observation
 
-    def _bind_composed(self, manifest, expected_units):
+    def _bind_composed(self, manifest, expected_units, optional_units):
         """Join independently completed child manifests without changing receipts."""
         descriptors = manifest["children"]
         if not isinstance(descriptors, list) or not descriptors:
@@ -867,7 +879,7 @@ class CachedUnitBundle:
                              "warnings": child.warnings,
                              "served_activation_policy": child.served_activation_policy,
                              "served_activations": child.served_activations})
-        _require_unit_coverage(units, expected_units)
+        _require_unit_coverage(units, expected_units, optional_units)
         self.units, self.children = units, owners
         # The caller still owns the parsed parent document. Keep its small
         # provenance dictionaries from changing after manifest_sha256 is set.
@@ -945,16 +957,24 @@ class CachedUnitBundle:
         policy_bound, served = manifest["served_activation_policy"], manifest["served_activations"]
         if not isinstance(served, dict) or not set(served) <= set(units):
             raise ValueError("rooted cached unit served activation coverage differs")
+        if any(name in EMBEDDING_OWNERS for name in served):
+            raise ValueError("weight-only embedding cannot bind a served activation scale")
         if policy_bound is None:
             # Sliced receipts bind the static scale when the plan requires one.
             adopted = (units[name]["identity"] for name in adoptions)
             added_a4 = any(identity.get("recipe", {}).get("grid") == "E2M1x2"
+                           and identity["unit"] not in EMBEDDING_OWNERS
                            and ("dense_slice" not in identity or "input_global_scale" in identity)
                            for identity in adopted)
             if served or added_a4:
                 raise ValueError("served activation values lack their bound policy")
         else:
-            expected = judge.served_activations(_bound_document(policy_bound), adoptions, units)
+            activation_adoptions = {name: value for name, value in adoptions.items()
+                                    if name not in EMBEDDING_OWNERS}
+            activation_units = {name: value for name, value in units.items()
+                                if name not in EMBEDDING_OWNERS}
+            expected = judge.served_activations(
+                _bound_document(policy_bound), activation_adoptions, activation_units)
             if served != expected:
                 raise ValueError("selected served activations differ from bound executed groups")
         self.served_activation_policy, self.served_activations = policy_bound, _json_copy(served)
@@ -987,13 +1007,32 @@ class CachedUnitBundle:
                 raise ValueError(f"{name}: exported activation scale differs from the bound served policy")
 
 
+def _read_regular_file_bytes(path: Path, *, error_message: str) -> bytes:
+    """Open ``path`` without following any symlink component and read a regular file."""
+    try:
+        descriptor = _open_following_no_link(path)
+    except ValueError as error:
+        raise ValueError(f"{error_message}: {path}") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{error_message}: {path}")
+        with open(descriptor, "rb", closefd=False) as handle:
+            return handle.read()
+    finally:
+        os.close(descriptor)
+
+
 def _bound_document(bound):
     if not isinstance(bound, dict) or set(bound) != {"path", "sha256"}:
         raise ValueError("cached unit authority needs an exact path/SHA256 binding")
-    path = Path(bound["path"])
-    if not path.is_absolute() or path.is_symlink():
+    raw_path = bound["path"]
+    if (not isinstance(raw_path, str) or not raw_path.startswith("/")
+            or raw_path.startswith("//") or os.path.normpath(raw_path) != raw_path
+            or raw_path == "/"):
         raise ValueError("cached unit authority must name an absolute regular file")
-    raw = path.read_bytes()
+    raw = _read_regular_file_bytes(
+        Path(raw_path), error_message="cached unit authority must name an absolute regular file")
     if hashlib.sha256(raw).hexdigest() != bound["sha256"]:
         raise ValueError("cached unit authority SHA256 differs")
     return json.loads(raw, object_pairs_hook=unique_json_pairs)
@@ -1031,5 +1070,23 @@ class ProducerCachedUnitIdentities:
                               for seal, identity in sorted(self.identities.items())}}
 
 
+def read_manifest_snapshot(path: Path) -> tuple[dict, str]:
+    """Read a cached-unit manifest once, returning ``(document, raw_sha256)``.
+
+    Partition identity stamping and bundle construction consume these exact
+    bytes so a replacement between digest and parse cannot split them.
+    """
+    descriptor = os.open(os.fspath(path), os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"cached unit manifest must be a regular file: {path}")
+        with open(descriptor, "rb", closefd=False) as handle:
+            raw = handle.read()
+    finally:
+        os.close(descriptor)
+    return json.loads(raw, object_pairs_hook=unique_json_pairs), hashlib.sha256(raw).hexdigest()
+
+
 def read_manifest(path: Path) -> dict:
-    return json.loads(Path(path).read_text(), object_pairs_hook=unique_json_pairs)
+    return read_manifest_snapshot(path)[0]

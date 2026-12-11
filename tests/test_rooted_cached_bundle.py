@@ -208,3 +208,95 @@ def test_added_a4_cannot_omit_served_activation_policy(tmp_path):
     identity['recipe'] = {'grid': 'E2M1x2', 'q256': 896}
     with pytest.raises(ValueError, match='bound policy'):
         CachedUnitBundle(manifest, tmp_path, {'dense', 'expert'}, manifest['source'], authority=AUTHORITY)
+
+
+@pytest.mark.parametrize("composed", [False, True])
+def test_embedding_adoption_checks_proof_without_activation_policy(tmp_path, composed):
+    manifest, _ = rooted(tmp_path)
+    key = "model.language_model.embed_tokens"
+    for mapping in ("units", "unit_roots", "encoder_adoptions"):
+        manifest[mapping][key] = manifest[mapping].pop("expert")
+    candidate = manifest["units"][key]["identity"]
+    candidate.update(unit=key, recipe={"grid": "E2M1x2", "q256": 896})
+    adoption = manifest["encoder_adoptions"][key]
+    adoption["reference_pair"][0] = key
+    adoption["reference_encoding_identity"].update(unit=key, recipe=candidate["recipe"])
+
+    def open_bundle():
+        doc = manifest
+        if composed:
+            path = tmp_path / "child.json"
+            path.write_text(json.dumps(manifest))
+            doc = {"schema": "tessera.cached_units.v3", "source": manifest["source"], "children": [{
+                "manifest": {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+                "producer_package": None}]}
+        return CachedUnitBundle(doc, tmp_path, {"dense", key}, doc["source"], authority=AUTHORITY)
+
+    assert open_bundle().read(key)[0] == b"unchanged wire"
+    manifest["reuse_authority"]["encoder_source_proofs"] = []
+    with pytest.raises(ValueError, match="proof does not authorize"):
+        open_bundle()
+
+
+@pytest.mark.parametrize("composed", [False, True])
+def test_embedding_adoption_under_bound_activation_policy(tmp_path, composed):
+    manifest, roots = rooted(tmp_path)
+    key = "model.language_model.embed_tokens"
+    (roots["added"] / "embed.tessera").write_bytes(b"unchanged embed")
+    manifest["units"]["expert"]["identity"]["recipe"] = {"grid": "E2M1x2", "q256": 896}
+    manifest["encoder_adoptions"]["expert"]["reference_encoding_identity"]["recipe"] = {
+        "grid": "E2M1x2", "q256": 896}
+    manifest["encoder_adoptions"]["expert"]["candidate_encoding_identity"] = manifest["units"]["expert"]["identity"]
+    embed_identity = {**manifest["units"]["expert"]["identity"], "unit": key}
+    manifest["units"][key] = {
+        "file": "embed.tessera", "blob_bytes": 15,
+        "blob_sha256": hashlib.sha256(b"unchanged embed").hexdigest(),
+        "identity": embed_identity}
+    manifest["unit_roots"][key] = "added"
+    proof = manifest["reuse_authority"]["encoder_source_proofs"][0]
+    manifest["encoder_adoptions"][key] = {
+        "schema": fixture.ADOPTION_SCHEMA,
+        "reference_pair": [key, "old-format"],
+        "reference_encoding_identity": {**embed_identity, "encoder_source_sha256": "a" * 64},
+        "candidate_encoding_identity": embed_identity,
+        "encoder_source_proof": proof}
+
+    def write_policy(members):
+        policy_path = tmp_path / "served-policy.json"
+        policy_doc = {
+            "schema": fixture.SERVED_POLICY_SCHEMA,
+            "rates": [896],
+            "executed_grouping": {"groups": {"g0": {"members": members, "input_global_scale": 0.5}}}}
+        policy_path.write_text(json.dumps(policy_doc))
+        manifest["served_activation_policy"] = {
+            "path": str(policy_path),
+            "sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest()}
+
+    write_policy(["expert"])
+    manifest["served_activations"] = {"expert": {"group": "g0", "input_global_scale": 0.5}}
+
+    def open_bundle():
+        doc = manifest
+        if composed:
+            path = tmp_path / "child.json"
+            path.write_text(json.dumps(manifest))
+            doc = {"schema": "tessera.cached_units.v3", "source": manifest["source"], "children": [{
+                "manifest": {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+                "producer_package": None}]}
+        return CachedUnitBundle(doc, tmp_path, {"dense", "expert", key}, doc["source"], authority=AUTHORITY)
+
+    bundle = open_bundle()
+    assert bundle.read(key)[0] == b"unchanged embed"
+    assert bundle.served_activations == {"expert": {"group": "g0", "input_global_scale": 0.5}}
+
+    # Embedding adoption still requires its encoder-source proof.
+    manifest["encoder_adoptions"][key]["encoder_source_proof"] = None
+    with pytest.raises(ValueError, match="proof does not authorize"):
+        open_bundle()
+    manifest["encoder_adoptions"][key]["encoder_source_proof"] = proof
+
+    # Even if policy and served_activations both include a scale for the embedding, refuse it.
+    write_policy(["expert", key])
+    manifest["served_activations"][key] = {"group": "g0", "input_global_scale": 0.5}
+    with pytest.raises(ValueError, match="weight-only embedding cannot bind a served activation scale"):
+        open_bundle()
