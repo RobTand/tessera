@@ -1,0 +1,150 @@
+"""Cached input vocabulary export on CPU."""
+import hashlib
+import json
+import sys
+import threading
+
+import pytest
+import torch
+from safetensors.torch import load_file, save_file
+
+from tessera import cached_unit, embedding_export, export_serving
+from tessera.fused import parse_fused
+from tessera.serving_parts import source_identity
+
+
+def run_export(monkeypatch, src, out, plan, *options):
+    monkeypatch.setattr(sys, "argv", ["export", str(src), str(out), "--device", "cpu",
+                                     "--layers", "0", "--fit-tp-size", "2",
+                                     "--plan-json", str(plan), *map(str, options)])
+    export_serving.main()
+
+
+@pytest.mark.parametrize("owner,architecture,grid,q256", [
+    ("model.embed_tokens", "Qwen3ForCausalLM", "BF16", 1024),
+    ("model.language_model.embed_tokens", "Qwen4MoeForConditionalGeneration", "E2M1x2", 896),
+    ("language_model.model.embed_tokens", "Qwen4MoeForConditionalGeneration", "E4M3", 960),
+])
+def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture, grid, q256):
+    key = owner + ".weight"
+    src, out, twin = (tmp_path / name for name in ("src", "out", "twin"))
+    src.mkdir()
+    weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(97)).bfloat16()
+    save_file({key: weight, "lm_head.weight": weight.flip([0])}, src / "model.safetensors")
+    (src / "config.json").write_text(json.dumps(dict(architectures=[architecture], hidden_size=64,
+                                                     vocab_size=96, tie_word_embeddings=False)))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({key: dict(grid=grid, q256=q256), "lm_head.weight": "PASSTHROUGH"}))
+    monkeypatch.setattr(export_serving.time, "strftime", lambda *args: "2026-01-01T00:00:00")
+    run_export(monkeypatch, src, out, plan, "--stock-twin", twin)
+    reference = tmp_path / "fresh"
+    reference_twin = tmp_path / "fresh-twin"
+    out.rename(reference)
+    twin.rename(reference_twin)
+    wire = load_file(reference / "model.safetensors")[owner + ".wire_bytes"]
+    member, = parse_fused(wire.numpy().tobytes())
+    store = tmp_path / "store"
+    store.mkdir()
+    path = store / "embedding.tessera"
+    path.write_bytes(member.blob)
+    path.chmod(0o444)
+    before = path.stat()
+
+    identity = cached_unit.encoding_input_identity(weight, key, export_serving.grid_for(grid), q256)
+    assert identity["calibration"] is None
+    record = cached_unit.make_unit_record(member.blob, identity, filename=path.name)
+    record["file"] = str(path)
+    cache = tmp_path / "receipts" / "manifest.json"
+    cache.parent.mkdir()
+    manifest = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {owner: record}}
+    def adopt(destination, *extra):
+        cache.write_text(json.dumps(manifest))
+        run_export(monkeypatch, src, destination, plan, "--cached-units", cache, *extra)
+
+    monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: pytest.fail("embedding re-encoded"))
+    adopt(out, "--stock-twin", twin)
+    for actual, expected in ((out, reference), (twin, reference_twin)):
+        for filename in ("model.safetensors", "config.json"):
+            assert (actual / filename).read_bytes() == (expected / filename).read_bytes()
+    name = export_serving.STOCK_TWIN_MANIFEST_NAME
+    assert (twin / name).read_bytes() == (reference_twin / name).read_bytes()
+    name = export_serving.WIRE_MANIFEST_NAME
+    actual = json.loads((out / name).read_bytes())
+    receipt = actual.pop("cached_units")
+    assert receipt["planned_units"] == 1 and receipt["intake"]["units"] == 1
+    assert json.dumps(actual, separators=(",", ":")).encode() == (reference / name).read_bytes()
+    assert path.stat().st_ctime_ns == before.st_ctime_ns and path.stat().st_nlink == 1
+
+    if owner != "model.embed_tokens":
+        return
+    for index, (field, changed, reason) in enumerate((
+            ("source", {**identity["source"], "sha256": "0" * 64}, "source identity"),
+            ("calibration", {}, "calibration identity"),
+            ("recipe", {**identity["recipe"], "q256": q256 + 1}, "recipe identity"),
+            ("recipe", {**identity["recipe"], "grid": "E4M3"}, "recipe identity"),
+            ("recipe", {**identity["recipe"], "body": "TCQ"}, "recipe identity"),
+            ("encoder_source_sha256", "0" * 64, "encoder_source_sha256 identity"))):
+        record["identity"] = {**identity, field: changed}
+        with pytest.raises(ValueError, match=reason):
+            adopt(tmp_path / f"wrong-{index}")
+    record["identity"] = identity
+    for field, changed in (("blob_bytes", len(member.blob) + 1), ("blob_sha256", "0" * 64)):
+        with monkeypatch.context() as patch:
+            patch.setitem(record, field, changed)
+            with pytest.raises(ValueError, match="size/sha256"):
+                adopt(tmp_path / field)
+    other = store / "changed.tessera"
+    other.write_bytes(member.blob[:-1] + bytes([member.blob[-1] ^ 1]))
+    record["file"] = str(other)
+    with pytest.raises(ValueError, match="size/sha256"):
+        adopt(tmp_path / "corrupt")
+    record["file"] = str(store / "absent.tessera")
+    with pytest.raises(FileNotFoundError, match="absent.tessera"):
+        adopt(tmp_path / "missing")
+
+
+@pytest.mark.parametrize("fail_read", [False, True])
+def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
+    keys = ("first", "second", "third", "fourth")
+    store = tmp_path / "wires"
+    store.mkdir()
+    records = {}
+    for key, value in zip(keys, b"abcd"):
+        data = bytes([value])
+        path = store / (key + ".tessera")
+        path.write_bytes(data)
+        records[key] = dict(file=str(path), identity={"unit": key}, blob_bytes=1,
+                            blob_sha256=hashlib.sha256(data).hexdigest())
+    manifest = dict(schema=cached_unit.CACHE_SCHEMA, source={}, units=records)
+    bundle = cached_unit.CachedUnitBundle(manifest, tmp_path, set(keys), {})
+    tasks = [(None, key, key) for key in keys]
+    second_ready = threading.Event()
+    started, workers = [], set()
+
+    def read(handle, shard, name, key):
+        workers.add(threading.current_thread())
+        started.append(key)
+        if key == "first":
+            assert second_ready.wait(10)
+            if fail_read:
+                raise ValueError("first read failed")
+        data, _ = bundle.read(key)
+        if key == "second":
+            second_ready.set()
+        return data
+
+    intake = export_serving.CachedExpertIntake(lambda shard: pytest.fail("blob read opened a source shard"),
+        tasks, read, threads=2, window_units=4, window_bytes=2, estimate=lambda key: records[key]["blob_bytes"])
+    try:
+        intake.prime()
+        assert second_ready.wait(10)
+        assert sorted(started) == ["first", "second"]
+        if fail_read:
+            with pytest.raises(ValueError, match="first read failed"):
+                intake.take(*tasks[0])
+        else:
+            assert b"".join(intake.take(*task) for task in tasks) == b"abcd"
+        assert intake.peak_in_flight_bytes == 2
+    finally:
+        intake.close()
+    assert workers and all(not worker.is_alive() for worker in workers)
