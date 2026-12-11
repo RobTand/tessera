@@ -28,6 +28,7 @@ manufacture an artifact no runtime can honour, which principle 9 forbids.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 import threading
 import weakref
@@ -390,10 +391,21 @@ def transport_metric(
                 )
             if work.ndim == 1:
                 work = torch.diag(work)
-            matrix = hadamard_block(size, work.device)
-            # ``R^T H R`` for the block-diagonal R, one axis at a time.
-            work = (work.reshape(cols, -1, size) @ matrix).reshape(cols, cols)
-            work = (work.T.reshape(cols, -1, size) @ matrix).reshape(cols, cols).T
+            # Compute R^T H R in float64 with the exact +-1 Sylvester matrix
+            # divided by exact power-of-two ``size``, avoiding fp32 1/sqrt(size)
+            # cancellation dust on rank-deficient PSD Hessians while leaving
+            # genuinely indefinite diagonals intact.
+            unscaled = (hadamard_block(size, work.device) * (size ** 0.5)).round().to(torch.float64)
+            w64 = work.to(torch.float64)
+            w64 = (w64.reshape(cols, -1, size) @ unscaled).reshape(cols, cols)
+            w64 = (w64.T.reshape(cols, -1, size) @ unscaled).reshape(cols, cols).T
+            w64 = w64 / float(size)
+            diag = w64.diagonal()
+            max_abs = float(diag.abs().max()) if diag.numel() else 0.0
+            if math.isfinite(max_abs) and max_abs > 0.0:
+                tol = size * torch.finfo(torch.float64).eps * max_abs
+                diag.copy_(torch.where((diag < 0) & (diag >= -tol), torch.zeros_like(diag), diag))
+            work = w64.to(torch.float32)
     if diagonals is not None:
         require_invertible_diagonals(diagonals)
         su = diagonals.su.to(torch.float32)

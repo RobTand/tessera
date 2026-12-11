@@ -1,13 +1,15 @@
-"""Post-LDL D32*W^2 importance-placed adjacent (r, r+1) column rates (#2727).
+"""2D Kronecker-Fisher H[j,j] * sum_i hout_diag[i] * W[i,j]^2 importance-placed
+adjacent (r, r+1) column rates (#2727, promoted in #2948).
 
 Verifies:
   (a) Exact rate histogram equality Counter(rates) == Counter(bresenham_rate_schedule(...)),
       superblock quota compliance (doc S6), and 0 B wire plane region delta.
   (b) Calibrated non-uniform Hessian/LDL assigns r_lo+1 to the exact top-n_hi
-      post-LDL D_b*W^2 columns and strictly lowers true FP64 Hessian MSE vs blind
-      Bresenham across BF16, E4M3, and E2M1x2.
-  (c) Uncalibrated (ldl=None / ActivationSource(ldlq_sigma=None)) falls back
-      deterministically to bresenham_rate_schedule (ArrangementMode.BRESENHAM).
+      H[j,j] * sum_i hout_diag[i] * W[i,j]^2 columns (falling back to
+      H[j,j] * ||W[:,j]||^2 when row_weight is None or constant) and strictly
+      lowers true FP64 Hessian MSE vs blind Bresenham across BF16, E4M3, and E2M1x2.
+  (c) Uncalibrated (ldl=None / ActivationSource(ldlq_sigma=None)) and all-zero H
+      fall back deterministically to bresenham_rate_schedule (ArrangementMode.BRESENHAM).
   (d) Wire round-trip, cached_unit intake, batched encode_linears bit-exactness
       with distinct per-unit schedules, serving-lane run_pair_values / block_desc
       / chunk_desc acceptance, and encoder_fixture_id sensitivity.
@@ -23,13 +25,6 @@ import torch
 
 from tessera import cached_unit, encoder_identity as ei
 from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
-from tessera.compensate import (
-    IMPORTANCE_SIGMA_REG,
-    block_ldl,
-    block_ldl_diag,
-    post_ldl_diag,
-    regularize_hessian,
-)
 from tessera.compact_prep import _repack_window_compact
 from tessera.container import parse
 from tessera.decode import reconstruct_unit
@@ -156,38 +151,6 @@ def test_importance_rate_schedule_rejects_nonfinite_scores():
         importance_rate_schedule(Fraction(5, 2), [float("inf")] + [1.0] * 15, cap=8)
 
 
-@pytest.mark.parametrize("block", [1, 4, 16, 32, 64])
-def test_block_ldl_diag_matches_cholesky_formula_across_blocks(block):
-    _, h = _spiky_weight_and_hessian(16, 64, seed=11)
-    h_reg = regularize_hessian(h, sigma_reg=IMPORTANCE_SIGMA_REG)
-    got = block_ldl_diag(h_reg, block)
-
-    c = torch.linalg.cholesky(h_reg.float())
-    m = 64 // block
-    want = (
-        torch.diagonal(c.reshape(m, block, m, block), dim1=0, dim2=2)
-        .permute(2, 0, 1)
-        .pow(2)
-        .sum(dim=2)
-        .reshape(64)
-    )
-    assert torch.allclose(got, want, atol=1e-6, rtol=1e-6)
-    if block == 1:
-        assert torch.allclose(got, c.diagonal().pow(2), atol=1e-6, rtol=1e-6)
-    if block == 64:
-        assert torch.allclose(got, h_reg.diagonal(), atol=1e-5, rtol=1e-5)
-
-    # post_ldl_diag falls back cleanly to fallback_sigma if sigma_reg is not PD.
-    indef = h.clone()
-    eigvals, eigvecs = torch.linalg.eigh(indef)
-    eigvals[0] = -0.1 * float(indef.diagonal().mean())
-    indef = (eigvecs * eigvals.unsqueeze(0)) @ eigvecs.T
-    with pytest.raises(GrammarError, match="Cholesky failed"):
-        post_ldl_diag(indef, block)
-    recovered = post_ldl_diag(indef, block, fallback_sigma=1.0)
-    assert recovered.shape == (64,) and bool((recovered > 0).all())
-
-
 @pytest.mark.parametrize(
     "label,grid,q256,use_served",
     [
@@ -197,7 +160,7 @@ def test_block_ldl_diag_matches_cholesky_formula_across_blocks(block):
         ("e2m1x2-3.25-served", K2, 832, True),
     ],
 )
-def test_calibrated_fractional_assigns_top_post_ldl_columns_and_lowers_hessian_mse(
+def test_calibrated_fractional_assigns_top_hdiag_columns_and_lowers_hessian_mse(
     label, grid, q256, use_served
 ):
     rows, cols, block = 8, 64, 32
@@ -228,9 +191,8 @@ def test_calibrated_fractional_assigns_top_post_ldl_columns_and_lowers_hessian_m
     assert manifest.rates != canonical
     assert manifest.arrangement is ArrangementMode.STORED
 
-    # (b) Exact post-LDL D32*W^2 top-n_hi column placement.
-    d32 = post_ldl_diag(h, block, fallback_sigma=source.ldlq_sigma)
-    expected_scores = (d32.to(torch.float64) * w.pow(2).sum(dim=0, dtype=torch.float64)).tolist()
+    # (b) Exact diagonal-H H[j,j]*||W[:,j]||^2 top-n_hi column placement.
+    expected_scores = (h.diagonal().to(torch.float64) * w.pow(2).sum(dim=0, dtype=torch.float64)).tolist()
     expected_rates = importance_rate_schedule(root, expected_scores, cap=cap)
     assert manifest.rates == expected_rates
     assert unit.rates == expected_rates
@@ -456,7 +418,7 @@ def test_batched_encode_linears_matches_single_unit_bit_exact_with_distinct_sche
         assert torch.equal(unit_b.codes, unit_a.codes)
         assert unit_b.sse == unit_a.sse
 
-    # Direct explicit (ldl, refit_metric=H) without ldl_diag matches ActivationSource bit-exact on CHANNEL.
+    # Direct explicit (ldl, refit_metric=H) without hessian_diag matches ActivationSource bit-exact on CHANNEL.
     if plane is ScalePlaneKind.CHANNEL:
         direct = encode_linear_planes(
             weights[0],
@@ -524,28 +486,28 @@ def test_working_basis_rotation_and_diagonals_score_in_transported_basis():
     rot, _ = apply_rotation(w, RotationState.R_IN_ONLY)
     fitted = fit_diagonals(rot)
     h_work = transport_metric(h, RotationState.R_IN_ONLY, rotation_block_for(RotationState.R_IN_ONLY, cols), fitted)
-    d_work = post_ldl_diag(h_work, block, fallback_sigma=source.ldlq_sigma)
-    w_eff = rot.to(torch.float32) / fitted.su.to(torch.float32).unsqueeze(0)
-    expected_scores = (d_work.to(torch.float64) * w_eff.square().sum(dim=0, dtype=torch.float64)).tolist()
+    d_work = h_work.diagonal()
+    w_eff = rot.to(torch.float64) / fitted.su.to(torch.float64).unsqueeze(0)
+    expected_scores = (d_work.to(torch.float64) * w_eff.square().sum(dim=0)).tolist()
     root = Fraction(q256, 256)
     expected_rates = importance_rate_schedule(root, expected_scores, cap=3)
     assert unit.rates == expected_rates
     assert parse(exported.blob).manifest.rates == expected_rates
 
 
-def test_ldl_diag_validation_fails_closed():
+def test_hessian_diag_validation_fails_closed():
     w = torch.randn(16, 32, generator=torch.Generator().manual_seed(3))
     eye = torch.eye(32)
-    with pytest.raises(GrammarError, match="ldl_diag must be a 1-D tensor"):
-        encode_linear(w, grid=E4M3_GRID, q256=1024, ldl=eye, ldl_block=32, ldl_diag=torch.ones(16), scale_refit=0)
-    with pytest.raises(GrammarError, match="ldl_diag must be a 1-D tensor"):
-        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32, ldl_diag=torch.ones(2, 32), scale_refit=0)
+    with pytest.raises(GrammarError, match="hessian_diag must be a 1-D tensor"):
+        encode_linear(w, grid=E4M3_GRID, q256=1024, ldl=eye, ldl_block=32, hessian_diag=torch.ones(16), scale_refit=0)
+    with pytest.raises(GrammarError, match="hessian_diag must be a 1-D tensor"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32, hessian_diag=torch.ones(2, 32), scale_refit=0)
     with pytest.raises(GrammarError, match="finite non-negative"):
         encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32,
-                      ldl_diag=torch.tensor([float("nan")] + [1.0] * 31), scale_refit=0)
+                      hessian_diag=torch.tensor([float("nan")] + [1.0] * 31), scale_refit=0)
     with pytest.raises(GrammarError, match="finite non-negative"):
         encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32,
-                      ldl_diag=torch.tensor([-1.0] + [1.0] * 31), scale_refit=0)
+                      hessian_diag=torch.tensor([-1.0] + [1.0] * 31), scale_refit=0)
 
 
 @pytest.mark.parametrize("rows,span", [(16, 1), (7, 1), (10, 2)])
@@ -585,7 +547,7 @@ def test_require_plannable_unit_layout_honors_fit_tp_size_and_arity():
     d_diag = torch.cat([torch.full((64,), 10.0), torch.full((192,), 0.1)])
     exported_256 = encode_linear(
         w, grid=E4M3_GRID, q256=q256, name="u256.weight",
-        window_bits=8, scale_refit=0, ldl=torch.eye(cols), ldl_block=cols, ldl_diag=d_diag,
+        window_bits=8, scale_refit=0, ldl=torch.eye(cols), ldl_block=cols, hessian_diag=d_diag,
     )
     m256 = parse(exported_256.blob).manifest
     layout_256 = {
@@ -602,7 +564,7 @@ def test_require_plannable_unit_layout_honors_fit_tp_size_and_arity():
     d512 = torch.cat([torch.full((64,), 10.0), torch.full((192,), 0.1)] * 2)
     exported_512 = encode_linear(
         w512, grid=E4M3_GRID, q256=q256, name="u512.weight",
-        window_bits=8, scale_refit=0, ldl=torch.eye(cols512), ldl_block=256, ldl_diag=d512,
+        window_bits=8, scale_refit=0, ldl=torch.eye(cols512), ldl_block=256, hessian_diag=d512,
     )
     m512 = parse(exported_512.blob).manifest
     layout_512 = {
@@ -670,4 +632,276 @@ def test_export_serving_refuses_unshardable_uniform_bresenham_tp2(tmp_path, monk
     ])
     with pytest.raises(SystemExit, match="TP2 column cut is refused"):
         export.main()
+
+
+def test_kronecker_fisher_column_score_uses_hdiag_and_hout_diag():
+    """#2948: fractional column ranking uses H[j,j] * sum_i hout_diag[i] * W[i,j]^2,
+    falls back cleanly to H[j,j] * ||W[:,j]||^2 when row_weight is None or constant,
+    is invariant to positive scalar rescaling of hout_diag, and matches single-unit
+    encode_linear bit-exact in batched encode_linears_planes."""
+    rows, cols, block, q256 = 16, 64, 32, 640
+    # Construct correlated rank-deficient H where cols 32..63 have larger H[j,j]
+    # than cols 0..31, while post-LDL Schur pivots collapse on cols 32..63.
+    g = torch.Generator(device="cpu").manual_seed(2948)
+    basis = torch.randn(32, 32, generator=g, dtype=torch.float32)
+    x_first = basis
+    x_second = 1.5 * basis + 0.01 * torch.randn(32, 32, generator=g, dtype=torch.float32)
+    x = torch.cat([x_first, x_second], dim=1)
+    h = ((x.T @ x) / x.shape[0]).contiguous()
+    h_diag = h.diagonal().to(torch.float64)
+    assert float(h_diag[32:].mean()) > 1.8 * float(h_diag[:32].mean())
+
+    # Put energy on rows 0..7 in cols 0..31 and on rows 8..15 in cols 32..63 so
+    # weighting rows 0..7 flips which columns win the upper rate.
+    w = torch.zeros(rows, cols, dtype=torch.float32)
+    w[:8, :32] = 0.08 + 0.01 * torch.randn(8, 32, generator=g)
+    w[8:, 32:] = 0.08 + 0.01 * torch.randn(8, 32, generator=g)
+    hout = torch.cat([torch.full((8,), 100.0), torch.full((8,), 1.0)])
+
+    root = Fraction(q256, 256)
+    cap = body_rate_cap(BodyKind.WINDOW, E4M3_GRID)
+
+    # 1. row_weight=None -> H[j,j] * ||W[:,j]||^2 (cols 32..63 dominate via larger H[j,j]).
+    src_unw = ActivationSource({"u": h}, PROVENANCE, ldlq_block=block)
+    kw_unw = src_unw.for_unit("u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL)
+    assert "hessian_diag" in kw_unw and "ldl_diag" not in kw_unw
+    exp_unw = encode_linear(
+        w, grid=E4M3_GRID, q256=q256, name="u.weight", window_bits=8, scale_refit=0,
+        ldl=kw_unw["ldl"], ldl_block=kw_unw["ldl_block"], hessian_diag=kw_unw["hessian_diag"],
+    )
+    want_unw = importance_rate_schedule(
+        root, (h_diag * w.square().sum(dim=0, dtype=torch.float64)).tolist(), cap=cap,
+    )
+    assert parse(exp_unw.blob).manifest.rates == want_unw
+    assert sum(1 for r in want_unw[32:] if r == 3) > sum(1 for r in want_unw[:32] if r == 3)
+
+    # 2. Constant row_weight is bit-exact identical to row_weight=None.
+    src_const = ActivationSource(
+        {"u": h}, PROVENANCE, ldlq_block=block, hout_diags={"u": torch.full((rows,), 3.5)},
+    )
+    kw_const = src_const.for_unit("u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL)
+    exp_const = encode_linear(
+        w, grid=E4M3_GRID, q256=q256, name="u.weight", window_bits=8, scale_refit=0,
+        ldl=kw_const["ldl"], ldl_block=kw_const["ldl_block"],
+        hessian_diag=kw_const["hessian_diag"], row_weight=kw_const.get("row_weight"),
+    )
+    assert exp_const.blob == exp_unw.blob
+
+    # 3. Non-uniform hout_diag -> H[j,j] * sum_i hout_diag[i] * W[i,j]^2 flips top columns to 0..31.
+    src_hout = ActivationSource({"u": h}, PROVENANCE, ldlq_block=block, hout_diags={"u": hout})
+    kw_hout = src_hout.for_unit("u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL)
+    exp_hout = encode_linear(
+        w, grid=E4M3_GRID, q256=q256, name="u.weight", window_bits=8, scale_refit=0,
+        ldl=kw_hout["ldl"], ldl_block=kw_hout["ldl_block"],
+        hessian_diag=kw_hout["hessian_diag"], row_weight=kw_hout["row_weight"],
+    )
+    rw_norm = hout.to(torch.float64) / hout.to(torch.float64).max()
+    want_hout = importance_rate_schedule(
+        root, (h_diag * (w.to(torch.float64).square() * rw_norm.unsqueeze(1)).sum(dim=0)).tolist(), cap=cap,
+    )
+    assert parse(exp_hout.blob).manifest.rates == want_hout
+    assert want_hout != want_unw
+    assert sum(1 for r in want_hout[:32] if r == 3) > sum(1 for r in want_hout[32:] if r == 3)
+
+    # 4. Positive scalar rescaling (1e-20, 1e+20) preserves exact blobs without underflow/overflow.
+    for scale in (1e-20, 1e20):
+        src_s = ActivationSource(
+            {"u": h}, PROVENANCE, ldlq_block=block,
+            hout_diags={"u": hout.to(torch.float64) * scale},
+        )
+        kw_s = src_s.for_unit("u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL)
+        exp_s = encode_linear(
+            w, grid=E4M3_GRID, q256=q256, name="u.weight", window_bits=8, scale_refit=0,
+            ldl=kw_s["ldl"], ldl_block=kw_s["ldl_block"],
+            hessian_diag=kw_s["hessian_diag"], row_weight=kw_s["row_weight"],
+        )
+        assert exp_s.blob == exp_hout.blob
+
+    # 5. Batched encode_linears_planes with distinct per-unit hout_diags matches single-unit bit-exact.
+    hout_flip = hout.flip(0)
+    src_batch = ActivationSource(
+        {"u0": h, "u1": h}, PROVENANCE, ldlq_block=block,
+        hout_diags={"u0": hout, "u1": hout_flip},
+    )
+    per_unit = [src_batch.for_unit(f"u{i}.weight", cols, scale_plane=ScalePlaneKind.CHANNEL) for i in range(2)]
+    alone = [
+        encode_linear_planes(w, grid=E4M3_GRID, q256=q256, name=f"u{i}.weight",
+                             window_bits=8, scale_refit=1, **per_unit[i])
+        for i in range(2)
+    ]
+    batched = encode_linears_planes(
+        [w, w], names=["u0.weight", "u1.weight"], grid=E4M3_GRID, q256=q256,
+        window_bits=8, scale_refit=1, per_unit=per_unit,
+    )
+    assert alone[0][1].rates != alone[1][1].rates
+    for (ea, ua, _), (eb, ub, _) in zip(alone, batched):
+        assert eb.blob == ea.blob and ub.rates == ua.rates
+
+
+def test_zero_hessian_falls_back_to_bresenham_instead_of_front_loading():
+    """#2948: an all-zero Hessian (dead expert) has zero column-importance signal and
+    falls back cleanly to canonical Bresenham rather than front-loading upper rates."""
+    rows, cols, q256 = 16, 64, 640
+    g = torch.Generator(device="cpu").manual_seed(29481)
+    w = torch.randn(rows, cols, generator=g, dtype=torch.float32) * 0.05
+    h_zero = torch.zeros(cols, cols, dtype=torch.float32)
+    canonical = bresenham_rate_schedule(Fraction(q256, 256), cols, cap=8)
+
+    src = ActivationSource({"u": h_zero}, PROVENANCE, ldlq_block=32)
+    kw = src.for_unit("u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL)
+    exp_src = encode_linear(w, grid=E4M3_GRID, q256=q256, name="u.weight", window_bits=8, scale_refit=1, **kw)
+    m_src = parse(exp_src.blob).manifest
+    assert m_src.rates == canonical and m_src.arrangement is ArrangementMode.BRESENHAM
+
+    exp_direct = encode_linear(
+        w, grid=E4M3_GRID, q256=q256, name="u.weight", window_bits=8, scale_refit=0,
+        ldl=kw["ldl"], ldl_block=kw["ldl_block"], hessian_diag=torch.zeros(cols),
+    )
+    m_dir = parse(exp_direct.blob).manifest
+    assert m_dir.rates == canonical and m_dir.arrangement is ArrangementMode.BRESENHAM
+
+
+def test_hessian_diag_validation_refuses_negative_even_on_zero_column_and_bad_types():
+    """#2948: invalid hessian_diag fails closed even when the offending column has W[:, j] == 0."""
+    w = torch.randn(16, 32, generator=torch.Generator().manual_seed(29482))
+    w[:, 0] = 0.0
+    eye = torch.eye(32)
+    with pytest.raises(GrammarError, match="hessian_diag must be a 1-D tensor"):
+        encode_linear(w, grid=E4M3_GRID, q256=1024, ldl=eye, ldl_block=32,
+                      hessian_diag=torch.ones(16), scale_refit=0)
+    with pytest.raises(GrammarError, match="real floating-point"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32,
+                      hessian_diag=torch.ones(32, dtype=torch.int64), scale_refit=0)
+    with pytest.raises(GrammarError, match="lazily negated"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32,
+                      hessian_diag=torch._neg_view(torch.ones(32)), scale_refit=0)
+    with pytest.raises(GrammarError, match="finite non-negative"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32,
+                      hessian_diag=torch.tensor([-1.0] + [1.0] * 31), scale_refit=0)
+    with pytest.raises(GrammarError, match="finite non-negative"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, ldl=eye, ldl_block=32,
+                      hessian_diag=torch.tensor([float("nan")] + [1.0] * 31), scale_refit=0)
+
+
+def test_encoder_identity_moves_from_post_ldl_to_hdiag():
+    """#2948: the e4m3-640/channel+activation-fractional witness diverges from both
+    pre-#2727 blind Bresenham and #2727 post-LDL scoring, moving encoder_fixture_id()."""
+    witness = next(c for c in ei.fixtures() if c.label == "e4m3-640/channel+activation-fractional")
+    with ei._fixture_build():
+        blob = ei._fixture_blob(witness)
+        contrib = ei._identity_contribution(witness)
+    assert contrib != b""
+    w = ei._fixture_weight()
+    h = ei._fixture_hessian()
+    root = Fraction(witness.q256, 256)
+    want_hdiag = importance_rate_schedule(
+        root, (h.diagonal().to(torch.float64) * w.square().sum(dim=0, dtype=torch.float64)).tolist(),
+        cap=8,
+    )
+    assert parse(blob).manifest.rates == want_hdiag
+
+
+def test_r1_fp64_squaring_extreme_magnitudes_and_stacked_row_weight():
+    """R1 P0-1 & P0-2: widen weights to float64 before squaring (preserving FP64 tie breaks
+    and avoiding 1e-24 underflow / 1e20 overflow), and refuse bare stacked row_weight tensors."""
+    from tessera.activation_source import column_importance_tensor
+
+    rows, cols = 16, 32
+    eye = torch.eye(cols)
+    eps = torch.finfo(torch.float32).eps
+    w = torch.full((rows, cols), 0.125, dtype=torch.float32)
+    w[:2] = 1.0
+    w[0, cols // 2 :] += eps
+    w[1, cols // 2 :] -= eps
+    rw = torch.ones(rows, dtype=torch.float64)
+    rw[2:] = 0.5
+    scores, _ = column_importance_tensor(w, ldl=eye, ldl_block=cols, hessian_diag=eye.diagonal(), row_weight=rw)
+    assert float(scores[-1]) > float(scores[0])
+    exp = encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+                        ldl=eye, ldl_block=cols, hessian_diag=eye.diagonal(), row_weight=rw)
+    assert parse(exp.blob).manifest.rates == (2,) * 16 + (3,) * 16
+
+    for mag in (1e-24, 1e20):
+        x = torch.zeros(rows, cols, dtype=torch.float32)
+        x[0, 0] = mag
+        s, _ = column_importance_tensor(x, ldl=eye, ldl_block=cols, hessian_diag=eye.diagonal())
+        assert s[0].item() == x.double()[0, 0].square().item()
+
+    with pytest.raises(GrammarError, match="row_weight: expected a per-unit sequence"):
+        encode_linears_planes(
+            [w, w], grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+            ldl=[eye, eye], ldl_block=cols, hessian_diag=[eye.diagonal(), eye.diagonal()],
+            row_weight=torch.ones(2, rows, dtype=torch.float64),
+        )
+
+
+def test_r1_unconditional_diag_metric_and_rotated_psd_parity():
+    """R1 P0-3, P0-4, P1-5, P1-6: refuse invalid hessian_diag & 2-D refit_metric on ALL rungs
+    and calibration modes, refuse corrupt/indefinite Hessians across rotation, and match
+    ActivationSource.for_unit bit-exact against direct refit_metric on rank-deficient rotated PSD H."""
+    from tessera.diagonals import rotation_block_for, transport_metric
+
+    rows, cols = 16, 32
+    g = torch.Generator(device="cpu").manual_seed(29483)
+    w = torch.randn(rows, cols, generator=g, dtype=torch.float32) * 0.1
+    w[:, 0] = 0.0
+    eye = torch.eye(cols)
+
+    # P1-5: invalid explicit hessian_diag refused on integer rungs (q1024) and uncalibrated (ldl=None).
+    for bad_val in (-1.0, float("inf"), float("nan")):
+        d = torch.ones(cols)
+        d[0] = bad_val
+        with pytest.raises(GrammarError, match="finite non-negative"):
+            encode_linear(w, grid=E4M3_GRID, q256=1024, window_bits=8, scale_refit=0,
+                          ldl=eye, ldl_block=cols, hessian_diag=d)
+        with pytest.raises(GrammarError, match="finite non-negative"):
+            encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+                          hessian_diag=d)
+
+    # P0-4: invalid 2-D refit_metric refused at q1024, beside positive hessian_diag, int, and lazy neg.
+    h_neg = eye.clone()
+    h_neg[0, 0] = -0.001
+    with pytest.raises(GrammarError, match="refit_metric diagonal must contain finite non-negative"):
+        encode_linear(w, grid=E4M3_GRID, q256=1024, window_bits=8, scale_refit=1,
+                      ldl=eye, ldl_block=cols, refit_metric=h_neg)
+    with pytest.raises(GrammarError, match="refit_metric diagonal must contain finite non-negative"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
+                      ldl=eye, ldl_block=cols, refit_metric=h_neg, hessian_diag=eye.diagonal())
+    with pytest.raises(GrammarError, match="real floating-point"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+                      ldl=eye, ldl_block=cols, refit_metric=-torch.eye(cols, dtype=torch.int64))
+    with pytest.raises(GrammarError, match="lazily negated"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+                      ldl=eye, ldl_block=cols, refit_metric=torch._neg_view(eye))
+
+    # P0-3: rotation neither hides a negative source diagonal nor clamps an indefinite rotated diagonal.
+    with pytest.raises(GrammarError, match="Hessian diagonal must contain finite non-negative"):
+        ActivationSource({"u": h_neg}, PROVENANCE, ldlq_block=cols).for_unit(
+            "u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL, rotation=RotationState.R_IN_ONLY,
+        )
+    h_indef = eye - torch.ones_like(eye) * (1.01 / cols)
+    with pytest.raises(GrammarError, match="transported Hessian diagonal must contain finite non-negative"):
+        ActivationSource({"u": h_indef}, PROVENANCE, ldlq_block=cols).for_unit(
+            "u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL, rotation=RotationState.R_IN_ONLY,
+        )
+
+    # P1-6: exact rank-1 integer PSD outer product under R_IN_ONLY has zero negative dust and
+    # matches bit-exact between ActivationSource.for_unit and direct refit_metric without hessian_diag.
+    g2 = torch.Generator(device="cpu").manual_seed(0)
+    v = torch.randint(-20, 20, (cols,), generator=g2).float()
+    v[-1] = -v[:-1].sum()
+    h_psd = v[:, None] * v[None, :]
+    hw = transport_metric(h_psd, RotationState.R_IN_ONLY, rotation_block_for(RotationState.R_IN_ONLY, cols))
+    assert float(hw.diagonal().min()) >= 0.0
+    kw = ActivationSource({"u": h_psd}, PROVENANCE, ldlq_block=cols).for_unit(
+        "u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL, rotation=RotationState.R_IN_ONLY,
+    )
+    exp_src = encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
+                            name="u.weight", rotation=RotationState.R_IN_ONLY, **kw)
+    kw_direct = {k: val for k, val in kw.items() if k != "hessian_diag"}
+    exp_dir = encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
+                            name="u.weight", rotation=RotationState.R_IN_ONLY, **kw_direct)
+    assert exp_dir.blob == exp_src.blob
+
+
 

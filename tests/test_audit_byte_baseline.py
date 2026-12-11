@@ -261,8 +261,8 @@ def test_the_value_matrix_reaches_every_condition_the_shape_matrix_cannot():
         for c in cases
     ), (
         "no calibrated fractional-rung value case runs LDLQ, so a change to "
-        "post-LDL D_b*W^2 fractional column placement moves real exported "
-        "bytes and this harness reports 0 changed"
+        "2D Kronecker-Fisher H[j,j] * sum_i hout_diag[i] * W[i,j]^2 fractional "
+        "column placement moves real exported bytes and this harness reports 0 changed"
     )
     assert any(c.source.get("refit_reach_floor") for c in cases), (
         "no value case sets refit_reach_floor, so the refit caller of "

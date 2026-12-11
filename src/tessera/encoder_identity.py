@@ -289,8 +289,9 @@ _SERVED_A4_BASELINE = "676bfae2f8961870e9e982c1c217ccc79b18c5bd7e6fc1cd52669f02b
 
 # SHA-256 of the calibrated fractional E4M3 q640 witness (scale_refit=0) under
 # blind Bresenham at 0621d1ce9 (RobTand/tessera#2727): neutral on pre-#2727
-# blind Bresenham, contributes and moves encoder_fixture_id() under post-LDL
-# D32*W^2 placement without paying 4 redundant refit passes per startup build.
+# blind Bresenham, contributes and moves encoder_fixture_id() under importance
+# placement (initially post-LDL #2727, promoted to diagonal-H Kronecker-Fisher
+# in #2948) without paying 4 redundant refit passes per startup build.
 _FRACTIONAL_ACTIVATION_BASELINE = (
     "d1b8d03e2dbaa02499fe278f1271a4a8ac0265d21772cbf1356f6597f26fd84c"
 )

@@ -191,9 +191,13 @@ def _value_cases():
         # "channel": "hessian") plus LDLQ: the exporter's whole default recipe
         # for the E4M3 wire, and the case the CHANNEL ``B > 0`` hold moves.
         ValueCase("e4m3-1024-128c/hessian+ldlq", E4M3_GRID, 1024, dict()),
-        # Calibrated fractional rung (RobTand/tessera#2727): post-LDL D32*W^2
+        # Calibrated fractional rung (RobTand/tessera#2727, promoted to
+        # diagonal-H Kronecker-Fisher in #2948): H[j,j] * ||W[:,j]||^2
         # importance-placed adjacent (r, r+1) column schedule under real H.
         ValueCase("e4m3-640-128c/hessian+ldlq", E4M3_GRID, 640, dict()),
+        # Calibrated fractional rung with output Fisher (RobTand/tessera#2948):
+        # H[j,j] * sum_i hout_diag[i] * W[i,j]^2 column placement.
+        ValueCase("e4m3-640-128c/hessian+ldlq+hout", E4M3_GRID, 640, dict(), hout=True),
         # The same plane on the other grid that ships it, at the same shape --
         # exactly as the shape matrix pairs E4M3 with BF16: a digest that moves
         # on one and not the other localises the change to the alphabet rather
