@@ -263,6 +263,30 @@ BuildBuddy, CPU executors: 44 targeted targets on `0519b463` passed
 reach these modules. The REDs on the base
 sources failed where the fixes are (`69954960`, `11a5f66e`).
 
+## R2 re-run after the R1 audit fixes
+
+The R1 audit found that the ISA gate read only slot 1 of a dual-issue line,
+only the kernel bodies, and no float WMMA. It also found that the gate gave
+every Triton code object 0 bytes of dynamic LDS: Triton's LDS is one external
+array, which the AMD driver sizes from the `shared` of the launch metadata.
+The fixes are on top of `30c2c842`. They are tested at
+`255f122f2ff2845059462d5fbcad2f3f74b2c1da`; the commit that adds this section
+changes only documentation. Receipts:
+`/mnt/shared/tessera-runs/celestia-481-hip-producer-r2-255f122f2ff2/`. The
+Triton cache was new for the run, so each audited Triton code object was
+compiled from the tested commit.
+
+- GPU suites under `--strict-cuda`, 4 workers: 2 726 passed, 0 failed,
+  145 skipped, 0 uncollected, `cuda_surface.executed` 2 271, source identity
+  verified (sha256 `b53c7dfb...`). The campaign-shape test, run alone: 1 passed.
+- The hardened gate, gfx1201, with the cache's Triton code objects: 467 kernels
+  (139 native and 328 Triton code objects of the cost kernels), no other
+  function in `.text`, 0 failures. Largest static plus dynamic LDS: window
+  49 408 B, TCQ 43 408 B, LUT 16 384 B, Triton 16 384 B (dynamic 16 384 B, read
+  from `shared`).
+- Contraction on: 121 of 139 fail, as before; `v_dual_fmac_f32` is in 100 of them.
+- gfx1151 compile-only: 139 kernels, 0 failures. gfx1151 stays on the reference.
+
 ## Not measured
 
 - No GB10 run of this branch: both Sparks are reserved for v88. No CUDA device
