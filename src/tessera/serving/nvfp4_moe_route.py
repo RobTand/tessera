@@ -110,7 +110,9 @@ class _ExpertIntake:
             raise GrammarError(
                 f"{self.target}: RDNA W4A4 serves one expert class per stack; this one declares "
                 f"{len(self.declared['expert_classes'])} (tessera#2726 adds them on CUDA only)")
-        declared_role = expert_role_declarations(self.declared["groups"][group], expert=expert)[index]
+        declared_role = expert_role_declarations(self.declared["groups"][group], expert=expert,
+                                                 logical=self.declared["expert_ids"][expert],
+                                                 stack=self.declared["source_target"])[index]
         validated = parse_compact_tessera_expert_blob(
             blob, declared_role, f"{self.target} {group} expert {expert}",
             device=device, memo=self._memo)
@@ -291,13 +293,10 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
                     f"{full_intermediate} at TP{self._tp_size}. Runtime padding or a cut "
                     "the sidecar's geometry does not divide into is refused.")
             local = full_intermediate // self._tp_size
-            from .scheme import e2m1_shape_reason
-            for projection, rows_local, cols_local in (("gate_proj", local, hidden),
-                                                        ("down_proj", hidden, local)):
-                reason = e2m1_shape_reason(rows_local, cols_local,
-                                           structure=STRUCTURE_ROUTED_MOE, projection=projection)
-                if reason is not None:
-                    raise ValueError(f"tessera target {prefix!r} rank {self._tp_rank}: {reason}")
+            from .dispatch_spec import e2m1_rank_shape_reason
+            reason = e2m1_rank_shape_reason(hidden, full_intermediate, self._tp_size)
+            if reason is not None:
+                raise ValueError(f"tessera target {prefix!r} rank {self._tp_rank}: {reason}")
             n_rows = 2 * local
 
             # The zero-byte wire parameters carry the loaders.  ``RoutedExperts.load_weights`` calls

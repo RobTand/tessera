@@ -645,6 +645,27 @@ def repack_window_body(body_bits: torch.Tensor, rates: "tuple[int, ...]") -> Rep
     )
 
 
+def _whole_tiles(rep: Repacked, runs, device) -> torch.Tensor:
+    """``rep.words`` with a cut last tile (tessera#2694: each column's first
+    ``last * rate / 32`` words, in run order) placed back in a whole tile."""
+    words = rep.words.to(device=device)
+    split = (rep.n_tiles - 1) * rep.tile_words
+    last = rep.rows_p - (rep.n_tiles - 1) * window_geometry.TILE_ROWS
+    if words.numel() == rep.n_tiles * rep.tile_words:
+        return words
+    if rep.word_layout != WORD_LAYOUT_LEGACY or words.numel() != split + last * rep.tile_words // window_geometry.TILE_ROWS:
+        raise GrammarError(
+            f"{words.numel()} words are neither {rep.n_tiles} whole tiles of {rep.tile_words} "
+            f"nor a legacy layout whose last tile is cut to {last} rows")
+    final = words.new_zeros(rep.tile_words)
+    cursor = split
+    for rate, _col0, n, word0 in runs:
+        held = last * rate // 32
+        final[word0:word0 + n * 16 * rate].view(n, 16 * rate)[:, :held] = words[cursor:cursor + n * held].view(n, held)
+        cursor += n * held
+    return torch.cat([words[:split], final])
+
+
 def unpack_tile_words(rep: Repacked, *, device=None, dtype=torch.int32) -> torch.Tensor:
     """Read MSB-first codes in original column order. By default, return int32 on the BODY device."""
     if rep.word_layout not in WORD_LAYOUTS:
@@ -656,7 +677,7 @@ def unpack_tile_words(rep: Repacked, *, device=None, dtype=torch.int32) -> torch
     ):
         raise GrammarError("tile codes need int32, or uint8 for rates up to 8")
 
-    tiles = rep.words.to(device=device).reshape(rep.n_tiles, rep.tile_words)
+    tiles = _whole_tiles(rep, runs, device).reshape(rep.n_tiles, rep.tile_words)
     perm = rep.perm.to(device=tiles.device, dtype=torch.long)
     out = torch.empty((rep.rows, rep.cols), dtype=dtype, device=tiles.device)
     tile_rows = window_geometry.TILE_ROWS

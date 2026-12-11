@@ -68,8 +68,8 @@ def _load(method, layer, wires, *, omit=None):
 @pytest.mark.parametrize("rank", [0, 1])
 def test_real_intake_keeps_rank_local_bytes_and_each_projection_global(q256, rank, monkeypatch):
     wires, raw_scheme, _ = _stack(q256)
-    declared = validate_tessera_moe_scheme(raw_scheme, "real-intake")
-    intake = route._ExpertIntake(declared, "real-intake", rank, 2)
+    declared = validate_tessera_moe_scheme(raw_scheme, "model.mlp.experts")
+    intake = route._ExpertIntake(declared, "model.mlp.experts", rank, 2)
     monkeypatch.setattr(compact_prep, "prepare_window_lut_compact", prepare_reference)
     axes = {"w13": WindowUnitAxis(EXPERTS, PARTS[:2], family="e2m1"),
             "w2": WindowUnitAxis(EXPERTS, PARTS[2:], family="e2m1")}

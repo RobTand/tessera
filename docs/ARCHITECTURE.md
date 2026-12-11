@@ -1130,6 +1130,7 @@ The native launch refuses lazy negative views of borrowed tensors. [GB10 measure
 Each expert must spend exactly its class rung. Export and loader admission require integer rates for the encoder's Bresenham schedule.
 They name the group and q256 when a fractional rung would split a fragment k-step.
 `kernel_window_gemv.unpack_tile_words` is the inverse of the tile-order repack that the bundles hold.
+It also reads a legacy repack whose last tile is cut to whole `tail` code rows (the CUDA E2M1 intake's form): it puts each column's cut chunk back in a whole tile before it decodes.
 The opaque operation `tessera::routed_regdirect_classes` takes nine planes per mode and accepts the two original scratch lists for call compatibility.
 Input weighting requires one route per token. The SwiGLU clamp preserves NaNs in both BF16-rounded projections.
 The native launch checks tensor devices, buffer sizes, strides, alignment, and writable overlap before submitting work. Hot `forward()` performs zero host synchronization and zero device-to-host copies in eager or CUDA-graph mode (addressing [issue 2044](https://github.com/RobTand/tessera/issues/2044)). GB10 eager, R2–R5 sweep, and `ptxas` receipts live in `docs/measurements/2026-12-02-regdirect-routed-r2-r5-no-eager-sync.md`. Python `validate_planes` is the single host validator for CPU and CUDA payloads, sharing `validate_rate_offsets` and `validate_kperm` with `tessera.sm86_regdirect.prepare`. It checks plane dtypes, shapes, contiguity, devices, packed rates, exact prefix-sum offsets, wire/history lengths, and `kperm` column-group permutations ([issue 2090](https://github.com/RobTand/tessera/issues/2090)), raising `GrammarError` uniformly. It refuses CUDA graph capture with `GrammarError` before copying any tensor to host. `FragmentStack.__post_init__` and `regdirect_op.bind` call `validate_planes` unconditionally once per payload. Direct native `forward()` callers must call `validate_planes()` themselves because `forward()` does not validate rates, offsets, or `kperm` on the host. Device kernels dispatch over `R in {2, 3, 4, 5}` and check rates, `ksa`, `expert_word0`, and `expert_hist0` once per expert transition. With post-loop `CUDA_KERNEL_ASSERT` guards, all 24 SM121 kernels compiled with 0 stack bytes, 0 spill stores and 0 spill loads. Their SASS contained zero `LDL` and `STL` instructions. [GB10 compiler audit](measurements/2026-12-02-regdirect-routed-zero-fallback-t2-gb10.md#decode-only-split-k) · [Issue #1907](https://github.com/RobTand/tessera/issues/1907). Device assertions catch out-of-bounds reads only; in-bounds wrong offsets execute. Device kernels omit a `kperm` check because checking `kperm` in `load_expert` spills registers on `sm_121` ([ptxas receipt](measurements/2026-12-02-regdirect-routed-kperm-ptxas.md)).
@@ -3602,7 +3603,10 @@ one. Rates 15 and 16 are excluded by geometry: their 64 KB and 128 KB tables
 leave the one-table block one word stage and none. v51 also gives
 `TESSERA_BF16_K1` an `allowable_rungs` rule: run tables [1] to [14] and every
 adjacent pair, range 256..3584 (above rate 14 the wire widens its table), nothing
-excluded yet. The rule is family-wide, but coverage is per cell: the routed
+excluded yet. The export gate (`scheme.refuse_unserveable_wire`) reads this rule
+for dense stacks as well as the reader range. So a BF16 rung from 3585 to 4096,
+which the host reader decodes at L15/L16 and the L14 dense loader refuses, is
+refused at export by name (tessera#2931). The rule is family-wide, but coverage is per cell: the routed
 launches read 1..8, so no routed cell can carry a table above [8]. The dense BF16
 cells now cover every rung of 769..1279; the routed ones still cover 1024 alone.
 No cell's rungs reach rate 9, so a dense census at those rates is still needed
@@ -7715,6 +7719,14 @@ placement with deterministic post-LDL importance placement
   zero wire-format, kernel, or serving-contract changes. When the placed
   schedule differs from canonical Bresenham, `unit_codec._arrangement_for`
   records `ArrangementMode.STORED` in the manifest header.
+  A STORED manifest also writes the rate vector (`Manifest` encode,
+  `writer.uint_seq(self.rates)`): one byte for each column plus the length
+  prefix. So the unit is `columns + 2` bytes larger at 128 to 16,383 columns,
+  and the plane region does not change. On Qwen3-0.6B at E2M1x2 q256 448 that
+  is +1,026 B on a 1,024-column unit of 541,382 B (+0.19 %). The manifest
+  records count them in `container_bytes` and `blob_bytes`. They are not in
+  `wire_bytes` or the unit's bpp, which count the plane region
+  (`ExportedUnit.exact_bytes`).
 - **Batched parity, cached intake, and encoder identity.** `encode.encode_units`
   and `wire.pack_bodies` accept per-unit rate schedules so batched
   `encode_linears` stays byte-for-byte identical to single-unit `encode_linear`
@@ -8907,7 +8919,21 @@ The roles retain separate LUTs and share one frozen four-byte activation global 
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local
 geometry before costly preparation. K is a multiple of 64 and at least
 256. Dense rows are a positive multiple of 32. Routed gate/up rows are a
-multiple of 128; down rows are a multiple of 256. Gate/up must share a tile
+multiple of 128; down rows are a multiple of 256. A routed rank applies it
+through `dispatch_spec.e2m1_rank_shape_reason` (gate/up hold `intermediate / tp`
+rows, down that many columns). The loader and the export fit
+(`check_native_class_geometry --fit-tp-size`) both call it, so a 512-wide stack is
+refused at export at TP4 and TP8, not at load. Post-wire routed validation
+(`export_serving.require_plannable_unit_layout`, #2939) checks TP1 and the requested
+`--fit-tp-size` for every routed unit (uniform Bresenham, mixed-rung `unit_q256`,
+and importance-placed `STORED` across all routed families, using per-code root
+`q256 * arity`), enforcing wire shard granularity, the native lane's adjacent
+run-pair rule (`window_layout.require_window_rates` and `run_pair_values`), and on
+RDNA targets the actual wire's K=16 group-rate uniformity (`rdna_group_rates`) before
+the shard write; calibrated/cached RDNA exports (`placement_may_vary=True`) check
+placement-independent K=16 divisibility at plan time rather than rejecting a valid
+importance-placed schedule on a regenerated Bresenham pattern.
+Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
 
@@ -9094,8 +9120,10 @@ through `c10::ArrayRef`; the legacy entry passes a view of its live Tensor
 parameter, without creating an owning vector or copying a Tensor handle.
 The module entry borrows the vectors already owned by its pybind call (#913).
 Under `TESSERA_DENSE_MODULE_LAUNCH=1`, one
-launch on the E4M3 libraries takes the module's roles (at most `MAX_ROLES` = 8 per launch,
-`routed_fused.dense_forward_roles`): their 128-row blocks are one item list that
+launch on the E4M3 libraries takes each contiguous run of sibling roles that
+share `(tile_words, slot_words)` (at most `MAX_ROLES` = 8 per launch,
+`routed_fused.dense_forward_roles`, #2941; uniform-rung modules remain one
+launch): their 128-row blocks are one item list that
 `dense_k_split(..., blocks=)` prices as a whole, and a K split is reduced in the
 kernel -- the last split of a tile to arrive (a per-tile arrival count) sums the
 S partials in split order and applies the epilogue, bitwise the reduce launch's
@@ -9964,7 +9992,9 @@ takes `structure` and, for `routed_moe`, first refuses a route
 `MOE_BUILDERS` has no builder for (`refuse_a_family_with_no_expert_route`,
 the one home for that rule at plan, gate and load) and then reads the
 union of `rungs_q256` over the DEVICE-BACKED `lane_eligibility` cells of that
-structure (`scheme.attested_cells`) rather than the row's range -- since lane
+structure (`scheme.attested_cells`, filtered by `activation_contract` when
+supplied so distinct routed operators such as FP8 T1 window and FP8 T2 regdirect
+never cross-admit each other's rungs, #2940) rather than the row's range -- since lane
 schema v11 the rungs those cells COVER, their census rungs and the allowable
 rungs of their run tables (`contract.cell_covers_rung`). A cell is
 selected on the facts it states about itself -- `qualification` and
@@ -10447,6 +10477,20 @@ The finalizer builds `FusedRoutedE2M1MoE` and releases the intake owner.
 An NVFP4 stack can hold more than one expert class (tessera#2726), on CUDA,
 for T1 and T2. `dispatch_spec.e2m1_expert_rate_reason` requires only gate and
 up to have the same rung for each expert. Equal expert rows form one storage class.
+At load, `expert_classes.validate_gate_up_schedule` checks each class's gate/up
+schedule at the per-code root `2 * q256 / 256` (`arity=2`), the root that
+`_profile_schedule` checks against the stored runs. So a class below q256 256
+(rates 1 and 1/2) loads (tessera#2906).
+Each routed intake (NVFP4 `_ExpertIntake.take`, FP8/BF16
+`_RankLocalPackedIntake.load`) resolves a slot's declaration with
+`expert_role_declarations(..., logical=expert_ids[storage], stack=declared['source_target'])`,
+where `TesseraConfig` preserves each routed target's original checkpoint name across
+`apply_vllm_mapper` and MTP lookup (`source_target`), and `reprice_routed_tables` binds
+the same `(stack, logical_expert)` identity. The compact reader then requires the
+container's manifest `unit_id` to match that exact stack prefix, canonical ASCII
+base-10 global expert id, and declared projection (`<stack>.<expert>.<projection>[.weight]`,
+w1/w2/w3 spellings included). So neither a sibling expert's wire nor another layer's wire
+of the same shape and rung is accepted into the slot (tessera#2906 audit P0).
 For a mixed stack, the intake preallocates the word and run count of each expert
 at the cut tail of the CUDA lane (`moe_route._mixed_axis_word_runs(tail=TAIL_TUPLES)`).
 Each class reads its own run pair, chunk descriptors, tile stride and cut tail

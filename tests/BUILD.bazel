@@ -3184,6 +3184,7 @@ ts_py_library(
         "test_expert_axis.py",
         "test_expert_cache.py",
         "test_expert_classes.py",
+        "test_expert_identity_binding.py",
         "test_export.py",
         "test_export_attention_owners.py",
         "test_export_construction_gate.py",
@@ -6191,6 +6192,7 @@ ts_py_library(
         "//src/tessera:__init__",
         "//src/tessera:compact_prep",
         "//src/tessera:errors",
+        "//src/tessera:kernel_window_gemv",
         "//src/tessera:native_window_moe",
         "//src/tessera:resident_pricing",
         "//src/tessera:routed_fused_e2m1",
@@ -6199,6 +6201,7 @@ ts_py_library(
         "//src/tessera:serving/rdna_target",
         "//src/tessera:serving/scheme",
         "//src/tessera:unit_artifact",
+        "//src/tessera:unit_codec",
         "//src/tessera:window_layout",
         ":serving_nvfp4_moe_route_support",
         ":window_lut_reference",
@@ -7149,11 +7152,56 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:errors",
         "//src/tessera:expert_classes",
         "//src/tessera:export_serving",
+        "//src/tessera:grammar",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving_parts",
+    ],
+)
+
+ts_py_test(
+    name = "test_expert_identity_binding",
+    path = "tests/test_expert_identity_binding.py",
+    library = ":test_expert_identity_binding_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_expert_identity_binding.bytes",
+    path = "tests/test_expert_identity_binding.py",
+    library = ":test_expert_identity_binding_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_expert_identity_binding_lib",
+    srcs = [
+        "test_expert_identity_binding.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:alphabet",
+        "//src/tessera:fused_frame",
+        "//src/tessera:grammar",
+        "//src/tessera:linear_encoding",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/moe_route",
+        "//src/tessera:serving/nvfp4_moe_route",
+        "//src/tessera:serving/scheme",
+        "//src/tessera:serving_plan",
+        "//src/tessera:unit_artifact",
+        "//src/tessera:wire_recipes",
     ],
 )
 
@@ -11473,6 +11521,7 @@ ts_py_library(
         "test_expert_axis.py",
         "test_expert_cache.py",
         "test_expert_classes.py",
+        "test_expert_identity_binding.py",
         "test_export.py",
         "test_export_attention_owners.py",
         "test_export_construction_gate.py",
@@ -24966,6 +25015,7 @@ ts_py_library(
         "//src/tessera:export",
         "//src/tessera:export_serving",
         "//src/tessera:fused",
+        "//src/tessera:kernel_roster",
         "//src/tessera:manifest",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",

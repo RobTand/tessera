@@ -218,16 +218,19 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
     ]   # one table per expert and projection: the stack holds each, as rdna_regdirect_stack_bytes prices
     classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
 
+    e2m1_shapes = {f"{stack}.{e}.{role}.weight": (256, 256)
+                   for e in range(2) for role in export.EXPERT_PROJECTIONS}
+    e2m1_config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 2}
     for platform in sorted(RDNA_PRICING_PLATFORMS):
         # Option 2: portable native_library metadata is preserved on RDNA exports.
-        for grid, contract, expected_lib in (
-            ("BF16", BF16_ACTIVATION_CONTRACT, "value"),
-            ("E4M3", "fp8_per_token_dynamic", "e4m3mma"),
-            ("E4M3", FP8_T2, "tessera_regdirect_routed"),
-            ("E2M1x2", "e2m1_group16_ue4m3_static", None),
+        for grid, contract, expected_lib, s, c in (
+            ("BF16", BF16_ACTIVATION_CONTRACT, "value", shapes, config),
+            ("E4M3", "fp8_per_token_dynamic", "e4m3mma", shapes, config),
+            ("E4M3", FP8_T2, "tessera_regdirect_routed", shapes, config),
+            ("E2M1x2", "e2m1_group16_ue4m3_static", None, e2m1_shapes, e2m1_config),
         ):
             plan = export.project_expert_plan(
-                shapes, config, {stack: {"grid": grid, "q256": 1024, "activation_contract": contract}},
+                s, c, {stack: {"grid": grid, "q256": 1024, "activation_contract": contract}},
                 target_platform=platform,
             )
             assert plan["stacks"][stack]["native_library"] == expected_lib
@@ -341,10 +344,10 @@ def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():
 
     stack = "model.layers.0.mlp.experts"
     shapes = {
-        f"{stack}.0.{role}.weight": ((256, 128) if role == "down_proj" else (128, 256))
+        f"{stack}.0.{role}.weight": (256, 256)
         for role in export.EXPERT_PROJECTIONS
     }
-    config = {"hidden_size": 256, "moe_intermediate_size": 128, "num_experts": 1}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
 
     for platform in sorted(RDNA_PRICING_PLATFORMS):
         # E2M1x2 has arity=2: q256=896 (3.5 bpw) -> 1792 per code -> uniform rate 7 across all columns.
@@ -374,6 +377,59 @@ def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():
             )
 
 
+def test_rdna_e2m1_export_enforces_rank_shape_rule():
+    """P1 #3: RDNA E2M1 export enforces e2m1_rank_shape_reason at fit_tp_size,
+    matching nvfp4_moe_route.create_weights on every platform."""
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (256, 256) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
+
+    record = export.project_expert_plan(
+        shapes, config,
+        {stack: {"grid": "E2M1x2", "q256": 896, "activation_contract": "e2m1_group16_ue4m3_static"}},
+        target_platform="gfx1201",
+    )["stacks"][stack]
+    export.check_native_class_geometry(record, fit_tp_size=1, target_platform="gfx1201")
+    with pytest.raises(SystemExit, match="TP2 down_proj: 128 columns"):
+        export.check_native_class_geometry(record, fit_tp_size=2, target_platform="gfx1201")
+
+
+def test_rdna_calibrated_planner_admits_k16_feasible_importance_schedule():
+    """P1 #5: when calibration or cached units allow non-Bresenham STORED schedules,
+    RDNA pre-encode planning checks K=16 feasibility and post-wire validation checks
+    rdna_group_rates on the actual wire's rates."""
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (256, 256) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
+
+    # E2M1x2 R448 (code_rung=896, 128 high-rate cols per 256 -> multiple of 16) is feasible.
+    plan_r448 = export.project_expert_plan(
+        shapes, config,
+        {stack: {"grid": "E2M1x2", "q256": 448, "activation_contract": "e2m1_group16_ue4m3_static"}},
+        target_platform="gfx1201", placement_may_vary=True,
+    )["stacks"][stack]
+    export.check_native_class_geometry(
+        plan_r448, fit_tp_size=1, target_platform="gfx1201", placement_may_vary=True)
+
+    # E2M1x2 R452 (code_rung=904, 136 high-rate cols per 256 -> not divisible by 16) cannot align.
+    with pytest.raises(SystemExit, match="K=16"):
+        export.project_expert_plan(
+            shapes, config,
+            {stack: {"grid": "E2M1x2", "q256": 452, "activation_contract": "e2m1_group16_ue4m3_static"}},
+            target_platform="gfx1201", placement_may_vary=True,
+        )
+
+    # Post-wire check validates actual wire rates on RDNA: aligned STORED passes, alternating fails.
+    aligned = {"group": "w13", "projection": "gate_proj", "rows": 128, "cols": 256,
+               "rates": (4,) * 128 + (3,) * 128, "window_bits": 14}
+    export.require_plannable_unit_layout(
+        aligned, 448, "u.weight", fit_tp_size=1, arity=2, target_platform="gfx1201")
+    unaligned = dict(aligned, rates=(4, 3) * 128)
+    with pytest.raises(SystemExit, match="RDNA rate changes inside an original K=16 group"):
+        export.require_plannable_unit_layout(
+            unaligned, 448, "u.weight", fit_tp_size=1, arity=2, target_platform="gfx1201")
+
+
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])
@@ -394,8 +450,10 @@ def test_unbacked_activation_export(tmp_path, monkeypatch, grid, rung, operator,
     if override:
         export.main()
         manifest = json.loads((out / "tessera_serving_manifest.json").read_text())
-        refusal, = manifest["serving_gate"]["unserveable_overrides"]
-        assert module in refusal["target"] and operator in refusal["refusal"]
+        overrides = manifest["serving_gate"]["unserveable_overrides"]
+        expected = 2 if routed and grid == "E4M3" else 1
+        assert len(overrides) == expected, overrides
+        assert all(module in refusal["target"] and operator in refusal["refusal"] for refusal in overrides)
         if routed:
             assert manifest["modules"][module]["attested_by"] == []
             if operator == FP8_T2:
@@ -541,3 +599,20 @@ def test_mixed_export_reuses_every_dense_and_routed_wire(tmp_path, monkeypatch):
     assert digests[0] == digests[1]
     # One rank: a routed T2 stack is refused at --fit-tp-size above one (#2406).
     assert [a - b for a, b in zip(*ranks)] == [3 * 4 + 2 * 4]
+
+
+def test_fit_tp_refuses_the_e2m1_rank_shape_the_loader_refuses():
+    """A 512-wide E2M1 stack leaves 128 down columns per rank at TP4, under the
+    native launch's 256.  The loader refuses it on the GPU; the export fit refuses
+    it first, with the loader's own rule (Tier 2 audit P1)."""
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (512, 512) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 512, "moe_intermediate_size": 512, "num_experts": 1}
+    record = export.project_expert_plan(
+        shapes, config, {stack: {"grid": "E2M1x2", "q256": 1024}})["stacks"][stack]
+    for tp in (1, 2):
+        export.check_native_class_geometry(record, fit_tp_size=tp)
+    # The loader's order: gate/up rows (128 multiple) first, then down columns (>= 256).
+    for tp, why in ((4, "TP4 down_proj: 128 columns"), (8, "TP8 gate_proj: 64 rows")):
+        with pytest.raises(SystemExit, match=why):
+            export.check_native_class_geometry(record, fit_tp_size=tp)

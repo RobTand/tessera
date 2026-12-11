@@ -1,6 +1,6 @@
 {
  "default_repo": "RobTand/tessera",
- "generated": "2026-12-10T15:07:56Z",
+ "generated": "2026-12-11T00:40:02Z",
  "repos": {
   "RobTand/prismaquant": {
    "1": {
@@ -23103,6 +23103,14 @@
     "state": "OPEN",
     "title": "[P2] Platform-agnostic UMA-aware memory/cache tiering (Host Pinned RAM / 100G RDMA / NVMe spill + optional companion PLE)"
    },
+   "6198": {
+    "state": "OPEN",
+    "title": "[P2] Follow-up hardening for campaign_tier_store & companion_ple (zero-element PLE dtype check, event-gated close test)"
+   },
+   "6199": {
+    "state": "OPEN",
+    "title": "[P2] Harden on_policy_traces manifest backend cross-check, shard hex validation, and Stage 4 dual-gate docs"
+   },
    "62": {
     "state": "CLOSED",
     "title": "Screen never-routed experts with a CPU-only cold-expert atlas"
@@ -23111,9 +23119,53 @@
     "state": "CLOSED",
     "title": "Pin the routed E2M1_K2 (A4, W4A4) admission on GLM-5.3-Flash to the pinned Tessera contract"
    },
+   "6200": {
+    "state": "CLOSED",
+    "title": "[P1] Pin Spark (GB10) Stage 2 eager-decode containers to a single L3 cluster to eliminate 3x dual-L3 migration jitter"
+   },
+   "6201": {
+    "state": "CLOSED",
+    "title": "Add campaign TierStore, dynamic sysfs RDMA-NUMA, async prefetcher, and companion PLE manifest (#6197)"
+   },
+   "6202": {
+    "state": "OPEN",
+    "title": "Add campaign TierStore, dynamic sysfs RDMA-NUMA, async prefetcher, and companion PLE manifest (#6197)"
+   },
+   "6203": {
+    "state": "OPEN",
+    "title": "[P1] Tier 2 PACT continuous step_q256=16 water-filling, per-expert multi-class MoE bucketing, and affine intra-family Stage 2 latency model"
+   },
+   "6204": {
+    "state": "CLOSED",
+    "title": "Add on-policy calibration and disjoint held-out evaluation traces (#6196)"
+   },
+   "6205": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6204: Add on-policy calibration and disjoint held-out evaluation traces (#6196)"
+   },
+   "6206": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #6202 on main (9d866df)"
+   },
+   "6207": {
+    "state": "CLOSED",
+    "title": "merge queue: checking #6202 on main (9d866df)"
+   },
+   "6208": {
+    "state": "CLOSED",
+    "title": "Wire EXL3v2-parity PACT campaign stages, single-L3 Spark Stage 2 affinity, and Stage 4 NFS mapping fix (#6200)"
+   },
+   "6209": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #6208: Wire EXL3v2-parity PACT campaign stages, single-L3 Spark Stage 2 affinity, and Stage 4 NFS mapping fix (#6200)"
+   },
    "621": {
     "state": "CLOSED",
     "title": "dispatch_tessera_campaign merge refuses a plan that deliberately excludes rows: expect the declared coverage"
+   },
+   "6210": {
+    "state": "OPEN",
+    "title": "Implement Tier 2 PACT continuous step_q256=16 water-filling, MoE expert_classes DP, verified affine Stage 2 latency, and Forensic Audit P0-1..P0-5 fixes (#6203)"
    },
    "622": {
     "state": "CLOSED",
@@ -33313,17 +33365,149 @@
     "state": "OPEN",
     "title": "[P2] Encoder bytes on gfx1201 differ from the pinned encoder-identity digests (test_slice_unit)"
    },
+   "2917": {
+    "state": "OPEN",
+    "title": "[P2] Harden moe_hessian_streaming replay digest, per-unit byte parity, and KL-proxy scale provenance"
+   },
+   "2918": {
+    "state": "OPEN",
+    "title": "[P2] Row-cut start state: per-column halo read vs stored tile-boundary states (#2912)"
+   },
+   "2919": {
+    "state": "OPEN",
+    "title": "[P2] Harden expert_cache custom Sequence bool check, NumaSlab placement guard, and TierStore transport short-read count"
+   },
    "292": {
     "state": "CLOSED",
     "title": "[P1] Preserve helper aliases when a canonical module has the same import name"
+   },
+   "2920": {
+    "state": "OPEN",
+    "title": "[P2] Follow-up hardening for tp_byte_slices & tp_assemble (strict int bounds, TCQ completion_limit parity, torch-free rotation refusal)"
+   },
+   "2921": {
+    "state": "CLOSED",
+    "title": "Add streaming routing-weighted per-expert MoE input Hessians and A/B harness (#2910)"
+   },
+   "2922": {
+    "state": "CLOSED",
+    "title": "Add bandwidth-ordered serving TierStore, dynamic RDMA-NUMA, and TP=n ExpertCache (#2748)"
+   },
+   "2923": {
+    "state": "CLOSED",
+    "title": "Add RDNA4/Blackwell decode roofline cold-cache benchmark and FP32 epilogue audit (#2911)"
+   },
+   "2924": {
+    "state": "CLOSED",
+    "title": "Add TP-agnostic tile-boundary wire sharding and ShardByteSpan assembly (#2912)"
+   },
+   "2925": {
+    "state": "CLOSED",
+    "title": "Add streaming routing-weighted per-expert MoE input Hessians and A/B harness (#2910)"
+   },
+   "2926": {
+    "state": "CLOSED",
+    "title": "Add bandwidth-ordered serving TierStore, dynamic RDMA-NUMA, and TP=n ExpertCache (#2748)"
+   },
+   "2927": {
+    "state": "CLOSED",
+    "title": "Add RDNA4/Blackwell decode roofline cold-cache benchmark and FP32 epilogue audit (#2911)"
+   },
+   "2928": {
+    "state": "CLOSED",
+    "title": "Add TP-agnostic tile-boundary wire sharding and ShardByteSpan assembly (#2912)"
+   },
+   "2929": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2925: Add streaming routing-weighted per-expert MoE input Hessians and A/B harness (#2910)"
    },
    "293": {
     "state": "CLOSED",
     "title": "[P1] Treat unreadable importers as unknown dependencies instead of empty modules"
    },
+   "2930": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2927: Add RDNA4/Blackwell decode roofline cold-cache benchmark and FP32 epilogue audit (#2911)"
+   },
+   "2931": {
+    "state": "OPEN",
+    "title": "[P1] Dense BF16 export gate admits q256 3585..4096, which the L14 dense loader refuses"
+   },
+   "2932": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2926: Add bandwidth-ordered serving TierStore, dynamic RDMA-NUMA, and TP=n ExpertCache (#2748)"
+   },
+   "2933": {
+    "state": "CLOSED",
+    "title": "[P0] Bind parent/blob generation digest across TierStore spans and gate Tier 2 staging-buffer capacity"
+   },
+   "2934": {
+    "state": "OPEN",
+    "title": "[P2] Wire v2: deduplicate shared 2^14 ALPHABET window tables on disk in exported safetensors checkpoints (-0.52 to -1.03 GB download/load I/O)"
+   },
+   "2935": {
+    "state": "OPEN",
+    "title": "[P2] Post-campaign ablation: E2M1_K2 CHANNEL (broadcast-16) or LUT4 scales below 1.5 bpp for W4A4 prefill"
+   },
+   "2936": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2928: Add TP-agnostic tile-boundary wire sharding and ShardByteSpan assembly (#2912)"
+   },
+   "2937": {
+    "state": "CLOSED",
+    "title": "[P1] Tighten hout_diag_ab shard-reuse digest, direct encode_dense_role slice bounds, and committed-mode CachedUnitIdentity checks"
+   },
+   "2938": {
+    "state": "CLOSED",
+    "title": "Row-weighted hout_diag quantization, --hout-diags CLI & validated dense row slices"
+   },
+   "2939": {
+    "state": "OPEN",
+    "title": "[P1] Routed mixed-unit export check tests TP 1 and 2, not the requested fit, and accepts non-adjacent STORED rates"
+   },
    "294": {
     "state": "CLOSED",
     "title": "[P1] Require a real producer and established attempt binding before adopting resumed exit status"
+   },
+   "2940": {
+    "state": "OPEN",
+    "title": "[P2] Routed E4M3 export admission is not operator-specific; the T1 full band R256..R2048 has no served cell"
+   },
+   "2941": {
+    "state": "OPEN",
+    "title": "[P3] Dense module launch refuses mixed-rung sibling roles instead of grouping them"
+   },
+   "2942": {
+    "state": "OPEN",
+    "title": "Fix #2941: Group roles by tile_words and slot_words in _dense_roles"
+   },
+   "2943": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2938: Row-weighted hout_diag quantization, --hout-diags CLI & validated dense row slices"
+   },
+   "2944": {
+    "state": "CLOSED",
+    "title": "Bind unit generation across TierStore spans and gate RDMA staging capacity"
+   },
+   "2945": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2944: Bind unit generation across TierStore spans and gate RDMA staging capacity"
+   },
+   "2946": {
+    "state": "CLOSED",
+    "title": "Tighten hout_diag_ab shard digests, encode_dense_role slice bounds, and committed-mode checks"
+   },
+   "2947": {
+    "state": "CLOSED",
+    "title": "merge queue: merged #2946: Tighten hout_diag_ab shard digests, encode_dense_role slice bounds, and committed-mode checks"
+   },
+   "2948": {
+    "state": "OPEN",
+    "title": "[P2] Diagonal-H column score beat post-LDL importance placement by 12% KL on a Qwen3-0.6B screen"
+   },
+   "2949": {
+    "state": "OPEN",
+    "title": "Tier 2 multi-class E2M1x2 arity=2, export/loader parity, operator isolation, and dense role grouping (#2906, #2931, #2939, #2940, #2941)"
    },
    "295": {
     "state": "CLOSED",

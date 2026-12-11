@@ -571,6 +571,7 @@ ts_py_library(
         ":serving/backend",
         ":serving/contract",
         ":serving/dense_ownership",
+        ":serving/dispatch_spec",
         ":serving/scheme",
         ":serving_parts",
         ":serving_plan",
@@ -583,6 +584,7 @@ ts_py_library(
         ":unit_artifact",
         ":unit_codec",
         ":window_geometry",
+        ":window_layout",
     ],
 )
 
@@ -2561,6 +2563,7 @@ ts_py_library(
         ":serving/__init__",
         ":serving/backend",
         ":serving/contract",
+        ":serving/dispatch_spec",
         ":serving/moe_route",
         ":serving/native_ops",
         ":serving/padding_mask",

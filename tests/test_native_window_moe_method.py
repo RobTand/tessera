@@ -108,7 +108,7 @@ def test_bf16_native_research_route_matches_the_canonical_reference(bf16_wires_n
     with set_current_vllm_config(
             types.SimpleNamespace(model_config=types.SimpleNamespace(enforce_eager=True))):
         method = moe_route.build_tessera_moe_method(
-            scheme, 'm', 'resident', layer, research_selected=config)
+            scheme, 'model.mlp.experts', 'resident', layer, research_selected=config)
     method.create_weights(layer, 2, HIDDEN, INTER // 2, torch.bfloat16)
     _load_all(method, layer, [[pair[0], pair[1]] for pair in w13_blobs],
               [pair[0] for pair in w2_blobs])
@@ -150,7 +150,7 @@ def test_bf16_production_route_matches_the_canonical_reference(
     w13_blobs, w2_blobs, scheme, expected = bf16_wires_native
     layer = _native_layer(tp_rank=tp_rank, tp_size=tp_size)
     layer.global_num_experts = 2
-    method = moe_route.build_tessera_moe_method(scheme, 'm', 'resident', layer)
+    method = moe_route.build_tessera_moe_method(scheme, 'model.mlp.experts', 'resident', layer)
     method.create_weights(layer, 2, HIDDEN, INTER // tp_size, torch.bfloat16)
     registered = dict(layer.named_parameters())
     assert not {'w13_weight', 'w2_weight', 'w13_weight_scale',
