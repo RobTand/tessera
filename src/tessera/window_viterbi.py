@@ -120,16 +120,62 @@ class IndexedWindowTable:
 
 #: Producer-only CUDA C++ fused window Viterbi source (relative to ``tessera``).
 _CUDA_SOURCE_REL = "csrc/window_viterbi.cu"
+#: The HIP spellings of the CUDA idioms in every producer ``.cu``, beside each
+#: of them; a ROCm build force-includes it and a CUDA build never reads it (tessera#481).
+_HIP_COMPAT = Path("csrc/hip_compat.cuh")
 _CUDA_EXT_LOCK = threading.Lock()
-_CUDA_EXT_CACHE: dict[tuple[int, int], tuple[str, object]] = {}
+_CUDA_EXT_CACHE: dict[str, tuple[str, object]] = {}
 
 
 def _cuda_source_path() -> Path:
     return Path(__file__).resolve().parent / _CUDA_SOURCE_REL
 
 
-def _cuda_tool_dirs() -> tuple[str | None, str | None, list[str]]:
-    """Locate ``nvcc`` and ``ninja`` without mutating the process environment."""
+#: The ROCm architectures whose fused producer paths ran on a device and matched the
+#: reference bit for bit (tessera#481).  gfx1151 compiles clean under
+#: ``tests/csrc/check_hip_producer_isa.py``, but no gfx1151 device has run the kernels,
+#: so it keeps the reference.
+_HIP_QUALIFIED = frozenset({"gfx1201"})
+#: Why a device has no producer target, and why the fused paths refuse a device.
+_NO_TARGET_REASON = f"no CUDA device, or a HIP device that is not a wave32 {' or '.join(sorted(_HIP_QUALIFIED))}"
+_FUSED_UNAVAILABLE_REASON = f"{_NO_TARGET_REASON}, or triton is absent"
+
+
+def _native_target(device) -> "str | None":
+    """The target a producer extension builds for on ``device``, or ``None`` when it has none.
+
+    CUDA: ``sm<major><minor>``.  HIP: the bare ``gcnArchName`` of a wave32
+    device in :data:`_HIP_QUALIFIED`, because the kernels index lanes as
+    ``tid & 31`` and only those architectures have run against the reference.
+    A HIP compute capability is not a target: gfx1200 and gfx1201 both answer ``(12, 0)``.
+    """
+    if not torch.cuda.is_available():
+        return None
+    if getattr(torch.version, "hip", None):
+        props = torch.cuda.get_device_properties(device)
+        arch = props.gcnArchName.split(":", 1)[0]
+        return arch if props.warp_size == 32 and arch in _HIP_QUALIFIED else None
+    major, minor = torch.cuda.get_device_capability(device)
+    return f"sm{major}{minor}"
+
+
+def _native_flags(target: str, compat: Path) -> "tuple[list[str], list[str]]":
+    """``(extra_cflags, extra_cuda_cflags)`` for a producer extension built for ``target``.
+
+    No compiler may contract a multiply into an add.  nvcc keeps
+    ``__fmul_rn`` apart by definition and takes ``-fmad=false`` for the rest.
+    HIP defines ``__fmul_rn(x, y)`` as ``x * y`` and hipcc contracts by
+    default, so the HIP build needs ``-ffp-contract=off``.  hipcc treats a
+    separate ``-include`` argument as a source file, so the include is joined.
+    """
+    if target.startswith("gfx"):
+        return ["-O3", "-std=c++20"], ["-O3", "-ffp-contract=off", "-std=c++20", f"--offload-arch={target}",
+                                       "-mno-wavefrontsize64", f"-include{compat}"]
+    return ["-O3", "-std=c++20"], ["-O3", "-fmad=false", "-std=c++20"]
+
+
+def _cuda_tool_dirs(compiler: str = "nvcc") -> tuple[str | None, str | None, list[str]]:
+    """Locate ``compiler`` (``nvcc`` or ``hipcc``) and ``ninja`` without mutating the process environment."""
     extra: list[str] = []
     ninja = shutil.which("ninja")
     if ninja is None:
@@ -137,17 +183,19 @@ def _cuda_tool_dirs() -> tuple[str | None, str | None, list[str]]:
         if cand.is_file():
             ninja = str(cand)
             extra.append(str(cand.parent))
-    nvcc = shutil.which("nvcc")
-    if nvcc is None:
-        for base in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"):
+    found = shutil.which(compiler)
+    if found is None:
+        homes = (("ROCM_HOME", "ROCM_PATH", "/opt/rocm") if compiler == "hipcc"
+                 else ("CUDA_HOME", "CUDA_PATH", "/usr/local/cuda"))
+        for base in (*(os.environ.get(name) for name in homes[:2]), homes[2]):
             if not base:
                 continue
-            cand = Path(base) / "bin" / "nvcc"
+            cand = Path(base) / "bin" / compiler
             if cand.is_file():
-                nvcc = str(cand)
+                found = str(cand)
                 extra.append(str(cand.parent))
                 break
-    return nvcc, ninja, extra
+    return found, ninja, extra
 
 
 _CUDA_PATH_LOCK = threading.Lock()
@@ -156,46 +204,61 @@ _CUDA_PATH_LOCK = threading.Lock()
 def _load_cuda_extension(
     src_path: Path,
     name_prefix: str,
-    cap: "tuple[int, int]",
+    target: str,
     *,
     default_ext_dir: str,
-    extra_cflags: "list[str]",
-    extra_cuda_cflags: "list[str]",
 ) -> "tuple[str, object]":
-    """Build or load one producer CUDA C++ extension with serialized PATH mutation."""
+    """Build or load one producer extension for ``target`` with serialized environment mutation.
+
+    The build key is the source, ``torch.__version__`` and Python major.minor;
+    a HIP build adds :data:`_HIP_COMPAT`.  Torch writes a hipified twin
+    beside the ``.cu`` it is handed, so a HIP build copies both files into
+    the build directory and compiles them there, and the source tree stays
+    clean and may be read-only.  ``PYTORCH_ROCM_ARCH`` is pinned to the
+    target for the build: torch adds its own ``--offload-arch`` from it, and
+    left unset that is the wheel's whole architecture list.
+    """
     if not src_path.is_file():
         return "build_failed", FileNotFoundError(str(src_path))
-    nvcc, ninja, extra = _cuda_tool_dirs()
-    if nvcc is None or ninja is None:
-        missing = [n for n, p in (("nvcc", nvcc), ("ninja", ninja)) if p is None]
+    hip = target.startswith("gfx")
+    compiler, ninja, extra = _cuda_tool_dirs("hipcc" if hip else "nvcc")
+    if compiler is None or ninja is None:
+        missing = [n for n, p in (("hipcc" if hip else "nvcc", compiler), ("ninja", ninja)) if p is None]
         return "no_toolchain", f"missing {', '.join(missing)}"
+    sources = [src_path, src_path.with_name(_HIP_COMPAT.name)] if hip else [src_path]
     with _CUDA_PATH_LOCK:
-        old_path = os.environ.get("PATH")
+        saved = {name: os.environ.get(name) for name in ("PATH", "PYTORCH_ROCM_ARCH")}
         try:
-            key = hashlib.sha256(src_path.read_bytes())
+            key = hashlib.sha256(b"\0".join(path.read_bytes() for path in sources))
             key.update(f"\0{torch.__version__}\0py{sys.version_info[0]}{sys.version_info[1]}".encode())
-            mod_name = f"{name_prefix}_sm{cap[0]}{cap[1]}_{key.hexdigest()[:12]}"
+            mod_name = f"{name_prefix}_{target}_{key.hexdigest()[:12]}"
             root = Path(os.environ.get("TORCH_EXTENSIONS_DIR")
                         or os.path.expanduser(default_ext_dir))
             build_dir = root / mod_name
             build_dir.mkdir(parents=True, exist_ok=True)
             lock_path = build_dir / ".build.lock"
             if extra:
-                existing = old_path.split(os.pathsep) if old_path else []
+                existing = saved["PATH"].split(os.pathsep) if saved["PATH"] else []
                 add = [d for d in extra if d not in existing]
                 if add:
                     os.environ["PATH"] = os.pathsep.join([*add, *existing])
+            if hip:
+                os.environ["PYTORCH_ROCM_ARCH"] = target
             from torch.utils.cpp_extension import load
 
             with open(lock_path, "w", encoding="utf-8") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 try:
+                    if hip:
+                        for path in sources:
+                            shutil.copyfile(path, build_dir / path.name)
+                    cflags, cuda_cflags = _native_flags(target, build_dir / _HIP_COMPAT.name)
                     mod = load(
                         name=mod_name,
-                        sources=[str(src_path)],
+                        sources=[str(build_dir / src_path.name if hip else src_path)],
                         build_directory=str(build_dir),
-                        extra_cflags=extra_cflags,
-                        extra_cuda_cflags=extra_cuda_cflags,
+                        extra_cflags=cflags,
+                        extra_cuda_cflags=cuda_cflags,
                         verbose=False,
                     )
                 finally:
@@ -204,33 +267,28 @@ def _load_cuda_extension(
         except Exception as exc:
             return "build_failed", exc
         finally:
-            if old_path is None:
-                os.environ.pop("PATH", None)
-            else:
-                os.environ["PATH"] = old_path
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def _cuda_ext_status(device) -> tuple[str, object]:
     """Return ``('loaded', module)``, ``('no_toolchain', reason)``, or ``('build_failed', exc)``."""
-    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
-        return "no_toolchain", "CUDA unavailable or HIP build"
-    cap = torch.cuda.get_device_capability(device)
-    cached = _CUDA_EXT_CACHE.get(cap)
+    target = _native_target(device)
+    if target is None:
+        return "no_toolchain", _NO_TARGET_REASON
+    cached = _CUDA_EXT_CACHE.get(target)
     if cached is not None:
         return cached
     with _CUDA_EXT_LOCK:
-        cached = _CUDA_EXT_CACHE.get(cap)
+        cached = _CUDA_EXT_CACHE.get(target)
         if cached is not None:
             return cached
-        res = _load_cuda_extension(
-            _cuda_source_path(),
-            "tessera_window_viterbi",
-            cap,
-            default_ext_dir="~/tmp/torch-ext-viterbi",
-            extra_cflags=["-O3", "-std=c++20"],
-            extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
-        )
-        _CUDA_EXT_CACHE[cap] = res
+        res = _load_cuda_extension(_cuda_source_path(), "tessera_window_viterbi", target,
+                                   default_ext_dir="~/tmp/torch-ext-viterbi")
+        _CUDA_EXT_CACHE[target] = res
         return res
 
 
@@ -413,32 +471,25 @@ def _device_l2_budget(device) -> int:
                    "L2_cache_size", 24 << 20) // 6
 
 
-#: Refusal message shared by ``tcq_fused`` and ``lut_fused`` when
-#: :func:`fused_available` returns ``False``.
-_FUSED_UNAVAILABLE_REASON = (
-    "triton is absent, or this torch is a HIP build whose fused encoder "
-    "bit-identity is not yet qualified"
-)
-
-
-def fused_available() -> bool:
-    """Whether the fused CUDA path can run at all.
+def fused_available(device=None) -> bool:
+    """Whether the fused path can run on ``device`` (the current device when ``None``).
 
     ``torch.cuda`` is also how a ROCm build spells HIP, and ``import triton``
-    succeeds there too, so those two questions alone answer "yes" on an AMD
-    board that cannot safely default to this kernel without a qualification
-    receipt: before #481, :func:`_build` emitted NVPTX inline asm (``mul.f32``),
-    and the Triton JIT aborted on gfx1201 with ``couldn't allocate output
-    register for constraint 'f'`` -- a backend fatal, not a Python exception,
-    so a caller could not catch it and fall back (RX 9070 XT, ROCm 7.2.4 /
-    Triton 3.7.0, tessera#472).  A shared HIP spelling of ``_mul`` now exists
-    for window Viterbi, TCQ, and LUT (see :func:`_mul_asm` and
-    :func:`_build_mul`), while default HIP dispatch stays gated until full
-    gfx1201 qualification lands (#481).
+    succeeds there too.  Before tessera#481 that was not enough: the NVPTX
+    ``_mul`` aborted the Triton JIT on gfx1201 with ``couldn't allocate output
+    register for constraint 'f'``, a backend fatal no caller can catch
+    (tessera#472).  :func:`_build_mul` now compiles the AMDGCN ``v_mul_f32``
+    on a ROCm build, and on gfx1201 the fused paths match the reference bit
+    for bit (tessera#481).  A ROCm device is offered the fused path when
+    :func:`_native_target` names it: a wave32 device of an architecture in
+    :data:`_HIP_QUALIFIED`.  Each device answers for itself, so a gfx1201 beside
+    a wave64 or gfx1151 board keeps its fused path and the other board takes
+    the reference.  On HIP this reads the device properties, so it initializes
+    the runtime.
     """
     if not torch.cuda.is_available():
         return False
-    if getattr(torch.version, "hip", None):
+    if getattr(torch.version, "hip", None) and _native_target(device) is None:
         return False
     try:
         import triton  # noqa: F401
@@ -458,12 +509,10 @@ def fused_available() -> bool:
 #: rounding, which is the reference's rounding.
 #:
 #: HIP second: the AMDGCN lane multiply ``v_mul_f32``, opaque for the same
-#: reason, under that backend's register class.  UNVERIFIED: no gfx1201 box
-#: has compiled or run this spelling (wsl-gpu offline 2026-09-19), so
-#: :func:`fused_available` still refuses HIP and no default path reaches it.
-#: The spelling is selected at build time so the first gfx1201 verification
-#: run exercises exactly what a flipped guard would ship -- and so a wrong
-#: guess here can only break that deliberate run, never a default encode.
+#: reason, under that backend's register class.  On gfx1201 (Triton 3.7.0,
+#: ROCm 7.2.4) the window, TCQ and LUT kernels it compiles hold no float
+#: multiply-add (``tests/csrc/check_hip_producer_isa.py --triton-hsaco``) and
+#: match the reference bit for bit (tessera#481).
 _MUL_ASM_NVPTX = ("mul.f32 $0, $1, $2;", "=f,f,f")
 _MUL_ASM_HIP = ("v_mul_f32 $0, $1, $2;", "=v,v,v")
 
@@ -1251,10 +1300,11 @@ class _WindowPlan:
         self.graph = graph
 
     def replay(self):
-        if self.graph is None:
-            self.one_batch()
-        else:
-            with torch.cuda.device(self.device):
+        """Run the batch on the plan's device: Triton launches on the current device and its stream."""
+        with torch.cuda.device(self.device):
+            if self.graph is None:
+                self.one_batch()
+            else:
                 self.graph.replay()
 
 
@@ -1412,11 +1462,12 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
             # ATen's min breaks a tie on the lower index along either axis.
             final, state = plan.front_all[:n].min(dim=1)          # [n]
             tb = 128
-            traceback_kernel[(triton.cdiv(n, tb),)](
-                plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
-                RATE=rate, SHIFT=window_bits - rate, BC=tb,
-                num_warps=4, enable_fp_fusion=False,
-            )
+            with torch.cuda.device(device):
+                traceback_kernel[(triton.cdiv(n, tb),)](
+                    plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
+                    RATE=rate, SHIFT=window_bits - rate, BC=tb,
+                    num_warps=4, enable_fp_fusion=False,
+                )
             result.record(states[:, start:start + n], final)
     if plan.owns_input:
         # A persistent plan outlives this call and nothing above waited on

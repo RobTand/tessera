@@ -377,6 +377,9 @@ def test_triton_graph_capture_with_pending_tables_event(monkeypatch, capture_err
     """Cross-stream Triton CUDA graph capture must wait on a pending _tables
     readiness event (without invalidating capture) and retain the table
     storage across _tables cache eviction."""
+    if torch.version.hip:
+        pytest.skip("a ROCm torch has no external events: _tables completes the upload at creation, "
+                    "which test_tables_fallback_when_event_rejects_external covers")
     forest = forest_for("E2M1x2", 7)
     g = torch.Generator().manual_seed(91)
     first = torch.randn(32, 16, generator=g).cuda()
@@ -620,6 +623,9 @@ def test_tables_fallback_when_event_rejects_external(monkeypatch):
 
 def test_tables_cross_stream_ordering_and_lifetime(monkeypatch):
     """Cross-stream CUDA and Triton consumers must wait on _tables's event and record_stream."""
+    if torch.version.hip:
+        pytest.skip("a ROCm torch has no external events: _tables completes the upload at creation, "
+                    "which test_tables_fallback_when_event_rejects_external covers")
     ext = _ext()
     forest = forest_for("E2M1x2", 7)
     g = torch.Generator().manual_seed(77)
