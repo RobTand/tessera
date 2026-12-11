@@ -348,8 +348,9 @@ _CAPTURE_LOCK = threading.Lock()
 #: does, and the rule is now one rule.
 _WINDOW_GRAPH_MIN_CALLS = 2
 #: Keep up to one plan per key in the repeat history. The 18 Qwen4 MoE rungs
-#: share 30 native plans across both row counts. Their owned tensors total
-#: 627,929,168 bytes at LDLQ width 32 and 10,025,843,552 bytes at width 512.
+#: share 26 native plans across both row counts (a rung's half-width rates run
+#: on its full-width plan). Their owned tensors total 406,810,480 bytes at LDLQ
+#: width 32 and 6,491,878,120 bytes at width 512.
 #: Evict LRU plans until the buffers fit one window scratch budget
 #: (``window_cost.window_chunk_bytes`` of the plan's device). A plan larger
 #: than that budget can still replay, but occupies the cache alone.
@@ -1024,7 +1025,7 @@ class _WindowPlan:
     __slots__ = ("device", "rows", "cols", "arity", "size", "rate", "chunk",
                  "steps", "fan", "low", "back_u8", "nmax", "width",
                  "bl", "bc", "warps", "scan_unroll", "grid", "owns_input", "tuples", "wrows", "table", "front_all",
-                 "back", "cur", "nxt", "ctl", "desc", "batches", "graph",
+                 "back", "cur", "nxt", "ctl", "desc", "descs", "batches", "graph",
                  "done", "bbl", "bbc", "bbf", "bwarps", "bgrid",
                  "buffer_bytes", "cuda_kind", "cuda_ext", "states_buf", "final_cost", "wcodes", "gvecs")
 
@@ -1076,6 +1077,7 @@ class _WindowPlan:
             self.grid = (triton.cdiv(low, self.bl), triton.cdiv(width, self.bc))
             self.bgrid = (triton.cdiv(width, self.bbc),)
 
+        self.descs = descs
         self.batches = len(descs)
         buffers["back"] = ((nmax, steps, back_width), back_dtype)
         buffers["ctl"] = ((3,), torch.int32)
@@ -1145,8 +1147,10 @@ class _WindowPlan:
         ``tests/test_window_graph`` demand byte equality rather than a
         tolerance.  Staging runs under ``no_grad()`` with detached sources so
         grad-bearing callers never attach autograd history to cached buffers.
+        A persistent plan copies the call's columns into the first ``cols`` of
+        its ``self.cols``.
         """
-        steps, arity, cols = self.steps, self.arity, self.cols
+        steps, arity, cols = self.steps, self.arity, targets.shape[-1]
         with torch.no_grad():
             t = targets.detach()
             v = None if vectors is None else vectors.detach()
@@ -1154,9 +1158,11 @@ class _WindowPlan:
             wc = None if window_codes is None else window_codes.detach()
             gv = None if grid_vectors is None else grid_vectors.detach()
             if self.owns_input:
-                self.tuples.copy_(t.reshape(steps, arity, cols))
+                # A persistent plan may hold more columns than this call; the
+                # batches never reach past ``cols``.
+                self.tuples[:, :, :cols].copy_(t.reshape(steps, arity, cols))
                 if self.wrows is not None:
-                    self.wrows.copy_(w.reshape(steps, arity, cols))
+                    self.wrows[:, :, :cols].copy_(w.reshape(steps, arity, cols))
                 if self.cuda_kind == "a2_u8":
                     self.wcodes.copy_(wc)
                     self.gvecs.copy_(gv)
@@ -1219,7 +1225,17 @@ class _WindowPlan:
             num_warps=self.warps, enable_fp_fusion=False,
         )
 
-    def capture(self):
+    def load_ctl(self, b, m):
+        """Point ``ctl`` at batch ``b`` with its first ``m`` columns active.
+
+        ``m`` is the batch's own count, or fewer on the last batch of a call
+        narrower than the plan: a device fill, with no upload and no sync.
+        """
+        self.ctl.copy_(self.desc[b])
+        if m != self.descs[b][2]:
+            self.ctl[2:].fill_(m)
+
+    def capture(self, m):
         """Warm on a side stream, then capture ``one_batch`` as one graph.
 
         One capture at a time, per process.  A capture is a few milliseconds
@@ -1241,7 +1257,7 @@ class _WindowPlan:
         threaded caller must not either.
         """
         with _CAPTURE_LOCK, torch.cuda.device(self.device):
-            self.ctl.copy_(self.desc[0])
+            self.load_ctl(0, m)      # the warm launch reads this call's columns only
             current = torch.cuda.current_stream(self.device)
             warm = torch.cuda.Stream(device=self.device)
             warm.wait_stream(current)
@@ -1259,6 +1275,11 @@ class _WindowPlan:
         else:
             with torch.cuda.device(self.device):
                 self.graph.replay()
+
+
+def _plan_cols(cols: int, chunk: int) -> int:
+    """The columns a persistent plan holds: the next power of two, or whole chunks if fewer."""
+    return min(1 << (cols - 1).bit_length(), -(-cols // chunk) * chunk)
 
 
 def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
@@ -1279,19 +1300,27 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
       (tessera#385).  The first call of a shape stays eager on a per-call
       plan, so a shape seen once never buys a capture it cannot use.
 
+    The shape does not include the column count (tessera#2957).  A fractional
+    rate splits each LDLQ block between two rates in widths that change from
+    block to block, and a width in the key made each width a new plan, eager
+    and uncaptured.  A persistent plan holds ``_plan_cols`` columns and runs
+    every call at most that wide; each call loads its own batches into the
+    descriptor (``_WindowPlan.load_ctl``).  A wider call drains the plan and
+    builds its successor, at most once per power of two.
+
     There used to be a third: a call wide enough to run six batches captured
     inside itself and kept nothing.  See ``_WINDOW_GRAPH_MIN_CALLS`` for why
     that rule went.
     """
     forced = _resolve_graph()
     plans, seen = _window_maps()
-    key = (device, rows, cols, arity, size, rate, chunk, has_weights,
+    key = (device, rows, arity, size, rate, chunk, has_weights,
            cuda_kind, gvec_rows,
            _L2_BUDGET, os.environ.get(_SCAN_UNROLL_ENV, ""),
            os.environ.get(_BEST_TILE_ENV, ""))
 
-    def fresh(owns, reserve=None):
-        return _WindowPlan(device=device, rows=rows, cols=cols, arity=arity,
+    def fresh(owns, width, reserve=None):
+        return _WindowPlan(device=device, rows=rows, cols=width, arity=arity,
                            size=size, rate=rate, chunk=chunk,
                            has_weights=has_weights, owns_input=owns,
                            cuda_kind=cuda_kind, gvec_rows=gvec_rows, reserve=reserve)
@@ -1299,21 +1328,22 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
     if forced is False:
         # Ahead of the lookup on purpose: ``0`` is the eager control, and a
         # plan cached earlier under ``auto`` must not replay a graph behind it.
-        return fresh(False), False
+        return fresh(False, cols), False
 
-    plan = plans.get(key)
-    if plan is not None:
-        plans.move_to_end(key)
+    plan = plans.pop(key, None)
+    if plan is not None and plan.cols >= cols:
+        plans[key] = plan
         return plan, True
-
-    count = seen.get(key, 0) + 1
-    seen[key] = count
-    seen.move_to_end(key)
-    while len(seen) > _WINDOW_PLAN_CACHE:
-        seen.popitem(last=False)
-
-    if forced is None and count < _WINDOW_GRAPH_MIN_CALLS:
-        return fresh(False), False
+    if plan is not None:
+        plan.drain()                 # too narrow: its successor holds this call
+    else:
+        count = seen.get(key, 0) + 1
+        seen[key] = count
+        seen.move_to_end(key)
+        while len(seen) > _WINDOW_PLAN_CACHE:
+            seen.popitem(last=False)
+        if forced is None and count < _WINDOW_GRAPH_MIN_CALLS:
+            return fresh(False, cols), False
 
     def reserve(incoming):
         retained = sum(p.buffer_bytes for p in plans.values()) + incoming
@@ -1324,7 +1354,7 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
 
     # Replay can update the buffers outside the inference mode that created them.
     with torch.inference_mode(False), torch.no_grad():
-        plan = fresh(True, reserve)
+        plan = fresh(True, _plan_cols(cols, chunk), reserve)
     plans[key] = plan
     return plan, True
 
@@ -1391,7 +1421,7 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
               window_codes=vectors._window_codes if cuda_kind == "a2_u8" else None,
               grid_vectors=vectors._grid_vectors if cuda_kind == "a2_u8" else None)
     if wants_graph and plan.graph is None:
-        plan.capture()
+        plan.capture(min(plan.width, cols))
 
     if plan.cuda_kind is None:
         import triton
@@ -1402,8 +1432,10 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     b = 0
     for start in range(0, cols, chunk):
         n = min(chunk, cols - start)
-        for _ in range(0, n, plan.width):
-            plan.ctl.copy_(plan.desc[b])
+        for c0 in range(0, n, plan.width):
+            # A plan wider than this call has the same batches up to the call's
+            # last column, where only the count shrinks.
+            plan.load_ctl(b, min(plan.width, n - c0))
             b += 1
             plan.replay()
 

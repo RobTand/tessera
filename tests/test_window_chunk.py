@@ -365,6 +365,63 @@ def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate,
         wv.window_plan_cache_clear()
 
 
+def test_a_persistent_plan_holds_every_narrower_call_of_its_shape(monkeypatch):
+    """A fractional rate gives one LDLQ block's columns to two rates in widths that vary
+    by block (tessera#2957). The plan key holds no width: a persistent plan holds the
+    next power of two of columns (or whole chunks), every narrower call of its shape runs
+    on it, and a wider call builds its successor. Each call runs exactly the batches
+    ``_layout`` gives its own width, reads only its own columns -- the columns past them
+    are NaN here -- and gets its own states and SSE back.
+    """
+    from types import SimpleNamespace
+
+    launches, captured = [], []
+
+    class Ext:
+        """The native kernel's ABI: each column's states are its index, its cost its first target."""
+
+        def viterbi_a1_fused(self, tuples, wrows, table, ctl, back, states, final, rate, width, bc):
+            goff, loff, m = ctl.tolist()
+            launches.append((goff, loff, m))
+            assert tuples[:, :, goff:goff + m].isfinite().all()
+            states[:, loff:loff + m] = torch.arange(goff, goff + m)
+            final[loff:loff + m] = tuples[0, 0, goff:goff + m]
+
+    low = 1 << (L - 2)
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: Ext())
+    monkeypatch.setattr(wv, "_L2_BUDGET", 2 * low * 4 * 4)           # four columns a batch
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    monkeypatch.setattr(wv._WindowPlan, "capture", lambda plan, *m: captured.append((plan, m)))
+    monkeypatch.setattr(wv._WindowPlan, "record_done", lambda plan: None)
+    vectors = torch.zeros(1 << L, 1)
+    g = torch.Generator().manual_seed(2957)
+    rows, chunk, widths, ran_on = 3, 6, (13, 9, 16, 3, 1, 17, 11, 6), []
+    wv.window_plan_cache_clear()
+    try:
+        for cols in widths:
+            targets = torch.randn(rows, cols, generator=g)
+            launches.clear()
+            states, sse = wv.viterbi_window_fused(targets, vectors, L, 2, chunk=chunk)
+            assert launches == wv._layout(torch.device("cpu"), low, cols, chunk)[2], cols
+            assert torch.equal(states, torch.arange(cols).expand(rows, cols))
+            expected = sum(float(part.sum()) for part in targets[0].split(chunk))
+            assert sse.hex() == expected.hex()
+            plan, = wv._window_maps()[0].values()
+            ran_on.append(plan)
+            plan.tuples[:, :, cols:] = float("nan")
+        # 13 builds a 16-column plan and 17 an 18-column one (three whole chunks).
+        assert [p.cols for p in ran_on] == [16] * 5 + [18] * 3
+        assert len(set(map(id, ran_on))) == 2
+        # The stub keeps no graph, so every call warms: on its own first batch.
+        assert [m for _, m in captured] == [(min(4, cols),) for cols in widths]
+    finally:
+        wv.window_plan_cache_clear()
+
+
 @pytest.mark.parametrize("columns", [32, 512])
 def test_moe_plan_residency_and_lru(monkeypatch, columns):
     """Allocate the native plans on meta. Drive reuse, capacity eviction and clear."""
@@ -388,11 +445,9 @@ def test_moe_plan_residency_and_lru(monkeypatch, columns):
                                  has_weights=True, cuda_kind=kind,
                                  gvec_rows=256 if arity == 2 else 0)[0]
 
-    keys = [(rows, arity, rate, cols)
+    keys = [(rows, arity, rate, columns)
             for rows in (512, 2048)
-            for arity, rates, cols in ((1, range(2, 9), columns),
-                                       (1, range(2, 6), columns // 2),
-                                       (2, range(3, 9), columns))
+            for arity, rates in ((1, range(2, 9)), (2, range(3, 9)))
             for rate in rates]
     try:
         made = [plan(*key) for key in keys]
@@ -402,7 +457,11 @@ def test_moe_plan_residency_and_lru(monkeypatch, columns):
         if columns == 32:
             assert len(drained) == 0
             assert [plan(*key) for key in keys] == made
-            assert len(plans) == len(made) == 34
+            # The rungs that run R = 2..5 at half width replay the full-width plan.
+            assert all(plan(rows, 1, rate, columns // 2) is plan(rows, 1, rate, columns)
+                       for rows in (512, 2048) for rate in range(2, 6))
+            assert [plan(*key) for key in keys] == made
+            assert len(plans) == len(made) == 26
             for rows in range(1, 65 - len(keys)):
                 plan(rows, 1, 8, 1)
             assert plan(*keys[0]) is made[0]

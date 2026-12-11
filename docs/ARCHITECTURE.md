@@ -8191,6 +8191,34 @@ follows the chunk, so it follows the free memory at the first call.
 and the entry points' device on CPU. Its CUDA tests inject the 4 GiB budget.
 Not measured: peak memory of a whole pass under the new budget.
 
+**One persistent window plan holds every width of its shape (2026-12-11,
+tessera#2957).** A fractional rate such as BF16 q256 384 splits each LDLQ
+block's columns between R = 1 and R = 2, in widths that follow the `hdiag`
+placement and so change from block to block. The plan key held the width, so
+each width was a new shape: eager on its first call, then a separate capture.
+On GB10 `in_proj_qkvz` encoded at q256 384 in 12.78 s, against 8.36 s at
+q256 256. `_plan_for_call` now keys a plan without its width. A persistent
+plan holds `_plan_cols(cols, chunk)` columns: the next power of two, or whole
+chunks if that is fewer. Every call no wider than that runs on it, and a
+wider call drains it and builds its successor, so a shape builds at most one
+plan per power of two. A call narrower than its plan runs the plan's
+descriptor rows up to its last column. These are the rows `_layout` gives
+the call's own width, and only the last row's count shrinks.
+`_WindowPlan.load_ctl` writes that count into `ctl` with a device fill, with
+no upload and no host sync. `bind` copies the call's columns into the first
+`cols` of the plan's inputs, and `capture` warms on the call's first
+descriptor. The kernels index columns at the plan's stride and read only
+active columns, so the columns past a call's own are never read. The 18
+Qwen4 MoE rungs now share 26 native plans across both row counts, not 30.
+Their owned tensors total 406,810,480 bytes at LDLQ width 32 and
+6,491,878,120 at width 512. `tests/test_window_chunk.py` drives the real
+call loop on CPU through a stand-in kernel. It checks that every call width
+runs `_layout`'s descriptors for that width, that the plan is reused, and
+that the SSE is the reference float, with NaN past the call's columns.
+`tests/test_window_viterbi_cuda.py` checks the same on the native kernels at
+R = 1 and 2: states and SSE bit for bit, two captures for seven widths, and
+NaN in the columns past each call. Not measured: the time saved.
+
 **Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
 `tcq_fused.viterbi_columns_fused` now JIT-builds
 `src/tessera/csrc/tcq_viterbi.cu` through the window kernel's loader,

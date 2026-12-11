@@ -610,3 +610,41 @@ def test_cuda_a2_u8_works_under_inference_mode(monkeypatch, rate):
         got_st, got_sse = viterbi_window(targets, indexed, 14, rate, weights=weights, impl="fused")
     assert torch.equal(got_st, ref_st)
     assert got_sse.hex() == ref_sse.hex()
+
+
+@pytest.mark.parametrize("kind,rate", [("a1", 1), ("a1", 2), ("a2_u8", 1), ("a2_u8", 2)])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_cuda_fractional_widths_replay_one_plan_past_a_poisoned_tail(monkeypatch, kind, rate, weighted):
+    """A fractional rate gives each LDLQ block's columns to two rates in widths that vary
+    by block (tessera#2957). One captured plan per shape holds the widest call so far,
+    rounded up to a power of two; every narrower call replays it. The plan's columns past
+    a call's own hold NaN here and never reach the states, the SSE or the non-finite flag."""
+    _require_cuda_ext()
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    wv.window_plan_cache_clear()
+    steps, chunk, widest, graphs = 9, 32, 0, set()
+    try:
+        for cols in (13, 19, 7, 32, 1, 16, 31):
+            targets, table, weights = _inputs(kind, rate, steps, cols, seed=2957 + cols)
+            w = weights if weighted else None
+            ref_st, ref_sse = viterbi_window(targets, table, 14, rate, weights=w, chunk=chunk,
+                                             impl="reference")
+            got_st, got_sse = viterbi_window(targets, table, 14, rate, weights=w, chunk=chunk,
+                                             impl="fused")
+            flag = torch.zeros((), device="cuda", dtype=torch.bool)
+            quiet, none = viterbi_window(targets, table, 14, rate, weights=w, chunk=chunk,
+                                         impl="fused", want_sse=False, nonfinite=flag)
+            assert torch.equal(got_st, ref_st) and got_sse.hex() == ref_sse.hex(), cols
+            assert torch.equal(quiet, ref_st) and none is None and not flag.item(), cols
+            widest = max(widest, cols)
+            plan, = wv._window_maps()[0].values()
+            assert plan.cuda_kind == kind and plan.cols == 1 << (widest - 1).bit_length()
+            graphs.add(plan.graph)
+            for held in (plan.tuples, plan.wrows):
+                if held is not None:
+                    held[:, :, cols:] = float("nan")
+        assert len(graphs) == 2          # 13 captures 16 columns, 19 captures 32
+    finally:
+        wv.window_plan_cache_clear()
