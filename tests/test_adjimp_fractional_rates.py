@@ -628,3 +628,46 @@ def test_require_plannable_unit_layout_honors_fit_tp_size_and_arity():
     with pytest.raises(SystemExit, match="arity"):
         require_plannable_unit_layout(layout_256, q256, "u256.weight", fit_tp_size=1, arity=False)
 
+
+def test_export_serving_refuses_unshardable_uniform_bresenham_tp2(tmp_path, monkeypatch):
+    """P1 #2: uniform Bresenham E4M3 R897 (256-col granularity) must be refused
+    at export for --fit-tp-size 2 rather than writing an unloadable TP2 checkpoint."""
+    import json
+    import sys
+    from functools import partial
+    from safetensors.torch import save_file
+    from tessera import export_serving as export
+
+    stack = "model.layers.0.mlp.experts"
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "config.json").write_text(json.dumps({
+        "architectures": ["LlamaForCausalLM"], "model_type": "llama",
+        "num_hidden_layers": 1, "hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1,
+    }))
+    gen = torch.Generator().manual_seed(29392)
+    save_file(
+        {f"{stack}.0.{p}.weight": (torch.randn(256, 256, generator=gen) * 0.02).bfloat16()
+         for p in ("gate_proj", "up_proj", "down_proj")},
+        str(src / "model.safetensors"),
+    )
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({stack: {"grid": "E4M3", "q256": 897, "source_layout": "unpacked_per_expert"}}))
+    monkeypatch.setattr(export, "encode_linear_planes",
+                        partial(export.encode_linear_planes, scale_refit=0))
+    out1 = tmp_path / "out_tp1"
+    monkeypatch.setattr(sys, "argv", [
+        "export_serving", str(src), str(out1),
+        "--plan-json", str(plan), "--device", "cpu",
+        "--fit-tp-size", "1", "--allow-unserveable", "--allow-unrouted", "--no-verify",
+    ])
+    export.main()
+    out2 = tmp_path / "out_tp2"
+    monkeypatch.setattr(sys, "argv", [
+        "export_serving", str(src), str(out2),
+        "--plan-json", str(plan), "--device", "cpu",
+        "--fit-tp-size", "2", "--allow-unserveable", "--allow-unrouted", "--no-verify",
+    ])
+    with pytest.raises(SystemExit, match="TP2 column cut is refused"):
+        export.main()
+

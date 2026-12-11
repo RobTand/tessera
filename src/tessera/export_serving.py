@@ -4467,13 +4467,10 @@ def _main(resources):
                                     f"{unit['tensor']}: the wire's manifest says "
                                     f"{layout['rows']}x{layout['cols']} for a unit exported as "
                                     f"{exported.rows}x{exported.columns}")
-                        from tessera.manifest import ArrangementMode
-                        if ("unit_q256" in stack_spec
-                                or unit_manifest.arrangement is ArrangementMode.STORED):
-                            require_plannable_unit_layout(
-                                layout, unit_q256, unit["tensor"],
-                                manifest=unit_manifest, fit_tp_size=args.fit_tp_size,
-                                arity=unit_grid.arity)
+                        require_plannable_unit_layout(
+                            layout, unit_q256, unit["tensor"],
+                            manifest=unit_manifest, fit_tp_size=args.fit_tp_size,
+                            arity=unit_grid.arity)
                         if not is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
                             try:
                                 stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(

@@ -8925,10 +8925,11 @@ rows, down that many columns). The loader and the export fit
 (`check_native_class_geometry --fit-tp-size`) both call it, so a 512-wide stack is
 refused at export at TP4 and TP8, not at load. Post-wire routed validation
 (`export_serving.require_plannable_unit_layout`, #2939) checks TP1 and the requested
-`--fit-tp-size` for both mixed-rung (`unit_q256`) and importance-placed (`STORED`)
-units across all routed families (using per-code root `q256 * arity`), enforcing wire
-shard granularity and the native lane's adjacent run-pair rule
-(`window_layout.require_window_rates` and `run_pair_values`) before the shard write.
+`--fit-tp-size` for every routed unit (uniform Bresenham, mixed-rung `unit_q256`,
+and importance-placed `STORED` across all routed families, using per-code root
+`q256 * arity`), enforcing wire shard granularity and the native lane's adjacent
+run-pair rule (`window_layout.require_window_rates` and `run_pair_values`) before
+the shard write.
 Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.
