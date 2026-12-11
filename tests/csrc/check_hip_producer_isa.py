@@ -19,8 +19,6 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-import yaml
-
 #: Workgroup LDS on gfx10..gfx12 (RDNA ISA reference guides).
 LDS_BYTES = 64 * 1024
 #: Per source: the nonzero dynamic-LDS arguments of its kernel launches, and the largest
@@ -36,8 +34,9 @@ DYNAMIC_LDS = {
 }
 PREFIX = {"window_viterbi.cu": "tessera_window_viterbi", "tcq_viterbi.cu": "tessera_tcq_viterbi",
           "lut_fused.cu": "tessera_lut_fused"}
-#: A float multiply-add in any spelling, or a multiply whose zero rule is not IEEE.
-CONTRACTED = re.compile(r"^[sv]_(?:dual_)?(?:pk_)?\w*(?:fma|mad|mac|dot|legacy|dx9)\w*_(?:b?f16|f32|f64)\b")
+#: A float multiply-add in any spelling and encoding suffix (``_e32``, ``_e64``, ``_dpp``),
+#: or a multiply whose zero rule is not IEEE.  Integer multiply-adds carry no float type.
+CONTRACTED = re.compile(r"^[sv]_\w*(?:fma|mad|mac|dot|legacy|dx9)\w*?_(?:b?f16|f32|f64)(?:_\w+)?$")
 
 
 def llvm(tool):
@@ -81,6 +80,8 @@ def audit(co, arch, dynamic, label):
     """One row per kernel in ``co``, and the failures."""
     text = subprocess.run([llvm("llvm-objdump"), "-d", f"--mcpu={arch}", co],
                           capture_output=True, text=True, check=True).stdout
+    import yaml
+
     notes = subprocess.run([llvm("llvm-readelf"), "--notes", co], capture_output=True, text=True, check=True).stdout
     meta = yaml.safe_load(notes[notes.index("---"):].split("\n...", 1)[0])
     bodies = {m[1]: m[2] for m in re.finditer(r"(?m)^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", text, re.S)}
@@ -109,6 +110,14 @@ def audit(co, arch, dynamic, label):
     return rows, failures
 
 
+def triton_code_objects(root):
+    """Every ``*.hsaco`` under ``root``; none is a failure, because an empty audit passes."""
+    objects = sorted(root.rglob("*.hsaco"))
+    if not objects:
+        raise SystemExit(f"--triton-cache {root}: no Triton code object, so nothing would be audited")
+    return objects
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arch", help="bare gfx target, e.g. gfx1201")
@@ -133,7 +142,7 @@ def main():
             got, bad = audit(code_object(Path(module.__file__), args.arch, tmp), args.arch, dynamic, source)
             rows += got
             failures += bad
-        for hsaco in sorted(args.triton_cache.rglob("*.hsaco")) if args.triton_cache else ():
+        for hsaco in triton_code_objects(args.triton_cache) if args.triton_cache else ():
             got, bad = audit(hsaco, args.arch, (), f"triton:{hsaco.parent.name}")
             rows += got
             failures += bad

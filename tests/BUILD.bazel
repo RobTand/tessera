@@ -3283,6 +3283,7 @@ ts_py_library(
         "test_hardware_byte_grid.py",
         "test_hessian_reference_capture.py",
         "test_hessian_reference_fifo.py",
+        "test_hip_producer_isa.py",
         "test_hout_diag_ab.py",
         "test_identity.py",
         "test_ig790_verify.py",
@@ -10914,6 +10915,38 @@ ts_py_library(
 )
 
 ts_py_test(
+    name = "test_hip_producer_isa",
+    path = "tests/test_hip_producer_isa.py",
+    library = ":test_hip_producer_isa_lib",
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_hip_producer_isa.bytes",
+    path = "tests/test_hip_producer_isa.py",
+    library = ":test_hip_producer_isa_lib",
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_hip_producer_isa_lib",
+    srcs = [
+        "test_hip_producer_isa.py",
+    ],
+    deps = [
+        ":csrc/check_hip_producer_isa",
+    ],
+)
+
+ts_py_test(
     name = "test_hout_diag_ab",
     path = "tests/test_hout_diag_ab.py",
     library = ":test_hout_diag_ab_lib",
@@ -11621,6 +11654,7 @@ ts_py_library(
         "test_hardware_byte_grid.py",
         "test_hessian_reference_capture.py",
         "test_hessian_reference_fifo.py",
+        "test_hip_producer_isa.py",
         "test_hout_diag_ab.py",
         "test_identity.py",
         "test_ig790_verify.py",
