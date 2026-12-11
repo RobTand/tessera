@@ -1,7 +1,7 @@
 # The producer's fused paths on gfx1201: exact, and what they cost
 
 **Date:** 2026-12-11 · **Issue:** #481 · **Box:** celestia (AMD Radeon RX 9070 XT,
-gfx1201, wave32, 32 CUs, 16 GB discrete VRAM, 304 W board power cap; host
+gfx1201, wave32, 32 WGPs (64 CUs), 16 GB discrete VRAM, 304 W board power cap; host
 Ryzen 7 9800X3D, 61 GiB) · **Image:**
 `192.168.1.107:5000/prismaquant/vllm-rocm@sha256:0461258dfe253a3e0baca9c62804a4b41a21ab445b2624b6fca0d51711e14000`
 (Python 3.12.14, torch 2.11.0+rocm7.2.4, Triton 3.7.0+rocm7.2.4, hipcc 7.14.60850 /
