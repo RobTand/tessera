@@ -8306,12 +8306,12 @@ edit. `window_viterbi._load_cuda_extension` keys each build on a target
 token (`sm<major><minor>` on CUDA, the bare `gcnArchName` on HIP), copies the
 source and `csrc/hip_compat.cuh` into the build directory, force-includes the
 header and compiles with `-ffp-contract=off`. HIP defines `__fmul_rn(x, y)`
-as `x * y` and hipcc contracts by default; without the flag 107 of the 139
-gfx1201 kernels hold `v_fma_f32` or `v_dual_fmac_f32`.
+as `x * y` and hipcc contracts by default; without the flag 121 of the 139
+gfx1201 kernels hold a float FMA (`v_fma_f32`, `v_fmac_f32_e32`, `v_dual_fmac_f32`).
 `tests/csrc/check_hip_producer_isa.py <arch>` audits the code object that the
 loader built, and with `--triton-cache` the Triton code objects: no float
 FMA-family opcode, wave32, fp32 denormals kept, round to nearest even, no
-scratch, and static plus dynamic LDS inside 64 KiB.
+scratch in a native kernel, and static plus dynamic LDS inside 64 KiB.
 
 On gfx1201 the fused paths are the reference bit for bit: the window,
 TCQ and LUT-elimination GPU suites pass under `--strict-cuda`, and
@@ -8326,7 +8326,11 @@ E2M1x2 wires did not ([issue 2960](https://github.com/RobTand/tessera/issues/296
 `tcq_fused._make_ready_event` gives the
 TCQ tables a plain event, because a ROCm torch refuses
 `Event(external=True)`. Receipts, throughput and power:
-`docs/measurements/tessera-gfx1201-hip-producer-2026-12-11.md`. A
+`docs/measurements/tessera-gfx1201-hip-producer-2026-12-11.md`. On the
+real Hessian path (a v88 wire-shard slice with `hout_diags`) the gfx1201 fused
+and reference wires are byte-identical. A whole lm_head-sized encode does not
+fit on a 16 GB board, because the encoder's int64 per-unit planes come first
+([issue 2964](https://github.com/RobTand/tessera/issues/2964)). A
 Hessian-aware wire is **not** byte-identical across the two ISAs, for the
 reason upstream of the encoder in
 `docs/measurements/tessera-gfx1201-hessian-divergence-2026-09-13.md`. The

@@ -12,9 +12,10 @@ tree mounted read-only. Receipts: `/mnt/shared/tessera-runs/celestia-481-hip-pro
 (see `SUMMARY.md` and `SHA256SUMS` there).
 
 The development runs below used a local tree (`f631756`, not pushed) whose
-sources and tests equal the commit that adds this file, except one comment in
-`window_viterbi.py` and the docs. The receipt run on that commit repeats the
-GPU suites, both ISA audits and the fused wire arm; `SUMMARY.md` records it.
+sources equal the tested commit `833995b2` except one comment in
+`window_viterbi.py`. Its tests predate the corrected ISA gate and one ROCm
+skip. The receipt run on `833995b2` (the last section) repeats the GPU suites,
+the ISA audits, the Triton probe and the fused wire arm.
 
 ## Arithmetic: the code objects hold no contraction
 
@@ -33,16 +34,32 @@ nearest even (mode 0). The only multiply-add opcodes are integer address
 arithmetic (`v_mad_u32_u24`, `v_mad_co_u64_u32`, `v_mad_co_i64_i32`).
 
 **The check can fail.** The same audit of a build without `-ffp-contract=off`
-fails on 107 of 139 kernels (`v_fma_f32`, `v_dual_fmac_f32`): HIP defines
-`__fmul_rn(x, y)` as `x * y` and hipcc contracts by default, so the CUDA
-spelling alone does not keep the multiply apart on HIP. A compile-only pass for
-gfx1151 is clean on all 139 kernels; no gfx1151 device ran them.
+fails on 121 of 139 kernels: window Viterbi 108 of 108, TCQ 8 of 17 and LUT 5 of
+14. Every one of them holds `v_fmac_f32_e32`, and some also hold `v_fma_f32`
+or `v_dual_fmac_f32`. HIP defines `__fmul_rn(x, y)` as `x * y` and hipcc
+contracts by default, so the CUDA spelling alone does not keep the multiply
+apart on HIP. A compile-only pass for gfx1151 is clean on all 139 kernels; no
+gfx1151 device ran them.
+
+The gate's first pattern needed a word boundary after the float type, so it
+missed `v_fmac_f32_e32` and the other suffixed forms, and counted 107 failures
+here. The window Viterbi zero above was also screened with a looser pattern;
+the TCQ and LUT zeros rest on the corrected gate, re-run on the receipt commit.
+`tests/test_hip_producer_isa.py` holds the pattern to 22 multiply-add spellings;
+on the first pattern it failed 7 of them (BuildBuddy `11a5f66e`).
 
 The Triton kernels are audited too (`_mul` = `v_mul_f32` inline asm,
 `enable_fp_fusion=False`). The first gfx1201 Triton run of the window Viterbi
 left 25 `.amdgcn` files with zero float FMA-family opcodes, and its 9 cases
 (L=10, 12 and 14, arity 1 and 2, R=1..7) matched the reference in states and
-SSE. The receipt run audits the Triton code objects of the whole suite.
+SSE. The receipt run audits the Triton code objects of the whole suite, scoped
+to the kernels the window, TCQ and LUT builders return. The cache also holds
+`kernel_wire._pack_body_uniform_kernel`, whose `s_fmac_f32` comes from an
+integer division by a runtime value (a float reciprocal estimate, then an exact
+integer correction); it is wire packing, not cost arithmetic. Triton spills are
+reported there and not refused: the on-device spill tests for the shipping
+tiles pass on gfx1201, and the spilling code objects come from tests that force
+other tiles.
 
 ## Identity: fused is the reference on gfx1201
 
@@ -95,15 +112,17 @@ An out-of-range `ctl` reaches the kernel's bound check and `__trap()`
 the HSA queue aborts. That is the same class of failure as CUDA's trap: it is
 not silent and it does not hang.
 
-One run of `test_tcq_fused.py::test_the_campaign_call_shape_matches_reference_and_graph`
+One development run of `test_tcq_fused.py::test_the_campaign_call_shape_matches_reference_and_graph`
 under four xdist workers stopped in `hipGraphLaunch` (from `CUDAGraph.replay`)
 for nine minutes with the GPU idle, and was killed. The same sequence in one
 process completes on this branch (reference 0.44 s, fused 0.21 s, graph capture
 1.52 s, replay 0.33 s), and the base tree's reference graph at the same shape
-captures in 1.68 s and replays in 0.36 s. The receipt run repeats the test
-alone and inside the whole file under four workers.
+captures in 1.68 s and replays in 0.36 s. In the receipt runs it passed alone
+(twice) and inside the whole file under four workers (207 passed). The stall
+is not explained; [issue 2963](https://github.com/RobTand/tessera/issues/2963)
+holds it.
 
-## Device memory: one lm_head-shaped call
+## Device memory: one lm_head-shaped Viterbi call, and a whole lm_head encode
 
 `viterbi_window(targets[248320, 2048], ...)` with the default chunk
 (`window_cost.window_chunk`, a function of the shape and the path's traceback
@@ -129,9 +148,23 @@ int64 states. Three whole calls check that model.
 | a2 R=5 | 12.75 | 10.365 GB | 12.335 GB | 10.368 GB |
 
 The largest peak is 12.41 GB, of which 8.1 GB are the call's own targets,
-weights and states. No rate needs a smaller chunk on a 16 GB board, so
-`WINDOW_CHUNK_BYTES` stays as it is and the SSE rounding does not move:
-the chunk is the same on every board. As before, the native and reference
+weights and states. No rate needs a smaller chunk for one call on a 16 GB
+board, so `WINDOW_CHUNK_BYTES` stays as it is and the SSE rounding does not
+move: the chunk is the same on every board.
+
+**A whole lm_head encode does not fit.** `encode_linear` of the real Qwen4-35B
+`lm_head.weight` (`[248320, 2048]` bf16), weights-only, at the v88 candidate
+rungs `TESSERA_BF16_K1` q256 640 (R=2 and 3) and `TESSERA_E4M3_K1` q256 1408
+(R=5 and 6), ran out of device memory after 1.7 s: 14.69 GiB allocated and
+another 1.89 GiB (one float32 `[248320, 2048]`) requested. That is before or
+around the first Viterbi call, so the chunk budget is not the cause.
+The allocator snapshot at the OOM (BF16 q256 640) holds three int64
+`[248320, 2048]` planes of `encode._encode_unit_steps`, 4.07 GB each
+(`anchors`, `completion_bits` and `codes`, `encode.py:3610-3613`), the float32
+weight from `apply_rotation` (2.03 GB), the bf16 weight (1.02 GB) and the uint8
+body plane (0.51 GB). The options, none of which moves bytes, are in
+[issue 2964](https://github.com/RobTand/tessera/issues/2964). Routed-expert
+units fit: the 1 248-wire v88 slice below peaked at 9.47 GB allocated. As before, the native and reference
 paths can choose different chunks (their traceback rows differ), so their
 SSE floats can differ in the last bit. The states do not differ, and the
 tests compare the SSE at a matched explicit chunk.
@@ -159,7 +192,23 @@ the RX 9070 XT read every 0.5 s on the host.
 | device memory | 9.47 GB allocated, 15.50 GB reserved (peak) | not measured here |
 
 On this workload celestia encodes at 0.38 times the GB10 rate and at most 0.28
-times its work per joule. The wall time includes the start-up (7.2 s to the
+times its work per joule. Per expert (3 projections x 26 formats) that is
+37.4 s against GB10's 14.4 s; a whole layer of 256 experts would take about
+160 minutes against 61.3.
+
+The same stage with every fused path off (`TESSERA_WINDOW_FUSED_MAX_RATE=0`,
+`TESSERA_TCQ_FUSED=0`, `TESSERA_LUT_FUSED=0`), which is what celestia ran
+before this branch, against the fused path on the same two units:
+
+| units 0..1, 52 wires | wall time | wires/s | mean power | energy | wires/kJ |
+|---|---|---|---|---|---|
+| reference | 621.5 s | 0.084 | 204.3 W | 127.0 kJ | 0.41 |
+| fused | 31.4 s | 1.654 | 161.3 W | 5.06 kJ | 10.3 |
+
+All 52 Hessian-aware wires, with `hout_diags`, are byte-identical between the
+two arms and to the same wires of the 48-unit run. On the real Hessian path,
+then, the fused HIP paths are the reference bit for bit, at 19.8 times the
+speed and 25 times the work per joule. The wall time includes the start-up (7.2 s to the
 first GPU work). A 104-wire run (units 0..3) took 80.6 s, 1.29 wires/s and
 131 W mean, 9.8 wires per kJ, with start-up a larger share. The HIP kernels run
 the launch shapes tuned on GB10 (`_cuda_bc`, `MIN_BLOCKS`, Triton tiles); none
@@ -170,9 +219,41 @@ for the same units and formats, and all 1 248 have the same size. A
 Hessian-aware wire is not expected to match across the two ISAs; see
 `tessera-gfx1201-hessian-divergence-2026-09-13.md`.
 
+## Receipt run
+
+The branch was tested at `833995b2a525f5d707ba6c549c11e3e6300c64f4`; the commit
+that adds this receipt changes only documentation. The receipt run cloned it
+on celestia, with the source identity verified (sha256 `d369054f...`):
+
+- GPU suites under `--strict-cuda`, 4 workers: 2 682 passed, 0 failed,
+  100 skipped, 0 uncollected, `cuda_surface.executed` 2 271. The campaign
+  shape test is deselected from that run and run alone: 1 passed.
+- `check_hip_producer_isa.py gfx1201 --triton-cache`: 490 kernels (139 native
+  and 351 Triton code objects of the cost kernels), 0 failures. gfx1151
+  compile-only: 139 kernels, 0 failures. Contraction on: 121 of 139 fail.
+- On `454e4bc3`, whose sources equal `833995b2`: the Triton probe (L=14 a1
+  R=1, 2, 4 and 7, L=14 a2 R=1, 2 and 5, L=12 a1 R=3, L=10 a2 R=4), 9 of 9
+  cases equal to the reference in states and SSE; the six weights-only wires,
+  the same six blobs as the table above; and the two-unit v88 slices.
+
+A device RED for the fused paths is their absence on the base: on `23b4a4c14`
+the same GPU files on gfx1201 give 24 passed and 2 335 skipped ("the fused
+window Viterbi is an NVPTX path", "the fused TCQ trellis is a CUDA path").
+`test_window_viterbi_cpu.py::test_the_persistent_step_spills_at_no_rate_the_wire_can_carry`
+compiled the AMDGCN `_mul` spelling for sm_121 on a ROCm torch and the process
+died with `error: couldn't allocate output register for constraint 'v'`; it
+now skips on a ROCm torch, as its LUT twin does.
+
+BuildBuddy, CPU executors: 44 targeted targets on `0519b463` passed
+(`b78262db`); 8 on `833995b2` passed (`7e2ee643`). The REDs on the base
+sources failed where the fixes are (`69954960`, `11a5f66e`).
+
 ## Not measured
 
-- No GB10 run of this branch: both Sparks are reserved for v88.
+- No GB10 run of this branch: both Sparks are reserved for v88. No CUDA device
+  ran the refactored loader; the CUDA module name, key and flags are unchanged by
+  construction and `test_cuda_ext_cache_key.py` holds them on CPU.
+- A whole lm_head-sized encode does not fit on a 16 GB board (above, issue 2964).
 - gfx1151 is checked compile-only; no gfx1151 device ran these kernels.
 - The LUT swap passes stay on the reference on a ROCm torch, so the HIP native
   and Triton LUT replicas are audited and agree with each other, but they do
