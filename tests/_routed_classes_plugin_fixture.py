@@ -42,7 +42,9 @@ def _wire(family, original, role_index, name, rows, columns, q256):
         scale_plane=ScalePlaneKind.CHANNEL,
         scale_rows=(torch.rand(rows, generator=gen) * 0.25 + 0.5).half(),
         completion_limit=0)
-    _, _, blob = build_unit_artifact(unit, name, grid, q256, fixture_id=None)
+    # The writer stamps the GLOBAL expert's source tensor; the intake binds it (tessera#2906).
+    _, _, blob = build_unit_artifact(unit, f"model.mlp.experts.{original}.{name}.weight", grid, q256,
+                                     fixture_id=None)
     return pack_fused([(name, rows, blob)])
 
 

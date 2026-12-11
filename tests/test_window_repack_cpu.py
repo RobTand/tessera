@@ -529,3 +529,54 @@ def test_the_cpu_path_imports_neither_triton_nor_vllm(monkeypatch):
     prepare_window_compact(wires[0], device="cpu")
     prepare_window_lut_compact(wires[1], device="cpu")
     assert not [m for m in sys.modules if m.split(".")[0] in ("triton", "vllm") or m == "tessera.kernel_wire"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("grid_name, q256", [("E4M3", 880), ("BF16", 656), ("E2M1x2", 272), ("E2M1x2", 448)])
+def test_importance_placed_stored_window_repacks_bit_exact_on_cpu(grid_name, q256, kind):
+    """Non-Bresenham importance-placed (STORED) wires at step-16 rungs repack
+    bit-for-bit through repack_window_stream_cpu across whole and TP-style cuts."""
+    torch = pytest.importorskip("torch")
+    from tessera.alphabet import BF16_GRID, E2M1_GRID, E4M3_GRID, tuple_grid
+    from tessera.compact_prep import prepare_window_compact, prepare_window_lut_compact
+    from tessera.decode import decode_codes_mixed, reconstruct_unit
+    from tessera.export import encode_linear_planes
+    from tessera.manifest import ArrangementMode, BodyKind, ScalePlaneKind
+    from tessera.unit_artifact import parse_compact_wire
+
+    rows, cols = 64, 512
+    key = ("stored_imp", grid_name, q256)
+    if key not in _ENCODED:
+        torch.manual_seed(q256)
+        weight = (torch.randn(rows, cols) * 0.02).contiguous()
+        # Concentrate importance in the first 64 columns of each 256-col superblock
+        # so importance_rate_schedule produces a strictly non-Bresenham STORED layout.
+        ldl_diag = torch.cat([torch.full((64,), 100.0), torch.full((192,), 0.01)] * 2)
+        grid = {"E4M3": E4M3_GRID, "BF16": BF16_GRID, "E2M1x2": tuple_grid(E2M1_GRID, 2)}[grid_name]
+        extra = ({"body": BodyKind.WINDOW, "scale_plane": ScalePlaneKind.LUT, "window_bits": 14}
+                 if grid_name == "E2M1x2" else {})
+        exported, encoded, forests = encode_linear_planes(
+            weight, grid=grid, q256=q256, name="w_imp", verify=False, scale_refit=0,
+            ldl=torch.eye(cols), ldl_block=256, ldl_diag=ldl_diag, **extra,
+        )
+        _ENCODED[key] = (exported.blob, encoded, forests)
+    blob, encoded, forests = _ENCODED[key]
+    wire = parse_compact_wire(blob, device="cpu", name="w_imp")
+    assert wire.metadata.manifest.arrangement is ArrangementMode.STORED
+    rates = wire.metadata.rates
+    assert len(set(rates)) == 2
+    assert sum(rates[:64]) > sum(rates[192:256]), "importance schedule must concentrate higher rates"
+
+    (r0, r1), (c0, c1) = _cut(kind, (rows, cols))
+    if grid_name == "E2M1x2":
+        unit = prepare_window_lut_compact(wire, device="cpu", rows=(r0, r1), cols=(c0, c1))
+        states = torch.from_numpy(_states(unit.rep, unit.initial_state, int(unit.window_bits)))
+        want = decode_codes_mixed(encoded, forests, None)[r0 // 2:r1 // 2, c0:c1]
+        assert torch.equal(unit.codes[states].to(torch.int64), want.to(torch.int64))
+    else:
+        unit = prepare_window_compact(wire, device="cpu", rows=(r0, r1), cols=(c0, c1))
+        states = _states(unit.rep, unit.initial_state, int(unit.window_bits))
+        want = reconstruct_unit(encoded, forests, None)[r0:r1, c0:c1].float()
+        weights = unit.table.float()[torch.from_numpy(states)] * unit.scale[:, None]
+        assert torch.equal(weights, want)
+

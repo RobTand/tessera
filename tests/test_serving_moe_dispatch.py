@@ -443,3 +443,31 @@ def test_native_checkpoint_control_refuses_before_runtime_lookup(monkeypatch, tm
     monkeypatch.setattr(registry, 'register_quantization_config', forbidden, raising=False)
     with pytest.raises(ValueError, match='checkpoint'):
         checkpoint_quant_config(binding, expected)
+
+
+def test_tessera_config_preserves_source_target_across_vllm_mapper(monkeypatch):
+    """P0 #1: runtime name mapping preserves the original checkpoint target for expert identity."""
+    from tessera.serving import config as config_module, moe_route
+    from tessera.serving.config import TesseraConfig
+    from tessera.serving.lane import TESSERA_MODE_ENV
+    import vllm.model_executor.layers.fused_moe as moe
+
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    payload = _expert_config(_research_checkpoint())
+    del payload["research_selected_moe"]
+    payload["config_groups"]["expert"]["targets"] = ["model.language_model.layers.1.mlp.experts"]
+    config = TesseraConfig.from_config(payload)
+
+    class _Mapper:
+        def apply_list(self, names):
+            return [n.replace("model.language_model.", "language_model.model.", 1) for n in names]
+
+    config.apply_vllm_mapper(_Mapper())
+    seen = []
+    monkeypatch.setattr(config_module, "declare_compile_identity", lambda **kw: None)
+    monkeypatch.setattr(moe_route, "build_tessera_moe_method", lambda scheme, prefix, *a, **kw: seen.append((scheme, prefix)))
+    config.get_quant_method(moe.RoutedExperts(), "language_model.model.layers.1.mlp.experts")
+    assert len(seen) == 1
+    scheme, prefix = seen[0]
+    assert prefix == "language_model.model.layers.1.mlp.experts"
+    assert scheme["source_target"] == "model.language_model.layers.1.mlp.experts"

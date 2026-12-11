@@ -65,8 +65,8 @@ def test_the_cut_tile_is_each_columns_prefix_of_the_whole_tile(rows, cols, q256,
 
 def _intake_bundles(monkeypatch, rdna):
     wires, raw, _ = _stack(448)
-    declared = validate_tessera_moe_scheme(raw, "tail")
-    intake = route._ExpertIntake(declared, "tail", 0, 1)
+    declared = validate_tessera_moe_scheme(raw, "model.mlp.experts")
+    intake = route._ExpertIntake(declared, "model.mlp.experts", 0, 1)
     monkeypatch.setattr(rdna_target, "is_rdna_device", lambda device: rdna)
     axes = {"w13": WindowUnitAxis(EXPERTS, PARTS[:2], family="e2m1"),
             "w2": WindowUnitAxis(EXPERTS, PARTS[2:], family="e2m1")}
@@ -155,3 +155,23 @@ def test_the_routed_launch_reads_lut_bytes_0_to_126_only(monkeypatch, byte, refu
     why = fe.fused_routed_e2m1_supported(gate, up, down)
     assert (why is not None) is refused, why
     assert not refused or (why.startswith("up ") and "0..126" in why), why
+
+
+@pytest.mark.parametrize("q256", [272, 448, 1024])
+def test_the_reference_unpacker_reads_a_cut_last_tile(q256):
+    """``unpack_tile_words`` reads the CUDA intake's cut last tile (each column's
+    first ``tail * rate / 32`` words) as the codes of the whole-tile repack and of
+    the decoded unit.  It reshaped the cut words to a whole tile and failed
+    (Tier 2 audit, E2M1 R272: 4,352 words against 17,408)."""
+    from tessera.compact_prep import _repack_window_compact
+    from tessera.kernel_window_gemv import unpack_tile_words
+    from tessera.unit_codec import parse_unit_artifact, parse_unit_metadata
+
+    blob = window_blob(q256, rows=512, cols=512, seed=q256)
+    meta = parse_unit_metadata(blob)
+    whole = _repack_window_compact(meta, (0, 512), (0, 512), "cpu")      # weight rows
+    cut = _repack_window_compact(meta, (0, 512), (0, 512), "cpu", tail=fe.TAIL_TUPLES)
+    assert cut.words.numel() < whole.words.numel() and cut.rows_p < cut.n_tiles * TILE_ROWS
+    body = parse_unit_artifact(blob).unit.body_bits.to(torch.int32)
+    assert torch.equal(unpack_tile_words(whole), body)
+    assert torch.equal(unpack_tile_words(cut), body)

@@ -801,6 +801,64 @@ def test_dense_op_refuses_bad_module_launch_on_value_family(bad, monkeypatch):
     assert called == []
 
 
+@pytest.mark.parametrize("two_term", [False, True])
+def test_dense_module_launch_groups_mixed_rung_sibling_roles(two_term, monkeypatch):
+    """#2941 (CUDA audit F-3): under TESSERA_DENSE_MODULE_LAUNCH=1, sibling roles
+    at distinct rungs group by contiguous (tile_words, slot_words) instead of raising,
+    while uniform-rung sibling roles still fuse into a single launch."""
+    from tessera.serving import native_window
+
+    monkeypatch.setenv(rf.ENV_DENSE_MODULE, "1")
+    calls = []
+
+    def fake_forward(roles, x, a_scale, out):
+        first = roles[0]
+        for role in roles:
+            if (role.cols, role.tile_words, role.slot_words) != (first.cols, first.tile_words, first.slot_words):
+                raise ValueError("the roles of one launch share cols, tile_words and slot_words (one rung)")
+        calls.append([(r.rows, r.tile_words, r.slot_words) for r in roles])
+        off = 0
+        for role in roles:
+            out.narrow(1, off, role.rows).fill_(float(role.tile_words))
+            off += role.rows
+
+    monkeypatch.setattr(rf, "dense_forward_roles_t2" if two_term else "dense_forward_roles", fake_forward)
+    if two_term:
+        monkeypatch.setattr(
+            rf, "quantize_e4m3_two_term_packed",
+            lambda x, library=None: (torch.zeros(2, x.shape[0], x.shape[1], dtype=torch.uint8),
+                                     torch.ones(2, x.shape[0], dtype=torch.float32)),
+        )
+
+    empty = torch.empty(0)
+    u8 = torch.zeros(1, dtype=torch.uint8)
+    x = torch.zeros(2, 128, dtype=torch.bfloat16)
+    a_scale = None if two_term else torch.ones(2, dtype=torch.float32)
+
+    # Mixed-rung q/k/v: q at tile_words=640, k and v both at tile_words=512 -> 2 launches ([q], [k, v]).
+    out = native_window._run_dense(
+        x, a_scale,
+        [empty, empty, empty], [u8, u8, u8], [empty, empty, empty], [False, False, False],
+        [empty, empty, empty], [empty, empty, empty], [empty, empty, empty],
+        [128, 64, 64], [640, 512, 512], [8, 8, 8], 128, True, two_term=two_term,
+    )
+    assert calls == [[(128, 640, 8)], [(64, 512, 8), (64, 512, 8)]]
+    assert out.shape == (2, 256)
+    assert torch.all(out[:, :128] == 640.0)
+    assert torch.all(out[:, 128:] == 512.0)
+
+    # Uniform-rung q/k/v: still fuses into a single launch.
+    calls.clear()
+    out_uniform = native_window._run_dense(
+        x, a_scale,
+        [empty, empty, empty], [u8, u8, u8], [empty, empty, empty], [False, False, False],
+        [empty, empty, empty], [empty, empty, empty], [empty, empty, empty],
+        [128, 64, 64], [512, 512, 512], [8, 8, 8], 128, True, two_term=two_term,
+    )
+    assert calls == [[(128, 512, 8), (64, 512, 8), (64, 512, 8)]]
+    assert torch.all(out_uniform == 512.0)
+
+
 def test_the_k_split_model_is_the_makespan_model():
     """Pure arithmetic: the integer minimiser, smaller ``S`` on a tie, of
     ``ceil(S items0 / sms) sms (item ceil(nk / S) / nk + c) + [S > 1] 2 S M N 4``

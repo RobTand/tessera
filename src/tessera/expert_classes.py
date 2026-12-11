@@ -125,16 +125,20 @@ def build_expert_metadata(group_q256, *, target="expert metadata") -> dict:
     return {"expert_ids": ids, "expert_classes": classes}
 
 
-def validate_gate_up_schedule(gate_q: int, up_q: int, columns: int, *, target="expert schedule") -> None:
+def validate_gate_up_schedule(gate_q: int, up_q: int, columns: int, *, arity: int = 1,
+                              target="expert schedule") -> None:
     """The native fused entry shares one gate/up schedule and tile stride.
 
     No allowed-rate menu is introduced: the existing grammar supplies every
     one- or two-run schedule. Down has its own independent schedule.
+    ``q256`` is per weight and a code spans ``arity`` weights (2 on E2M1x2),
+    so the column schedule is the per-code root's, as ``_profile_schedule`` reads it.
     """
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
 
     _integer(columns, "columns", target, minimum=1)
-    gate = bresenham_rate_schedule(root_from_q256(gate_q), columns, cap=None)
-    up = bresenham_rate_schedule(root_from_q256(up_q), columns, cap=None)
+    _integer(arity, "arity", target, minimum=1)
+    gate = bresenham_rate_schedule(root_from_q256(gate_q * arity), columns, cap=None)
+    up = bresenham_rate_schedule(root_from_q256(up_q * arity), columns, cap=None)
     if gate != up:
         raise ValueError(f"{target}: unservable_gate_up_schedule: gate and up must share schedule and tile stride")

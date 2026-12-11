@@ -591,7 +591,8 @@ class FusedRoutedE2M1MoE:
             for desc in normalize_expert_classes(expert_classes, e):
                 start, end = desc["start"], desc["end"]
                 g, u, d = (grouped_class_view(b, start, end) for b in (gate, up, down))
-                validate_gate_up_schedule(*desc["q256"]["w13"], int(g.cols), target=f"class [{start}, {end})")
+                validate_gate_up_schedule(*desc["q256"]["w13"], int(g.cols), arity=2,
+                                          target=f"class [{start}, {end})")
                 for role, b, q in (("gate", g, desc["q256"]["w13"][0]), ("up", u, desc["q256"]["w13"][1]),
                                    ("down", d, desc["q256"]["w2"][0])):
                     _profile_schedule(b, q, role)

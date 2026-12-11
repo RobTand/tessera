@@ -665,14 +665,19 @@ def test_a_stack_at_a_rung_only_the_dense_route_reads_is_refused_before_any_enco
     names, before the first expert is encoded (this test never needs a GPU
     for that reason).
     """
-    routed = export.attested_cells("TESSERA_E4M3_K1", "routed_moe")
-    assert routed and all(1536 not in cell["rungs_q256"] for cell in routed)
+    routed = export.attested_cells(
+        "TESSERA_E4M3_K1", "routed_moe", activation_contract="fp8_per_token_dynamic")
+    t2_cells = export.attested_cells(
+        "TESSERA_E4M3_K1", "routed_moe", activation_contract="e4m3_per_row_unfloored_t2")
+    assert routed and t2_cells and all(1536 not in cell["rungs_q256"] for cell in routed)
     with pytest.raises(SystemExit) as caught:
         _export(tmp_path, monkeypatch, _checkpoint(), {STACK: {"grid": "E4M3", "q256": 1536}})
     message = str(caught.value)
     assert STACK in message, message
     for cell in routed:
         assert cell["id"] in message, message
+    for cell in t2_cells:
+        assert cell["id"] not in message, message
     assert not (tmp_path / "out").exists()
 
 

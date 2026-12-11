@@ -904,14 +904,21 @@ def test_route_level_rdna_moe_intake_refusals_and_dispatch_wiring(monkeypatch):
     monkeypatch.setattr(rdna_target, "require_rdna_device", lambda device, ctx="": "gfx1201")
 
     cuda_dev = torch.device("cuda:0")
-    monkeypatch.setattr(moe_route, "expert_role_declarations", lambda group, expert: [SimpleNamespace()])
+    monkeypatch.setattr(
+        moe_route, "expert_role_declarations",
+        lambda group, expert, logical=None, stack=None: [SimpleNamespace()],
+    )
     monkeypatch.setattr(moe_route, "_compact_expert_units", lambda *a, **k: ("gate_proj", SimpleNamespace(rep=None)))
 
     flags.reset_for_tests(moe_route.ENV_PIECE_MAJOR)
     try:
         # Explicit piece-major request refuses on RDNA.
         bad_pm = object.__new__(moe_route._RankLocalPackedIntake)
-        bad_pm.declared = {"expert_ids": [0], "activation_contract": "e4m3_per_token_dynamic"}
+        bad_pm.declared = {
+            "expert_ids": [0],
+            "activation_contract": "e4m3_per_token_dynamic",
+            "source_target": "experts",
+        }
         bad_pm.target = "experts"
         bad_pm.routed_family = "e4m3"
         bad_pm.native_library = routed_native_library("TESSERA_FP8", {}, "experts")
@@ -936,6 +943,7 @@ def test_route_level_rdna_moe_intake_refusals_and_dispatch_wiring(monkeypatch):
                 "expert_ids": [0],
                 "activation_contract": fields.get("activation_contract", "e4m3_per_token_dynamic"),
                 "groups": {"w13": {}},
+                "source_target": "experts",
             }
             intake.target = "experts"
             intake.routed_family = routed_family

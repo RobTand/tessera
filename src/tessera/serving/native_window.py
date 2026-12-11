@@ -257,8 +257,23 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
         # a K split in-kernel (tessera#750 WP2): one fill and one kernel.
         # Opt-in until tessera#778's decode measurement: read per call, so a
         # captured forward keeps the launch it was captured with.
+        # Sibling roles at distinct rungs (tile_words, slot_words) group into
+        # contiguous same-rung launches so mixed-rung modules (e.g. q/k/v)
+        # still run under module launch without weakening dense_forward_roles
+        # (tessera#2941).
         forward = rf.dense_forward_roles_t2 if two_term else rf.dense_forward_roles
-        forward(roles, x, a_scale, out)
+        offset = 0
+        start = 0
+        while start < len(roles):
+            key = (roles[start].tile_words, roles[start].slot_words)
+            end = start + 1
+            while end < len(roles) and (roles[end].tile_words, roles[end].slot_words) == key:
+                end += 1
+            group = roles[start:end]
+            rows = sum(r.rows for r in group)
+            forward(group, x, a_scale, out.narrow(1, offset, rows))
+            offset += rows
+            start = end
         return out
     # One in-stream fill zeroes every role's slot, so the launches add none
     # (``zeroed=True``): at small M this op's host time, not its kernels, sets

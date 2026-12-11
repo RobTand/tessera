@@ -105,7 +105,7 @@ def _new_method(family, layout, degree, rank, **selection):
     # EP owns this object. Even a tensor with deliberately unrelated values
     # must remain untouched; it must not become the storage inverse.
     layer.expert_map = torch.arange(EXPERTS - 1, -1, -1, dtype=torch.int32, device="cuda")
-    method = moe_route.build_tessera_moe_method(scheme, "synthetic.experts", "resident", layer)
+    method = moe_route.build_tessera_moe_method(scheme, "model.mlp.experts", "resident", layer)
     assert isinstance(method, FusedMoEMethodBase)
     method.create_weights(layer, EXPERTS, HIDDEN, INTERMEDIATE // degree, torch.bfloat16)
     assert set(dict(layer.named_parameters())) == {"w13_wire", "w2_wire"}

@@ -350,13 +350,18 @@ def refuse_a_family_with_no_expert_route(route: str, target: str) -> None:
 def attested_cells(family: str, structure: str,
                    contract: "Mapping | None" = None, *,
                    device_backed: bool = True,
-                   platforms: "frozenset[str] | None" = None) -> "list[dict]":
+                   platforms: "frozenset[str] | None" = None,
+                   activation_contract: "str | None" = None) -> "list[dict]":
     """The ``lane_eligibility`` cells that attest ``(family, structure)``.
 
     ``platforms`` names the platforms the caller serves on (an export's priced
     platforms); a cell on another platform attests nothing there. ``None`` means
     the CUDA platforms -- what every caller meant before a non-CUDA platform
     carried cells -- so a caller that does not say never reads an RDNA cell.
+    When ``activation_contract`` is given, only cells matching
+    ``contract.cell_activation_contract`` are returned so distinct operators
+    (e.g. FP8 T1 window vs FP8 T2 regdirect) never cross-admit each other's
+    rungs (#2940).
 
     Returns complete cells in contract order, including ``qualification``
     and ``evidence.grade``. Read them together: ``device_qualified`` with
@@ -378,8 +383,8 @@ def attested_cells(family: str, structure: str,
     ``route_status`` this build cannot read is refused by name rather than
     counted on one side of a question the document did not answer.
     """
-    from .contract import (cell_is_device_backed, load_serving_contract,
-                           refuse_unevaluated_predicates)
+    from .contract import (cell_activation_contract, cell_is_device_backed,
+                           load_serving_contract, refuse_unevaluated_predicates)
 
     payload = load_serving_contract() if contract is None else contract
     if platforms is None:
@@ -387,7 +392,8 @@ def attested_cells(family: str, structure: str,
                               if entry["backend"] == "cuda")
     cells = [cell for cell in payload["lane_eligibility"]["cells"]
              if cell["family"] == family and cell["structure"] == structure
-             and cell["platform"] in platforms]
+             and cell["platform"] in platforms
+             and (activation_contract is None or cell_activation_contract(cell) == activation_contract)]
     for cell in cells:
         refuse_unevaluated_predicates(cell, f"lane_eligibility cell {cell.get('id')}")
     wanted = bool(device_backed)
@@ -400,7 +406,8 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                             span: "int | None" = None, target: str,
                             structure: str = STRUCTURE_DENSE,
                             contract: "Mapping | None" = None,
-                            platforms: "frozenset[str] | None" = None) -> str:
+                            platforms: "frozenset[str] | None" = None,
+                            activation_contract: "str | None" = None) -> str:
     """Refuse bytes outside the published serving reader contract.
 
     ``family`` identifies the consuming route. ``structure`` selects dense
@@ -451,6 +458,20 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                 f"{span_text}. Writing it would produce a checkpoint {route} refuses at load. "
                 f"Re-export inside the range, or publish a measured range that contains this "
                 f"rung. " + still_legal)
+        # The reader range is the host decoder's; the native loaders read only
+        # the run tables the family's ``allowable_rungs`` rule admits (BF16:
+        # rates 1..14, one L14 window), so a rung outside the rule is refused
+        # here, not at load (tessera#2931).
+        from .contract import format_entry, rung_allowable
+
+        entry = format_entry(family, contract) or {}     # no formats row: no rule to read
+        if entry.get("allowable_rungs") is not None and not rung_allowable(entry, q256):
+            rule = entry["allowable_rungs"]
+            raise ValueError(
+                f"tessera export {target!r}: q256={q256} on grid {grid!r} is inside the "
+                f"{family} reader range [{low}, {high}] but outside its allowable_rungs rule "
+                f"(range_q256 {rule['range_q256']}, run tables {rule['run_tables']}): no native "
+                f"{structure} loader reads this rung's wire. " + still_legal)
     else:
         refuse_a_family_with_no_expert_route(route, target)
         # THE FORMAT ROW IS THE DENSE READER'S RANGE.  A non-dense structure
@@ -463,14 +484,17 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
         # A cell that attests a toolchain is not one of these: see
         # ``attested_cells`` on the qualification, and the branch below, which
         # names those cells rather than reporting the pair as unattested.
-        cells = attested_cells(family, structure, contract, platforms=platforms)
+        cells = attested_cells(family, structure, contract, platforms=platforms,
+                               activation_contract=activation_contract)
+        op_note = "" if activation_contract is None else f" with activation_contract={activation_contract!r}"
         if not cells:
             compiled_only = attested_cells(family, structure, contract, device_backed=False,
-                                           platforms=platforms)
+                                           platforms=platforms,
+                                           activation_contract=activation_contract)
             if compiled_only:
                 raise ValueError(
                     f"tessera export {target!r}: the {structure} cells of runtime_contract.json "
-                    f"for {family} state the pair and no serve -- "
+                    f"for {family}{op_note} state the pair and no serve -- "
                     + "; ".join(f"{cell['id']} is {cell['qualification']}/{cell['route_status']}, evidence.grade={cell['evidence']['grade']}"
                                 for cell in compiled_only)
                     + f". A cell attests a serve only when a device ran the route, so this "
@@ -479,7 +503,7 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                     "that these bytes were ever served. " + still_legal)
             raise ValueError(
                 f"tessera export {target!r}: no lane_eligibility cell in runtime_contract.json "
-                f"attests {family} served as structure {structure!r}, so this build promises "
+                f"attests {family}{op_note} served as structure {structure!r}, so this build promises "
                 f"no rung for a {structure} stack on grid {grid!r}. A cell is published when a "
                 f"container receipt covers the structure on a runtime image; absence is "
                 f"'unattested', which an export that declares the structure cannot ship on. "
@@ -498,7 +522,7 @@ def refuse_unserveable_wire(grid: str, q256: int, body: str, plane: str,
                 for cell in cells)
             raise ValueError(
                 f"tessera export {target!r}: q256={q256} on grid {grid!r} is outside the rungs "
-                f"the {structure} cells of runtime_contract.json attest for {family} "
+                f"the {structure} cells of runtime_contract.json attest for {family}{op_note} "
                 f"({rungs}: {per_cell}). route_only does not attest arithmetic. The format row's reader range is the dense route's; "
                 f"a {structure} stack is served by a different consuming kernel and is "
                 f"attested only at the rungs its own cells cover: their census rungs, and the "
@@ -1102,10 +1126,16 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
             validate_gate_up_schedule(
                 *descriptor["q256"]["w13"], declared_groups["w13"]["columns"],
                 target=f"{target} class {descriptor['start']}:{descriptor['end']}")
+    source_target = scheme.get("source_target", target)
+    if not isinstance(source_target, str) or not source_target:
+        raise ValueError(
+            f"tessera target {target!r}: source_target must be a non-empty string, "
+            f"got {source_target!r}")
     return {
         "family": family, "structure": STRUCTURE_ROUTED_MOE, "experts": experts,
         **metadata, "activation_contract": operator,
         "source_layout": source_layout, "native_library": library,
+        "source_target": source_target,
         "grid": declared_groups["w13"]["grid"], "body": declared_groups["w13"]["body"],
         "plane": declared_groups["w13"]["plane"],
         "hidden_size": declared_groups["w13"]["columns"],
@@ -1225,6 +1255,31 @@ def parse_tessera_blob_for_scheme(blob: bytes, scheme: Mapping, target: str, dev
     return _parse_container(blob, declared, target, device, expect_bytes=declared["wire_bytes"])
 
 
+def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
+                             stack: "str | None" = None) -> None:
+    """Refuse a container whose manifest names another stack, expert, or projection.
+
+    The writer stamps each routed unit with its original checkpoint tensor,
+    ``<stack>.<global expert>.<projection>[.weight]`` (``routed_role_wire``).
+    The global expert id must match canonically in ASCII base-10 (rejecting
+    leading zeros and non-ASCII Unicode digits), the projection must match
+    after ``MOE_SHARD_PROJECTIONS`` canonicalization, and when ``stack`` is
+    provided it must match the manifest's stack prefix so another layer's wire
+    cannot load into this slot.
+    """
+    parts = unit_id.removesuffix(".weight").rsplit(".", 2)
+    expected_expert = str(int(logical))
+    if (len(parts) != 3 or not parts[0] or parts[1] != expected_expert
+            or MOE_SHARD_PROJECTIONS.get(parts[2], parts[2]) != role
+            or (stack is not None and parts[0] != stack)):
+        where = f" of {stack!r}" if stack is not None else ""
+        raise ValueError(
+            f"tessera target {target!r}: the {role} container's manifest unit_id is "
+            f"{unit_id!r}, not global expert {logical}'s {role}{where}. The storage "
+            "slot holds another layer's, expert's, or projection's wire; refusing rather "
+            "than serving its weights in this expert's place")
+
+
 def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
                              device="cuda", expect_bytes: "int | None" = None,
                              memo: "dict | None" = None) -> list:
@@ -1261,6 +1316,9 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
                           half=int(meta.manifest.geometry.half_weights))
         _require_role_facts(actual, _role_expected(declared, member, member_q256),
                             target, member.name)
+        if "logical_expert" in declared:
+            _require_expert_identity(meta.manifest.branch.unit_id, declared["logical_expert"],
+                                     member.name, target, stack=declared.get("stack"))
         out.append((member.name, wire))
     return out
 
@@ -1301,7 +1359,8 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
 
 
 def expert_role_declarations(declared_group: Mapping, *,
-                             expert: int = 0) -> "list[dict]":
+                             expert: int = 0, logical: "int | None" = None,
+                             stack: "str | None" = None) -> "list[dict]":
     """One single-member declaration per projection, in the group's row order,
     resolved for ONE expert.
 
@@ -1319,6 +1378,11 @@ def expert_role_declarations(declared_group: Mapping, *,
     row here so each container is checked against its own unit's declaration.
     Uniform groups resolve the same row for every storage expert. Mixed groups
     resolve the explicitly indexed storage row before any byte is validated.
+
+    ``logical`` is the GLOBAL expert id the storage slot holds
+    (``expert_ids[expert]``).  An intake passes it, and the compact reader
+    then binds each container's manifest ``unit_id`` to that expert and
+    projection, so a sibling's valid wire cannot fill the slot (tessera#2906).
     """
     matrix = declared_group.get("expert_role_q256")
     if matrix is not None:
@@ -1340,6 +1404,8 @@ def expert_role_declarations(declared_group: Mapping, *,
             "columns": declared_group["columns"], "rows": int(rows),
             "roles": [(str(name), int(rows))], "role_q256": [int(rung)],
             "q256": int(rung), "wire_stride": declared_group["wire_stride"],
+            **({} if logical is None else {"logical_expert": int(logical)}),
+            **({} if stack is None else {"stack": str(stack)}),
         })
     return out
 
