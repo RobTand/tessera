@@ -80,12 +80,25 @@ def test_the_export_gate_admits_r768_with_a_qualified_base_operation(contract):
 
 @pytest.mark.parametrize("q", [1300, 1536, 2048])
 def test_the_export_gate_refuses_a_routed_stack_above_the_sweep(contract, q):
+    import copy
     from tessera.serving.scheme import STRUCTURE_ROUTED_MOE, refuse_unserveable_wire
 
+    # Contract v88 attests full-band T1 routed E4M3 across 256..2048.
+    assert refuse_unserveable_wire(
+        "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
+        target="stack.probe", structure=STRUCTURE_ROUTED_MOE, contract=contract) == "TESSERA_FP8"
+
+    # With only the base sweep cells present, rungs above the base sweep are refused.
+    narrow = copy.deepcopy(contract)
+    narrow["lane_eligibility"]["cells"] = [
+        c for c in narrow["lane_eligibility"]["cells"]
+        if not (c.get("family") == E4M3 and c.get("structure") == STRUCTURE_ROUTED_MOE
+                and 2048 in c.get("rungs_q256", ()))
+    ]
     with pytest.raises(ValueError) as caught:
         refuse_unserveable_wire(
             "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
-            target="stack.probe", structure=STRUCTURE_ROUTED_MOE, contract=contract)
+            target="stack.probe", structure=STRUCTURE_ROUTED_MOE, contract=narrow)
     assert BASE_IDS[0] in str(caught.value)
 
 

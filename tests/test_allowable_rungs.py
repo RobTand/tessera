@@ -315,19 +315,29 @@ def test_a_run_table_no_rung_of_the_range_reaches_is_refused(contract):
 
 
 def test_the_routed_export_gate_admits_every_rung_the_cells_cover(contract):
-    """The gate admits R768 from the base receipt and refuses uncovered tables."""
+    """The gate admits every rung covered by attested cells and refuses uncovered tables."""
     from tessera.serving.scheme import STRUCTURE_ROUTED_MOE, refuse_unserveable_wire
 
-    def gate(q):
+    def gate(q, *, tbl=contract):
         return refuse_unserveable_wire("E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8",
                                        span=1, target="stack.probe",
-                                       structure=STRUCTURE_ROUTED_MOE, contract=contract)
+                                       structure=STRUCTURE_ROUTED_MOE, contract=tbl)
 
-    for q in (768, 769, 1000, 1100, 1279):
+    # Contract v88 attests full-band T1 routed E4M3 across 256..2048.
+    for q in (256, 640, 768, 769, 1000, 1100, 1279, 1300, 2048):
         assert gate(q) == "TESSERA_FP8", q
+    # When only the narrow historical routed cells are present, 640 and 1300 are refused.
+    narrow = copy.deepcopy(contract)
+    narrow["lane_eligibility"]["cells"] = [
+        c for c in narrow["lane_eligibility"]["cells"]
+        if not (c.get("family") == E4M3 and c.get("structure") == STRUCTURE_ROUTED_MOE
+                and 640 in c.get("rungs_q256", ()))
+    ]
+    for q in (768, 769, 1000, 1100, 1279):
+        assert gate(q, tbl=narrow) == "TESSERA_FP8", q
     for q in (640, 1300):
         with pytest.raises(ValueError) as caught:
-            gate(q)
+            gate(q, tbl=narrow)
         assert ROUTED in str(caught.value) and "run tables" in str(caught.value)
 
 
