@@ -131,18 +131,30 @@ def _cuda_source_path() -> Path:
     return Path(__file__).resolve().parent / _CUDA_SOURCE_REL
 
 
+#: The ROCm architectures whose fused producer paths ran on a device and matched the
+#: reference bit for bit (tessera#481).  gfx1151 compiles clean under
+#: ``tests/csrc/check_hip_producer_isa.py``, but no gfx1151 device has run the kernels,
+#: so it keeps the reference.
+_HIP_QUALIFIED = frozenset({"gfx1201"})
+#: Why a device has no producer target, and why the fused paths refuse a device.
+_NO_TARGET_REASON = f"no CUDA device, or a HIP device that is not a wave32 {' or '.join(sorted(_HIP_QUALIFIED))}"
+_FUSED_UNAVAILABLE_REASON = f"{_NO_TARGET_REASON}, or triton is absent"
+
+
 def _native_target(device) -> "str | None":
-    """The target a producer extension builds for, or ``None`` when the device has none.
+    """The target a producer extension builds for on ``device``, or ``None`` when it has none.
 
     CUDA: ``sm<major><minor>``.  HIP: the bare ``gcnArchName`` of a wave32
-    device, because the kernels index lanes as ``tid & 31``.  A HIP compute
-    capability is not a target: gfx1200 and gfx1201 both answer ``(12, 0)``.
+    device in :data:`_HIP_QUALIFIED`, because the kernels index lanes as
+    ``tid & 31`` and only those architectures have run against the reference.
+    A HIP compute capability is not a target: gfx1200 and gfx1201 both answer ``(12, 0)``.
     """
     if not torch.cuda.is_available():
         return None
     if getattr(torch.version, "hip", None):
         props = torch.cuda.get_device_properties(device)
-        return props.gcnArchName.split(":", 1)[0] if props.warp_size == 32 else None
+        arch = props.gcnArchName.split(":", 1)[0]
+        return arch if props.warp_size == 32 and arch in _HIP_QUALIFIED else None
     major, minor = torch.cuda.get_device_capability(device)
     return f"sm{major}{minor}"
 
@@ -266,7 +278,7 @@ def _cuda_ext_status(device) -> tuple[str, object]:
     """Return ``('loaded', module)``, ``('no_toolchain', reason)``, or ``('build_failed', exc)``."""
     target = _native_target(device)
     if target is None:
-        return "no_toolchain", "no CUDA device, or a HIP device that is not wave32"
+        return "no_toolchain", _NO_TARGET_REASON
     cached = _CUDA_EXT_CACHE.get(target)
     if cached is not None:
         return cached
@@ -459,13 +471,8 @@ def _device_l2_budget(device) -> int:
                    "L2_cache_size", 24 << 20) // 6
 
 
-#: Refusal message shared by ``tcq_fused`` and ``lut_fused`` when
-#: :func:`fused_available` returns ``False``.
-_FUSED_UNAVAILABLE_REASON = "no device, triton is absent, or a HIP device is not wave32"
-
-
-def fused_available() -> bool:
-    """Whether the fused path can run at all.
+def fused_available(device=None) -> bool:
+    """Whether the fused path can run on ``device`` (the current device when ``None``).
 
     ``torch.cuda`` is also how a ROCm build spells HIP, and ``import triton``
     succeeds there too.  Before tessera#481 that was not enough: the NVPTX
@@ -473,15 +480,16 @@ def fused_available() -> bool:
     register for constraint 'f'``, a backend fatal no caller can catch
     (tessera#472).  :func:`_build_mul` now compiles the AMDGCN ``v_mul_f32``
     on a ROCm build, and on gfx1201 the fused paths match the reference bit
-    for bit (tessera#481).  A ROCm build is offered the fused path when every
-    device is wave32; the native kernels index lanes as ``tid & 31``, and no
-    wave64 device has a receipt.  On HIP this reads the device properties, so
-    it initializes the runtime.
+    for bit (tessera#481).  A ROCm device is offered the fused path when
+    :func:`_native_target` names it: a wave32 device of an architecture in
+    :data:`_HIP_QUALIFIED`.  Each device answers for itself, so a gfx1201 beside
+    a wave64 or gfx1151 board keeps its fused path and the other board takes
+    the reference.  On HIP this reads the device properties, so it initializes
+    the runtime.
     """
     if not torch.cuda.is_available():
         return False
-    if getattr(torch.version, "hip", None) and not all(
-            torch.cuda.get_device_properties(i).warp_size == 32 for i in range(torch.cuda.device_count())):
+    if getattr(torch.version, "hip", None) and _native_target(device) is None:
         return False
     try:
         import triton  # noqa: F401

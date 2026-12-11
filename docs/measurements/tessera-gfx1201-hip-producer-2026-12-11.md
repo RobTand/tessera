@@ -17,6 +17,13 @@ sources equal the tested commit `876b24ba` except two comments in
 skip. The receipt runs on `833995b2` and `876b24ba` (the last section) repeat
 the GPU suites, the ISA audits, the Triton probe and the fused wire arm.
 
+gfx1201 is the qualified ROCm producer architecture. `fused_available(device)`
+admits a ROCm device only when it is wave32 and its bare `gcnArchName` is in
+`window_viterbi._HIP_QUALIFIED` (`gfx1201`), and each device answers for
+itself. gfx1151 is compile-only: its ISA audit is clean, but no gfx1151 device
+ran the fused paths against the reference, so a gfx1151 device takes the
+reference and is not enabled by default.
+
 ## Arithmetic: the code objects hold no contraction
 
 `tests/csrc/check_hip_producer_isa.py gfx1201` builds the three producer

@@ -363,7 +363,7 @@ def test_a_rocm_torch_keeps_the_reference(monkeypatch):
     """The replica is ``Reduce.cuh`` without ``USE_ROCM``.  On gfx1201 (torch
     2.11.0+rocm7.2.4) its trial costs were one or two ulps from torch's ``sum``
     (tessera#481), so a ROCm torch keeps the reference even on a 2.11 release."""
-    monkeypatch.setattr(lf, "fused_available", lambda: True)
+    monkeypatch.setattr(lf, "fused_available", lambda device=None: True)
     monkeypatch.setattr(torch.version, "hip", "7.2.53211", raising=False)
     monkeypatch.setattr(torch, "__version__", "2.11.0+rocm7.2.4")
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))

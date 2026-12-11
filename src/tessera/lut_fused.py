@@ -78,7 +78,7 @@ from pathlib import Path
 import torch
 
 from ._encode_tables import E4M3_NORMAL_BYTES, _lut_cost
-from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul,
+from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _NO_TARGET_REASON, _build_mul,
                              _load_cuda_extension, _native_target, fused_available)
 
 __all__ = ["STATS", "SumPlan", "eliminate_fused", "eliminate_fused_batched",
@@ -229,7 +229,7 @@ def lut_swap_refusal(targets: torch.Tensor, weights: torch.Tensor, table: torch.
     """
     if not targets.is_cuda:
         return f"targets are on {targets.device}"
-    if not fused_available():
+    if not fused_available(targets.device):
         return _FUSED_UNAVAILABLE_REASON
     if getattr(torch.version, "hip", None):
         return ("a ROCm torch: the replicated sum order is Reduce.cuh without USE_ROCM, "
@@ -609,7 +609,7 @@ def _cuda_source_path() -> Path:
 def _cuda_ext_status(device) -> tuple:
     target = _native_target(device)
     if target is None:
-        return "no_toolchain", "no CUDA device, or a HIP device that is not wave32"
+        return "no_toolchain", _NO_TARGET_REASON
     if target not in _CUDA_EXT_CACHE:
         with _CUDA_EXT_LOCK:
             if target not in _CUDA_EXT_CACHE:
@@ -721,7 +721,7 @@ def lut_eliminate_refusal(targets: torch.Tensor, weights: torch.Tensor, table: t
     """
     if not targets.is_cuda:
         return f"targets are on {targets.device}"
-    if not fused_available():
+    if not fused_available(targets.device):
         return _FUSED_UNAVAILABLE_REASON
     for name, tensor in (("targets", targets), ("weights", weights), ("table", table)):
         if tensor.device != targets.device:

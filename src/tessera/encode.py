@@ -1152,7 +1152,8 @@ def viterbi_window(
     fan = 1 << rate                                  # predecessors per state
     low = size >> rate                               # low classes
     if impl != "reference":
-        from .window_viterbi import fused_available, has_native_cuda_kernel, viterbi_window_fused
+        from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, fused_available, has_native_cuda_kernel,
+                                     viterbi_window_fused)
 
         wanted = impl == "fused"
         if impl == "auto":
@@ -1161,15 +1162,14 @@ def viterbi_window(
                 os.environ.get("TESSERA_WINDOW_FUSED_MAX_RATE") is None
                 and targets.is_cuda and has_native_cuda_kernel(device, window_bits, rate, vectors)
             )
-        if targets.is_cuda and fused_available() and wanted:
+        if targets.is_cuda and fused_available(device) and wanted:
             return viterbi_window_fused(targets, vectors, window_bits, rate,
                                         weights=weights, chunk=chunk,
                                         want_sse=want_sse, nonfinite=nonfinite)
         if impl == "fused":
             raise GrammarError(
                 "the fused window Viterbi is a CUDA path and needs triton; "
-                f"targets are on {device} and triton is "
-                f"{'present' if fused_available() else 'absent'}"
+                f"targets are on {device}: {_FUSED_UNAVAILABLE_REASON}"
             )
     if chunk is None:
         chunk = window_chunk(steps, size, traceback_row_bytes(fan, low))

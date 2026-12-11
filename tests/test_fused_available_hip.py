@@ -1,4 +1,4 @@
-"""A ROCm build is offered the fused window Viterbi when every device is wave32.
+"""A ROCm device is offered the fused producer paths when it is a wave32 gfx1201.
 
 ``torch.cuda`` is how a ROCm build spells HIP, so the two questions
 ``fused_available`` used to ask -- is there a CUDA device, does ``triton``
@@ -8,8 +8,10 @@ allocate output register for constraint 'f'`` (a backend fatal, tessera#472),
 and ``fused_available`` refused every HIP build.  ``_build_mul`` now compiles
 the AMDGCN ``v_mul_f32`` on a ROCm build, and on gfx1201 the fused paths are
 the reference bit for bit.  The native kernels index lanes as ``tid & 31``
-and no wave64 device has a receipt, so a wave64 device is still refused and
-the encoder takes the reference Viterbi there.
+and no wave64 device has a receipt, so a wave64 device is refused and the
+encoder takes the reference Viterbi there.  gfx1151 compiles clean but no
+gfx1151 device has run the kernels, so it is refused too.  Each device answers
+for itself: beside a wave64 board, a gfx1201 keeps its fused path.
 
 These tests run everywhere, including on a CPU-only box: the ROCm build is
 spelled entirely by ``torch.version.hip``, ``torch.cuda.is_available`` and
@@ -38,40 +40,60 @@ from tessera.trellis import ConvCode
 from tessera.window_viterbi import _MUL_ASM_HIP, _MUL_ASM_NVPTX, _mul_asm, fused_available
 
 
-def _pretend_device(monkeypatch, hip, warps=(32,)):
-    """A box with ``len(warps)`` devices of those wave sizes and a ``triton``."""
+GFX1201, GFX1151, GFX942 = ("gfx1201", 32), ("gfx1151", 32), ("gfx942:sramecc+:xnack-", 64)
+
+
+def _pretend_device(monkeypatch, hip, devices=(GFX1201,), current=0):
+    """A box with one device per ``(gcnArchName, warp_size)``, device ``current`` current, and a ``triton``."""
+    def index(device):
+        device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cuda")
+        return current if device.index is None else device.index
+
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.version, "hip", hip, raising=False)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(warps))
-    monkeypatch.setattr(torch.cuda, "get_device_properties",
-                        lambda i: types.SimpleNamespace(warp_size=warps[i], gcnArchName="gfx1201"))
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(devices))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: types.SimpleNamespace(
+        gcnArchName=devices[index(device)][0], warp_size=devices[index(device)][1]))
     if "triton" not in sys.modules:
         monkeypatch.setitem(sys.modules, "triton", types.ModuleType("triton"))
 
 
-@pytest.mark.parametrize("hip,warps,offered", [
-    ("7.2.4", (32,), True),
-    ("7.2.4", (32, 32), True),
-    ("7.2.4", (64,), False),
-    ("7.2.4", (32, 64), False),
-    (None, (32,), True),
+@pytest.mark.parametrize("hip,devices,offered", [
+    ("7.2.4", (GFX1201,), True),
+    ("7.2.4", (("gfx1201:sramecc-:xnack-", 32),), True),     # target features are not the architecture
+    ("7.2.4", (GFX1201, GFX1201), True),
+    ("7.2.4", (GFX1151,), False),                             # compiled, never run against the reference
+    ("7.2.4", (GFX942,), False),
+    (None, (GFX1201,), True),
 ])
-def test_the_fused_path_is_offered_on_cuda_and_on_wave32_hip(monkeypatch, hip, warps, offered):
-    _pretend_device(monkeypatch, hip, warps)
+def test_the_fused_path_is_offered_on_cuda_and_on_a_qualified_hip_device(monkeypatch, hip, devices, offered):
+    _pretend_device(monkeypatch, hip, devices)
     assert fused_available() is offered
 
 
-@pytest.mark.parametrize("hip,warps,fused", [("7.2.4", (32,), True), ("7.2.4", (64,), False), (None, (32,), True)])
-def test_the_encoder_selects_fused_exactly_where_it_is_offered(monkeypatch, hip, warps, fused):
+@pytest.mark.parametrize("current,offered", [(0, True), (1, False)])
+def test_each_device_of_a_mixed_box_answers_for_itself(monkeypatch, current, offered):
+    """A gfx1201 beside a wave64 gfx942: the current device answers, and so does each device named."""
+    _pretend_device(monkeypatch, "7.2.4", (GFX1201, GFX942), current=current)
+    assert fused_available() is offered
+    named = (0, 1, torch.device("cuda", 0), torch.device("cuda", 1))
+    assert [fused_available(device) for device in named] == [True, False, True, False]
+
+
+@pytest.mark.parametrize("hip,devices,fused", [("7.2.4", (GFX1201,), True), ("7.2.4", (GFX942,), False),
+                                               ("7.2.4", (GFX1151,), False), (None, (GFX1201,), True)])
+def test_the_encoder_selects_fused_exactly_where_it_is_offered(monkeypatch, hip, devices, fused):
     """The selection site, not just the predicate, and no environment variable in it.
 
     ``encode.viterbi_window`` selects the fused path on
-    ``targets.is_cuda and fused_available() and wanted``.  ``is_cuda`` is made
+    ``targets.is_cuda and fused_available(device) and wanted``.  ``is_cuda`` is made
     true so the first conjunct cannot decide, and the fused entry point is
     replaced by one that records the call.  Where the fused path is refused
-    the body runs the reference on CPU tensors, which is the wave64 fallback.
+    the body runs the reference on CPU tensors, which is the wave64 and
+    gfx1151 fallback.
     """
-    _pretend_device(monkeypatch, hip, warps)
+    _pretend_device(monkeypatch, hip, devices)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     reached = []
 

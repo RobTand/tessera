@@ -81,7 +81,7 @@ import torch
 
 from .alphabet import SUBSET_COUNT
 from ._encode_tables import _descendant_values, _subset_table, _transition_tables
-from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul, _load_cuda_extension,
+from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _NO_TARGET_REASON, _build_mul, _load_cuda_extension,
                              _native_target, fused_available)
 
 __all__ = ["fused_available", "tcq_fused_refusal", "viterbi_columns_fused"]
@@ -112,7 +112,7 @@ def tcq_fused_refusal(targets: torch.Tensor, weights: "torch.Tensor | None",
     """Why the fused trellis cannot serve this call, or ``None`` when it can."""
     if not targets.is_cuda:
         return f"targets are on {targets.device}"
-    if not fused_available():
+    if not fused_available(targets.device):
         return _FUSED_UNAVAILABLE_REASON
     if targets.dim() != 2:
         return f"targets are {targets.dim()}-dimensional"
@@ -493,7 +493,7 @@ def _cuda_ext_status(device) -> tuple:
     """``('loaded', module)``, ``('no_toolchain', reason)`` or ``('build_failed', exc)``."""
     target = _native_target(device)
     if target is None:
-        return "no_toolchain", "no CUDA device, or a HIP device that is not wave32"
+        return "no_toolchain", _NO_TARGET_REASON
     if target not in _CUDA_EXT_CACHE:
         with _CUDA_EXT_LOCK:
             if target not in _CUDA_EXT_CACHE:

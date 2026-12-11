@@ -4629,12 +4629,13 @@ a public adoption entry point replaces callers writing entries through the
 cache's private `_record`/`_entry_path`/`_key`. No default moves.
 
 Re-stamped 2026-12-11 for the HIP producer (tessera#481, §3.1):
-`fused_available()` answers `True` on a ROCm build whose devices are all
-wave32, the native window, TCQ and LUT extensions build for the bare
-`gcnArchName` with `-ffp-contract=off`, and the LUT swap passes and the TCQ
+`fused_available(device)` answers `True` for a wave32 gfx1201 device of a ROCm
+build, each device for itself, the native window, TCQ and LUT extensions build
+for the bare `gcnArchName` with `-ffp-contract=off`, and the LUT swap passes and the TCQ
 external event stay on their reference forms on a ROCm torch. The CUDA build
-key, flags and module names do not move. On a ROCm build the default path
-moves from the reference to the fused one; the gfx1201 wires do not move.
+key, flags and module names do not move. On a gfx1201 device the default path
+moves from the reference to the fused one; the gfx1201 wires do not move. A
+gfx1151 device keeps the reference: it is compile-only.
 Re-stamped 2026-09-19 for the HIP `_mul` spelling (tessera#481,
 §3.1): `window_viterbi._mul_asm` selects the AMDGCN spelling on a ROCm build,
 still unverified -- wsl-gpu offline -- so `fused_available()` keeps refusing
@@ -8288,15 +8289,21 @@ and `E2M1x2_896` `dense B=1` `713.76 → 706.83 ms` (`1.010×`, `-6.93 ms`,
 `20.0 → 20.2 W`, `1.00× work/J`; `parse_meta 8.13 → 5.65 ms` `1.44×`,
 `parse_art 11.00 → 7.91 ms` `1.39×`).
 
-**A wave32 ROCm build takes the fused producer paths (tessera#481,
+**A wave32 gfx1201 device takes the fused producer paths (tessera#481,
 2026-12-11).** Until #481, `window_viterbi._build`'s `_mul` was NVPTX inline
 asm only, the Triton JIT aborted on gfx1201 with `couldn't allocate output
 register for constraint 'f'` (a backend fatal, #472), and `fused_available()`
 answered `False` whenever `torch.version.hip` was set. Now `_build_mul`
-compiles the AMDGCN `v_mul_f32` on a ROCm build, and `fused_available()`
-answers `True` on ROCm when every device's `warp_size` is 32. A wave64 device
-is refused, and the encoder takes the reference Viterbi there, because the
+compiles the AMDGCN `v_mul_f32` on a ROCm build, and `fused_available(device)`
+answers `True` on ROCm for a device whose `warp_size` is 32 and whose bare
+`gcnArchName` is in `window_viterbi._HIP_QUALIFIED`: gfx1201 only, the
+architecture whose fused paths ran against the reference. Each device answers
+for itself, and the callers ask for the targets' device, so a gfx1201 beside
+a refused board keeps its fused path. A wave64 device is refused, because the
 native kernels index lanes as `tid & 31` and no wave64 device has a receipt.
+gfx1151 is refused and is not enabled by default: its ISA audit is clean, but
+no gfx1151 device has run the fused paths. The encoder takes the reference
+Viterbi on a refused device.
 The device *type* cannot answer this question: a ROCm build spells HIP as
 `torch.cuda`, the same reason the platform table above keys on `backend`.
 
