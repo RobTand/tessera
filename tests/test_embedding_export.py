@@ -90,7 +90,8 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
     name = export_serving.WIRE_MANIFEST_NAME
     actual = json.loads((out / name).read_bytes())
     receipt = actual.pop("cached_units")
-    assert receipt["planned_units"] == 1 and receipt["intake"]["units"] == 1
+    assert receipt["planned_units"] == receipt["intake"]["blob_only_units"] == 1
+    assert receipt["intake"]["units"] == 0
     assert json.dumps(actual, separators=(",", ":")).encode() == (reference / name).read_bytes()
     assert path.stat().st_ctime_ns == before.st_ctime_ns and path.stat().st_nlink == 1
 

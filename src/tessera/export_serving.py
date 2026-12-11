@@ -2716,6 +2716,7 @@ class CachedExpertIntake:
         self._primed_source = False
         self._next_take = 0
         self._remaining_per_shard = collections.Counter(shard for shard, _name, _unit in tasks)
+        self.blob_only_units = self._remaining_per_shard[None]
         self.peak_in_flight_units = 0
         self.peak_in_flight_bytes = 0
 
@@ -2748,7 +2749,7 @@ class CachedExpertIntake:
                     future.set_result(self.work(self.handle(shard), shard, name, unit))
                 except BaseException as error:
                     future.set_exception(error)
-            elif shard not in self._unopened:
+            elif shard not in self._unopened and (shard is not None or size <= self.window_bytes):
                 try:
                     future = self._pool.submit(self.work, self.handle(shard), shard, name, unit)
                 except Exception:
@@ -2802,7 +2803,8 @@ class CachedExpertIntake:
 
     def record(self) -> dict:
         return {"threads": self.threads, "window_units": self.window_units,
-                "window_bytes": self.window_bytes, "units": len(self.tasks),
+                "window_bytes": self.window_bytes, "units": len(self.tasks) - self.blob_only_units,
+                **({"blob_only_units": self.blob_only_units} if self.blob_only_units else {}),
                 "peak_in_flight_units": self.peak_in_flight_units,
                 "peak_in_flight_bytes": self.peak_in_flight_bytes}
 
@@ -4334,7 +4336,7 @@ def _main(resources):
 
     intake = None
     cached_embedding = embedding is not None and cached_units is not None and embedding.owner in cached_units.units
-    if cached_units is not None:
+    if cached_units is not None and (expert_units or (args.cached_units and modules) or cached_embedding):
         from tessera.export import ExportedUnit
 
         def producer_for(key):
