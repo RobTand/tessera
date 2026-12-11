@@ -1292,10 +1292,11 @@ class _WindowPlan:
         self.graph = graph
 
     def replay(self):
-        if self.graph is None:
-            self.one_batch()
-        else:
-            with torch.cuda.device(self.device):
+        """Run the batch on the plan's device: Triton launches on the current device and its stream."""
+        with torch.cuda.device(self.device):
+            if self.graph is None:
+                self.one_batch()
+            else:
                 self.graph.replay()
 
 
@@ -1453,11 +1454,12 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
             # ATen's min breaks a tie on the lower index along either axis.
             final, state = plan.front_all[:n].min(dim=1)          # [n]
             tb = 128
-            traceback_kernel[(triton.cdiv(n, tb),)](
-                plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
-                RATE=rate, SHIFT=window_bits - rate, BC=tb,
-                num_warps=4, enable_fp_fusion=False,
-            )
+            with torch.cuda.device(device):
+                traceback_kernel[(triton.cdiv(n, tb),)](
+                    plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
+                    RATE=rate, SHIFT=window_bits - rate, BC=tb,
+                    num_warps=4, enable_fp_fusion=False,
+                )
             result.record(states[:, start:start + n], final)
     if plan.owns_input:
         # A persistent plan outlives this call and nothing above waited on

@@ -14,7 +14,17 @@ the encoder takes the reference Viterbi there.
 These tests run everywhere, including on a CPU-only box: the ROCm build is
 spelled entirely by ``torch.version.hip``, ``torch.cuda.is_available`` and
 the device properties, so all are monkeypatched rather than required.
+
+Triton launches on the current device and that device's current stream, not
+on the device of the pointers it receives.  When the current device is
+``cuda:0`` and the targets are on ``cuda:1``, every launch must still run on
+``cuda:1``, so each fused path holds ``torch.cuda.device(targets.device)``
+across its Triton launches; the native kernels take their own ``CUDAGuard``.
+The launch tests make ``torch.cuda.device`` a stack that starts at ``cuda:0``,
+record each Triton launch, and put the tensors on ``meta``, which stands in for
+``cuda:1``: a device that is not the current one.
 """
+import contextlib
 import sys
 import types
 
@@ -22,6 +32,9 @@ import pytest
 import torch
 
 from tessera import encode as enc
+from tessera import tcq_fused, window_viterbi
+from tessera.alphabet import SERIALISABLE_GRIDS
+from tessera.trellis import ConvCode
 from tessera.window_viterbi import _MUL_ASM_HIP, _MUL_ASM_NVPTX, _mul_asm, fused_available
 
 
@@ -152,3 +165,99 @@ def test_a_rocm_torch_gets_a_plain_tcq_readiness_event(monkeypatch):
     assert tcq_fused._make_ready_event()[1] is False and made == [False]
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
     assert tcq_fused._make_ready_event()[1] is True and made == [False, True]
+
+
+class Kernel:
+    def __init__(self, launches, name):
+        self.launches, self.name = launches, name
+
+    def __getitem__(self, grid):
+        return lambda *args, **kwargs: self.launches.append(
+            (self.name, current[-1], {a.device for a in args if isinstance(a, torch.Tensor)}))
+
+
+class Stream:
+    def __init__(self, device=None):
+        pass
+
+    def wait_stream(self, other):
+        pass
+
+    def wait_event(self, event):
+        pass
+
+
+class Event:
+    def record(self, stream=None):
+        pass
+
+    def synchronize(self):
+        pass
+
+
+class Graph:
+    def replay(self):
+        pass
+
+
+current = []
+
+
+@pytest.fixture
+def launches(monkeypatch):
+    """The launches made under a current device that starts at ``cuda:0``."""
+    current[:] = [torch.device("cuda", 0)]
+
+    @contextlib.contextmanager
+    def device(index):
+        current.append(torch.device(index))
+        try:
+            yield
+        finally:
+            current.pop()
+
+    monkeypatch.setattr(torch.cuda, "device", device)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: types.SimpleNamespace(warp_size=32))
+    for name, value in (("current_stream", lambda device=None: Stream()), ("Stream", Stream), ("Event", Event),
+                        ("stream", lambda stream: contextlib.nullcontext()), ("CUDAGraph", Graph),
+                        ("graph", lambda *args, **kwargs: contextlib.nullcontext())):
+        monkeypatch.setattr(torch.cuda, name, value)
+    pytest.importorskip("triton")       # the launch code reads triton.cdiv; meta ops import torch._dynamo
+    for module in (window_viterbi, tcq_fused):
+        monkeypatch.setattr(module, "_cuda_ext", lambda device: None)
+    monkeypatch.setattr(window_viterbi, "_L2_BUDGET", 1 << 20)
+    recorded = []
+    monkeypatch.setattr(window_viterbi, "_kernels", lambda: types.SimpleNamespace(
+        **{name: Kernel(recorded, name) for name in ("step", "final", "traceback")}))
+    monkeypatch.setattr(tcq_fused, "_kernels", lambda: tuple(
+        Kernel(recorded, name) for name in ("minima", "forward", "traceback")))
+    yield recorded
+    window_viterbi.window_plan_cache_clear()
+    assert current == [torch.device("cuda", 0)], "a launch left its device current"
+
+
+def on_targets_device(recorded, targets):
+    """Every launch saw only its targets' device, and that device was current."""
+    assert recorded and all(now == targets.device and devices == {targets.device}
+                            for _, now, devices in recorded), recorded
+
+
+@pytest.mark.parametrize("graph", ["0", "1"])
+def test_every_window_launch_runs_on_the_targets_device(monkeypatch, launches, graph):
+    monkeypatch.setenv("TESSERA_WINDOW_GRAPH", graph)
+    targets = torch.empty(4, 8, device="meta")
+    vectors = torch.empty(1 << 4, 1, device="meta")
+    states, sse = window_viterbi.viterbi_window_fused(targets, vectors, 4, 1, chunk=8, want_sse=False)
+    assert states.shape == (4, 8) and sse is None
+    steps = ["step", "final"] * (2 if graph == "1" else 1)    # a capture warms, then records
+    assert [name for name, _, _ in launches] == [*steps, "traceback"]
+    on_targets_device(launches, targets)
+
+
+def test_every_tcq_launch_runs_on_the_targets_device(launches):
+    forest = enc.build_forest(7, grid=[g for g in SERIALISABLE_GRIDS.values() if g.name == "E2M1x2"][0])
+    targets = torch.empty(4 * forest.grid.arity, 3, device="meta")
+    anchors, bits, sse = tcq_fused.viterbi_columns_fused(targets, None, forest, ConvCode(), 0, 2, want_sse=False)
+    assert anchors.shape == bits.shape == (4, 3) and sse is None
+    assert [name for name, _, _ in launches] == ["minima", "forward", "traceback"]
+    on_targets_device(launches, targets)

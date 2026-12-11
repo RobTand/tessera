@@ -8923,9 +8923,11 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:alphabet",
         "//src/tessera:encode",
         "//src/tessera:lut_fused",
         "//src/tessera:tcq_fused",
+        "//src/tessera:trellis",
         "//src/tessera:window_viterbi",
     ],
 )

@@ -614,51 +614,54 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
 
     import triton
 
-    _order_tables_for_current_stream(tabs, retain_for_triton_capture=True)
-    minima, forward, traceback = _kernels()
-    point_u8 = points <= 256
-    (bs, bc, warps), (fbc, fwarps), (tbc, twarps) = _resolve_tiles(steps, cols, states)
-    unroll = _resolve_int(_UNROLL_ENV, 32)
+    # Triton launches on the current device and its stream, not on its pointers' device,
+    # so the targets' device is held across the table ordering and every launch.
+    with torch.cuda.device(device):
+        _order_tables_for_current_stream(tabs, retain_for_triton_capture=True)
+        minima, forward, traceback = _kernels()
+        point_u8 = points <= 256
+        (bs, bc, warps), (fbc, fwarps), (tbc, twarps) = _resolve_tiles(steps, cols, states)
+        unroll = _resolve_int(_UNROLL_ENV, 32)
 
-    best = torch.empty(cols, steps, SUBSET_COUNT, dtype=torch.float32, device=device)
-    point = torch.empty(cols, steps, SUBSET_COUNT,
-                        dtype=torch.uint8 if point_u8 else torch.int32, device=device)
-    minima[(triton.cdiv(steps, bs), triton.cdiv(cols, bc))](
-        x, x if w is None else w, tabs.dsub, best, point, cols, steps,
-        ARITY=arity, P=points, J=tabs.descendants, HAS_W=w is not None,
-        POINT_U8=point_u8, BS=bs, BC=bc, UNROLL=unroll,
-        num_warps=warps, enable_fp_fusion=False,
-    )
-
-    nfold = max(span - 1, 1)
-    front = torch.empty(2, cols, states, dtype=torch.float32, device=device)
-    front[0].fill_(float("inf"))
-    front[0, :, 0] = 0.0
-    accbuf = (torch.empty(cols, SUBSET_COUNT, dtype=torch.float32, device=device)
-              if span > 1 else best)
-    fold = torch.empty(cols, supers, nfold, SUBSET_COUNT, dtype=torch.uint8, device=device)
-    choice = torch.empty(cols, supers, states, dtype=torch.uint8, device=device)
-    per_launch = _resolve_int(_SUPERS_ENV, 0) or supers
-    for sup0 in range(0, supers, per_launch):
-        forward[(triton.cdiv(cols, fbc),)](
-            best, front, accbuf, fold, choice, tabs.prev, tabs.subset,
-            cols, steps, supers, sup0, min(supers, sup0 + per_launch),
-            S=states, SPAN=span, NFOLD=nfold, BC=fbc,
-            num_warps=fwarps, enable_fp_fusion=False,
+        best = torch.empty(cols, steps, SUBSET_COUNT, dtype=torch.float32, device=device)
+        point = torch.empty(cols, steps, SUBSET_COUNT,
+                            dtype=torch.uint8 if point_u8 else torch.int32, device=device)
+        minima[(triton.cdiv(steps, bs), triton.cdiv(cols, bc))](
+            x, x if w is None else w, tabs.dsub, best, point, cols, steps,
+            ARITY=arity, P=points, J=tabs.descendants, HAS_W=w is not None,
+            POINT_U8=point_u8, BS=bs, BC=bc, UNROLL=unroll,
+            num_warps=warps, enable_fp_fusion=False,
         )
 
-    # The reference's epilogue on a front of its shape: ``[cols, states]``,
-    # contiguous, so the gather and the sum run the reference's kernels over
-    # the reference's layout and the float is the same float.
-    cost = front[supers & 1]
-    end = torch.argmin(cost, dim=1)
-    anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
-    bits = torch.empty(steps, cols, dtype=torch.long, device=device)
-    traceback[(triton.cdiv(cols, tbc),)](
-        end, choice, fold, point, tabs.prev, tabs.subset, tabs.anchor,
-        anchors, bits, cols, steps, supers,
-        S=states, SPAN=span, NFOLD=nfold, P=points, MEMSHIFT=code.memory - 1,
-        SHIFT=points.bit_length() - 1, BC=tbc,
-        num_warps=twarps, enable_fp_fusion=False,
-    )
-    return anchors, bits, float(cost.gather(1, end.unsqueeze(1)).sum()) if want_sse else None
+        nfold = max(span - 1, 1)
+        front = torch.empty(2, cols, states, dtype=torch.float32, device=device)
+        front[0].fill_(float("inf"))
+        front[0, :, 0] = 0.0
+        accbuf = (torch.empty(cols, SUBSET_COUNT, dtype=torch.float32, device=device)
+                  if span > 1 else best)
+        fold = torch.empty(cols, supers, nfold, SUBSET_COUNT, dtype=torch.uint8, device=device)
+        choice = torch.empty(cols, supers, states, dtype=torch.uint8, device=device)
+        per_launch = _resolve_int(_SUPERS_ENV, 0) or supers
+        for sup0 in range(0, supers, per_launch):
+            forward[(triton.cdiv(cols, fbc),)](
+                best, front, accbuf, fold, choice, tabs.prev, tabs.subset,
+                cols, steps, supers, sup0, min(supers, sup0 + per_launch),
+                S=states, SPAN=span, NFOLD=nfold, BC=fbc,
+                num_warps=fwarps, enable_fp_fusion=False,
+            )
+
+        # The reference's epilogue on a front of its shape: ``[cols, states]``,
+        # contiguous, so the gather and the sum run the reference's kernels over
+        # the reference's layout and the float is the same float.
+        cost = front[supers & 1]
+        end = torch.argmin(cost, dim=1)
+        anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
+        bits = torch.empty(steps, cols, dtype=torch.long, device=device)
+        traceback[(triton.cdiv(cols, tbc),)](
+            end, choice, fold, point, tabs.prev, tabs.subset, tabs.anchor,
+            anchors, bits, cols, steps, supers,
+            S=states, SPAN=span, NFOLD=nfold, P=points, MEMSHIFT=code.memory - 1,
+            SHIFT=points.bit_length() - 1, BC=tbc,
+            num_warps=twarps, enable_fp_fusion=False,
+        )
+        return anchors, bits, float(cost.gather(1, end.unsqueeze(1)).sum()) if want_sse else None
