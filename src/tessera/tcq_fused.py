@@ -561,7 +561,8 @@ def _resolve_int(name: str, default: int) -> int:
 
 
 def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
-                          forest, code, completion: int, span: int, want_sse: bool = True):
+                          forest, code, completion: int, span: int, want_sse: bool = True,
+                          nonfinite: "torch.Tensor | None" = None):
     """The fused CUDA path behind ``encode.viterbi_columns``.
 
     Same arguments, same returns -- ``(anchor_index[steps, cols],
@@ -606,6 +607,8 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
         bits = torch.empty_like(anchors)
         final_cost = torch.empty(cols, dtype=torch.float32, device=device)
         ext.tcq_viterbi_fused(x, w, ctabs, anchors, bits, final_cost, span)
+        if nonfinite is not None:
+            nonfinite.logical_or_(~final_cost.isfinite().all())
         return anchors, bits, float(final_cost.sum()) if want_sse else None
 
     import triton
@@ -657,4 +660,7 @@ def viterbi_columns_fused(targets: torch.Tensor, weights: "torch.Tensor | None",
         SHIFT=points.bit_length() - 1, BC=tbc,
         num_warps=twarps, enable_fp_fusion=False,
     )
-    return anchors, bits, float(cost.gather(1, end.unsqueeze(1)).sum()) if want_sse else None
+    final_cost = cost.gather(1, end.unsqueeze(1))
+    if nonfinite is not None:
+        nonfinite.logical_or_(~final_cost.isfinite().all())
+    return anchors, bits, float(final_cost.sum()) if want_sse else None

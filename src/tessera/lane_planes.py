@@ -486,11 +486,11 @@ def pack_window_planes(
                 f"the start state holds {initial_state.numel()} words for "
                 f"{cols} columns: one per column"
             )
-        if int(initial_state.max()) >= (1 << window_bits):
-            raise GrammarError(
-                f"a start state of {int(initial_state.max())} does not fit a "
-                f"{window_bits}-bit window"
-            )
+        for word in (int(initial_state.min()), int(initial_state.max())):
+            if not 0 <= word < (1 << window_bits):
+                raise GrammarError(
+                    f"a start state of {word} does not fit a {window_bits}-bit window"
+                )
     rates = tuple(int(r) for r in rates)
     columns_at: "dict[int, list[int]]" = {}
     for column, rate in enumerate(rates):

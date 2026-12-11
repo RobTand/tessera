@@ -772,3 +772,30 @@ def test_malformed_inputs_are_refused_by_name(change, match):
     change(args)
     with pytest.raises(RuntimeError, match=match):
         _call(ext, args)
+
+
+def test_a_nan_column_keeps_a_real_point_and_sets_the_flag(spy, monkeypatch):
+    """tessera#2878: the general kernel at ``J = 1`` with every metric of a column NaN.
+
+    The lane seed was ``(+inf, INT_MAX)`` and a NaN never wins, so the kernel
+    stored point 255 and the traceback read past the anchor table.  Each
+    path now leaves a real anchor, sets ``nonfinite`` and keeps the finite
+    columns of the reference.
+    """
+    forest = forest_for("E2M1", 3)
+    g = torch.Generator().manual_seed(2878)
+    targets = (torch.randn(64, 5, generator=g) * 2.0).cuda()
+    targets[:, 2] = float("nan")
+    keep = [0, 1, 3, 4]
+    ref = viterbi_columns(targets[:, keep].contiguous(), forest, CODE, 0, impl="reference")
+    table = tcq_fused._tables(forest, 0, CODE, targets.device).anchor.long()
+    for arm, ext in (("cuda", spy), ("triton", None)):
+        flag = torch.zeros((), dtype=torch.bool, device="cuda")
+        with monkeypatch.context() as m:
+            if ext is None:
+                m.setattr(tcq_fused, "_cuda_ext", lambda device: None)
+            anchors, bits, _ = tcq_fused.viterbi_columns_fused(
+                targets, None, forest, CODE, 0, 1, want_sse=False, nonfinite=flag)
+        assert bool(flag), arm
+        assert bool(torch.isin(anchors[:, 2], table).all()), arm
+        assert torch.equal(anchors[:, keep], ref[0]) and torch.equal(bits[:, keep], ref[1]), arm

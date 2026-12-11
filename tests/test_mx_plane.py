@@ -43,11 +43,13 @@ from tessera.encode import (
     _pack_scales_mx,
     _refit_scales_mx,
     _rtn_sse,
+    build_forest,
     encode_unit,
     grid_vector_table,
     window_table,
 )
-from tessera.errors import GrammarError, ManifestError, ScaleCodecError, TesseraError
+from tessera.compensate import block_ldl
+from tessera.errors import GrammarError, ManifestError, NonFiniteWindowCost, ScaleCodecError, TesseraError
 from tessera.export import WireRecipe, _require_config_spellable, encode_linear, recipe_table
 from tessera.footprint import account_terminal, plane_byte_report
 from tessera.fp8 import E4M3FN_NAN_BYTES, E8M0_NAN_BYTE
@@ -58,6 +60,7 @@ from tessera.moe_layout import pack_moe_wires, unpack_moe_wires
 from tessera.planes import PlaneKind
 from tessera.slicing import can_shard, shard_granularity, slice_unit
 from tessera.stock import materialize_stock
+from tessera.trellis import ConvCode
 from tessera.unit_artifact import build_unit_artifact, encoder_profile_id, parse_unit_artifact
 from tessera.wire import mx_scales_from_plane, scales_from_planes
 
@@ -261,6 +264,27 @@ def test_zero_blocks_take_the_floor_word_and_nonfinite_weights_are_refused():
         w2[2, 40] = bad
         with pytest.raises(GrammarError, match="nonfinite"):
             _mx_unit(w2)
+
+
+def test_a_tcq_body_refuses_the_nonfinite_path_an_ldlq_zero_block_gives():
+    """tessera#2878: the floor word ``2^-127`` under LDLQ feedback.
+
+    Row 0's first block is zero, so its word is ``2^-127`` and its trellis
+    weight underflows to 0.  The feedback from the second block is not zero,
+    so the target is about ``f * 2^127``; its square is ``+inf`` and
+    ``inf * 0`` is NaN for every point.  The window body refused this event;
+    the TCQ body returned a path that did not depend on the data.
+    """
+    g = torch.Generator().manual_seed(2878)
+    w = torch.randn(16, 64, generator=g) * 0.1
+    w[0, :BLOCK] = 0.0
+    x = torch.randn(256, 64, generator=g)
+    x[:, BLOCK:] += x[:, :BLOCK]
+    ldl = block_ldl((x.T @ x) / 256, BLOCK)
+    with pytest.raises(NonFiniteWindowCost):
+        encode_unit(w, build_forest(3, grid=E4M3_GRID), (3,) * 64, ConvCode(),
+                    body=BodyKind.TCQ, scale_plane=MX, scale_refit=0,
+                    trellis_weighting="scale", ldl=ldl, ldl_block=BLOCK)
 
 
 def test_nonuniform_block_magnitudes_give_distinct_words_indexed_by_block():
