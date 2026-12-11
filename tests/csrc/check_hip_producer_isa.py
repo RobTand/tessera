@@ -38,6 +38,7 @@ DYNAMIC_LDS = {
                         (r"tcq_viterbi_hot_kernelILi\d+ELb1E", 32 * 1024))),   # kHotChoiceSmemBytes
     "lut_fused.cu": (set(), ()),
 }
+SRC = Path(__file__).resolve().parents[2] / "src"
 PREFIX = {"window_viterbi.cu": "tessera_window_viterbi", "tcq_viterbi.cu": "tessera_tcq_viterbi",
           "lut_fused.cu": "tessera_lut_fused"}
 #: A float multiply-add in any spelling and encoding suffix (``_e32``, ``_e64``, ``_dpp``),
@@ -82,21 +83,36 @@ def dynamic_arguments(text):
     return {a[2] for a in args if len(a) == 4 and a[2] != "0"}
 
 
-def audit(co, arch, dynamic, label, *, spills_fail=True):
-    """One row per kernel in ``co``, and the failures."""
-    text = subprocess.run([llvm("llvm-objdump"), "-d", f"--mcpu={arch}", co],
-                          capture_output=True, text=True, check=True).stdout
-    import yaml
+def native_dynamic(source, text):
+    """``((kernel pattern, bytes), ...)``: the dynamic LDS each kernel of ``source`` requests, and the failures."""
+    arguments, dynamic = DYNAMIC_LDS[source]
+    if (found := dynamic_arguments(text)) != arguments:
+        return dynamic, [f"{source}: dynamic LDS launch arguments {sorted(found)}, "
+                         f"DYNAMIC_LDS reads {sorted(arguments)}"]
+    return dynamic, []
 
-    notes = subprocess.run([llvm("llvm-readelf"), "--notes", co], capture_output=True, text=True, check=True).stdout
-    meta = yaml.safe_load(notes[notes.index("---"):].split("\n...", 1)[0])
-    bodies = {m[1]: m[2] for m in re.finditer(r"(?m)^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", text, re.S)}
-    rsrc1 = descriptors(co)
+
+def triton_dynamic(hsaco):
+    """The dynamic LDS of the launches of a Triton code object: none is read."""
+    return ()
+
+
+def mnemonics(disassembly):
+    """``{symbol: Counter}``: the ``s_`` and ``v_`` mnemonics of each symbol in ``llvm-objdump -d`` text."""
+    return {m[1]: Counter(re.findall(r"(?m)^\s+([sv]_\w+)", m[2]))
+            for m in re.finditer(r"(?m)^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", disassembly, re.S)}
+
+
+def judge(ops, kernels, rsrc1, dynamic, label, *, spills_fail=True):
+    """One row per kernel of ``kernels`` (``amdhsa.kernels``), and the failures.
+
+    ``ops`` is :func:`mnemonics` of the code object, ``rsrc1`` its :func:`descriptors`, and ``dynamic``
+    the ``(kernel pattern, bytes)`` dynamic LDS of its launches.
+    """
     rows, failures = [], []
-    for kernel in meta["amdhsa.kernels"]:
+    for kernel in kernels:
         name = kernel[".name"]
-        ops = Counter(re.findall(r"(?m)^\s+([sv]_\w+)", bodies[name]))
-        fused = sorted(op for op in ops if CONTRACTED.match(op))
+        fused = sorted(op for op in ops[name] if CONTRACTED.match(op))
         word = rsrc1[name]
         round32, denorm32 = (word >> 12) & 3, (word >> 16) & 3
         static, private = kernel[".group_segment_fixed_size"], kernel[".private_segment_fixed_size"]
@@ -114,6 +130,17 @@ def audit(co, arch, dynamic, label, *, spills_fail=True):
                     f"LDS {static} static + {dyn} dynamic exceeds {LDS_BYTES}" if static + dyn > LDS_BYTES else ""]
         failures += [f"{label} {name}: {p}" for p in problems if p]
     return rows, failures
+
+
+def audit(co, arch, dynamic, label, *, spills_fail=True):
+    """:func:`judge` the kernels of the code object ``co``."""
+    text = subprocess.run([llvm("llvm-objdump"), "-d", f"--mcpu={arch}", co],
+                          capture_output=True, text=True, check=True).stdout
+    import yaml
+
+    notes = subprocess.run([llvm("llvm-readelf"), "--notes", co], capture_output=True, text=True, check=True).stdout
+    meta = yaml.safe_load(notes[notes.index("---"):].split("\n...", 1)[0])
+    return judge(mnemonics(text), meta["amdhsa.kernels"], descriptors(co), dynamic, label, spills_fail=spills_fail)
 
 
 def cost_kernels():
@@ -137,18 +164,16 @@ def main():
     parser.add_argument("arch", help="bare gfx target, e.g. gfx1201")
     parser.add_argument("--triton-hsaco", type=Path, nargs="+", help="also audit these Triton code objects")
     args = parser.parse_args()
-    src = Path(__file__).resolve().parents[2] / "src"
-    sys.path.insert(0, str(src))
+    sys.path.insert(0, str(SRC))
     from tessera import window_viterbi
 
     rows, failures = [], []
     with TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        for source, (arguments, dynamic) in DYNAMIC_LDS.items():
-            path = src / "tessera" / "csrc" / source
-            if (found := dynamic_arguments(path.read_text())) != arguments:
-                failures.append(f"{source}: dynamic LDS launch arguments {sorted(found)}, DYNAMIC_LDS reads "
-                                f"{sorted(arguments)}")
+        for source in DYNAMIC_LDS:
+            path = SRC / "tessera" / "csrc" / source
+            dynamic, bad = native_dynamic(source, path.read_text())
+            failures += bad
             status, module = window_viterbi._load_cuda_extension(path, PREFIX[source], args.arch,
                                                                  default_ext_dir=str(tmp / "ext"))
             if status != "loaded":
@@ -157,7 +182,7 @@ def main():
             rows += got
             failures += bad
         for hsaco in triton_code_objects(args.triton_hsaco, cost_kernels()) if args.triton_hsaco else ():
-            got, bad = audit(hsaco, args.arch, (), f"triton:{hsaco.parent.name}", spills_fail=False)
+            got, bad = audit(hsaco, args.arch, triton_dynamic(hsaco), f"triton:{hsaco.parent.name}", spills_fail=False)
             rows += got
             failures += bad
     print(",".join(rows[0]))
