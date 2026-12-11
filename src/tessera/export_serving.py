@@ -2053,10 +2053,28 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
                                   fit_tp_size > 1)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    if record["family"] == NVFP4:
+        from tessera.serving.dispatch_spec import e2m1_rank_shape_reason
+
+        for tp_size in sorted({1, fit_tp_size}):
+            why = (f"intermediate size {record['intermediate_size']} does not divide across {tp_size} ranks"
+                   if int(record["intermediate_size"]) % tp_size else
+                   e2m1_rank_shape_reason(record["hidden_size"], record["intermediate_size"], tp_size))
+            if why is None:
+                continue
+            refusal = f"{record['stack']}: unservable_native_class_geometry: TP{tp_size} {why}"
+            if not allow_unserveable:
+                raise SystemExit(refusal)
+            if overrides is not None:
+                overrides.append({"target": record["stack"], "structure": STRUCTURE_ROUTED_MOE,
+                                  "refusal": refusal})
+        if not is_rdna_pricing_backend(target_platform):
+            return
     if is_rdna_pricing_backend(target_platform):
         from tessera.grammar import bresenham_rate_schedule, root_from_q256
         from tessera.manifest import body_rate_cap
 
+        grid = grid_for(record["grid"]) if isinstance(record["grid"], str) else record["grid"]
         if record["family"] == NVFP4 and len(record["expert_classes"]) > 1:
             refusal = (f"{record['stack']}: unservable_native_class_geometry: RDNA W4A4 serves one "
                        f"expert class per stack, this one has {len(record['expert_classes'])}")
@@ -2083,9 +2101,9 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
                         for rank in range(tp_size):
                             why = None
                             try:
-                                recipe = served_recipe(record["grid"], rung, STRUCTURE_ROUTED_MOE)
-                                code_rung = int(rung) * int(record["grid"].arity)
-                                cap = body_rate_cap(recipe.body, record["grid"])
+                                recipe = served_recipe(grid, rung, STRUCTURE_ROUTED_MOE)
+                                code_rung = int(rung) * int(grid.arity)
+                                cap = body_rate_cap(recipe.body, grid)
                                 rates = bresenham_rate_schedule(
                                     root_from_q256(code_rung), geometry["columns"], cap=cap)
                                 layout = {"group": group, "projection": projection, "rows": geometry["rows_each"],
@@ -2112,22 +2130,6 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
         from tessera.fragment_geometry import require_routed_stack
 
         require_routed_stack(record["hidden_size"], record["intermediate_size"], record["expert_classes"])
-        return
-    if record["family"] == NVFP4:
-        from tessera.serving.dispatch_spec import e2m1_rank_shape_reason
-
-        for tp_size in sorted({1, fit_tp_size}):
-            why = (f"intermediate size {record['intermediate_size']} does not divide across {tp_size} ranks"
-                   if int(record["intermediate_size"]) % tp_size else
-                   e2m1_rank_shape_reason(record["hidden_size"], record["intermediate_size"], tp_size))
-            if why is None:
-                continue
-            refusal = f"{record['stack']}: unservable_native_class_geometry: TP{tp_size} {why}"
-            if not allow_unserveable:
-                raise SystemExit(refusal)
-            if overrides is not None:
-                overrides.append({"target": record["stack"], "structure": STRUCTURE_ROUTED_MOE,
-                                  "refusal": refusal})
         return
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
     from tessera.routed_fused import WINDOW_BITS, fused_routed_unit_shape_refusal

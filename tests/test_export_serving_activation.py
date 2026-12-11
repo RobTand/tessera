@@ -218,16 +218,19 @@ def test_rdna_routed_pricing_and_portable_export_admission(monkeypatch):
     ]   # one table per expert and projection: the stack holds each, as rdna_regdirect_stack_bytes prices
     classes = [{"start": 0, "end": 2, "q256": {"w13": [1024, 1024], "w2": [1024]}}]
 
+    e2m1_shapes = {f"{stack}.{e}.{role}.weight": (256, 256)
+                   for e in range(2) for role in export.EXPERT_PROJECTIONS}
+    e2m1_config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 2}
     for platform in sorted(RDNA_PRICING_PLATFORMS):
         # Option 2: portable native_library metadata is preserved on RDNA exports.
-        for grid, contract, expected_lib in (
-            ("BF16", BF16_ACTIVATION_CONTRACT, "value"),
-            ("E4M3", "fp8_per_token_dynamic", "e4m3mma"),
-            ("E4M3", FP8_T2, "tessera_regdirect_routed"),
-            ("E2M1x2", "e2m1_group16_ue4m3_static", None),
+        for grid, contract, expected_lib, s, c in (
+            ("BF16", BF16_ACTIVATION_CONTRACT, "value", shapes, config),
+            ("E4M3", "fp8_per_token_dynamic", "e4m3mma", shapes, config),
+            ("E4M3", FP8_T2, "tessera_regdirect_routed", shapes, config),
+            ("E2M1x2", "e2m1_group16_ue4m3_static", None, e2m1_shapes, e2m1_config),
         ):
             plan = export.project_expert_plan(
-                shapes, config, {stack: {"grid": grid, "q256": 1024, "activation_contract": contract}},
+                s, c, {stack: {"grid": grid, "q256": 1024, "activation_contract": contract}},
                 target_platform=platform,
             )
             assert plan["stacks"][stack]["native_library"] == expected_lib
@@ -341,10 +344,10 @@ def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():
 
     stack = "model.layers.0.mlp.experts"
     shapes = {
-        f"{stack}.0.{role}.weight": ((256, 128) if role == "down_proj" else (128, 256))
+        f"{stack}.0.{role}.weight": (256, 256)
         for role in export.EXPERT_PROJECTIONS
     }
-    config = {"hidden_size": 256, "moe_intermediate_size": 128, "num_experts": 1}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
 
     for platform in sorted(RDNA_PRICING_PLATFORMS):
         # E2M1x2 has arity=2: q256=896 (3.5 bpw) -> 1792 per code -> uniform rate 7 across all columns.
@@ -372,6 +375,23 @@ def test_rdna_routed_e2m1x2_arity2_rung_schedule_admission():
                 {stack: {"grid": "E4M3", "q256": 896, "activation_contract": "fp8_per_token_dynamic"}},
                 target_platform=platform,
             )
+
+
+def test_rdna_e2m1_export_enforces_rank_shape_rule():
+    """P1 #3: RDNA E2M1 export enforces e2m1_rank_shape_reason at fit_tp_size,
+    matching nvfp4_moe_route.create_weights on every platform."""
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (256, 256) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
+
+    record = export.project_expert_plan(
+        shapes, config,
+        {stack: {"grid": "E2M1x2", "q256": 896, "activation_contract": "e2m1_group16_ue4m3_static"}},
+        target_platform="gfx1201",
+    )["stacks"][stack]
+    export.check_native_class_geometry(record, fit_tp_size=1, target_platform="gfx1201")
+    with pytest.raises(SystemExit, match="TP2 down_proj: 128 columns"):
+        export.check_native_class_geometry(record, fit_tp_size=2, target_platform="gfx1201")
 
 
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
