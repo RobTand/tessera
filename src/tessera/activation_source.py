@@ -751,7 +751,7 @@ class ActivationSource:
                 f"weights-only would raise nothing and quietly price a different "
                 f"artifact, so the export refuses instead"
             )
-        H, ldl, ldl_diag, block, held, zero_hessian, captured = self._unit_metric(
+        H, ldl, hessian_diag, block, held, zero_hessian, captured = self._unit_metric(
             key, in_features, device, rotation, with_diagonals, weight
         )
         objective = self.objective_for(scale_plane)
@@ -781,7 +781,7 @@ class ActivationSource:
         if ldl is not None:
             kwargs["ldl"] = checked_ldl_for_encode(ldl, block, clone=True) if held else ldl
             kwargs["ldl_block"] = block
-            kwargs["ldl_diag"] = ldl_diag.clone() if held else ldl_diag
+            kwargs["hessian_diag"] = hessian_diag.clone() if held else hessian_diag
         H_out = (
             H.clone()
             if (held and (objective == "hessian" or trailing == "hessian"))
@@ -805,12 +805,12 @@ class ActivationSource:
 
     def _unit_metric(self, key, in_features, device, rotation, with_diagonals,
                      weight) -> tuple:
-        """Return ``(H, ldl, ldl_diag, block, held, zero_hessian, captured)`` for one unit.
+        """Return ``(H, ldl, hessian_diag, block, held, zero_hessian, captured)`` for one unit.
 
         The metric uses the encoder's working basis. A held unit returns its
         cached ``zero_hessian`` result. Other units return ``captured`` so a
         diagonal-power objective can check the original bits.
-        ``ldl``, ``ldl_diag`` and ``block`` are ``None`` with LDLQ off.  When a caller asks
+        ``ldl``, ``hessian_diag`` and ``block`` are ``None`` with LDLQ off.  When a caller asks
         for one unit repeatedly across multiple planes, rates or row slices
         (for example PrismaQuant's multi-format ``wire-shard`` loop, or
         partitioned row slices in ``export_serving``), none of these
@@ -842,16 +842,16 @@ class ActivationSource:
                         rotation)
                 held = getattr(self, "_held_unit", None)
                 if held is not None and held[0] == slot:
-                    H, ldl, ldl_diag, block, ready, zero_hessian = held[1]
+                    H, ldl, hessian_diag, block, ready, zero_hessian = held[1]
                     if ready is not None:
                         stream = torch.cuda.current_stream(H.device)
                         stream.wait_event(ready)
                         H.record_stream(stream)
                         if ldl is not None:
                             ldl.record_stream(stream)
-                        if ldl_diag is not None:
-                            ldl_diag.record_stream(stream)
-                    return H, ldl, ldl_diag, block, True, zero_hessian, None
+                        if hessian_diag is not None:
+                            hessian_diag.record_stream(stream)
+                    return H, ldl, hessian_diag, block, True, zero_hessian, None
             object.__setattr__(self, "_held_unit", None)
             # ``_read_and_verify`` returns a fresh private clone and the sha256
             # it just verified from disk; when seal prefetch is enabled the
@@ -892,15 +892,19 @@ class ActivationSource:
                 )
             rotated, _ = apply_rotation(weight, rotation)
             fitted = fit_diagonals(rotated)
+        pre_diag_nonneg = False
         if rotation is not RotationState.NONE or fitted is not None:
             from .diagonals import rotation_block_for, transport_metric
 
+            if rotation is not RotationState.NONE:
+                pre_diag = H.diagonal()
+                pre_diag_nonneg = bool((pre_diag.isfinite() & (pre_diag >= 0)).all())
             H = transport_metric(
                 H, rotation, rotation_block_for(rotation, in_features), fitted
             )
-        ldl = ldl_diag = block = None
+        ldl = hessian_diag = block = None
         if self.ldlq_sigma is not None:
-            from .compensate import block_ldl, post_ldl_diag, regularize_hessian
+            from .compensate import block_ldl, regularize_hessian
 
             H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma))
             block = self.block_for(H_reg)
@@ -913,16 +917,20 @@ class ActivationSource:
                                    f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
             ldl = checked_ldl_for_encode(ldl, block)
             del H_reg
-            ldl_diag = post_ldl_diag(H, block, fallback_sigma=float(self.ldlq_sigma))
+            # Clamp only fp32 cancellation dust after an orthogonal rotation of a
+            # non-negative-diagonal PSD Hessian; an explicitly negative input
+            # diagonal still fails closed in validate_column_importance_scores.
+            h_diag = H.diagonal()
+            hessian_diag = (h_diag.clamp_min(0.0) if pre_diag_nonneg else h_diag).contiguous()
         if slot is None or verified_sha256 is None:
-            return H, ldl, ldl_diag, block, False, None, captured
+            return H, ldl, hessian_diag, block, False, None, captured
         zero_hessian = _is_zero_hessian(H, captured)
         ready = None
         if H.is_cuda:
             ready = torch.cuda.Event()
             ready.record(torch.cuda.current_stream(H.device))
-        object.__setattr__(self, "_held_unit", (slot, (H, ldl, ldl_diag, block, ready, zero_hessian)))
-        return H, ldl, ldl_diag, block, True, zero_hessian, None
+        object.__setattr__(self, "_held_unit", (slot, (H, ldl, hessian_diag, block, ready, zero_hessian)))
+        return H, ldl, hessian_diag, block, True, zero_hessian, None
 
     @classmethod
     def from_capture(cls, path, *, resident_hessians=None, canonical_capture=None,
@@ -1306,23 +1314,52 @@ class ActivationSource:
         }
 
 
+def _check_hessian_diag(
+    diag: object, cols: int, *, name: str = ""
+) -> torch.Tensor:
+    """Validate a per-column input-Hessian diagonal: one rule, one home."""
+    prefix = f"{name}: " if name else ""
+    if (
+        not isinstance(diag, torch.Tensor)
+        or diag.ndim != 1
+        or diag.shape[0] != cols
+    ):
+        raise GrammarError(
+            f"{prefix}hessian_diag must be a 1-D tensor of length {cols}, got "
+            f"{tuple(diag.shape) if isinstance(diag, torch.Tensor) else type(diag).__name__}"
+        )
+    if diag.is_neg():
+        raise GrammarError(
+            f"{prefix}hessian_diag is a lazily negated view; resolve_neg() it before encoding"
+        )
+    if not diag.is_floating_point():
+        raise GrammarError(
+            f"{prefix}hessian_diag must be a real floating-point tensor, got {diag.dtype}"
+        )
+    return diag
+
+
 def column_importance_tensor(
     weight: torch.Tensor,
     *,
     ldl: "torch.Tensor | None",
     ldl_block: int,
-    ldl_diag: "torch.Tensor | None" = None,
+    hessian_diag: "torch.Tensor | None" = None,
     refit_metric: "torch.Tensor | None" = None,
+    row_weight: "torch.Tensor | None" = None,
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
 ) -> "tuple[torch.Tensor, torch.Tensor] | None":
-    """Compute ``(scores[cols], d_col[cols])`` in float64 for post-LDL column ranking (#2727).
+    """Compute ``(scores[cols], d_col[cols])`` in float64 for 2D Kronecker-Fisher column ranking (#2948).
 
-    Scores column ``j`` by ``D_b[j] * ||W_eff[:, j]||_2^2`` in the encoder's
-    working basis (``W_eff = rotated / su`` when ``with_diagonals`` is set so
-    the source-space row gauge ``sv`` cancels).  Returns ``None`` when no
-    post-LDL diagonal is available (uncalibrated ``ldl=None``, or bare ``ldl``
-    without ``ldl_diag`` and without a 2-D PSD ``refit_metric``) or when
+    Scores column ``j`` by ``H[j, j] * sum_i row_weight[i] * W_eff[i, j]^2`` in
+    the encoder's working basis (falling back to ``H[j, j] * ||W_eff[:, j]||_2^2``
+    when ``row_weight`` is ``None`` or constant, and with ``W_eff = rotated / su``
+    when ``with_diagonals`` is set so the source-space row gauge ``sv`` cancels).
+    ``row_weight`` is peak-normalised in float64 before squaring weights so
+    positive rescaling cannot overflow or underflow.  Returns ``None`` when no
+    input-Hessian diagonal is available (uncalibrated ``ldl=None``, or bare
+    ``ldl`` without ``hessian_diag`` and without a 2-D ``refit_metric``) or when
     ``ldl``/``ldl_block`` shape validation belongs to ``encode_units``.
     """
     if ldl is None or weight.ndim != 2:
@@ -1338,30 +1375,19 @@ def column_importance_tensor(
         or ldl.shape != (cols, cols)
     ):
         return None
-    if ldl_diag is not None:
-        if (
-            not isinstance(ldl_diag, torch.Tensor)
-            or ldl_diag.ndim != 1
-            or ldl_diag.shape[0] != cols
-        ):
-            raise GrammarError(
-                f"ldl_diag must be a 1-D tensor of length {cols}, got "
-                f"{tuple(ldl_diag.shape) if isinstance(ldl_diag, torch.Tensor) else type(ldl_diag).__name__}"
-            )
-        diag = ldl_diag
+    if hessian_diag is not None:
+        diag = _check_hessian_diag(hessian_diag, cols)
     elif (
         isinstance(refit_metric, torch.Tensor)
         and refit_metric.ndim == 2
         and refit_metric.shape == (cols, cols)
+        and refit_metric.is_floating_point()
+        and not refit_metric.is_neg()
     ):
-        from .compensate import post_ldl_diag
-
-        try:
-            diag = post_ldl_diag(refit_metric, ldl_block, fallback_sigma=DEFAULT_LDLQ_SIGMA)
-        except GrammarError:
-            return None
+        diag = refit_metric.diagonal()
     else:
         return None
+    rw = check_row_weight(row_weight, int(weight.shape[0]))
     rotation = RotationState(rotation)
     if rotation is not RotationState.NONE or with_diagonals:
         from .diagonals import apply_rotation, fit_diagonals
@@ -1377,20 +1403,31 @@ def column_importance_tensor(
             w_eff = rotated
     else:
         w_eff = weight
-    w_energy = w_eff.to(torch.float32).square().sum(dim=0, dtype=torch.float64)
-    d_col = diag.to(device=w_eff.device, dtype=torch.float64)
+    w_sq = w_eff.to(torch.float32).square().to(torch.float64)
+    if rw is not None:
+        rw_norm = (rw / rw.max()).to(device=w_eff.device, dtype=torch.float64)
+        w_energy = (w_sq * rw_norm.unsqueeze(1)).sum(dim=0)
+    else:
+        w_energy = w_sq.sum(dim=0)
+    d_col = diag.detach().to(device=w_eff.device, dtype=torch.float64)
     return d_col * w_energy, d_col
 
 
 def validate_column_importance_scores(
-    scores_host: "list[float]", diag: torch.Tensor
+    scores_host: "list[float]",
+    diag: torch.Tensor,
+    *,
+    diag_ok: "bool | None" = None,
 ) -> "list[float] | None":
-    """Validate host-copied scores: fail closed on bad ``ldl_diag``, yield to non-finite weights."""
-    if all(math.isfinite(s) and s >= 0.0 for s in scores_host):
-        return scores_host
-    if not bool((diag.isfinite() & (diag >= 0)).all()):
-        raise GrammarError("ldl_diag must contain finite non-negative values")
-    return None
+    """Validate host-copied scores: fail closed on bad ``hessian_diag``, yield on non-finite weights or zero signal."""
+    ok = bool((diag.isfinite() & (diag >= 0)).all()) if diag_ok is None else bool(diag_ok)
+    if not ok:
+        raise GrammarError("hessian_diag must contain finite non-negative values")
+    if not all(math.isfinite(s) and s >= 0.0 for s in scores_host):
+        return None
+    if not any(s > 0.0 for s in scores_host):
+        return None
+    return scores_host
 
 
 def column_importance_scores(
@@ -1398,18 +1435,20 @@ def column_importance_scores(
     *,
     ldl: "torch.Tensor | None",
     ldl_block: int,
-    ldl_diag: "torch.Tensor | None" = None,
+    hessian_diag: "torch.Tensor | None" = None,
     refit_metric: "torch.Tensor | None" = None,
+    row_weight: "torch.Tensor | None" = None,
     rotation: RotationState = RotationState.NONE,
     with_diagonals: bool = False,
 ) -> "list[float] | None":
-    """Host float list of post-LDL ``D_b * W^2`` column scores, or ``None``."""
+    """Host float list of 2D Kronecker-Fisher ``H_jj * sum_i hout_i W_ij^2`` column scores, or ``None``."""
     computed = column_importance_tensor(
         weight,
         ldl=ldl,
         ldl_block=ldl_block,
-        ldl_diag=ldl_diag,
+        hessian_diag=hessian_diag,
         refit_metric=refit_metric,
+        row_weight=row_weight,
         rotation=rotation,
         with_diagonals=with_diagonals,
     )

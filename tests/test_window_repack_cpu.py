@@ -551,13 +551,13 @@ def test_importance_placed_stored_window_repacks_bit_exact_on_cpu(grid_name, q25
         weight = (torch.randn(rows, cols) * 0.02).contiguous()
         # Concentrate importance in the first 64 columns of each 256-col superblock
         # so importance_rate_schedule produces a strictly non-Bresenham STORED layout.
-        ldl_diag = torch.cat([torch.full((64,), 100.0), torch.full((192,), 0.01)] * 2)
+        hessian_diag = torch.cat([torch.full((64,), 100.0), torch.full((192,), 0.01)] * 2)
         grid = {"E4M3": E4M3_GRID, "BF16": BF16_GRID, "E2M1x2": tuple_grid(E2M1_GRID, 2)}[grid_name]
         extra = ({"body": BodyKind.WINDOW, "scale_plane": ScalePlaneKind.LUT, "window_bits": 14}
                  if grid_name == "E2M1x2" else {})
         exported, encoded, forests = encode_linear_planes(
             weight, grid=grid, q256=q256, name="w_imp", verify=False, scale_refit=0,
-            ldl=torch.eye(cols), ldl_block=256, ldl_diag=ldl_diag, **extra,
+            ldl=torch.eye(cols), ldl_block=256, hessian_diag=hessian_diag, **extra,
         )
         _ENCODED[key] = (exported.blob, encoded, forests)
     blob, encoded, forests = _ENCODED[key]

@@ -1685,7 +1685,6 @@ ts_py_library(
         "//src/tessera:alphabet",
         "//src/tessera:cached_unit",
         "//src/tessera:compact_prep",
-        "//src/tessera:compensate",
         "//src/tessera:container",
         "//src/tessera:decode",
         "//src/tessera:diagonals",

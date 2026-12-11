@@ -22,6 +22,7 @@ from .errors import GrammarError
 from .grammar import Q256_UNIT, bresenham_rate_schedule, importance_rate_schedule
 from .activation_source import (
     DEFAULT_LDLQ_BLOCK,
+    _check_hessian_diag,
     column_importance_tensor,
     validate_column_importance_scores,
 )
@@ -241,7 +242,7 @@ _plan_for.cache_clear = _plan_cache_clear
 #: The keys of ``ActivationSource.for_unit`` that are one tensor PER UNIT, and
 #: so travel to ``encode_units`` as a sequence; every other key it emits is
 #: an encoder setting the batch shares and must agree across the units.
-_PER_UNIT_KEYS = ("ldl", "ldl_diag", "refit_metric", "refit_metric_trailing", "row_weight")
+_PER_UNIT_KEYS = ("ldl", "hessian_diag", "refit_metric", "refit_metric_trailing", "row_weight")
 
 
 #: The per-unit mapping keys the JOINED trellis must share: encoder settings
@@ -365,7 +366,7 @@ def encode_linears_planes(
     channel_sigma: "float | None" = DEFAULT_CHANNEL_SIGMA,
     ldl: "Sequence[torch.Tensor | None] | None" = None,
     ldl_block: int = DEFAULT_LDLQ_BLOCK,
-    ldl_diag: "Sequence[torch.Tensor | None] | None" = None,
+    hessian_diag: "Sequence[torch.Tensor | None] | None" = None,
     refit_metric: "Sequence[torch.Tensor | None] | None" = None,
     refit_metric_trailing: "Sequence[torch.Tensor | None] | None" = None,
     refit_reach_floor: bool = False,
@@ -415,20 +416,20 @@ def encode_linears_planes(
     if per_unit is not None:
         if (
             ldl is not None
-            or ldl_diag is not None
+            or hessian_diag is not None
             or refit_metric is not None
             or refit_metric_trailing is not None
             or row_weight is not None
         ):
             raise ValueError(
-                "per_unit carries each unit's ldl / ldl_diag / refit_metric / "
+                "per_unit carries each unit's ldl / hessian_diag / refit_metric / "
                 "refit_metric_trailing / row_weight; pass one spelling, not both"
             )
         per_unit = [dict(m) for m in per_unit]
         if len(per_unit) != count:
             raise ValueError(f"{len(per_unit)} per_unit mappings for {count} weights")
         ldl = [m.pop("ldl", None) for m in per_unit]
-        ldl_diag = [m.pop("ldl_diag", None) for m in per_unit]
+        hessian_diag = [m.pop("hessian_diag", None) for m in per_unit]
         refit_metric = [m.pop("refit_metric", None) for m in per_unit]
         refit_metric_trailing = [m.pop("refit_metric_trailing", None) for m in per_unit]
         row_weight = [m.pop("row_weight", None) for m in per_unit]
@@ -490,23 +491,25 @@ def encode_linears_planes(
     window_sigma, channel_sigma = recipe.window_sigma, recipe.channel_sigma
     source_sigma = channel_sigma if scale_plane is ScalePlaneKind.CHANNEL else None
     ldl_seq = [None] * count if ldl is None else list(ldl)
-    ldl_diag_seq = [None] * count if ldl_diag is None else list(ldl_diag)
-    if len(ldl_diag_seq) != count:
+    if isinstance(hessian_diag, torch.Tensor):
         raise GrammarError(
-            f"ldl_diag: {len(ldl_diag_seq)} entries for {count} units -- a per-unit "
+            "hessian_diag: expected a per-unit sequence of 1-D tensors, got a bare Tensor"
+        )
+    hessian_diag_seq = [None] * count if hessian_diag is None else list(hessian_diag)
+    if len(hessian_diag_seq) != count:
+        raise GrammarError(
+            f"hessian_diag: {len(hessian_diag_seq)} entries for {count} units -- a per-unit "
             "argument is one entry per weight, in order"
         )
     metric_seq = [None] * count if refit_metric is None else list(refit_metric)
-    for name, weight, diag in zip(names, weights, ldl_diag_seq):
-        if diag is not None and (
-            not isinstance(diag, torch.Tensor)
-            or diag.ndim != 1
-            or diag.shape[0] != weight.shape[1]
-        ):
-            raise GrammarError(
-                f"{name}: ldl_diag must be a 1-D tensor of length {weight.shape[1]}, got "
-                f"{tuple(diag.shape) if isinstance(diag, torch.Tensor) else type(diag).__name__}"
-            )
+    rw_seq = (
+        [None] * count
+        if row_weight is None
+        else ([] if isinstance(row_weight, torch.Tensor) else list(row_weight))
+    )
+    for name, weight, diag in zip(names, weights, hessian_diag_seq):
+        if diag is not None:
+            _check_hessian_diag(diag, weight.shape[1], name=name)
     rates, forests = _plan_for(grid, q256, columns, body, source_sigma)
     if body is BodyKind.WINDOW and completion not in (None, 0):
         raise GrammarError(f"{names[0]}: a window body has no completion axis")
@@ -515,6 +518,7 @@ def encode_linears_planes(
         len(set(rates)) > 1
         and len(ldl_seq) == count
         and len(metric_seq) == count
+        and len(rw_seq) == count
         and all(w.shape == (rows, columns) for w in weights)
         and len({str(w.device) for w in weights}) == 1
         and all(l is not None for l in ldl_seq)
@@ -528,20 +532,32 @@ def encode_linears_planes(
                 weights[i],
                 ldl=ldl_seq[i],
                 ldl_block=ldl_block,
-                ldl_diag=ldl_diag_seq[i],
+                hessian_diag=hessian_diag_seq[i],
                 refit_metric=metric_seq[i],
+                row_weight=rw_seq[i],
                 rotation=rotation,
                 with_diagonals=with_diagonals,
             )
             if computed is not None:
                 scored.append((i, computed[0], computed[1]))
         if scored:
-            host_scores = (
-                torch.stack([t for _, t, _ in scored]).detach().cpu().tolist()
+            packed = (
+                torch.stack(
+                    [
+                        torch.cat(
+                            [s, (d.isfinite() & (d >= 0)).all().to(s.dtype).unsqueeze(0)]
+                        )
+                        for _, s, d in scored
+                    ]
+                )
+                .detach()
+                .cpu()
+                .tolist()
             )
             per_unit_rates = [rates] * count
-            for (i, _, d_col), s_host in zip(scored, host_scores):
-                valid = validate_column_importance_scores(s_host, d_col)
+            for (i, _, d_col), row in zip(scored, packed):
+                s_host, diag_ok = row[:-1], bool(row[-1])
+                valid = validate_column_importance_scores(s_host, d_col, diag_ok=diag_ok)
                 if valid is not None:
                     per_unit_rates[i] = importance_rate_schedule(root, valid, cap=cap)
             rates_arg = (
@@ -667,7 +683,7 @@ def encode_linear_planes(
     channel_sigma: "float | None" = DEFAULT_CHANNEL_SIGMA,
     ldl: "torch.Tensor | None" = None,
     ldl_block: int = DEFAULT_LDLQ_BLOCK,
-    ldl_diag: "torch.Tensor | None" = None,
+    hessian_diag: "torch.Tensor | None" = None,
     refit_metric: "torch.Tensor | None" = None,
     refit_metric_trailing: "torch.Tensor | None" = None,
     refit_reach_floor: bool = False,
@@ -749,7 +765,7 @@ def encode_linear_planes(
         span=span, scale_plane=scale_plane, trellis_weighting=trellis_weighting,
         body=body, window_bits=window_bits, window_seed=window_seed,
         window_sigma=window_sigma, channel_sigma=channel_sigma,
-        ldl=[ldl], ldl_block=ldl_block, ldl_diag=[ldl_diag], refit_metric=[refit_metric],
+        ldl=[ldl], ldl_block=ldl_block, hessian_diag=[hessian_diag], refit_metric=[refit_metric],
         refit_metric_trailing=[refit_metric_trailing],
         refit_reach_floor=refit_reach_floor,
         refit_gauss_seidel=refit_gauss_seidel,
