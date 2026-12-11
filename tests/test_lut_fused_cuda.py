@@ -26,6 +26,10 @@ from tessera.compensate import block_ldl, regularize_hessian
 from tessera.export import encode_linear, encode_linears
 
 cuda = pytest.mark.skipif(not lf.fused_available(), reason="requires CUDA and Triton")
+#: The swap passes replicate torch's CUDA float32 ``sum``; ``lut_swap_refusal`` refuses a
+#: ROCm torch, whose ``sum`` reduces in another order (tessera#481).
+cuda_sum = pytest.mark.skipif(not lf.fused_available() or bool(torch.version.hip),
+                              reason="the LUT swap replica is torch's CUDA sum order")
 K2 = tuple_grid(E2M1_GRID, 2)
 FIRST = enc.E4M3_NORMAL_BYTES[0]
 
@@ -54,7 +58,7 @@ def _ext():
     return ext
 
 
-@cuda
+@cuda_sum
 @pytest.mark.parametrize("n", [128, 131, 1000, 130560, 130561, 229376])
 def test_cuda_position_costs_bit_exact_across_lanes_blocks_and_alignment(n, monkeypatch):
     """CUDA C++ ``position_costs`` matches ``encode._lut_cost`` bit-for-bit across
@@ -82,7 +86,7 @@ def test_cuda_position_costs_bit_exact_across_lanes_blocks_and_alignment(n, monk
             assert _bits(got[u]) == _bits(want)
 
 
-@cuda
+@cuda_sum
 def test_batched_eliminate_and_swap_passes_match_serial_and_reference(monkeypatch):
     """``eliminate_fused_batched`` and ``swap_passes_fused_batched`` match serial
     Triton and PyTorch reference bit-for-bit across mixed brackets, dead halves,
@@ -338,7 +342,7 @@ def test_outputs_are_disjoint_across_units_and_inputs_may_share():
                                      [wide[:40], grid], [a[3], b[3]])
 
 
-@cuda
+@cuda_sum
 def test_run_lut_fits_mixed_device_deferred_scale_and_batched_tripwire(monkeypatch):
     """Mixed-device ``_run_lut_fits`` with deferred ``global_scale=None`` does not
     crash on ``torch.stack``, and a single tripped unit inside a batched
@@ -397,7 +401,7 @@ def test_run_lut_fits_mixed_device_deferred_scale_and_batched_tripwire(monkeypat
         assert torch.equal(got_item[1].view(torch.int32), ref_item[1].view(torch.int32)), f"tripwire table {idx}"
 
 
-@cuda
+@cuda_sum
 def test_encode_linears_batched_lut_bit_exact_with_and_without_metric(monkeypatch):
     """End-to-end ``encode_linears`` (B=4) matches solo ``encode_linear`` and
     Triton fallback byte-for-byte with plain and 1-D/2-D metric refits, plus
@@ -530,7 +534,7 @@ def test_duplicate_candidate_bytes_sets_deterministic_first_cost_and_falls_back(
     assert lf.STATS["tripped"] == 2
 
 
-@cuda
+@cuda_sum
 def test_unusable_extensions_dir_falls_back_to_triton(tmp_path, monkeypatch):
     """An unusable `TORCH_EXTENSIONS_DIR` stays inside `_load_cuda_extension`'s
     failure boundary (`build_failed`), emits a warning, and falls back to Triton."""

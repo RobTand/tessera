@@ -27,6 +27,7 @@ import struct
 import subprocess
 import sys
 import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -38,8 +39,11 @@ from tessera.errors import GrammarError
 from tessera.lut_fused import (SumPlan, fused_available, lut_swap_refusal, position_costs,
                                sum_plan, swap_passes_fused)
 
-cuda = pytest.mark.skipif(not fused_available(),
-                          reason="the fused LUT swap passes are a CUDA path and need triton")
+#: The swap passes replicate torch's CUDA float32 ``sum``, and ``lut_swap_refusal``
+#: refuses a ROCm torch, whose ``sum`` reduces in another order.
+CUDA_SUM = fused_available() and not getattr(torch.version, "hip", None)
+cuda = pytest.mark.skipif(not CUDA_SUM, reason="the fused LUT swap passes replicate torch's CUDA "
+                          "sum: they need a CUDA torch and triton")
 
 FIRST = enc.E4M3_NORMAL_BYTES[0]
 ROOT = Path(__file__).resolve().parents[1]
@@ -343,7 +347,7 @@ def test_a_scripted_cost_drives_the_reference_loop(monkeypatch):
 def test_refusals_name_their_reason():
     cpu = torch.ones(200)
     assert lut_swap_refusal(cpu, cpu, cpu[:16], cpu[:119]) == "targets are on cpu"
-    if not fused_available():
+    if not CUDA_SUM:
         return
     s, w = _unit(4096, "halves", seed=5)
     grid = enc.e4m3_positive_values("cuda")
@@ -353,6 +357,22 @@ def test_refusals_name_their_reason():
     assert "not one [n]" in lut_swap_refusal(s, w[:-1], table, grid)
     assert "grid are on cpu" in lut_swap_refusal(s, w, table, grid.cpu())
     assert lut_swap_refusal(s, w, table, grid) is None
+
+
+def test_a_rocm_torch_keeps_the_reference(monkeypatch):
+    """The replica is ``Reduce.cuh`` without ``USE_ROCM``.  On gfx1201 (torch
+    2.11.0+rocm7.2.4) its trial costs were one or two ulps from torch's ``sum``
+    (tessera#481), so a ROCm torch keeps the reference even on a 2.11 release."""
+    monkeypatch.setattr(lf, "fused_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", "7.2.53211", raising=False)
+    monkeypatch.setattr(torch, "__version__", "2.11.0+rocm7.2.4")
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device=None: types.SimpleNamespace(
+        multi_processor_count=32, max_threads_per_multi_processor=2048, warp_size=32))
+    t = torch.ones(200)
+    refusal = lut_swap_refusal(t, t, t[:16], t[:119])
+    assert refusal is not None and "ROCm" in refusal, refusal
 
 
 @cuda

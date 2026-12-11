@@ -231,6 +231,9 @@ def lut_swap_refusal(targets: torch.Tensor, weights: torch.Tensor, table: torch.
         return f"targets are on {targets.device}"
     if not fused_available():
         return _FUSED_UNAVAILABLE_REASON
+    if getattr(torch.version, "hip", None):
+        return ("a ROCm torch: the replicated sum order is Reduce.cuh without USE_ROCM, "
+                "and a ROCm torch.sum reduces in another order")
     if not torch.__version__.startswith(_VERIFIED_TORCH):
         return (f"torch {torch.__version__}: the replicated sum order is checked on "
                 f"{', '.join(v + 'x' for v in _VERIFIED_TORCH)} only")
