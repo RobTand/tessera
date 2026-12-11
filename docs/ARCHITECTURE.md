@@ -8927,9 +8927,12 @@ refused at export at TP4 and TP8, not at load. Post-wire routed validation
 (`export_serving.require_plannable_unit_layout`, #2939) checks TP1 and the requested
 `--fit-tp-size` for every routed unit (uniform Bresenham, mixed-rung `unit_q256`,
 and importance-placed `STORED` across all routed families, using per-code root
-`q256 * arity`), enforcing wire shard granularity and the native lane's adjacent
-run-pair rule (`window_layout.require_window_rates` and `run_pair_values`) before
-the shard write.
+`q256 * arity`), enforcing wire shard granularity, the native lane's adjacent
+run-pair rule (`window_layout.require_window_rates` and `run_pair_values`), and on
+RDNA targets the actual wire's K=16 group-rate uniformity (`rdna_group_rates`) before
+the shard write; calibrated/cached RDNA exports (`placement_may_vary=True`) check
+placement-independent K=16 divisibility at plan time rather than rejecting a valid
+importance-placed schedule on a regenerated Bresenham pattern.
 Gate/up must share a tile
 stride, but their column permutations can differ. Each projection has one
 expert stride; the down projection can use an independent rate.

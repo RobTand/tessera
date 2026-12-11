@@ -394,6 +394,42 @@ def test_rdna_e2m1_export_enforces_rank_shape_rule():
         export.check_native_class_geometry(record, fit_tp_size=2, target_platform="gfx1201")
 
 
+def test_rdna_calibrated_planner_admits_k16_feasible_importance_schedule():
+    """P1 #5: when calibration or cached units allow non-Bresenham STORED schedules,
+    RDNA pre-encode planning checks K=16 feasibility and post-wire validation checks
+    rdna_group_rates on the actual wire's rates."""
+    stack = "model.layers.0.mlp.experts"
+    shapes = {f"{stack}.0.{role}.weight": (256, 256) for role in export.EXPERT_PROJECTIONS}
+    config = {"hidden_size": 256, "moe_intermediate_size": 256, "num_experts": 1}
+
+    # E2M1x2 R448 (code_rung=896, 128 high-rate cols per 256 -> multiple of 16) is feasible.
+    plan_r448 = export.project_expert_plan(
+        shapes, config,
+        {stack: {"grid": "E2M1x2", "q256": 448, "activation_contract": "e2m1_group16_ue4m3_static"}},
+        target_platform="gfx1201", placement_may_vary=True,
+    )["stacks"][stack]
+    export.check_native_class_geometry(
+        plan_r448, fit_tp_size=1, target_platform="gfx1201", placement_may_vary=True)
+
+    # E2M1x2 R452 (code_rung=904, 136 high-rate cols per 256 -> not divisible by 16) cannot align.
+    with pytest.raises(SystemExit, match="K=16"):
+        export.project_expert_plan(
+            shapes, config,
+            {stack: {"grid": "E2M1x2", "q256": 452, "activation_contract": "e2m1_group16_ue4m3_static"}},
+            target_platform="gfx1201", placement_may_vary=True,
+        )
+
+    # Post-wire check validates actual wire rates on RDNA: aligned STORED passes, alternating fails.
+    aligned = {"group": "w13", "projection": "gate_proj", "rows": 128, "cols": 256,
+               "rates": (4,) * 128 + (3,) * 128, "window_bits": 14}
+    export.require_plannable_unit_layout(
+        aligned, 448, "u.weight", fit_tp_size=1, arity=2, target_platform="gfx1201")
+    unaligned = dict(aligned, rates=(4, 3) * 128)
+    with pytest.raises(SystemExit, match="RDNA rate changes inside an original K=16 group"):
+        export.require_plannable_unit_layout(
+            unaligned, 448, "u.weight", fit_tp_size=1, arity=2, target_platform="gfx1201")
+
+
 @pytest.mark.parametrize("grid,rung,operator", [("E2M1x2", 896, NVFP4_T2), ("E4M3", 1024, FP8_T2)])
 @pytest.mark.parametrize("routed", [False, True], ids=["dense", "routed"])
 @pytest.mark.parametrize("override", [False, True], ids=["strict", "override"])

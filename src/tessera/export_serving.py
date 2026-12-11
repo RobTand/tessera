@@ -1494,7 +1494,8 @@ def packed_expert_stacks(expert_shapes):
 def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
                       source_layout: str = MOE_SOURCE_UNPACKED, config: dict, selection=None,
                       target_platform: str | None = None,
-                      allow_unserveable: bool = False):
+                      allow_unserveable: bool = False,
+                      placement_may_vary: bool = False):
     """Everything about a planned expert stack that must be refused BEFORE the encode.
 
     A routed stack is 864 units on GLM-5.3-Flash and ~75 minutes of GPU per
@@ -1638,7 +1639,9 @@ def plan_expert_stack(stack: str, experts: dict, grid, q256: int, *,
         except (ValueError, GrammarError) as exc:
             raise SystemExit(f"{stack}: {exc}") from exc
     assign_expert_unit_rungs(record, selection.get("unit_q256", {}))
-    check_native_class_geometry(record, allow_unserveable=allow_unserveable, target_platform=target_platform)
+    check_native_class_geometry(
+        record, allow_unserveable=allow_unserveable, target_platform=target_platform,
+        placement_may_vary=placement_may_vary)
     return record
 
 
@@ -1696,15 +1699,19 @@ def routed_unit_rank_cut(layout: dict, tp_size: int, tp_rank: int) -> dict:
 
 
 def require_plannable_unit_layout(layout, q256, target, *, manifest=None,
-                                  fit_tp_size: int = 2, arity: int = 1):
+                                  fit_tp_size: int = 2, arity: int = 1,
+                                  target_platform: str | None = None,
+                                  allow_unserveable: bool = False,
+                                  overrides: "list | None" = None):
     """Refuse a routed unit whose TP cuts or rate runs cannot be served from its rung.
 
     Checks TP1 and the requested ``fit_tp_size`` (sorted ``{1, fit_tp_size}``)
     against the wire grammar's shard granularity, the native lane's adjacent
     run-pair validator (``window_layout.require_window_rates`` and
-    ``run_pair_values``), and the canonical per-rank word/run counts for
-    ``q256 * arity``. Runs before the shard is written, never as a late load
-    surprise (#2939).
+    ``run_pair_values``), the canonical per-rank word/run counts for
+    ``q256 * arity``, and on RDNA targets the actual wire's K=16 group-rate
+    uniformity (``rdna_group_rates``). Runs before the shard is written, never
+    as a late load surprise (#2939, #2906).
     """
     from tessera.grammar import bresenham_rate_schedule, root_from_q256
     from tessera.window_layout import (
@@ -1747,6 +1754,16 @@ def require_plannable_unit_layout(layout, q256, target, *, manifest=None,
                     f"{target}: TP{size} rank {rank} has rate word/run counts {got}, "
                     f"but q256={q256} declares {want}; a non-aligned importance "
                     "placement is not plannable. Refusing before the shard write.")
+            if is_rdna_pricing_backend(target_platform):
+                try:
+                    rdna_group_rates(actual["rates"])
+                except ValueError as exc:
+                    refusal = f"{target}: TP{size} rank {rank}: {exc}"
+                    if not allow_unserveable:
+                        raise SystemExit(refusal) from exc
+                    if overrides is not None:
+                        overrides.append({
+                            "target": target, "structure": STRUCTURE_ROUTED_MOE, "refusal": refusal})
 
 
 def _routed_unit_bytes(family, layout, activation_contract=None, *, backend: str = "cuda"):
@@ -2035,7 +2052,8 @@ def _e2m1_stack_resident_bytes(experts: int, layouts, *, expert_classes, tp_size
 
 
 def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=False, overrides=None,
-                                target_platform: str | None = None):
+                                target_platform: str | None = None,
+                                placement_may_vary: bool = False):
     """Refuse encoder-valid shapes the sole native class route cannot serve.
 
     The routed CUDA or RDNA owner decides geometry and schedule admission,
@@ -2111,6 +2129,17 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
                                 cut = routed_unit_rank_cut(layout, tp_size, rank)
                                 if record["family"] == NVFP4 and cut["rows"] % 2:
                                     why = f"RDNA W4A4 requires even rows, got {cut['rows']}"
+                                elif placement_may_vary:
+                                    # Importance-placed (STORED) wires may satisfy K=16 group
+                                    # uniformity even when Bresenham alternates; check the
+                                    # placement-independent K=16 divisibility here and check
+                                    # rdna_group_rates on the actual wire rates post-encode.
+                                    if cut["cols"] % 16:
+                                        why = f"RDNA requires columns divisible by 16 (K=16 Wave32 groups), got {cut['cols']}"
+                                    elif (cut["cols"] * (code_rung % 256)) % (256 * 16):
+                                        why = (f"RDNA K=16 group uniformity requires a multiple of 16 "
+                                               f"high-rate columns in each rank cut; q256={rung} on "
+                                               f"{cut['cols']} columns cannot align")
                                 else:
                                     rdna_group_rates(cut["rates"])
                             except (SystemExit, ValueError, GrammarError) as exc:
@@ -2166,7 +2195,8 @@ def check_native_class_geometry(record, *, fit_tp_size=1, allow_unserveable=Fals
 
 def plan_packed_expert_stack(stack: str, sources: dict, grid, q256: int, *,
                              source_layout: str, config: dict, selection=None, target_platform: str | None = None,
-                             allow_unserveable: bool = False):
+                             allow_unserveable: bool = False,
+                             placement_may_vary: bool = False):
     """Normalise one explicitly-described packed source to canonical units.
 
     The convention is deliberately not inferred from shape.  Orientation and
@@ -2216,7 +2246,8 @@ def plan_packed_expert_stack(stack: str, sources: dict, grid, q256: int, *,
         }
     record = plan_expert_stack(
         stack, synthetic, grid, q256, source_layout=source_layout, config=config, selection=selection,
-        target_platform=target_platform, allow_unserveable=allow_unserveable)
+        target_platform=target_platform, allow_unserveable=allow_unserveable,
+        placement_may_vary=placement_may_vary)
     for unit in record["units"]:
         projection = unit["projection"]
         physical_projection = ("gate_up_proj" if projection in
@@ -2268,7 +2299,8 @@ def packed_expert_weight(source: torch.Tensor, unit: dict) -> torch.Tensor:
 
 
 def project_expert_plan(source_shapes: dict, source_config: dict,
-                        stack_plan: dict, *, target_platform: str | None = None) -> dict:
+                        stack_plan: dict, *, target_platform: str | None = None,
+                        placement_may_vary: bool = False) -> dict:
     """JSON producer view of source slices and the groups the exporter writes.
 
     Header shapes and explicit stack choices go through the same planners as
@@ -2306,13 +2338,15 @@ def project_expert_plan(source_shapes: dict, source_config: dict,
         if stack in packed_stacks:
             planned = plan_packed_expert_stack(
                 stack, packed_stacks[stack], grid, choice["q256"],
-                source_layout=choice.get("source_layout"), config=source_config, selection=choice, target_platform=target_platform)
+                source_layout=choice.get("source_layout"), config=source_config, selection=choice,
+                target_platform=target_platform, placement_may_vary=placement_may_vary)
         else:
             layout = choice.get("source_layout", MOE_SOURCE_UNPACKED)
             if layout != MOE_SOURCE_UNPACKED:
                 raise SystemExit(f"{stack}: unpacked source requires source_layout={MOE_SOURCE_UNPACKED}")
-            planned = plan_expert_stack(stack, unpacked_stacks[stack], grid,
-                                        choice["q256"], config=source_config, selection=choice, target_platform=target_platform)
+            planned = plan_expert_stack(
+                stack, unpacked_stacks[stack], grid, choice["q256"], config=source_config,
+                selection=choice, target_platform=target_platform, placement_may_vary=placement_may_vary)
         result[stack] = dict(planned, grid=grid.name)
     return json.loads(json.dumps({"schema": "tessera.expert_projection.v1", "stacks": result}))
 
@@ -3524,16 +3558,19 @@ def _main(resources):
                 f"stops before {'the MTP draft' if layer is None else f'its layer {layer}'}. "
                 "One of the two is wrong and guessing which "
                 "would either skip a stack the plan asked for or encode past the smoke bound.")
+        placement_may_vary = bool(args.hessian or args.cached_units or args.cached_expert_units)
         if stack in packed_stacks:
             record = plan_packed_expert_stack(
                 stack, packed_stacks[stack], grid, q256,
                 source_layout=source_layout, config=src_config, target_platform=args.target_platform,
-                selection=plan_snapshot.entries[stack], allow_unserveable=args.allow_unserveable)
+                selection=plan_snapshot.entries[stack], allow_unserveable=args.allow_unserveable,
+                placement_may_vary=placement_may_vary)
         else:
             record = plan_expert_stack(
                 stack, stacks[stack], grid, q256, source_layout=source_layout,
                 config=src_config, target_platform=args.target_platform,
-                selection=plan_snapshot.entries[stack], allow_unserveable=args.allow_unserveable)
+                selection=plan_snapshot.entries[stack], allow_unserveable=args.allow_unserveable,
+                placement_may_vary=placement_may_vary)
         if record["family"] == NVFP4:
             from tessera.serving.scheme import e2m1_shape_reason
             for unit in record["units"]:
@@ -3555,7 +3592,7 @@ def _main(resources):
         check_native_class_geometry(
             record, fit_tp_size=args.fit_tp_size,
             allow_unserveable=args.allow_unserveable, overrides=gate_overrides,
-            target_platform=args.target_platform)
+            target_platform=args.target_platform, placement_may_vary=placement_may_vary)
         stack_plan[stack] = record
         print(f"  routed_moe {stack}: {record['experts']} experts x "
               f"{len(EXPERT_PROJECTIONS)} projections at {grid.name} q256={q256} "
@@ -4472,7 +4509,8 @@ def _main(resources):
                         require_plannable_unit_layout(
                             layout, unit_q256, unit["tensor"],
                             manifest=unit_manifest, fit_tp_size=args.fit_tp_size,
-                            arity=unit_grid.arity)
+                            arity=unit_grid.arity, target_platform=args.target_platform,
+                            allow_unserveable=args.allow_unserveable, overrides=gate_overrides)
                         if not is_rdna_pricing_backend(_pricing_backend(args.target_platform)):
                             try:
                                 stack_record["resident_bytes_resident_mode"] += _routed_unit_bytes(
