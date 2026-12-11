@@ -160,11 +160,17 @@ _CAPTURED_TRITON_REFS: "dict[int, tuple]" = {}
 
 
 def _make_ready_event() -> "tuple[torch.cuda.Event, bool]":
-    """Create a CUDA readiness event, using external mode when supported."""
-    try:
-        return torch.cuda.Event(external=True), True
-    except TypeError:
-        return torch.cuda.Event(), False
+    """Create a CUDA readiness event, using external mode when supported.
+
+    An older torch has no ``external`` argument.  A ROCm torch takes it and
+    then raises ``RuntimeError: External events are disallowed in rocm``.
+    """
+    if not getattr(torch.version, "hip", None):
+        try:
+            return torch.cuda.Event(external=True), True
+        except TypeError:
+            pass
+    return torch.cuda.Event(), False
 
 
 @functools.lru_cache(maxsize=32)

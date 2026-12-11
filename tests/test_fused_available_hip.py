@@ -150,3 +150,24 @@ def test_all_encoder_builds_select_the_target_multiply(monkeypatch):
             encoder._build()
             selected[encoder.__name__] = list(calls)
         assert all(ops == [expected] for ops in selected.values()), selected
+
+
+def test_a_rocm_torch_gets_a_plain_tcq_readiness_event(monkeypatch):
+    """A ROCm torch takes ``Event(external=True)`` and then raises ``RuntimeError:
+    External events are disallowed in rocm`` (gfx1201, torch 2.11.0+rocm7.2.4,
+    tessera#481), so the TCQ tables keep a plain event there and an external one on CUDA."""
+    from tessera import tcq_fused
+
+    made = []
+
+    def event(external=False):
+        if external and torch.version.hip:
+            raise RuntimeError("External events are disallowed in rocm")
+        made.append(external)
+        return object()
+
+    monkeypatch.setattr(torch.cuda, "Event", event)
+    monkeypatch.setattr(torch.version, "hip", "7.2.53211", raising=False)
+    assert tcq_fused._make_ready_event()[1] is False and made == [False]
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    assert tcq_fused._make_ready_event()[1] is True and made == [False, True]
