@@ -428,3 +428,13 @@ def test_composition_refuses_bad_children(tmp_path, change):
         parent["children"][0]["manifest"] = _bound(tmp_path / "body.json", body)
     with pytest.raises(ValueError):
         CachedUnitBundle(parent, tmp_path, {"dense", "expert"}, parent["source"], authority=AUTHORITY)
+
+
+def test_direct_blob_read_checks_the_digest_before_return(tmp_path):
+    path = tmp_path / "original.tessera"
+    path.write_bytes(b"good")
+    cached = bundle(tmp_path, {"a": path}, {"a": b"good"})
+    assert cached.read("a")[0] == b"good"
+    path.write_bytes(b"swap")
+    with pytest.raises(ValueError, match="original.tessera.*size/sha256"):
+        cached.read("a")
