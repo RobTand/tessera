@@ -8309,7 +8309,7 @@ header and compiles with `-ffp-contract=off`. HIP defines `__fmul_rn(x, y)`
 as `x * y` and hipcc contracts by default; without the flag 121 of the 139
 gfx1201 kernels hold a float FMA (`v_fma_f32`, `v_fmac_f32_e32`, `v_dual_fmac_f32`).
 `tests/csrc/check_hip_producer_isa.py <arch>` audits the code object that the
-loader built, and with `--triton-cache` the Triton code objects: no float
+loader built, and with `--triton-hsaco` the Triton code objects of the cost kernels: no float
 FMA-family opcode, wave32, fp32 denormals kept, round to nearest even, no
 scratch in a native kernel, and static plus dynamic LDS inside 64 KiB.
 

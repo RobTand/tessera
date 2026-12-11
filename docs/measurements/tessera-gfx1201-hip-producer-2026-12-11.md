@@ -8,14 +8,14 @@ Ryzen 7 9800X3D, 61 GiB) · **Image:**
 AMD clang 23) · **Base:** `23b4a4c14`.
 
 Every GPU run held `/tmp/celestia_gpu.lock` in rootless Podman with the source
-tree mounted read-only. Receipts: `/mnt/shared/tessera-runs/celestia-481-hip-producer-<sha>/`
+tree mounted read-only. Receipts: `/mnt/shared/tessera-runs/celestia-481-hip-producer-833995b2a525/`
 (see `SUMMARY.md` and `SHA256SUMS` there).
 
 The development runs below used a local tree (`f631756`, not pushed) whose
-sources equal the tested commit `833995b2` except one comment in
+sources equal the tested commit `876b24ba` except two comments in
 `window_viterbi.py`. Its tests predate the corrected ISA gate and one ROCm
-skip. The receipt run on `833995b2` (the last section) repeats the GPU suites,
-the ISA audits, the Triton probe and the fused wire arm.
+skip. The receipt runs on `833995b2` and `876b24ba` (the last section) repeat
+the GPU suites, the ISA audits, the Triton probe and the fused wire arm.
 
 ## Arithmetic: the code objects hold no contraction
 
@@ -192,9 +192,13 @@ the RX 9070 XT read every 0.5 s on the host.
 | device memory | 9.47 GB allocated, 15.50 GB reserved (peak) | not measured here |
 
 On this workload celestia encodes at 0.38 times the GB10 rate and at most 0.28
-times its work per joule. Per expert (3 projections x 26 formats) that is
+times its work per joule. The celestia watts are the GPU board alone (sysfs
+`power1_average`), and the GB10 bound uses the whole SoC's 140 W, so the bound
+favours celestia. Per expert (3 projections x 26 formats) that is
 37.4 s against GB10's 14.4 s; a whole layer of 256 experts would take about
-160 minutes against 61.3.
+160 minutes against 61.3. That figure is extrapolated from 1/16 of a layer;
+between 4 and 48 units the peak allocation rose from 4.8 to 9.5 GB, with 15.5
+of 15.9 GiB reserved, so whether a whole layer fits is not measured.
 
 The same stage with every fused path off (`TESSERA_WINDOW_FUSED_MAX_RATE=0`,
 `TESSERA_TCQ_FUSED=0`, `TESSERA_LUT_FUSED=0`), which is what celestia ran
@@ -221,17 +225,19 @@ Hessian-aware wire is not expected to match across the two ISAs; see
 
 ## Receipt run
 
-The branch was tested at `833995b2a525f5d707ba6c549c11e3e6300c64f4`; the commit
+The branch was tested at `876b24ba2ea96b201aaabc46bf35642af4184e9e`; the commit
 that adds this receipt changes only documentation. The receipt run cloned it
-on celestia, with the source identity verified (sha256 `d369054f...`):
+on celestia, with the source identity verified (sha256 `333cb64c...`).
+`833995b2`, which differs only in the gate's file argument and two comments,
+gave the same counts (sha256 `d369054f...`):
 
 - GPU suites under `--strict-cuda`, 4 workers: 2 682 passed, 0 failed,
   100 skipped, 0 uncollected, `cuda_surface.executed` 2 271. The campaign
   shape test is deselected from that run and run alone: 1 passed.
-- `check_hip_producer_isa.py gfx1201 --triton-cache`: 490 kernels (139 native
+- `check_hip_producer_isa.py gfx1201` with the cache's Triton code objects: 490 kernels (139 native
   and 351 Triton code objects of the cost kernels), 0 failures. gfx1151
   compile-only: 139 kernels, 0 failures. Contraction on: 121 of 139 fail.
-- On `454e4bc3`, whose sources equal `833995b2`: the Triton probe (L=14 a1
+- On `454e4bc3`, whose sources equal `876b24ba` except two comments: the Triton probe (L=14 a1
   R=1, 2, 4 and 7, L=14 a2 R=1, 2 and 5, L=12 a1 R=3, L=10 a2 R=4), 9 of 9
   cases equal to the reference in states and SSE; the six weights-only wires,
   the same six blobs as the table above; and the two-unit v88 slices.
@@ -245,7 +251,9 @@ died with `error: couldn't allocate output register for constraint 'v'`; it
 now skips on a ROCm torch, as its LUT twin does.
 
 BuildBuddy, CPU executors: 44 targeted targets on `0519b463` passed
-(`b78262db`); 8 on `833995b2` passed (`7e2ee643`). The REDs on the base
+(`b78262db`); 8 on `833995b2` passed (`7e2ee643`); 24 on `876b24ba` passed
+(`35dc3318`), five of them the other tests that patch `torch.version.hip` and
+reach these modules. The REDs on the base
 sources failed where the fixes are (`69954960`, `11a5f66e`).
 
 ## Not measured
