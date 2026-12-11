@@ -52,8 +52,11 @@ def _plain(H, **settings):
 
 def _hessians(device="cpu", n=4, seed=0):
     g = torch.Generator().manual_seed(seed)
-    return {name: (torch.randn(n, n, generator=g)).to(device)
-            for name in ("a", "b", "c")}
+    out = {}
+    for name in ("a", "b", "c"):
+        x = torch.randn(n, n, generator=g)
+        out[name] = (x.T @ x).to(device)
+    return out
 
 
 def _consume(source, name="a", n=4, device="cpu"):
