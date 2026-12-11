@@ -120,16 +120,50 @@ class IndexedWindowTable:
 
 #: Producer-only CUDA C++ fused window Viterbi source (relative to ``tessera``).
 _CUDA_SOURCE_REL = "csrc/window_viterbi.cu"
+#: The HIP spellings of the CUDA idioms in every producer ``.cu``; a ROCm
+#: build force-includes it and a CUDA build never reads it (tessera#481).
+_HIP_COMPAT = "hip_compat.cuh"
 _CUDA_EXT_LOCK = threading.Lock()
-_CUDA_EXT_CACHE: dict[tuple[int, int], tuple[str, object]] = {}
+_CUDA_EXT_CACHE: dict[str, tuple[str, object]] = {}
 
 
 def _cuda_source_path() -> Path:
     return Path(__file__).resolve().parent / _CUDA_SOURCE_REL
 
 
-def _cuda_tool_dirs() -> tuple[str | None, str | None, list[str]]:
-    """Locate ``nvcc`` and ``ninja`` without mutating the process environment."""
+def _native_target(device) -> "str | None":
+    """The target a producer extension builds for, or ``None`` when the device has none.
+
+    CUDA: ``sm<major><minor>``.  HIP: the bare ``gcnArchName`` of a wave32
+    device, because the kernels index lanes as ``tid & 31``.  A HIP compute
+    capability is not a target: gfx1200 and gfx1201 both answer ``(12, 0)``.
+    """
+    if not torch.cuda.is_available():
+        return None
+    if getattr(torch.version, "hip", None):
+        props = torch.cuda.get_device_properties(device)
+        return props.gcnArchName.split(":", 1)[0] if props.warp_size == 32 else None
+    major, minor = torch.cuda.get_device_capability(device)
+    return f"sm{major}{minor}"
+
+
+def _native_flags(target: str, compat: Path) -> "tuple[list[str], list[str]]":
+    """``(extra_cflags, extra_cuda_cflags)`` for a producer extension built for ``target``.
+
+    No compiler may contract a multiply into an add.  nvcc keeps
+    ``__fmul_rn`` apart by definition and takes ``-fmad=false`` for the rest.
+    HIP defines ``__fmul_rn(x, y)`` as ``x * y`` and hipcc contracts by
+    default, so the HIP build needs ``-ffp-contract=off``.  hipcc treats a
+    separate ``-include`` argument as a source file, so the include is joined.
+    """
+    if target.startswith("gfx"):
+        return ["-O3", "-std=c++20"], ["-O3", "-ffp-contract=off", "-std=c++20", f"--offload-arch={target}",
+                                       "-mno-wavefrontsize64", f"-include{compat}"]
+    return ["-O3", "-std=c++20"], ["-O3", "-fmad=false", "-std=c++20"]
+
+
+def _cuda_tool_dirs(compiler: str = "nvcc") -> tuple[str | None, str | None, list[str]]:
+    """Locate ``compiler`` (``nvcc`` or ``hipcc``) and ``ninja`` without mutating the process environment."""
     extra: list[str] = []
     ninja = shutil.which("ninja")
     if ninja is None:
@@ -137,17 +171,19 @@ def _cuda_tool_dirs() -> tuple[str | None, str | None, list[str]]:
         if cand.is_file():
             ninja = str(cand)
             extra.append(str(cand.parent))
-    nvcc = shutil.which("nvcc")
-    if nvcc is None:
-        for base in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"):
+    found = shutil.which(compiler)
+    if found is None:
+        homes = (("ROCM_HOME", "ROCM_PATH", "/opt/rocm") if compiler == "hipcc"
+                 else ("CUDA_HOME", "CUDA_PATH", "/usr/local/cuda"))
+        for base in (*(os.environ.get(name) for name in homes[:2]), homes[2]):
             if not base:
                 continue
-            cand = Path(base) / "bin" / "nvcc"
+            cand = Path(base) / "bin" / compiler
             if cand.is_file():
-                nvcc = str(cand)
+                found = str(cand)
                 extra.append(str(cand.parent))
                 break
-    return nvcc, ninja, extra
+    return found, ninja, extra
 
 
 _CUDA_PATH_LOCK = threading.Lock()
@@ -156,46 +192,61 @@ _CUDA_PATH_LOCK = threading.Lock()
 def _load_cuda_extension(
     src_path: Path,
     name_prefix: str,
-    cap: "tuple[int, int]",
+    target: str,
     *,
     default_ext_dir: str,
-    extra_cflags: "list[str]",
-    extra_cuda_cflags: "list[str]",
 ) -> "tuple[str, object]":
-    """Build or load one producer CUDA C++ extension with serialized PATH mutation."""
+    """Build or load one producer extension for ``target`` with serialized environment mutation.
+
+    The build key is the source, ``torch.__version__`` and Python major.minor;
+    a HIP build adds :data:`_HIP_COMPAT`.  Torch writes a hipified twin
+    beside the ``.cu`` it is handed, so a HIP build copies both files into
+    the build directory and compiles them there, and the source tree stays
+    clean and may be read-only.  ``PYTORCH_ROCM_ARCH`` is pinned to the
+    target for the build: torch adds its own ``--offload-arch`` from it, and
+    left unset that is the wheel's whole architecture list.
+    """
     if not src_path.is_file():
         return "build_failed", FileNotFoundError(str(src_path))
-    nvcc, ninja, extra = _cuda_tool_dirs()
-    if nvcc is None or ninja is None:
-        missing = [n for n, p in (("nvcc", nvcc), ("ninja", ninja)) if p is None]
+    hip = target.startswith("gfx")
+    compiler, ninja, extra = _cuda_tool_dirs("hipcc" if hip else "nvcc")
+    if compiler is None or ninja is None:
+        missing = [n for n, p in (("hipcc" if hip else "nvcc", compiler), ("ninja", ninja)) if p is None]
         return "no_toolchain", f"missing {', '.join(missing)}"
+    sources = [src_path, src_path.with_name(_HIP_COMPAT)] if hip else [src_path]
     with _CUDA_PATH_LOCK:
-        old_path = os.environ.get("PATH")
+        saved = {name: os.environ.get(name) for name in ("PATH", "PYTORCH_ROCM_ARCH")}
         try:
-            key = hashlib.sha256(src_path.read_bytes())
+            key = hashlib.sha256(b"\0".join(path.read_bytes() for path in sources))
             key.update(f"\0{torch.__version__}\0py{sys.version_info[0]}{sys.version_info[1]}".encode())
-            mod_name = f"{name_prefix}_sm{cap[0]}{cap[1]}_{key.hexdigest()[:12]}"
+            mod_name = f"{name_prefix}_{target}_{key.hexdigest()[:12]}"
             root = Path(os.environ.get("TORCH_EXTENSIONS_DIR")
                         or os.path.expanduser(default_ext_dir))
             build_dir = root / mod_name
             build_dir.mkdir(parents=True, exist_ok=True)
             lock_path = build_dir / ".build.lock"
             if extra:
-                existing = old_path.split(os.pathsep) if old_path else []
+                existing = saved["PATH"].split(os.pathsep) if saved["PATH"] else []
                 add = [d for d in extra if d not in existing]
                 if add:
                     os.environ["PATH"] = os.pathsep.join([*add, *existing])
+            if hip:
+                os.environ["PYTORCH_ROCM_ARCH"] = target
             from torch.utils.cpp_extension import load
 
             with open(lock_path, "w", encoding="utf-8") as lock_file:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
                 try:
+                    if hip:
+                        for path in sources:
+                            shutil.copyfile(path, build_dir / path.name)
+                    cflags, cuda_cflags = _native_flags(target, build_dir / _HIP_COMPAT)
                     mod = load(
                         name=mod_name,
-                        sources=[str(src_path)],
+                        sources=[str(build_dir / src_path.name if hip else src_path)],
                         build_directory=str(build_dir),
-                        extra_cflags=extra_cflags,
-                        extra_cuda_cflags=extra_cuda_cflags,
+                        extra_cflags=cflags,
+                        extra_cuda_cflags=cuda_cflags,
                         verbose=False,
                     )
                 finally:
@@ -204,33 +255,28 @@ def _load_cuda_extension(
         except Exception as exc:
             return "build_failed", exc
         finally:
-            if old_path is None:
-                os.environ.pop("PATH", None)
-            else:
-                os.environ["PATH"] = old_path
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def _cuda_ext_status(device) -> tuple[str, object]:
     """Return ``('loaded', module)``, ``('no_toolchain', reason)``, or ``('build_failed', exc)``."""
-    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
-        return "no_toolchain", "CUDA unavailable or HIP build"
-    cap = torch.cuda.get_device_capability(device)
-    cached = _CUDA_EXT_CACHE.get(cap)
+    target = _native_target(device)
+    if target is None:
+        return "no_toolchain", "no CUDA device, or a HIP device that is not wave32"
+    cached = _CUDA_EXT_CACHE.get(target)
     if cached is not None:
         return cached
     with _CUDA_EXT_LOCK:
-        cached = _CUDA_EXT_CACHE.get(cap)
+        cached = _CUDA_EXT_CACHE.get(target)
         if cached is not None:
             return cached
-        res = _load_cuda_extension(
-            _cuda_source_path(),
-            "tessera_window_viterbi",
-            cap,
-            default_ext_dir="~/tmp/torch-ext-viterbi",
-            extra_cflags=["-O3", "-std=c++20"],
-            extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
-        )
-        _CUDA_EXT_CACHE[cap] = res
+        res = _load_cuda_extension(_cuda_source_path(), "tessera_window_viterbi", target,
+                                   default_ext_dir="~/tmp/torch-ext-viterbi")
+        _CUDA_EXT_CACHE[target] = res
         return res
 
 

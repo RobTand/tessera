@@ -1,0 +1,149 @@
+"""Audit the producer kernels' AMDGPU code objects for exact fp32 arithmetic (tessera#481).
+
+Native: build ``window_viterbi.cu``, ``lut_fused.cu`` and ``tcq_viterbi.cu`` for ``arch``
+through ``window_viterbi._load_cuda_extension`` (the loader and flags the encoder runs)
+and audit the code object inside each built library.  No device is needed.
+Triton: ``--triton-cache DIR`` also audits every ``*.hsaco`` that a fused run left there.
+
+Each kernel must hold no float multiply-add (``v_fma*``, ``v_fmac*``, ``v_mad*_f*``,
+``v_dot*``, the dual-issue and SALU spellings) and no legacy or DX9-zero multiply,
+run wave32 with fp32 denormals kept and round-to-nearest-even, use no scratch, and
+fit its static LDS plus the largest dynamic LDS its launches request in 64 KiB.
+Prints one CSV row per kernel and exits nonzero on any failure.
+"""
+import argparse
+from collections import Counter
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+import yaml
+
+#: Workgroup LDS on gfx10..gfx12 (RDNA ISA reference guides).
+LDS_BYTES = 64 * 1024
+#: Per source: the nonzero dynamic-LDS arguments of its kernel launches, and the largest
+#: request of each kernel that one of them reaches.  A launch argument outside the set fails.
+DYNAMIC_LDS = {
+    "window_viterbi.cu": ({"dyn_bytes", "kBf16SmemBytes"},          # kStates * 2 bytes, BF16 tables
+                          ((r"viterbi_a1_kernelINS_6A1SpecILi\d+ELi\d+ELi\d+ELb1E", 32 * 1024),
+                           (r"viterbi_wide_kernel", 32 * 1024))),
+    "tcq_viterbi.cu": ({"dyn", "static_cast<size_t>(supers * 16 * 8)", "static_cast<size_t>(supers * 8 * 8)"},
+                       ((r"tcq_viterbi_general_kernel", 40 * 1024),   # kSmemScratchBytes
+                        (r"tcq_viterbi_hot_kernelILi\d+ELb1E", 32 * 1024))),   # kHotChoiceSmemBytes
+    "lut_fused.cu": (set(), ()),
+}
+PREFIX = {"window_viterbi.cu": "tessera_window_viterbi", "tcq_viterbi.cu": "tessera_tcq_viterbi",
+          "lut_fused.cu": "tessera_lut_fused"}
+#: A float multiply-add in any spelling, or a multiply whose zero rule is not IEEE.
+CONTRACTED = re.compile(r"^[sv]_(?:dual_)?(?:pk_)?\w*(?:fma|mad|mac|dot|legacy|dx9)\w*_(?:b?f16|f32|f64)\b")
+
+
+def llvm(tool):
+    return Path("/opt/rocm/llvm/bin") / tool
+
+
+def code_object(library, arch, tmp):
+    """The ``arch`` code object bundled in a HIP host library."""
+    fat, co = tmp / f"{library.stem}.fatbin", tmp / f"{library.stem}.{arch}.co"
+    subprocess.run([llvm("llvm-objcopy"), f"--dump-section=.hip_fatbin={fat}", library, tmp / "host.discard"],
+                   check=True)
+    subprocess.run([llvm("clang-offload-bundler"), "--unbundle", "--type=o", f"--input={fat}",
+                    f"--targets=hipv4-amdgcn-amd-amdhsa--{arch}", f"--output={co}"], check=True)
+    return co
+
+
+def descriptors(co):
+    """``{kernel: compute_pgm_rsrc1}`` read from each 64-byte ``.kd`` kernel descriptor."""
+    rodata = {}
+    for line in subprocess.run([llvm("llvm-objdump"), "-s", "--section=.rodata", co],
+                               capture_output=True, text=True, check=True).stdout.splitlines():
+        if match := re.match(r"^ ([0-9a-f]+) (.{35})  ", line):
+            rodata.update({int(match[1], 16) + i: b for i, b in enumerate(bytes.fromhex(match[2]))})
+    out = {}
+    for line in subprocess.run([llvm("llvm-readelf"), "-s", "--wide", co],
+                               capture_output=True, text=True, check=True).stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 8 and fields[7].endswith(".kd"):
+            base = int(fields[1], 16)
+            out[fields[7][:-3]] = int.from_bytes(bytes(rodata[base + 48 + i] for i in range(4)), "little")
+    return out
+
+
+def dynamic_arguments(text):
+    """The nonzero dynamic-LDS argument of every ``<<<grid, block, dynamic, stream>>>`` launch."""
+    args = ([" ".join(a.split()) for a in launch.split(",")] for launch in re.findall(r"<<<(.*?)>>>", text, re.S))
+    return {a[2] for a in args if len(a) == 4 and a[2] != "0"}
+
+
+def audit(co, arch, dynamic, label):
+    """One row per kernel in ``co``, and the failures."""
+    text = subprocess.run([llvm("llvm-objdump"), "-d", f"--mcpu={arch}", co],
+                          capture_output=True, text=True, check=True).stdout
+    notes = subprocess.run([llvm("llvm-readelf"), "--notes", co], capture_output=True, text=True, check=True).stdout
+    meta = yaml.safe_load(notes[notes.index("---"):].split("\n...", 1)[0])
+    bodies = {m[1]: m[2] for m in re.finditer(r"(?m)^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", text, re.S)}
+    rsrc1 = descriptors(co)
+    rows, failures = [], []
+    for kernel in meta["amdhsa.kernels"]:
+        name = kernel[".name"]
+        ops = Counter(re.findall(r"(?m)^\s+([sv]_\w+)", bodies[name]))
+        fused = sorted(op for op in ops if CONTRACTED.match(op))
+        word = rsrc1[name]
+        round32, denorm32 = (word >> 12) & 3, (word >> 16) & 3
+        static, private = kernel[".group_segment_fixed_size"], kernel[".private_segment_fixed_size"]
+        dyn = max((nbytes for pattern, nbytes in dynamic if re.search(pattern, name)), default=0)
+        spills = kernel[".sgpr_spill_count"] + kernel[".vgpr_spill_count"]
+        row = dict(source=label, kernel=name, wave=kernel[".wavefront_size"], vgprs=kernel[".vgpr_count"],
+                   static_lds=static, dynamic_lds=dyn, private=private, spills=spills,
+                   round32=round32, denorm32=denorm32, float_fma=";".join(fused) or "-")
+        rows.append(row)
+        problems = [f"float multiply-add {fused}" if fused else "",
+                    f"wave{row['wave']}" if row["wave"] != 32 else "",
+                    f"fp32 round mode {round32}, expected 0 (nearest even)" if round32 else "",
+                    f"fp32 denorm mode {denorm32}, expected 3 (kept)" if denorm32 != 3 else "",
+                    f"{private} private bytes and {spills} spills" if private or spills else "",
+                    f"LDS {static} static + {dyn} dynamic exceeds {LDS_BYTES}" if static + dyn > LDS_BYTES else ""]
+        failures += [f"{label} {name}: {p}" for p in problems if p]
+    return rows, failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("arch", help="bare gfx target, e.g. gfx1201")
+    parser.add_argument("--triton-cache", type=Path, help="also audit every *.hsaco under this directory")
+    args = parser.parse_args()
+    src = Path(__file__).resolve().parents[2] / "src"
+    sys.path.insert(0, str(src))
+    from tessera import window_viterbi
+
+    rows, failures = [], []
+    with TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        for source, (arguments, dynamic) in DYNAMIC_LDS.items():
+            path = src / "tessera" / "csrc" / source
+            if (found := dynamic_arguments(path.read_text())) != arguments:
+                failures.append(f"{source}: dynamic LDS launch arguments {sorted(found)}, DYNAMIC_LDS reads "
+                                f"{sorted(arguments)}")
+            status, module = window_viterbi._load_cuda_extension(path, PREFIX[source], args.arch,
+                                                                 default_ext_dir=str(tmp / "ext"))
+            if status != "loaded":
+                raise SystemExit(f"{source}: {status}: {module}")
+            got, bad = audit(code_object(Path(module.__file__), args.arch, tmp), args.arch, dynamic, source)
+            rows += got
+            failures += bad
+        for hsaco in sorted(args.triton_cache.rglob("*.hsaco")) if args.triton_cache else ():
+            got, bad = audit(hsaco, args.arch, (), f"triton:{hsaco.parent.name}")
+            rows += got
+            failures += bad
+    print(",".join(rows[0]))
+    for row in rows:
+        print(",".join(str(v) for v in row.values()))
+    print(f"{len(rows)} kernels, {len(failures)} failures", flush=True)
+    if failures:
+        raise SystemExit("\n".join(failures))
+
+
+if __name__ == "__main__":
+    main()

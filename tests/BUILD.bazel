@@ -354,6 +354,20 @@ ts_py_library(
 )
 
 ts_py_library(
+    name = "csrc/check_hip_producer_isa",
+    srcs = [
+        "csrc/check_hip_producer_isa.py",
+    ],
+    data = [
+        "//src/tessera:files/csrc",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:window_viterbi",
+    ],
+)
+
+ts_py_library(
     name = "csrc/check_rdna_regdirect",
     srcs = [
         "csrc/check_rdna_regdirect.py",

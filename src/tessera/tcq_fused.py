@@ -82,7 +82,7 @@ import torch
 from .alphabet import SUBSET_COUNT
 from ._encode_tables import _descendant_values, _subset_table, _transition_tables
 from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul, _load_cuda_extension,
-                             fused_available)
+                             _native_target, fused_available)
 
 __all__ = ["fused_available", "tcq_fused_refusal", "viterbi_columns_fused"]
 
@@ -485,18 +485,16 @@ def _cuda_source_path() -> Path:
 
 def _cuda_ext_status(device) -> tuple:
     """``('loaded', module)``, ``('no_toolchain', reason)`` or ``('build_failed', exc)``."""
-    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
-        return "no_toolchain", "CUDA unavailable or HIP build"
-    cap = torch.cuda.get_device_capability(device)
-    if cap not in _CUDA_EXT_CACHE:
+    target = _native_target(device)
+    if target is None:
+        return "no_toolchain", "no CUDA device, or a HIP device that is not wave32"
+    if target not in _CUDA_EXT_CACHE:
         with _CUDA_EXT_LOCK:
-            if cap not in _CUDA_EXT_CACHE:
-                _CUDA_EXT_CACHE[cap] = _load_cuda_extension(
-                    _cuda_source_path(), "tessera_tcq_viterbi", cap,
-                    default_ext_dir="~/tmp/torch-ext-viterbi",
-                    extra_cflags=["-O3", "-std=c++20"],
-                    extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"])
-    return _CUDA_EXT_CACHE[cap]
+            if target not in _CUDA_EXT_CACHE:
+                _CUDA_EXT_CACHE[target] = _load_cuda_extension(
+                    _cuda_source_path(), "tessera_tcq_viterbi", target,
+                    default_ext_dir="~/tmp/torch-ext-viterbi")
+    return _CUDA_EXT_CACHE[target]
 
 
 def _cuda_ext(device):

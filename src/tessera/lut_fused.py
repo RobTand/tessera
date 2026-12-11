@@ -79,7 +79,7 @@ import torch
 
 from ._encode_tables import E4M3_NORMAL_BYTES, _lut_cost
 from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul,
-                             _load_cuda_extension, fused_available)
+                             _load_cuda_extension, _native_target, fused_available)
 
 __all__ = ["STATS", "SumPlan", "eliminate_fused", "eliminate_fused_batched",
            "fused_available", "lut_eliminate_refusal", "lut_swap_refusal",
@@ -604,28 +604,22 @@ def _cuda_source_path() -> Path:
 
 
 def _cuda_ext_status(device) -> tuple:
-    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
-        return "no_toolchain", "CUDA unavailable or HIP build"
-    cap = torch.cuda.get_device_capability(device)
-    if cap not in _CUDA_EXT_CACHE:
+    target = _native_target(device)
+    if target is None:
+        return "no_toolchain", "no CUDA device, or a HIP device that is not wave32"
+    if target not in _CUDA_EXT_CACHE:
         with _CUDA_EXT_LOCK:
-            if cap not in _CUDA_EXT_CACHE:
-                res = _load_cuda_extension(
-                    _cuda_source_path(),
-                    "tessera_lut_fused",
-                    cap,
-                    default_ext_dir="~/tmp/torch-ext-lut",
-                    extra_cflags=["-O3", "-std=c++20"],
-                    extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
-                )
+            if target not in _CUDA_EXT_CACHE:
+                res = _load_cuda_extension(_cuda_source_path(), "tessera_lut_fused", target,
+                                           default_ext_dir="~/tmp/torch-ext-lut")
                 if res[0] == "build_failed":
                     warnings.warn(
                         f"tessera.lut_fused: CUDA C++ extension build failed ({res[1]}); "
                         "falling back to Triton LUT swap passes.",
                         RuntimeWarning, stacklevel=2,
                     )
-                _CUDA_EXT_CACHE[cap] = res
-    return _CUDA_EXT_CACHE[cap]
+                _CUDA_EXT_CACHE[target] = res
+    return _CUDA_EXT_CACHE[target]
 
 
 def _cuda_ext(device):
