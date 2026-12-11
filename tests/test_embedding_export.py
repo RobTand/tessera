@@ -179,3 +179,29 @@ def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
     finally:
         intake.close()
     assert workers and all(not worker.is_alive() for worker in workers)
+
+
+def test_cached_embedding_refuses_rank_one_diagonals(tmp_path, monkeypatch):
+    owner = "model.embed_tokens"
+    key = owner + ".weight"
+    src = tmp_path / "source"
+    src.mkdir()
+    weight = torch.randn(96, 64, generator=torch.Generator().manual_seed(18)).bfloat16()
+    save_file({key: weight, "lm_head.weight": weight.flip([0])}, src / "model.safetensors")
+    (src / "config.json").write_text(json.dumps(dict(architectures=["Qwen3ForCausalLM"], hidden_size=64,
+                                                     vocab_size=96, tie_word_embeddings=False)))
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({key: dict(grid="E2M1x2", q256=896), "lm_head.weight": "PASSTHROUGH"}))
+    grid = export_serving.grid_for("E2M1x2")
+    recipe = embedding_export.served_recipe(grid, 896)
+    exported = embedding_export.encode_linear(weight.float(), grid=grid, q256=896, name=key,
+        verify=True, with_diagonals=True, scale_refit=0, **embedding_export._recipe_kwargs(recipe))
+    path = tmp_path / "diagonals.tessera"
+    path.write_bytes(exported.blob)
+    record = dict(file=str(path), blob_bytes=len(exported.blob),
+                  blob_sha256=hashlib.sha256(exported.blob).hexdigest(),
+                  identity=cached_unit.encoding_input_identity(weight, key, grid, 896))
+    cache = tmp_path / "manifest.json"
+    cache.write_text(json.dumps(dict(schema=cached_unit.CACHE_SCHEMA, source=source_identity(src), units={owner: record})))
+    with pytest.raises(SystemExit, match="diagonals"):
+        run_export(monkeypatch, src, tmp_path / "out", plan, "--cached-units", cache, "--no-verify")
