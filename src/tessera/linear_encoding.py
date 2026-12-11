@@ -22,6 +22,7 @@ from .errors import GrammarError
 from .grammar import Q256_UNIT, bresenham_rate_schedule, importance_rate_schedule
 from .activation_source import (
     DEFAULT_LDLQ_BLOCK,
+    _check_full_refit_metric,
     _check_hessian_diag,
     column_importance_tensor,
     validate_column_importance_scores,
@@ -502,14 +503,46 @@ def encode_linears_planes(
             "argument is one entry per weight, in order"
         )
     metric_seq = [None] * count if refit_metric is None else list(refit_metric)
-    rw_seq = (
-        [None] * count
-        if row_weight is None
-        else ([] if isinstance(row_weight, torch.Tensor) else list(row_weight))
+    trailing_seq = (
+        [None] * count if refit_metric_trailing is None else list(refit_metric_trailing)
     )
+    if isinstance(row_weight, torch.Tensor):
+        raise GrammarError(
+            "row_weight: expected a per-unit sequence of 1-D tensors, got a bare Tensor"
+        )
+    rw_seq = [None] * count if row_weight is None else list(row_weight)
+    diag_checks: list[tuple[str, torch.Tensor]] = []
     for name, weight, diag in zip(names, weights, hessian_diag_seq):
         if diag is not None:
-            _check_hessian_diag(diag, weight.shape[1], name=name)
+            checked = _check_hessian_diag(diag, weight.shape[1], name=name)
+            diag_checks.append(("hessian_diag", checked))
+    if len(metric_seq) == count:
+        for name, weight, metric in zip(names, weights, metric_seq):
+            m_diag = _check_full_refit_metric(metric, weight.shape[1], name=name, field="refit_metric")
+            if m_diag is not None:
+                diag_checks.append(("refit_metric", m_diag))
+    if len(trailing_seq) == count:
+        for name, weight, metric in zip(names, weights, trailing_seq):
+            t_diag = _check_full_refit_metric(
+                metric, weight.shape[1], name=name, field="refit_metric_trailing"
+            )
+            if t_diag is not None:
+                diag_checks.append(("refit_metric_trailing", t_diag))
+    if diag_checks:
+        by_device: dict[torch.device, list[tuple[str, torch.Tensor]]] = {}
+        for field_name, d_vec in diag_checks:
+            by_device.setdefault(d_vec.device, []).append((field_name, d_vec))
+        for entries in by_device.values():
+            flags = torch.stack(
+                [(d.isfinite() & (d >= 0)).all() for _, d in entries]
+            ).detach().cpu().tolist()
+            for (field_name, _), ok in zip(entries, flags):
+                if not ok:
+                    if field_name == "hessian_diag":
+                        raise GrammarError("hessian_diag must contain finite non-negative values")
+                    raise GrammarError(
+                        f"{field_name} diagonal must contain finite non-negative values"
+                    )
     rates, forests = _plan_for(grid, q256, columns, body, source_sigma)
     if body is BodyKind.WINDOW and completion not in (None, 0):
         raise GrammarError(f"{names[0]}: a window body has no completion axis")

@@ -892,16 +892,22 @@ class ActivationSource:
                 )
             rotated, _ = apply_rotation(weight, rotation)
             fitted = fit_diagonals(rotated)
-        pre_diag_nonneg = False
+        raw_diag = H.diagonal()
+        if not bool((raw_diag.isfinite() & (raw_diag >= 0)).all()):
+            raise GrammarError(
+                f"{key}: Hessian diagonal must contain finite non-negative values"
+            )
         if rotation is not RotationState.NONE or fitted is not None:
             from .diagonals import rotation_block_for, transport_metric
 
-            if rotation is not RotationState.NONE:
-                pre_diag = H.diagonal()
-                pre_diag_nonneg = bool((pre_diag.isfinite() & (pre_diag >= 0)).all())
             H = transport_metric(
                 H, rotation, rotation_block_for(rotation, in_features), fitted
             )
+            work_diag = H.diagonal()
+            if not bool((work_diag.isfinite() & (work_diag >= 0)).all()):
+                raise GrammarError(
+                    f"{key}: transported Hessian diagonal must contain finite non-negative values"
+                )
         ldl = hessian_diag = block = None
         if self.ldlq_sigma is not None:
             from .compensate import block_ldl, regularize_hessian
@@ -917,11 +923,7 @@ class ActivationSource:
                                    f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
             ldl = checked_ldl_for_encode(ldl, block)
             del H_reg
-            # Clamp only fp32 cancellation dust after an orthogonal rotation of a
-            # non-negative-diagonal PSD Hessian; an explicitly negative input
-            # diagonal still fails closed in validate_column_importance_scores.
-            h_diag = H.diagonal()
-            hessian_diag = (h_diag.clamp_min(0.0) if pre_diag_nonneg else h_diag).contiguous()
+            hessian_diag = H.diagonal().contiguous()
         if slot is None or verified_sha256 is None:
             return H, ldl, hessian_diag, block, False, None, captured
         zero_hessian = _is_zero_hessian(H, captured)
@@ -1339,6 +1341,24 @@ def _check_hessian_diag(
     return diag
 
 
+def _check_full_refit_metric(
+    metric: object, cols: int, *, name: str = "", field: str = "refit_metric"
+) -> "torch.Tensor | None":
+    """Validate a 2-D ``[cols, cols]`` refit metric and return its diagonal, or ``None``."""
+    if not (isinstance(metric, torch.Tensor) and metric.ndim == 2 and metric.shape == (cols, cols)):
+        return None
+    prefix = f"{name}: " if name else ""
+    if metric.is_neg():
+        raise GrammarError(
+            f"{prefix}{field} is a lazily negated view; resolve_neg() it before encoding"
+        )
+    if not metric.is_floating_point():
+        raise GrammarError(
+            f"{prefix}{field} must be a real floating-point tensor, got {metric.dtype}"
+        )
+    return metric.diagonal()
+
+
 def column_importance_tensor(
     weight: torch.Tensor,
     *,
@@ -1356,11 +1376,12 @@ def column_importance_tensor(
     the encoder's working basis (falling back to ``H[j, j] * ||W_eff[:, j]||_2^2``
     when ``row_weight`` is ``None`` or constant, and with ``W_eff = rotated / su``
     when ``with_diagonals`` is set so the source-space row gauge ``sv`` cancels).
-    ``row_weight`` is peak-normalised in float64 before squaring weights so
-    positive rescaling cannot overflow or underflow.  Returns ``None`` when no
-    input-Hessian diagonal is available (uncalibrated ``ldl=None``, or bare
-    ``ldl`` without ``hessian_diag`` and without a 2-D ``refit_metric``) or when
-    ``ldl``/``ldl_block`` shape validation belongs to ``encode_units``.
+    ``row_weight`` is peak-normalised in float64 before weighting squared FP64
+    weights so positive rescaling and extreme magnitudes cannot overflow or
+    underflow.  Returns ``None`` when no input-Hessian diagonal is available
+    (uncalibrated ``ldl=None``, or bare ``ldl`` without ``hessian_diag`` and
+    without a 2-D ``refit_metric``) or when ``ldl``/``ldl_block`` shape
+    validation belongs to ``encode_units``.
     """
     if ldl is None or weight.ndim != 2:
         return None
@@ -1375,16 +1396,11 @@ def column_importance_tensor(
         or ldl.shape != (cols, cols)
     ):
         return None
+    full_metric_diag = _check_full_refit_metric(refit_metric, cols)
     if hessian_diag is not None:
         diag = _check_hessian_diag(hessian_diag, cols)
-    elif (
-        isinstance(refit_metric, torch.Tensor)
-        and refit_metric.ndim == 2
-        and refit_metric.shape == (cols, cols)
-        and refit_metric.is_floating_point()
-        and not refit_metric.is_neg()
-    ):
-        diag = refit_metric.diagonal()
+    elif full_metric_diag is not None:
+        diag = full_metric_diag
     else:
         return None
     rw = check_row_weight(row_weight, int(weight.shape[0]))
@@ -1396,14 +1412,14 @@ def column_importance_tensor(
         if with_diagonals:
             fitted = fit_diagonals(rotated)
             w_eff = (
-                rotated.to(torch.float32)
-                / fitted.su.to(device=rotated.device, dtype=torch.float32).unsqueeze(0)
+                rotated.to(torch.float64)
+                / fitted.su.to(device=rotated.device, dtype=torch.float64).unsqueeze(0)
             )
         else:
             w_eff = rotated
     else:
         w_eff = weight
-    w_sq = w_eff.to(torch.float32).square().to(torch.float64)
+    w_sq = w_eff.to(torch.float64).square()
     if rw is not None:
         rw_norm = (rw / rw.max()).to(device=w_eff.device, dtype=torch.float64)
         w_energy = (w_sq * rw_norm.unsqueeze(1)).sum(dim=0)

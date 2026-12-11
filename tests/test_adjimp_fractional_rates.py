@@ -486,9 +486,9 @@ def test_working_basis_rotation_and_diagonals_score_in_transported_basis():
     rot, _ = apply_rotation(w, RotationState.R_IN_ONLY)
     fitted = fit_diagonals(rot)
     h_work = transport_metric(h, RotationState.R_IN_ONLY, rotation_block_for(RotationState.R_IN_ONLY, cols), fitted)
-    d_work = h_work.diagonal().clamp_min(0.0)
-    w_eff = rot.to(torch.float32) / fitted.su.to(torch.float32).unsqueeze(0)
-    expected_scores = (d_work.to(torch.float64) * w_eff.square().sum(dim=0, dtype=torch.float64)).tolist()
+    d_work = h_work.diagonal()
+    w_eff = rot.to(torch.float64) / fitted.su.to(torch.float64).unsqueeze(0)
+    expected_scores = (d_work.to(torch.float64) * w_eff.square().sum(dim=0)).tolist()
     root = Fraction(q256, 256)
     expected_rates = importance_rate_schedule(root, expected_scores, cap=3)
     assert unit.rates == expected_rates
@@ -799,5 +799,109 @@ def test_encoder_identity_moves_from_post_ldl_to_hdiag():
         cap=8,
     )
     assert parse(blob).manifest.rates == want_hdiag
+
+
+def test_r1_fp64_squaring_extreme_magnitudes_and_stacked_row_weight():
+    """R1 P0-1 & P0-2: widen weights to float64 before squaring (preserving FP64 tie breaks
+    and avoiding 1e-24 underflow / 1e20 overflow), and refuse bare stacked row_weight tensors."""
+    from tessera.activation_source import column_importance_tensor
+
+    rows, cols = 16, 32
+    eye = torch.eye(cols)
+    eps = torch.finfo(torch.float32).eps
+    w = torch.full((rows, cols), 0.125, dtype=torch.float32)
+    w[:2] = 1.0
+    w[0, cols // 2 :] += eps
+    w[1, cols // 2 :] -= eps
+    rw = torch.ones(rows, dtype=torch.float64)
+    rw[2:] = 0.5
+    scores, _ = column_importance_tensor(w, ldl=eye, ldl_block=cols, hessian_diag=eye.diagonal(), row_weight=rw)
+    assert float(scores[-1]) > float(scores[0])
+    exp = encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+                        ldl=eye, ldl_block=cols, hessian_diag=eye.diagonal(), row_weight=rw)
+    assert parse(exp.blob).manifest.rates == (2,) * 16 + (3,) * 16
+
+    for mag in (1e-24, 1e20):
+        x = torch.zeros(rows, cols, dtype=torch.float32)
+        x[0, 0] = mag
+        s, _ = column_importance_tensor(x, ldl=eye, ldl_block=cols, hessian_diag=eye.diagonal())
+        assert s[0].item() == x.double()[0, 0].square().item()
+
+    with pytest.raises(GrammarError, match="row_weight: expected a per-unit sequence"):
+        encode_linears_planes(
+            [w, w], grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+            ldl=[eye, eye], ldl_block=cols, hessian_diag=[eye.diagonal(), eye.diagonal()],
+            row_weight=torch.ones(2, rows, dtype=torch.float64),
+        )
+
+
+def test_r1_unconditional_diag_metric_and_rotated_psd_parity():
+    """R1 P0-3, P0-4, P1-5, P1-6: refuse invalid hessian_diag & 2-D refit_metric on ALL rungs
+    and calibration modes, refuse corrupt/indefinite Hessians across rotation, and match
+    ActivationSource.for_unit bit-exact against direct refit_metric on rank-deficient rotated PSD H."""
+    from tessera.diagonals import rotation_block_for, transport_metric
+
+    rows, cols = 16, 32
+    g = torch.Generator(device="cpu").manual_seed(29483)
+    w = torch.randn(rows, cols, generator=g, dtype=torch.float32) * 0.1
+    w[:, 0] = 0.0
+    eye = torch.eye(cols)
+
+    # P1-5: invalid explicit hessian_diag refused on integer rungs (q1024) and uncalibrated (ldl=None).
+    for bad_val in (-1.0, float("inf"), float("nan")):
+        d = torch.ones(cols)
+        d[0] = bad_val
+        with pytest.raises(GrammarError, match="finite non-negative"):
+            encode_linear(w, grid=E4M3_GRID, q256=1024, window_bits=8, scale_refit=0,
+                          ldl=eye, ldl_block=cols, hessian_diag=d)
+        with pytest.raises(GrammarError, match="finite non-negative"):
+            encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+                          hessian_diag=d)
+
+    # P0-4: invalid 2-D refit_metric refused at q1024, beside positive hessian_diag, int, and lazy neg.
+    h_neg = eye.clone()
+    h_neg[0, 0] = -0.001
+    with pytest.raises(GrammarError, match="refit_metric diagonal must contain finite non-negative"):
+        encode_linear(w, grid=E4M3_GRID, q256=1024, window_bits=8, scale_refit=1,
+                      ldl=eye, ldl_block=cols, refit_metric=h_neg)
+    with pytest.raises(GrammarError, match="refit_metric diagonal must contain finite non-negative"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
+                      ldl=eye, ldl_block=cols, refit_metric=h_neg, hessian_diag=eye.diagonal())
+    with pytest.raises(GrammarError, match="real floating-point"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+                      ldl=eye, ldl_block=cols, refit_metric=-torch.eye(cols, dtype=torch.int64))
+    with pytest.raises(GrammarError, match="lazily negated"):
+        encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=0,
+                      ldl=eye, ldl_block=cols, refit_metric=torch._neg_view(eye))
+
+    # P0-3: rotation neither hides a negative source diagonal nor clamps an indefinite rotated diagonal.
+    with pytest.raises(GrammarError, match="Hessian diagonal must contain finite non-negative"):
+        ActivationSource({"u": h_neg}, PROVENANCE, ldlq_block=cols).for_unit(
+            "u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL, rotation=RotationState.R_IN_ONLY,
+        )
+    h_indef = eye - torch.ones_like(eye) * (1.01 / cols)
+    with pytest.raises(GrammarError, match="transported Hessian diagonal must contain finite non-negative"):
+        ActivationSource({"u": h_indef}, PROVENANCE, ldlq_block=cols).for_unit(
+            "u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL, rotation=RotationState.R_IN_ONLY,
+        )
+
+    # P1-6: exact rank-1 integer PSD outer product under R_IN_ONLY has zero negative dust and
+    # matches bit-exact between ActivationSource.for_unit and direct refit_metric without hessian_diag.
+    g2 = torch.Generator(device="cpu").manual_seed(0)
+    v = torch.randint(-20, 20, (cols,), generator=g2).float()
+    v[-1] = -v[:-1].sum()
+    h_psd = v[:, None] * v[None, :]
+    hw = transport_metric(h_psd, RotationState.R_IN_ONLY, rotation_block_for(RotationState.R_IN_ONLY, cols))
+    assert float(hw.diagonal().min()) >= 0.0
+    kw = ActivationSource({"u": h_psd}, PROVENANCE, ldlq_block=cols).for_unit(
+        "u.weight", cols, scale_plane=ScalePlaneKind.CHANNEL, rotation=RotationState.R_IN_ONLY,
+    )
+    exp_src = encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
+                            name="u.weight", rotation=RotationState.R_IN_ONLY, **kw)
+    kw_direct = {k: val for k, val in kw.items() if k != "hessian_diag"}
+    exp_dir = encode_linear(w, grid=E4M3_GRID, q256=640, window_bits=8, scale_refit=1,
+                            name="u.weight", rotation=RotationState.R_IN_ONLY, **kw_direct)
+    assert exp_dir.blob == exp_src.blob
+
 
 

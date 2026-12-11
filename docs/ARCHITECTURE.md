@@ -7701,11 +7701,13 @@ placement with deterministic 2D Kronecker-Fisher importance placement
 (`grammar.importance_rate_schedule`):
 
 - **Scoring (`activation_source.column_importance_tensor`).**
-  `ActivationSource._unit_metric` exposes the working-basis input-Hessian
-  diagonal `H.diagonal()` as `hessian_diag` (clamping only fp32 cancellation
-  dust after an orthogonal rotation of a non-negative-diagonal Hessian) and
-  caches it beside `ldl` in `_held_unit`, avoiding a second Cholesky pass.
-  Each column `j` is scored in float64 by
+  `ActivationSource._unit_metric` validates the raw and transported Hessian
+  diagonals (with `diagonals.transport_metric` computing exact float64
+  Sylvester `R^T H R / size` and clamping only fp64 cancellation dust
+  `[-size * eps_fp64 * max_abs, 0)` so genuinely indefinite Hessians still fail
+  closed) and caches working-basis `H.diagonal()` as `hessian_diag` beside
+  `ldl` in `_held_unit`, avoiding a second Cholesky pass.
+  Each column `j` is scored in float64 (widening `W_eff` before squaring) by
   `H[j, j] * sum_i (row_weight[i] / max(row_weight)) * W_eff[i, j]^2` when
   a non-constant output-channel Fisher `row_weight` (`hout_diag`, #2909) is
   present, falling back identically to `H[j, j] * ||W_eff[:, j]||_2^2` when
@@ -7714,8 +7716,9 @@ placement with deterministic 2D Kronecker-Fisher importance placement
   (`ldl=None` or `ldlq_sigma=None`) and all-zero-signal units (such as dead
   experts with `H == 0`) fall back deterministically to
   `grammar.bresenham_rate_schedule` (`ArrangementMode.BRESENHAM`); invalid
-  `hessian_diag` entries (negative, non-finite, non-float, or lazily negated)
-  fail closed even on zero weight columns.
+  `hessian_diag`, 2-D `refit_metric`/`refit_metric_trailing`, or bare stacked
+  `row_weight` tensors fail closed unconditionally across all rungs and
+  calibration modes, even on zero weight columns.
 - **Per-superblock quota and wire invariance.** Within every superblock of 256
   columns (and any trailing partial superblock), the exact Bresenham quota
   `k_hi` of `r_lo + 1` columns is assigned to the top-`k_hi` scored columns
