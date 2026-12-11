@@ -283,6 +283,11 @@ def _contract_with_a_dense_only_rung(q256: int) -> dict:
         if row["family"] == "TESSERA_E4M3_K1":
             row["attested_rungs_q256"] = sorted(set(row["attested_rungs_q256"]) | {q256})
             row["candidate_rungs_q256"] = list(row["attested_rungs_q256"])
+    contract["lane_eligibility"]["cells"] = [
+        cell for cell in contract["lane_eligibility"]["cells"]
+        if not (cell["family"] == "TESSERA_E4M3_K1" and cell["structure"] == "routed_moe"
+                and q256 in cell.get("rungs_q256", ()))
+    ]
     for cell in contract["lane_eligibility"]["cells"]:
         if cell["family"] == "TESSERA_E4M3_K1" and cell["structure"] == "dense":
             cell["rungs_q256"] = sorted(set(cell["rungs_q256"]) | {q256})
@@ -405,16 +410,16 @@ def test_the_exporters_gate_carries_the_structure_into_the_override_record():
     """``check_recipe`` threads the structure through, and stamps it on the override."""
     from tessera.serving.scheme import STRUCTURE_ROUTED_MOE
 
-    grid = GRIDS["E4M3"]
-    assert EXPORT.check_recipe(grid, 1536, where="dense.probe") is not None
+    grid = GRIDS["BF16"]
+    assert EXPORT.check_recipe(grid, 2304, where="dense.probe") is not None
     with pytest.raises(SystemExit) as caught:
-        EXPORT.check_recipe(grid, 1536, where="stack.probe", structure=STRUCTURE_ROUTED_MOE)
-    assert "tessera_e4m3_k1_routed_moe_sm121_decode_resident" in str(caught.value)
+        EXPORT.check_recipe(grid, 2304, where="stack.probe", structure=STRUCTURE_ROUTED_MOE)
+    assert "tessera_bf16_k1_routed_moe_sm121" in str(caught.value)
     stamped: list = []
-    assert EXPORT.check_recipe(grid, 1536, where="stack.probe", structure=STRUCTURE_ROUTED_MOE,
+    assert EXPORT.check_recipe(grid, 2304, where="stack.probe", structure=STRUCTURE_ROUTED_MOE,
                                allow_unserveable=True, overrides=stamped) is not None
     assert [(r["target"], r["structure"], r["q256"]) for r in stamped] == \
-        [("stack.probe", STRUCTURE_ROUTED_MOE, 1536)]
+        [("stack.probe", STRUCTURE_ROUTED_MOE, 2304)]
     assert "routed_moe" in stamped[0]["refusal"]
 
 

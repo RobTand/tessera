@@ -58,18 +58,27 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(),
                           reason="the encoder is a GPU job")
 
 
-# These research rungs have no serving cell.
-@pytest.mark.parametrize("grid,q256", [("E4M3", 1536), ("BF16", 2304)])
-def test_research_selected_export_gate_accepts_reader_range_without_publishing_a_cell(grid, q256):
+# These research rungs have no serving cell for their activation contract.
+@pytest.mark.parametrize(
+    "grid,q256,activation_contract",
+    [("E4M3", 1536, "e4m3_per_row_unfloored_t2"), ("BF16", 2304, None)],
+)
+def test_research_selected_export_gate_accepts_reader_range_without_publishing_a_cell(
+    grid, q256, activation_contract
+):
     from tessera.control import grid_for_name
 
     candidate = grid_for_name(grid)
     with pytest.raises(SystemExit):
-        export.check_recipe(candidate, q256, where=STACK, structure="routed_moe")
+        export.check_recipe(
+            candidate, q256, where=STACK, structure="routed_moe",
+            activation_contract=activation_contract,
+        )
     records = []
     config = ResearchSelectedMoeConfig(max_experts_per_chunk=2,
                                        expected_tensor_parallel_size=2)
     export.check_recipe(candidate, q256, where=STACK, structure="routed_moe",
+                        activation_contract=activation_contract,
                         research_selected=config, research_records=records)
     assert records == [{"target": STACK, "family": "TESSERA_FP8" if grid == "E4M3" else "TESSERA_BF16",
                         "grid": grid, "q256": q256,
@@ -659,25 +668,27 @@ def test_a_packed_stack_is_written_as_canonical_per_expert_wires(
 
 def test_a_stack_at_a_rung_only_the_dense_route_reads_is_refused_before_any_encode(
         tmp_path, monkeypatch):
-    """q256 1536 is inside the E4M3 format row's ``reader_rate_range_q256`` --
-    the DENSE reader's -- and outside every ``routed_moe`` cell's
-    ``rungs_q256``.  The stack must be refused at plan time, by the cells'
-    names, before the first expert is encoded (this test never needs a GPU
-    for that reason).
+    """Under e4m3_per_row_unfloored_t2, q256 1536 is attested for dense but
+    outside every routed_moe T2 cell's ``rungs_q256``. The stack must be
+    refused at plan time, naming only the T2 routed cells (never borrowing T1
+    cells), before the first expert is encoded.
     """
-    routed = export.attested_cells(
+    t1_cells = export.attested_cells(
         "TESSERA_E4M3_K1", "routed_moe", activation_contract="fp8_per_token_dynamic")
     t2_cells = export.attested_cells(
         "TESSERA_E4M3_K1", "routed_moe", activation_contract="e4m3_per_row_unfloored_t2")
-    assert routed and t2_cells and all(1536 not in cell["rungs_q256"] for cell in routed)
+    assert t1_cells and t2_cells and all(1536 not in cell["rungs_q256"] for cell in t2_cells)
     with pytest.raises(SystemExit) as caught:
-        _export(tmp_path, monkeypatch, _checkpoint(), {STACK: {"grid": "E4M3", "q256": 1536}})
+        _export(
+            tmp_path, monkeypatch, _checkpoint(),
+            {STACK: {"grid": "E4M3", "q256": 1536, "activation_contract": "e4m3_per_row_unfloored_t2"}},
+        )
     message = str(caught.value)
     assert STACK in message, message
-    for cell in routed:
-        assert cell["id"] in message, message
     for cell in t2_cells:
-        assert cell["id"] not in message, message
+        assert f"{cell['id']} (" in message, message
+    for cell in t1_cells:
+        assert f"{cell['id']} (" not in message, message
     assert not (tmp_path / "out").exists()
 
 
