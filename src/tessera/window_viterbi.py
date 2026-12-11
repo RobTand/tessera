@@ -50,10 +50,19 @@ from pathlib import Path
 import shutil
 import sys
 import threading
+import weakref
 
 import torch
 
-from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk, window_chunk_bytes
+from .window_cost import (
+    WindowCost,
+    require_float32_default_dtype,
+    require_window_chunk,
+    traceback_dtype,
+    traceback_row_bytes,
+    window_chunk,
+    window_chunk_bytes,
+)
 
 __all__ = [
     "IndexedWindowTable",
@@ -247,8 +256,37 @@ def _cuda_ext(device):
 _A1_R4_BC4_MIN_CTAS_PER_SM = 2
 
 
-def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int) -> int:
-    """Columns per CTA for the CUDA C++ kernel, derived from ``sm_count``.
+def _cuda_smem_bytes(cuda_kind: str, rate: int, bc: int) -> int:
+    """Per-block shared memory bytes required by ``window_viterbi.cu`` for ``(cuda_kind, rate, bc)``.
+
+    Mirrors ``FanSpec::SMEM_BYTES`` for the dynamic-smem low-rate kernels (> 48 KiB);
+    every other compiled arm fits inside the universal 48 KiB static per-block limit.
+    """
+    if cuda_kind == "a1" and rate == 1:
+        return 2 * bc * (1 << (14 - 1)) * 4                   # 65,536 B at BC=1
+    if cuda_kind == "a2_u8" and rate <= 2:
+        table_bytes = (1 << 14) + 256 * 8                     # 18,432 B code table + float2[256]
+        return table_bytes + 2 * bc * (1 << (14 - rate)) * 4  # 83,968 B (R=1 or R=2 BC=2), 51,200 B (R=2 BC=1)
+    return 48 << 10
+
+
+def _device_max_smem_optin(device) -> "int | None":
+    """Maximum per-block opt-in shared memory on CUDA ``device``, or ``None`` off CUDA."""
+    if torch.device(device).type != "cuda":
+        return None
+    props = torch.cuda.get_device_properties(device)
+    optin = getattr(props, "shared_memory_per_block_optin", None)
+    if isinstance(optin, int) and optin > 0:
+        return optin
+    per_block = getattr(props, "shared_memory_per_block", None)
+    if isinstance(per_block, int) and per_block > 0:
+        return per_block
+    return 48 << 10
+
+
+def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int,
+             *, max_smem: "int | None" = None) -> int:
+    """Columns per CTA for the CUDA C++ kernel, derived from ``sm_count`` and ``max_smem``.
 
     Keeps at least one CTA per SM on narrow widths and scales up to four
     columns per CTA on wide batches (two columns at ``R <= 3``, whose
@@ -257,26 +295,33 @@ def _cuda_bc(cuda_kind: str, rate: int, width: int, sm_count: int) -> int:
     at arity-1 ``R=4``, ``BC=4`` begins at
     ``4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` columns, i.e. at least
     ``_A1_R4_BC4_MIN_CTAS_PER_SM * sm_count`` full four-column groups).
+    When ``max_smem`` is given, narrows ``bc`` by powers of two until the CTA's
+    shared-memory footprint fits the device's opt-in per-block limit.
     """
     sm = max(1, int(sm_count))
     if rate == 1:
-        return 1
-    if rate <= 3:
-        return 2 if width >= 2 * sm else 1
-    if cuda_kind == "a1" and rate == 4:
+        bc = 1
+    elif rate <= 3:
+        bc = 2 if width >= 2 * sm else 1
+    elif cuda_kind == "a1" and rate == 4:
         # BC=4 uses 256-thread double-buffered CTAs (32 KiB static SMEM,
         # MIN_BLOCKS=3).  Below 2 * sm full four-column groups, BC=2 (16 KiB,
         # MIN_BLOCKS=4) doubles CTA count and co-resides better alongside R=3;
         # at width >= 4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm (at least 2 * sm full
         # four-column groups), BC=4 halves FP32 table loads per column.
         if width >= 4 * _A1_R4_BC4_MIN_CTAS_PER_SM * sm:
-            return 4
-        return 2 if width >= sm else 1
-    if width >= 4 * sm:
-        return 4
-    if width >= sm:
-        return 2
-    return 1
+            bc = 4
+        else:
+            bc = 2 if width >= sm else 1
+    elif width >= 4 * sm:
+        bc = 4
+    elif width >= sm:
+        bc = 2
+    else:
+        bc = 1
+    while bc > 1 and max_smem is not None and _cuda_smem_bytes(cuda_kind, rate, bc) > max_smem:
+        bc //= 2
+    return bc
 
 #: The step kernel's working set is two class-minimum buffers of ``width`` columns; this is the
 #: byte budget that sets ``width``.  GB10's L2 is 24 MB and a sixth of it is
@@ -361,6 +406,55 @@ _WINDOW_PLAN_CACHE = 64
 #: encoder workers process units concurrently in one process.  The kernel
 #: cache above is shared because it is read-only; these are not.
 _WINDOW_LOCAL = threading.local()
+class _PlanMap(collections.OrderedDict):
+    """Weak-referenceable per-thread plan map for cross-thread budget accounting."""
+
+
+#: Cross-thread registry of live per-thread plan maps so concurrent encoder
+#: threads share one device budget without leaking if a worker thread exits.
+#: Keyed by object id because ``OrderedDict`` subclasses are unhashable.
+_PLAN_BUDGET_LOCK = threading.Lock()
+_ALL_PLAN_MAPS: dict[int, weakref.ref[_PlanMap]] = {}
+
+
+def _drop_plan_map(map_id: int) -> None:
+    with _PLAN_BUDGET_LOCK:
+        _ALL_PLAN_MAPS.pop(map_id, None)
+
+
+def _device_key(device) -> torch.device:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _retained_bytes_locked(key: torch.device) -> int:
+    total = 0
+    dead = []
+    for map_id, ref in _ALL_PLAN_MAPS.items():
+        plans = ref()
+        if plans is None:
+            dead.append(map_id)
+            continue
+        for p in plans.values():
+            if _device_key(p.device) == key:
+                total += p.buffer_bytes
+    for map_id in dead:
+        _ALL_PLAN_MAPS.pop(map_id, None)
+    return total
+
+
+def _retained_bytes(device) -> int:
+    key = _device_key(device)
+    with _PLAN_BUDGET_LOCK:
+        return _retained_bytes_locked(key)
+
+
+def _thread_retained_bytes(plans, device) -> int:
+    key = _device_key(device)
+    with _PLAN_BUDGET_LOCK:
+        return sum(p.buffer_bytes for p in plans.values() if _device_key(p.device) == key)
 
 
 def _resolve_graph():
@@ -378,8 +472,11 @@ def _resolve_graph():
 def _window_maps():
     plans = getattr(_WINDOW_LOCAL, "plans", None)
     if plans is None:
-        plans = _WINDOW_LOCAL.plans = collections.OrderedDict()
+        plans = _WINDOW_LOCAL.plans = _PlanMap()
         _WINDOW_LOCAL.seen = collections.OrderedDict()
+        map_id = id(plans)
+        with _PLAN_BUDGET_LOCK:
+            _ALL_PLAN_MAPS[map_id] = weakref.ref(plans, lambda _r, mid=map_id: _drop_plan_map(mid))
     return plans, _WINDOW_LOCAL.seen
 
 
@@ -393,9 +490,11 @@ def window_plan_cache_clear() -> None:
     would hand the allocator memory that stream is still reading.
     """
     plans, seen = _window_maps()
-    for plan in plans.values():
+    with _PLAN_BUDGET_LOCK:
+        dropped = list(plans.values())
+        plans.clear()
+    for plan in dropped:
         plan.drain()
-    plans.clear()
     seen.clear()
 
 
@@ -859,7 +958,12 @@ def _select_cuda_kind(device, window_bits: int, rate: int, arity: int,
     if (kind is None or window_bits != 14 or rate not in _CUDA_RATES[kind]
             or _triton_override_active()):
         return None
-    return kind if _cuda_ext(device) is not None else None
+    if _cuda_ext(device) is None:
+        return None
+    max_smem = _device_max_smem_optin(device)
+    if max_smem is not None and _cuda_smem_bytes(kind, rate, 1) > max_smem:
+        return None
+    return kind
 
 
 def has_native_cuda_kernel(device, window_bits: int, rate: int,
@@ -1053,7 +1157,8 @@ class _WindowPlan:
             }
             self.front_all = self.cur = self.nxt = None
             self.bl = self.bc = self.warps = self.scan_unroll = 0
-            self.bbc = _cuda_bc(cuda_kind, rate, width, props.multi_processor_count)
+            self.bbc = _cuda_bc(cuda_kind, rate, width, props.multi_processor_count,
+                                max_smem=_device_max_smem_optin(device))
             self.bbl = low
             self.bbf = self.bwarps = 0
             self.grid = ()
@@ -1158,11 +1263,26 @@ class _WindowPlan:
             wc = None if window_codes is None else window_codes.detach()
             gv = None if grid_vectors is None else grid_vectors.detach()
             if self.owns_input:
+                # Validate every source shape BEFORE queueing any async copy_ so a
+                # malformed weight or table cannot leave a partial write pending.
+                t_view = t.reshape(steps, arity, cols)
+                w_view = None if w is None else w.reshape(steps, arity, cols)
+                if cols > self.cols:
+                    raise ValueError(f"call has {cols} columns, plan holds {self.cols}")
+                if (self.wrows is not None) != (w_view is not None):
+                    raise ValueError("weights presence does not match plan")
+                if self.cuda_kind == "a2_u8":
+                    if (wc is None or gv is None
+                            or tuple(wc.shape) != tuple(self.wcodes.shape)
+                            or tuple(gv.shape) != tuple(self.gvecs.shape)):
+                        raise ValueError("indexed table shape does not match plan")
+                elif v is None or tuple(v.shape) != tuple(self.table.shape):
+                    raise ValueError("table shape does not match plan")
                 # A persistent plan may hold more columns than this call; the
                 # batches never reach past ``cols``.
-                self.tuples[:, :, :cols].copy_(t.reshape(steps, arity, cols))
+                self.tuples[:, :, :cols].copy_(t_view)
                 if self.wrows is not None:
-                    self.wrows[:, :, :cols].copy_(w.reshape(steps, arity, cols))
+                    self.wrows[:, :, :cols].copy_(w_view)
                 if self.cuda_kind == "a2_u8":
                     self.wcodes.copy_(wc)
                     self.gvecs.copy_(gv)
@@ -1283,7 +1403,7 @@ def _plan_cols(cols: int, chunk: int) -> int:
 
 
 def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
-                   cuda_kind=None, gvec_rows: int = 0):
+                   cuda_kind=None, gvec_rows: int = 0, default_chunk: bool = False):
     """The plan this call runs on, and whether it should be captured.
 
     Two rules:
@@ -1305,8 +1425,8 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
     block to block, and a width in the key made each width a new plan, eager
     and uncaptured.  A persistent plan holds ``_plan_cols`` columns and runs
     every call at most that wide; each call loads its own batches into the
-    descriptor (``_WindowPlan.load_ctl``).  A wider call drains the plan and
-    builds its successor, at most once per power of two.
+    descriptor (``_WindowPlan.load_ctl``).  A wider call drains and releases
+    the plan before allocating its successor.
 
     There used to be a third: a call wide enough to run six batches captured
     inside itself and kept nothing.  See ``_WINDOW_GRAPH_MIN_CALLS`` for why
@@ -1314,28 +1434,36 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
     """
     forced = _resolve_graph()
     plans, seen = _window_maps()
-    key = (device, rows, arity, size, rate, chunk, has_weights,
-           cuda_kind, gvec_rows,
+    key = (device, rows, arity, size, rate, None if default_chunk else chunk,
+           has_weights, cuda_kind, gvec_rows,
            _L2_BUDGET, os.environ.get(_SCAN_UNROLL_ENV, ""),
            os.environ.get(_BEST_TILE_ENV, ""))
 
-    def fresh(owns, width, reserve=None):
+    def fresh(owns, width, active_chunk, reserve=None):
         return _WindowPlan(device=device, rows=rows, cols=width, arity=arity,
-                           size=size, rate=rate, chunk=chunk,
+                           size=size, rate=rate, chunk=active_chunk,
                            has_weights=has_weights, owns_input=owns,
                            cuda_kind=cuda_kind, gvec_rows=gvec_rows, reserve=reserve)
 
     if forced is False:
         # Ahead of the lookup on purpose: ``0`` is the eager control, and a
         # plan cached earlier under ``auto`` must not replay a graph behind it.
-        return fresh(False, cols), False
+        return fresh(False, cols, chunk), False
 
-    plan = plans.pop(key, None)
-    if plan is not None and plan.cols >= cols:
-        plans[key] = plan
-        return plan, True
+    with _PLAN_BUDGET_LOCK:
+        plan = plans.pop(key, None)
+        if plan is not None and plan.cols >= cols:
+            plans[key] = plan
+            return plan, True
     if plan is not None:
         plan.drain()                 # too narrow: its successor holds this call
+        plan = None                  # release old buffers BEFORE allocating successor
+        if default_chunk:
+            other_retained = max(0, _retained_bytes(device) - _thread_retained_bytes(plans, device))
+            live_budget = max(0, window_chunk_bytes(device) - other_retained)
+            chunk = window_chunk(rows // arity, size,
+                                 _back_row_bytes(cuda_kind, 1 << rate, size >> rate),
+                                 device, budget_bytes=live_budget)
     else:
         count = seen.get(key, 0) + 1
         seen[key] = count
@@ -1343,19 +1471,26 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
         while len(seen) > _WINDOW_PLAN_CACHE:
             seen.popitem(last=False)
         if forced is None and count < _WINDOW_GRAPH_MIN_CALLS:
-            return fresh(False, cols), False
+            return fresh(False, cols, chunk), False
 
     def reserve(incoming):
-        retained = sum(p.buffer_bytes for p in plans.values()) + incoming
-        while plans and (len(plans) >= _WINDOW_PLAN_CACHE or retained > window_chunk_bytes(device)):
-            _, oldest = plans.popitem(last=False)
-            retained -= oldest.buffer_bytes
+        budget = window_chunk_bytes(device)
+        dev_key = _device_key(device)
+        while True:
+            with _PLAN_BUDGET_LOCK:
+                if not plans:
+                    return
+                if len(plans) < _WINDOW_PLAN_CACHE and _retained_bytes_locked(dev_key) + incoming <= budget:
+                    return
+                _, oldest = plans.popitem(last=False)
             oldest.drain()
+            oldest = None
 
     # Replay can update the buffers outside the inference mode that created them.
     with torch.inference_mode(False), torch.no_grad():
-        plan = fresh(True, _plan_cols(cols, chunk), reserve)
-    plans[key] = plan
+        plan = fresh(True, _plan_cols(cols, chunk), chunk, reserve)
+    with _PLAN_BUDGET_LOCK:
+        plans[key] = plan
     return plan, True
 
 
@@ -1388,6 +1523,8 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     device through the pass. With ``want_sse=False``, the encoder skips the
     accumulator, the chunk sums and the host read. It returns ``None`` for the cost.
     """
+    require_float32_default_dtype()
+    default_chunk = chunk is None
     if chunk is not None:
         chunk = require_window_chunk(chunk)
     device = targets.device
@@ -1404,8 +1541,13 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
 
     has_u8_table = isinstance(vectors, IndexedWindowTable)
     cuda_kind = _select_cuda_kind(device, window_bits, rate, arity, has_u8_table)
-    if chunk is None:
-        chunk = window_chunk(steps, size, _back_row_bytes(cuda_kind, 1 << rate, low), device)
+    if default_chunk:
+        plans, _ = _window_maps()
+        other_retained = max(0, _retained_bytes(device) - _thread_retained_bytes(plans, device))
+        budget_bytes = (max(0, window_chunk_bytes(device) - other_retained)
+                        if other_retained > 0 else None)
+        chunk = window_chunk(steps, size, _back_row_bytes(cuda_kind, 1 << rate, low),
+                             device, budget_bytes=budget_bytes)
     gvec_rows = 256 if cuda_kind == "a2_u8" else 0
     dense_vectors = (
         None if cuda_kind == "a2_u8"
@@ -1415,48 +1557,51 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     plan, wants_graph = _plan_for_call(
         device=device, rows=rows, cols=cols, arity=arity, size=size, rate=rate,
         chunk=chunk, has_weights=weights is not None,
-        cuda_kind=cuda_kind, gvec_rows=gvec_rows)
+        cuda_kind=cuda_kind, gvec_rows=gvec_rows, default_chunk=default_chunk)
+    active_chunk = plan.chunk
     plan.wait_previous()      # a cache hit on another stream must not overwrite
-    plan.bind(targets, dense_vectors, weights,
-              window_codes=vectors._window_codes if cuda_kind == "a2_u8" else None,
-              grid_vectors=vectors._grid_vectors if cuda_kind == "a2_u8" else None)
-    if wants_graph and plan.graph is None:
-        plan.capture(min(plan.width, cols))
+    try:
+        plan.bind(targets, dense_vectors, weights,
+                  window_codes=vectors._window_codes if cuda_kind == "a2_u8" else None,
+                  grid_vectors=vectors._grid_vectors if cuda_kind == "a2_u8" else None)
+        if wants_graph and plan.graph is None:
+            plan.capture(min(plan.width, cols))
 
-    if plan.cuda_kind is None:
-        import triton
+        if plan.cuda_kind is None:
+            import triton
 
-        traceback_kernel = _kernels().traceback
+            traceback_kernel = _kernels().traceback
 
-    states = torch.empty(steps, cols, dtype=torch.long, device=device)
-    b = 0
-    for start in range(0, cols, chunk):
-        n = min(chunk, cols - start)
-        for c0 in range(0, n, plan.width):
-            # A plan wider than this call has the same batches up to the call's
-            # last column, where only the count shrinks.
-            plan.load_ctl(b, min(plan.width, n - c0))
-            b += 1
-            plan.replay()
+        states = torch.empty(steps, cols, dtype=torch.long, device=device)
+        b = 0
+        for start in range(0, cols, active_chunk):
+            n = min(active_chunk, cols - start)
+            for c0 in range(0, n, plan.width):
+                # A plan wider than this call has the same batches up to the call's
+                # last column, where only the count shrinks.
+                plan.load_ctl(b, min(plan.width, n - c0))
+                b += 1
+                plan.replay()
 
-        if plan.cuda_kind is not None:
-            chunk_states = states[:, start:start + n]
-            chunk_states.copy_(plan.states_buf[:, :n])
-            result.record(chunk_states, plan.final_cost[:n])
-        else:
-            # ATen's min breaks a tie on the lower index along either axis.
-            final, state = plan.front_all[:n].min(dim=1)          # [n]
-            tb = 128
-            traceback_kernel[(triton.cdiv(n, tb),)](
-                plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
-                RATE=rate, SHIFT=window_bits - rate, BC=tb,
-                num_warps=4, enable_fp_fusion=False,
-            )
-            result.record(states[:, start:start + n], final)
-    if plan.owns_input:
-        # A persistent plan outlives this call and nothing above waited on
-        # the device, so the last traceback is still reading ``plan.back``
-        # when this returns; the event is what the next cache hit (possibly
-        # on another stream) orders itself behind.
-        plan.record_done()
+            if plan.cuda_kind is not None:
+                chunk_states = states[:, start:start + n]
+                chunk_states.copy_(plan.states_buf[:, :n])
+                result.record(chunk_states, plan.final_cost[:n])
+            else:
+                # ATen's min breaks a tie on the lower index along either axis.
+                final, state = plan.front_all[:n].min(dim=1)          # [n]
+                tb = 128
+                traceback_kernel[(triton.cdiv(n, tb),)](
+                    plan.back, state.to(torch.int32), states, n, cols, steps, low, start,
+                    RATE=rate, SHIFT=window_bits - rate, BC=tb,
+                    num_warps=4, enable_fp_fusion=False,
+                )
+                result.record(states[:, start:start + n], final)
+    finally:
+        if plan.owns_input:
+            # A persistent plan outlives this call and nothing above waited on
+            # the device, so even if bind/capture/replay raises partway through,
+            # the next cache hit (possibly on another stream) orders itself behind
+            # any async writes queued by this call.
+            plan.record_done()
     return states, result.sse()

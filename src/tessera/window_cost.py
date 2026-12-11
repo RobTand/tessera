@@ -1,5 +1,4 @@
 """Window Viterbi column chunks and cost checks shared by the three trellises."""
-import functools
 import math
 
 import torch
@@ -52,44 +51,50 @@ def require_window_chunk(chunk: int) -> int:
     return chunk
 
 
+def require_float32_default_dtype() -> None:
+    """Refuse non-float32 default dtypes before launching fp32 fused kernels."""
+    if torch.get_default_dtype() != torch.float32:
+        raise GrammarError(
+            f"fused window Viterbi accumulates in float32, not default dtype {torch.get_default_dtype()}"
+        )
+
+
 def window_chunk_bytes(device=None) -> int:
-    """The scratch budget of one default chunk, and of the plans a thread keeps, on ``device``.
+    """The live scratch budget of one default chunk, and of retained plans, on ``device``.
 
     Off CUDA it is ``WINDOW_CHUNK_BYTES``. On a CUDA device it is a quarter of
-    the memory ``torch.cuda.mem_get_info`` reports free the first time the
-    process asks, kept per device so that the chunk, and the plan key that
-    holds it, do not move during the process. Two holders draw on the budget:
-    the plans ``window_viterbi._plan_for_call`` keeps, and the scratch of a
-    call that runs on an uncached plan. Window scratch so takes at most half of
-    the free memory, and the pass's other tensors keep the rest. The budget
-    reads the device's memory, not its name, on unified and discrete memory alike.
+    the memory ``torch.cuda.mem_get_info`` currently reports free, rechecked
+    whenever new scratch is sized so later memory pressure shrinks the default
+    chunk instead of exhausting VRAM. The budget reads the device's memory,
+    never a platform name, on unified and discrete memory alike.
     """
     if device is None or torch.device(device).type != "cuda":
         return WINDOW_CHUNK_BYTES
-    return _cuda_chunk_bytes(torch.device(device))
+    return max(0, _cuda_chunk_bytes(torch.device(device)))
 
 
-@functools.lru_cache(maxsize=8)
 def _cuda_chunk_bytes(device) -> int:
     free, _total = torch.cuda.mem_get_info(device)
     return free // 4
 
 
-def window_chunk(steps: int, size: int, back_row_bytes: int, device=None) -> int:
+def window_chunk(steps: int, size: int, back_row_bytes: int, device=None,
+                 *, budget_bytes: int | None = None) -> int:
     """The default chunk: ``WINDOW_CHUNK`` columns, or fewer when their scratch exceeds the budget.
 
     A column's scratch is its traceback (``steps * back_row_bytes``, as the
     path that runs stores it), its int64 state column and one fp32 cost front
-    of ``size`` states. The budget is ``window_chunk_bytes(device)``. The chunk
-    is at least one column.
+    of ``size`` states. The budget is ``window_chunk_bytes(device)`` unless
+    ``budget_bytes`` is supplied explicitly. The chunk is at least one column.
 
     ``traceback_bits`` gives the stored predecessor: native CUDA packs R bits
     at R <= 2, a nibble at R <= 4 and int16 at R >= 9, where the reference
     stores one byte, one byte and int32. Different chunk limits preserve
     states but can change how the SSE sum rounds.
     """
+    budget = window_chunk_bytes(device) if budget_bytes is None else max(0, int(budget_bytes))
     column = steps * (back_row_bytes + 8) + 4 * size
-    return max(1, min(WINDOW_CHUNK, window_chunk_bytes(device) // column))
+    return max(1, min(WINDOW_CHUNK, budget // column))
 
 
 class WindowCost:

@@ -231,10 +231,40 @@ def test_cuda_bc_r4_moves_to_bc4_only_when_each_sm_gets_two_ctas():
         assert wv._cuda_bc("a1", 4, sm - 1, sm) == narrow
 
 
+def test_cuda_smem_optin_gates_low_rate_routing_and_bc(monkeypatch):
+    """Per-block opt-in shared memory gates native routing and caps BC (e.g. Turing 64 KiB)."""
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: object())
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    cuda0 = torch.device("cuda", 0)
+    # Turing (sm_75): 65,536 B opt-in fits a1 R=1 (64 KiB) and a2_u8 R=2 BC=1 (50 KiB),
+    # but refuses a2_u8 R=1 (82 KiB -> Triton fallback) and caps a2_u8 R=2 to BC=1.
+    turing = SimpleNamespace(multi_processor_count=40, shared_memory_per_block=49152,
+                             shared_memory_per_block_optin=65536)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: turing)
+    assert wv._select_cuda_kind(cuda0, 14, 1, 1, False) == "a1"
+    assert wv._select_cuda_kind(cuda0, 14, 1, 2, True) is None
+    assert wv._select_cuda_kind(cuda0, 14, 2, 2, True) == "a2_u8"
+    assert wv._cuda_bc("a2_u8", 2, 512, turing.multi_processor_count,
+                       max_smem=wv._device_max_smem_optin(cuda0)) == 1
+    # Ampere / Blackwell: 101,376 B opt-in admits every low-rate arm including BC=2.
+    ampere = SimpleNamespace(multi_processor_count=48, shared_memory_per_block=49152,
+                             shared_memory_per_block_optin=101376)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: ampere)
+    assert wv._select_cuda_kind(cuda0, 14, 1, 1, False) == "a1"
+    assert wv._select_cuda_kind(cuda0, 14, 1, 2, True) == "a2_u8"
+    assert wv._select_cuda_kind(cuda0, 14, 2, 2, True) == "a2_u8"
+    assert wv._cuda_bc("a2_u8", 2, 512, ampere.multi_processor_count,
+                       max_smem=wv._device_max_smem_optin(cuda0)) == 2
+
+
 def _cols_for(kind: str, rate: int, bc: int, sm: int) -> int:
-    """A column count whose batch width selects ``bc`` for ``(kind, rate)`` on ``sm`` SMs."""
+    """A column count whose batch width (including persistent-plan rounding) selects ``bc``."""
     if bc == 1:
-        return max(1, sm - 1)
+        if sm <= 1:
+            return 1
+        # Keep the largest power of two strictly below sm so _plan_cols rounding stays at bc=1.
+        return 1 << ((sm - 1).bit_length() - 1)
     if bc == 2:
         return 2 * sm + 1
     return (4 * wv._A1_R4_BC4_MIN_CTAS_PER_SM if (kind, rate) == ("a1", 4) else 4) * sm + 5
@@ -243,16 +273,22 @@ def _cols_for(kind: str, rate: int, bc: int, sm: int) -> int:
 def _shape(monkeypatch, kind: str, rate: int, bc: int, tail: bool) -> tuple[int, int]:
     """``(cols, chunk)`` that run the ``(kind, rate, bc)`` launch shape, with a 60-column tail batch."""
     dev = torch.device("cuda")
-    sm = torch.cuda.get_device_properties(dev).multi_processor_count
+    props = torch.cuda.get_device_properties(dev)
+    sm = props.multi_processor_count
+    max_smem = wv._device_max_smem_optin(dev)
     base = _cols_for(kind, rate, bc, sm)
     low = (1 << 14) >> rate
     # High-SM GPUs with small L2 (e.g. 108 SMs / 40 MiB L2) cap R=4 width below
     # 8 * sm under the default L2 budget; raise the test-local budget so the
     # fixture always reaches the intended (rate, bc) specialization.
-    monkeypatch.setattr(wv, "_L2_BUDGET", max(wv._l2_budget(dev), base * 2 * low * 4))
     cols, chunk = (base + 60, base) if tail else (base, max(base, 512))
-    width = wv._layout(dev, low, cols, chunk)[1]
-    assert wv._cuda_bc(kind, rate, width, sm) == bc, (kind, rate, bc, cols, chunk, width)
+    plan_cols = wv._plan_cols(cols, chunk)
+    monkeypatch.setattr(wv, "_L2_BUDGET", max(wv._l2_budget(dev), max(base, plan_cols) * 2 * low * 4))
+    for w_cols in (cols, plan_cols):
+        width = wv._layout(dev, low, w_cols, chunk)[1]
+        assert wv._cuda_bc(kind, rate, width, sm, max_smem=max_smem) == bc, (
+            kind, rate, bc, cols, plan_cols, chunk, width
+        )
     return cols, chunk
 
 

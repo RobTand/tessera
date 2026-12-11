@@ -116,33 +116,143 @@ GIB = 1 << 30
 
 @pytest.mark.parametrize("free,total,blocks", [
     (112 * GIB, 120 * GIB, 1),    # unified memory: one 32-column LDLQ block in one chunk
-    (15 * GIB, 16 * GIB, 3),      # a 16 GB card: 15 columns, the 4 GiB constant's 16
-    (7 * GIB, 8 * GIB, 5),        # an 8 GB card: below the 4 GiB constant
+    (15 * GIB, 16 * GIB, 3),      # a 16 GB card: 15 columns, under the 4 GiB constant's 16
+    (7 * GIB, 8 * GIB, 5),        # an 8 GB card: 7 columns
+    (6 * GIB, 8 * GIB, 6),        # tighter free memory: 6 columns
 ])
 def test_a_cuda_budget_is_a_quarter_of_the_memory_its_device_reports_free(monkeypatch, free,
                                                                            total, blocks):
-    """The CUDA chunk budget reads the device's memory once, never its name or a constant.
+    """The CUDA chunk budget reads live free memory, never a platform name or stale snapshot.
 
-    One query per device and process keeps the chunk, and the plan key that holds
-    it, fixed while the pass allocates. ``blocks`` is the number of chunks a
-    32-column ``lm_head`` block takes on the a1 R = 1 kernel (1024-byte rows).
+    ``blocks`` is the number of chunks a 32-column ``lm_head`` block takes on the
+    a1 R = 1 kernel (1024-byte rows).
     """
     dev = torch.device("cuda", 0)
-    asked = []
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (asked.append(device), (free, total))[1])
-    window_cost._cuda_chunk_bytes.cache_clear()
-    try:
-        budget = window_cost.window_chunk_bytes(dev)
-        chunk = window_cost.window_chunk(LM_HEAD_ROWS, 1 << L, 1024, dev)
-        assert window_cost.window_chunk_bytes(dev) == budget == free // 4
-        assert asked == [dev]
-    finally:
-        window_cost._cuda_chunk_bytes.cache_clear()
+    current = [free]
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (current[0], total))
+    budget = window_cost.window_chunk_bytes(dev)
+    chunk = window_cost.window_chunk(LM_HEAD_ROWS, 1 << L, 1024, dev)
+    assert budget == free // 4
     column = _column_bytes(LM_HEAD_ROWS, L, 1, native=True)
     assert chunk * column <= budget < (chunk + 1) * column
     assert -(-32 // chunk) == blocks
+    # Later memory pressure shrinks the live default chunk rather than reusing a stale sample.
+    current[0] = 6 * GIB
+    assert window_cost.window_chunk_bytes(dev) == (6 * GIB) // 4
+    assert window_cost.window_chunk(LM_HEAD_ROWS, 1 << L, 1024, dev) == 6
     for off_cuda in (None, torch.device("cpu"), torch.device("meta")):
         assert window_cost.window_chunk_bytes(off_cuda) == window_cost.WINDOW_CHUNK_BYTES
+
+
+def test_r1_codex_regressions_default_dtype_bind_growth_and_concurrent_budget(monkeypatch):
+    """Regression coverage for #2957 Codex R1 P0-1, P0-2, P1-3 and P1-4 on CPU."""
+    from types import SimpleNamespace
+    import threading
+    import weakref
+
+    # P0-1: float64 default dtype must route impl="auto" to reference and fail closed on fused.
+    prev_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        targets = torch.tensor([[4096.0], [1.0]], dtype=torch.float32)
+        table = torch.zeros(1 << 4, 1, dtype=torch.float32)
+        table[2, 0] = 1.0
+        st, _ = encode.viterbi_window(targets, table, 4, 1, impl="auto")
+        assert st.squeeze(1).tolist() == [1, 2]
+        with pytest.raises(GrammarError, match="float32"):
+            wv.viterbi_window_fused(targets, table, 4, 1)
+    finally:
+        torch.set_default_dtype(prev_dtype)
+
+    # P0-2 & P1-3: bind pre-validates shapes before copying, records completion on error,
+    # and plan growth releases old plan buffers BEFORE allocating the successor.
+    class Ext:
+        def viterbi_a1_fused(self, tuples, wrows, table, ctl, back, states, final, rate, width, bc):
+            goff, loff, m = ctl.tolist()
+            states[:, loff:loff + m] = 0
+            final[loff:loff + m] = 0.0
+
+    done_calls = []
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: Ext())
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    monkeypatch.setattr(wv._WindowPlan, "capture", lambda plan, *m: None)
+    monkeypatch.setattr(wv._WindowPlan, "record_done", lambda plan: done_calls.append(id(plan)))
+    monkeypatch.setattr(wv._WindowPlan, "drain", lambda plan: None)
+    wv.window_plan_cache_clear()
+    try:
+        vectors = torch.zeros(1 << L, 1)
+        wv.viterbi_window_fused(torch.ones(4, 16), vectors, L, 2, weights=torch.ones(4, 16), chunk=32)
+        plan, = wv._window_maps()[0].values()
+        plan.tuples.fill_(7.0)
+        before_done = len(done_calls)
+        with pytest.raises(RuntimeError):
+            wv.viterbi_window_fused(torch.full((4, 8), 3.0), vectors, L, 2,
+                                    weights=torch.ones(3, 8), chunk=32)
+        assert torch.equal(plan.tuples, torch.full_like(plan.tuples, 7.0)), \
+            "failed bind must not queue a target copy before validating weights"
+        assert len(done_calls) == before_done + 1, \
+            "persistent plan must record completion even when bind raises"
+
+        # P1-3: old traceback buffer must be dead BEFORE successor allocates via torch.empty.
+        old_ref = weakref.ref(plan.back)
+        del plan
+        real_empty = torch.empty
+        saw_dead_before_alloc = []
+
+        def checked_empty(*args, **kwargs):
+            saw_dead_before_alloc.append(old_ref() is None)
+            return real_empty(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "empty", checked_empty)
+            wv.viterbi_window_fused(torch.ones(4, 17), vectors, L, 2,
+                                    weights=torch.ones(4, 17), chunk=32)
+        assert saw_dead_before_alloc and saw_dead_before_alloc[0], \
+            "old plan must be released before allocating its wider successor"
+    finally:
+        wv.window_plan_cache_clear()
+
+    # P1-4: default-chunk cache hit stays stable when live free memory dips slightly,
+    # and cross-thread reservations subtract from another thread's available default budget.
+    wv.window_plan_cache_clear()
+    dev = torch.device("cpu")
+    try:
+        column = _column_bytes(4, L, 2, native=True)
+        # First thread caches a persistent plan, recording its retained bytes on device.
+        plan_t1, _ = wv._plan_for_call(
+            device=dev, rows=4, cols=16, arity=1, size=1 << L, rate=2,
+            chunk=32, has_weights=False, cuda_kind="a1", default_chunk=True)
+        assert wv._retained_bytes(dev) == plan_t1.buffer_bytes
+        # A second call with default_chunk=True and a smaller transient chunk still hits plan_t1.
+        plan_hit, _ = wv._plan_for_call(
+            device=dev, rows=4, cols=12, arity=1, size=1 << L, rate=2,
+            chunk=6, has_weights=False, cuda_kind="a1", default_chunk=True)
+        assert plan_hit is plan_t1 and plan_hit.chunk == 32
+        # A concurrent second thread sees thread 1's retained bytes against the shared device cap.
+        other_chunks = []
+
+        def worker():
+            wv.window_plan_cache_clear()
+            plans_t2, _ = wv._window_maps()
+            other_ret = max(0, wv._retained_bytes(dev)
+                            - wv._thread_retained_bytes(plans_t2, dev))
+            assert other_ret == plan_t1.buffer_bytes
+            budget = max(0, (plan_t1.buffer_bytes + 3 * column) - other_ret)
+            other_chunks.append(window_cost.window_chunk(4, 1 << L, 1024,
+                                                         dev, budget_bytes=budget))
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join(timeout=10)
+        assert not t.is_alive() and other_chunks == [3]
+    finally:
+        wv.window_plan_cache_clear()
+        assert wv._retained_bytes(dev) == 0
 
 
 @pytest.mark.parametrize("entry", ["encode", "fused"])

@@ -8161,7 +8161,13 @@ A 1024-thread CTA double-buffers its class minima in dynamic shared memory
 82 KiB with the 18 KiB code table at `a2_u8` R = 1 and at R = 2 `BC = 2`, and
 50 KiB at `a2_u8` R = 2 `BC = 1`. A `static_assert` holds each spec under the
 99 KiB per-block opt-in of sm_86, sm_89, sm_120 and sm_121, and
-`__launch_bounds__(1024, 1)` leaves 64 registers a thread. R = 1 runs one
+`__launch_bounds__(1024, 1)` leaves 64 registers a thread. Before selecting a
+native kernel or `BC`, Python checks the device's `shared_memory_per_block_optin`
+(`_cuda_smem_bytes`), narrowing `a2_u8` R = 2 to `BC = 1` (50 KiB) or falling
+back to Triton when even `BC = 1` exceeds the limit (e.g. Turing's 64 KiB for
+`a2_u8` R = 1). Automatic dispatch routes non-FP32 default dtypes
+(`torch.get_default_dtype() != torch.float32`) to the reference path, and
+explicit fused calls fail closed by name. R = 1 runs one
 column per CTA. At `lm_head` the default chunk under the 4 GiB budget rises
 from 2 columns (Triton) to 16 at `a1` R = 1, from 8 (nibble rows) to 16 at
 `a1` R = 2, and from 4 and 8 (Triton) to 33 at `a2_u8` R = 1 and 2. Not measured: the speedup, and execution on any GPU;
@@ -8172,23 +8178,25 @@ must execute.
 **A CUDA device budgets its own window scratch (2026-12-11, tessera#2957).**
 The fixed 4 GiB budget held `lm_head` at R = 1 to two columns a chunk on
 GB10's 120 GiB of unified memory: two CTAs on 48 SMs, sixteen chunks for each
-32-column LDLQ block. `window_cost.window_chunk_bytes(device)` is now the one
-budget for the default chunk and for the plans a thread keeps. Off CUDA it
-is `WINDOW_CHUNK_BYTES`. On CUDA it is a quarter of the free memory that
-`torch.cuda.mem_get_info` reports at the process's first call, kept per
-device, so neither the chunk nor the plan key that holds it moves while the
-pass allocates. The quarter follows from two holders: the retained plans,
-which `_plan_for_call` keeps inside one budget, and the scratch of a call on
-an uncached plan. Window scratch so takes at most half of the free memory.
-That split is a policy choice, not a measurement. The budget reads memory,
+32-column LDLQ block. `window_cost.window_chunk_bytes(device)` is now the live
+budget for default chunks and retained plans. Off CUDA it is
+`WINDOW_CHUNK_BYTES`. On CUDA it reads a quarter of the memory
+`torch.cuda.mem_get_info` currently reports free whenever new scratch is sized,
+and `_plan_for_call` tracks retained plan bytes across threads per device so
+concurrent encoder workers share that device allowance rather than multiplying
+it. Default-chunk persistent plan keys omit the transient chunk count so
+steady-state hits replay without cache thrashing while misses and plan growths
+recheck live free memory (shrinking the physical chunk under later VRAM
+pressure instead of OOMing). The budget reads memory,
 never a platform name. With 112 GiB free, an `lm_head` a1 R = 1 chunk is 117
-columns (a 32-column block in one chunk); with 7 GiB free it is 7, under the
-old constant's 16. Both entry points pass the targets' device. The encoder
-asks for no SSE (`want_sse=False`), so the chunk moves no state and no
-shipped byte. A caller that asks for the SSE gets a float whose rounding
-follows the chunk, so it follows the free memory at the first call.
-`tests/test_window_chunk.py` pins the derivation on injected memory figures
-and the entry points' device on CPU. Its CUDA tests inject the 4 GiB budget.
+columns (a 32-column block in one chunk); with 6 GiB free it shrinks to 6
+columns (7 GiB free: 7, under the old constant's 16). Both entry points pass
+the targets' device. The encoder asks for no SSE (`want_sse=False`), so the
+chunk moves no state and no shipped byte. A caller that asks for the SSE gets a
+float whose rounding follows the chunk.
+`tests/test_window_chunk.py` pins the live derivation on injected memory
+figures, cross-thread reservation accounting, and the entry points' device on
+CPU. Its CUDA tests inject the 4 GiB budget.
 Not measured: peak memory of a whole pass under the new budget.
 
 **One persistent window plan holds every width of its shape (2026-12-11,
@@ -8199,14 +8207,17 @@ each width was a new shape: eager on its first call, then a separate capture.
 On GB10 `in_proj_qkvz` encoded at q256 384 in 12.78 s, against 8.36 s at
 q256 256. `_plan_for_call` now keys a plan without its width. A persistent
 plan holds `_plan_cols(cols, chunk)` columns: the next power of two, or whole
-chunks if that is fewer. Every call no wider than that runs on it, and a
-wider call drains it and builds its successor, so a shape builds at most one
-plan per power of two. A call narrower than its plan runs the plan's
-descriptor rows up to its last column. These are the rows `_layout` gives
-the call's own width, and only the last row's count shrinks.
-`_WindowPlan.load_ctl` writes that count into `ctl` with a device fill, with
-no upload and no host sync. `bind` copies the call's columns into the first
-`cols` of the plan's inputs, and `capture` warms on the call's first
+chunks if that is fewer. Every call no wider than that runs on it; a wider
+call drains and releases the old plan before allocating its successor (so old
+and new tracebacks do not overlap in VRAM), rebuilding at most once per power
+of two while `cols <= chunk` (or per whole-chunk step once `cols > chunk`). A
+call narrower than its plan runs the plan's descriptor rows up to its last
+column. These are the rows `_layout` gives the call's own width, and only the
+last row's count shrinks. `_WindowPlan.load_ctl` writes that count into `ctl`
+with a device fill, with no upload and no host sync. `bind` validates every
+source shape before queueing any async copy into the first `cols` of the plan's
+inputs, `viterbi_window_fused` records the completion event in a `finally`
+block even on error exits, and `capture` warms on the call's first
 descriptor. The kernels index columns at the plan's stride and read only
 active columns, so the columns past a call's own are never read. The 18
 Qwen4 MoE rungs now share 26 native plans across both row counts, not 30.

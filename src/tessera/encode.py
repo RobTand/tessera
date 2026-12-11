@@ -1162,9 +1162,12 @@ def viterbi_window(
                 and targets.is_cuda and has_native_cuda_kernel(device, window_bits, rate, vectors)
             )
         if targets.is_cuda and fused_available() and wanted:
-            return viterbi_window_fused(targets, vectors, window_bits, rate,
-                                        weights=weights, chunk=chunk,
-                                        want_sse=want_sse, nonfinite=nonfinite)
+            if impl == "auto" and torch.get_default_dtype() != torch.float32:
+                pass  # reference accumulates in the default dtype; match _viterbi_window_cpu
+            else:
+                return viterbi_window_fused(targets, vectors, window_bits, rate,
+                                            weights=weights, chunk=chunk,
+                                            want_sse=want_sse, nonfinite=nonfinite)
         if impl == "fused":
             raise GrammarError(
                 "the fused window Viterbi is a CUDA path and needs triton; "
