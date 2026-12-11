@@ -39,7 +39,13 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({key: dict(grid=grid, q256=q256), "lm_head.weight": "PASSTHROUGH"}))
     monkeypatch.setattr(export_serving.time, "strftime", lambda *args: "2026-01-01T00:00:00")
-    run_export(monkeypatch, src, out, plan, "--stock-twin", twin)
+    capture_options = []
+    if owner == "model.embed_tokens":
+        capture = tmp_path / "hessian.pt"
+        torch.save({"H": {"other.projection": torch.eye(64)}, "provenance": {
+            "text_sha256": "a" * 64, "fit_ids_sha256": "b" * 64, "fit_tokens": 32}}, capture)
+        capture_options = ["--hessian", capture]
+    run_export(monkeypatch, src, out, plan, "--stock-twin", twin, *capture_options)
     reference = tmp_path / "fresh"
     reference_twin = tmp_path / "fresh-twin"
     out.rename(reference)
@@ -59,8 +65,7 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
         historical = load_historical_producer(package, seal)
     identity = export_serving.cached_input_identity(historical, weight, key, None, export_serving.grid_for(grid), q256)
     assert identity["calibration"] is None
-    record = cached_unit.make_unit_record(member.blob, identity, filename=path.name)
-    record["file"] = str(path)
+    record = cached_unit.make_unit_record(member.blob, identity, filename=str(path))
     cache = tmp_path / "receipts" / "manifest.json"
     cache.parent.mkdir()
     manifest = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {owner: record}}
@@ -73,7 +78,7 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
                 "manifest": {"path": str(child), "sha256": hashlib.sha256(child.read_bytes()).hexdigest()},
                 "producer_package": {"path": str(package), "sha256": seal}}]}
         cache.write_text(json.dumps(doc))
-        run_export(monkeypatch, src, destination, plan, "--cached-units", cache, *extra)
+        run_export(monkeypatch, src, destination, plan, "--cached-units", cache, *capture_options, *extra)
 
     monkeypatch.setattr(embedding_export, "encode_linear", lambda *a, **kw: pytest.fail("embedding re-encoded"))
     adopt(out, "--stock-twin", twin)
@@ -99,6 +104,10 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
         patch.setattr(embedding_export, "read_unit_artifact", refuse_decode)
         with pytest.raises(ValueError, match="embedding decode failed"):
             adopt(tmp_path / "verify-without-twin")
+    with monkeypatch.context() as patch:
+        patch.delitem(manifest["units"], owner)
+        with pytest.raises(ValueError, match="coverage.*missing"):
+            adopt(tmp_path / "missing-embedding")
     for index, (field, changed, reason) in enumerate((
             ("source", {**identity["source"], "sha256": "0" * 64}, "source identity"),
             ("calibration", {}, "calibration identity"),

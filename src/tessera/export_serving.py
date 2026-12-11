@@ -185,7 +185,7 @@ from tessera.serving.contract import (  # noqa: E402
     format_entry, load_serving_contract, mapped_head_owner, offered_head_owners, output_partitions,
     require_head_source_names, require_stock_target_names)
 from tessera.errors import GrammarError
-from tessera.embedding_export import encode_embedding, is_embedding_weight, plan_embedding
+from tessera.embedding_export import encode_embedding, is_embedding_weight, pack_embedding, plan_embedding
 from tessera.metadata import (FP8_T2, MOE_OWNER, MOE_ROUTER, SUPPORTED_QUANT_METHODS, activation_quant_method, fused_module,
                               module_activation_contract, requires_input_global_scale, routed_native_library)
 from tessera.serving.dense_ownership import (  # noqa: E402
@@ -2351,11 +2351,17 @@ def project_expert_plan(source_shapes: dict, source_config: dict,
     return json.loads(json.dumps({"schema": "tessera.expert_projection.v1", "stacks": result}))
 
 
-def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict):
-    """Verify the exact campaign unit and frame it without another encode."""
+def _accept_cached_unit(blob, record, expected_identity, producer):
     from tessera.cached_unit import verify_cached_unit
 
-    accepted = verify_cached_unit(blob, record, expected_identity)
+    if producer is not None:
+        producer.verify(blob, record, expected_identity)
+    return verify_cached_unit(blob, record, expected_identity)
+
+
+def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict, *, producer=None):
+    """Verify the exact campaign unit and frame it without another encode."""
+    accepted = _accept_cached_unit(blob, record, expected_identity, producer)
     projection = expected_identity["projection"]
     return accepted, pack_fused([(projection["projection"], projection["rows"], accepted.blob)])
 
@@ -2678,24 +2684,12 @@ class JoinedExpertEncode:
 
 
 class CachedExpertIntake:
-    """Cached expert units read, digested, verified and framed on a thread pool,
-    committed on the caller's thread in the order the shard loop writes them.
+    """Read cached units ahead and return them in export order.
 
-    The serial loop was the defect (tessera#497): one unit at a time, each a
-    source slice off the checkpoint, the cached wire off the bundle, a sha256
-    of both and a parse, with nineteen cores idle.  Every one of those steps
-    is a file read or a ``hashlib``/tensor op that releases the GIL, so the
-    per-unit work runs on ``threads`` workers, ahead of the caller by at most
-    ``window_units`` units and ``window_bytes`` of estimated resident bytes,
-    across shard boundaries.  ``take`` hands back the next unit in task
-    order -- the caller's order -- so the shard payload, the records and the
-    manifest are built exactly as the serial loop built them; a worker's
-    refusal surfaces at the ``take`` for its unit, in that order, as the same
-    exception.
-
-    One ``safe_open`` handle per source shard, shared by the workers (the
-    handle is mmap-backed and ``get_tensor`` on it is concurrency-safe) and
-    closed once the caller has taken the shard's last unit.
+    An expert task borrows a source shard and verifies its projected weight
+    on the worker. A task with no shard reads a dense or embedding blob while
+    the caller reads the weight. Both use the same unit and byte limits.
+    A unit larger than the byte window runs alone.
     """
 
     def __init__(self, open_shard, tasks: list, work, *, threads: int,
@@ -2720,12 +2714,15 @@ class CachedExpertIntake:
         self._pending = collections.deque()
         self._in_flight_bytes = 0
         self._next_submit = 0
+        self._primed_source = False
         self._next_take = 0
         self._remaining_per_shard = collections.Counter(shard for shard, _name, _unit in tasks)
         self.peak_in_flight_units = 0
         self.peak_in_flight_bytes = 0
 
-    def handle(self, shard: str):
+    def handle(self, shard: str | None):
+        if shard is None:  # This task reads only a cached blob.
+            return None
         with self._handle_lock:
             handle = self._handles.get(shard)
             if handle is None:
@@ -2733,24 +2730,7 @@ class CachedExpertIntake:
             return handle
 
     def prime(self):
-        """Run the first unit on the caller's thread before any worker starts.
-
-        The first cached unit is the one that witnesses the committed Hessian
-        identity and warms every per-process memo (encoder fixture identity,
-        producer source seal, capture seal); doing it here keeps those
-        first-use paths off the pool.
-        """
-        if self.tasks and self._next_submit == 0:
-            shard, name, unit = self.tasks[0]
-            future = Future()
-            try:
-                future.set_result(self.work(self.handle(shard), shard, name, unit))
-            except BaseException as error:
-                future.set_exception(error)
-            size = self.estimate(unit)
-            self._pending.append((0, future, size))
-            self._in_flight_bytes += size
-            self._next_submit = 1
+        """Start reads before the caller opens the first source shard."""
         self._fill()
 
     def _fill(self):
@@ -2761,7 +2741,15 @@ class CachedExpertIntake:
             if self._pending and self._in_flight_bytes + size > self.window_bytes:
                 break
             future = None
-            if shard not in self._unopened:
+            if shard is not None and not self._primed_source:
+                # Establish the first expert's Hessian witness before other experts run.
+                self._primed_source = True
+                future = Future()
+                try:
+                    future.set_result(self.work(self.handle(shard), shard, name, unit))
+                except BaseException as error:
+                    future.set_exception(error)
+            elif shard not in self._unopened:
                 try:
                     future = self._pool.submit(self.work, self.handle(shard), shard, name, unit)
                 except Exception:
@@ -2774,11 +2762,11 @@ class CachedExpertIntake:
         self.peak_in_flight_units = max(self.peak_in_flight_units, len(self._pending))
         self.peak_in_flight_bytes = max(self.peak_in_flight_bytes, self._in_flight_bytes)
 
-    def take(self, shard: str, name: str, unit: dict):
+    def take(self, shard: str | None, name: str, unit: dict | str):
         """The result for exactly the next task, which must be this unit."""
         index = self._next_take
         if index >= len(self.tasks) or self.tasks[index] != (shard, name, unit):
-            raise SystemExit(f"cached intake order broke at {unit.get('tensor')}: "
+            raise SystemExit(f"cached intake order broke at {name}: "
                              "the shard loop asked for a unit out of task order")
         self._fill()
         taken, future, size = self._pending.popleft()
@@ -2823,6 +2811,7 @@ class CachedExpertIntake:
         # Queued units are dropped; a unit already on a worker finishes, so no
         # handle is closed under a worker's borrow of it.
         self._pool.shutdown(wait=True, cancel_futures=True)
+        self._pending.clear()
         for shard in list(self._handles):
             self._close_handle(shard)
 
@@ -3121,7 +3110,8 @@ def _main(resources):
                     help="closed exact-unit cache manifest for every planned expert; "
                          "missing/unmeasured units refuse, with no re-encode fallback")
     cache_options.add_argument("--cached-units", type=Path, default=None,
-                    help="closed exact-unit cache manifest for every planned dense and expert unit; "
+                    help="closed exact-unit cache manifest for all dense and expert units and an optional "
+                         "selected untied input embedding; "
                          "requires whole source tensors for dense roles, with no re-encode fallback")
     cache_options.add_argument("--encode-dense-only", action="store_true",
                     help="write a dense role cache to a fresh output directory, then exit")
@@ -3150,7 +3140,7 @@ def _main(resources):
                          "the manifest's cached_units.hessian_identity block; never an "
                          "identity input, since the accepted bytes are the same either way.")
     ap.add_argument("--cached-intake-threads", type=int, default=None,
-                    help="workers for the cached expert intake (source slice, wire read, "
+                    help="workers for cached blob reads and expert intake (source slice, "
                          "digests, verify, framing); default one per CPU this process may "
                          "run on. The commit order is the shard loop's whatever the count.")
     ap.add_argument("--cached-intake-window-bytes", type=int, default=DEFAULT_INTAKE_WINDOW_BYTES,
@@ -3980,12 +3970,19 @@ def _main(resources):
         raise SystemExit("--dense-cache requires --cached-expert-units for the planned experts")
     if args.cached_expert_units is not None and not cache_unit_names:
         raise SystemExit("--cached-expert-units requires a nonempty explicit expert stack plan")
+    optional_units = set()
     if args.cached_units is not None:
         padded = sorted(module for module, parts in partitions.items() if any(p.padding_rows for p in parts))
         if padded:
             raise SystemExit(f"--cached-units cannot adopt unpadded NoPE source wires: {padded}")
         cache_unit_names.update(dense_role_unit_key(part, plan[part.tensor][2])
                                 for parts in partitions.values() for part in parts)
+        if embedding is not None:
+            # Dense/expert bundles that predate embedding intake encode it fresh.
+            if cache_unit_names:
+                optional_units.add(embedding.owner)
+            else:
+                cache_unit_names.add(embedding.owner)
     cache_path = args.cached_units or args.cached_expert_units
     cache_scope = "cached_units" if args.cached_units is not None else "cached_expert_units"
     if cache_path is not None and not cache_unit_names:
@@ -4195,7 +4192,7 @@ def _main(resources):
             dense_cache = CachedUnitBundle(document, args.dense_cache.parent, dense_keys, source)
     if cache_path is not None:
         cached_units = CachedUnitBundle(read_manifest(cache_path),
-                                        cache_path.parent, cache_unit_names, source,
+                                        cache_path.parent, cache_unit_names, source, optional_units=optional_units,
                                         encoder_source_proof_mode=args.cached_encoder_source_proof_mode,
                                         authority=producer_authority)
         if cached_units.producer_packages and args.cached_producer_package is not None:
@@ -4328,25 +4325,32 @@ def _main(resources):
     moe_total = sum(len(units) for units in expert_units.values())
     moe_done = 0
 
-    # THE CACHED EXPERT INTAKE runs ahead of the shard loop on a pool (see
-    # CachedExpertIntake); the loop below takes each unit back in its own
-    # order.  Task order is the loop's: shards sorted, names in shard order,
-    # units in plan order.
+    # A fused dense module is ready after its last source shard. Use the same
+    # order for blob read-ahead and for publication, including cross-shard fusions.
+    tensor_shards = {name: shard for shard, names in shards.items() for name in names}
+    ready_modules = {}
+    for module, members in modules.items():
+        last = max(tensor_shards[name] for name in members)
+        ready_modules.setdefault(last, []).append(module)
+
     intake = None
-    if cached_units is not None and expert_units:
+    cached_embedding = embedding is not None and cached_units is not None and embedding.owner in cached_units.units
+    if cached_units is not None:
         from tessera.export import ExportedUnit
 
+        def producer_for(key):
+            return cached_identity.producer_for(key) if cached_units.producer_packages else historical_producer
+
         def intake_unit(handle, shard, name, unit):
+            if shard is None:
+                return cached_units.read(unit)
             stack_spec = stack_plan[unit["stack"]]
             unit_grid, unit_q256 = stack_spec["grid"], expert_unit_q256(stack_spec, unit)
             source_weight = packed_expert_weight(handle.get_tensor(name), unit)
             expected = cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256)
             cached_blob, cache_record = cached_units.read(expected["unit"])
-            producer = (cached_identity.producer_for(expected["unit"])
-                        if cached_units.producer_packages else historical_producer)
-            if producer is not None:
-                producer.verify(cached_blob, cache_record, expected)
-            accepted, blob = pack_cached_expert_unit(cached_blob, cache_record, expected)
+            accepted, blob = pack_cached_expert_unit(cached_blob, cache_record, expected,
+                                                   producer=producer_for(expected["unit"]))
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
                                     unit_q256, accepted.wire_bytes)
             payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
@@ -4356,18 +4360,29 @@ def _main(resources):
                     served_table_sha256(parse_unit_metadata(accepted.blob)))
 
         def intake_estimate(unit):
+            if isinstance(unit, str):
+                return cached_units.units[unit]["blob_bytes"]
             record = cached_units.units[ActivationSource.unit_name(unit["tensor"])]
             return 3 * int(record["blob_bytes"]) + 2 * int(unit["rows"]) * int(unit["cols"])
 
         threads = (default_intake_threads() if args.cached_intake_threads is None
                    else args.cached_intake_threads)
-        intake = CachedExpertIntake(
-            open_shard,
-            [(shard, name, unit) for shard, names in sorted(shards.items())
-             for name, unit in fresh_expert_units(names, plan, expert_units)],
-            intake_unit, threads=threads, window_units=4 * threads,
-            window_bytes=args.cached_intake_window_bytes, estimate=intake_estimate)
-        print(f"cached expert intake: {len(intake.tasks)} units on {threads} thread(s), "
+        tasks = []
+        for shard, names in sorted(shards.items()):
+            for name in names:
+                if cached_embedding and name == embedding.weight_name:
+                    tasks.append((None, name, embedding.owner))
+                elif name not in plan:
+                    tasks.extend((shard, name, unit) for unit in expert_units.get(name, ()))
+            if args.cached_units:
+                for module in ready_modules.get(shard, ()):
+                    for part in partitions[module]:
+                        key = dense_role_unit_key(part, plan[part.tensor][2])
+                        tasks.append((None, part.tensor, key))
+        intake = CachedExpertIntake(open_shard, tasks, intake_unit, threads=threads,
+                                    window_units=4 * threads, window_bytes=args.cached_intake_window_bytes,
+                                    estimate=intake_estimate)
+        print(f"cached unit intake: {len(intake.tasks)} units on {threads} thread(s), "
               f"window {intake.window_units} units / {intake.window_bytes >> 20} MiB, "
               f"Hessian identity {cached_identity.established}", flush=True)
         resources.callback(intake.close)
@@ -4390,7 +4405,6 @@ def _main(resources):
     # what actually ran; a width-16 throughput claim cites these, never the
     # requested knob alone.
     encode_batch_observed: list[int] = []
-    pending_modules = dict(modules)
     for shard, names in sorted(shards.items()):
         shard_payload: dict[str, torch.Tensor] = {}
         twin_payload: dict[str, torch.Tensor] = {}
@@ -4418,9 +4432,20 @@ def _main(resources):
                 if embedding is not None and name == embedding.weight_name:
                     module = module_of(name)
                     try:
-                        blob, scheme, record, reference = encode_embedding(
-                            tensor.to(args.device), embedding, verify=not args.no_verify,
-                            fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale)
+                        if cached_embedding:
+                            producer = producer_for(embedding.owner)
+                            expected = cached_input_identity(producer, tensor, name, None, embedding.grid, embedding.q256)
+                            raw, receipt = intake.take(None, name, embedding.owner)
+                            accepted = _accept_cached_unit(raw, receipt, expected, producer)
+                            exported = ExportedUnit(name, raw, *tensor.shape, embedding.q256, accepted.wire_bytes)
+                            blob, scheme, record, reference = pack_embedding(
+                                exported, embedding, verify_decode=not args.no_verify,
+                                fit_tp=args.fit_tp_size, stock_twin=twin is not None)
+                            del accepted, raw, exported
+                        else:
+                            blob, scheme, record, reference = encode_embedding(
+                                tensor.to(args.device), embedding, verify=not args.no_verify,
+                                fit_tp=args.fit_tp_size, stock_twin=twin is not None, input_global_scale=embedding_scale)
                     except GrammarError as exc:
                         raise SystemExit(f"{embedding.weight_name}: {exc}") from exc
                     shard_payload[module + ".wire_bytes"] = blob
@@ -4553,9 +4578,8 @@ def _main(resources):
                     # written is what keeps the two facts one fact.
                     ignore.extend(ignored_modules(name, tensor.shape, architecture,
                                                   config=src_config, tensor_names=source_tensor_names))
-        for module, members in list(pending_modules.items()):
-            if not all(m in weights_cache for m in members):
-                continue
+        for module in ready_modules.get(shard, ()):
+            members = modules[module]
             grid, _q0, _r, _c = plan[members[0]]
             family = family_for(grid)
             operator = operators[members[0]]
@@ -4582,7 +4606,7 @@ def _main(resources):
                     parsed = parse_unit_artifact(exported.blob, device=args.device)
                     stock_code = DEFAULT_CODE
                 else:
-                    from tessera.cached_unit import parse_accepted_unit, verify_cached_unit
+                    from tessera.cached_unit import parse_accepted_unit
                     from tessera.export import ExportedUnit
                     if dense_cache is not None:
                         expected = identity_for(weight, module, part, member_grid, q256)
@@ -4596,12 +4620,9 @@ def _main(resources):
                                    row_slice=rslice, parent_rows=source_rows),
                             part, source_rows,
                             input_global_scale=dense_input_scales.get(module))
-                        cached_blob, cache_record = cached_units.read(expected["unit"])
-                        producer = (cached_identity.producer_for(expected["unit"])
-                                    if cached_units.producer_packages else historical_producer)
-                    if producer is not None:
-                        producer.verify(cached_blob, cache_record, expected)
-                    accepted = verify_cached_unit(cached_blob, cache_record, expected)
+                        cached_blob, cache_record = intake.take(None, member, key)
+                        producer = producer_for(key)
+                    accepted = _accept_cached_unit(cached_blob, cache_record, expected, producer)
                     try:
                         parsed = parse_accepted_unit(accepted, device=args.device)
                         exported = ExportedUnit(unit_name, accepted.blob, part.rows, weight.shape[1],
@@ -4751,7 +4772,6 @@ def _main(resources):
                 whole = r["row_offset"] == 0 and source_count == r["source_rows"]
                 key = r["tensor"] if whole else f"{r['tensor']}[{r['row_offset']}:{r['row_offset'] + source_count}]"
                 units[key] = r
-            del pending_modules[module]
         for folder, payload, weight_map in ((args.out, shard_payload, new_weight_map),
                                             (twin, twin_payload, twin_weight_map)):
             if folder is not None and not payload and (folder / shard).exists():
@@ -4765,9 +4785,7 @@ def _main(resources):
             verified.discard(shard)
     if intake is not None:
         if intake.taken != len(intake.tasks):
-            raise SystemExit(f"cached intake took {intake.taken} of {len(intake.tasks)} planned expert units")
-    if pending_modules:
-        raise SystemExit(f"modules never completed: {sorted(pending_modules)}")
+            raise SystemExit(f"cached intake took {intake.taken} of {len(intake.tasks)} planned cached units")
 
     # THE EXPERT STACKS' SCHEMES, written once every blob's length is known.
     # ``wire_stride`` is the MAXIMUM over the group's blobs and is derived here
@@ -4943,7 +4961,7 @@ def _main(resources):
            if research_execution is not None else {}),
         **({cache_scope: {"manifest_sha256": cached_units.manifest_sha256,
                                     "manifest_encoding": "canonical_json.sorted_compact.v1",
-                                    "planned_units": len(cache_unit_names),
+                                    "planned_units": len(cached_units.units),
                                     "encoder_source_proof_mode": cached_units.encoder_source_proof_mode,
                                     "warnings": cached_units.warnings,
                                     **({"historical_producer": {
