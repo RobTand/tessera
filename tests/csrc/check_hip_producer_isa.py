@@ -9,13 +9,17 @@ lists them).  Other Triton kernels (wire packing, for example) are not cost arit
 integer division by a runtime value lowers to a float reciprocal and an FMA there, exactly.
 
 Each kernel must hold no float multiply-add (``v_fma*``, ``v_fmac*``, ``v_mad*_f*``,
-``v_dot*``, the dual-issue and SALU spellings) and no legacy or DX9-zero multiply,
-run wave32 with fp32 denormals kept and round-to-nearest-even, use no scratch, and
-fit its static LDS plus the largest dynamic LDS its launches request in 64 KiB.  A native
-kernel must also use no scratch.  Triton spills are reported, not refused: the tests that
-pin the shipping tiles hold them (``test_the_step_kernel_spills_at_no_rate_the_wire_can_carry``,
+``v_dot*``, a float ``v_wmma*`` or ``v_swmmac*``, the dual-issue and SALU spellings) and no
+legacy or DX9-zero multiply, in either slot of a dual-issue line, and neither may any other
+function in the code object's ``.text`` (a device function the compiler did not inline).
+Each kernel must disassemble to at least one instruction, run wave32 with fp32 denormals
+kept and round-to-nearest-even, and fit its static LDS plus the largest dynamic LDS its
+launches request in 64 KiB.  A native kernel must also use no scratch.  Triton spills are
+reported, not refused: the tests that pin the shipping tiles hold them
+(``test_the_step_kernel_spills_at_no_rate_the_wire_can_carry``,
 ``test_no_kernel_spills_on_the_shipping_shapes``), and a cache also holds the tiles that
-other tests force.  Prints one CSV row per kernel and exits nonzero on any failure.
+other tests force.  Prints one CSV row per kernel and per other function, and exits nonzero
+on any failure.
 """
 import argparse
 from collections import Counter
@@ -42,8 +46,11 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 PREFIX = {"window_viterbi.cu": "tessera_window_viterbi", "tcq_viterbi.cu": "tessera_tcq_viterbi",
           "lut_fused.cu": "tessera_lut_fused"}
 #: A float multiply-add in any spelling and encoding suffix (``_e32``, ``_e64``, ``_dpp``),
-#: or a multiply whose zero rule is not IEEE.  Integer multiply-adds carry no float type.
-CONTRACTED = re.compile(r"^[sv]_\w*(?:fma|mad|mac|dot|legacy|dx9)\w*?_(?:b?f16|f32|f64)(?:_\w+)?$")
+#: a multiply whose zero rule is not IEEE, or a WMMA or sparse WMMA with a float result (every
+#: one but ``_i32_``; LLVM 23 also spells ``bf16f32`` and ``scale_f32``).  Integer multiply-adds
+#: carry no float type.
+CONTRACTED = re.compile(r"^[sv]_\w*(?:fma|mad|mac|dot|legacy|dx9)\w*?_(?:b?f16|f32|f64)(?:_\w+)?$"
+                        r"|^v_s?wmmac?_(?!i32_)")
 
 
 def llvm(tool):
@@ -98,9 +105,15 @@ def triton_dynamic(hsaco):
 
 
 def mnemonics(disassembly):
-    """``{symbol: Counter}``: the ``s_`` and ``v_`` mnemonics of each symbol in ``llvm-objdump -d`` text."""
-    return {m[1]: Counter(re.findall(r"(?m)^\s+([sv]_\w+)", m[2]))
-            for m in re.finditer(r"(?m)^[0-9a-f]+ <([^>]+)>:\n(.*?)(?=^[0-9a-f]+ <|\Z)", disassembly, re.S)}
+    """``{symbol: Counter}``: the ``s_`` and ``v_`` mnemonics under each ``<symbol>:`` of ``llvm-objdump -d``
+    text, a kernel or not, and both slots of a dual-issue line (``v_dual_add_f32 ... :: v_dual_fmac_f32 ...``)."""
+    ops, counter = {}, None
+    for line in disassembly.splitlines():
+        if header := re.match(r"[0-9a-f]+ <([^>]+)>:$", line):
+            counter = ops.setdefault(header[1], Counter())
+        elif counter is not None:
+            counter.update(re.findall(r"(?:^\s+|::\s*)([sv]_\w+)", line.split("//", 1)[0]))
+    return ops
 
 
 def judge(ops, kernels, rsrc1, dynamic, label, *, spills_fail=True):
@@ -110,9 +123,13 @@ def judge(ops, kernels, rsrc1, dynamic, label, *, spills_fail=True):
     the ``(kernel pattern, bytes)`` dynamic LDS of its launches.
     """
     rows, failures = [], []
+    for helper in sorted(ops.keys() - {kernel[".name"] for kernel in kernels}):
+        fused = sorted(op for op in ops[helper] if CONTRACTED.match(op))
+        rows.append(dict(source=label, kernel=f"{helper} (not a kernel)", float_fma=";".join(fused) or "-"))
+        failures += [f"{label} {helper} (not a kernel): float multiply-add {fused}"] if fused else []
     for kernel in kernels:
         name = kernel[".name"]
-        fused = sorted(op for op in ops[name] if CONTRACTED.match(op))
+        fused = sorted(op for op in ops.get(name, ()) if CONTRACTED.match(op))
         word = rsrc1[name]
         round32, denorm32 = (word >> 12) & 3, (word >> 16) & 3
         static, private = kernel[".group_segment_fixed_size"], kernel[".private_segment_fixed_size"]
@@ -123,6 +140,7 @@ def judge(ops, kernels, rsrc1, dynamic, label, *, spills_fail=True):
                    round32=round32, denorm32=denorm32, float_fma=";".join(fused) or "-")
         rows.append(row)
         problems = [f"float multiply-add {fused}" if fused else "",
+                    "no instruction disassembled" if not ops.get(name) else "",
                     f"wave{row['wave']}" if row["wave"] != 32 else "",
                     f"fp32 round mode {round32}, expected 0 (nearest even)" if round32 else "",
                     f"fp32 denorm mode {denorm32}, expected 3 (kept)" if denorm32 != 3 else "",
@@ -185,10 +203,12 @@ def main():
             got, bad = audit(hsaco, args.arch, triton_dynamic(hsaco), f"triton:{hsaco.parent.name}", spills_fail=False)
             rows += got
             failures += bad
-    print(",".join(rows[0]))
+    header = max(rows, key=len)
+    print(",".join(header))
     for row in rows:
-        print(",".join(str(v) for v in row.values()))
-    print(f"{len(rows)} kernels, {len(failures)} failures", flush=True)
+        print(",".join(str(row.get(key, "-")) for key in header))
+    kernels = sum("wave" in row for row in rows)
+    print(f"{kernels} kernels, {len(rows) - kernels} other functions, {len(failures)} failures", flush=True)
     if failures:
         raise SystemExit("\n".join(failures))
 

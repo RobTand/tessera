@@ -8310,8 +8310,10 @@ as `x * y` and hipcc contracts by default; without the flag 121 of the 139
 gfx1201 kernels hold a float FMA (`v_fma_f32`, `v_fmac_f32_e32`, `v_dual_fmac_f32`).
 `tests/csrc/check_hip_producer_isa.py <arch>` audits the code object that the
 loader built, and with `--triton-hsaco` the Triton code objects of the cost kernels: no float
-FMA-family opcode, wave32, fp32 denormals kept, round to nearest even, no
-scratch in a native kernel, and static plus dynamic LDS inside 64 KiB.
+FMA-family opcode or float WMMA in either slot of a dual-issue line, in a kernel
+or in any other function in `.text`; at least one instruction per kernel;
+wave32, fp32 denormals kept, round to nearest even, no scratch in a native
+kernel, and static plus dynamic LDS inside 64 KiB.
 
 On gfx1201 the fused paths are the reference bit for bit: the window,
 TCQ and LUT-elimination GPU suites pass under `--strict-cuda`, and
