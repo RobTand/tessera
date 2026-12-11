@@ -53,7 +53,7 @@ import threading
 
 import torch
 
-from .window_cost import WINDOW_CHUNK_BYTES, WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk
+from .window_cost import WindowCost, require_window_chunk, traceback_dtype, traceback_row_bytes, window_chunk, window_chunk_bytes
 
 __all__ = [
     "IndexedWindowTable",
@@ -350,8 +350,9 @@ _WINDOW_GRAPH_MIN_CALLS = 2
 #: Keep up to one plan per key in the repeat history. The 18 Qwen4 MoE rungs
 #: share 30 native plans across both row counts. Their owned tensors total
 #: 627,929,168 bytes at LDLQ width 32 and 10,025,843,552 bytes at width 512.
-#: Evict LRU plans until the buffers fit one window scratch budget. A plan
-#: larger than that budget can still replay, but occupies the cache alone.
+#: Evict LRU plans until the buffers fit one window scratch budget
+#: (``window_cost.window_chunk_bytes`` of the plan's device). A plan larger
+#: than that budget can still replay, but occupies the cache alone.
 _WINDOW_PLAN_CACHE = 64
 #: Plans are **per thread**, and that is a correctness requirement rather than
 #: a tuning choice: a plan owns the fronts and the traceback its Viterbi
@@ -1316,7 +1317,7 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
 
     def reserve(incoming):
         retained = sum(p.buffer_bytes for p in plans.values()) + incoming
-        while plans and (len(plans) >= _WINDOW_PLAN_CACHE or retained > WINDOW_CHUNK_BYTES):
+        while plans and (len(plans) >= _WINDOW_PLAN_CACHE or retained > window_chunk_bytes(device)):
             _, oldest = plans.popitem(last=False)
             retained -= oldest.buffer_bytes
             oldest.drain()
@@ -1374,7 +1375,7 @@ def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,
     has_u8_table = isinstance(vectors, IndexedWindowTable)
     cuda_kind = _select_cuda_kind(device, window_bits, rate, arity, has_u8_table)
     if chunk is None:
-        chunk = window_chunk(steps, size, _back_row_bytes(cuda_kind, 1 << rate, low))
+        chunk = window_chunk(steps, size, _back_row_bytes(cuda_kind, 1 << rate, low), device)
     gvec_rows = 256 if cuda_kind == "a2_u8" else 0
     dense_vectors = (
         None if cuda_kind == "a2_u8"

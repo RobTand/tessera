@@ -1097,8 +1097,8 @@ def viterbi_window(
     cost front holds ``2^L`` floats per column and the traceback holds
     ``2^(L-R)`` predecessors per position per column.  ``chunk=None`` is
     ``window_cost.window_chunk``: 512 columns, or fewer when their scratch on
-    the path that runs exceeds ``WINDOW_CHUNK_BYTES`` (tessera#2566).  The code
-    uses an explicit ``chunk`` as given.
+    the path that runs exceeds ``window_chunk_bytes(device)`` (tessera#2566,
+    tessera#2957).  The code uses an explicit ``chunk`` as given.
 
     ``chunk`` is exact in the states and approximate in the float.  Columns
     are independent, so the returned states are bit-identical at every chunk
@@ -1172,7 +1172,7 @@ def viterbi_window(
                 f"{'present' if fused_available() else 'absent'}"
             )
     if chunk is None:
-        chunk = window_chunk(steps, size, traceback_row_bytes(fan, low))
+        chunk = window_chunk(steps, size, traceback_row_bytes(fan, low), device)
     tuples = targets.float().reshape(steps, arity, cols)
     wrows = None if weights is None else weights.float().reshape(steps, arity, cols)
     if isinstance(vectors, torch.Tensor):

@@ -7816,7 +7816,7 @@ This avoids a `torch.nonzero` sync per block per pass.
 The former six-batch rule forced wide LDLQ calls to capture hundreds of graphs per pass.
 By default, `_plan_for_call` keeps a persistent plan on the second call for a shape, including wide shapes.
 `TESSERA_WINDOW_GRAPH=0` keeps every call eager. A value of `1` requests a persistent plan on the first call.
-Each thread keeps up to 64 plans. Before allocation, it drains the least recently used plans to fit the 4 GiB window scratch budget.
+Each thread keeps up to 64 plans. Before allocation, it drains the least recently used plans to fit the window scratch budget of the plan's device (`window_cost.window_chunk_bytes`).
 If a single plan exceeds that budget, the cache holds it alone.
 
 The pass never waits on the device between chunks (2026-09-11). On the GLM
@@ -7862,7 +7862,9 @@ weights-only export gives `viterbi_window` all columns of a tensor in one call.
 At `lm_head [248320, 2048]` the fixed default of 512 columns asked for a
 65.1 GB traceback, and the export ran out of memory on GB10. `chunk=None` is now
 `window_cost.window_chunk(steps, 2^L, row_bytes)`: 512 columns, or the most
-columns whose scratch fits `WINDOW_CHUNK_BYTES` (4 GiB), and at least one. One
+columns whose scratch fits the budget, and at least one. The budget was
+`WINDOW_CHUNK_BYTES` (4 GiB) everywhere; it still is off CUDA, and a CUDA device
+now budgets its own memory (tessera#2957, below). One
 column's scratch model is `steps * (row_bytes + 8) + 4 * 2^L` bytes: the
 traceback as the path that runs stores it, the int64 state column and one fp32
 cost front (`_viterbi_window_cpu` also holds working fronts and tournament
@@ -8166,6 +8168,28 @@ and 2. Not measured: the speedup, and execution on any GPU;
 `tests/test_window_viterbi_cuda.py` holds the bit-exact launch-shape, slow-path
 and non-finite tests for every new `(kind, rate, bc)` arm, which a GPU run
 must execute.
+
+**A CUDA device budgets its own window scratch (2026-12-11, tessera#2957).**
+The fixed 4 GiB budget held `lm_head` at R = 1 to two columns a chunk on
+GB10's 120 GiB of unified memory: two CTAs on 48 SMs, sixteen chunks for each
+32-column LDLQ block. `window_cost.window_chunk_bytes(device)` is now the one
+budget for the default chunk and for the plans a thread keeps. Off CUDA it
+is `WINDOW_CHUNK_BYTES`. On CUDA it is a quarter of the free memory that
+`torch.cuda.mem_get_info` reports at the process's first call, kept per
+device, so neither the chunk nor the plan key that holds it moves while the
+pass allocates. The quarter follows from two holders: the retained plans,
+which `_plan_for_call` keeps inside one budget, and the scratch of a call on
+an uncached plan. Window scratch so takes at most half of the free memory.
+That split is a policy choice, not a measurement. The budget reads memory,
+never a platform name. With 112 GiB free, an `lm_head` a1 R = 1 chunk is 117
+columns (a 32-column block in one chunk); with 7 GiB free it is 7, under the
+old constant's 16. Both entry points pass the targets' device. The encoder
+asks for no SSE (`want_sse=False`), so the chunk moves no state and no
+shipped byte. A caller that asks for the SSE gets a float whose rounding
+follows the chunk, so it follows the free memory at the first call.
+`tests/test_window_chunk.py` pins the derivation on injected memory figures
+and the entry points' device on CPU. Its CUDA tests inject the 4 GiB budget.
+Not measured: peak memory of a whole pass under the new budget.
 
 **Producer-only CUDA C++ coset TCQ Viterbi (2026-12-05, tessera#2472).**
 `tcq_fused.viterbi_columns_fused` now JIT-builds

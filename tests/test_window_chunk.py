@@ -4,7 +4,9 @@ A weights-only export gives ``viterbi_window`` all columns of a tensor in one
 call. At ``lm_head [248320, 2048]`` the old default of 512 columns asked for a
 65.1 GB traceback. ``chunk=None`` is now ``window_cost.window_chunk``: 512
 columns, or the most columns whose scratch on the path that runs fits
-``WINDOW_CHUNK_BYTES``. The code uses an explicit ``chunk`` as given.
+``window_chunk_bytes(device)`` -- ``WINDOW_CHUNK_BYTES`` off CUDA, a quarter of
+the memory a CUDA device reports free (tessera#2957). The code uses an explicit
+``chunk`` as given.
 
 The CPU tests read the chunk where each entry point gives it to its trellis,
 and run the real chunk policy. A column's scratch, counted from the allocation
@@ -107,6 +109,55 @@ def test_an_explicit_chunk_is_used_as_given(monkeypatch, entry):
     assert _chunk_of(entry, monkeypatch, small, vectors, 4, chunk=7) == 7
     assert _chunk_of(entry, monkeypatch, tall, vectors, 5, chunk=512) == 512
     assert _chunk_of(entry, monkeypatch, tall, vectors, 5, chunk=None) == 33
+
+
+GIB = 1 << 30
+
+
+@pytest.mark.parametrize("free,total,blocks", [
+    (112 * GIB, 120 * GIB, 1),    # unified memory: one 32-column LDLQ block in one chunk
+    (15 * GIB, 16 * GIB, 3),      # a 16 GB card: 15 columns, the 4 GiB constant's 16
+    (7 * GIB, 8 * GIB, 5),        # an 8 GB card: below the 4 GiB constant
+])
+def test_a_cuda_budget_is_a_quarter_of_the_memory_its_device_reports_free(monkeypatch, free,
+                                                                           total, blocks):
+    """The CUDA chunk budget reads the device's memory once, never its name or a constant.
+
+    One query per device and process keeps the chunk, and the plan key that holds
+    it, fixed while the pass allocates. ``blocks`` is the number of chunks a
+    32-column ``lm_head`` block takes on the a1 R = 1 kernel (1024-byte rows).
+    """
+    dev = torch.device("cuda", 0)
+    asked = []
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (asked.append(device), (free, total))[1])
+    window_cost._cuda_chunk_bytes.cache_clear()
+    try:
+        budget = window_cost.window_chunk_bytes(dev)
+        chunk = window_cost.window_chunk(LM_HEAD_ROWS, 1 << L, 1024, dev)
+        assert window_cost.window_chunk_bytes(dev) == budget == free // 4
+        assert asked == [dev]
+    finally:
+        window_cost._cuda_chunk_bytes.cache_clear()
+    column = _column_bytes(LM_HEAD_ROWS, L, 1, native=True)
+    assert chunk * column <= budget < (chunk + 1) * column
+    assert -(-32 // chunk) == blocks
+    for off_cuda in (None, torch.device("cpu"), torch.device("meta")):
+        assert window_cost.window_chunk_bytes(off_cuda) == window_cost.WINDOW_CHUNK_BYTES
+
+
+@pytest.mark.parametrize("entry", ["encode", "fused"])
+def test_both_entry_points_budget_the_targets_device(monkeypatch, entry):
+    """The default chunk is sized from the budget of the device the targets are on."""
+    asked = []
+
+    def budget(device):
+        asked.append(device)
+        return 3 * _column_bytes(LM_HEAD_ROWS, L, 5)
+
+    monkeypatch.setattr(window_cost, "window_chunk_bytes", budget)
+    targets = torch.zeros(LM_HEAD_ROWS, 2)
+    assert _chunk_of(entry, monkeypatch, targets, torch.zeros(1 << L, 1), 5) == 3
+    assert asked == [targets.device]
 
 
 @pytest.mark.parametrize("entry,kind,arity,rate,expected",
@@ -260,7 +311,7 @@ def test_cuda_capped_default_chunk_is_the_reference_bit_for_bit(monkeypatch, gra
     monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
     monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
     monkeypatch.setenv(wv._GRAPH_ENV, graph)
-    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 4 * column - 1)   # three columns
+    monkeypatch.setattr(window_cost, "_cuda_chunk_bytes", lambda device: 4 * column - 1)   # three columns
     wv.window_plan_cache_clear()
     g = torch.Generator().manual_seed(2566 + rate)
     targets = torch.randn(64, 11, generator=g).cuda()
@@ -292,6 +343,7 @@ def test_cuda_a_tall_default_call_allocates_inside_the_budget(monkeypatch, rate,
     monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
     monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
     monkeypatch.setenv(wv._GRAPH_ENV, "0")
+    monkeypatch.setattr(window_cost, "_cuda_chunk_bytes", lambda device: BUDGET)
     wv.window_plan_cache_clear()
     try:
         g = torch.Generator().manual_seed(rate)
