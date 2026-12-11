@@ -674,9 +674,11 @@ def test_every_dense_rung_the_exporter_accepts_is_a_window_the_loader_instantiat
 
 def test_routed_e4m3_gate_isolates_t1_and_t2_activation_contracts():
     """#2940: routed E4M3 export admission filters lane_eligibility cells by
-    activation_contract so T2 regdirect admits only {512, 768, 1024, 1280}
-    and T1 never borrows T2 cells (R512 / R1280)."""
-    from tessera.serving.contract import cell_activation_contract
+    activation_contract so T2 regdirect admits only {512, 768, 1024, 1280},
+    T1 admits its own v88 full band (256..2048), and T1 never borrows T2 cells
+    when a contract omits T1 cells at T2 rungs (512 / 1280)."""
+    import copy
+    from tessera.serving.contract import cell_activation_contract, load_serving_contract
     from tessera.serving.scheme import STRUCTURE_ROUTED_MOE, attested_cells
 
     t1 = "fp8_per_token_dynamic"
@@ -687,13 +689,13 @@ def test_routed_e4m3_gate_isolates_t1_and_t2_activation_contracts():
     assert t1_cells and all(cell_activation_contract(c) == t1 for c in t1_cells)
     assert t2_cells and all(cell_activation_contract(c) == t2 for c in t2_cells)
 
-    # T2 admits strictly {512, 768, 1024, 1280} and refuses T1-only fractional rungs (e.g. 784, 896).
+    # T2 admits strictly {512, 768, 1024, 1280} and refuses T1-only rungs (e.g. 256, 784, 896, 2048).
     for q in (512, 768, 1024, 1280):
         assert refuse_unserveable_wire(
             "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
             target=f"t2@{q}", structure=STRUCTURE_ROUTED_MOE, activation_contract=t2,
         ) == "TESSERA_FP8"
-    for q in (784, 896, 1264):
+    for q in (256, 784, 896, 1264, 2048):
         with pytest.raises(ValueError, match=t2):
             refuse_unserveable_wire(
                 "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
@@ -705,21 +707,29 @@ def test_routed_e4m3_gate_isolates_t1_and_t2_activation_contracts():
                 structure=STRUCTURE_ROUTED_MOE, activation_contract=t2,
             )
 
-    # T1 refuses T2-only rungs (512, 1280) and admits its own attested band (768..1264).
-    for q in (512, 1280):
-        with pytest.raises(ValueError, match=t1):
-            refuse_unserveable_wire(
-                "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
-                target=f"t1@{q}", structure=STRUCTURE_ROUTED_MOE, activation_contract=t1,
-            )
-        with pytest.raises(SystemExit, match=t1):
-            EXPORT.check_recipe(
-                GRIDS["E4M3"], q, where=f"stack.t1@{q}",
-                structure=STRUCTURE_ROUTED_MOE, activation_contract=t1,
-            )
-    for q in (768, 784, 1024, 1264):
+    # Contract v88 attests T1 routed E4M3 across the full 256..2048 band.
+    for q in (256, 512, 768, 784, 1024, 1264, 1280, 1536, 2048):
         assert refuse_unserveable_wire(
             "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
             target=f"t1@{q}", structure=STRUCTURE_ROUTED_MOE, activation_contract=t1,
         ) == "TESSERA_FP8"
+
+    # Without T1 cells covering 512 / 1280, T1 must still refuse them and never borrow T2 cells.
+    t1_without_wide = copy.deepcopy(load_serving_contract())
+    t1_without_wide["lane_eligibility"]["cells"] = [
+        c for c in t1_without_wide["lane_eligibility"]["cells"]
+        if not (
+            c.get("family") == "TESSERA_E4M3_K1"
+            and c.get("structure") == STRUCTURE_ROUTED_MOE
+            and cell_activation_contract(c) == t1
+            and (512 in c.get("rungs_q256", ()) or 1280 in c.get("rungs_q256", ()))
+        )
+    ]
+    for q in (512, 1280):
+        with pytest.raises(ValueError, match=t1):
+            refuse_unserveable_wire(
+                "E4M3", q, "WINDOW", "CHANNEL", family="TESSERA_FP8", span=1,
+                target=f"t1-isolated@{q}", structure=STRUCTURE_ROUTED_MOE,
+                activation_contract=t1, contract=t1_without_wide,
+            )
 

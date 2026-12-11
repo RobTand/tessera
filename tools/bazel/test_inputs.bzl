@@ -79,6 +79,14 @@ TEST_INPUTS = {
         ],
         reason = "The scope names the ladder, ParallelLMHead, and construction receipt files at run time.",
     ),
+    "//tests:test_qwen4_v88_replay": struct(
+        data = [
+            "//:files/docs/measurements/census/qwen4-35b-a3b-v88",
+            "//:docs/measurements/construction/qwen4-35b-a3b-bb9a79c4.json",
+            "//:docs/measurements/construction/qwen4-35b-a3b-mtp-bb9a79c4.json",
+        ],
+        reason = "The scope names the v88 ladder, ParallelLMHead, and construction receipt files at run time.",
+    ),
     "//tests:test_route_census_module_space": struct(
         data = [
             "%s/row-%d/%s" % (_QWEN4_V81_ROOT, row, file)
@@ -89,8 +97,12 @@ TEST_INPUTS = {
             for version in (83, 87)
             for arm in _QWEN4_LADDER_ARMS
             for file in ("census.json", "config.json")
+        ] + [
+            "//:docs/measurements/census/qwen4-35b-a3b-v88/%s/%s" % (arm, file)
+            for arm in _QWEN4_LADDER_ARMS + ["e4m3-t1-ladder"]
+            for file in ("census.json", "config.json")
         ],
-        reason = "The test reads census and config paths from the Qwen4 v81 scope rows and v83 and v87 multi-rung ladder arms.",
+        reason = "The test reads census and config paths from the Qwen4 v81 scope rows and v83, v87, and v88 multi-rung ladder arms.",
     ),
     "//tests:test_projection": struct(
         data = ["//tests:data/legacy/bf16-1024-window-channel-256c.tessera"],

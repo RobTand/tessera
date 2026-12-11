@@ -14136,9 +14136,28 @@ The E2M1 routed cells exclude q256 128 and 192 (#2906). The E2M1 census used JIT
 Each arm also served its untied `ParallelLMHead` at M1 and M4 with zero change in CUDA allocation after the forward pass.
 These cells carry `route_only` evidence. [Census scope](measurements/census/qwen4-35b-a3b-v87/scope.json)
 
-The active body and MTP draft construction entries both name image `a9f987fd`.
+The v87 body and MTP draft construction entries named image `a9f987fd` (superseded by v88 image `bb9a79c4` below).
+[v87 body receipt](measurements/construction/qwen4-35b-a3b-a9f987fd.json) and [v87 draft receipt](measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json).
+
+Contract v88 adds 16 Qwen4-35B-A3B cells for exact image `bb9a79c4` (Tessera `980c6d76b353`) on `sm_121`.
+The censuses ran at TP1 with resident weights, eager execution, and expert parallelism off.
+Each row gives the uniform q256 rungs and the dense and routed decoder counts per phase, including two mixed-rung dense modules and one mixed-rung expert stack per arm.
+
+| Arm | Dense q256 | Routed q256 | Dense / routed modules |
+| --- | --- | --- | --- |
+| BF16 | 256 to 3584 by 128 | 256 to 2048 by 128 | 29 / 16 |
+| E4M3 T1 (`fp8_per_token_dynamic`) | 256 to 2048 by 128, plus 1088 | 256 to 2048 by 128 | 18 / 16 |
+| E4M3 T2 | 256 to 2048 by 128, plus 1088 | 512, 768, 1024, 1280 | 18 / 5 |
+| E2M1 T2 | 128 to 1024 by 64 | 128 to 1024 by 64 | 17 / 16 |
+
+Contract v88 adds full-band `TESSERA_E4M3_K1` `T=1` (`fp8_per_token_dynamic`) dense and routed MoE cells spanning `q256` 256..2048 (#2940) and restores full-band `TESSERA_E2M1_K2` `T=2` routed MoE coverage from `q256` 128..1024 (#2906, #2949).
+Each of the four arms also served its untied `ParallelLMHead` at M1 and M4 with zero change in CUDA allocation after the forward pass.
+These cells carry `route_only` evidence. [Census scope](measurements/census/qwen4-35b-a3b-v88/scope.json)
+
+The active body and MTP draft construction entries both name image `bb9a79c4`.
 The construction censuses record which modules receive the quantization config.
-[Body receipt](measurements/construction/qwen4-35b-a3b-a9f987fd.json) and [draft receipt](measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json).
+[Body receipt](measurements/construction/qwen4-35b-a3b-bb9a79c4.json) and [draft receipt](measurements/construction/qwen4-35b-a3b-mtp-bb9a79c4.json).
+`tests/test_qwen4_v88_replay.py` replays all four ladders, mixed-rung fused dispatches, live `ParallelLMHead` serves, and active construction receipts against `runtime_contract.json`.
 
 The serving image initializes the standard CUDA GDN attention output with `torch.zeros` before the core call (#2503).
 The output buffer starts at zero for warmup and padding rows.

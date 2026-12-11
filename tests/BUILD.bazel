@@ -3414,6 +3414,7 @@ ts_py_library(
         "test_qwen4_v81_replay.py",
         "test_qwen4_v83_replay.py",
         "test_qwen4_v87_replay.py",
+        "test_qwen4_v88_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdma_numa.py",
@@ -11750,6 +11751,7 @@ ts_py_library(
         "test_qwen4_v81_replay.py",
         "test_qwen4_v83_replay.py",
         "test_qwen4_v87_replay.py",
+        "test_qwen4_v88_replay.py",
         "test_r768_tp2_census.py",
         "test_rate_menu.py",
         "test_rdma_numa.py",
@@ -18430,11 +18432,71 @@ ts_py_library(
         "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
         "//:docs/measurements/construction/qwen3-0.6b.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-bb9a79c4.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-8bcb.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-bb9a79c4.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
         "//:docs/measurements/construction/vllm-module-name-attestation-2026-09-04.md",
         "//:files/docs/measurements/census/qwen4-35b-a3b-v87",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:serving/__init__",
+        "//src/tessera:serving/census",
+        "//src/tessera:serving/contract",
+        "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
+    name = "test_qwen4_v88_replay",
+    path = "tests/test_qwen4_v88_replay.py",
+    library = ":test_qwen4_v88_replay_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_qwen4_v88_replay.bytes",
+    path = "tests/test_qwen4_v88_replay.py",
+    library = ":test_qwen4_v88_replay_lib",
+    data = [
+        "//:files/docs/measurements/numerics",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_qwen4_v88_replay_lib",
+    srcs = [
+        "test_qwen4_v88_replay.py",
+    ],
+    data = [
+        "//:docs/measurements/census/qwen4-35b-a3b-v87/scope.json",
+        "//:docs/measurements/construction/glm53-4layer-attention-wire-load.log",
+        "//:docs/measurements/construction/glm53-flash-4layer.json",
+        "//:docs/measurements/construction/lfm25-8b-a1b-eugr-0281rc1.json",
+        "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
+        "//:docs/measurements/construction/qwen3-0.6b.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-bb9a79c4.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-8bcb.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-bb9a79c4.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
+        "//:docs/measurements/construction/vllm-module-name-attestation-2026-09-04.md",
+        "//:files/docs/measurements/census/qwen4-35b-a3b-v88",
     ],
     deps = [
         "//src/tessera:__init__",
@@ -20870,6 +20932,7 @@ ts_py_library(
         "//:docs/measurements/census/qwen4-35b-a3b-v81/scope.json",
         "//:docs/measurements/census/qwen4-35b-a3b-v83/scope.json",
         "//:docs/measurements/census/qwen4-35b-a3b-v87/scope.json",
+        "//:docs/measurements/census/qwen4-35b-a3b-v88/scope.json",
         "//experiments:results/glm53_img_n_v70_config.json",
         "//experiments:results/glm53_img_n_v70_tp2_census.json",
         "//experiments:results/glm53_r768_stub_base_config.json",
@@ -24835,8 +24898,10 @@ ts_py_library(
         "//:docs/measurements/construction/lfm25-8b-a1b-vllm-rocm714-gfx1201.json",
         "//:docs/measurements/construction/qwen3-0.6b.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-a9f987fd.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-bb9a79c4.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-8bcb.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-mtp-a9f987fd.json",
+        "//:docs/measurements/construction/qwen4-35b-a3b-mtp-bb9a79c4.json",
         "//:docs/measurements/construction/qwen4-35b-a3b-qwen4-5774.json",
         "//:docs/measurements/construction/vllm-module-name-attestation-2026-09-04.md",
     ],
