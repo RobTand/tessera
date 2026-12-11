@@ -8163,8 +8163,8 @@ A 1024-thread CTA double-buffers its class minima in dynamic shared memory
 99 KiB per-block opt-in of sm_86, sm_89, sm_120 and sm_121, and
 `__launch_bounds__(1024, 1)` leaves 64 registers a thread. R = 1 runs one
 column per CTA. At `lm_head` the default chunk under the 4 GiB budget rises
-from 2 columns (Triton) to 16 at `a1` R = 1 and 2, and to 33 at `a2_u8` R = 1
-and 2. Not measured: the speedup, and execution on any GPU;
+from 2 columns (Triton) to 16 at `a1` R = 1, from 8 (nibble rows) to 16 at
+`a1` R = 2, and from 4 and 8 (Triton) to 33 at `a2_u8` R = 1 and 2. Not measured: the speedup, and execution on any GPU;
 `tests/test_window_viterbi_cuda.py` holds the bit-exact launch-shape, slow-path
 and non-finite tests for every new `(kind, rate, bc)` arm, which a GPU run
 must execute.
