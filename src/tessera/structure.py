@@ -37,7 +37,7 @@ ROUTED_UNIT_ASSIGNMENT = {
 
 STRUCTURE_TIED_VOCAB = "tied_vocab"
 VOCAB_OWNER = "model.embed_tokens"
-EMBEDDING_OWNERS = (VOCAB_OWNER, "model.language_model.embed_tokens")
+EMBEDDING_OWNERS = (VOCAB_OWNER, "model.language_model.embed_tokens", "language_model.model.embed_tokens")
 EMBEDDING_WEIGHTS = tuple(owner + ".weight" for owner in EMBEDDING_OWNERS)
 
 

@@ -3170,6 +3170,7 @@ ts_py_library(
         "test_e2m1_routed_tail.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
+        "test_embedding_export.py",
         "test_embedding_gather.py",
         "test_encode_host_sync_contract.py",
         "test_encoder_fit_caps.py",
@@ -6294,6 +6295,61 @@ ts_py_library(
         ":piece_major_reader_boundaries_support",
         ":serving_fp8_route_support",
         ":window_gemm_grouped_support",
+    ],
+)
+
+ts_py_test(
+    name = "test_embedding_export",
+    path = "tests/test_embedding_export.py",
+    library = ":test_embedding_export_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_embedding_export.bytes",
+    path = "tests/test_embedding_export.py",
+    library = ":test_embedding_export_lib",
+    data = [
+        "//src/tessera:identity.py",
+        "//src/tessera:projection.py",
+    ],
+    deps = [
+        "//src/tessera:identity",
+        "//src/tessera:serving/tied_vocab",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_embedding_export_lib",
+    srcs = [
+        "test_embedding_export.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:cached_unit",
+        "//src/tessera:embedding_export",
+        "//src/tessera:export_serving",
+        "//src/tessera:fused",
+        "//src/tessera:historical_producer",
+        "//src/tessera:serving_parts",
+        ":cached_producer_support",
     ],
 )
 
@@ -11508,6 +11564,7 @@ ts_py_library(
         "test_e2m1_routed_tail.py",
         "test_e4m3_ladder.py",
         "test_e4m3_prefill.py",
+        "test_embedding_export.py",
         "test_embedding_gather.py",
         "test_encode_host_sync_contract.py",
         "test_encoder_fit_caps.py",

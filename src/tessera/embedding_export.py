@@ -137,7 +137,14 @@ def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_s
     grid, q256, recipe = plan.grid, plan.q256, plan.recipe
     exported = encode_linear(weight.float(), grid=grid, q256=q256, name=plan.weight_name,
                              verify=verify, **_recipe_kwargs(recipe))
-    rows, columns = weight.shape
+    return pack_embedding(exported, plan, fit_tp=fit_tp, stock_twin=stock_twin,
+                          input_global_scale=input_global_scale)
+
+
+def pack_embedding(exported, plan, *, fit_tp, stock_twin, verify_decode=False, input_global_scale=None):
+    """Frame the original unit and price its packed rows for each rank."""
+    grid, q256, recipe = plan.grid, plan.q256, plan.recipe
+    rows, columns = exported.rows, exported.columns
     role = "embed_tokens"
     blob = pack_fused([(role, rows, exported.blob)])
     meta = parse_unit_metadata(exported.blob)
@@ -177,5 +184,6 @@ def encode_embedding(weight, plan, *, verify, fit_tp, stock_twin, input_global_s
     if plan.structure == STRUCTURE_TIED_VOCAB:
         record["activation_contract"] = unit["activation_contract"] = plan.operator
         record["checkpoint_tensor_bytes"] = len(blob) + (4 if requires_input_global_scale(plan.operator) else 0)
-    twin = read_unit_artifact(exported.blob).to(torch.bfloat16) if stock_twin else None
+    decoded = read_unit_artifact(exported.blob) if stock_twin or verify_decode else None
+    twin = decoded.to(torch.bfloat16) if stock_twin else None
     return torch.frombuffer(bytearray(blob), dtype=torch.uint8), scheme, record, twin

@@ -428,3 +428,54 @@ def test_composition_refuses_bad_children(tmp_path, change):
         parent["children"][0]["manifest"] = _bound(tmp_path / "body.json", body)
     with pytest.raises(ValueError):
         CachedUnitBundle(parent, tmp_path, {"dense", "expert"}, parent["source"], authority=AUTHORITY)
+
+
+def test_direct_blob_read_checks_the_digest_before_return(tmp_path):
+    path = tmp_path / "original.tessera"
+    path.write_bytes(b"good")
+    cached = bundle(tmp_path, {"a": path}, {"a": b"good"})
+    assert cached.read("a")[0] == b"good"
+    path.write_bytes(b"swap")
+    with pytest.raises(ValueError, match="original.tessera.*size/sha256"):
+        cached.read("a")
+
+
+@pytest.mark.parametrize("kind", ["symlink", "symlinked_directory", "fifo", "directory", "unnormalized"])
+def test_bound_documents_refuse_nonregular_and_linked_paths(tmp_path, kind):
+    manifest, _ = rooted(tmp_path)
+    real = Path(manifest["reuse_authority"]["catalog_extension"]["path"])
+    sha = manifest["reuse_authority"]["catalog_extension"]["sha256"]
+    if kind == "symlink":
+        bad = tmp_path / "link.json"
+        bad.symlink_to(real)
+        spelling = str(bad)
+    elif kind == "symlinked_directory":
+        store = tmp_path / "store"
+        store.mkdir()
+        target = store / "catalog_extension.json"
+        target.write_bytes(real.read_bytes())
+        alias = tmp_path / "alias"
+        alias.symlink_to(store)
+        spelling = str(alias / "catalog_extension.json")
+    elif kind == "fifo":
+        fifo = tmp_path / "doc.fifo"
+        os.mkfifo(fifo)
+        spelling = str(fifo)
+    elif kind == "directory":
+        folder = tmp_path / "doc-dir"
+        folder.mkdir()
+        spelling = str(folder)
+    else:
+        spelling = f"{tmp_path}/old/../{real.name}"
+    manifest["reuse_authority"]["catalog_extension"] = {"path": spelling, "sha256": sha}
+    with pytest.raises(ValueError, match="absolute regular file"):
+        CachedUnitBundle(manifest, tmp_path, {"dense", "expert"}, manifest["source"], authority=AUTHORITY)
+
+
+def test_composed_child_manifest_refuses_fifo(tmp_path):
+    parent, _, _ = cohorts(tmp_path)
+    fifo = tmp_path / "child.fifo"
+    os.mkfifo(fifo)
+    parent["children"][0]["manifest"] = {"path": str(fifo), "sha256": "0" * 64}
+    with pytest.raises(ValueError, match="absolute regular file"):
+        CachedUnitBundle(parent, tmp_path, {"dense", "expert"}, parent["source"], authority=AUTHORITY)

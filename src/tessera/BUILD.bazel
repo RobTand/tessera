@@ -415,6 +415,7 @@ ts_py_library(
     deps = [
         ":__init__",
         ":manifest",
+        ":shard_geometry",
         ":unit_codec",
     ],
 )
@@ -2107,7 +2108,6 @@ ts_py_library(
         ":_encode_tables",
         ":compact_prep",
         ":embedding_layout",
-        ":lane_planes",
         ":planes",
         ":serving/__init__",
         ":serving/scheme",

@@ -40,6 +40,7 @@ BYTES_UNCOLLECTABLE = {
     "tests/test_e2m1_routed_tail.py": "imports torch",
     "tests/test_e4m3_ladder.py": "imports torch",
     "tests/test_e4m3_prefill.py": "imports torch",
+    "tests/test_embedding_export.py": "imports torch",
     "tests/test_embedding_gather.py": "imports torch",
     "tests/test_encode_host_sync_contract.py": "imports torch",
     "tests/test_encoder_fit_caps.py": "imports torch",
