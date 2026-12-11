@@ -1,85 +1,65 @@
-"""The fused window Viterbi is an NVPTX path, and HIP must not be offered it.
+"""A ROCm build is offered the fused window Viterbi when every device is wave32.
 
 ``torch.cuda`` is how a ROCm build spells HIP, so the two questions
 ``fused_available`` used to ask -- is there a CUDA device, does ``triton``
-import -- both answer yes on an AMD board.  ``encode.viterbi_window`` then
-selects :func:`tessera.window_viterbi.viterbi_window_fused`, whose ``_mul``
-is ``tl.inline_asm_elementwise("mul.f32 ...")``; the Triton JIT aborts on
-gfx1201 with ``couldn't allocate output register for constraint 'f'``.  That
-is a backend fatal, so no ``try``/``except`` around the encode contains it and
-the process dies (tessera#472, measured on an RX 9070 XT / ROCm 7.2.4).
+import -- both answer yes on an AMD board.  Before tessera#481 ``_mul`` was
+NVPTX inline asm only, the Triton JIT aborted on gfx1201 with ``couldn't
+allocate output register for constraint 'f'`` (a backend fatal, tessera#472),
+and ``fused_available`` refused every HIP build.  ``_build_mul`` now compiles
+the AMDGCN ``v_mul_f32`` on a ROCm build, and on gfx1201 the fused paths are
+the reference bit for bit.  The native kernels index lanes as ``tid & 31``
+and no wave64 device has a receipt, so a wave64 device is still refused and
+the encoder takes the reference Viterbi there.
 
 These tests run everywhere, including on a CPU-only box: the ROCm build is
-spelled entirely by ``torch.version.hip`` and ``torch.cuda.is_available``, so
-both are monkeypatched rather than required.  Patching only ``hip`` would let
-the CPU box's ``is_available() -> False`` answer for the wrong reason.
+spelled entirely by ``torch.version.hip``, ``torch.cuda.is_available`` and
+the device properties, so all are monkeypatched rather than required.
 """
 import sys
 import types
 
+import pytest
 import torch
 
 from tessera import encode as enc
 from tessera.window_viterbi import _MUL_ASM_HIP, _MUL_ASM_NVPTX, _mul_asm, fused_available
 
 
-def _pretend_cuda(monkeypatch):
-    """A box that has a device and a ``triton``, so only ``hip`` decides."""
+def _pretend_device(monkeypatch, hip, warps=(32,)):
+    """A box with ``len(warps)`` devices of those wave sizes and a ``triton``."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", hip, raising=False)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: len(warps))
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda i: types.SimpleNamespace(warp_size=warps[i], gcnArchName="gfx1201"))
     if "triton" not in sys.modules:
         monkeypatch.setitem(sys.modules, "triton", types.ModuleType("triton"))
 
 
-def test_a_rocm_build_is_not_offered_the_nvptx_fused_path(monkeypatch):
-    _pretend_cuda(monkeypatch)
-    monkeypatch.setattr(torch.version, "hip", "7.2.4", raising=False)
-    assert fused_available() is False
+@pytest.mark.parametrize("hip,warps,offered", [
+    ("7.2.4", (32,), True),
+    ("7.2.4", (32, 32), True),
+    ("7.2.4", (64,), False),
+    ("7.2.4", (32, 64), False),
+    (None, (32,), True),
+])
+def test_the_fused_path_is_offered_on_cuda_and_on_wave32_hip(monkeypatch, hip, warps, offered):
+    _pretend_device(monkeypatch, hip, warps)
+    assert fused_available() is offered
 
 
-def test_a_cuda_build_keeps_the_fused_path(monkeypatch):
-    _pretend_cuda(monkeypatch)
-    monkeypatch.setattr(torch.version, "hip", None, raising=False)
-    assert fused_available() is True
-
-
-def test_the_encoder_falls_to_the_reference_on_hip_rather_than_aborting(monkeypatch):
-    """The selection site, not just the predicate, and no env variable in it.
+@pytest.mark.parametrize("hip,warps,fused", [("7.2.4", (32,), True), ("7.2.4", (64,), False), (None, (32,), True)])
+def test_the_encoder_selects_fused_exactly_where_it_is_offered(monkeypatch, hip, warps, fused):
+    """The selection site, not just the predicate, and no environment variable in it.
 
     ``encode.viterbi_window`` selects the fused path on
-    ``targets.is_cuda and fused_available() and wanted``.  The board is stood
-    up here rather than required: ``is_cuda`` is made true so the first
-    conjunct cannot be what saves us, and the fused entry point is replaced by
-    one that fails the test if it is ever called.  The body then runs on CPU
-    tensors, which is exactly the fallback gfx1201 takes.
+    ``targets.is_cuda and fused_available() and wanted``.  ``is_cuda`` is made
+    true so the first conjunct cannot decide, and the fused entry point is
+    replaced by one that records the call.  Where the fused path is refused
+    the body runs the reference on CPU tensors, which is the wave64 fallback.
     """
-    _pretend_cuda(monkeypatch)
-    monkeypatch.setattr(torch.version, "hip", "7.2.4", raising=False)
+    _pretend_device(monkeypatch, hip, warps)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
-
-    def _refuse(*args, **kwargs):                 # pragma: no cover - must not run
-        raise AssertionError("the NVPTX fused path was selected on a HIP build")
-
-    monkeypatch.setattr("tessera.window_viterbi.viterbi_window_fused", _refuse)
-
-    torch.manual_seed(472)
-    # vectors is [2 ** window_bits, arity]: one reconstruction per state.
-    targets = torch.randn(4, 8)
-    vectors = torch.linspace(-1.0, 1.0, 16).unsqueeze(1)
-    states, sse = enc.viterbi_window(targets, vectors, 4, 1, chunk=8)
-    assert states.shape == (4, 8)
-    assert sse >= 0.0
-
-
-def test_the_cuda_selection_is_unchanged_by_the_hip_guard(monkeypatch):
-    """The same site on a non-HIP build still reaches the fused entry point.
-
-    The guard must be a HIP question only.  Without this the first test above
-    passes just as well for a change that disabled the fused path outright.
-    """
-    _pretend_cuda(monkeypatch)
-    monkeypatch.setattr(torch.version, "hip", None, raising=False)
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
-
     reached = []
 
     def _record(targets, vectors, window_bits, rate, **kwargs):
@@ -87,11 +67,13 @@ def test_the_cuda_selection_is_unchanged_by_the_hip_guard(monkeypatch):
         return torch.zeros(targets.shape, dtype=torch.long), 0.0
 
     monkeypatch.setattr("tessera.window_viterbi.viterbi_window_fused", _record)
-
-    targets = torch.zeros(4, 8)
+    torch.manual_seed(472)
+    # vectors is [2 ** window_bits, arity]: one reconstruction per state.
+    targets = torch.randn(4, 8)
     vectors = torch.linspace(-1.0, 1.0, 16).unsqueeze(1)
-    enc.viterbi_window(targets, vectors, 4, 1, chunk=8)
-    assert reached == [1], "the CUDA answer must not change"
+    states, sse = enc.viterbi_window(targets, vectors, 4, 1, chunk=8)
+    assert reached == ([1] if fused else [])
+    assert states.shape == (4, 8) and sse >= 0.0
 
 
 def test_the_hip_build_selects_the_amdgcn_spelling(monkeypatch):
@@ -99,10 +81,9 @@ def test_the_hip_build_selects_the_amdgcn_spelling(monkeypatch):
 
     ``_mul_asm`` is what ``_build`` splices into ``_mul``; on a ROCm build it
     must answer the AMDGCN lane multiply under that backend's register class,
-    never the NVPTX template whose ``"f"`` constraint aborts the Triton JIT
-    on gfx1201.  Structural only: no box here has compiled this spelling
-    (tessera#481), so compilation and bit-identity stay gated on the gfx1201
-    receipt and ``fused_available`` still refuses HIP.
+    never the NVPTX template whose ``"f"`` constraint aborts the Triton JIT on
+    gfx1201.  ``tests/csrc/check_hip_producer_isa.py --triton-cache`` audits
+    the code objects that spelling compiles to.
     """
     monkeypatch.setattr(torch.version, "hip", "7.2.4", raising=False)
     assert _mul_asm() == _MUL_ASM_HIP

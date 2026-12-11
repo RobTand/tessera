@@ -461,30 +461,27 @@ def _device_l2_budget(device) -> int:
 
 #: Refusal message shared by ``tcq_fused`` and ``lut_fused`` when
 #: :func:`fused_available` returns ``False``.
-_FUSED_UNAVAILABLE_REASON = (
-    "triton is absent, or this torch is a HIP build whose fused encoder "
-    "bit-identity is not yet qualified"
-)
+_FUSED_UNAVAILABLE_REASON = "no device, triton is absent, or a HIP device is not wave32"
 
 
 def fused_available() -> bool:
-    """Whether the fused CUDA path can run at all.
+    """Whether the fused path can run at all.
 
     ``torch.cuda`` is also how a ROCm build spells HIP, and ``import triton``
-    succeeds there too, so those two questions alone answer "yes" on an AMD
-    board that cannot safely default to this kernel without a qualification
-    receipt: before #481, :func:`_build` emitted NVPTX inline asm (``mul.f32``),
-    and the Triton JIT aborted on gfx1201 with ``couldn't allocate output
-    register for constraint 'f'`` -- a backend fatal, not a Python exception,
-    so a caller could not catch it and fall back (RX 9070 XT, ROCm 7.2.4 /
-    Triton 3.7.0, tessera#472).  A shared HIP spelling of ``_mul`` now exists
-    for window Viterbi, TCQ, and LUT (see :func:`_mul_asm` and
-    :func:`_build_mul`), while default HIP dispatch stays gated until full
-    gfx1201 qualification lands (#481).
+    succeeds there too.  Before tessera#481 that was not enough: the NVPTX
+    ``_mul`` aborted the Triton JIT on gfx1201 with ``couldn't allocate output
+    register for constraint 'f'``, a backend fatal no caller can catch
+    (tessera#472).  :func:`_build_mul` now compiles the AMDGCN ``v_mul_f32``
+    on a ROCm build, and on gfx1201 the fused paths match the reference bit
+    for bit (tessera#481).  A ROCm build is offered the fused path when every
+    device is wave32; the native kernels index lanes as ``tid & 31``, and no
+    wave64 device has a receipt.  On HIP this reads the device properties, so
+    it initializes the runtime.
     """
     if not torch.cuda.is_available():
         return False
-    if getattr(torch.version, "hip", None):
+    if getattr(torch.version, "hip", None) and not all(
+            torch.cuda.get_device_properties(i).warp_size == 32 for i in range(torch.cuda.device_count())):
         return False
     try:
         import triton  # noqa: F401
@@ -504,12 +501,10 @@ def fused_available() -> bool:
 #: rounding, which is the reference's rounding.
 #:
 #: HIP second: the AMDGCN lane multiply ``v_mul_f32``, opaque for the same
-#: reason, under that backend's register class.  UNVERIFIED: no gfx1201 box
-#: has compiled or run this spelling (wsl-gpu offline 2026-09-19), so
-#: :func:`fused_available` still refuses HIP and no default path reaches it.
-#: The spelling is selected at build time so the first gfx1201 verification
-#: run exercises exactly what a flipped guard would ship -- and so a wrong
-#: guess here can only break that deliberate run, never a default encode.
+#: reason, under that backend's register class.  On gfx1201 (Triton 3.7.0,
+#: ROCm 7.2.4) the window, TCQ and LUT kernels it compiles hold no float
+#: multiply-add (``tests/csrc/check_hip_producer_isa.py --triton-cache``) and
+#: match the reference bit for bit (tessera#481).
 _MUL_ASM_NVPTX = ("mul.f32 $0, $1, $2;", "=f,f,f")
 _MUL_ASM_HIP = ("v_mul_f32 $0, $1, $2;", "=v,v,v")
 

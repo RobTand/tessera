@@ -4628,6 +4628,13 @@ Re-stamped 2026-09-22 for `SourceDigestCache.adopt` (§ source digest cache):
 a public adoption entry point replaces callers writing entries through the
 cache's private `_record`/`_entry_path`/`_key`. No default moves.
 
+Re-stamped 2026-12-11 for the HIP producer (tessera#481, §3.1):
+`fused_available()` answers `True` on a ROCm build whose devices are all
+wave32, the native window, TCQ and LUT extensions build for the bare
+`gcnArchName` with `-ffp-contract=off`, and the LUT swap passes and the TCQ
+external event stay on their reference forms on a ROCm torch. The CUDA build
+key, flags and module names do not move. On a ROCm build the default path
+moves from the reference to the fused one; the gfx1201 wires do not move.
 Re-stamped 2026-09-19 for the HIP `_mul` spelling (tessera#481,
 §3.1): `window_viterbi._mul_asm` selects the AMDGCN spelling on a ROCm build,
 still unverified -- wsl-gpu offline -- so `fused_available()` keeps refusing
@@ -8281,46 +8288,51 @@ and `E2M1x2_896` `dense B=1` `713.76 → 706.83 ms` (`1.010×`, `-6.93 ms`,
 `20.0 → 20.2 W`, `1.00× work/J`; `parse_meta 8.13 → 5.65 ms` `1.44×`,
 `parse_art 11.00 → 7.91 ms` `1.39×`).
 
-**The fused window body is an NVPTX path, and a ROCm build takes the
-reference (2026-09-13, #472).** `window_viterbi._build`'s `_mul` is
-`tl.inline_asm_elementwise("mul.f32 …")`, written that way so the NVPTX
-backend cannot contract the multiply into the add that consumes it; the
-Triton JIT has no register class for the `"f"` constraint on AMDGPU and
-aborts the process with `couldn't allocate output register for constraint
-'f'`. That is a backend fatal, not a Python exception, so a caller cannot
-catch it. `fused_available()` therefore answers `False` whenever
-`torch.version.hip` is set -- the device *type* cannot answer this, because a
-ROCm build spells HIP as `torch.cuda`, the same reason the platform table
-above keys on `backend` rather than `device.type`. The encoder then runs the
-reference Viterbi with no environment variable in the decision. Measured on
-gfx1201 (RX 9070 XT, ROCm 7.2.4 / Triton 3.7.0) against GB10 on one
-`TESSERA_BF16_K1_R1792` unit: the weights-only wire is byte-identical across
-the two ISAs. Re-measured 2026-09-13 with **both boxes on this same commit**,
-each taking its own default path (#472's disposition, PrismaBuild
-`1b83796224a4` on wsl-gpu and `03754b58a001` on sparklina): blob
-`873af26a17ebcec669295a2d...`, 2 788 066 bytes, `cmp`-identical, and
-`encoder_fixture_id()` `03bbc5b1c56d55e1...` on both. The reference path costs
-wall clock and nothing else: 30.1 s warm on gfx1201 against 3.14 s warm on an
-otherwise idle GB10 -- **9.6x**, or 104 k against 1.00 M parameters per second
-on a 3 145 728-parameter unit. The 3.5x first recorded here came from sparky,
-whose PrismaBuild box window read 79.9 W mean GPU power during that encode
-against 37.3 W on the idle sparklina for the same unit -- that box was carrying
-other GPU work, and the idle figure is the one to plan with. Receipts, and why
-no power reading exists on the AMD box:
-`docs/measurements/tessera-gfx1201-master-pair-2026-09-13.md`. A Hessian-aware
-wire is **not** byte-identical across them, and the reason is upstream of the
-encoder: see `docs/measurements/tessera-gfx1201-hessian-divergence-2026-09-13.md`.
-A HIP `_mul` is lane work under #481, and porting it requires re-running the
-fused-vs-reference bit-identity check *on* gfx1201 rather than inheriting the
-GB10 result. (#460 minted contract v24's AMD cells and closed with #474; the
-kernel port was never part of it, so it carries its own issue.) Status
-2026-09-19: the HIP spelling exists -- `window_viterbi._mul_asm` answers
-`("v_mul_f32 $0, $1, $2;", "=v,v,v")` on a ROCm build and the NVPTX pair
-otherwise, selected at build time -- but wsl-gpu was offline (stale offer,
-`DESKTOP-P5UOGNJ invalid timestamp`), so no gfx1201 compile or identity
-receipt exists and `fused_available()` still refuses HIP. The guard's removal
-is gated on that receipt, not on the spelling; a wrong guess in the spelling
-can only break the deliberate verification run, never a default encode.
+**A wave32 ROCm build takes the fused producer paths (tessera#481,
+2026-12-11).** Until #481, `window_viterbi._build`'s `_mul` was NVPTX inline
+asm only, the Triton JIT aborted on gfx1201 with `couldn't allocate output
+register for constraint 'f'` (a backend fatal, #472), and `fused_available()`
+answered `False` whenever `torch.version.hip` was set. Now `_build_mul`
+compiles the AMDGCN `v_mul_f32` on a ROCm build, and `fused_available()`
+answers `True` on ROCm when every device's `warp_size` is 32. A wave64 device
+is refused, and the encoder takes the reference Viterbi there, because the
+native kernels index lanes as `tid & 31` and no wave64 device has a receipt.
+The device *type* cannot answer this question: a ROCm build spells HIP as
+`torch.cuda`, the same reason the platform table above keys on `backend`.
+
+The three native producer extensions (`csrc/window_viterbi.cu`,
+`csrc/tcq_viterbi.cu`, `csrc/lut_fused.cu`) build on HIP with no source
+edit. `window_viterbi._load_cuda_extension` keys each build on a target
+token (`sm<major><minor>` on CUDA, the bare `gcnArchName` on HIP), copies the
+source and `csrc/hip_compat.cuh` into the build directory, force-includes the
+header and compiles with `-ffp-contract=off`. HIP defines `__fmul_rn(x, y)`
+as `x * y` and hipcc contracts by default; without the flag 107 of the 139
+gfx1201 kernels hold `v_fma_f32` or `v_dual_fmac_f32`.
+`tests/csrc/check_hip_producer_isa.py <arch>` audits the code object that the
+loader built, and with `--triton-cache` the Triton code objects: no float
+FMA-family opcode, wave32, fp32 denormals kept, round to nearest even, no
+scratch, and static plus dynamic LDS inside 64 KiB.
+
+On gfx1201 the fused paths are the reference bit for bit: the window,
+TCQ and LUT-elimination GPU suites pass under `--strict-cuda`, and
+weights-only wires encoded through the native and Triton paths are
+byte-identical to the gfx1201 reference path and to the CPU reference.
+Two parts stay on the reference on a ROCm torch, by name.
+`lut_fused.lut_swap_refusal` refuses the swap passes, because the replica is
+the float32 order of torch's CUDA `sum` (`Reduce.cuh` without `USE_ROCM`) and
+a ROCm `sum` reduces in another order. Because each device's reference sums
+in its own order, a LUT table can differ by box; the #472 unit's E4M3 and
+E2M1x2 wires did not ([issue 2960](https://github.com/RobTand/tessera/issues/2960)).
+`tcq_fused._make_ready_event` gives the
+TCQ tables a plain event, because a ROCm torch refuses
+`Event(external=True)`. Receipts, throughput and power:
+`docs/measurements/tessera-gfx1201-hip-producer-2026-12-11.md`. A
+Hessian-aware wire is **not** byte-identical across the two ISAs, for the
+reason upstream of the encoder in
+`docs/measurements/tessera-gfx1201-hessian-divergence-2026-09-13.md`. The
+2026-09-13 measurement that motivated the port (the reference path at 9.6x
+the GB10 fused wall time on one unit) is
+`docs/measurements/tessera-gfx1201-master-pair-2026-09-13.md`.
 
 ### 3.1d Output-channel Fisher row weight (tessera#2909)
 
