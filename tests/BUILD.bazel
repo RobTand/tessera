@@ -363,6 +363,8 @@ ts_py_library(
     ],
     deps = [
         "//src/tessera:__init__",
+        "//src/tessera:lut_fused",
+        "//src/tessera:tcq_fused",
         "//src/tessera:window_viterbi",
     ],
 )

@@ -3,13 +3,19 @@
 Native: build ``window_viterbi.cu``, ``lut_fused.cu`` and ``tcq_viterbi.cu`` for ``arch``
 through ``window_viterbi._load_cuda_extension`` (the loader and flags the encoder runs)
 and audit the code object inside each built library.  No device is needed.
-Triton: ``--triton-cache DIR`` also audits every ``*.hsaco`` that a fused run left there.
+Triton: ``--triton-cache DIR`` also audits every code object there of a kernel that the
+three modules' ``_build`` returns.  Other Triton kernels in the cache (wire packing, for
+example) are not cost arithmetic; an integer division by a runtime value lowers to a float
+reciprocal and an FMA there, exactly.
 
 Each kernel must hold no float multiply-add (``v_fma*``, ``v_fmac*``, ``v_mad*_f*``,
 ``v_dot*``, the dual-issue and SALU spellings) and no legacy or DX9-zero multiply,
 run wave32 with fp32 denormals kept and round-to-nearest-even, use no scratch, and
-fit its static LDS plus the largest dynamic LDS its launches request in 64 KiB.
-Prints one CSV row per kernel and exits nonzero on any failure.
+fit its static LDS plus the largest dynamic LDS its launches request in 64 KiB.  A native
+kernel must also use no scratch.  Triton spills are reported, not refused: the tests that
+pin the shipping tiles hold them (``test_the_step_kernel_spills_at_no_rate_the_wire_can_carry``,
+``test_no_kernel_spills_on_the_shipping_shapes``), and a cache also holds the tiles that
+other tests force.  Prints one CSV row per kernel and exits nonzero on any failure.
 """
 import argparse
 from collections import Counter
@@ -76,7 +82,7 @@ def dynamic_arguments(text):
     return {a[2] for a in args if len(a) == 4 and a[2] != "0"}
 
 
-def audit(co, arch, dynamic, label):
+def audit(co, arch, dynamic, label, *, spills_fail=True):
     """One row per kernel in ``co``, and the failures."""
     text = subprocess.run([llvm("llvm-objdump"), "-d", f"--mcpu={arch}", co],
                           capture_output=True, text=True, check=True).stdout
@@ -104,17 +110,25 @@ def audit(co, arch, dynamic, label):
                     f"wave{row['wave']}" if row["wave"] != 32 else "",
                     f"fp32 round mode {round32}, expected 0 (nearest even)" if round32 else "",
                     f"fp32 denorm mode {denorm32}, expected 3 (kept)" if denorm32 != 3 else "",
-                    f"{private} private bytes and {spills} spills" if private or spills else "",
+                    f"{private} private bytes and {spills} spills" if spills_fail and (private or spills) else "",
                     f"LDS {static} static + {dyn} dynamic exceeds {LDS_BYTES}" if static + dyn > LDS_BYTES else ""]
         failures += [f"{label} {name}: {p}" for p in problems if p]
     return rows, failures
 
 
-def triton_code_objects(root):
-    """Every ``*.hsaco`` under ``root``; none is a failure, because an empty audit passes."""
-    objects = sorted(root.rglob("*.hsaco"))
+def cost_kernels():
+    """The names of the Triton kernels that the window, TCQ and LUT builders return."""
+    from tessera import lut_fused, tcq_fused, window_viterbi
+
+    built = [*window_viterbi._build(), *tcq_fused._build(), *vars(lut_fused._build()).values()]
+    return {getattr(kernel, "fn", kernel).__name__ for kernel in built}
+
+
+def triton_code_objects(root, names):
+    """Every ``*.hsaco`` under ``root`` of a kernel in ``names``; none is a failure."""
+    objects = sorted(path for path in root.rglob("*.hsaco") if path.stem in names)
     if not objects:
-        raise SystemExit(f"--triton-cache {root}: no Triton code object, so nothing would be audited")
+        raise SystemExit(f"--triton-cache {root}: no code object of {sorted(names)}, so nothing would be audited")
     return objects
 
 
@@ -142,8 +156,8 @@ def main():
             got, bad = audit(code_object(Path(module.__file__), args.arch, tmp), args.arch, dynamic, source)
             rows += got
             failures += bad
-        for hsaco in triton_code_objects(args.triton_cache) if args.triton_cache else ():
-            got, bad = audit(hsaco, args.arch, (), f"triton:{hsaco.parent.name}")
+        for hsaco in triton_code_objects(args.triton_cache, cost_kernels()) if args.triton_cache else ():
+            got, bad = audit(hsaco, args.arch, (), f"triton:{hsaco.parent.name}", spills_fail=False)
             rows += got
             failures += bad
     print(",".join(rows[0]))

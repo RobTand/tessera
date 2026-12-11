@@ -6,8 +6,9 @@ hold no contraction by matching each disassembled mnemonic against
 see. llvm-objdump prints VOP2 and VOP3 forms with ``_e32`` and ``_e64``
 suffixes, so the pattern is held to those, to the dual-issue, packed, SALU and
 mixed-precision forms, to the legacy and DX9-zero multiplies, and to float dot
-products. Exact float opcodes and integer address arithmetic must pass. An
-empty Triton cache is a failure, because an audit of nothing passes.
+products. Exact float opcodes and integer address arithmetic must pass. A
+Triton cache with no code object of a cost kernel is a failure, because an
+audit of nothing passes.
 """
 import pytest
 
@@ -37,9 +38,11 @@ def test_exact_float_and_integer_opcodes_pass(op):
     assert not CONTRACTED.match(op)
 
 
-def test_an_empty_triton_cache_fails(tmp_path):
-    with pytest.raises(SystemExit, match="no Triton code object"):
-        triton_code_objects(tmp_path)
-    (tmp_path / "abc").mkdir()
-    (tmp_path / "abc" / "k.hsaco").write_bytes(b"")
-    assert triton_code_objects(tmp_path) == [tmp_path / "abc" / "k.hsaco"]
+def test_a_cache_without_a_cost_kernel_fails(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "_pack_body_uniform_kernel.hsaco").write_bytes(b"")
+    with pytest.raises(SystemExit, match="nothing would be audited"):
+        triton_code_objects(tmp_path, {"_run_best"})
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "_run_best.hsaco").write_bytes(b"")
+    assert triton_code_objects(tmp_path, {"_run_best"}) == [tmp_path / "b" / "_run_best.hsaco"]
