@@ -627,15 +627,18 @@ def _observed_wire_reader():
 ObservedWire, _observed_digest = _observed_wire_reader()
 
 
+def _check_blob(blob, record, observed_wire):
+    digest = hashlib.sha256(blob).hexdigest() if observed_wire is None else _observed_digest(blob, observed_wire)
+    if record["blob_bytes"] != len(blob) or record["blob_sha256"] != digest:
+        raise ValueError(f"{record['file']}: cached unit blob size/sha256 mismatch")
+
+
 def _verify_cached_wire(blob: bytes, record: dict, expected_identity: dict,
                         observed_wire: ObservedWire | None) -> ParsedArtifact:
     if set(record) != {"file", "blob_sha256", "blob_bytes", "identity"}:
         raise ValueError("cached unit record has missing or unknown fields")
     _unit_file(record["file"], absolute=True)
-    digest = None if observed_wire is None else _observed_digest(blob, observed_wire)
-    if record["blob_bytes"] != len(blob) or record["blob_sha256"] != (
-            digest if digest is not None else hashlib.sha256(blob).hexdigest()):
-        raise ValueError(f"{record['file']}: cached unit blob size/sha256 mismatch")
+    _check_blob(blob, record, observed_wire)
     observed = record["identity"]
     if not isinstance(observed, dict) or set(observed) != set(expected_identity):
         raise ValueError(f"{expected_identity['unit']}: cached unit input identity fields differ")
@@ -782,8 +785,12 @@ class CachedUnitBundle:
         self.manifest_sha256 = _manifest_sha256(manifest)
 
     def read(self, key: str) -> tuple[bytes, dict]:
+        return self.read_observed(key)[:2]
+
+    def read_observed(self, key: str) -> tuple[bytes, dict, ObservedWire]:
+        """Read and hash once. The wire verifier can reuse the observation."""
         if self.children:
-            return self.children[key].read(key)
+            return self.children[key].read_observed(key)
         record = self.units[key]
         path = self.roots[self.unit_roots[key]] / record["file"]
         descriptor = _open_following_no_link(path)
@@ -797,9 +804,9 @@ class CachedUnitBundle:
                 blob = wire.read(info.st_size + 1)
         finally:
             os.close(descriptor)
-        if len(blob) != record["blob_bytes"]:
-            raise ValueError(f"{path}: cached unit blob size/sha256 mismatch")
-        return blob, record
+        observation = ObservedWire(blob)
+        _check_blob(blob, record, observation)
+        return blob, record, observation
 
     def _bind_composed(self, manifest, expected_units, optional_units):
         """Join independently completed child manifests without changing receipts."""

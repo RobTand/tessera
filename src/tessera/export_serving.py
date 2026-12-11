@@ -2351,17 +2351,17 @@ def project_expert_plan(source_shapes: dict, source_config: dict,
     return json.loads(json.dumps({"schema": "tessera.expert_projection.v1", "stacks": result}))
 
 
-def _accept_cached_unit(blob, record, expected_identity, producer):
+def _accept_cached_unit(blob, record, expected_identity, producer, observed_wire):
     from tessera.cached_unit import verify_cached_unit
 
     if producer is not None:
         producer.verify(blob, record, expected_identity)
-    return verify_cached_unit(blob, record, expected_identity)
+    return verify_cached_unit(blob, record, expected_identity, observed_wire=observed_wire)
 
 
-def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict, *, producer=None):
+def pack_cached_expert_unit(blob: bytes, record: dict, expected_identity: dict, *, producer=None, observed_wire=None):
     """Verify the exact campaign unit and frame it without another encode."""
-    accepted = _accept_cached_unit(blob, record, expected_identity, producer)
+    accepted = _accept_cached_unit(blob, record, expected_identity, producer, observed_wire)
     projection = expected_identity["projection"]
     return accepted, pack_fused([(projection["projection"], projection["rows"], accepted.blob)])
 
@@ -2372,7 +2372,8 @@ def cached_input_identity(producer, weight, unit_name, unit, grid, q256, *,
 
     The structure is the one this exporter serves the unit AS: a projected
     ``unit`` is one projection of a routed expert stack, and ``unit is None``
-    is a dense Linear.  It picks the served wire the expected identity stamps
+    uses the dense recipe, including an untied embedding with no calibration.
+    It picks the served wire the expected identity stamps
     (``served_recipe``, tessera#662).  A historical producer whose identity
     functions predate the ``structure`` argument is asked without it, which is
     exact wherever the served wire is the research one; at a rung where it is
@@ -2511,9 +2512,7 @@ def expert_work_units(stack, record):
 def fresh_expert_units(names, plan, expert_units):
     """One shard's fresh expert units, in the shard loop's commit order.
 
-    The order is the loop's: names in shard order, units in plan order.  The
-    cached intake's task list and the joined-encode planner both take this
-    sequence, so everything downstream sees the order the shard loop commits.
+    The joined encoder consumes names in shard order and units in plan order.
     A name in ``plan`` is a dense body Linear and never an expert unit; the
     exclusion is stated because it is the seam the two callers share.
     """
@@ -4343,14 +4342,14 @@ def _main(resources):
 
         def intake_unit(handle, shard, name, unit):
             if shard is None:
-                return cached_units.read(unit)
+                return cached_units.read_observed(unit)
             stack_spec = stack_plan[unit["stack"]]
             unit_grid, unit_q256 = stack_spec["grid"], expert_unit_q256(stack_spec, unit)
             source_weight = packed_expert_weight(handle.get_tensor(name), unit)
             expected = cached_identity(source_weight, unit["tensor"], unit, unit_grid, unit_q256)
-            cached_blob, cache_record = cached_units.read(expected["unit"])
+            cached_blob, cache_record, observed = cached_units.read_observed(expected["unit"])
             accepted, blob = pack_cached_expert_unit(cached_blob, cache_record, expected,
-                                                   producer=producer_for(expected["unit"]))
+                                                   producer=producer_for(expected["unit"]), observed_wire=observed)
             exported = ExportedUnit(unit["tensor"], accepted.blob, unit["rows"], unit["cols"],
                                     unit_q256, accepted.wire_bytes)
             payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
@@ -4435,13 +4434,13 @@ def _main(resources):
                         if cached_embedding:
                             producer = producer_for(embedding.owner)
                             expected = cached_input_identity(producer, tensor, name, None, embedding.grid, embedding.q256)
-                            raw, receipt = intake.take(None, name, embedding.owner)
-                            accepted = _accept_cached_unit(raw, receipt, expected, producer)
+                            raw, receipt, observed = intake.take(None, name, embedding.owner)
+                            accepted = _accept_cached_unit(raw, receipt, expected, producer, observed)
                             exported = ExportedUnit(name, raw, *tensor.shape, embedding.q256, accepted.wire_bytes)
                             blob, scheme, record, reference = pack_embedding(
                                 exported, embedding, verify_decode=not args.no_verify,
                                 fit_tp=args.fit_tp_size, stock_twin=twin is not None)
-                            del accepted, raw, exported
+                            del accepted, raw, exported, observed
                         else:
                             blob, scheme, record, reference = encode_embedding(
                                 tensor.to(args.device), embedding, verify=not args.no_verify,
@@ -4610,7 +4609,7 @@ def _main(resources):
                     from tessera.export import ExportedUnit
                     if dense_cache is not None:
                         expected = identity_for(weight, module, part, member_grid, q256)
-                        cached_blob, cache_record = dense_cache.read(expected["unit"])
+                        cached_blob, cache_record, observed = dense_cache.read_observed(expected["unit"])
                         producer = None
                     else:
                         key = dense_role_unit_key(part, source_rows)
@@ -4620,15 +4619,15 @@ def _main(resources):
                                    row_slice=rslice, parent_rows=source_rows),
                             part, source_rows,
                             input_global_scale=dense_input_scales.get(module))
-                        cached_blob, cache_record = intake.take(None, member, key)
+                        cached_blob, cache_record, observed = intake.take(None, member, key)
                         producer = producer_for(key)
-                    accepted = _accept_cached_unit(cached_blob, cache_record, expected, producer)
+                    accepted = _accept_cached_unit(cached_blob, cache_record, expected, producer, observed)
                     try:
                         parsed = parse_accepted_unit(accepted, device=args.device)
                         exported = ExportedUnit(unit_name, accepted.blob, part.rows, weight.shape[1],
                                                 q256, accepted.wire_bytes)
                     finally:
-                        del accepted
+                        del accepted, observed
                     unit, forests, stock_code = parsed.unit, parsed.forests, parsed.code
                 role = part.role
                 if module in head_modules and module in dense_input_scales:

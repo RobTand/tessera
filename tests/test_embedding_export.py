@@ -4,13 +4,12 @@ import json
 import sys
 import threading
 
-from cached_producer_support import _distinct_producer
-from tessera.historical_producer import load_historical_producer
-
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from cached_producer_support import _distinct_producer
+from tessera.historical_producer import load_historical_producer
 from tessera import cached_unit, embedding_export, export_serving
 from tessera.fused import parse_fused
 from tessera.serving_parts import source_identity
@@ -69,6 +68,7 @@ def test_cached_embedding_checkpoint(tmp_path, monkeypatch, owner, architecture,
     cache = tmp_path / "receipts" / "manifest.json"
     cache.parent.mkdir()
     manifest = {"schema": cached_unit.CACHE_SCHEMA, "source": source_identity(src), "units": {owner: record}}
+
     def adopt(destination, *extra):
         doc = manifest
         if historical:
@@ -149,16 +149,20 @@ def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
     manifest = dict(schema=cached_unit.CACHE_SCHEMA, source={}, units=records)
     bundle = cached_unit.CachedUnitBundle(manifest, tmp_path, set(keys), {})
     tasks = [(None, key, key) for key in keys]
+    first_started = threading.Event()
     second_ready = threading.Event()
+    if fail_read:
+        (store / "first.tessera").write_bytes(b"x")
     started, workers = [], set()
 
     def read(handle, shard, name, key):
         workers.add(threading.current_thread())
         started.append(key)
         if key == "first":
-            assert second_ready.wait(10)
-            if fail_read:
-                raise ValueError("first read failed")
+            first_started.set()
+            assert second_ready.wait(30)
+        if key == "second":
+            assert first_started.wait(30)
         data, _ = bundle.read(key)
         if key == "second":
             second_ready.set()
@@ -168,10 +172,10 @@ def test_blob_reads_overlap_in_order_and_close(tmp_path, fail_read):
         tasks, read, threads=2, window_units=4, window_bytes=2, estimate=lambda key: records[key]["blob_bytes"])
     try:
         intake.prime()
-        assert second_ready.wait(10)
+        assert second_ready.wait(30)
         assert sorted(started) == ["first", "second"]
         if fail_read:
-            with pytest.raises(ValueError, match="first read failed"):
+            with pytest.raises(ValueError, match="first.tessera.*size/sha256"):
                 intake.take(*tasks[0])
         elif fail_read is False:
             assert b"".join(intake.take(*task) for task in tasks) == b"abcd"

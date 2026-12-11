@@ -689,7 +689,7 @@ A failed stage is never kept: the shard stages again when it is opened, and the 
 A `tessera.cached_units.v1` record names its wire as a leaf next to the manifest or as a normalized absolute path. Pass either spelling as `filename` to `cached_unit.make_unit_record`. A v2 record names a leaf under its declared wire root. A v3 child keeps its own path rules.
 Dense and embedding blob reads use the same ordered intake window as expert reads. A worker opens the blob read-only while the exporter reads source tensors or consumes earlier units. The window uses the recorded blob length for each dense or embedding unit. A single unit larger than the byte budget runs alone. Export closes the pool and its descriptors on success or failure.
 The bundle opens the wire one path component at a time from `/` with `O_NOFOLLOW`.
-It refuses a file that is not regular or whose size differs from the record before it reads the file, and binds the bytes by SHA-256 and length.
+It refuses a file that is not regular or whose size differs from the record before it reads the file, and checks the length and SHA-256 before returning bytes from `CachedUnitBundle.read`. The exporter reuses that digest for the same immutable bytes when it verifies the unit.
 A historical producer (`--cached-producer-package`) checks the record by its own rules, so a producer older than this rule refuses an absolute path.
 It refuses a manifest for the opposite export role, an existing index, or a shard outside the single-file replacement case.
 The exporter writes each destination's role manifest and skips both role manifests when it copies auxiliary files.
