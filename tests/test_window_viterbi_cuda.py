@@ -147,7 +147,7 @@ def test_high_rate_public_dispatch(monkeypatch, impl, window_bits, native, cap, 
     targets = torch.zeros(1, 1).as_subclass(CudaTarget)
     vectors = torch.zeros(1 << window_bits, 1)
     fused = object()
-    monkeypatch.setattr(wv, "fused_available", lambda: True)
+    monkeypatch.setattr(wv, "fused_available", lambda device=None: True)
     monkeypatch.setattr(wv, "_cuda_ext", lambda device: fused if native else None)
     monkeypatch.setattr(wv, "viterbi_window_fused", lambda *args, **kwargs: fused)
     for key, value in (("TESSERA_WINDOW_FUSED_MAX_RATE", cap), (wv._SCAN_UNROLL_ENV, unroll)):

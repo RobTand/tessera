@@ -481,6 +481,8 @@ def test_the_persistent_step_spills_at_no_rate_the_wire_can_carry(tmp_path, monk
     from triton.backends.compiler import GPUTarget
     from triton.compiler import ASTSource
     nvidia = pytest.importorskip("triton.backends.nvidia.compiler")
+    if getattr(torch.version, "hip", None):
+        pytest.skip("a ROCm torch builds the HIP multiply, not the one GB10 runs")
 
     from tessera.window_viterbi import (
         _BEST_TILE_ENV, _SCAN_UNROLL_ENV, _fan_tile, _kernels, _resolve_scan_unroll, _tile_best,

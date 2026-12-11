@@ -78,8 +78,8 @@ from pathlib import Path
 import torch
 
 from ._encode_tables import E4M3_NORMAL_BYTES, _lut_cost
-from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _build_mul,
-                             _load_cuda_extension, fused_available)
+from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _NO_TARGET_REASON, _build_mul,
+                             _load_cuda_extension, _native_target, fused_available)
 
 __all__ = ["STATS", "SumPlan", "eliminate_fused", "eliminate_fused_batched",
            "fused_available", "lut_eliminate_refusal", "lut_swap_refusal",
@@ -229,8 +229,11 @@ def lut_swap_refusal(targets: torch.Tensor, weights: torch.Tensor, table: torch.
     """
     if not targets.is_cuda:
         return f"targets are on {targets.device}"
-    if not fused_available():
+    if not fused_available(targets.device):
         return _FUSED_UNAVAILABLE_REASON
+    if getattr(torch.version, "hip", None):
+        return ("a ROCm torch: the replicated sum order is Reduce.cuh without USE_ROCM, "
+                "and a ROCm torch.sum reduces in another order")
     if not torch.__version__.startswith(_VERIFIED_TORCH):
         return (f"torch {torch.__version__}: the replicated sum order is checked on "
                 f"{', '.join(v + 'x' for v in _VERIFIED_TORCH)} only")
@@ -604,28 +607,22 @@ def _cuda_source_path() -> Path:
 
 
 def _cuda_ext_status(device) -> tuple:
-    if not torch.cuda.is_available() or getattr(torch.version, "hip", None):
-        return "no_toolchain", "CUDA unavailable or HIP build"
-    cap = torch.cuda.get_device_capability(device)
-    if cap not in _CUDA_EXT_CACHE:
+    target = _native_target(device)
+    if target is None:
+        return "no_toolchain", _NO_TARGET_REASON
+    if target not in _CUDA_EXT_CACHE:
         with _CUDA_EXT_LOCK:
-            if cap not in _CUDA_EXT_CACHE:
-                res = _load_cuda_extension(
-                    _cuda_source_path(),
-                    "tessera_lut_fused",
-                    cap,
-                    default_ext_dir="~/tmp/torch-ext-lut",
-                    extra_cflags=["-O3", "-std=c++20"],
-                    extra_cuda_cflags=["-O3", "-fmad=false", "-std=c++20"],
-                )
+            if target not in _CUDA_EXT_CACHE:
+                res = _load_cuda_extension(_cuda_source_path(), "tessera_lut_fused", target,
+                                           default_ext_dir="~/tmp/torch-ext-lut")
                 if res[0] == "build_failed":
                     warnings.warn(
                         f"tessera.lut_fused: CUDA C++ extension build failed ({res[1]}); "
                         "falling back to Triton LUT swap passes.",
                         RuntimeWarning, stacklevel=2,
                     )
-                _CUDA_EXT_CACHE[cap] = res
-    return _CUDA_EXT_CACHE[cap]
+                _CUDA_EXT_CACHE[target] = res
+    return _CUDA_EXT_CACHE[target]
 
 
 def _cuda_ext(device):
@@ -724,7 +721,7 @@ def lut_eliminate_refusal(targets: torch.Tensor, weights: torch.Tensor, table: t
     """
     if not targets.is_cuda:
         return f"targets are on {targets.device}"
-    if not fused_available():
+    if not fused_available(targets.device):
         return _FUSED_UNAVAILABLE_REASON
     for name, tensor in (("targets", targets), ("weights", weights), ("table", table)):
         if tensor.device != targets.device:
