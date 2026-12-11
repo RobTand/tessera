@@ -240,6 +240,9 @@ class TesseraConfig(QuantizationConfig):
         self._source_ignore = self.ignore
         self._mapped_views: list[tuple[dict[str, dict], tuple[str, ...]]] = [
             (self.target_scheme, self.ignore)]
+        self._mapped_origins: list[dict[str, str]] = [
+            {target: target for target in self.target_scheme}]
+        self._target_origins: dict[str, str] = self._mapped_origins[0]
         self._mapper_applied = False
         self._draft_rename_resolved = False
         # Resolve the residency HERE, at config parse, so an unset or misspelt
@@ -332,10 +335,12 @@ class TesseraConfig(QuantizationConfig):
         view = (declared, ignored)
         if not any(view == existing for existing in self._mapped_views):
             self._mapped_views.append(view)
+            self._mapped_origins.append(origin)
         if not self._mapper_applied:
             # The target model is configured first in the stock engine. Keep
             # its public tables stable while the draft adds a second view.
             self.target_scheme, self.ignore = view
+            self._target_origins = origin
             self._mapper_applied = True
 
     # -- vLLM's QuantizationConfig contract -------------------------------
@@ -575,6 +580,13 @@ class TesseraConfig(QuantizationConfig):
                 f"mapped declaration {candidate!r}; one module cannot have two owners")
         return candidate, *views[0]
 
+    def _source_target_for(self, target_scheme: dict[str, dict], lookup_prefix: str) -> str:
+        """Original checkpoint target name for ``lookup_prefix`` before any vLLM rename."""
+        for (declared, _ignored), origin in zip(self._mapped_views, self._mapped_origins):
+            if declared is target_scheme:
+                return origin.get(lookup_prefix, lookup_prefix)
+        return self._target_origins.get(lookup_prefix, lookup_prefix)
+
     def get_quant_method(self, layer: torch.nn.Module,
                          prefix: str) -> QuantizeMethodBase | None:
         from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -630,10 +642,12 @@ class TesseraConfig(QuantizationConfig):
                 from .moe_route import ResearchSelectedMoeConfig, build_tessera_moe_method
                 from .scheme import MOE_BUILDERS, TESSERA_FP8
 
+                routed_scheme = dict(
+                    scheme, source_target=self._source_target_for(target_scheme, lookup_prefix))
                 if (self._research_selected_moe is not None
-                        and ResearchSelectedMoeConfig.applies_to(scheme)):
+                        and ResearchSelectedMoeConfig.applies_to(routed_scheme)):
                     return build_tessera_moe_method(
-                        scheme, prefix, self._mode, layer,
+                        routed_scheme, prefix, self._mode, layer,
                         research_selected=self._research_selected_moe)
                 # FAMILY = BUILDER, the way FAMILY = ROUTE holds for a Linear.
                 # A family with no builder goes through the FP8 builder's front
@@ -641,9 +655,9 @@ class TesseraConfig(QuantizationConfig):
                 # expert_route``) rather than this branch keeping a second copy
                 # of that message.
                 module_name, builder_name = MOE_BUILDERS.get(
-                    scheme.get("family"), MOE_BUILDERS[TESSERA_FP8])
+                    routed_scheme.get("family"), MOE_BUILDERS[TESSERA_FP8])
                 builder = getattr(import_module(module_name), builder_name)
-                return builder(scheme, prefix, self._mode, layer)
+                return builder(routed_scheme, prefix, self._mode, layer)
             if scheme is not None:
                 raise ValueError(
                     f"tessera target {prefix!r}: this is a routed-MoE expert stack but its "

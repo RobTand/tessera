@@ -101,9 +101,49 @@ def test_the_identity_accepts_the_written_source_spellings():
     """The writer's spellings: canonical and w1/w2/w3 projections, with or without .weight."""
     from tessera.serving.scheme import _require_expert_identity
 
-    for unit_id in (f"{STACK}.7.down_proj.weight", f"{STACK}.7.w2.weight", f"{STACK}.7.w2",
-                    "model.layers.10.feed_forward.experts.7.w2.weight"):
-        _require_expert_identity(unit_id, 7, "down_proj", "t")
-    for unit_id in (f"{STACK}.17.down_proj.weight", f"{STACK}.7.w1.weight", "unit", f"{STACK}.x.w2"):
-        with pytest.raises(ValueError, match="not global expert 7's down_proj"):
-            _require_expert_identity(unit_id, 7, "down_proj", "t")
+    for unit_id in (f"{STACK}.7.down_proj.weight", f"{STACK}.7.w2.weight", f"{STACK}.7.w2"):
+        _require_expert_identity(unit_id, 7, "down_proj", "t", stack=STACK)
+    _require_expert_identity(
+        "model.layers.10.feed_forward.experts.7.w2.weight", 7, "down_proj", "t",
+        stack="model.layers.10.feed_forward.experts")
+    for unit_id in (
+        f"{STACK}.17.down_proj.weight",
+        f"{STACK}.7.w1.weight",
+        "unit",
+        f"{STACK}.x.w2",
+        ".7.w2.weight",
+        f"{STACK}.٠.w2.weight",
+        f"{STACK}.07.w2.weight",
+        "model.layers.1.mlp.experts.7.down_proj.weight",
+    ):
+        with pytest.raises(ValueError, match="global expert 7's down_proj"):
+            _require_expert_identity(unit_id, 7, "down_proj", "t", stack=STACK)
+
+
+@pytest.mark.parametrize("grid,q256", CASES, ids=[g.name for g, _ in CASES])
+def test_a_storage_slot_refuses_another_layers_wire(grid, q256):
+    """P0: another layer's wire with the same global expert id and projection must be refused."""
+    gen = torch.Generator().manual_seed(29061)
+    template = _template(grid, gen)
+    rates = bresenham_rate_schedule(Fraction(grid.arity * q256, 256), 512, cap=8)
+    slot = 0
+    other_layer = "model.language_model.layers.0.mlp.experts"
+    own = _wire(grid, template, q256, rates, f"{STACK}.{IDS[slot]}.down_proj.weight", 11)
+    foreign = _wire(grid, template, q256, rates, f"{other_layer}.{IDS[slot]}.down_proj.weight", 12)
+    declared = _declared(grid, q256, template, max(len(own), len(foreign)))
+    if grid.arity == 2:
+        def take(blob):
+            return _ExpertIntake(declared, STACK, 0, 1).take("w2", 0, slot, blob, torch.device("cpu"))
+    else:
+        role = expert_role_declarations(
+            declared["groups"]["w2"], expert=slot, logical=declared["expert_ids"][slot],
+            stack=declared["source_target"])[0]
+        plan = _packed_group_shard_plan(declared, "w2", STACK, 0, 1)
+        family = "e4m3" if grid is E4M3_GRID else "value"
+
+        def take(blob):
+            return _compact_expert_units(blob, role, plan, f"{STACK} w2 storage {slot}",
+                                         device="cpu", family=family)
+    take(own)
+    with pytest.raises(ValueError, match=other_layer):
+        take(foreign)

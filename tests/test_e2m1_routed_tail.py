@@ -65,8 +65,8 @@ def test_the_cut_tile_is_each_columns_prefix_of_the_whole_tile(rows, cols, q256,
 
 def _intake_bundles(monkeypatch, rdna):
     wires, raw, _ = _stack(448)
-    declared = validate_tessera_moe_scheme(raw, "tail")
-    intake = route._ExpertIntake(declared, "tail", 0, 1)
+    declared = validate_tessera_moe_scheme(raw, "model.mlp.experts")
+    intake = route._ExpertIntake(declared, "model.mlp.experts", 0, 1)
     monkeypatch.setattr(rdna_target, "is_rdna_device", lambda device: rdna)
     axes = {"w13": WindowUnitAxis(EXPERTS, PARTS[:2], family="e2m1"),
             "w2": WindowUnitAxis(EXPERTS, PARTS[2:], family="e2m1")}

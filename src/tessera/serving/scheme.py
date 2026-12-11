@@ -1126,10 +1126,16 @@ def validate_tessera_moe_scheme(scheme: Mapping, target: str) -> dict:
             validate_gate_up_schedule(
                 *descriptor["q256"]["w13"], declared_groups["w13"]["columns"],
                 target=f"{target} class {descriptor['start']}:{descriptor['end']}")
+    source_target = scheme.get("source_target", target)
+    if not isinstance(source_target, str) or not source_target:
+        raise ValueError(
+            f"tessera target {target!r}: source_target must be a non-empty string, "
+            f"got {source_target!r}")
     return {
         "family": family, "structure": STRUCTURE_ROUTED_MOE, "experts": experts,
         **metadata, "activation_contract": operator,
         "source_layout": source_layout, "native_library": library,
+        "source_target": source_target,
         "grid": declared_groups["w13"]["grid"], "body": declared_groups["w13"]["body"],
         "plane": declared_groups["w13"]["plane"],
         "hidden_size": declared_groups["w13"]["columns"],
@@ -1249,22 +1255,29 @@ def parse_tessera_blob_for_scheme(blob: bytes, scheme: Mapping, target: str, dev
     return _parse_container(blob, declared, target, device, expect_bytes=declared["wire_bytes"])
 
 
-def _require_expert_identity(unit_id: str, logical: int, role: str, target: str) -> None:
-    """Refuse a container whose manifest names another expert or projection.
+def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
+                             stack: "str | None" = None) -> None:
+    """Refuse a container whose manifest names another stack, expert, or projection.
 
-    The writer stamps each routed unit with its source tensor,
+    The writer stamps each routed unit with its original checkpoint tensor,
     ``<stack>.<global expert>.<projection>[.weight]`` (``routed_role_wire``).
-    The stack prefix is not compared: a runtime may load the stack under
-    another module name.  The global expert id and the canonical projection are.
+    The global expert id must match canonically in ASCII base-10 (rejecting
+    leading zeros and non-ASCII Unicode digits), the projection must match
+    after ``MOE_SHARD_PROJECTIONS`` canonicalization, and when ``stack`` is
+    provided it must match the manifest's stack prefix so another layer's wire
+    cannot load into this slot.
     """
     parts = unit_id.removesuffix(".weight").rsplit(".", 2)
-    if (len(parts) != 3 or not parts[1].isdigit() or int(parts[1]) != int(logical)
-            or MOE_SHARD_PROJECTIONS.get(parts[2], parts[2]) != role):
+    expected_expert = str(int(logical))
+    if (len(parts) != 3 or not parts[0] or parts[1] != expected_expert
+            or MOE_SHARD_PROJECTIONS.get(parts[2], parts[2]) != role
+            or (stack is not None and parts[0] != stack)):
+        where = f" of {stack!r}" if stack is not None else ""
         raise ValueError(
             f"tessera target {target!r}: the {role} container's manifest unit_id is "
-            f"{unit_id!r}, not global expert {logical}'s {role}. The storage slot holds "
-            "another expert's or another projection's wire; refusing rather than serving "
-            "its weights in this expert's place")
+            f"{unit_id!r}, not global expert {logical}'s {role}{where}. The storage "
+            "slot holds another layer's, expert's, or projection's wire; refusing rather "
+            "than serving its weights in this expert's place")
 
 
 def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
@@ -1305,7 +1318,7 @@ def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
                             target, member.name)
         if "logical_expert" in declared:
             _require_expert_identity(meta.manifest.branch.unit_id, declared["logical_expert"],
-                                     member.name, target)
+                                     member.name, target, stack=declared.get("stack"))
         out.append((member.name, wire))
     return out
 
@@ -1346,7 +1359,8 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
 
 
 def expert_role_declarations(declared_group: Mapping, *,
-                             expert: int = 0, logical: "int | None" = None) -> "list[dict]":
+                             expert: int = 0, logical: "int | None" = None,
+                             stack: "str | None" = None) -> "list[dict]":
     """One single-member declaration per projection, in the group's row order,
     resolved for ONE expert.
 
@@ -1391,6 +1405,7 @@ def expert_role_declarations(declared_group: Mapping, *,
             "roles": [(str(name), int(rows))], "role_q256": [int(rung)],
             "q256": int(rung), "wire_stride": declared_group["wire_stride"],
             **({} if logical is None else {"logical_expert": int(logical)}),
+            **({} if stack is None else {"stack": str(stack)}),
         })
     return out
 

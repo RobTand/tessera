@@ -10479,12 +10479,14 @@ schedule at the per-code root `2 * q256 / 256` (`arity=2`), the root that
 (rates 1 and 1/2) loads (tessera#2906).
 Each routed intake (NVFP4 `_ExpertIntake.take`, FP8/BF16
 `_RankLocalPackedIntake.load`) resolves a slot's declaration with
-`expert_role_declarations(..., logical=expert_ids[storage])`. The compact
-reader then requires the container's manifest `unit_id` to name that global
-expert and the declared projection (`<stack>.<expert>.<projection>[.weight]`,
-w1/w2/w3 spellings included; the stack prefix is not compared). So a sibling
-expert's valid wire of the same shape and rung is refused, not served in the
-slot (tessera#2906 audit P0).
+`expert_role_declarations(..., logical=expert_ids[storage], stack=declared['source_target'])`,
+where `TesseraConfig` preserves each routed target's original checkpoint name across
+`apply_vllm_mapper` and MTP lookup (`source_target`), and `reprice_routed_tables` binds
+the same `(stack, logical_expert)` identity. The compact reader then requires the
+container's manifest `unit_id` to match that exact stack prefix, canonical ASCII
+base-10 global expert id, and declared projection (`<stack>.<expert>.<projection>[.weight]`,
+w1/w2/w3 spellings included). So neither a sibling expert's wire nor another layer's wire
+of the same shape and rung is accepted into the slot (tessera#2906 audit P0).
 For a mixed stack, the intake preallocates the word and run count of each expert
 at the cut tail of the CUDA lane (`moe_route._mixed_axis_word_runs(tail=TAIL_TUPLES)`).
 Each class reads its own run pair, chunk descriptors, tile stride and cut tail

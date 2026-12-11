@@ -140,7 +140,7 @@ class _SharedSpy:
 
 
 def _native_method(scheme, layer):
-    method = moe_route.build_tessera_moe_method(scheme, 'm', 'resident', layer)
+    method = moe_route.build_tessera_moe_method(scheme, 'model.mlp.experts', 'resident', layer)
     method.create_weights(layer, EXPERTS, HIDDEN,
                           INTER // layer.moe_config.moe_parallel_config.tp_size,
                           torch.bfloat16)

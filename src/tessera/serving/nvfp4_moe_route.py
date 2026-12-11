@@ -111,7 +111,8 @@ class _ExpertIntake:
                 f"{self.target}: RDNA W4A4 serves one expert class per stack; this one declares "
                 f"{len(self.declared['expert_classes'])} (tessera#2726 adds them on CUDA only)")
         declared_role = expert_role_declarations(self.declared["groups"][group], expert=expert,
-                                                 logical=self.declared["expert_ids"][expert])[index]
+                                                 logical=self.declared["expert_ids"][expert],
+                                                 stack=self.declared["source_target"])[index]
         validated = parse_compact_tessera_expert_blob(
             blob, declared_role, f"{self.target} {group} expert {expert}",
             device=device, memo=self._memo)

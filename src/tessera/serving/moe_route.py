@@ -540,7 +540,8 @@ class _RankLocalPackedIntake:
         blob = wire.detach().cpu().contiguous().numpy().tobytes()
         name, unit = _compact_expert_units(
             blob, expert_role_declarations(self.declared['groups'][group], expert=expert,
-                                           logical=self.declared['expert_ids'][expert])[index],
+                                           logical=self.declared['expert_ids'][expert],
+                                           stack=self.declared['source_target'])[index],
             self.plans[group], target, device=device,
             family=self.routed_family, scratch=self._scratch)
         from ..kernel_window_gemv import WORD_LAYOUT_PIECE_MAJOR, piece_major_eligible
