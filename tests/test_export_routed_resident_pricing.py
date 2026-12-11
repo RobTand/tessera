@@ -860,6 +860,12 @@ def test_the_repricer_refuses_a_wire_that_is_not_its_roles(exported_rdna):
         "resident_bytes_resident_mode"
     ] == manifest["modules"][STACK]["resident_bytes_resident_mode"]
 
+    # P1 #4: substituting a sibling expert's wire bytes under expert 0's wire key must be refused.
+    sibling_bytes = dict(wires)
+    sibling_bytes[roles[0, "down_proj"]["wire"]] = wires[roles[1, "down_proj"]["wire"]]
+    with pytest.raises(ValueError, match="global expert 0's down_proj"):
+        export.reprice_routed_tables(manifest, sibling_bytes.__getitem__)
+
 
 def test_the_repricer_refuses_a_library_or_contract_it_cannot_price(exported_rdna):
     """An invalid ``native_library`` or ``activation_contract`` (including explicit ``null``)

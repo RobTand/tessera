@@ -1934,6 +1934,7 @@ def reprice_routed_tables(manifest: dict, read_wire) -> dict:
                 "body": recipe.body.name, "plane": recipe.scale_plane.name,
                 "columns": int(role["cols"]), "roles": [(projection, int(role["rows"]))],
                 "role_q256": [int(role["q256"])], "wire_stride": wire_strides[group],
+                "logical_expert": int(role["expert"]), "stack": name,
             }
             # The serving reader's full check: stride, framing, role name, rows, columns, grid, body, plane, rung, span.
             ((_, wire),) = parse_compact_tessera_expert_blob(
