@@ -410,16 +410,15 @@ class _PlanMap(collections.OrderedDict):
     """Weak-referenceable per-thread plan map for cross-thread budget accounting."""
 
 
-#: Cross-thread registry of live per-thread plan maps so concurrent encoder
-#: threads share one device budget without leaking if a worker thread exits.
-#: Keyed by object id because ``OrderedDict`` subclasses are unhashable.
-_PLAN_BUDGET_LOCK = threading.Lock()
-_ALL_PLAN_MAPS: dict[int, weakref.ref[_PlanMap]] = {}
-
-
-def _drop_plan_map(map_id: int) -> None:
-    with _PLAN_BUDGET_LOCK:
-        _ALL_PLAN_MAPS.pop(map_id, None)
+#: Cross-thread registry of live per-thread plan maps plus in-flight persistent
+#: plan reservations so concurrent encoder threads share one device budget
+#: without leaking on worker exit or double-spending before publication.
+#: Uses plain weakrefs (no lock-taking callback) and a reentrant lock so
+#: dropping the last reference to an exited worker's map during a scan cannot
+#: deadlock.
+_PLAN_BUDGET_LOCK = threading.RLock()
+_ALL_PLAN_MAPS: list[weakref.ref[_PlanMap]] = []
+_INFLIGHT_BY_DEVICE: dict[torch.device, int] = {}
 
 
 def _device_key(device) -> torch.device:
@@ -430,19 +429,30 @@ def _device_key(device) -> torch.device:
 
 
 def _retained_bytes_locked(key: torch.device) -> int:
-    total = 0
-    dead = []
-    for map_id, ref in _ALL_PLAN_MAPS.items():
+    total = _INFLIGHT_BY_DEVICE.get(key, 0)
+    alive: list[weakref.ref[_PlanMap]] = []
+    for ref in _ALL_PLAN_MAPS:
         plans = ref()
         if plans is None:
-            dead.append(map_id)
             continue
+        alive.append(ref)
         for p in plans.values():
             if _device_key(p.device) == key:
                 total += p.buffer_bytes
-    for map_id in dead:
-        _ALL_PLAN_MAPS.pop(map_id, None)
+    _ALL_PLAN_MAPS[:] = alive
     return total
+
+
+def _thread_retained_bytes_locked(plans, key: torch.device) -> int:
+    return sum(p.buffer_bytes for p in plans.values() if _device_key(p.device) == key)
+
+
+def _release_inflight_locked(key: torch.device, amount: int) -> None:
+    updated = _INFLIGHT_BY_DEVICE.get(key, 0) - amount
+    if updated <= 0:
+        _INFLIGHT_BY_DEVICE.pop(key, None)
+    else:
+        _INFLIGHT_BY_DEVICE[key] = updated
 
 
 def _retained_bytes(device) -> int:
@@ -454,7 +464,7 @@ def _retained_bytes(device) -> int:
 def _thread_retained_bytes(plans, device) -> int:
     key = _device_key(device)
     with _PLAN_BUDGET_LOCK:
-        return sum(p.buffer_bytes for p in plans.values() if _device_key(p.device) == key)
+        return _thread_retained_bytes_locked(plans, key)
 
 
 def _resolve_graph():
@@ -474,9 +484,9 @@ def _window_maps():
     if plans is None:
         plans = _WINDOW_LOCAL.plans = _PlanMap()
         _WINDOW_LOCAL.seen = collections.OrderedDict()
-        map_id = id(plans)
         with _PLAN_BUDGET_LOCK:
-            _ALL_PLAN_MAPS[map_id] = weakref.ref(plans, lambda _r, mid=map_id: _drop_plan_map(mid))
+            _ALL_PLAN_MAPS[:] = [ref for ref in _ALL_PLAN_MAPS if ref() is not None]
+            _ALL_PLAN_MAPS.append(weakref.ref(plans))
     return plans, _WINDOW_LOCAL.seen
 
 
@@ -1102,6 +1112,42 @@ def _layout(device, low: int, cols: int, chunk: int):
     return nmax, width, descs
 
 
+def _plan_buffers(*, device, rows, cols, arity, size, rate, chunk, has_weights,
+                  owns_input, cuda_kind=None, gvec_rows: int = 0):
+    """Exact tensor layout and byte footprint shared by admission and ``_WindowPlan``."""
+    steps = rows // arity
+    fan = 1 << rate
+    low = size >> rate
+    back_width, back_dtype = _back_row(cuda_kind, fan, low)
+    nmax, width, descs = _layout(device, low, cols, chunk)
+    if cuda_kind is not None:
+        buffers = {
+            "states_buf": ((steps, nmax), torch.long),
+            "final_cost": ((nmax,), torch.float32),
+        }
+    else:
+        buffers = {
+            "front_all": ((nmax, size), torch.float32),
+            "cur": ((width, low), torch.float32),
+            "nxt": ((width, low), torch.float32),
+        }
+    buffers["back"] = ((nmax, steps, back_width), back_dtype)
+    buffers["ctl"] = ((3,), torch.int32)
+    if owns_input:
+        buffers["tuples"] = ((steps, arity, cols), torch.float32)
+        if has_weights:
+            buffers["wrows"] = buffers["tuples"]
+        if cuda_kind == "a2_u8":
+            buffers["wcodes"] = ((size,), torch.uint8)
+            buffers["gvecs"] = ((gvec_rows, arity), torch.float32)
+        else:
+            buffers["table"] = ((size, arity), torch.float32)
+    buffer_bytes = (3 * torch.int32.itemsize * len(descs)
+                    + sum(math.prod(shape) * dtype.itemsize
+                          for shape, dtype in buffers.values()))
+    return nmax, width, descs, back_dtype, buffers, buffer_bytes
+
+
 class _WindowPlan:
     """One window Viterbi's tensors, and the graph that replays its batch.
 
@@ -1143,18 +1189,15 @@ class _WindowPlan:
         self.steps = steps = rows // arity
         self.fan = fan = 1 << rate
         self.low = low = size >> rate
-        back_width, back_dtype = _back_row(cuda_kind, fan, low)
+        nmax, width, descs, back_dtype, buffers, buffer_bytes = _plan_buffers(
+            device=device, rows=rows, cols=cols, arity=arity, size=size, rate=rate,
+            chunk=chunk, has_weights=has_weights, owns_input=owns_input,
+            cuda_kind=cuda_kind, gvec_rows=gvec_rows)
         self.back_u8 = back_dtype == torch.uint8
-
-        nmax, width, descs = _layout(device, low, cols, chunk)
         self.nmax, self.width = nmax, width
 
         if cuda_kind is not None:
             props = torch.cuda.get_device_properties(device)
-            buffers = {
-                "states_buf": ((steps, nmax), torch.long),
-                "final_cost": ((nmax,), torch.float32),
-            }
             self.front_all = self.cur = self.nxt = None
             self.bl = self.bc = self.warps = self.scan_unroll = 0
             self.bbc = _cuda_bc(cuda_kind, rate, width, props.multi_processor_count,
@@ -1166,11 +1209,6 @@ class _WindowPlan:
         else:
             import triton
 
-            buffers = {
-                "front_all": ((nmax, size), torch.float32),
-                "cur": ((width, low), torch.float32),
-                "nxt": ((width, low), torch.float32),
-            }
             self.states_buf = self.final_cost = None
 
             self.bl, self.bc, self.warps = _tile(fan, low, width)
@@ -1184,24 +1222,8 @@ class _WindowPlan:
 
         self.descs = descs
         self.batches = len(descs)
-        buffers["back"] = ((nmax, steps, back_width), back_dtype)
-        buffers["ctl"] = ((3,), torch.int32)
         self.tuples = self.wrows = self.table = self.wcodes = self.gvecs = None
-        if owns_input:
-            buffers["tuples"] = ((steps, arity, cols), torch.float32)
-            if has_weights:
-                buffers["wrows"] = buffers["tuples"]
-            if cuda_kind == "a2_u8":
-                buffers["wcodes"] = ((size,), torch.uint8)
-                buffers["gvecs"] = ((gvec_rows, arity), torch.float32)
-            else:
-                buffers["table"] = ((size, arity), torch.float32)
-
-        # Reserve space before allocating on the device. Each batch has one
-        # descriptor with the same three int32 fields as the control buffer.
-        self.buffer_bytes = (3 * torch.int32.itemsize * self.batches
-                             + sum(math.prod(shape) * dtype.itemsize
-                                   for shape, dtype in buffers.values()))
+        self.buffer_bytes = buffer_bytes
         if reserve is not None:
             reserve(self.buffer_bytes)
         for name, (shape, dtype) in buffers.items():
@@ -1381,9 +1403,11 @@ class _WindowPlan:
             current = torch.cuda.current_stream(self.device)
             warm = torch.cuda.Stream(device=self.device)
             warm.wait_stream(current)
-            with torch.cuda.stream(warm):
-                self.one_batch()             # compiles and warms; capture runs nothing
-            current.wait_stream(warm)
+            try:
+                with torch.cuda.stream(warm):
+                    self.one_batch()         # compiles and warms; capture runs nothing
+            finally:
+                current.wait_stream(warm)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=warm, capture_error_mode="thread_local"):
                 self.one_batch()
@@ -1458,12 +1482,6 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
     if plan is not None:
         plan.drain()                 # too narrow: its successor holds this call
         plan = None                  # release old buffers BEFORE allocating successor
-        if default_chunk:
-            other_retained = max(0, _retained_bytes(device) - _thread_retained_bytes(plans, device))
-            live_budget = max(0, window_chunk_bytes(device) - other_retained)
-            chunk = window_chunk(rows // arity, size,
-                                 _back_row_bytes(cuda_kind, 1 << rate, size >> rate),
-                                 device, budget_bytes=live_budget)
     else:
         count = seen.get(key, 0) + 1
         seen[key] = count
@@ -1473,25 +1491,48 @@ def _plan_for_call(*, device, rows, cols, arity, size, rate, chunk, has_weights,
         if forced is None and count < _WINDOW_GRAPH_MIN_CALLS:
             return fresh(False, cols, chunk), False
 
-    def reserve(incoming):
-        budget = window_chunk_bytes(device)
-        dev_key = _device_key(device)
-        while True:
-            with _PLAN_BUDGET_LOCK:
-                if not plans:
-                    return
-                if len(plans) < _WINDOW_PLAN_CACHE and _retained_bytes_locked(dev_key) + incoming <= budget:
-                    return
-                _, oldest = plans.popitem(last=False)
-            oldest.drain()
-            oldest = None
+    # Atomically size default chunks against live retained + in-flight bytes,
+    # evict LRU plans if needed, and reserve this plan's bytes BEFORE any
+    # allocation so concurrent first-time workers cannot double-spend budget.
+    dev_key = _device_key(device)
+    steps = rows // arity
+    back_row = _back_row_bytes(cuda_kind, 1 << rate, size >> rate)
+    reserved = 0
+    while True:
+        with _PLAN_BUDGET_LOCK:
+            budget = window_chunk_bytes(device)
+            if default_chunk:
+                other = max(0, _retained_bytes_locked(dev_key)
+                            - _thread_retained_bytes_locked(plans, dev_key))
+                chunk = window_chunk(steps, size, back_row, device,
+                                     budget_bytes=max(0, budget - other))
+            plan_cols = _plan_cols(cols, chunk)
+            incoming = _plan_buffers(
+                device=device, rows=rows, cols=plan_cols, arity=arity,
+                size=size, rate=rate, chunk=chunk, has_weights=has_weights,
+                owns_input=True, cuda_kind=cuda_kind, gvec_rows=gvec_rows)[-1]
+            if not plans or (len(plans) < _WINDOW_PLAN_CACHE
+                             and _retained_bytes_locked(dev_key) + incoming <= budget):
+                _INFLIGHT_BY_DEVICE[dev_key] = _INFLIGHT_BY_DEVICE.get(dev_key, 0) + incoming
+                reserved = incoming
+                break
+            _, oldest = plans.popitem(last=False)
+        oldest.drain()
+        oldest = None
 
     # Replay can update the buffers outside the inference mode that created them.
-    with torch.inference_mode(False), torch.no_grad():
-        plan = fresh(True, _plan_cols(cols, chunk), chunk, reserve)
-    with _PLAN_BUDGET_LOCK:
-        plans[key] = plan
-    return plan, True
+    try:
+        with torch.inference_mode(False), torch.no_grad():
+            plan = fresh(True, plan_cols, chunk)
+        with _PLAN_BUDGET_LOCK:
+            plans[key] = plan
+            _release_inflight_locked(dev_key, reserved)
+            reserved = 0
+        return plan, True
+    finally:
+        if reserved:
+            with _PLAN_BUDGET_LOCK:
+                _release_inflight_locked(dev_key, reserved)
 
 
 def viterbi_window_fused(targets, vectors, window_bits: int, rate: int,

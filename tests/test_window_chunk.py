@@ -223,15 +223,19 @@ def test_r1_codex_regressions_default_dtype_bind_growth_and_concurrent_budget(mo
     dev = torch.device("cpu")
     try:
         column = _column_bytes(4, L, 2, native=True)
-        # First thread caches a persistent plan, recording its retained bytes on device.
-        plan_t1, _ = wv._plan_for_call(
-            device=dev, rows=4, cols=16, arity=1, size=1 << L, rate=2,
-            chunk=32, has_weights=False, cuda_kind="a1", default_chunk=True)
-        assert wv._retained_bytes(dev) == plan_t1.buffer_bytes
-        # A second call with default_chunk=True and a smaller transient chunk still hits plan_t1.
-        plan_hit, _ = wv._plan_for_call(
-            device=dev, rows=4, cols=12, arity=1, size=1 << L, rate=2,
-            chunk=6, has_weights=False, cuda_kind="a1", default_chunk=True)
+        # First thread caches a persistent plan sized to 32 columns, recording its retained bytes.
+        with monkeypatch.context() as patch:
+            patch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 32 * column)
+            plan_t1, _ = wv._plan_for_call(
+                device=dev, rows=4, cols=16, arity=1, size=1 << L, rate=2,
+                chunk=32, has_weights=False, cuda_kind="a1", default_chunk=True)
+        assert plan_t1.chunk == 32 and wv._retained_bytes(dev) == plan_t1.buffer_bytes
+        # A second call with default_chunk=True under tighter transient memory still hits plan_t1.
+        with monkeypatch.context() as patch:
+            patch.setattr(window_cost, "WINDOW_CHUNK_BYTES", 6 * column)
+            plan_hit, _ = wv._plan_for_call(
+                device=dev, rows=4, cols=12, arity=1, size=1 << L, rate=2,
+                chunk=6, has_weights=False, cuda_kind="a1", default_chunk=True)
         assert plan_hit is plan_t1 and plan_hit.chunk == 32
         # A concurrent second thread sees thread 1's retained bytes against the shared device cap.
         other_chunks = []
@@ -253,6 +257,129 @@ def test_r1_codex_regressions_default_dtype_bind_growth_and_concurrent_budget(mo
     finally:
         wv.window_plan_cache_clear()
         assert wv._retained_bytes(dev) == 0
+
+
+def test_r2_codex_regressions_warm_join_worker_exit_and_concurrent_first_plan(monkeypatch):
+    """Regression coverage for #2957 Codex R2 P0-2 warm join and P1-4 exit/in-flight reservation."""
+    from contextlib import nullcontext
+    import gc
+    from types import SimpleNamespace
+    import threading
+
+    class Ext:
+        def viterbi_a1_fused(self, tuples, wrows, table, ctl, back, states, final, rate, width, bc):
+            pass
+
+    monkeypatch.setenv(wv._GRAPH_ENV, "1")
+    monkeypatch.delenv(wv._BEST_TILE_ENV, raising=False)
+    monkeypatch.delenv(wv._SCAN_UNROLL_ENV, raising=False)
+    monkeypatch.setattr(wv, "_cuda_ext", lambda device: Ext())
+    monkeypatch.setattr(wv, "_L2_BUDGET", 4 << 20)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda device: SimpleNamespace(multi_processor_count=48))
+    wv.window_plan_cache_clear()
+    dev = torch.device("cpu")
+
+    # 1. P0-2: warm-up failure inside capture() must still join warm onto current stream.
+    events = []
+
+    class FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            events.append(f"{self.name}.wait({other.name})")
+
+    current = FakeStream("current")
+    warm = FakeStream("warm")
+    plan = wv._WindowPlan(
+        device=dev, rows=4, cols=8, arity=1, size=1 << L, rate=2, chunk=8,
+        has_weights=False, owns_input=True, cuda_kind="a1")
+
+    def fail_mid_warm():
+        events.append("step_queued")
+        raise RuntimeError("final launch failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "device", lambda d: nullcontext())
+        patch.setattr(torch.cuda, "current_stream", lambda d: current)
+        patch.setattr(torch.cuda, "Stream", lambda device=None: warm)
+        patch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+        patch.setattr(wv._WindowPlan, "one_batch", lambda self: fail_mid_warm())
+        with pytest.raises(RuntimeError, match="final launch failed"):
+            plan.capture(8)
+    assert events == ["warm.wait(current)", "step_queued", "current.wait(warm)"]
+    del plan
+
+    # 2. P1-4: worker exiting without cache clear must not deadlock scan and must drop retained bytes.
+    def exit_without_clear():
+        wv._plan_for_call(
+            device=dev, rows=4, cols=16, arity=1, size=1 << L, rate=2,
+            chunk=16, has_weights=False, cuda_kind="a1", default_chunk=False)
+
+    t_exit = threading.Thread(target=exit_without_clear)
+    t_exit.start()
+    t_exit.join(timeout=10)
+    assert not t_exit.is_alive()
+    gc.collect()
+    assert wv._retained_bytes(dev) == 0
+
+    # 3. P1-4: two concurrent first-time workers reserve bytes before allocation so worker 2 shrinks,
+    # and a failed allocation releases its in-flight reservation cleanly.
+    column = _column_bytes(64, L, 2, native=True)
+    shared_budget = 7 * column
+    monkeypatch.setattr(window_cost, "WINDOW_CHUNK_BYTES", shared_budget)
+    monkeypatch.setattr(wv._WindowPlan, "drain", lambda p: None)
+
+    t1_in_alloc = threading.Event()
+    release_t1 = threading.Event()
+    t1_tid = []
+    results = {}
+    real_empty = torch.empty
+
+    def gated_empty(*args, **kwargs):
+        if t1_tid and threading.get_ident() == t1_tid[0] and not t1_in_alloc.is_set():
+            t1_in_alloc.set()
+            assert release_t1.wait(timeout=10)
+        return real_empty(*args, **kwargs)
+
+    def run_worker(tag, hold_alloc=False):
+        try:
+            if hold_alloc:
+                t1_tid.append(threading.get_ident())
+            p, _ = wv._plan_for_call(
+                device=dev, rows=64, cols=16, arity=1, size=1 << L, rate=2,
+                chunk=7, has_weights=False, cuda_kind="a1", default_chunk=True)
+            results[tag] = (p.chunk, p.buffer_bytes)
+        finally:
+            wv.window_plan_cache_clear()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", gated_empty)
+        t1 = threading.Thread(target=run_worker, args=("t1", True))
+        t1.start()
+        assert t1_in_alloc.wait(timeout=10)
+        # While T1 holds its in-flight reservation before publishing, T2 allocates a competing plan.
+        t2 = threading.Thread(target=run_worker, args=("t2", False))
+        t2.start()
+        t2.join(timeout=10)
+        release_t1.set()
+        t1.join(timeout=10)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert results["t1"][0] == 7
+    expected_t2_chunk = max(1, (shared_budget - results["t1"][1]) // column)
+    assert results["t2"][0] == expected_t2_chunk < results["t1"][0]
+    assert results["t1"][1] + results["t2"][1] <= shared_budget
+    assert wv._retained_bytes(dev) == 0
+
+    # Failed allocation releases its in-flight reservation cleanly.
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("oom")))
+        with pytest.raises(RuntimeError, match="oom"):
+            wv._plan_for_call(
+                device=dev, rows=64, cols=16, arity=1, size=1 << L, rate=2,
+                chunk=7, has_weights=False, cuda_kind="a1", default_chunk=True)
+    assert wv._retained_bytes(dev) == 0
 
 
 @pytest.mark.parametrize("entry", ["encode", "fused"])
