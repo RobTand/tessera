@@ -314,7 +314,7 @@ def test_a_routed_mass_that_overflows_float64_is_refused_by_field():
 @pytest.mark.parametrize("changed", ["inputs", "routing_weights"])
 def test_equal_token_counts_do_not_prove_replay(changed):
     def batches():
-        x, p = torch.ones(1, 1), torch.full((1, 2), 0.5)
+        x, p = torch.ones(1, 2)[:, ::2], torch.full((1, 2), 0.5)
         if next(replay):
             (x if changed == "inputs" else p)[0, 0] = 3
         yield x, p
