@@ -649,7 +649,7 @@ Uniform and mixed routed owners use the released mandatory native class path.
 That path keeps raw BF16 values and FP32 row scales separate through each dot.
 A plain BF16 stock checkpoint remains a derived control, not a Tessera compute path.
 The E4M3 decode-once helper uses the existing bundle family without an arithmetic selector.
-Only TCQ writes completion bits. The WINDOW encoder expands one zero across the read-only completion plane (#3001).
+Only TCQ writes completion bits. The WINDOW encoder expands one zero across the read-only completion plane.
 
 The routed-pair oracle reads raw BF16 values and separate FP32 row scales.
 Its FP64 reference applies the scale after the dot and reads decoder names from telemetry.
