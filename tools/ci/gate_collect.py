@@ -150,6 +150,10 @@ class GateCollection:
             if filename in self.collected or filename in files:
                 if node not in nodes:
                     raise pytest.UsageError('flaky mark is not an exact collected node: ' + node)
+        for node in timeouts:
+            # A file with no collected test, as a torch file in the bytes lane, has no node to compare.
+            if node.split('::', 1)[0] in files and node not in nodes:
+                raise pytest.UsageError('slow budget is not an exact collected node: ' + node)
         removed = []
         for target in targets:
             filename = target.split('::', 1)[0]

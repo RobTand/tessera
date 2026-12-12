@@ -13829,6 +13829,7 @@ Scheduling group suffixes do not change budget or evidence test identities.
 Recorded slow-node budgets also set their runtime timeouts when their
 1.5-times allowance exceeds the default 300-second pytest cap; the JSON
 limits and final budget checks are unchanged.
+The collector refuses a slow-node budget that is not an exact collected node of its file.
 
 `tools/ci/gate_flaky.json` grants one retry to exact nodes owned by open
 deflake issues. The hosted planner checks owners with the quarantine client
