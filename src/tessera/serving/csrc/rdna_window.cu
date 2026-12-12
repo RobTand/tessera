@@ -427,12 +427,19 @@ void require_global(float input_global) {
 }
 
 // The experts of one routed projection. Preparation writes one descriptor per expert to the device.
+// The descriptors hold raw addresses, and a caller can replace or resize the storage of a tensor that
+// it holds. Thus the stack keeps its own alias of each plane, and each storage refuses a resize.
 struct Stack {
-    std::vector<Tensor> planes;  // The descriptor table, then each plane that the table reads.
+    std::vector<Tensor> planes;  // The descriptor table, then an alias of each plane that the table reads.
     int count, n, k, table_capacity;
     bool pair;
 
-    std::vector<Tensor> tensors() const { return planes; }
+    // Python gets new aliases, so it holds no tensor of the stack.
+    std::vector<Tensor> tensors() const {
+        std::vector<Tensor> aliases;
+        for (const auto& t : planes) aliases.push_back(t.alias());
+        return aliases;
+    }
 };
 Stack prepare_experts(const std::vector<Prepared*>& gate, const std::vector<Prepared*>& up, float input_global) {
     TORCH_CHECK(!gate.empty() && gate.size() <= INT_MAX && (up.empty() || up.size() == gate.size()),
@@ -447,7 +454,10 @@ Stack prepare_experts(const std::vector<Prepared*>& gate, const std::vector<Prep
             TORCH_CHECK(w->n == s.n && w->k == s.k && w->bits == g.bits && w->words.device() == gate[0]->words.device(),
                         "expert projection shapes, device or paired window_bits differ");
             TORCH_CHECK(w->max_rate <= 8, "routed window rate exceeds 8");
-            for (const auto& t : w->tensors()) s.planes.push_back(t);
+            for (const auto& t : w->tensors()) {
+                t.storage().unsafeGetStorageImpl()->set_resizable(false);
+                s.planes.push_back(t.alias());
+            }
         }
         table[e] = {weight(g, input_global), weight(u, input_global), 1 << g.bits};
         s.table_capacity = std::max(s.table_capacity, table_entries<family>(g.bits, s.pair,

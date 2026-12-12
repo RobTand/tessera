@@ -629,8 +629,11 @@ def test_swiglu_clamp_preserves_nan(n, k):
     assert torch.all(actual.view(torch.int16)[actual.isnan()] == 0x7fff)
 
 
-def _random_experts(torch, w, family, experts, n, k, signed):
-    """Prepare gate, up and down windows of experts with distinct random tables. Return them and a row maker."""
+def _random_experts(torch, w, family, experts, n, k, signed, tables=None):
+    """Prepare gate, up and down windows of experts with distinct random tables. Return them and a row maker.
+
+    Supply a list as tables to share each composed table with the caller. The list receives the tables.
+    """
     rng = torch.Generator().manual_seed(3002)
     pair, e4m3 = family == "TESSERA_E2M1_K2", family == "TESSERA_E4M3_K1"
 
@@ -660,7 +663,10 @@ def _random_experts(torch, w, family, experts, n, k, signed):
         else:
             unit = SimpleNamespace(**common, family="value", scale=channel * scale,
                                    table=((rand(17, 1024) - 8 * signed) / 4).bfloat16().cuda())
-        return w.prepare_window(unit)
+        if tables is None:
+            return w.prepare_window(unit)
+        tables.append(unit.codes if pair else unit.native[unit.codes_of_state.long()] if e4m3 else unit.table)
+        return w.prepare_window(unit, table=tables[-1])
 
     def rows(m):
         """Return activation rows as bytes or BF16, and their scales."""
@@ -743,6 +749,62 @@ def test_device_routes_equal_dense_rows_and_replay_on_rdna(family, k):
                 gate_up = [dense_rows(windows, flat_x, flat_scale, ids) for windows in (gates, ups)]
                 assert torch.equal(bits(eager[0]), bits(torch.cat(gate_up, 1)))
                 assert torch.equal(bits(eager[2]), bits(dense_rows(downs, flat_x, flat_scale, ids)))
+
+
+@pytest.mark.parametrize("family", ["TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"])
+def test_stack_keeps_the_tables_that_a_caller_replaces_on_rdna(family):
+    torch = pytest.importorskip("torch")
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a ROCm wave32 device")
+    arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+    if arch not in ("gfx1151", "gfx1201"):
+        pytest.skip("requires gfx1151 or gfx1201")
+    from tessera import rdna_window as w
+
+    experts, top, n, k, m = 8, 2, 68, 64, 16
+    input_global = 4. if family == "TESSERA_E2M1_K2" else 1.
+    tables = []
+    (gates, ups, downs), rows = _random_experts(torch, w, family, experts, n, k, arch == "gfx1201", tables)
+    assert all(window.table.data_ptr() == table.data_ptr() for window, table in zip((*gates, *ups, *downs), tables))
+    pairs = w.prepare_experts(gates, ups, input_global=input_global)
+    singles = w.prepare_experts(downs, input_global=input_global)
+    x, scale = rows(m)
+    flat_x, flat_scale = x.repeat_interleave(top, 0), None if scale is None else scale.repeat_interleave(top, 0)
+    if family == "TESSERA_E4M3_K1":
+        x, flat_x = x.view(torch.float8_e4m3fn), flat_x.view(torch.float8_e4m3fn)
+    ids = (torch.arange(m * top) % experts).view(m, top).cuda()
+
+    def run():
+        plan = w.route_plan(ids, experts)
+        return (w.routed_gate_up(x, pairs, plan, fused=False, a_scale=scale),
+                w.routed_down(flat_x, singles, plan, sorted_input=False, a_scale=flat_scale))
+
+    want = [y.clone() for y in run()]
+    with torch.inference_mode(), torch.cuda.device(ids.device):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run()
+    # The descriptors hold raw addresses. The caller now replaces each table that it shares with a window.
+    held = [(table.data_ptr(), table.data_ptr() + table.nbytes) for table in tables]
+    for table in tables:
+        table.set_(table.clone())
+    # Other bytes go to each block that the allocator has free.
+    junk = [torch.zeros_like(tables[0]) for _ in range(4096)]
+    graph.replay()
+    for eager, replayed, expected in zip(run(), captured, want, strict=True):
+        assert torch.equal(eager.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(replayed.view(torch.int16), expected.view(torch.int16))
+    assert not any(first < block.data_ptr() + block.nbytes and block.data_ptr() < end
+                   for block in junk for first, end in held)
+    # A resize moves the bytes of a storage, so the stack refuses it.
+    storage = pairs._native.tensors()[1].untyped_storage()
+    with pytest.raises(RuntimeError, match="not resizable"):
+        storage.resize_(2 * storage.nbytes())
+    # The stack returns aliases, so a caller cannot replace a plane that the stack keeps.
+    for plane in (*pairs._native.tensors()[1:], *singles._native.tensors()[1:]):
+        plane.set_(torch.zeros_like(plane))
+    for eager, expected in zip(run(), want, strict=True):
+        assert torch.equal(eager.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize("field", [
