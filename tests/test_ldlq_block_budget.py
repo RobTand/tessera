@@ -210,7 +210,7 @@ def test_a_budget_derives_the_block_from_each_unit_s_own_hessian():
         assert block_penalty(H_reg, kw["ldl_block"]) <= 1.02
 
 
-def test_the_budget_reaches_blocks_below_the_stitching_path_s_floor():
+def test_the_budget_reaches_blocks_below_the_stitching_path_s_floor(monkeypatch):
     """The floor is the whole point of tessera#95 and of this wiring.
 
     ``compensated_targets`` floors at the encoder's scale group; the
@@ -227,8 +227,12 @@ def test_the_budget_reaches_blocks_below_the_stitching_path_s_floor():
     assert budget < block_penalty(H_reg, 2 * target)     # the test's premise
     src = _source({"m.q_proj": H}, ldlq_sigma=1.0,
                   ldlq_block={"max_penalty": budget})
+    calls = []
+    chol = torch.linalg.cholesky
+    monkeypatch.setattr(torch.linalg, "cholesky", lambda h: calls.append(h) or chol(h))
     kw = src.for_unit("m.q_proj.weight", COLS, "cpu",
                       scale_plane=ScalePlaneKind.LUT)
+    assert len(calls) == 1
     assert kw["ldl_block"] == target
     assert kw["ldl_block"] < 16
     # ...and the factor handed to the encoder is the one that block implies
@@ -521,14 +525,22 @@ def test_a_non_square_hessian_is_refused():
         block_penalty(torch.eye(8)[:, :4], 2)
 
 
-def test_the_penalty_matches_a_direct_sum_over_the_skipped_pairs():
-    """Independent of the implementation's blocking, from the definition."""
-    n, b = 48, 8
+@pytest.mark.parametrize("floor", [1, 3])
+def test_the_penalty_matches_a_direct_sum_over_the_skipped_pairs(floor):
+    """Compare each budget boundary to a separate scalar LDL sum."""
+    n = 48
     H = regularize_hessian(_correlated(n, 1.2))
-    C = torch.linalg.cholesky(H)
+    C = torch.linalg.cholesky(H).double()
     d = torch.diagonal(C)
     L, D = C / d.unsqueeze(0), d ** 2
-    want = sum(float(L[i, j] ** 2 * D[j])
-               for s in range(0, n, b)
-               for i in range(s, s + b) for j in range(s, i))
-    assert block_penalty(H, b) == pytest.approx(1.0 + want / float(D.sum()), rel=1e-5)
+    i, j = torch.tril_indices(n, n, -1)
+    terms = L[i, j].square() * D[j]
+    b = floor
+    while n % b == 0:
+        want = 1 + float(terms[i // b == j // b].sum() / D.sum())
+        budget = block_penalty(H, b)
+        assert budget == pytest.approx(want, rel=torch.finfo(C.dtype).eps * n, abs=0)
+        assert choose_ldl_block(H, max_penalty=budget, floor=floor) == b
+        if b > floor:
+            assert choose_ldl_block(H, max_penalty=math.nextafter(budget, 1.), floor=floor) == b // 2
+        b *= 2

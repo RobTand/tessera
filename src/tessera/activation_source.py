@@ -663,41 +663,21 @@ class ActivationSource:
             return flag
         key = self._plane_key(scale_plane, "a per-plane refit_gauss_seidel map")
         return bool(flag.get(key, False))
+
     def block_for(self, H_reg: "torch.Tensor") -> int:
-        """The LDLQ block for a unit whose regularised Hessian is ``H_reg``.
+        """Return a fixed block without reading H, or price this unit at floor 1.
 
-        A stated ``ldlq_block`` is returned as it stands and ``H_reg`` is not
-        read -- that path is byte for byte what it always was, and costs no
-        Cholesky.  A budget is resolved here, per unit, against that unit's own
-        Hessian, at ``floor=1``: the block goes to ``encode_unit(ldl=...)``,
-        which reads the scale plane once per pass *before* the block loop and
-        refits it once after, so no scale group constrains the schedule and
-        every width down to a single column is legal (tessera#95).  Passing the
-        stitching path's floor of 16 here would delete every block below 16,
-        which on dense attention is where the whole of the measured win lives.
-
-        Why a budget and not a better constant: ``block_penalty`` at ``b=32``
-        reads 1.098 on dense Qwen attention and 1.0014 on GLM experts, a factor
-        of 70 in what the same constant costs the two populations (tessera#60).
-        A budget states the exchange rate once and lets each unit answer it,
-        which is the only spelling under which one export can serve both.
-
-        What it cannot see: the penalty is a function of ``H`` alone, so units
-        that share a Hessian get the same block however differently they spend
-        it.  ``q_proj``, ``k_proj`` and ``v_proj`` of one layer read the same
-        hidden state and have bit-identical Hessians, yet halving the block was
-        measured worth 5.5% on ``q``/``k`` against 2.0% on ``v_proj``
-        (``docs/measurements/tessera-dense4-residual-mechanism-2026-09-03.md``).
-        A budget therefore over-provisions ``v_proj`` at the rate it provisions
-        ``q``/``k``; it spends encode time where feedback is being *skipped*,
-        which is not the same claim as spending it where it pays most.
+        Units with the same Hessian get the same block. The proxy measures
+        skipped feedback and cannot predict how much each unit benefits.
         """
-        if isinstance(self.ldlq_block, int):
-            return self.ldlq_block
-        from .compensate import choose_ldl_block
+        return self._block_and_cholesky(H_reg)[0]
 
-        return choose_ldl_block(
-            H_reg, max_penalty=float(self.ldlq_block["max_penalty"]), floor=1)
+    def _block_and_cholesky(self, H_reg: torch.Tensor) -> tuple[int, torch.Tensor | None]:
+        if isinstance(self.ldlq_block, int):
+            return self.ldlq_block, None
+        from .compensate import _choose_ldl_block
+
+        return _choose_ldl_block(H_reg, max_penalty=self.ldlq_block["max_penalty"], floor=1)
 
     def for_unit(self, tensor_name: str, in_features: int,
                  device: "str | torch.device" = "cpu",
@@ -910,11 +890,11 @@ class ActivationSource:
                 )
         ldl = hessian_diag = block = None
         if self.ldlq_sigma is not None:
-            from .compensate import block_ldl, regularize_hessian
+            from .compensate import _block_ldl, block_ldl, regularize_hessian
 
             H_reg = regularize_hessian(H, sigma_reg=float(self.ldlq_sigma))
-            block = self.block_for(H_reg)
-            ldl = block_ldl(H_reg, block)
+            block, C = self._block_and_cholesky(H_reg)
+            ldl = block_ldl(H_reg, block) if C is None else _block_ldl(C, block)
             if (not isinstance(ldl, torch.Tensor) or ldl.shape != H_reg.shape
                     or ldl.device != H_reg.device or ldl.dtype != H_reg.dtype
                     or ldl.layout != torch.strided
@@ -922,7 +902,7 @@ class ActivationSource:
                 raise GrammarError(f"{key}: block_ldl must return a contiguous {H_reg.dtype} "
                                    f"factor of shape {tuple(H_reg.shape)} on {H_reg.device}")
             ldl = checked_ldl_for_encode(ldl, block)
-            del H_reg
+            del H_reg, C
             hessian_diag = H.diagonal().contiguous()
         if slot is None or verified_sha256 is None:
             return H, ldl, hessian_diag, block, False, None, captured
