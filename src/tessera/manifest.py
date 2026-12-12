@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from fractions import Fraction
 
-from .canonical import DIGEST_BYTES, Reader, Writer, digest, fits_uint
+from .canonical import DIGEST_BYTES, Reader, Writer, digest, fits_sint, fits_uint
 from .errors import GrammarError, ManifestError
 from .exact import Fraction as _Fraction  # re-export guard
 from .exact import bits_to_bytes
@@ -340,34 +340,18 @@ def wire_fixture_id(identity: bytes | None) -> bytes | None:
     return None if identity == UNTAGGED_ENCODER_ID else identity
 
 
-#: The wire writes a global scale as an exact ``Fraction`` through
-#: ``canonical.Writer.ratio`` -- a varint numerator and a varint denominator --
-#: so both terms must fit the codec's unsigned domain.  This is NOT the same
-#: constraint as "exactly representable as a float": ``Fraction(3.7e-5)`` is
-#: float-exact and has a 68-bit denominator, so it passes that check and then
-#: fails inside the codec with a 21-digit integer and no mention of a scale
-#: (#33).  Refuse it here, where the field has a name.  The bound itself is
-#: the codec's to state -- ``canonical.fits_uint`` -- because a second copy of
-#: it here would be a second thing to forget to change.  A power of two is
-#: not exempt: ``2**-131`` is dyadic and float-exact and its denominator
-#: needs 132 bits, which is where a LUT plane on the BF16 grid lands.
 def _require_wire_ratio(field: str, value: Fraction) -> None:
-    if fits_uint(value.numerator) and fits_uint(value.denominator):
+    """Writer.ratio uses a signed numerator and an unsigned denominator."""
+    if not fits_sint(value.numerator):
+        part, bits = "signed numerator", value.numerator.bit_length() + 1
+    elif not fits_uint(value.denominator):
+        part, bits = "unsigned denominator", value.denominator.bit_length()
+    else:
         return
     raise ManifestError(
-        f"the {field} {float(value)!r} is not writable to the wire: it encodes "
-        f"as the exact ratio {value.numerator}/{value.denominator}, whose "
-        f"{'numerator' if not fits_uint(value.numerator) else 'denominator'} "
-        f"needs {max(value.numerator, value.denominator).bit_length()} bits and "
-        "the canonical codec's varints hold 64.  Two ways here.  A float that "
-        "is not a dyadic rational of modest denominator: snap it, or carry the "
-        "residue in the per-row or per-entry scale instead of the global.  Or "
-        "a power of two whose exponent the codec's varint cannot hold -- the "
-        "shipped planes snap the global to a power of two, and that helps only "
-        "while the exponent is inside the varint.  The plane places its global "
-        "relative to the weights, so a global this far out means the weights "
-        "sit far below what the plane normalises by; each plane's own encoder "
-        "states its range (encode._pack_scales_lut, scale_channel.channel_global)."
+        f"the {field} {float(value)!r} is not writable to the wire: its "
+        f"{part} needs {bits} bits. The limit is 64. A power of two outside "
+        "[2**-63, 2**62] has an exponent the codec's varint cannot hold."
     )
 
 

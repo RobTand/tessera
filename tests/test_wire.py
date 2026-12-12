@@ -690,12 +690,14 @@ def test_an_unwritable_global_scale_is_refused_where_the_field_has_a_name():
     from tessera.errors import ManifestError
     from tessera.manifest import ScalePlane
 
-    for good in (2.0**-10, 2.0**-12, 0.75, 1.0, 2.0**20):
+    for good in (2.0**-10, 2.0**-12, 0.75, 1.0, 2.0**20, 2.0**-63, 2.0**62):
         assert ScalePlane.channel(good).global_scale == Fraction(good)
         assert ScalePlane.lut(bytes([0x30, 0x38]), good).global_scale == Fraction(good)
 
     for maker, field in ((lambda g: ScalePlane.channel(g), "CHANNEL"),
                          (lambda g: ScalePlane.lut(bytes([0x30, 0x38]), g), "LUT")):
+        with pytest.raises(ManifestError, match=f"{field} global scale.*numerator"):
+            maker(2.0**63)
         with pytest.raises(ManifestError) as excinfo:
             maker(3.7e-5)
         message = str(excinfo.value)

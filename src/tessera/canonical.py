@@ -37,6 +37,7 @@ __all__ = [
     "encode_uint",
     "decode_uint",
     "fits_uint",
+    "fits_sint",
 ]
 
 _EnumT = TypeVar("_EnumT", bound=_enum.Enum)
@@ -111,11 +112,16 @@ _MIN_SINT = -(1 << 63)
 _MAX_SINT = (1 << 63) - 1
 
 
+def fits_sint(value: int) -> bool:
+    """Return whether the signed varint can store this value."""
+    return _MIN_SINT <= value <= _MAX_SINT
+
+
 def _zigzag(value: int) -> int:
     # The `value >> 63` arm is only the sign mask inside the signed 64-bit
     # domain; outside it the shift returns a magnitude, not -1, so the domain
     # is checked rather than assumed.
-    if not _MIN_SINT <= value <= _MAX_SINT:
+    if not fits_sint(value):
         raise CanonicalEncodingError(f"value outside the signed 64-bit domain: {value}")
     return (value << 1) ^ (value >> 63) if value < 0 else value << 1
 
