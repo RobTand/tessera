@@ -169,7 +169,8 @@ def gcn_arch_token(gcn_arch_name: str) -> str:
     return token
 
 
-def _device_index(device, torch):
+def _cuda_device(device, torch):
+    """Keep explicit CUDA devices intact for PyTorch platform probes."""
     if device is not None:
         if isinstance(device, str):
             device = torch.device(device)
@@ -178,11 +179,16 @@ def _device_index(device, torch):
         if getattr(device, "type", None) != "cuda":
             raise ValueError(f"Expected a cuda device, but got: {device}")
         if device.index is not None:
-            return device.index
+            return device
     cuda = torch.cuda
     current = getattr(cuda, "current_device", None)
     available = getattr(cuda, "is_available", None)
     return current() if current and (not available or available()) else 0
+
+
+def _device_index(device, torch):
+    device = _cuda_device(device, torch)
+    return device if type(device) is int else device.index
 
 
 def device_cache(build):
@@ -227,7 +233,7 @@ def probed_platform_token(device=None, torch=None) -> str:
     correct answer.
     """
     torch = _torch(torch)
-    device = _device_index(device, torch)
+    device = _cuda_device(device, torch)
     if backend(torch) == "hip":
         properties = torch.cuda.get_device_properties(device)
         name = getattr(properties, "gcnArchName", None)
