@@ -406,3 +406,13 @@ def test_the_jit_toolchain_is_named_by_one_extra_and_referenced_by_the_rest():
     assert not restated, (
         f"extras {restated} name ninja directly instead of referencing "
         f"{reference}; that is the copy this test exists to prevent")
+
+
+@pytest.mark.parametrize("installed", [None, "0.0.stale"])
+def test_checkout_version_without_tomllib(monkeypatch, installed):
+    import tessera
+
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", tomllib)
+    monkeypatch.setattr(tessera, "_installed_version", lambda: installed)
+    assert tessera._resolve_version() == _declared_version()
