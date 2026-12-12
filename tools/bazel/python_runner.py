@@ -118,7 +118,8 @@ def install_tl3b_outcomes(config, snapshot):
 
     class Recorder:
         selected = None
-        deselected = 0
+        discovered = deselected = 0
+        assigned = None
         collection_error = False
         timed_out = False
         torch_import_phase = 'none'
@@ -143,6 +144,15 @@ def install_tl3b_outcomes(config, snapshot):
             if file is not None:
                 collect_times[file.nodeid] += time.monotonic() - started
             return report
+
+        def pytest_itemcollected(self, item):
+            self.discovered += 1
+
+        @pytest.hookimpl(wrapper=True, trylast=True)
+        def pytest_collection_modifyitems(self, items):
+            # gate_collect removes quarantine and other shards before ordinary pytest filters run.
+            self.assigned = len(items)
+            return (yield)
 
         def pytest_deselected(self, items):
             self.deselected += len(items)
@@ -234,6 +244,7 @@ def install_tl3b_outcomes(config, snapshot):
                         and len(self.selected) == len(outcomes) and set(self.selected) == terminal == outcomes.keys())
             payload = {
                 'outcomes': outcomes, 'reasons': reasons, 'deselected': self.deselected,
+                'discovered': self.discovered, 'assigned': self.assigned,
                 'durations': {'files': files, 'slowest_cases': [
                     {'nodeid': node, **cases[node], 'total_s': sum(cases[node].values())} for node in slowest]},
                 'torch_import_phase': self.torch_import_phase, 'session_complete': complete, 'cpu_check': cpu_check,
@@ -257,10 +268,12 @@ def publish_tl3b_outcomes(outputs, snapshot, status):
         if not isinstance(error, FileNotFoundError):
             print(f'cannot read TL3b outcomes from {snapshot}: {error}', file=sys.stderr)
         data, fidelity = empty, 'incomplete'
-    _atomic_json(outputs / 'tl3b_outcomes.json', {
-        **data, 'schema': 'prismaquant.tl3b_outcomes.v1', 'assertion_fidelity': fidelity,
-        'exit_code': status, 'session_complete': data['session_complete'] and status in (0, 1, 5),
-    })
+    if 'TEST_UNDECLARED_OUTPUTS_DIR' in os.environ:
+        _atomic_json(outputs / 'tl3b_outcomes.json', {
+            **data, 'schema': 'prismaquant.tl3b_outcomes.v1', 'assertion_fidelity': fidelity,
+            'exit_code': status, 'session_complete': data['session_complete'] and status in (0, 1, 5),
+        })
+    return data
 
 
 def outcomes(junit):
@@ -322,19 +335,17 @@ def main():
         if node.split('::', 1)[0] == path and limit * rules.BUDGET_ENFORCEMENT_TOLERANCE > PYTEST_TIMEOUT_SECONDS})
     environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     pytest_options = ['-p', 'gate_collect', '-p', 'pytest_timeout']
-    snapshot = None
-    if 'TEST_UNDECLARED_OUTPUTS_DIR' in os.environ:
-        snapshot = scratch / 'tl3b.json'
-        plugin = scratch / 'plugin'
-        plugin.mkdir()
-        (plugin / 'bazel_tl3b_outcomes.py').write_text(
-            'from runpy import run_path\n\n'
-            'def pytest_addoption(parser):\n'
-            "    parser.addoption('--cpu-check', action='store_true')\n\n"
-            'def pytest_configure(config):\n'
-            f"    run_path({str(Path(__file__).resolve())!r})['install_tl3b_outcomes'](config, {str(snapshot)!r})\n")
-        environment['PYTHONPATH'] = os.pathsep.join(filter(None, (str(plugin), environment.get('PYTHONPATH'))))
-        pytest_options += ['-p', 'bazel_tl3b_outcomes']
+    snapshot = scratch / 'tl3b.json'
+    plugin = scratch / 'plugin'
+    plugin.mkdir()
+    (plugin / 'bazel_tl3b_outcomes.py').write_text(
+        'from runpy import run_path\n\n'
+        'def pytest_addoption(parser):\n'
+        "    parser.addoption('--cpu-check', action='store_true')\n\n"
+        'def pytest_configure(config):\n'
+        f"    run_path({str(Path(__file__).resolve())!r})['install_tl3b_outcomes'](config, {str(snapshot)!r})\n")
+    environment['PYTHONPATH'] = os.pathsep.join(filter(None, (str(plugin), environment.get('PYTHONPATH'))))
+    pytest_options += ['-p', 'bazel_tl3b_outcomes']
     if os.environ.get('TEST_TOTAL_SHARDS'):
         Path(os.environ['TEST_SHARD_STATUS_FILE']).touch()
         pytest_options += ['--gate-shard', os.environ['TEST_SHARD_INDEX'], os.environ['TEST_TOTAL_SHARDS']]
@@ -392,11 +403,13 @@ def main():
         elif nodes is not None and status == 5 and executed:
             print('pytest reported exit 5 with executed JUnit testcases', file=sys.stderr)
             status = 2
-        if snapshot is not None:
-            publish_tl3b_outcomes(outputs, snapshot, status)
+        data = publish_tl3b_outcomes(outputs, snapshot, status)
         if population is None or nodes is None:
             return status
         record = {'file': path, 'lane': lane, 'shard': os.environ.get('TEST_SHARD_INDEX'),
+                  'discovered': data.get('discovered'), 'assigned': data.get('assigned'),
+                  'deselected': data.get('deselected'), 'counts': population.get('counts', {}),
+                  'skip_reasons': population.get('skip_reasons', {}),
                   'seconds': round(time.monotonic() - started, 3)}
         if trace is not None:
             record['executed'] = traced(trace, root)
@@ -413,8 +426,14 @@ def main():
             (outputs / 'inventory.json').write_text(json.dumps(dict(record, collected=False, nodes={})))
             return 0 if status in (0, 5) else status
         if status == 5:
-            # No collected test passes: a module-level importorskip, or a
-            # shard that holds no group of a small file.
+            module_skip = [why for node, phase, outcome, why in data.get('reasons', ())
+                           if (node, phase, outcome) == (path, 'collect', 'skipped')]
+            removed = (data.get('assigned') == 0 and data['discovered'] == data['deselected'] > 0
+                       and (deselect or os.environ.get('TEST_TOTAL_SHARDS')))
+            if not data.get('session_complete') or not (module_skip or removed):
+                print(f'{path}: pytest exit 5 without a module skip or assigned deselection', file=sys.stderr)
+                return 5
+            record['module_skip'] = module_skip
             status = 0
         warnings = []
         if any(outcome != 'skipped' for outcome in nodes.values()):
@@ -430,8 +449,7 @@ def main():
 
         if status == 0:
             (outputs / 'inventory.json').write_text(json.dumps(
-                dict(record, collected=True, nodes=nodes, budget_warnings=warnings,
-                     skip_reasons=population.get('skip_reasons', {}))))
+                dict(record, collected=True, nodes=nodes, budget_warnings=warnings)))
         return status
     finally:
         try:

@@ -1953,3 +1953,11 @@ def test_failure_owns_a_shard_acknowledged_during_cleanup(tmp_path, monkeypatch,
         remote_gate.execute(Client(), args)
     assert cancelled == ['1', '0']
     assert sorted(record.read_text().splitlines()) == ['0', '1', 'plan']
+
+
+def test_runner_refuses_lost_tests_but_accepts_module_skip(tl3b_run):
+    path, receipt, run = tl3b_run
+    assert run('import pytest\npytest.skip("needs MLX", allow_module_level=True)') == 0
+    assert run('def check_lost(): pass') != 0
+    assert run('def test_one(): pass', '--deselect=' + path + '::test_one') == 0
+    assert json.loads((receipt.parent / 'inventory.json').read_text())['discovered'] == 1
