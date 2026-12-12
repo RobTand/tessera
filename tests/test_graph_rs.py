@@ -11,6 +11,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -344,6 +345,12 @@ class C(Base, metaclass=Meta):
 '''
 
 
+# The oracle is this interpreter's ast, and a template string needs CPython 3.14.
+T_STRINGS = sys.version_info >= (3, 14)
+if not T_STRINGS:
+    EDGE_MODULE = ''.join(line for line in EDGE_MODULE.splitlines(True) if not line.startswith('TEMPLATE = t"'))
+
+
 def _ast_dump(source):
     skip = (ast.expr_context, ast.operator, ast.unaryop, ast.cmpop, ast.boolop)
 
@@ -459,7 +466,8 @@ def test_a_command_that_is_not_utf8_is_a_malformed_request(tools, rust, tmp_path
         tools.graph_rs.run(rust, b'\xff', tmp_path, [])
 
 
-@pytest.mark.parametrize('literal', ['"\\ud800"', "'a\\U0000dfff'", 'f"{x}\\udc80"', 't"\\ud83d\\ude00"'])
+@pytest.mark.parametrize('literal', ['"\\ud800"', "'a\\U0000dfff'", 'f"{x}\\udc80"', pytest.param(
+    't"\\ud83d\\ude00"', marks=pytest.mark.skipif(not T_STRINGS, reason='a template string needs CPython 3.14'))])
 def test_a_lone_surrogate_escape_is_refused_by_name(tools, rust, tmp_path, literal):
     for relative, text in {'pyproject.toml': '', 'src/tessera/x.py': f'X = {literal}\n'}.items():
         (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
