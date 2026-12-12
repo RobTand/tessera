@@ -226,6 +226,8 @@ def build_tessera_nvfp4_moe_method(scheme: Mapping, prefix: str, mode: str, laye
         """NVFP4 W4A4 routed experts, decoded from Tessera E2M1x2 wires."""
 
         def __init__(self, moe) -> None:
+            if getattr(moe, "has_bias", False):
+                raise ValueError(f"{prefix}: native NVFP4 does not execute expert bias")
             super().__init__(moe)
             self._routing_config = routing_model_config()
             parallel = moe.moe_parallel_config

@@ -420,3 +420,10 @@ def test_rdna_refuses_a_two_class_stack_before_intake(runtime, monkeypatch):
     method = _build(scheme, layer)
     with pytest.raises(GrammarError, match="RDNA W4A4 serves one expert class per stack"):
         _load(method, layer, wires)
+
+
+def test_bias_is_refused_before_weight_creation(stack, runtime):
+    layer = _layer()
+    layer.moe_config.has_bias = True
+    with pytest.raises(ValueError, match="expert bias"):
+        _build(stack[1], layer)
