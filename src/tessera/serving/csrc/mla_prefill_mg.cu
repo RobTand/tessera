@@ -47,21 +47,13 @@
 // * tessera_mla_prefill_mg_l0: prefill_mg_l0_impl below. Tile 0 is gathered
 //   first, as stock gathers it. The IO warps then build a 64-bit mask of the
 //   tiles that hold at least one valid entry, with tile 0 always set, and
-//   both roles visit only those tiles. Every visited tile runs FlashInfer's
-//   arithmetic unchanged.
+//   both roles visit only those tiles. L0 uses negative infinity for the mask
+//   so that a finite score below the stock sentinel still wins.
 //
-// Why skipping a masked tile is exact. On a tile with no valid entry, stock
-// sets every score to -1e30, so the cross-warp max leaves m unchanged and
-// alpha = exp2f(0) = 1 (no rescale), every weight is 0 (l gains +0), and the
-// PV product is 0, so acc_o becomes fma(+0, sc, acc_o). That leaves every
-// value as it was except -0, which becomes +0. The L0 variant applies the same
-// canonicalization (acc_o + 0.0f) once wherever it skips one or more tiles:
-// before the next visited tile's rescale, and before the epilogue when the
-// row ends in masked tiles. Repeating it is a no-op, so one application
-// stands for any number of skipped tiles. Visiting a masked tile (tile 0 when
-// it holds no valid entry) is stock's own computation. Inputs whose scores
-// are NaN are outside this argument: a masked tile's fmaxf replaces a NaN
-// running max with -1e30, which the skip does not reproduce.
+// A masked tile has zero weight. It leaves the maximum and sum unchanged,
+// even when both maxima are negative infinity. Its zero PV contribution
+// converts negative zero to positive zero. L0 applies this conversion once
+// for each skipped range, before the next rescale or the epilogue.
 //
 // The host entry points are C functions taking raw pointers and the stream,
 // loaded with ctypes by tessera.serving.mla_prefill.
@@ -342,7 +334,7 @@ __device__ __forceinline__ void prefill_mg_l0_impl(const bf16* __restrict__ Q,
     for (int g = 0; g < MG_N_HG; g++)
       q_rope_regs[g] = preload_q_rope_regs<MT>(sm.q_rope() + g * HPB * KV::D_ROPE, lane);
 
-    for (int i = threadIdx.x; i < MG_N_HG * HPB; i += MATH_THREADS) sm.m_smem()[i] = -1e30f;
+    for (int i = threadIdx.x; i < MG_N_HG * HPB; i += MATH_THREADS) sm.m_smem()[i] = -INFINITY;
 
     // Per-group accumulators
     float acc_o[MG_N_HG][CT::ACC_TILES][4];
@@ -423,8 +415,8 @@ __device__ __forceinline__ void prefill_mg_l0_impl(const bf16* __restrict__ Q,
         compute_qk_rope<MT>(qk, q_rope_regs[g], rope_pf);
 
         float s[4] = {
-            valid0 ? qk[0] * sm_scale_log2e : -1e30f, valid1 ? qk[1] * sm_scale_log2e : -1e30f,
-            valid0 ? qk[2] * sm_scale_log2e : -1e30f, valid1 ? qk[3] * sm_scale_log2e : -1e30f};
+            valid0 ? qk[0] * sm_scale_log2e : -INFINITY, valid1 ? qk[1] * sm_scale_log2e : -INFINITY,
+            valid0 ? qk[2] * sm_scale_log2e : -INFINITY, valid1 ? qk[3] * sm_scale_log2e : -INFINITY};
 
         float lm0, lm1;
         softmax_warp_max(s, lm0, lm1);
@@ -446,12 +438,12 @@ __device__ __forceinline__ void prefill_mg_l0_impl(const bf16* __restrict__ Q,
       // Cross-warp max for both groups
       if (threadIdx.x < MG_N_HG * HPB) {
         int g = threadIdx.x / HPB, h = threadIdx.x % HPB;
-        float old_m = sm.m_smem()[g * SMG::ML_GRP_STRIDE + h], tm = -1e30f;
+        float old_m = sm.m_smem()[g * SMG::ML_GRP_STRIDE + h], tm = -INFINITY;
 #pragma unroll
         for (int w = 0; w < N_MATH_WARPS; w++)
           tm = fmaxf(tm, sm.reduce_buf()[g * SMG::REDUCE_GRP_STRIDE + w * HPB + h]);
         float nm = fmaxf(old_m, tm);
-        float alpha = exp2f(old_m - nm);
+        float alpha = nm == -INFINITY ? 1.f : exp2f(old_m - nm);
         sm.m_smem()[g * SMG::ML_GRP_STRIDE + h] = nm;
         sm.reduce_buf()[g * SMG::REDUCE_GRP_STRIDE + h] = alpha;
         sm.reduce_buf()[g * SMG::REDUCE_GRP_STRIDE + HPB + h] = nm;
