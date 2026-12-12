@@ -810,3 +810,36 @@ def test_a_weighted_binade_lands_on_a_ratio_the_wire_can_write():
     landed = channel_global(deep, torch.tensor([100.0, 1.0, 1.0]))
     assert landed == 2.0 ** -63
     ScalePlane.channel(landed)                          # the manifest's own check
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 2.0**200])
+@pytest.mark.parametrize("count", [1, 2])
+def test_tcq_checks_the_used_ldl_blocks_in_float32(bad, count):
+    factor = torch.eye(64, dtype=torch.float64)
+    factor[0, 32] = bad
+    args = [torch.zeros(2, 64)] * count, build_forest(1), (1,) * 64, CODE
+    opts = dict(ldl=[factor] * count, ldl_block=32, scale_refit=0, completion=0)
+    assert len(encode_units(*args, **opts)) == count
+    factor[32, 0] = bad
+    with pytest.raises(GrammarError, match="LDL.*finite"):
+        encode_units(*args, **opts)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), 2.0**100])
+def test_tcq_refuses_invalid_cost_even_without_sse(bad):
+    from tessera.encode import viterbi_columns
+
+    args = torch.tensor([[bad]]), build_forest(1), CODE, 0
+    with pytest.raises(GrammarError, match="TCQ"):
+        viterbi_columns(*args)
+    flag = torch.tensor(False)
+    anchors, _, cost = viterbi_columns(*args, want_sse=False, nonfinite=flag)
+    assert flag and cost is None and 0 <= anchors.item() < 4
+
+
+def test_tcq_rejects_overflow_after_finite_ldl_feedback():
+    factor = torch.eye(64)
+    factor[32, 0] = 2.0**100
+    with pytest.raises(GrammarError, match="TCQ"):
+        encode_unit(_weights(rows=2, cols=64), build_forest(1), (1,) * 64, CODE,
+                    ldl=factor, ldl_block=32, scale_refit=0, completion=0)

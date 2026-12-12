@@ -276,8 +276,9 @@ __global__ void __launch_bounds__(kThreads) tcq_viterbi_hot_minima_kernel(const 
         for (int p = 0; p < P; ++p) {
             const float d[ARITY] = {ds[2 * p], ds[2 * p + 1]};
             const float e = st.metric(d);
+            // Carry any invalid metric through the minimum to the fold.
             const bool take = e < best;
-            best = take ? e : best;
+            best = isfinite(e) ? (take ? e : best) : -INFINITY;
             arg = take ? p : arg;
         }
     }
@@ -293,10 +294,12 @@ __global__ void __launch_bounds__(kThreads) tcq_viterbi_hot_minima_kernel(const 
     // its top two bits.
     float b0[4], b1[4], acc[4];
     uint32_t lo = 0, hi = 0;
+    bool invalid = false;
 #pragma unroll
     for (int v = 0; v < 4; ++v) {
         b0[v] = best_s[0][v][lane];
         b1[v] = best_s[1][v][lane];
+        invalid |= !isfinite(b0[v]) || !isfinite(b1[v]);
         lo |= uint32_t(pt_s[0][v][lane]) << (8 * v);
         hi |= uint32_t(pt_s[1][v][lane]) << (8 * v);
     }
@@ -311,7 +314,7 @@ __global__ void __launch_bounds__(kThreads) tcq_viterbi_hot_minima_kernel(const 
             cl = take ? t : cl;
             al = take ? v : al;
         }
-        acc[lab] = cl;
+        acc[lab] = invalid ? INFINITY : cl;
         hi |= al << (8 * lab + 6);
     }
     const int64_t at = int64_t(sup) * a.cols + col;
@@ -451,14 +454,15 @@ __global__ void __launch_bounds__(kThreads) tcq_viterbi_general_kernel(const __g
     }
     const int supers = a.steps / SPAN;
     const int words = S < 32 ? 1 : S >> 5;
+    bool invalid = false;
     for (int sup = 0; sup < supers; ++sup) {
         const int buf = sup & 1;
 #pragma unroll 1
         for (int oo = 0; oo < SPAN; ++oo) {
             const Step<ARITY, HAS_W> st(a, int64_t(sup) * SPAN + oo, col);
-            // A lane with no point holds (+inf, INT_MAX), which every point beats.
+            // Point zero is legal even if no metric in the subset is finite.
             float me = INFINITY;
-            int mp = INT_MAX;
+            int mp = 0;
             const int P = a.P;
             const int J = a.J;
             const int sub = tid >> 6;
@@ -472,6 +476,7 @@ __global__ void __launch_bounds__(kThreads) tcq_viterbi_general_kernel(const __g
                         d[k] = __ldg(base + int64_t(j) * ARITY + k);
                     }
                     const float g = st.metric(d);
+                    invalid |= !isfinite(g);
                     // The descendant minimum returns a value only.
                     e = (J == 1 || g < e) ? g : e;
                 }
@@ -509,10 +514,11 @@ __global__ void __launch_bounds__(kThreads) tcq_viterbi_general_kernel(const __g
             }
         }
     }
-    __syncthreads();
+    const bool bad = __syncthreads_or(invalid);
     if (tid == 0) {
         const Scratch sc = carve(dyn_smem, a, col, words, SPAN);
         finish<SPAN>(a, front_s[supers & 1], sc, S, a.P, a.shift, a.memory, words, col);
+        if (bad) a.final_cost[col] = INFINITY;
     }
 }
 
