@@ -15,6 +15,9 @@ inline void plane(const Tensor& t, const Tensor& ref, at::ScalarType dtype, int6
 template<class T> const T* data(const Tensor& t) { return static_cast<const T*>(t.const_data_ptr()); }
 template<class T> const T* data(const Maybe& t) { return t ? data<T>(*t) : nullptr; }
 
+// The planes of one weight. A launch and a routed descriptor read their raw addresses, and a caller can
+// replace or resize the storage of a tensor that it holds. Thus the weight keeps its own tensor of each
+// plane, each storage refuses a resize, and a caller gets only new aliases.
 struct Prepared {
     Tensor words, groups, table, scale;
     Maybe lut, init, seeds;
@@ -22,10 +25,11 @@ struct Prepared {
     float global;
 
     std::vector<Tensor> tensors() const {
-        std::vector<Tensor> planes{words, groups, table, scale};
-        for (const auto* t : {&lut, &init, &seeds}) if (*t) planes.push_back(**t);
+        std::vector<Tensor> planes{words.alias(), groups.alias(), shared_table(), scale.alias()};
+        for (const auto* t : {&lut, &init, &seeds}) if (*t) planes.push_back((*t)->alias());
         return planes;
     }
+    Tensor shared_table() const { return table.alias(); }
 };
 
 template<int F> Prepared prepare_planes(Tensor words, const Tensor& perm, const Tensor& runs, Tensor table, Tensor scale,
@@ -78,11 +82,13 @@ template<int F> Prepared prepare_planes(Tensor words, const Tensor& perm, const 
     }
     static_assert(sizeof(Group) == 33 * sizeof(int) && sizeof(Run) == 4 * sizeof(int));
     auto groups = at::from_blob(meta.groups.data(), {k / 16, 33}, at::TensorOptions().dtype(at::kInt)).to(words.device(), at::kInt, false, true);
-    if (!shared_table || table.storage().nbytes() != table.nbytes()) table = table.clone();
+    table = shared_table && table.storage().nbytes() == table.nbytes() ? table.alias() : table.clone();
     if (seeds || (init && !init->any().item<bool>())) init.reset();
-    return {words.clone(), groups, table, scale.clone(), lut ? Maybe(lut->clone()) : std::nullopt,
-            init ? Maybe(init->clone()) : std::nullopt, seeds ? Maybe(seeds->clone()) : std::nullopt,
-            n, k, bits, meta.tile_words, meta.max_rate, global};
+    Prepared p{words.clone(), groups, table, scale.clone(), lut ? Maybe(lut->clone()) : std::nullopt,
+               init ? Maybe(init->clone()) : std::nullopt, seeds ? Maybe(seeds->clone()) : std::nullopt,
+               n, k, bits, meta.tile_words, meta.max_rate, global};
+    for (const auto& t : p.tensors()) t.storage().unsafeGetStorageImpl()->set_resizable(false);
+    return p;
 }
 
 }  // namespace tessera::rdna::window

@@ -1833,9 +1833,28 @@ def test_one_role_window_owner_checks_its_copied_index_planes_at_construction(mo
 
 
 @pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
+def test_one_role_owner_gather_checks_no_index_plane_again(monkeypatch, family):
+    """#3021: the owner checks its index planes at construction, and a gather does not check them again.
+
+    The check reads each complete plane. The CPU reference decoder reads only views of them.
+    """
+    stack, want, _ = _gather_case(family)
+    module = _gather_module(family, [stack], 130)
+    index = [t for name, t in module.named_tensors() if name.rsplit(".", 1)[-1] in ("kperm", "rate_offsets", "expert_offsets")]
+    assert len(index) == 3
+    reads = []
+    tolist = torch.Tensor.tolist
+    monkeypatch.setattr(torch.Tensor, "tolist", lambda t: reads.append(t) or tolist(t))
+    ids = torch.tensor([[129, 0, 64]])
+    assert _same_bits(module.gather(ids), want[ids])
+    assert not any(read is plane for read in reads for plane in index), "gather() read a complete index plane on the host"
+
+
+@pytest.mark.parametrize("family", ["value", "e4m3", "e2m1"])
 def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
     import io
     from torch._subclasses.fake_tensor import FakeTensorMode
+    from tessera.errors import GrammarError
 
     stack, want, _ = _gather_case(family)
     planes = list(stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables, stack.scales))
@@ -1861,25 +1880,25 @@ def test_rdna_gather_empty_and_fake_reject_invalid_metadata_and_indices(family):
         with pytest.raises(ValueError):
             fn(empty_ids, *planes, 129, 12)
 
-    # Duplicate kperm, OOB expert_offsets, and bad rate_offsets must all be rejected.
-    for idx, mutator in (
-        (2, lambda t: torch.zeros_like(t)),
-        (3, lambda t: t + 1),
-        (4, lambda t: torch.tensor([0, planes[0].numel() + 64], dtype=torch.int64)),
+    # check_rdna_indices refuses a duplicate kperm, a bad rate_offsets and an expert_offsets end outside
+    # words by name, also for an empty batch.
+    for idx, name, value in (
+        (2, "kperm", torch.zeros_like(planes[2])),
+        (3, "rate_offsets", planes[3] + 1),
+        (4, "expert_offsets", torch.tensor([0, planes[0].numel() + 64], dtype=torch.int64)),
     ):
         bad = list(planes)
-        bad[idx] = mutator(planes[idx])
+        bad[idx] = value
         for ids in (empty_ids, valid_ids):
-            with pytest.raises(ValueError):
+            with pytest.raises(GrammarError, match=name):
                 fn(ids, *bad, 130, 12)
 
-    # Independent storage-alias mutation (without bumping version counter) must be caught on CPU.
-    alias_planes = [t.clone() for t in planes]
-    assert _same_bits(fn(valid_ids, *alias_planes, 130, 12), want[valid_ids])
-    eo_alias = torch.empty(0, dtype=torch.int64).set_(alias_planes[4].untyped_storage())
-    eo_alias[1] = alias_planes[0].numel() + 64
-    with pytest.raises(ValueError, match="expert_offsets"):
-        fn(valid_ids, *alias_planes, 130, 12)
+    # A write to a checked plane moves its version, so the next call reads the plane again.
+    written = [t.clone() for t in planes]
+    assert _same_bits(fn(valid_ids, *written, 130, 12), want[valid_ids])
+    written[4][1] = written[0].numel() + 64
+    with pytest.raises(GrammarError, match="expert_offsets"):
+        fn(valid_ids, *written, 130, 12)
 
     # Owners built and gathered under torch.inference_mode() must work and stay torch.save-pickleable,
     # and single-role A4 owners must pre-validate their final owned index planes so reconstructing
@@ -1993,6 +2012,7 @@ def test_rdna_gather_fake_kernels_and_export_preserve_shape_dtype_and_ops():
 def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, rows):
     _live_rdna()
     from tessera import rdna_regdirect, rdna_regdirect_a4, rdna_regdirect_bf16
+    from tessera.errors import GrammarError
 
     device = torch.device("cuda:0")
     stack, want, op = _gather_case(family, rows, device)
@@ -2002,62 +2022,44 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
     assert _same_bits(module.gather(ids), want[ids.cpu()])
     if family == "e4m3" and rows == 130:
         assert _same_bits(_gather_module(family, [stack], rows, device=device, two_term=True).gather(ids), want[ids.cpu()])
-    # Native bindings refuse malformed index planes, misaligned seeds, and effective word misalignment.
     if rows == 130:
+        a4 = family == "e2m1"
+        planes = list(stack.planes() if a4 else (*stack.wire.planes(), stack.tables, stack.scales))
+        ext = (rdna_regdirect_a4 if a4 else rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(ids)
         flat = torch.tensor([0, rows - 1], device=device)
+
+        def native(p, test_ids, test_out):
+            if a4:
+                return ext.gather(p, test_ids, test_out, rows, 12)
+            return ext.gather(p[:6], p[6], test_ids, test_out, rows, 12)
+
         out = torch.empty((2, 128), device=device, dtype=torch.bfloat16)
-        if family == "e2m1":
-            ext = rdna_regdirect_a4._extension(flat)
-            planes = list(stack.planes())
-            bad_kp = list(planes)
-            bad_kp[2] = torch.zeros_like(planes[2])
-            with pytest.raises(RuntimeError, match="kperm"):
-                ext.gather(bad_kp, flat, out, rows, 12)
-            bad_eo = list(planes)
-            bad_eo[4] = torch.tensor([0, planes[0].numel() + 16], dtype=torch.int64, device=device)
-            with pytest.raises(RuntimeError, match="expert_offsets"):
-                ext.gather(bad_eo, flat, out, rows, 12)
-            # Effective words + expert_offsets[0] misalignment (4-byte shift off 16-byte base).
-            padded_words = torch.cat([torch.zeros(1, dtype=torch.int32, device=device), planes[0]])
-            bad_align = list(planes)
-            bad_align[0] = padded_words
-            bad_align[4] = torch.tensor([1, 1 + planes[0].numel()], dtype=torch.int64, device=device)
-            with pytest.raises(RuntimeError, match="16-byte aligned"):
-                ext.gather(bad_align, flat, out, rows, 12)
-            # Misaligned A4 seeds (2-byte shifted int16 view) must be refused on non-empty and empty IDs.
-            raw_buf = torch.empty(planes[1].numel() + 1, dtype=torch.int16, device=device)
-            mis_seeds = raw_buf[1:].view_as(planes[1])
-            mis_seeds.copy_(planes[1])
-            bad_seeds = list(planes)
-            bad_seeds[1] = mis_seeds
-            empty_ids = torch.empty((0,), dtype=torch.int64, device=device)
-            empty_out = torch.empty((0, 128), dtype=torch.bfloat16, device=device)
-            for test_ids, test_out in ((flat, out), (empty_ids, empty_out)):
-                with pytest.raises(RuntimeError, match="8-byte aligned seeds"):
-                    ext.gather(bad_seeds, test_ids, test_out, rows, 12)
-        else:
-            ext = (rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(flat)
-            planes = list((*stack.wire.planes(), stack.tables))
-            bad_kp = list(planes)
-            bad_kp[2] = torch.zeros_like(planes[2])
-            with pytest.raises(RuntimeError, match="kperm"):
-                ext.gather(bad_kp, stack.scales, flat, out, rows, 12)
-            bad_eo = list(planes)
-            bad_eo[4] = torch.tensor([0, planes[0].numel() + 32], dtype=torch.int64, device=device)
-            with pytest.raises(RuntimeError, match="expert_offsets"):
-                ext.gather(bad_eo, stack.scales, flat, out, rows, 12)
-            # Misaligned seeds must be refused without cloning (never hiding overlap with out),
-            # including for empty IDs.
-            raw_buf = torch.empty(planes[1].numel() + 1, dtype=torch.int16, device=device)
-            mis_seeds = raw_buf[1:].view_as(planes[1])
-            mis_seeds.copy_(planes[1])
-            bad_seeds = list(planes)
-            bad_seeds[1] = mis_seeds
-            empty_ids = torch.empty((0,), dtype=torch.int64, device=device)
-            empty_out = torch.empty((0, 128), dtype=torch.bfloat16, device=device)
-            for test_ids, test_out in ((flat, out), (empty_ids, empty_out)):
-                with pytest.raises(RuntimeError, match="16-byte aligned seeds"):
-                    ext.gather(bad_seeds, stack.scales, test_ids, test_out, rows, 12)
+        empty = torch.empty((0,), dtype=torch.int64, device=device), torch.empty((0, 128), dtype=torch.bfloat16, device=device)
+        # The Python entry refuses malformed index planes by name before a launch, also for an empty batch.
+        fn = getattr(torch.ops.tessera, "rdna_regdirect_gather_" + {"value": "bf16", "e4m3": "e4m3", "e2m1": "e2m1"}[family])
+        for idx, name, value in (
+            (2, "kperm", torch.zeros_like(planes[2])),
+            (3, "rate_offsets", planes[3] + 1),
+            (4, "expert_offsets", torch.tensor([0, planes[0].numel() + 64], device=device)),
+        ):
+            bad = list(planes)
+            bad[idx] = value
+            for test_ids in (flat, empty[0]):
+                with pytest.raises(GrammarError, match=name):
+                    fn(test_ids, *bad, rows, 12)
+        # Inside a capture torch refuses the host read of planes that no call checked, so nothing launches.
+        with pytest.raises(RuntimeError, match="graph capture"), torch.cuda.graph(torch.cuda.CUDAGraph()):
+            fn(flat, *bad, rows, 12)
+        # The native binding refuses misaligned seeds without a clone (a clone hides an overlap with out),
+        # also for empty IDs, and refuses misaligned W4A4 words.
+        shifts = [(1, ("8" if a4 else "16") + "-byte aligned seeds")] + [(0, "16-byte aligned words")] * a4
+        for plane, reason in shifts:
+            raw = torch.empty(planes[plane].numel() + 1, dtype=planes[plane].dtype, device=device)
+            shifted = list(planes)
+            shifted[plane] = raw[1:].view_as(planes[plane]).copy_(planes[plane])
+            for test_ids, test_out in ((flat, out), empty):
+                with pytest.raises(RuntimeError, match=reason):
+                    native(shifted, test_ids, test_out)
     static = torch.zeros(9, dtype=torch.int64, device=device)
     module.gather(static)
     torch.cuda.synchronize()
@@ -2116,100 +2118,45 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
         g_first_apply = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_first_apply):
             cap_apply_out = fresh.apply(*x_cap)
+            cap_rows = fresh.gather(flat)  # the first gather of this owner: it reads no index on the host
         g_first_apply.replay()
         torch.cuda.synchronize()
         eager_apply_out = fresh.apply(*x_cap)
         assert _same_bits(cap_apply_out, eager_apply_out)
-        # Direct native binding must catch temporary expired storage-alias mutations (after del alias)
-        # on both expert_offsets and duplicate kperm, and captured graph replay must zero any invalid
-        # column slice rather than leaving unwritten output memory if planes are mutated post-capture.
-        flat = torch.tensor([0, rows - 1], device=device)
-        out = torch.empty((2, 128), device=device, dtype=torch.bfloat16)
-        raw_planes = [t.clone() for t in (stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables))]
-        if family == "e2m1":
-            ext = rdna_regdirect_a4._extension(flat)
-            ext.gather(raw_planes, flat, out, rows, 12)
-            # Create alias AFTER first gather, corrupt kperm to duplicates, then drop alias before next call.
-            kp_alias = torch.empty(0, dtype=torch.int32, device=device).set_(raw_planes[2].untyped_storage())
-            kp_saved = raw_planes[2].clone()
-            kp_alias.zero_()
-            del kp_alias
-            with pytest.raises(RuntimeError, match="kperm"):
-                ext.gather(raw_planes, flat, out, rows, 12)
-            raw_planes[2].copy_(kp_saved)
-            # Corrupt expert_offsets via temporary alias, drop alias, verify refusal.
-            eo_alias = torch.empty(0, dtype=torch.int64, device=device).set_(raw_planes[4].untyped_storage())
-            eo_alias[1] = raw_planes[0].numel() + 16
-            del eo_alias
-            with pytest.raises(RuntimeError, match="expert_offsets"):
-                ext.gather(raw_planes, flat, out, rows, 12)
-        else:
-            ext = (rdna_regdirect_bf16 if family == "value" else rdna_regdirect)._extension(flat)
-            ext.gather(raw_planes, stack.scales, flat, out, rows, 12)
-            kp_alias = torch.empty(0, dtype=torch.int32, device=device).set_(raw_planes[2].untyped_storage())
-            kp_saved = raw_planes[2].clone()
-            kp_alias.zero_()
-            del kp_alias
-            with pytest.raises(RuntimeError, match="kperm"):
-                ext.gather(raw_planes, stack.scales, flat, out, rows, 12)
-            raw_planes[2].copy_(kp_saved)
-            eo_alias = torch.empty(0, dtype=torch.int64, device=device).set_(raw_planes[4].untyped_storage())
-            eo_alias[1] = raw_planes[0].numel() + 32
-            del eo_alias
-            with pytest.raises(RuntimeError, match="expert_offsets"):
-                ext.gather(raw_planes, stack.scales, flat, out, rows, 12)
-        # Post-capture index corruption inside a captured graph must zero every invalid slice rather
-        # than decoding with wrong widths/spans or leaving unwritten output memory.
-        post_planes = [t.clone() for t in (stack.planes() if family == "e2m1" else (*stack.wire.planes(), stack.tables))]
-        post_out = torch.full((2, 128), 3.25, device=device, dtype=torch.bfloat16)
-        if family == "e2m1":
-            ext.gather(post_planes, flat, post_out, rows, 12)
-        else:
-            ext.gather(post_planes, stack.scales, flat, post_out, rows, 12)
+        assert _same_bits(cap_rows, fresh.gather(flat))
+        # Index planes that change after a capture. The kernel bounds each slot, so a replay reads and
+        # writes nothing outside the planes, and a word span that the planes do not hold zeroes the rows.
+        post = [t.clone() for t in planes]
+        front = 16  # words before the plane, so a start that wraps to below the plane reads inside one buffer
+        post[0] = torch.cat((post[0].new_zeros(front), post[0]))[front:]
+        guard = torch.full((4, 128), 3.25, device=device, dtype=torch.bfloat16)
+        post_out = guard[1:3]
+        native(post, flat, post_out)
         torch.cuda.synchronize()
         g3 = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g3):
-            if family == "e2m1":
-                ext.gather(post_planes, flat, post_out, rows, 12)
-            else:
-                ext.gather(post_planes, stack.scales, flat, post_out, rows, 12)
-        saved_kp = post_planes[2].clone()
-        saved_ro = post_planes[3].clone()
-        # 1a. Partial duplicate kperm (change one entry so untouched groups still appear uniquely):
-        #     the entire row must zero, never leaving partially decoded columns, and restoring the
-        #     single entry must restore bit-exact replay output.
-        orig_entry = post_planes[2][0, 1].clone()
-        post_planes[2][0, 1] = post_planes[2][0, 0]
-        post_out.fill_(3.25)
-        g3.replay()
-        torch.cuda.synchronize()
-        assert _same_bits(post_out, torch.zeros_like(post_out))
-        post_planes[2][0, 1] = orig_entry
-        g3.replay()
-        torch.cuda.synchronize()
-        assert _same_bits(post_out, want[flat.cpu()])
-        # 1b. All-zero duplicate kperm.
-        post_planes[2].zero_()
-        post_out.fill_(3.25)
-        g3.replay()
-        torch.cuda.synchronize()
-        assert _same_bits(post_out, torch.zeros_like(post_out))
-        post_planes[2].copy_(saved_kp)
-        # 2. Unsorted rate_offsets (rates [2, 1, 3, ...], valid 1..8 and unchanged total span).
-        post_planes[3][0, 1] = 2
-        post_out.fill_(3.25)
-        g3.replay()
-        torch.cuda.synchronize()
-        assert _same_bits(post_out, torch.zeros_like(post_out))
-        post_planes[3].copy_(saved_ro)
-        # 3. Shrunk total rate (sorted 1..7, 7; strictly smaller than expert_offsets word span).
-        post_planes[3][0, -1] = saved_ro[0, -1] - 1
-        post_out.fill_(3.25)
-        g3.replay()
-        torch.cuda.synchronize()
-        assert _same_bits(post_out, torch.zeros_like(post_out))
-        # Restoring valid planes restores bit-exact replay output.
-        post_planes[3].copy_(saved_ro)
+            native(post, flat, post_out)
+
+        def replay(plane, index, value):
+            saved = post[plane].clone()
+            post[plane][index] = value
+            guard.fill_(3.25)
+            g3.replay()
+            torch.cuda.synchronize()
+            post[plane].copy_(saved)
+            assert _same_bits(guard[[0, 3]], torch.full_like(guard[[0, 3]], 3.25)), "store outside the output rows"
+            return post_out.clone()
+
+        zeros = torch.zeros_like(post_out)
+        words = post[0].numel()
+        assert _same_bits(replay(3, (0, -1), post[3][0, -1] - 1), zeros)  # a total rate below the word span
+        assert _same_bits(replay(4, slice(None), torch.tensor([64, words + 64], device=device)), zeros)  # past words
+        # A start past the end: eo1 - eo0 wraps to the word span, and words + eo0 wraps to `front` words below the plane.
+        wrapped = torch.tensor([2**63 - front, words - front - 2**63], device=device)
+        assert _same_bits(replay(4, slice(None), wrapped), zeros)
+        for group in (8, -1):  # an original K group outside [0, groups)
+            replay(2, (0, 1), group)
+        replay(3, (0, 1), post[3][0, 0] + 9)  # a rate above 8, then a negative rate
         g3.replay()
         torch.cuda.synchronize()
         assert _same_bits(post_out, want[flat.cpu()])
