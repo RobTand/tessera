@@ -25,7 +25,7 @@ from ..compact_prep import prepare_span2_compact
 from ..errors import GrammarError
 from ..tensor_storage import require_physical
 from ..kernel_a4 import (A4Unit, A4UnitStack, a4_quantize_activation,
-                         a4_span2_gemm, a4_span2_grouped_gemm)
+                         a4_span2_gemm, grouped_dispatch, _grouped_gemm)
 
 __all__ = [
     "prepare_a4_unit",
@@ -280,18 +280,12 @@ def a4_grouped_apply(
     keeps one row per route -- no token reduction and no routing weights, which
     a routed MoE applies only in its final combine.
     """
-    x2 = x.reshape(x.shape[0], -1).to(torch.bfloat16).contiguous()
+    dispatch = grouped_dispatch(x, stack.experts, expert_offsets, route_ids, num_routes)
+    x2 = x.flatten(1).to(torch.bfloat16).contiguous()
     if epilogues is None:
-        # One vectorized device expression, never a per-expert host loop: the
-        # per-expert weight globals over the one A-side global.
-        gscale = torch.as_tensor(input_global_scale, dtype=torch.float32,
-                                 device=stack.globals.device).reshape(1)
-        epilogues = (stack.globals / gscale).to(torch.float32).contiguous()
+        epilogues = stack_epilogues(stack, input_global_scale)
     packed, scales = a4_quantize_activation(x2, input_global_scale)
-    return a4_span2_grouped_gemm(
-        packed, scales, stack, epilogues,
-        expert_offsets=expert_offsets, token_ids=route_ids,
-        num_routes=num_routes, out_dtype=out_dtype)
+    return _grouped_gemm(packed, scales, stack, epilogues, dispatch, out_dtype)
 
 
 def stack_epilogues(stack: A4UnitStack, input_global_scale: torch.Tensor) -> torch.Tensor:
