@@ -564,11 +564,11 @@ def _land_refit(A, B, A_euc, B_euc, stored, floor, global_scale, final, bump):
         valid = A > 0
     else:
         valid = (A > 0) & (B > 0)
-    candidate = torch.where(valid, B / A.clamp_min(1e-30), old_eff)
+    candidate = torch.where(valid, B / torch.where(valid, A, 1.0), old_eff)
     if A_euc is not None:
         # Reflect the old scale about the Euclidean minimum. The two
         # endpoints have equal loss, even when the minimum is negative.
-        other = 2 * (B_euc / A_euc.clamp_min(1e-30)) - old_eff
+        other = 2 * (B_euc / torch.where(A_euc > 0, A_euc, 1.0)) - old_eff
         lo = torch.minimum(old_eff, other).clamp_min(0)
         hi = torch.maximum(old_eff, other)
         candidate = candidate.clamp(lo, hi)
