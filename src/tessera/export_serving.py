@@ -2544,12 +2544,22 @@ def split_by_shared_schedule(prepared, shared=None):
     return list(groups.values())
 
 
+def _frame_expert(unit, exported):
+    """Price the table and layout from the same verified wire."""
+    metadata = parse_unit_metadata(exported.blob)
+    blob = pack_fused([(unit["projection"], exported.rows, exported.blob)])
+    payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
+    manifest = metadata.manifest
+    return (exported, blob, payload, float(manifest.scale_plane.global_scale),
+            manifest, served_table_sha256(metadata))
+
+
 def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
                         batch_observed) -> list:
     """One join key's fresh routed-expert encodes, the exporter's own finish.
 
     ``members`` is ``[(unit, source tensor)]`` of ONE join key; the return is
-    one ``(exported, blob, payload, own_global, manifest)`` per member, in
+    one ``(exported, blob, payload, own_global, manifest, table_sha256)`` per member, in
     member order.  The same per-unit calls the fresh branch makes --
     ``for_unit``, the encode with ``verify``, the manifest off the bytes, the
     container -- with the encode itself one ``encode_linears_planes`` call
@@ -2592,13 +2602,8 @@ def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
             window_bits=unit_recipe.window_bits, window_seed=unit_recipe.window_seed,
             window_sigma=unit_recipe.window_sigma, channel_sigma=unit_recipe.channel_sigma,
             verify=not no_verify)
-        for (unit, weight, _mapping), (exported, unit_artifact_, _forests) in zip(subset, encoded):
-            del weight
-            unit_manifest = parse_unit_artifact(exported.blob, device=device).manifest
-            blob = pack_fused([(unit["projection"], exported.rows, exported.blob)])
-            payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
-            by_unit[unit["tensor"]] = (exported, blob, payload,
-                                       float(unit_artifact_.scale_global), unit_manifest)
+        for (unit, _, _), (exported, _, _) in zip(subset, encoded):
+            by_unit[unit["tensor"]] = _frame_expert(unit, exported)
     # Commit in the members' own order, whatever the schedule splits did.
     return [by_unit[unit["tensor"]] for unit, _weight, _mapping in prepared]
 
@@ -4480,13 +4485,13 @@ def _main(resources):
                         unit_grid, unit_q256 = stack_spec["grid"], expert_unit_q256(stack_spec, unit)
                         unit_recipe = served_recipe(unit_grid, unit_q256,
                                                       STRUCTURE_ROUTED_MOE)
-                        source_weight = table_sha256 = None
+                        source_weight = None
                         if intake is not None:
                             (exported, blob, cache_record, payload, own_global,
                              unit_manifest, table_sha256) = intake.take(shard, name, unit)
                         elif joined is not None:
                             (exported, blob, payload, own_global,
-                             unit_manifest) = joined.take(name, unit, tensor)
+                             unit_manifest, table_sha256) = joined.take(name, unit, tensor)
                         elif cached_units is None:
                             source_weight = packed_expert_weight(tensor, unit)
                             weight = source_weight.to(args.device, torch.float32).contiguous()
@@ -4503,15 +4508,9 @@ def _main(resources):
                                 channel_sigma=unit_recipe.channel_sigma,
                                 name=unit["tensor"], verify=not args.no_verify, **extra)
                             extra.clear()
-                            # The manifest the runtime's compact lane reads
-                            # (rates, window bits) comes off the bytes just
-                            # written, not off the encoder: the resident
-                            # pricing below is of the wire, as the lane is.
-                            unit_manifest = parse_unit_artifact(exported.blob, device=args.device).manifest
-                            blob = pack_fused([(unit["projection"], exported.rows, exported.blob)])
-                            own_global = float(unit_artifact_.scale_global)
-                            payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
-                            del weight
+                            (exported, blob, payload, own_global,
+                             unit_manifest, table_sha256) = _frame_expert(unit, exported)
+                            del weight, unit_artifact_, _forests
                         # ONE container per expert PROJECTION -- the granularity of
                         # the runtime's shard ids and of
                         # ``scheme.expert_role_declarations``.  A packed physical
@@ -4535,7 +4534,7 @@ def _main(resources):
                             "cols": int(unit_manifest.geometry.columns),
                             "rates": tuple(int(r) for r in unit_manifest.rates),
                             "window_bits": int(unit_manifest.window_bits),
-                            "table_sha256": table_sha256 or served_table_sha256(parse_unit_metadata(exported.blob))}
+                            "table_sha256": table_sha256}
                         if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
                                 raise SystemExit(

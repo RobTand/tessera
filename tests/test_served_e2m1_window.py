@@ -122,7 +122,11 @@ def test_joined_export_owner_writes_the_complete_served_recipe():
     encoded = fresh_joined_encode(members, stack_plan={"experts": {"grid": GRID, "q256": 1024}},
         activation=None, device="cpu", no_verify=True, batch_observed=observed)
     assert observed == [2]
-    for exported, framed, _payload, _global, manifest in encoded:
+    for exported, framed, _payload, _global, manifest, table_sha256 in encoded:
+        import hashlib
+        artifact = parse(exported.blob)
+        table = artifact.plane_region[:1 << manifest.window_bits]
+        assert table_sha256 == hashlib.sha256(table).hexdigest()
         assert manifest.window_bits == 14 and manifest.body is BodyKind.WINDOW
         assert parse_fused(framed)[0].blob == exported.blob
         assert torch.equal(decode_window_bytes(exported.blob), read_unit_artifact(exported.blob))
