@@ -673,8 +673,6 @@ class FusedRoutedE2M1MoE:
         for i, c in enumerate(self.classes):
             for name, tensor in c.named_tensors():
                 yield f"classes.{i}.{name}", tensor
-        if self.dispatch is not None:
-            yield "dispatch.empty", self.dispatch.empty
 
     def named_tables(self):
         """The tensors this lane holds BEYOND the bundles' own planes."""
@@ -686,8 +684,6 @@ class FusedRoutedE2M1MoE:
                 yield f"routed_fused.ratio_{part}", getattr(self, f"ratio_{part}")
             yield "routed_fused.gs13", self.gs13
             yield "routed_fused.gs2", self.gs2
-        if self.dispatch is not None:
-            yield "routed_fused.empty_scale", self.dispatch.empty
 
     def resident_bytes(self) -> int:
         from .serving.residency import resident_storage_bytes

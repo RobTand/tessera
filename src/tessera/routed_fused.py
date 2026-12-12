@@ -1412,7 +1412,6 @@ class FusedRoutedWindowMoE:
                 if isinstance(value, torch.Tensor):
                     yield f"routed_classes.class_{i}.{field.name}", value
         yield "routed_classes.counters", self.counters
-        yield "routed_classes.empty_scale", (self.uniform.empty if self.uniform is not None else self.dispatch_resources.empty)
 
     def resident_bytes(self):
         from .serving.residency import resident_storage_bytes
