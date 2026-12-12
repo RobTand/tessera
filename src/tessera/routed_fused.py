@@ -1778,39 +1778,26 @@ def dense_k_split(m: int, rows: int, cols: int, sms: int, *, fixup: bool, tile_w
     return model(m, rows, cols, sms, tile_words=tile_words, blocks=blocks, two_term=two_term, bm1=bm1)
 
 
+def _partial_bytes(s, m, rows, two_term):
+    return 2 * s * m * rows * (8 if two_term else 4) if s > 1 else 0
+
+
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
                             blocks: "int | None" = None, two_term: bool = False, bm1: int = BM,
                             block_rows: int = BN, split_max: "int | None" = None,
                             tile_rows: int = TILE_ROWS) -> int:
-    """How many ways to split K for one launch at ``m`` rows: the bandwidth
-    model, the model of a launch whose split the reduce kernel sums.
+    """Minimize the bytes per launch. Prefer the smaller split on a tie.
 
-    An item is one superblock of ``x`` by 128 rows of a role.  The unsplit
-    launch runs ``bm1``-route superblocks (:func:`superblock_rows`: 128 where
-    the E4M3 library's wide superblock cuts their count) and a split launch
-    64-route ones (32 rows of ``x`` per 64 routes with two terms), so ``S``
-    splits make ``S * blocks * ceil(m / rows per superblock)`` items, with
-    ``blocks = ceil(rows / 128)`` for one role (the last block partial on an
-    N-tail; a launch of several roles passes their summed rows and blocks).
-    The persistent grid runs them on ``sms`` SMs in whole waves, so a partial
-    last wave costs a whole wave (tessera#2660).  An item decodes its block's
-    share of the wire once, whatever rows its superblock holds, and pays
-    :data:`DENSE_ITEM_FIXED_BYTES`; each split also costs an fp32 partial
-    written and read back at full bandwidth:
+    Each item decodes one block for one superblock of activations. A partial
+    wave costs a full wave. Only split launches write and read FP32 partials.
 
-        t(S) = ceil(items(S) / sms) * sms * (wire / (S * blocks) + c) + 2 * S * m * rows * 4
+        t(S) = ceil(items(S) / sms) * sms * (wire / (S * blocks) + c)
+               + [S > 1] * 2 * S * m * rows * 4 * terms
 
-    with ``wire = rows * tile_words * 4 / tile_rows`` -- the wire bytes, from the
-    words per ``tile_rows``-row tile (``rows * cols / 2`` at rate 4, the default when
-    ``tile_words`` is not given) -- and ``c =`` :data:`DENSE_ITEM_FIXED_BYTES`.
-    ``block_rows``, ``split_max`` and ``tile_rows`` are the launch's geometry: this
-    library's 128-row blocks, :func:`dense_split_max` and 512-row tiles by default;
-    the E2M1 launch passes its own (:func:`tessera.routed_fused_e2m1.dense_k_split`).
-    Once ``m`` is large enough for the partial-traffic term to dominate (or
-    wide unsplit superblocks win), it returns ``1``; small-row non-wide roles
-    can still split past ``m = 128`` (tessera#2672).  The minimiser over ``1 ..
-    dense_split_max(K)`` (the legality bound, tessera#805) is returned, the
-    smaller ``S`` on a tie.
+    The tile stride gives the wire byte count. It defaults to rows * cols / 2.
+    The fixed cost c is DENSE_ITEM_FIXED_BYTES. The unsplit launch uses
+    bm1 routes per superblock. Split launches use BM. Each row takes one
+    route per term. E2M1 supplies its own block and tile sizes.
     """
     if m <= 0:
         return 1
@@ -1821,7 +1808,7 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
         bm = bm1 if s == 1 else BM
         items = s * blocks * -(-m // (bm // 2 if two_term else bm))
         t = (-(-items // sms) * sms * (wire / (s * blocks) + DENSE_ITEM_FIXED_BYTES)
-             + 2.0 * s * m * rows * (8 if two_term else 4))
+             + _partial_bytes(s, m, rows, two_term))
         if best_t is None or t < best_t:
             best_s, best_t = s, t
     return best_s
@@ -1867,8 +1854,7 @@ def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words
         bm = bm1 if s == 1 else BM
         waves = -(-(s * blocks * -(-m // (bm // 2 if two_term else bm))) // sms)
         t = waves * sms * (item * -(-nk // s) / nk + DENSE_ITEM_FIXED_BYTES)
-        if s > 1:
-            t += 2.0 * s * m * rows * (8 if two_term else 4)
+        t += _partial_bytes(s, m, rows, two_term)
         if best_t is None or t < best_t:
             best_s, best_t = s, t
     return best_s

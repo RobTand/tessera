@@ -1698,3 +1698,9 @@ def test_dense_l2_groups_match_cache_sized_row_batches(family, two_term, k_split
         pieces = [forward(part.contiguous(), scale[..., i:i + batch].contiguous() if scale is not None else None)
                   for i, part in zip(range(0, m, batch), x.split(batch, dim=-2))]
         assert torch.equal(full.view(torch.int16), torch.cat(pieces).view(torch.int16)), (m, group, nsb)
+
+
+def test_unsplit_e2m1_has_no_partial_traffic():
+    # GB10, R4 per pair. Both candidates fit one wave. Only S=2 transfers partials.
+    assert rf.dense_k_split_bandwidth(64, 6144, 3072, 48, tile_words=64 * 3072,
+                                      tile_rows=1024, block_rows=256, split_max=24) == 1
