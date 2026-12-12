@@ -382,8 +382,10 @@ def test_budget_warnings_preserve_the_first_verdict_without_rerunning(status, mo
         assert 'budget_reruns' not in record
 
 
-@pytest.mark.parametrize('converted', [False, True], ids=['local-uris', 'remote-uris'])
-def test_budget_warnings_are_the_files_the_invocation_names_and_no_orphan(tmp_path, monkeypatch, converted):
+@pytest.mark.parametrize('refusal', [None, 'not in a local file: bytestream://',
+                                     "No such file or directory: '.*/shard_7_of_8/test.outputs/budget_warnings.json'"],
+                         ids=['local-uris', 'remote-uris', 'missing-file'])
+def test_budget_warnings_are_the_files_the_invocation_names_and_no_orphan(tmp_path, monkeypatch, refusal):
     """The event shapes and directories are those of BuildBuddy invocations 1a675964 and 074f6844 (#3019)."""
     monkeypatch.setattr(bazel_gate, 'ROOT', tmp_path)  # A reader that walks bazel-testlogs finds the orphans.
     monkeypatch.setattr(bazel_gate.tempfile, 'gettempdir', lambda: str(tmp_path))
@@ -407,7 +409,7 @@ def test_budget_warnings_are_the_files_the_invocation_names_and_no_orphan(tmp_pa
 
     def bazel(*command, **kwargs):
         flags = dict(arg.split('=', 1) for arg in command if '=' in arg)
-        local = '--nobuild_event_json_file_path_conversion' in command and not converted
+        local = '--nobuild_event_json_file_path_conversion' in command and 'bytestream' not in str(refusal)
         events = [{'id': {'testSummary': {'label': label}}, 'testSummary': {'overallStatus': 'PASSED'}}
                   for label in ('//tests:test_export', '//tests:test_wire')]
         for label, shard, attempt, outputs in attempts:
@@ -419,12 +421,14 @@ def test_budget_warnings_are_the_files_the_invocation_names_and_no_orphan(tmp_pa
                                {'name': name, 'uri': path.as_uri() if local else 'bytestream://remote.buildbuddy.io/x'}
                                for name, path in files.items()]}})
         Path(flags['--build_event_json_file']).write_text('\n'.join(map(json.dumps, events)))
+        if 'No such file' in str(refusal):
+            (logs / 'test_wire/shard_7_of_8/test.outputs/budget_warnings.json').unlink()
         return 0
 
     workspace = bazel_gate.Workspace(tmp_path)
     workspace.run = bazel
-    if converted:
-        with pytest.raises(bazel_gate.GateError, match='not in a local file: bytestream://'):
+    if refusal:
+        with pytest.raises(bazel_gate.GateError, match=refusal):
             workspace.test(['//tests:test_export', '//tests:test_wire'], 'remote', {}, 'orphan')
         return
     statuses, warnings = workspace.test(['//tests:test_export', '//tests:test_wire'], 'remote', {}, 'orphan')

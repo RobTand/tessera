@@ -291,8 +291,11 @@ def test_events(bep_path):
                 if not output['uri'].startswith('file:///'):
                     raise GateError('budget warnings are not in a local file: ' + output['uri'])
                 files.add((canonical_label(event['id']['testResult']['label']), output['uri']))
-    return statuses, [{'label': label, **row} for label, uri in sorted(files) for row in json.loads(
-        Path(urllib.request.url2pathname(uri.removeprefix('file://'))).read_text())['warnings']]
+    try:
+        return statuses, [{'label': label, **row} for label, uri in sorted(files) for row in json.loads(
+            Path(urllib.request.url2pathname(uri.removeprefix('file://'))).read_text())['warnings']]
+    except (OSError, ValueError, KeyError) as error:
+        raise GateError(f'cannot read the budget warnings: {error}') from error
 
 
 def canonical_label(label):
