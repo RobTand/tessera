@@ -630,12 +630,10 @@ def _gemv_path(x: torch.Tensor, tensors: List[torch.Tensor], meta: List[int]) ->
     return torch.cat(outs, 1)
 
 
-def _materialised_path(x: torch.Tensor, tensors: List[torch.Tensor], meta: List[int],
-                       cols: int) -> torch.Tensor:
-    """Kernel-decode each role's tile and run the route's own GEMM + epilogue."""
+def _decode_tiles(tensors: List[torch.Tensor], meta: List[int], cols: int, device: torch.device):
     from tessera import kernel_window_gemv as kg
 
-    ext = kg._ext()
+    ext = kg.load_for_device(device, kg._ext)
     tiles, scales = [], []
     for i in range(len(meta) // len(_ROLE_INTS)):
         (words, _i1, _i4, perm, table, scale, runs), m = \
@@ -644,13 +642,20 @@ def _materialised_path(x: torch.Tensor, tensors: List[torch.Tensor], meta: List[
          _mc1, _mc4, _ro, _uni, n_tiles) = m
         if table.dtype != torch.bfloat16:
             table = table.to(torch.bfloat16)
-        out = torch.empty(int(rows), cols, dtype=torch.bfloat16, device=x.device)
+        out = torch.empty(int(rows), cols, dtype=torch.bfloat16, device=device)
         ext.window_decode(words, int(tile_words), int(n_tiles), runs, perm, table,
                           int(window_bits), out)
         tiles.append(out)
         scales.append(scale)
-    y = torch.mm(x, torch.cat(tiles, 0).t(), out_dtype=torch.float32)
-    return (y * torch.cat(scales, 0)).to(torch.bfloat16)
+    return torch.cat(tiles, 0), torch.cat(scales, 0)
+
+
+def _materialised_path(x: torch.Tensor, tensors: List[torch.Tensor], meta: List[int],
+                       cols: int) -> torch.Tensor:
+    """Kernel-decode each role's tile and run the route's own GEMM + epilogue."""
+    tile, scale = _decode_tiles(tensors, meta, cols, x.device)
+    y = torch.mm(x, tile.t(), out_dtype=torch.float32)
+    return (y * scale).to(torch.bfloat16)
 
 
 # The forward's dispatch is FUNCTIONAL: the op owns the tensor it returns, so
@@ -690,24 +695,9 @@ def holder_decode(holder: PreparedBf16Gemv):
     """Debug/test: ``(tile bf16 [rows, cols], scale fp32 [rows])`` -- what the
     torch decoder verified at load, from the kernel's own decode.  Never a
     serving path (the decode-regime serve never materialises)."""
-    from tessera import kernel_window_gemv as kg
-
-    ext = kg._ext()
     tensors, meta, _rows, cols = holder.op_args()
-    tile_parts, scale_parts = [], []
-    for i in range(len(meta) // len(_ROLE_INTS)):
-        (words, _i1, _i4, perm, table, scale, runs), m = \
-            _role_view(tensors, meta, i)
-        (tile_words, rows, window_bits, _rpl, _warps, _blocks,
-         _mc1, _mc4, _ro, _uni, n_tiles) = m
-        if table.dtype != torch.bfloat16:
-            table = table.to(torch.bfloat16)
-        out = torch.empty(int(rows), cols, dtype=torch.bfloat16, device=words.device)
-        ext.window_decode(words, int(tile_words), int(n_tiles), runs, perm, table,
-                          int(window_bits), out)
-        tile_parts.append(out)
-        scale_parts.append(scale)
-    return torch.cat(tile_parts, 0), torch.cat(scale_parts, 0)
+    words = tensors[_ROLE_TENSORS.index("words")]
+    return _decode_tiles(tensors, meta, cols, words.device)
 
 
 def census_expected(*, compiled: bool, platform=None):
