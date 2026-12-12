@@ -5,6 +5,13 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from _rdna_sum_routes_isa import sum_routes_failures
+from rdna_route_isa import ROUTE_KERNELS, route_kernel_failures
+
+# rdna_regdirect_common.cuh brings these kernels. Their own audits check them below.
+SHARED_KERNELS = (*ROUTE_KERNELS, "sum_routes_kernel")
+
 
 def audit(assembly, arch, family, lds_bytes):
     if f'amdgcn-amd-amdhsa--{arch}"' not in assembly:
@@ -14,7 +21,7 @@ def audit(assembly, arch, family, lds_bytes):
     for record in records:
         fields = dict(re.findall(r"^    \.(\w+):\s+(\S+)", record, re.M))
         name = fields["name"]
-        if "probe" in name:
+        if "probe" in name or any(marker in name for marker in SHARED_KERNELS):
             continue
         decoded = subprocess.check_output(["c++filt", name], text=True).strip()
         if "window_kernel<" in decoded:
@@ -53,6 +60,9 @@ def audit(assembly, arch, family, lds_bytes):
             required.update((14, kind, mt, fold) for mt in tiles)
     if found != required:
         raise ValueError(f"missing or unexpected kernels: {found ^ required}")
+    # The route plan runs on the device with the register-direct route kernels.
+    if failures := route_kernel_failures(assembly) + sum_routes_failures(assembly, arch):
+        raise ValueError("; ".join(failures))
 
 
 def main():

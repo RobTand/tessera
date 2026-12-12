@@ -1,5 +1,6 @@
 #include "rdna_window_reader.cuh"
 #include <hip/hip_runtime.h>
+#include "rdna_regdirect_common.cuh"
 
 #ifndef TESSERA_RDNA_FAMILY
 #error "Set TESSERA_RDNA_FAMILY to BF16 (0), E4M3 (1), or E2M1 (2)"
@@ -23,12 +24,14 @@ struct Weight {
 };
 struct Expert {
     Weight gate, up;
-    int first, end, entries;
+    int entries;
 };
+// A routed launch reads a prepared descriptor table and the route_pack tables on the device.
+// Its block count is a host bound. The kernel reads the live count at prefix[count].
 struct Work {
     Expert dense;
     const Expert* experts;
-    const int* prefix;
+    const int *offsets, *prefix;
     int count, blocks, slices, parts, table_capacity;
 
     __device__ const Expert& get(int e) const { return experts ? experts[e] : dense; }
@@ -225,15 +228,19 @@ template<int P> __device__ inline void finish(const Projection& p, const Expert&
 }
 
 template<int L, Tables T, int MT, bool Fold> __global__ __launch_bounds__(threads)
-void window_kernel(Projection p, Work work, int64_t tasks) {
+void window_kernel(Projection p, Work work) {
 #if defined(__HIP_DEVICE_COMPILE__)
     constexpr int P = T == Tables::single ? 1 : 2;
     __shared__ DecodePanel<family> panels[P];
     __shared__ Expert current;
+    __shared__ int span[2];  // The sorted rows [first, end) of the current expert.
     extern __shared__ uint32_t storage[];
     Code* table = reinterpret_cast<Code*>(storage);
     int tiles = (p.n - 1) / outputs + 1, lane = threadIdx.x % 32, loaded_expert = -1;
     int groups = p.k / 16, per_slice = work.parts / work.slices;
+    // One lane reads the live block count, so the task loop stays uniform across the block.
+    int blocks = work.prefix ? __builtin_amdgcn_readfirstlane(work.prefix[work.count]) : work.blocks;
+    int64_t tasks = int64_t(blocks) * tiles * work.slices;
     for (int64_t task = blockIdx.x; task < tasks; task += gridDim.x) {
         int n0 = int(task % tiles) * outputs, slice = (task / tiles) % work.slices;
         int item = int(task / tiles / work.slices);
@@ -241,7 +248,11 @@ void window_kernel(Projection p, Work work, int64_t tasks) {
         if (e != loaded_expert) {
             if (loaded_expert >= 0) __syncthreads();
             const auto& src = work.get(e);
-            if (threadIdx.x == 0) current = src;
+            if (threadIdx.x == 0) {
+                current = src;
+                span[0] = work.offsets ? work.offsets[e] : 0;
+                span[1] = work.offsets ? work.offsets[e + 1] : p.rows;
+            }
             for (int i = threadIdx.x; i < src.entries; i += threads) {
                 table[i] = src.gate.table[i];
                 if constexpr (P == 2)
@@ -256,13 +267,13 @@ void window_kernel(Projection p, Work work, int64_t tasks) {
         if constexpr (P == 2)
             if (w.up.table != w.gate.table)
                 up_table = 2 * w.entries <= work.table_capacity ? table + w.entries : w.up.table;
-        int pos = w.first + (item - (work.prefix ? work.prefix[e] : 0)) * (tokens * MT);
+        int pos = span[0] + (item - (work.prefix ? work.prefix[e] : 0)) * (tokens * MT);
         int n = n0 + 16 * (threadIdx.x / 32) + Wmma::wmma_c_col(lane);
         int rows[MT];
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
             int64_t r = int64_t(pos) + m * tokens + (lane & 15);
-            rows[m] = r < w.end ? p.input(int(r)) : -1;
+            rows[m] = r < span[1] ? p.input(int(r)) : -1;
         }
         // Keep the same pairwise FP32 tree when one block owns two or four K parts.
         float* carry = reinterpret_cast<float*>(table + work.table_capacity);
@@ -277,7 +288,7 @@ void window_kernel(Projection p, Work work, int64_t tasks) {
                 #pragma clang loop unroll(disable)
                 for (int v = 0; v < 8; ++v) {
                     int64_t r = int64_t(pos) + m * tokens + Wmma::wmma_c_row(lane, v);
-                    if (r >= w.end || n >= p.n) continue;
+                    if (r >= span[1] || n >= p.n) continue;
                     float result[P];
                     #pragma unroll
                     for (int i = 0; i < P; ++i) {
@@ -308,12 +319,15 @@ template<int P> __global__ __launch_bounds__(threads) void reduce_kernel(Project
     auto* parts = reinterpret_cast<const Quad*>(p.partials);
     for (int64_t idx = int64_t(blockIdx.x) * threads + threadIdx.x; idx < stride; idx += int64_t(gridDim.x) * threads) {
         int row = int(idx / (p.n / 4)), n = int(idx % (p.n / 4)) * 4;
-        // The descriptor ends are sorted, including empty experts.
+        // The route offsets are sorted, including empty experts. A row of a refused expert ID has no expert.
         int lo = 0, hi = work.count;
-        if (work.experts) while (lo < hi) {
-            int mid = lo + (hi - lo) / 2;
-            if (work.experts[mid].end <= row) lo = mid + 1;
-            else hi = mid;
+        if (work.offsets) {
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (work.offsets[mid + 1] <= row) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo == work.count) continue;
         }
         Quad sum[P];
         #pragma unroll
@@ -343,14 +357,14 @@ template<Tables T, int MT, bool Fold> void launch_tiles(Projection p, Work work,
     size_t table_bytes = work.table_capacity * sizeof(Code);
     size_t carry = work.parts > work.slices ? P * MT * tokens * outputs * sizeof(float) : 0;
     size_t dynamic = table_bytes + carry;
-    constexpr auto fixed = P * sizeof(DecodePanel<family>) + sizeof(Expert);
+    constexpr auto fixed = P * sizeof(DecodePanel<family>) + sizeof(Expert) + 2 * sizeof(int);
     constexpr auto max_tables = sizeof(Code) * table_entries<family>(14, P == 2, P == 2);
     static_assert(fixed + max_tables + P * MT * tokens * outputs * sizeof(float) <= lds_bytes);
     int64_t resident = int64_t(wgps) * std::max<int64_t>(2, (2 * lds_bytes) / (fixed + dynamic));
     int64_t tasks = int64_t(work.blocks) * blocks_for(p.n, outputs) * work.slices;
     int64_t budget = work.experts ? resident : std::max(resident, int64_t(wgps) * 8);
     int grid = int(std::min(tasks, budget));
-    window_kernel<14, T, MT, Fold><<<grid, threads, dynamic, stream>>>(p, work, tasks);
+    window_kernel<14, T, MT, Fold><<<grid, threads, dynamic, stream>>>(p, work);
     if (work.slices > 1) {
         int64_t quads = int64_t(p.rows) * (p.n / 4);
         int blocks = int(std::min(resident, (quads + threads - 1) / threads));
@@ -388,7 +402,6 @@ inline void split_work(Work& work, const Projection& p, int projections) {
 #include <torch/csrc/utils/pybind.h>
 #include <pybind11/stl.h>
 #include <cmath>
-#include <cstring>
 
 namespace {
 using namespace tessera::rdna::window;
@@ -408,19 +421,58 @@ Weight weight(const Prepared& p, float input_global) {
     return {{data<uint32_t>(p.words), data<uint32_t>(p.init), data<uint32_t>(p.seeds), data<Group>(p.groups), p.tile_words, p.k},
             data<Code>(p.table), p.scale.const_data_ptr(), data<uint8_t>(p.lut), p.global / input_global};
 }
-Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::vector<Prepared*>& up,
-               Maybe a_scale, Maybe order, Maybe bounds, Maybe rw, int top_k, int op, int source,
+void require_global(float input_global) {
+    TORCH_CHECK(std::isfinite(input_global) && input_global > 0 && (family == 2 || input_global == 1),
+                "input_global must be finite and positive for E2M1 or equal 1 for BF16 and E4M3");
+}
+
+// The experts of one routed projection. Preparation writes one descriptor per expert to the device.
+struct Stack {
+    std::vector<Tensor> planes;  // The descriptor table, then each plane that the table reads.
+    int count, n, k, table_capacity;
+    bool pair;
+
+    std::vector<Tensor> tensors() const { return planes; }
+};
+Stack prepare_experts(const std::vector<Prepared*>& gate, const std::vector<Prepared*>& up, float input_global) {
+    TORCH_CHECK(!gate.empty() && gate.size() <= INT_MAX && (up.empty() || up.size() == gate.size()),
+                "gate/up expert count does not match the operation");
+    require_global(input_global);
+    Stack s{{Tensor()}, int(gate.size()), gate[0]->n, gate[0]->k, 0, !up.empty()};
+    std::vector<Expert> table(s.count);
+    for (int e = 0; e < s.count; ++e) {
+        const auto& g = *gate[e];
+        const auto& u = s.pair ? *up[e] : g;
+        for (const auto* w : {&g, &u}) {
+            TORCH_CHECK(w->n == s.n && w->k == s.k && w->bits == g.bits && w->words.device() == gate[0]->words.device(),
+                        "expert projection shapes, device or paired window_bits differ");
+            TORCH_CHECK(w->max_rate <= 8, "routed window rate exceeds 8");
+            for (const auto& t : w->tensors()) s.planes.push_back(t);
+        }
+        table[e] = {weight(g, input_global), weight(u, input_global), 1 << g.bits};
+        s.table_capacity = std::max(s.table_capacity, table_entries<family>(g.bits, s.pair,
+                                                                            table[e].gate.table != table[e].up.table));
+    }
+    s.planes[0] = at::from_blob(table.data(), {int64_t(s.count * sizeof(Expert))}, at::TensorOptions().dtype(at::kByte))
+                      .to(gate[0]->words.device(), at::kByte, false, true);
+    return s;
+}
+
+// Dense: one weight and no routes. Routed: a prepared stack, and the route_pack offsets, sorted slots
+// and M-block prefix on the device. A routed call reads no route table on the host.
+Tensor project(const Tensor& x, const Prepared* dense, const Stack* stack, Maybe a_scale,
+               const std::vector<Tensor>& routes, int block, Maybe rw, int top_k, int op, int source,
                float limit, float input_global, bool fold) {
     require_wave32(x);
     const c10::DeviceGuard guard(x.device());
-    TORCH_CHECK(!gate.empty() && ((op == down && up.empty()) || ((op == flat_pair || op == swiglu) && up.size() == gate.size())),
+    int projections = stack && stack->pair ? 2 : 1;
+    TORCH_CHECK(bool(dense) != bool(stack) && (projections == 2 ? op == flat_pair || op == swiglu : op == down),
                 "gate/up expert count does not match the operation");
-    int n = gate[0]->n, k = gate[0]->k;
+    int n = dense ? dense->n : stack->n, k = dense ? dense->k : stack->k;
     TORCH_CHECK(x.dim() == 2 && x.size(1) == k / a_per_entry && x.size(0) <= INT_MAX, "x shape must be [M,K/arity]");
     plane(x, x, family == 0 ? at::kBFloat16 : family == 1 ? at::kFloat8_e4m3fn : at::kByte, x.numel(), "x");
     TORCH_CHECK(source >= token && source <= flat && top_k > 0, "invalid route source or top_k");
-    TORCH_CHECK(std::isfinite(input_global) && input_global > 0 && (family == 2 || input_global == 1),
-                "input_global must be finite and positive for E2M1 or equal 1 for BF16 and E4M3");
+    require_global(input_global);
     TORCH_CHECK((op == down || limit > 0) && (!fold || family == 2), "invalid SwiGLU limit or A4 mode");
     if constexpr (family == 0) {
         TORCH_CHECK(!a_scale, "BF16 has no a_scale");
@@ -432,71 +484,42 @@ Tensor project(const Tensor& x, const std::vector<Prepared*>& gate, const std::v
         }
         plane(*a_scale, x, family == 1 ? at::kFloat : at::kByte, x.size(0) * (family == 1 ? 1 : k / 16), "a_scale");
     }
-    int64_t rows = order ? order->numel() : x.size(0);
+    TORCH_CHECK(stack ? routes.size() == 3 : routes.empty() && top_k == 1,
+                "routed needs offsets, sorted slots and one M-block prefix; dense requires one unit");
+    int64_t rows = stack ? routes[1].numel() : x.size(0);
     TORCH_CHECK(rows <= INT_MAX && rows % top_k == 0 && x.size(0) == (source == token ? rows / top_k : rows),
                 "route count does not match x or top_k");
-    TORCH_CHECK(gate.size() <= INT_MAX, "expert count exceeds int32");
-    int experts = int(gate.size()), mt;
     Work work{};
-    work.count = experts;
-    Tensor host, descriptors;
-    Expert* packed = nullptr;
-    const int* starts = nullptr;
-    const int* prefix = nullptr;
-    if (order) {
-        plane(*order, x, at::kInt, rows, "sorted route slots");
-        TORCH_CHECK(bounds && bounds->device().is_cpu() && bounds->scalar_type() == at::kInt &&
-                    bounds->is_contiguous() && bounds->sizes() == at::IntArrayRef({4, int64_t(experts) + 1}),
-                    "route_plan must supply bounds and M-block prefixes");
-        TORCH_CHECK_VALUE(!bounds->is_neg(), "route_plan bounds must not be a negative view");
-        starts = data<int>(*bounds);
-        TORCH_CHECK(!starts[0] && starts[experts] == rows, "route_plan bounds differ from row count");
-        int max_rows = 0;
-        for (int e = 0; e < experts; ++e) {
-            TORCH_CHECK(starts[e] <= starts[e + 1], "route_plan expert bounds must be sorted");
-            max_rows = std::max(max_rows, starts[e + 1] - starts[e]);
-        }
-        mt = m_tiles(max_rows, !up.empty());
-        prefix = starts + (mt == 4 ? 3LL : mt) * (int64_t(experts) + 1);
-        TORCH_CHECK(!prefix[0], "route_plan prefix must start at zero");
-        work.blocks = prefix[experts];
-        host = at::empty({int64_t(experts * sizeof(Expert) + (int64_t(experts) + 1) * sizeof(int))},
-                         at::TensorOptions().dtype(at::kByte).pinned_memory(true));
-        packed = static_cast<Expert*>(host.data_ptr());
-        std::memcpy(packed + experts, prefix, (int64_t(experts) + 1) * sizeof(int));
+    int mt;
+    if (stack) {
+        TORCH_CHECK(stack->planes[0].device() == x.device() && input_global == 1 &&
+                    (block == 16 || block == 32 || (block == 64 && projections == 1)),
+                    "routed stack device, input_global or M-block width does not match the launch");
+        plane(routes[0], x, at::kInt, stack->count + 1LL, "route offsets");
+        plane(routes[1], x, at::kInt, rows, "sorted route slots");
+        plane(routes[2], x, at::kInt, stack->count + 1LL, "route M-block prefix");
+        mt = block / tokens;
+        work.experts = data<Expert>(stack->planes[0]);
+        work.offsets = data<int>(routes[0]);
+        work.prefix = data<int>(routes[2]);
+        work.count = stack->count;
+        work.table_capacity = stack->table_capacity;
+        // Each live expert has at most one partial block.
+        int64_t live = std::min<int64_t>(rows, stack->count);
+        work.blocks = int(live + (rows - live) / block);
     } else {
-        TORCH_CHECK(!bounds && experts == 1 && top_k == 1, "dense requires one unit");
-        mt = m_tiles(int(rows), !up.empty());
+        TORCH_CHECK(dense->words.device() == x.device(), "dense weight and x devices differ");
+        mt = m_tiles(int(rows), false);
+        work.dense = {weight(*dense, input_global), weight(*dense, input_global), 1 << dense->bits};
+        work.count = 1;
+        work.table_capacity = table_entries<family>(dense->bits, false, false);
         work.blocks = blocks_for(int(rows), mt * tokens);
     }
     if (rw) plane(*rw, x, at::kFloat, rows, "route weights");
     Tensor y = at::empty({rows, int64_t(n) * (op == flat_pair ? 2 : 1)}, x.options().dtype(at::kBFloat16));
-    for (int e = 0; e < experts; ++e) {
-        const auto& g = *gate[e];
-        const auto& u = up.empty() ? g : *up[e];
-        for (const auto* w : {&g, &u}) {
-            TORCH_CHECK(w->n == n && w->k == k && w->bits == g.bits && w->words.device() == x.device(),
-                        "expert projection shapes, device or paired window_bits differ");
-            TORCH_CHECK(!order || w->max_rate <= 8, "routed window rate exceeds 8");
-        }
-        Expert desc{weight(g, input_global), weight(u, input_global),
-                    starts ? starts[e] : 0, starts ? starts[e + 1] : int(rows), 1 << g.bits};
-        work.table_capacity = std::max(work.table_capacity, table_entries<family>(g.bits, !up.empty(),
-                                                                                  desc.gate.table != desc.up.table));
-        if (packed) {
-            TORCH_CHECK(int64_t(prefix[e]) + blocks_for(desc.end - desc.first, mt * tokens) == prefix[e + 1], "route_plan prefix differs from expert bounds");
-            std::memcpy(packed + e, &desc, sizeof(desc));
-        } else work.dense = desc;
-    }
     if (!rows) return y;
-    if (packed) {
-        descriptors = host.to(x.device(), true);
-        work.experts = data<Expert>(descriptors);
-        work.prefix = reinterpret_cast<const int*>(work.experts + experts);
-    }
-    Projection p{data<Code>(x), data<char>(a_scale), data<int>(order), data<float>(rw),
+    Projection p{data<Code>(x), data<char>(a_scale), stack ? data<int>(routes[1]) : nullptr, data<float>(rw),
                  static_cast<uint16_t*>(y.data_ptr()), nullptr, int(rows), n, k, top_k, Op(op), Row(source), limit};
-    int projections = up.empty() ? 1 : 2;
     split_work(work, p, projections);
     Tensor partials;
     if (work.slices > 1 || work.parts / work.slices == 4) {
@@ -539,8 +562,11 @@ Tensor sum(const Tensor& routed, int top_k, Maybe shared) {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     pybind11::class_<Prepared>(m, "Prepared", pybind11::module_local())
         .def("tensors", &Prepared::tensors).def_readonly("table", &Prepared::table);
+    pybind11::class_<Stack>(m, "Stack", pybind11::module_local()).def("tensors", &Stack::tensors);
     m.def("prepare", &prepare_planes<family>);
+    m.def("prepare_experts", &prepare_experts);
     m.def("project", &project);
     m.def("token_sum", &sum);
+    tessera::rdna::def_route_pack(m);
 }
 #endif
