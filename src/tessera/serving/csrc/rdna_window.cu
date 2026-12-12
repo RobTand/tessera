@@ -461,6 +461,7 @@ Stack prepare_experts(const std::vector<Prepared*>& gate, const std::vector<Prep
     }
     s.planes[0] = at::from_blob(table.data(), {int64_t(s.count * sizeof(Expert))}, at::TensorOptions().dtype(at::kByte))
                       .to(gate[0]->words.device(), at::kByte, false, true);
+    s.planes[0].storage().unsafeGetStorageImpl()->set_resizable(false);
     return s;
 }
 

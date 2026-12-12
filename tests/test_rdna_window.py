@@ -817,10 +817,11 @@ def test_stack_keeps_the_tables_that_a_caller_replaces_on_rdna(family):
         assert torch.equal(replayed.view(torch.int16), expected.view(torch.int16))
     assert not any(first < block.data_ptr() + block.nbytes and block.data_ptr() < end
                    for block in junk for first, end in held)
-    # A resize moves the bytes of a storage, so the stack refuses it.
-    storage = pairs._native.tensors()[1].untyped_storage()
-    with pytest.raises(RuntimeError, match="not resizable"):
-        storage.resize_(2 * storage.nbytes())
+    # A resize moves the bytes of a storage, so the stack refuses it, also for its descriptor table.
+    for plane in pairs._native.tensors()[:2]:
+        storage = plane.untyped_storage()
+        with pytest.raises(RuntimeError, match="not resizable"):
+            storage.resize_(2 * storage.nbytes())
     # The stack returns aliases, so a caller cannot replace a plane that the stack keeps.
     for plane in (*pairs._native.tensors()[1:], *singles._native.tensors()[1:]):
         plane.set_(torch.zeros_like(plane))
