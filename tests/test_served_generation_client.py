@@ -50,6 +50,9 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         time.sleep(TTFT)
         for i in range(1, n + 1):
+            if i == 2 and req["prompt"] == [0]:
+                self.close_connection = True
+                return
             if i > 1:
                 time.sleep(ITL)
             d = {"choices": [{"text": "x", "index": 0, "finish_reason": "length" if i == n else None}],
@@ -97,7 +100,24 @@ def test_streamed_generation_and_paired_refusals(tmp_path, monkeypatch):
     a.mkdir(); b.mkdir()
     (a / "host-L3.json").write_text(json.dumps(document))
     (b / "host-L3.json").write_text(json.dumps(document))
-    assert client.compare_generation(mp, a, b)["requests_per_arm"] == 2
+    result = client.compare_generation(mp, a, b)
+    assert result["requests_per_arm"] == 2 and result["timed_requests_per_arm"] == 1
+    larger = json.dumps({"prompts": {**panel["prompts"], "4": {"1": [[[1] * 4]] * 2}}}).encode()
+    (tmp_path / "prompts.json").write_bytes(larger)
+    larger_hash = hashlib.sha256(larger).hexdigest()
+    mp.write_text(json.dumps(dict(manifest, prompt_sha256=larger_hash)))
+    for directory in (a, b):
+        (directory / "host-L3.json").write_text(json.dumps(dict(document, prompts_sha256=larger_hash)))
+    with pytest.raises(ValueError):
+        client.compare_generation(mp, a, b)
+    (tmp_path / "prompts.json").write_bytes(raw)
+    for directory in (a, b):
+        (directory / "host-L3.json").write_text(json.dumps(document))
+    for change in (dict(lens=[]), dict(lens=[3, 3]), dict(lens=[0]), dict(trials=0), dict(output_tokens=0)):
+        mp.write_text(json.dumps(dict(manifest, **change)))
+        with pytest.raises(ValueError):
+            client.compare_generation(mp, a, b)
+    mp.write_text(json.dumps(manifest))
     # Transport chunks may differ without changing decoded generation.
     changed = copy.deepcopy(document)
     changed["cells"]["host-L3-c1"]["trials"][0]["requests"][0]["generation"]["choices"] = [
@@ -138,3 +158,21 @@ WID=fixture; N=/dev/null; GATE_TRAIL=""
         result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, check=True,
                                 env={**os.environ, "GENERATION_RC": str(returncode)})
         assert result.stdout == ("B" if returncode == 0 else "")
+
+
+@pytest.mark.parametrize("slots", [[[0], [1]], [[1], [0]]])
+def test_latency_rejects_truncated_warmup_or_trial(tmp_path, monkeypatch, slots):
+    prompts, out = tmp_path / "prompts.json", tmp_path / "out.json"
+    prompts.write_text(json.dumps({"warmup": 1, "prompts": {"1": {"1": [[p] for p in slots]}}}))
+    with ThreadingHTTPServer(("127.0.0.1", 0), H) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        monkeypatch.setattr(sys, "argv", ["client", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                                        "--prompts", str(prompts), "--out", str(out), "--lens", "1",
+                                        "--conc", "1", "--trials", "1", "--output", "2"])
+        try:
+            assert client.main() == 1
+        finally:
+            server.shutdown()
+    cell = json.loads(out.read_text())["cells"]["host-L1-c1"]
+    assert not cell["complete"] and not cell["summary"]
+    assert [r["metrics"]["ok"] for r in (cell["warmup"], *cell["trials"])] == [p[0] for p in slots]
