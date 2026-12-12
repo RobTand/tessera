@@ -428,45 +428,46 @@ template <int L, int R, typename T>
 __global__ void window_decode_kernel(
     const uint32_t* __restrict__ words, long tile_words, int word0, int col0, int ncols,
     const int* __restrict__ perm, const T* __restrict__ of_state,
-    int rows, int cols, T* __restrict__ out)
+    int rows, int cols, int n_tiles, T* __restrict__ out)
 {
     constexpr int RPL = DECODE_RPL, CHUNK_WORDS = RPL * R, NB = RPL * R;
     constexpr uint32_t MASK = (1u << L) - 1u;
     static_assert(chunk_width_supported(NB), "chunk width");
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
-    const int tile = blockIdx.y;
     const int g_warp = blockIdx.x * nwarps + warp;   // one warp per column of this tile
     if (g_warp >= ncols) return;
     const int jj = g_warp;
-    const long base = (long)tile * tile_words + word0 + (long)jj * CHUNK_WORDS;
-    const int lane_word = (NB == 64) ? 2 * lane : (NB == 32) ? lane : (lane >> 1);
-    uint32_t hi = 0, lo = 0;
-    if (NB == 64) { uint2 v = *reinterpret_cast<const uint2*>(words + base + lane_word); hi = v.x; lo = v.y; }
-    else { uint32_t w = words[base + lane_word]; lo = (NB == 32) ? w : ((lane & 1) ? (w & 0xffffu) : (w >> 16)); }
-    uint32_t p0 = 0;
-    if (lane == 0) {
-        if (lane_word > 0) p0 = words[base + lane_word - 1];
-        else if (tile > 0) p0 = words[base - tile_words + CHUNK_WORDS - 1];
-        if (NB == 16) p0 &= 0xffffu;
-    }
-    uint32_t up = shfl_up_one(lo);
-    const uint32_t prev = (lane == 0) ? p0 : up;
     const int col = perm[col0 + jj];
     if (static_cast<unsigned>(col) >= static_cast<unsigned>(cols)) device_trap();
-#pragma unroll
-    for (int t = 0; t < RPL; ++t) {
-        uint32_t state;
-        if (NB == 64) {
-            constexpr int half = RPL / 2;
-            if (t < half) state = __funnelshift_r(hi, prev, R * (half - 1 - t)) & MASK;
-            else          state = __funnelshift_r(lo, hi, R * (RPL - 1 - t)) & MASK;
-        } else if (NB == 32) {
-            state = __funnelshift_r(lo, prev, R * (RPL - 1 - t)) & MASK;
-        } else {
-            state = (((prev << 16) | lo) >> (R * (RPL - 1 - t))) & MASK;
+    for (int64_t tile = blockIdx.y; tile < n_tiles; tile += gridDim.y) {
+        const long base = (long)tile * tile_words + word0 + (long)jj * CHUNK_WORDS;
+        const int lane_word = (NB == 64) ? 2 * lane : (NB == 32) ? lane : (lane >> 1);
+        uint32_t hi = 0, lo = 0;
+        if (NB == 64) { uint2 v = *reinterpret_cast<const uint2*>(words + base + lane_word); hi = v.x; lo = v.y; }
+        else { uint32_t w = words[base + lane_word]; lo = (NB == 32) ? w : ((lane & 1) ? (w & 0xffffu) : (w >> 16)); }
+        uint32_t p0 = 0;
+        if (lane == 0) {
+            if (lane_word > 0) p0 = words[base + lane_word - 1];
+            else if (tile > 0) p0 = words[base - tile_words + CHUNK_WORDS - 1];
+            if (NB == 16) p0 &= 0xffffu;
         }
-        const int64_t row = int64_t(tile) * TILE_ROWS + lane * RPL + t;
-        if (row < rows) out[row * cols + col] = of_state[state];
+        uint32_t up = shfl_up_one(lo);
+        const uint32_t prev = (lane == 0) ? p0 : up;
+#pragma unroll
+        for (int t = 0; t < RPL; ++t) {
+            uint32_t state;
+            if (NB == 64) {
+                constexpr int half = RPL / 2;
+                if (t < half) state = __funnelshift_r(hi, prev, R * (half - 1 - t)) & MASK;
+                else          state = __funnelshift_r(lo, hi, R * (RPL - 1 - t)) & MASK;
+            } else if (NB == 32) {
+                state = __funnelshift_r(lo, prev, R * (RPL - 1 - t)) & MASK;
+            } else {
+                state = (((prev << 16) | lo) >> (R * (RPL - 1 - t))) & MASK;
+            }
+            const int64_t row = int64_t(tile) * TILE_ROWS + lane * RPL + t;
+            if (row < rows) out[row * cols + col] = of_state[state];
+        }
     }
 }
 
@@ -505,11 +506,11 @@ void decode_typed(const uint32_t* w, long tile_words, int n_tiles, DecodeRuns ru
         const int rate = run[0], col0 = run[1], ncols = run[2], word0 = run[3];
         if (!ncols) continue;
         constexpr int warps = 8;
-        dim3 grid(1 + (ncols - 1) / warps, n_tiles);
+        dim3 grid(1 + (ncols - 1) / warps, std::min(n_tiles, 65535));
 #define TESSERA_GEMV_DECODE_CASE(R)                                                    \
     case R: window_decode_kernel<TESSERA_GEMV_WINDOW_BITS, R, T>                       \
                 <<<grid, warps * 32, 0, stream>>>(w, tile_words, word0, col0, ncols,    \
-                    perm.data_ptr<int>(), of_state, rows, cols, out); break;
+                    perm.data_ptr<int>(), of_state, rows, cols, n_tiles, out); break;
         switch (rate) {
             TESSERA_GEMV_RATES(TESSERA_GEMV_DECODE_CASE)
         }
