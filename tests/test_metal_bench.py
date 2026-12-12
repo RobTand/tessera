@@ -38,13 +38,14 @@ def _import_kernels(**mlx):
 
 
 @pytest.mark.parametrize("version", ["0.32.0", "0.32.0.post1", "0.32.0+abc1234", "0.32.5", "0.32.5.dev1",
-                                     "0.33.0.dev20270101+abc1234", "1.0.0"])
+                                     "0.33.0.dev20270101+abc1234", "0.33.0rc1", "1.0.0"])
 def test_an_mlx_at_or_above_the_floor_imports_the_kernels(version):
     assert _import_kernels(__version__=version).ACT
 
 
 @pytest.mark.parametrize("version", [
-    "0.31.2", "0.31.0", "0.30.9", "0.32.0.dev20260601+abc1234", "0.32.0rc1", "0.32", "", "nightly", None, 32, ...],
+    "0.31.2", "0.31.0", "0.30.9", "0.32.0.dev20260601+abc1234", "0.32.0rc1", "0.32", "", "nightly", None, 32, ...,
+    "0.32.0+", "0.32.0.postjunk", "0.32.5garbage"],
     ids=lambda v: {"": "empty", ...: "absent"}.get(v, str(v)))
 def test_an_mlx_below_the_floor_or_with_no_readable_version_is_refused_by_name(version):
     """MLX 0.31.2 and older name a kernel by ``name`` alone, and ``version.h`` said 0.32.0 before that changed."""

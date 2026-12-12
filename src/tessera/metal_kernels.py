@@ -38,14 +38,17 @@ import mlx.core as mx
 #: ``device``) in the name of a ``metal_kernel``.  An older MLX keys its library on ``name`` alone, so it compiles a
 #: kernel again each time an input changes dtype or crosses 8 elements (tessera#3022)
 MLX_MIN = (0, 32, 0)
+#: a three-integer release, then the PEP 440 segments in their normalized spelling: pre, post, dev, local
+_MLX_VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)((?:a|b|rc)\d+)?(?:\.post\d+)?(\.dev\d+)?(?:\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?",
+                          re.ASCII)
 
 
 def _require_mlx(version) -> None:
     """Refuse, by name, an MLX below ``MLX_MIN``, a pre-release of it, or a version that does not parse."""
-    m = re.match(r"(\d+)\.(\d+)\.(\d+)(.*)", version) if isinstance(version, str) else None
+    m = _MLX_VERSION.fullmatch(version) if isinstance(version, str) else None
     release = tuple(map(int, m.groups()[:3])) if m else ()
-    # at the floor only the release, a post-release or a local build passes: a ``.dev`` build can be older than the fix
-    if release < MLX_MIN or (release == MLX_MIN and m[4] and not m[4].startswith((".post", "+"))):
+    # at the floor a pre-release or a ``.dev`` build is refused: it can be older than the fix
+    if release < MLX_MIN or (release == MLX_MIN and (m[4] or m[5])):
         floor = ".".join(map(str, MLX_MIN))
         raise RuntimeError(
             f"the Tessera Metal kernels need mlx >= {floor}, but mlx.core.__version__ is {version!r}: an older MLX "
