@@ -24,6 +24,7 @@ import re
 import sys
 import types
 from pathlib import Path
+from pkgutil import resolve_name
 
 import pytest
 
@@ -809,3 +810,14 @@ def test_loader_accepts_device_strings(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (8, (6, 9)[i]))
     assert backend_module.load_for_device("cuda:1", backend_module.probed_platform_token) == "sm_89"
     assert backend_module.load_for_device("cpu:1", lambda: "host") == "host"
+
+
+def test_regdirect_inventory_holds_only_the_projection_planes():
+    torch = pytest.importorskip("torch")
+    from tessera.regdirect_routed import PAYLOAD_FIELDS
+
+    owner = resolve_name("tessera.regdirect_op:ResidentRegDirect")
+    planes = [torch.ones(1) for _ in PAYLOAD_FIELDS]
+    resident = types.SimpleNamespace(gate_up=planes, down=planes, resources=types.SimpleNamespace(empty=torch.empty(0)))
+    held = dict(owner.named_tensors(resident))
+    assert len(held) == 2 * len(planes) and all(t.numel() for t in held.values())

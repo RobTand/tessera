@@ -111,7 +111,6 @@ class ResidentRegDirect:
         for group, planes in (("gate_up", self.gate_up), ("down", self.down)):
             for name, tensor in zip(PAYLOAD_FIELDS, planes, strict=True):
                 yield f"{group}.{name}", tensor
-        yield "dispatch.empty", self.resources.empty
 
     def __call__(self, x, expert_ids, weights, *, apply_router_weight_on_input, swiglu_limit):
         if expert_ids.shape[1] != self.top_k:
