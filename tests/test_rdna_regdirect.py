@@ -1063,3 +1063,19 @@ def test_topk_route_uses_fp32_under_default_fp64():
                 assert torch.equal(actual.superblocks(16), expected.superblocks(16))
     finally:
         torch.set_default_dtype(saved)
+
+
+@pytest.mark.parametrize("scoring", ["sigmoid", "softmax"])
+def test_zero_mass_routes_keep_selected_logit_ratios(scoring):
+    from tessera.routed_class_dispatch import _rdna_topk_route_planes
+
+    softmax = scoring == "softmax"
+    x = torch.tensor([[0., -200., -201.] if softmax else [-100., -101., -102.]])
+    options = dict(scoring_func=scoring, bias=torch.tensor([0., 2., 2.]) if softmax else None)
+    for k in (1, 2):
+        ids, weights = _route_ids(_rdna_topk_route_planes(x, top_k=k, **options))
+        assert ids.tolist() == list(range(int(softmax), int(softmax) + k))
+        assert weights.isfinite().all() and weights.sum().item() == pytest.approx(1.)
+        torch.testing.assert_close(weights, torch.tensor([0., -1.])[:k].softmax(0))
+        raw = _rdna_topk_route_planes(x, top_k=k, renormalize=False, **options)
+        assert not raw[2].any()

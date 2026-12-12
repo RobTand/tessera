@@ -355,6 +355,10 @@ def validate_metal_planes(planes: MetalPlanes, bank: MetalTableBank) -> None:
         raise GrammarError(f"initial_state: outside 0..{(1 << planes.window_bits) - 1}")
     table = bank.get(planes.table_key)
     _array("table", table, _table_dtype(planes.grid_name), 1, (1 << planes.window_bits,))
+    if planes.grid_name == "BF16":
+        magnitude = table.view(np.uint16) & 0x7fff
+        if np.any((magnitude != 0) & (magnitude < 0x80)):
+            raise GrammarError("BF16 table contains an FP32 subnormal operand")
     _check_scales(planes, rows, cols, arity, plane=fmt["plane"])
 
 
@@ -378,8 +382,10 @@ def _check_scales(planes: MetalPlanes, rows: int, cols: int, arity: int, *, plan
         raise GrammarError(f"LUT scales need cols % half == 0 and an even row count at arity 2: cols={cols} half={half} rows={rows} arity={arity}")
     _array("scale_plane", planes.scale_plane, np.uint8, 1, (cols // half * (rows // 2),))
     _array("scale_lut", planes.scale_lut, np.uint8, 1, (16,))
-    if not (isinstance(planes.global_scale, float) and np.isfinite(planes.global_scale) and planes.global_scale > 0.0):
-        raise GrammarError("global_scale: expected a positive finite float")
+    with np.errstate(over="ignore", under="ignore"):
+        scale = np.float32(planes.global_scale) if isinstance(planes.global_scale, float) else 0.
+    if not np.isfinite(scale) or scale < np.finfo(np.float32).tiny:
+        raise GrammarError("global_scale: expected a positive normal FP32 float")
 
 
 def _check_routed_projection(name: str, proj: MetalRoutedProjection) -> None:

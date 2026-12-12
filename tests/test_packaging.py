@@ -81,14 +81,12 @@ def test_every_runtime_data_file_in_the_tree_is_declared():
 
 
 def test_the_vllm_plugin_entry_point_resolves_to_a_callable():
-    """vLLM discovers the plugin by this entry point and calls what it names.
-    The name has to resolve without vLLM present: registration imports vLLM
-    lazily, inside the call, and this test runs where there is none."""
-    entry_points = _pyproject()["project"]["entry-points"]["vllm.general_plugins"]
-    assert list(entry_points) == ["tessera"]
-    module_name, _, attribute = entry_points["tessera"].partition(":")
-    module = importlib.import_module(module_name)
-    assert callable(getattr(module, attribute)), entry_points["tessera"]
+    from tools.check_wheel import declared
+
+    for entries in declared()["entry_points"].values():
+        for target in entries.values():
+            module, _, attribute = target.partition(":")
+            assert callable(getattr(importlib.import_module(module), attribute)), target
 
 
 def test_the_runtime_contract_is_read_from_inside_the_serving_package():
@@ -406,3 +404,40 @@ def test_the_jit_toolchain_is_named_by_one_extra_and_referenced_by_the_rest():
     assert not restated, (
         f"extras {restated} name ninja directly instead of referencing "
         f"{reference}; that is the copy this test exists to prevent")
+
+
+@pytest.mark.parametrize("installed", [None, "0.0.stale"])
+def test_checkout_version_without_tomllib(monkeypatch, installed):
+    import tessera
+
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", tomllib)
+    monkeypatch.setattr(tessera, "_installed_version", lambda: installed)
+    assert tessera._resolve_version() == _declared_version()
+
+
+@pytest.mark.parametrize("target", [None, "tessera.serving.endpoint_runtime:EndpointWitnessPluginV2"])
+def test_wheel_requires_loadable_endpoint_plugin(tmp_path, target):
+    import json
+    import subprocess
+    from tools import check_wheel
+
+    declared = check_wheel.declared()
+    info = tmp_path / "tessera_quant-1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text(f"Name: {declared['name']}\nVersion: {declared['version']}\n")
+    script = f"import sys\nsys.path.insert(1, {str(SRC)!r})\nDECLARED = {json.dumps(declared)!r}\n" + check_wheel.CHECK
+
+    def check(endpoint):
+        plugins = _pyproject()["project"]["entry-points"]
+        if endpoint is None:
+            del plugins["vllm.endpoint_plugins"]
+        else:
+            plugins["vllm.endpoint_plugins"]["tessera_endpoint_witness"] = endpoint
+        (info / "entry_points.txt").write_text("".join(
+            f"[{group}]\n{name} = {value}\n" for group, entries in plugins.items() for name, value in entries.items()))
+        return subprocess.run([sys.executable, "-S", "-c", script], cwd=tmp_path, capture_output=True, text=True)
+
+    good = check(_pyproject()["project"]["entry-points"]["vllm.endpoint_plugins"]["tessera_endpoint_witness"])
+    assert good.returncode == 0, good.stderr
+    assert check(target).returncode != 0

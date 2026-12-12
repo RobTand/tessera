@@ -70,7 +70,10 @@ def prepare_window(unit, *, table=None, tile_seeds=None):
 
     Supply a composed table to share its storage with another projection. The E2M1 table holds row pairs.
     """
+    from .kernel_window_gemv import require_legacy_word_layout
+
     rep = unit.rep
+    require_legacy_word_layout(rep.word_layout, "rdna_window")
     if getattr(unit, "arity", 1) == 2:
         if unit.half != 16:
             raise ValueError("E2M1 requires group-16 weight scales")

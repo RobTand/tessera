@@ -153,8 +153,7 @@ def _pack_tables(experts, device, shared, table_experts, tables_per_expert):
 def repack_bf16_stack(experts, *, device=None, tables=None, table_experts=None, tables_per_expert=None):
     """Pack E by P tables by default. Explicit shared axes require identical BF16 words."""
     import torch
-    from .kernel_window_gemv import unpack_tile_words
-    from .rdna_fragment_wire import repack_codes
+    from .rdna_fragment_wire import repack_channel_stack
 
     pairs = [tuple(item) if isinstance(item, (tuple, list)) else (item,) for item in experts]
     if not pairs or len(pairs[0]) not in (1, 2) or any(len(pair) != len(pairs[0]) for pair in pairs):
@@ -183,14 +182,7 @@ def repack_bf16_stack(experts, *, device=None, tables=None, table_experts=None, 
                 raise GrammarError("table must be contiguous BF16 or uint16 [2**window_bits] on the BODY device")
             if u.row_offset and u.initial_state is None:
                 raise GrammarError("a row cut requires initial_state")
-    codes = torch.stack([torch.stack([unpack_tile_words(u.rep, device="cpu", dtype=torch.uint8)
-                                      for u in pair]) for pair in pairs])
-    starts = torch.stack([torch.stack([u.initial_state.cpu() if u.initial_state is not None
-                                       else torch.zeros(k, dtype=torch.int32) for u in pair]) for pair in pairs])
-    # Version-tracked index planes let every later forward reuse the bounds check made here.
-    with torch.inference_mode(False):
-        wire = repack_codes(codes, schedules, projection_group="down" if len(pairs[0]) == 1 else "gate_up",
-                            window_bits=window, start_state=starts).to(device)
+    wire = repack_channel_stack(pairs, schedules, device)
     scales = torch.stack([u.scale.to(device) for pair in pairs for u in pair]).view(len(pairs), -1, n)
     stack = BF16Stack(wire, _pack_tables(pairs, scales.device, tables, table_experts, tables_per_expert), scales)
     _weight_shape(stack)

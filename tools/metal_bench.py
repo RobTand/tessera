@@ -6,11 +6,11 @@ Run on the Mac, from the repository root, on AC power:
 
 Every timed block holds ``flock`` on the shared GPU lock (``~/tessera-mac/probes/.gpu_bench.lock``) for
 that block only, never for the CPU parity before it.  A block runs only on AC power, after a
-``powermetrics`` sample shows >= 90 % GPU idle residency.  It cycles >= 288 MiB of distinct weight
-copies, so every timed read comes from DRAM, not the SLC.  A rep is >= 100 ms, and the arms of a
+``powermetrics`` sample shows >= 90 % GPU idle residency.  The stream control cycles through distinct
+word ranges and reports their total size. It cannot prove a DRAM read.  A rep is >= 100 ms, and the arms of a
 block interleave rep by rep.  Graph building and ``mx.eval`` are timed apart.  In the same hold, the
 block times a no-op kernel with the arm's bindings and grid (the dispatch floor), a stream read of the
-arm's bytes (the ceiling) and stock MLX at the same shape.  Each arm passes parity against
+weight words and stock MLX at the same shape.  Each Tessera arm passes parity against
 ``metal_reference`` (sampled rows, the any-order NAX bound) before it is timed.
 
 Bytes per call: words + column metadata + scales of the units the call reads; the decode tables
@@ -102,7 +102,7 @@ def gpu_block(name: str):
 
 
 def time_arms(arms: dict) -> dict:
-    """``arms``: name -> (list of zero-arg calls, one per copy; bytes per call).  Interleaved reps of >= 100 ms."""
+    """``arms``: name -> (list of zero-arg calls, mean bytes per call).  Interleaved reps of >= 100 ms."""
     for calls, _ in arms.values():
         mx.eval([c() for c in calls])
     rounds = {}
@@ -129,8 +129,11 @@ def time_arms(arms: dict) -> dict:
         med = statistics.median(evals[name])
         out[name] = {"eval_us_median": med * 1e6, "eval_us_min": min(evals[name]) * 1e6,
                      "eval_us_max": max(evals[name]) * 1e6, "build_us_median": statistics.median(build[name]) * 1e6,
-                     "calls_per_rep": rounds[name] * len(calls), "copies": len(calls), "bytes_per_call": nbytes,
+                     "calls_per_rep": rounds[name] * len(calls), "calls_per_cycle": len(calls), "bytes_per_call": nbytes,
                      "GBps": nbytes / med / GB if nbytes else None}
+        if name == "stream":
+            distinct = round(nbytes * len(calls))
+            out[name].update(distinct_word_bytes=distinct, meets_cycle_bytes=distinct >= CYCLE_BYTES)
     return out
 
 
@@ -160,26 +163,45 @@ def unit_bytes(planes) -> int:
 def dense_copies(family: str, rows: int, cols: int, q256: int, seed: int = 0):
     """Distinct synthetic units whose bytes sum past CYCLE_BYTES, on one table bank."""
     planes, bank = sy.synth_planes(family, rows, cols, q256, seed=seed, initial_state=False)
-    n = max(1, math.ceil(CYCLE_BYTES / unit_bytes(planes)))
+    n = max(1, math.ceil(CYCLE_BYTES / planes.words.nbytes))
     units = [planes] + [sy.synth_planes(family, rows, cols, q256, seed=seed + i, bank=bank, table_seed=seed,
                                         initial_state=False)[0] for i in range(1, n)]
     tables = mo.upload_metal_table_bank(bank)
     return units, bank, [mo.upload_metal_planes(p, tables) for p in units]
 
 
-def dense_parity(planes, bank, arrs, x: mx.array) -> float:
-    """Worst error / bound over sampled rows of ``metal_dense(arrs, x)`` (the any-order NAX bound)."""
+def _output(call, dtype):
+    y = call()
+    if y.dtype != dtype:
+        raise SystemExit(f"parity failed: expected {dtype}, got {y.dtype}")
+    got = np.asarray(y.astype(mx.float32))
+    if not np.isfinite(got).all():
+        raise SystemExit("parity failed: nonfinite output")
+    return got
+
+
+def _fp16_ratio(got, want, bound):
+    # The timed epilogue rounds the bounded FP32 result to FP16.
+    fp = np.finfo(np.float16)
+    bound = bound + (fp.eps * (np.abs(want) + bound) + fp.smallest_subnormal) / 2
+    ratio = np.abs(got - want) / bound
+    if not all(np.isfinite(a).all() for a in (want, bound, ratio)):
+        raise SystemExit("parity failed: nonfinite reference, bound or ratio")
+    worst = float(ratio.max())
+    if worst > 1:
+        raise SystemExit(f"parity failed: worst error / bound {worst}")
+    return worst
+
+
+def dense_parity(planes, bank, call, x: mx.array):
     ids = np.unique(np.r_[0, planes.rows - 1, np.random.default_rng(0).integers(0, planes.rows, 61)])
     w = ref.gather_metal_rows(planes, bank, ids).astype(np.float64)
     xs = np.array(x.astype(mx.float32)).astype(np.float64)
-    y = np.array(mo.metal_dense(arrs, x, mx.float32))[:, ids].astype(np.float64)
+    y = _output(call, mx.float16)[:, ids]
     want = xs @ w.T
     n = planes.cols + 8
     bound = n * 2.0 ** -24 / (1 - n * 2.0 ** -24) * (np.abs(xs) @ np.abs(w).T) + 1e-30
-    worst = float((np.abs(y - want) / bound).max())
-    if not worst <= 1.0 or np.isnan(y).any():
-        raise SystemExit(f"parity failed: worst error / bound {worst}")
-    return worst
+    return dict(dtype="float16", worst_ratio=_fp16_ratio(y, want, bound))
 
 
 _NOOP: dict = {}
@@ -221,18 +243,18 @@ def bench_dense(receipt: dict, m: int = 1) -> None:
             units, bank, arrs = dense_copies(family, rows, cols, q256)
             x = mx.random.normal((m, cols), key=mx.random.key(1)).astype(mx.float16)
             xb = x.astype(mx.bfloat16)      # stock MLX at its own dtype: float16 x bfloat16 would promote to float32
-            parity = dense_parity(units[0], bank, arrs[0], x)
             cfg = mo.gemv_cfg(arrs[0].arity, m)
             grid = (-(-arrs[0].code_rows // (cfg.g * cfg.rb)) * -(-m // cfg.mt) * cfg.threads, 1, 1)
             nb = unit_bytes(units[0])
             arms = {
                 "tessera": ([lambda a=a: mo.metal_dense(a, x) for a in arrs], nb),
                 "noop": ([lambda a=a: noop({"x": x, **a.bind()}, grid, (cfg.threads, 1, 1)) for a in arrs], 0),
-                "stream": ([lambda a=a: mx.sum(a.words) for a in arrs], nb),
+                "stream": ([lambda a=a: mx.sum(a.words[:-mk.PAD_WORDS]) for a in arrs], units[0].words.nbytes),
                 "mlx_bf16": ([lambda w=w: xb @ w.T for w in ws], 2 * rows * cols),
                 "mlx_q4": ([lambda q=q: mx.quantized_matmul(xb, *q, transpose=True, group_size=64, bits=4) for q in q4],
                            sum(a.nbytes for a in q4[0])),
             }
+            parity = {"tessera": dense_parity(units[0], bank, arms["tessera"][0][0], x)}
             key = f"dense {shape} {family} q{q256} M{m}"
             with gpu_block(key) as gate:
                 res = time_arms(arms)
@@ -249,9 +271,9 @@ def bench_prefill(receipt: dict) -> None:
         units, bank, arrs = dense_copies(family, rows, cols, q256)
         for m in (8, 64, 192, 512):
             x = mx.random.normal((m, cols), key=mx.random.key(m)).astype(mx.float16)
-            parity = dense_parity(units[0], bank, arrs[0], x)
             arms = {path: ([lambda a=a, f=f: f(a, x, mx.float16) for a in arrs], unit_bytes(units[0]))
                     for path, f in (("gemv", mo.metal_dense_gemv), ("p1", mo.metal_dense_prefill))}
+            parity = {name: dense_parity(units[0], bank, calls[0], x) for name, (calls, _) in arms.items()}
             key = f"prefill in_proj_qkv {family} q{q256} M{m}"
             with gpu_block(key) as gate:
                 res = time_arms(arms)
@@ -268,18 +290,18 @@ def bench_gather(receipt: dict) -> None:
         for b in (1, 64):
             ids = mx.array(np.random.default_rng(b).integers(0, rows, b).astype(np.int32))
             want = ref.gather_metal_rows(units[0], bank, np.array(ids))
-            got = np.array(mo.metal_gather_rows(arrs[0], ids))
-            exact = bool(np.array_equal(got.view(np.uint32), want.view(np.uint32)))
-            if not exact:
-                raise SystemExit(f"gather {family}: not bit-exact")
             arms = {"tessera": ([lambda a=a: mo.metal_gather_rows(a, ids, mx.bfloat16) for a in arrs],
                                 b * unit_bytes(units[0]) // rows),
                     "noop": ([lambda a=a: noop({"ids": ids, **a.bind()}, (-(-cols // 256) * 256, b, 1), (256, 1, 1))
                               for a in arrs], 0)}
+            got = _output(arms["tessera"][0][0], mx.bfloat16)
+            rounded = np.asarray(mx.array(want).astype(mx.bfloat16).astype(mx.float32))
+            if not np.array_equal(got.view(np.uint32), rounded.view(np.uint32)):
+                raise SystemExit(f"gather {family}: parity failed")
             key = f"gather lm_head {family} q{q256} B{b}"
             with gpu_block(key) as gate:
                 res = time_arms(arms)
-            add(receipt, key, gate, res, bit_exact=exact)
+            add(receipt, key, gate, res, parity={"tessera": dict(dtype="bfloat16", bit_exact=True)})
         del units, arrs
 
 
@@ -291,28 +313,26 @@ def moe_layers(family: str, q256: int, spec: dict):
     return stacks, [mo.upload_metal_routed_stack(s, mo.upload_metal_table_bank(b)) for s, b in stacks]
 
 
-def moe_parity(stack, bank, ra, x: mx.array, ids: np.ndarray) -> float:
+def moe_parity(stack, bank, call, x: mx.array, ids: np.ndarray):
     """Worst error / bound of the first token's pairs, from each used expert's gathered weights."""
     gate, up, down = stack.projections
-    y = np.array(mo.metal_routed_swiglu(ra, x, mx.array(ids), mx.float32))
+    y = _output(call, mx.float16)
     xs = np.array(x.astype(mx.float32)).astype(np.float64)
     worst = 0.0
-    for t in range(1):
-        for j, e in enumerate(ids[t]):
-            wg, wu, wd = (ref.gather_metal_rows(p.experts[e], bank, np.arange(p.experts[e].rows)).astype(np.float64)
-                          for p in (gate, up, down))
-            g, u = wg @ xs[t], wu @ xs[t]
-            h = g / (1 + np.exp(-g)) * u
-            want = wd @ h
-            n = max(wg.shape[1], wd.shape[1]) + 8
-            gam = n * 2.0 ** -24 / (1 - n * 2.0 ** -24)
-            bh = 1.1 * gam * (np.abs(wg) @ np.abs(xs[t])) * (np.abs(u) + gam * (np.abs(wu) @ np.abs(xs[t]))) \
-                + gam * np.abs(g / (1 + np.exp(-g))) * (np.abs(wu) @ np.abs(xs[t])) + 8 * 2.0 ** -24 * np.abs(h)
-            bound = np.abs(wd) @ bh + gam * (np.abs(wd) @ (np.abs(h) + bh)) + 1e-30
-            worst = max(worst, float((np.abs(y[t, j] - want) / bound).max()))
-    if not worst <= 1.0:
-        raise SystemExit(f"moe parity failed: worst error / bound {worst}")
-    return worst
+    for j, e in enumerate(ids[0]):
+        wg, wu, wd = (ref.gather_metal_rows(p.experts[e], bank, np.arange(p.experts[e].rows)).astype(np.float64)
+                      for p in (gate, up, down))
+        g, u = wg @ xs[0], wu @ xs[0]
+        silu = g / (1 + np.exp(-g))
+        h = silu * u
+        want = wd @ h
+        n = max(wg.shape[1], wd.shape[1]) + 8
+        gam = n * 2.0 ** -24 / (1 - n * 2.0 ** -24)
+        bh = 1.1 * gam * (np.abs(wg) @ np.abs(xs[0])) * (np.abs(u) + gam * (np.abs(wu) @ np.abs(xs[0]))) \
+            + gam * np.abs(silu) * (np.abs(wu) @ np.abs(xs[0])) + 8 * 2.0 ** -24 * np.abs(h)
+        bound = np.abs(wd) @ bh + gam * (np.abs(wd) @ (np.abs(h) + bh)) + 1e-30
+        worst = max(worst, _fp16_ratio(y[0, j], want, bound))
+    return dict(dtype="float16", worst_ratio=worst)
 
 
 def live_bytes(ra, experts: int) -> int:
@@ -325,17 +345,27 @@ def live_bytes(ra, experts: int) -> int:
     return int(experts * per)
 
 
-def _stream_moe_words(ra, n_bytes: int):
-    """Stream up to ``n_bytes`` across gate, up and down word buffers without truncating to one projection."""
-    rem = n_bytes // 4
-    out = []
-    for p in (ra.gate, ra.up, ra.down):
-        if rem <= 0:
-            break
-        take = min(rem, p.words.size)
-        out.append(mx.sum(p.words[:take]))
-        rem -= take
-    return out
+def _stream_moe_words(layers, n_bytes: int):
+    """Partition the unpadded words once. Charge the last partial call at its actual size."""
+    calls, ranges = [], []
+    capacity = max(1, n_bytes // 4)
+    remaining = capacity
+    total = 0
+    for ra in layers:
+        for p in (ra.gate, ra.up, ra.down):
+            start, end = 0, p.words.size - mk.PAD_WORDS
+            total += end
+            while start < end:
+                take = min(remaining, end - start)
+                ranges.append(p.words[start:start + take])
+                start += take
+                remaining -= take
+                if not remaining:
+                    calls.append(lambda parts=ranges: [mx.sum(a) for a in parts])
+                    ranges, remaining = [], capacity
+    if ranges:
+        calls.append(lambda parts=ranges: [mx.sum(a) for a in parts])
+    return calls, 4 * total / len(calls)
 
 
 def stock_moe(spec: dict, n_layers: int):
@@ -380,25 +410,30 @@ def bench_moe(receipt: dict) -> None:
             for t in (1, 8, 64, 512):
                 rng = np.random.default_rng(t)
                 draw = lambda: np.stack([rng.choice(spec["experts"], spec["k"], replace=False) for _ in range(t)])  # noqa: E731
-                distinct = statistics.mean(len(np.unique(draw())) for _ in range(16))
-                per_call = live_bytes(layers[0], distinct)
-                n_calls = max(2 * len(layers), math.ceil(CYCLE_BYTES / per_call))
-                routings = [mx.array(draw().astype(np.int32)) for _ in range(n_calls)]
+                routings = []
+                total = distinct = 0
+                while total < CYCLE_BYTES or len(routings) < 2 * len(layers):
+                    ids = draw().astype(np.int32)
+                    count = len(np.unique(ids))
+                    total += live_bytes(layers[len(routings) % len(layers)], count)
+                    distinct += count
+                    routings.append(mx.array(ids))
+                distinct /= len(routings)
+                per_call = total / len(routings)
                 x = mx.random.normal((t, spec["hidden"]), key=mx.random.key(t)).astype(mx.float16)
-                parity = moe_parity(*stacks[0], layers[0], x, np.array(routings[0]))
                 plan = mo.routed_plan(layers[0], t, spec["k"])
                 grids = moe_grids(layers[0], plan, t, spec["k"])
                 pick = [(layers[i % len(layers)], stock[i % len(layers)], r) for i, r in enumerate(routings)]
                 stock_bytes = sum(a.nbytes for w in stock[0] for a in w) * distinct / spec["experts"]
-                stream_bytes = min(per_call, sum(p.words.nbytes for p in (layers[0].gate, layers[0].up, layers[0].down)))
                 arms = {
                     "tessera": ([lambda ra=ra, r=r: mo.metal_routed_swiglu(ra, x, r) for ra, _, r in pick], per_call),
                     "noop": ([lambda ra=ra: [noop({"x": x, **ra.gate.bind("g_"), **ra.up.bind("u_")}, *grids[0]),
                                             noop({"x": x, **ra.down.bind()}, *grids[1])] for ra, _, _ in pick], 0),
-                    "stream": ([lambda ra=ra, sb=stream_bytes: _stream_moe_words(ra, sb) for ra, _, _ in pick], stream_bytes),
+                    "stream": _stream_moe_words(layers, int(per_call)),
                     "mlx_q4": ([lambda w=w, r=r: stock_switch_glu(x.astype(mx.bfloat16), r, w) for _, w, r in pick],
                                int(stock_bytes)),
                 }
+                parity = {"tessera": moe_parity(*stacks[0], arms["tessera"][0][0], x, np.array(routings[0]))}
                 key = f"moe {model} {family} q{q256} T{t}"
                 with gpu_block(key) as gate:
                     res = time_arms(arms)

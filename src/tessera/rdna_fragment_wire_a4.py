@@ -144,11 +144,11 @@ class A4Fragment:
         """Keep the given 64-row tiles of a one-expert stack, in order, as complete tiles."""
         import torch
 
-        index = torch.as_tensor(tiles, dtype=torch.long)
+        index = torch.as_tensor(tiles, dtype=torch.long, device="cpu")
         t, p = self.seeds.shape[1:3]
         words = self.words[int(self.expert_offsets[0]):int(self.expert_offsets[1])].reshape(t, p, -1)[index]
         return A4Fragment(words.reshape(-1), self.seeds[:, index], self.kperm, self.rate_offsets,
-                          torch.tensor([0, words.numel()]), self.tables, self.scale_plane[:, index],
+                          self.expert_offsets.new_tensor([0, words.numel()]), self.tables, self.scale_plane[:, index],
                           self.scale_lut, self.weight_global, 64 * len(index), self.window_bits)
 
 
@@ -285,19 +285,20 @@ def repack_a4_stack(units, *, tables=None, device=None, table_experts=None, tabl
         schedules.append(_groups(expert[0].rep.rates))
     tables = _physical_tables(stack, tables, device, table_experts, tables_per_expert)
     g = k // 16
-    rates = torch.tensor(schedules, dtype=torch.int32)
-    perm = rates.argsort(dim=1, stable=True)
-    prefixes = torch.nn.functional.pad(rates.gather(1, perm).cumsum(1, dtype=torch.int32), (1, 0))
-    offsets = torch.nn.functional.pad((prefixes[:, -1].long() * (t * p * 16)).cumsum(0), (1, 0))
-    words = torch.empty(int(offsets[-1]), dtype=torch.int32)
-    seeds = torch.empty((e, t, p, g, 16), dtype=torch.int16)
-    plane = torch.empty((e, t, p, g, 32), dtype=torch.uint8)
-    for i, expert in enumerate(stack):
-        dst = words[offsets[i]:offsets[i + 1]].reshape(t, p, -1)
-        for j, unit in enumerate(expert):
-            _pack_unit(unit, schedules[i], perm[i].tolist(), dst[:, j], seeds[i, :, j], plane[i, :, j])
-    lut = torch.stack([torch.stack([u.scale_lut.cpu() for u in row]) for row in stack])
-    globals_ = torch.tensor([[u.global_scale for u in row] for row in stack], dtype=torch.float32)
+    with torch.device("cpu"):
+        rates = torch.tensor(schedules, dtype=torch.int32)
+        perm = rates.argsort(dim=1, stable=True)
+        prefixes = torch.nn.functional.pad(rates.gather(1, perm).cumsum(1, dtype=torch.int32), (1, 0))
+        offsets = torch.nn.functional.pad((prefixes[:, -1].long() * (t * p * 16)).cumsum(0), (1, 0))
+        words = torch.empty(int(offsets[-1]), dtype=torch.int32)
+        seeds = torch.empty((e, t, p, g, 16), dtype=torch.int16)
+        plane = torch.empty((e, t, p, g, 32), dtype=torch.uint8)
+        for i, expert in enumerate(stack):
+            dst = words[offsets[i]:offsets[i + 1]].reshape(t, p, -1)
+            for j, unit in enumerate(expert):
+                _pack_unit(unit, schedules[i], perm[i].tolist(), dst[:, j], seeds[i, :, j], plane[i, :, j])
+        lut = torch.stack([torch.stack([u.scale_lut.cpu() for u in row]) for row in stack])
+        globals_ = torch.tensor([[u.global_scale for u in row] for row in stack], dtype=torch.float32)
     return A4Fragment(words, seeds, perm.int(), prefixes, offsets, tables,
                       plane, lut, globals_, n, l).to(device)
 

@@ -752,3 +752,36 @@ def test_a_table_sliced_into_test_arguments_is_no_shared_test_input():
             shared |= rules[label][1]
     assert '//tools/bazel:runner' in seen
     assert not shared & sliced
+
+
+def test_quarantine_admits_only_the_generated_test_build(tmp_path):
+    build = _load('build_files', 'tools/bazel/build_files.py')
+    select = _load('gate_select', 'tools/ci/gate_select.py')
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    for name in (build.BUDGET, build.DURATIONS, build.QUARANTINE, build.FLAKY, *build.REQUIREMENTS.values(),
+                 build.CONTRACT, 'tools/bazel/test_inputs.bzl', 'pyproject.toml'):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((ROOT / name).read_bytes())
+    for package in build.PACKAGES:
+        (tmp_path / package).mkdir(exist_ok=True, parents=True)
+    (tmp_path / build.FLAKY).write_text('{}')
+    (tmp_path / build.QUARANTINE).write_text(json.dumps({'lanes': {'torch': [], 'bytes': []}, 'issues': {}}))
+    (tmp_path / 'tests/conftest.py').touch()
+    (tmp_path / 'tests/test_one.py').write_text('def test_one(): pass')
+    args = ['--root', str(tmp_path)]
+    build.main(args)
+    subprocess.run(['git', 'add', '.'], cwd=tmp_path, check=True)
+    node = 'tests/test_one.py::test_one'
+    (tmp_path / build.QUARANTINE).write_text(json.dumps({'lanes': {'torch': [node], 'bytes': []}, 'issues': {node: 1}}))
+    with pytest.raises(SystemExit):
+        build.main([*args, '--check'])
+    build.main(args)
+    entries = select.exclusion_entries(json.loads((tmp_path / build.QUARANTINE).read_text()))
+    changed = [build.QUARANTINE, 'tests/BUILD.bazel']
+    assert build.main([*args, '--check']) == 0
+    select.quarantine_policy(entries, [], changed, root=tmp_path)
+    with (tmp_path / 'tests/BUILD.bazel').open('a') as output:
+        output.write('# hand edit\n')
+    with pytest.raises(ValueError, match='generated'):
+        select.quarantine_policy(entries, [], changed, root=tmp_path)

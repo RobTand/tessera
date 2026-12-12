@@ -12,10 +12,11 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from tessera.metadata import BF16_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2, NVFP4_ACTIVATION_CONTRACT
+from tessera.metadata import (BF16_ACTIVATION_CONTRACT, FP8_T1_UNFLOORED, FP8_T2, NVFP4_ACTIVATION_CONTRACT,
+                              route_family_for_grid)
 from tessera.rdna_regdirect_launch import (RDNA_DENSE_BF16_PAIR, RDNA_REGDIRECT_PAIRS, RDNA_REGDIRECT_PLATFORMS,
                                            RDNA_ROUTED_BF16_PAIR, gather_pair)
-from tessera.serving.dispatch_spec import MOE_GEMM_SYMBOL, routed_class_launch_pair
+from tessera.serving.dispatch_spec import MOE_GEMM_SYMBOL, ROUTE_LAUNCHES, routed_class_launch_pair
 from tessera.serving.rdna_target import rdna_launch_pair
 from tessera.serving.scheme import FUSED_WINDOW_DENSE_SYMBOL
 from tessera.serving.storage import storage_identity
@@ -65,11 +66,13 @@ class Engine(torch.nn.Module):
             if self.fault == "non-RDNA pair" and kind == "dense":
                 pair = ("other", "torch_window")
             if kind == "dense":
-                emit_route(layer, kind=kind, policy="resident", tile_m=None if self.fault == "invalid event" else 0,
+                emit_route(layer, kind=kind, policy="TESSERA_BF16:resident", contract=BF16_ACTIVATION_CONTRACT,
+                           tile_m=None if self.fault == "invalid event" else 0,
                            symbol="other" if self.fault == "overwritten pair" else pair[0], decoder=pair[1],
                            platform="gfx1151" if self.fault == "overwritten platform" else self.platform,
                            state="fallback" if self.fault == "overwritten fallback" else "served")
-            emit_route(layer, kind=kind, policy="resident", symbol=pair[0], decoder=pair[1],
+            emit_route(layer, kind=kind, policy="TESSERA_BF16:resident", contract=BF16_ACTIVATION_CONTRACT,
+                       symbol=pair[0], decoder=pair[1],
                        platform=self.platform, state="fallback" if self.fault == "fallback" else "served")
         tokens = prompts[0]["prompt_token_ids"]
         if self.fault == "extra fallback":
@@ -107,6 +110,26 @@ class Engine(torch.nn.Module):
         if self.fault == "vocab":
             table = table[:, :1]
         return table[hidden[:, 0]]
+
+
+def write_schemes(checkpoint, fault):
+    entries = {"linear": {"resident_bytes_resident_mode": 4},
+               "experts": {"structure": "routed_moe", "resident_bytes_resident_mode": 4}}
+    if fault == "dense only":
+        entries["experts"]["structure"] = "dense"
+    groups = {}
+    for name, spec in entries.items():
+        spec.update(family="TESSERA_BF16", activation_contract=BF16_ACTIVATION_CONTRACT)
+        groups[name] = dict(targets=[name], scheme=spec.copy())
+    if fault == "scheme":
+        groups["linear"]["scheme"].update(family="TESSERA_FP8", activation_contract=FP8_T2)
+    (checkpoint / "config.json").write_text(json.dumps({"vocab_size": 3 if fault == "partial vocab" else 2,
+                                                       "quantization_config": {"config_groups": groups}}))
+    if fault == "pricing":
+        entries["linear"]["resident_bytes_resident_mode"] += 1
+        entries["experts"]["resident_bytes_resident_mode"] -= 1
+    (checkpoint / "tessera_serving_manifest.json").write_text(json.dumps({
+        "modules": entries, "totals": {"resident_mode_bytes": 9 if fault == "total" else 8}}))
 
 
 def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None, platform="gfx1201", pairs=None,
@@ -185,16 +208,7 @@ def run_window(tmp_path, fault="", *, explicit=False, limit=1, engine=None, plat
             shards[0] = "absent.safetensors"
         (checkpoint / "model.safetensors.index.json").write_text(json.dumps({
             "weight_map": {str(i): name for i, name in enumerate(shards)}}))
-    (checkpoint / "config.json").write_text(json.dumps({"vocab_size": 3 if fault == "partial vocab" else 2}))
-    entries = {"linear": {"resident_bytes_resident_mode": 4},
-               "experts": {"structure": "routed_moe", "resident_bytes_resident_mode": 4}}
-    if fault == "dense only":
-        entries["experts"]["structure"] = "dense"
-    if fault == "pricing":
-        entries["linear"]["resident_bytes_resident_mode"] += 1
-        entries["experts"]["resident_bytes_resident_mode"] -= 1
-    (checkpoint / "tessera_serving_manifest.json").write_text(json.dumps({
-        "modules": entries, "totals": {"resident_mode_bytes": 9 if fault == "total" else 8}}))
+    write_schemes(checkpoint, fault)
     args = SimpleNamespace(checkpoint=checkpoint, gate_ids=gate, teacher_manifest=manifest, max_windows=limit,
                            out=tmp_path / "out.json", mode="graph" if fault == "mode" else "eager", platform=platform,
                            gate_ids_sha256="0" * 64 if fault == "gate SHA" else digest(gate),
@@ -335,6 +349,7 @@ def test_all_windows(tmp_path):
     ("missing token", "prompt_logprobs missing token at 2"), ("extra fallback", "observed route outside priced modules"),
     ("fallback", "route state for linear: fallback"), ("missing route", r"missing route for experts \(routed_moe\)"),
     ("non-RDNA pair", r"non-RDNA route for linear: \('other', 'torch_window'\)"),
+    ("scheme", "scheme differs from priced module linear"),
     ("dense only", "missing dense or routed_moe route"), ("pricing", "pricing linear: served 4, priced 5"),
     ("total", "pricing manifest total 9, served 8"), ("platform", "device platform gfx1151, expected gfx1201"),
     ("mode", "execution_mode graph, expected eager"),
@@ -447,14 +462,7 @@ def test_symlink_checkpoint_pins_resolved_target(tmp_path):
     for ckpt, val in ((ckpt_a, 1), (ckpt_b, 2)):
         ckpt.mkdir()
         save_file({"0": torch.tensor([val])}, ckpt / "model.safetensors")
-        (ckpt / "config.json").write_text(json.dumps({"vocab_size": 2}))
-        (ckpt / "tessera_serving_manifest.json").write_text(json.dumps({
-            "modules": {
-                "linear": {"resident_bytes_resident_mode": 4},
-                "experts": {"structure": "routed_moe", "resident_bytes_resident_mode": 4},
-            },
-            "totals": {"resident_mode_bytes": 8},
-        }))
+        write_schemes(ckpt, "")
     link = tmp_path / "ckpt_link"
     link.symlink_to(ckpt_a)
     expected_bytes = (ckpt_a / "model.safetensors").read_bytes()
@@ -567,9 +575,13 @@ def test_rdna_route_set_is_the_register_direct_set():
             layer = torch.nn.Module()
             structure, kind, other = (("routed_moe", "moe", "dense") if "_routed_" in pair[0]
                                       else ("dense", "dense", "routed_moe"))
-            event = dict(kind=kind, symbol=pair[0], decoder=pair[1], platform=platform, state="served")
+            (family, contract), = {(family, row["activation_contract"]) for family, rows in ROUTE_LAUNCHES.items()
+                                   for row in rows if (row["symbol"], row["decoder"]) == pair}
+            spec = dict(structure=structure, family=family, activation_contract=contract)
+            event = dict(kind=kind, symbol=pair[0], decoder=pair[1], platform=platform, state="served",
+                         contract=contract, policy=f"{family}:resident")
             group = dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
-            audit_routes([(layer, event)], {layer: ("m", {"structure": structure})}, platform,
+            audit_routes([(layer, event)], {layer: ("m", spec)}, platform,
                          {structure: group, other: dict(group, module_dispatches={"n": 1})})
             assert group["module_dispatches"] == {"m": 1}
 
@@ -603,7 +615,7 @@ def audit_tied(spec, requested, pairs, *, owner_id=None, storage_id=None, **chan
     layer = torch.nn.Module()
     plane = torch.zeros(4, dtype=torch.int32)
     layer.quant_method = SimpleNamespace(resident_tensors=lambda module: [("plane", plane)])
-    route = dict(platform=requested, state="served", contract=spec["activation_contract"],
+    route = dict(platform=requested, state="served", contract=spec["activation_contract"], policy=spec["family"] + ":resident",
                  owner_id=id(layer) if owner_id is None else owner_id,
                  storage_id=storage_identity([("plane", plane)]) if storage_id is None else storage_id)
     events = [(layer, dict(route, kind=kind, symbol=pair[0], decoder=pair[1], **change))
@@ -614,7 +626,7 @@ def audit_tied(spec, requested, pairs, *, owner_id=None, storage_id=None, **chan
 
 
 def tied_spec(grid, contract, library=None):
-    spec = {"structure": "tied_vocab", "grid": grid, "activation_contract": contract}
+    spec = dict(structure="tied_vocab", grid=grid, activation_contract=contract, family=route_family_for_grid(grid))
     return spec if library is None else dict(spec, native_library=library)
 
 
@@ -644,6 +656,8 @@ def test_refuses_cuda_tied_vocab(case):
             audit_tied(spec, "sm_121", other)
     with pytest.raises(ValueError, match=unexpected):
         audit_tied(spec, "sm_121", pairs, contract="other")
+    with pytest.raises(ValueError, match=unexpected):
+        audit_tied(spec, "sm_121", pairs, policy="other")
     for missing in ((pairs[0], None), (None, pairs[1])):
         with pytest.raises(ValueError, match=f"^missing tied_vocab gather or projection for {TIED_OWNER}$"):
             audit_tied(spec, "sm_121", missing)
@@ -662,3 +676,25 @@ def test_refuses_cuda_tied_vocab(case):
     for wrong in ("e2m1" if library != "e2m1" else "value", "bogus"):
         with pytest.raises(ValueError, match=f"^{TIED_OWNER}: a CUDA {grid} tied_vocab needs native_library in "):
             audit_tied(tied_spec(grid, contract, wrong), "sm_121", pairs)
+
+
+def test_audit_binds_fp8_launch_and_contract_to_priced_module():
+    from tools.tessera_served_kl import audit_routes
+
+    layer = torch.nn.Module()
+    spec = dict(family="TESSERA_FP8", activation_contract=FP8_T2, structure="dense")
+    pair = rdna_launch_pair("e4m3", structure="dense", two_term=True)
+    single = rdna_launch_pair("e4m3", structure="dense")
+    event = dict(kind="dense", symbol=pair[0], decoder=pair[1], platform="gfx1201", state="served",
+                 contract=FP8_T2, policy="TESSERA_FP8:resident")
+    group = dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})
+
+    def audit(**change):
+        audit_routes([(layer, dict(event, **change))], {layer: ("linear", spec)}, "gfx1201", {"dense": group})
+
+    audit()
+    for change in (dict(contract="fp8_per_token_dynamic"), dict(policy="TESSERA_BF16:resident"),
+                   dict(symbol=single[0], decoder=single[1]),
+                   dict(symbol=single[0], decoder=single[1], contract="fp8_per_token_dynamic")):
+        with pytest.raises(ValueError, match="linear"):
+            audit(**change)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import urllib.request
 import urllib.error
 import json
@@ -52,7 +53,7 @@ def exclusion_entries(config):
 QUARANTINE_PATH = 'tools/ci/gate_quarantine.json'
 
 
-def quarantine_policy(entries: list[dict], baseline: list[dict] | None, changed: list[str]) -> None:
+def quarantine_policy(entries: list[dict], baseline: list[dict] | None, changed: list[str], *, root=None) -> None:
     if baseline is None:
         return  # Initial policy, like the budget bootstrap, is reviewed with the gate.
     previous = {(row['lane'], row['target']): row for row in baseline}
@@ -61,6 +62,11 @@ def quarantine_policy(entries: list[dict], baseline: list[dict] | None, changed:
         old = previous.get((row['lane'], target), previous.get((row['lane'], target.split('::', 1)[0])))
         return old is not None and row['issue'] == old['issue']
     growth = [row['target'] for row in entries if not covered(row)]
+    if growth and root is not None and QUARANTINE_PATH in changed and 'tests/BUILD.bazel' in changed:
+        generator = Path(__file__).resolve().parents[1] / 'bazel/build_files.py'
+        if subprocess.run([sys.executable, '-B', generator, '--root', root, '--check']).returncode:
+            raise ValueError('quarantine requires the exact generated tests/BUILD.bazel')
+        changed = set(changed) - {'tests/BUILD.bazel'}
     isolated = QUARANTINE_PATH in changed and all(
         path == QUARANTINE_PATH or path.startswith('docs/') and path.endswith(('.md', '.rst')) or
         path in {'README.md', 'CHANGELOG.md'} for path in changed)
@@ -81,24 +87,26 @@ def fetch_quarantine_owner(issue: int) -> dict:
             return json.load(response)
     except urllib.error.HTTPError as error:
         if error.code in (404, 410):
-            raise ValueError(f'Quarantine owner #{issue} must be an open issue') from error
+            raise ValueError(f'Gate owner #{issue} must be an open issue') from error
         raise
 
 
 def check_quarantine_owners(entries: list[dict], *, fetch=fetch_quarantine_owner) -> None:
+    if any(not isinstance(row, dict) or type(row.get('issue')) is not int or row['issue'] < 1 for row in entries):
+        raise ValueError('Gate entries require a positive owner issue')
     for issue in sorted({row['issue'] for row in entries}):
         try:
             owner = fetch(issue)
         except urllib.error.HTTPError as error:
             if error.code in (404, 410):
-                raise ValueError(f'Quarantine owner #{issue} must be an open issue') from error
-            raise RuntimeError(f'Quarantine owner #{issue}: no verdict, GitHub HTTP {error.code}') from error
+                raise ValueError(f'Gate owner #{issue} must be an open issue') from error
+            raise RuntimeError(f'Gate owner #{issue}: no verdict, GitHub HTTP {error.code}') from error
         except (OSError, TimeoutError, json.JSONDecodeError) as error:
-            raise RuntimeError(f'Quarantine owner #{issue}: no verdict, GitHub unavailable: {error}') from error
+            raise RuntimeError(f'Gate owner #{issue}: no verdict, GitHub unavailable: {error}') from error
         if not isinstance(owner, dict) or owner.get('state') not in {'open', 'closed'}:
-            raise RuntimeError(f'Quarantine owner #{issue}: no verdict, invalid GitHub response')
+            raise RuntimeError(f'Gate owner #{issue}: no verdict, invalid GitHub response')
         if owner['state'] != 'open' or 'pull_request' in owner:
-            raise ValueError(f'Quarantine owner #{issue} must be an open issue')
+            raise ValueError(f'Gate owner #{issue} must be an open issue')
 
 
 def base_quarantine(root: Path, base: str) -> dict | None:

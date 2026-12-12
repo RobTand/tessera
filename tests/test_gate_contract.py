@@ -326,8 +326,12 @@ def test_bazel_runner_rejects_executed_cases_for_exit_five(tmp_path, probe_proje
     path = probe_project.relative_to(tmp_path).as_posix()
     skipped = ('<testsuite><testcase file="tests/test_probe.py" classname="tests.test_probe" '
                'name="test_pass" time="0"><skipped/></testcase></testsuite>')
-    assert run_bazel_probe(tmp_path, tmp_path / 'skip-only', path, PROBE_SESSION_EXIT='5',
-                           PROBE_PROCESS_EXIT='5', PROBE_JUNIT=skipped) == {path + '::test_pass': 'skipped'}
+    run_bazel_probe(tmp_path, tmp_path / 'false-skip', path, expected=5, PROBE_SESSION_EXIT='5',
+                    PROBE_PROCESS_EXIT='5', PROBE_JUNIT=skipped)
+    probe_project.write_text('import pytest\npytest.skip("unsupported device", allow_module_level=True)\n')
+    assert run_bazel_probe(tmp_path, tmp_path / 'skip-only', path, PROBE_JUNIT=skipped) == {
+        path + '::test_pass': 'skipped'}
+    probe_project.write_text('def test_pass(): pass\n')
     run_bazel_probe(tmp_path, tmp_path / 'executed', path, expected=2,
                     PROBE_SESSION_EXIT='5', PROBE_PROCESS_EXIT='5')
 

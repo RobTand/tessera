@@ -38,8 +38,11 @@ def _checkout_version() -> str | None:
         return None
     try:
         import tomllib
-    except ModuleNotFoundError:  # < 3.11; the installed metadata answers
-        return None
+    except ModuleNotFoundError:
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            return None
     project = tomllib.loads(text).get("project", {})
     # A vendored copy of this package can sit beside a foreign pyproject.
     if project.get("name") != DISTRIBUTION:

@@ -17,10 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import served_kl as kl
 from tessera.arithmetic_models import validate_platform_token
 from tessera.image_metadata import CENSUS_IMAGE_ENV, declared_reference
+from tessera.metadata import module_activation_contract, route_family_for_grid
 from tessera.rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS, is_rdna_regdirect_decoder
 from tessera.serving.backend import probed_platform_token
 from tessera.serving.census import STRUCTURE_BY_RECORD_KIND
-from tessera.serving.dispatch_spec import ROUTE_LAUNCHES, launch_pairs
+from tessera.serving.dispatch_spec import launch_pairs, moe_census_symbol_base
 from tessera.serving.storage import resident_storage_bytes, storage_allocations, storage_identity
 from tessera.serving.telemetry import observe_routes
 from tessera.serving.tied_vocab import tied_launch_pairs
@@ -37,15 +38,10 @@ def served_platform(token):
 
 
 @functools.cache
-def route_pairs(structure, platform):
-    """Every ``(symbol, decoder)`` the dispatch table serves for ``structure`` on ``platform``.
-
-    RDNA serves only its register-direct launches, and CUDA serves none of them.
-    """
-    rdna = platform.startswith("gfx")
-    return frozenset(pair for family in ROUTE_LAUNCHES
-                     for pair in launch_pairs(family, structure=structure, platform=platform, include_experimental=True)
-                     if is_rdna_regdirect_decoder(pair[1]) == rdna)
+def route_pairs(family, operator, structure, platform):
+    pairs = launch_pairs(family, structure=structure, platform=platform, regime="batch", mode="resident",
+                         activation_contract=operator, include_experimental=True)
+    return frozenset(pair for pair in pairs if is_rdna_regdirect_decoder(pair[1]) == platform.startswith("gfx"))
 
 
 def live_modules(model, manifest):
@@ -84,6 +80,14 @@ def audit_pricing(modules, manifest_total):
             "total_served_bytes": total, "total_delta_bytes": total - manifest_total}
 
 
+def module_family(spec, name):
+    if spec.get("structure") != "tied_vocab":
+        return spec.get("family")
+    family = route_family_for_grid(spec.get("grid"))
+    kl.require(spec.get("family", family) == family, f"tied_vocab family differs from grid for {name}")
+    return family
+
+
 def audit_routes(events, modules, platform_name, routes):
     served_platform(platform_name)
     seen = set()
@@ -96,10 +100,13 @@ def audit_routes(events, modules, platform_name, routes):
         kl.require(route["platform"] == platform_name, f"route platform for {name}: {route['platform']}, expected {platform_name}")
         kl.require(route["state"] == "served", f"route state for {name}: {route['state']}")
         pair = route["symbol"], route["decoder"]
+        family = module_family(spec, name)
+        operator = module_activation_contract(family, spec, name)
+        matches = route.get("contract") == operator and route.get("policy") == f"{family}:resident"
         if structure == "tied_vocab":
             kind = route["kind"]
             expected = tied_launch_pairs(spec, platform_name)
-            kl.require(kind in expected and pair == expected[kind] and route["contract"] == spec["activation_contract"],
+            kl.require(kind in expected and pair == expected[kind] and matches,
                        f"unexpected tied_vocab route for {name}: {route}")
             kl.require(route.get("owner_id") == id(layer)
                        and route.get("storage_id") == storage_identity(layer.quant_method.resident_tensors(layer)),
@@ -108,7 +115,9 @@ def audit_routes(events, modules, platform_name, routes):
         else:
             kl.require(structure in routes and STRUCTURE_BY_RECORD_KIND.get(route["kind"]) == structure,
                        f"unexpected route for {name}: {route}")
-            kl.require(pair in route_pairs(structure, platform_name),
+            kl.require(matches, f"activation contract or policy mismatch for {name}: {route}")
+            symbol = moe_census_symbol_base(pair[0]) if route["kind"] == "moe" else pair[0]
+            kl.require((symbol, pair[1]) in route_pairs(family, operator, structure, platform_name),
                        f"non-{'RDNA' if platform_name.startswith('gfx') else platform_name} route for {name}: {pair}")
         group = routes[structure]
         for key in ("symbol", "decoder", "platform", "state"):
@@ -164,19 +173,35 @@ def score(args, llm, model, sampling, runtime, snapshot):
     kl.require(0 < limit <= len(ids), "max_windows outside gate corpus")
     files, shards, metadata, _ = snapshot
     manifest = metadata["tessera_serving_manifest.json"]
-    kl.require(metadata["config.json"]["vocab_size"] == teacher["vocab_size"], "checkpoint and teacher vocab_size differ")
+    config = metadata["config.json"]
+    kl.require(config["vocab_size"] == teacher["vocab_size"], "checkpoint and teacher vocab_size differ")
     checkpoint = {"dir": str(args.checkpoint), "config_sha256": files["config.json"],
                   "manifest_sha256": files["tessera_serving_manifest.json"], "weight_shards": shards}
     if "model.safetensors.index.json" in files:
         checkpoint["weight_index_sha256"] = files["model.safetensors.index.json"]
     modules = live_modules(model, manifest)
-    groups = metadata["config.json"].get("quantization_config", {}).get("config_groups", {})
-    schemes = {target: group["scheme"] for group in groups.values() for target in group.get("targets", ())}
+    groups = config.get("quantization_config", {}).get("config_groups", {})
+    schemes = {}
+    for group in groups.values():
+        for target in group.get("targets", ()):
+            kl.require(target not in schemes, f"duplicate scheme for {target}")
+            schemes[target] = group["scheme"]
     for layer, (name, spec) in modules.items():
+        scheme = schemes.get(name, {})
         if spec.get("structure") == "tied_vocab":
             kl.require(getattr(model, "lm_head", None) is layer, f"pricing {name}: tied_vocab lm_head has a different owner")
-            # The manifest does not record the priced CUDA library; the scheme vLLM loads does.
-            modules[layer] = name, dict(spec, native_library=schemes.get(name, {}).get("native_library"))
+            # A source-precision body can price just the RDNA vocabulary in the manifest.
+            if len(modules) == 1 and args.platform.startswith("gfx") and "quantization_config" not in config:
+                scheme = spec
+            library = scheme.get("native_library")
+            kl.require(scheme.get("grid") == spec.get("grid") and spec.get("native_library", library) == library,
+                       f"scheme differs from priced module {name}")
+            modules[layer] = name, dict(spec, native_library=library)
+        family = module_family(scheme, name)
+        kl.require(family and family == module_family(spec, name)
+                   and scheme.get("structure", "dense") == spec.get("structure", "dense")
+                   and module_activation_contract(family, scheme, name) == spec.get("activation_contract"),
+                   f"scheme differs from priced module {name}")
     structures = {spec.get("structure", "dense") for _, spec in modules.values()}
     required = structures if structures == {"tied_vocab"} else {"dense", "routed_moe"} | structures
     routes = {structure: dict(symbols=set(), decoders=set(), platforms=set(), states=set(), module_dispatches={})

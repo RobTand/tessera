@@ -60,6 +60,14 @@ def get_json(base, path, timeout=30):
     return r.status, json.loads(body) if body else None
 
 
+def completion_count(usage, length):
+    count = usage.get("completion_tokens")
+    if (type(count) is not int or type(usage.get("prompt_tokens")) is not int
+            or usage["prompt_tokens"] != length or usage.get("total_tokens", length + count) != length + count):
+        raise ValueError("invalid token usage")
+    return count
+
+
 def one_request(base, model, prompt, output, barrier, rec, timeout):
     """Stream one completion; record every token arrival (wall clock)."""
     u = urlparse(base)
@@ -95,14 +103,14 @@ def one_request(base, model, prompt, output, barrier, rec, timeout):
                 u_ = d.get("usage")
                 if u_:
                     usage = u_
-                    n = int(u_.get("completion_tokens") or 0)
+                    n = completion_count(usage, len(prompt))
+                    if not last_count <= n <= output:
+                        raise ValueError("invalid completion usage")
                     if n > last_count:
                         arrivals.append((t, n - last_count))
                         last_count = n
                 elif d.get("choices"):
-                    # server without continuous usage: one chunk = one token
-                    arrivals.append((t, 1))
-                    last_count += 1
+                    raise ValueError("missing continuous usage")
         t1 = time.time()
     except Exception as exc:  # noqa: BLE001 -- recorded, the cell reports it
         t0 = t0 if "t0" in locals() else time.time()
@@ -117,6 +125,12 @@ def one_request(base, model, prompt, output, barrier, rec, timeout):
                 "completion_tokens": last_count,
                 "generation": {"choices": choices, "done": done},
                 "ttft_s": (arrivals[0][0] - t0) if arrivals else None, "e2e_s": t1 - t0})
+
+    if err is None:
+        try:
+            generation_value(rec, prompt, output)
+        except (ValueError, AttributeError, TypeError) as exc:
+            rec["error"] = str(exc)
 
 
 def trial_metrics(reqs, t_release):
@@ -153,6 +167,29 @@ def spread(xs):
             "q1": q[0], "q3": q[2], "p90": (statistics.quantiles(xs, n=10)[8] if len(xs) >= 2 else xs[0])}
 
 
+def validate_panel(panel, lens, conc, trials, output, *, exact=False):
+    warmup = panel.get("warmup", 1)
+    if (not isinstance(lens, list) or not lens or not isinstance(conc, list) or not conc
+            or type(warmup) is not int or warmup != 1
+            or any(type(n) is not int or n <= 0 for n in (*lens, *conc, trials, output))
+            or len(set(lens)) != len(lens) or len(set(conc)) != len(conc)):
+        raise ValueError("require distinct positive lengths and concurrency, positive trials and output, and one warmup")
+    prompts = panel["prompts"]
+    if exact and set(prompts) != set(map(str, lens)):
+        raise ValueError("frozen prompt lengths differ from manifest")
+    for length in lens:
+        cells = prompts.get(str(length), {})
+        if exact and set(cells) != set(map(str, conc)):
+            raise ValueError("frozen prompt concurrency differs from manifest")
+        for c in conc:
+            rows = cells.get(str(c), [])
+            if (not isinstance(rows, list) or len(rows) < trials + warmup or exact and len(rows) != trials + warmup
+                    or any(not isinstance(row, list) or len(row) != c
+                           or any(not isinstance(p, list) or len(p) != length for p in row)
+                           for row in rows[:trials + warmup])):
+                raise ValueError(f"invalid frozen prompt population for L{length} c{c}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", required=True)
@@ -172,14 +209,14 @@ def main() -> int:
     args = ap.parse_args()
     praw = Path(args.prompts).read_bytes()
     P = json.loads(praw)
-    if args.trials + P["warmup"] > len(P["prompts"][str(args.lens[0])][str(args.conc[0])]):
-        raise SystemExit("prompt set has fewer trials than requested")
+    validate_panel(P, args.lens, args.conc, args.trials, args.output)
+    warmup = P.get("warmup", 1)
     st, models = get_json(args.base_url, "/v1/models")
     model = args.model or models["data"][0]["id"]
     doc = {"schema": SCHEMA, "base_url": args.base_url, "model": model, "models_response": models,
            "prompts": args.prompts, "prompts_sha256": hashlib.sha256(praw).hexdigest(),
            "labels": {"mode": args.label_mode, "fabric": args.label_fabric, "server": args.label_server},
-           "config": {"lens": args.lens, "conc": args.conc, "trials": args.trials, "warmup": P["warmup"],
+           "config": {"lens": args.lens, "conc": args.conc, "trials": args.trials, "warmup": warmup,
                       "output": args.output, "kv_tokens": args.kv_tokens, "temperature": 0.0, "ignore_eos": True},
            "client_host": __import__("socket").gethostname(), "started_unix": time.time(), "cells": {}}
     out = Path(args.out)
@@ -200,7 +237,7 @@ def main() -> int:
             trials_p = P["prompts"][str(L)][str(c)]
             cell = {"L": L, "c": c, "skipped": False, "trials": [], "warmup": None}
             t_cell0 = time.time()
-            for t in range(P["warmup"] + args.trials):
+            for t in range(warmup + args.trials):
                 recs = [dict() for _ in range(c)]
                 barrier = threading.Barrier(c + 1)
                 th = [threading.Thread(target=one_request, args=(args.base_url, model, trials_p[t][s], args.output,
@@ -214,7 +251,7 @@ def main() -> int:
                 m = trial_metrics(recs, t_release)
                 entry = {"trial": t, "t_release": t_release, "t_end": max(r["t_end"] for r in recs),
                          "metrics": m, "requests": recs}
-                if t < P["warmup"]:
+                if t < warmup:
                     cell["warmup"] = entry
                 else:
                     cell["trials"].append(entry)
@@ -222,10 +259,10 @@ def main() -> int:
                       f" ttft_ms {[round(x) for x in m.get('ttft_ms', [])]} decode_tok_s {m.get('decode_tok_s')}", flush=True)
             t_cell1 = time.time()
             meas = cell["trials"]
-            cell["window_unix"] = [meas[0]["t_release"], meas[-1]["t_end"]] if meas else [t_cell0, t_cell1]
+            cell["window_unix"] = [meas[0]["t_release"], meas[-1]["t_end"]]
             cell["window_unix_incl_warmup"] = [t_cell0, t_cell1]
             allm = [tr["metrics"] for tr in meas]
-            cell["complete"] = all(m["ok"] == m["requests"] for m in allm)
+            cell["complete"] = all(m["ok"] == c for m in (cell["warmup"]["metrics"], *allm))
             cell["summary"] = {
                 "ttft_ms": spread([x for m in allm for x in m.get("ttft_ms", [])]),
                 "prefill_tok_s": spread([m.get("prefill_tok_s") for m in allm]),
@@ -236,7 +273,7 @@ def main() -> int:
                 "server_prompt_tokens_all_equal_L": all(n == L for m in allm for n in m.get("server_prompt_tokens", [])),
                 "input_tokens_measured": sum(L * m["requests"] for m in allm),
                 "output_tokens_measured": sum(sum(m.get("completion_tokens", [])) for m in allm),
-            }
+            } if cell["complete"] else {}
             doc["cells"][label] = cell
             flush()
             if args.events:
@@ -264,22 +301,20 @@ def generation_value(rec, prompt, output):
     if (rec.get("status") != 200 or rec.get("error") is not None
             or rec.get("prompt_sha256") != expected_hash
             or rec.get("prompt_tokens_sent") != len(prompt)
-            or rec.get("completion_tokens") != output
-            or usage.get("prompt_tokens") != len(prompt)
-            or usage.get("completion_tokens") != output
+            or type(rec.get("completion_tokens")) is not int or rec["completion_tokens"] != output
+            or completion_count(usage, len(prompt)) != output
             or gen.get("done") is not True):
         raise ValueError("incomplete or unbound generated response")
-    chunks, finishes = [], []
+    chunks, finish = [], None
     for choice in gen.get("choices", []):
-        if choice.get("index") != 0 or not isinstance(choice.get("text"), str):
+        if finish is not None or choice.get("index") != 0 or not isinstance(choice.get("text"), str):
             raise ValueError("missing or unsupported completion choice")
         chunks.append(choice["text"])
-        if choice.get("finish_reason") is not None:
-            finishes.append(choice["finish_reason"])
+        finish = choice.get("finish_reason")
     text = "".join(chunks)
-    if not text or finishes != ["length"]:
+    if not text or finish != "length":
         raise ValueError("missing generated text or non-length termination")
-    return text, finishes[0]
+    return text, finish
 
 
 def compare_generation(manifest_path, reference_dir, candidate_dir):
@@ -295,11 +330,13 @@ def compare_generation(manifest_path, reference_dir, candidate_dir):
     if (manifest["concurrency"] != [1] or manifest["warmup"] != 1
             or manifest["temperature"] != 0 or manifest["ignore_eos"] is not True):
         raise ValueError("unsupported deterministic generation protocol")
-    compared, inputs = 0, []
+    validate_panel(prompts, manifest["lens"], manifest["concurrency"], manifest["trials"],
+                   manifest["output_tokens"], exact=True)
+    timed, inputs = [0, 0], []
     for length in manifest["lens"]:
         label = f"host-L{length}-c1"
-        values, fabrics, models = [], [], []
-        for directory in (reference_dir, candidate_dir):
+        values, fabrics = [], []
+        for i, directory in enumerate((reference_dir, candidate_dir)):
             source = Path(directory) / f"host-L{length}.json"
             data = source.read_bytes()
             doc = json.loads(data)
@@ -314,7 +351,6 @@ def compare_generation(manifest_path, reference_dir, candidate_dir):
                     or doc.get("labels", {}).get("mode") != "graphs-full-decode-only+mode-none"):
                 raise ValueError("generation panel/model/setting identity mismatch")
             fabrics.append(doc["labels"].get("fabric"))
-            models.append(doc["model"])
             cell = doc["cells"][label]
             if cell.get("skipped") is not False or cell.get("complete") is not True:
                 raise ValueError("incomplete generation cell")
@@ -328,14 +364,17 @@ def compare_generation(manifest_path, reference_dir, candidate_dir):
                 prompt = prompts["prompts"][str(length)]["1"][trial][0]
                 arm.append(generation_value(entry["requests"][0], prompt, manifest["output_tokens"]))
             values.append(arm)
-        if fabrics[0] not in ("roce", "socket") or fabrics[0] != fabrics[1] or models[0] != models[1]:
+            timed[i] += len(arm) - 1
+        if fabrics[0] not in ("roce", "socket") or fabrics[0] != fabrics[1]:
             raise ValueError("matched transport/model mismatch")
         if values[0] != values[1]:
             raise ValueError(f"generated decoded text/finish mismatch at L{length}")
-        compared += len(values[0])
+    expected = len(manifest["lens"]) * manifest["trials"]
+    if timed != [expected, expected]:
+        raise ValueError("timed request population mismatch")
     return {"schema": "prismaquant.pact_u4.generation_exactness/1", "passed": True,
             "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
-            "requests_per_arm": compared, "inputs": inputs,
+            "requests_per_arm": expected + len(manifest["lens"]), "timed_requests_per_arm": expected, "inputs": inputs,
             "equality": "decoded UTF-8 text and length finish, all warmup and timed requests",
             "not_claimed": "token-ID/logit equality or teacher-forced KL equivalence"}
 
