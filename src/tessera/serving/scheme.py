@@ -70,7 +70,7 @@ from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
-    TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
+    FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from .dispatch_spec import (
@@ -1019,6 +1019,8 @@ def validate_tessera_scheme(scheme: Mapping, target: str, *, lm_head: bool = Fal
             raise ValueError(f"{target}: tied_vocab requires a supported explicit activation_contract")
         if declared["columns"] % 16:
             raise ValueError(f"{target}: tied_vocab requires complete 16-column groups on every platform")
+    if structure == STRUCTURE_DENSE and "source_target" in scheme:
+        declared["source_target"] = scheme["source_target"]
     declared["structure"] = structure
     return declared
 
@@ -1212,38 +1214,70 @@ def _require_role_facts(actual: Mapping, expected: Mapping, target: str, name: s
             "receipt describes")
 
 
-def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
-                     expect_bytes: "int | None" = None) -> list:
-    """One ``tessera.fused`` container against one normalised group.
+def _dense_unit_ids(source, roles):
+    """Invert the exporter's ordered fusion and per-tensor row cuts."""
+    parent, dot, owner = source.rpartition(".")
+    prefix = parent + dot
+    members = next((names for pattern, fused, names in (*FUSED, *GLM_FUSED)
+                    if fused == owner and pattern.match(prefix + names[0] + ".weight")), None)
+    if members is None:
+        members = next((names for block, fused, names in QWEN4_FUSED
+                        if fused == owner and parent.endswith("." + block)), (owner,))
+    expected = {}
+    for name in members:
+        tensor = prefix + name + ".weight"
+        if len(expected) < len(roles) and roles[len(expected)][0] == name:
+            expected[name] = tensor
+            continue
+        start = index = 0
+        while len(expected) < len(roles):
+            role, rows = roles[len(expected)]
+            if role != f"{name}.{index}":
+                break
+            expected[role] = f"{tensor}[{start}:{start + rows}]"
+            start += rows
+            index += 1
+        if index < 2:
+            raise ValueError(f"{source}: role order must follow {members}, got {roles}")
+    if len(expected) != len(roles):
+        raise ValueError(f"{source}: role order must follow {members}, got {roles}")
+    return expected
 
-    Shared by the dense route (whose container is the module) and the expert
-    route (whose container is one expert's group), because it is one question
-    in both places: are these bytes the roles, geometry, rungs and body the
-    sidecar promised?  ``expect_bytes`` is the dense side's exact-length check;
-    an expert's length is the blob's own and is bounded by the group's stride
-    at the caller, so it passes ``None`` rather than a number it would have to
-    invent.
-    """
-    from tessera.unit_codec import parse_unit_artifact
+
+def _parse_container(blob: bytes, declared: Mapping, target: str, device="cpu",
+                     expect_bytes=None, *, compact=False, memo=None) -> list:
+    """Check the same role facts and source identities for both readers."""
+    from ..unit_codec import parse_compact_wire, parse_unit_artifact
 
     members = _declared_members(blob, declared, target, expect_bytes)
+    source = declared.get("source_target")
+    expected = _dense_unit_ids(source, declared["roles"]) if source is not None else None
     parsed = []
     for member, member_q256 in zip(members, declared["role_q256"]):
-        unit = parse_unit_artifact(member.blob, device=device)
-        geometry = unit.manifest.geometry
+        if compact:
+            unit = parse_compact_wire(member.blob, device=device, name=member.name, memo=memo)
+            meta = unit.metadata
+        else:
+            meta = unit = parse_unit_artifact(member.blob, device=device)
+        manifest = meta.manifest
+        geometry = manifest.geometry
         actual = {
-            "grid": unit.grid.name, "body": unit.body.name,
-            "plane": unit.manifest.scale_plane.kind.name,
-            "q256": _per_weight_q256(int(unit.manifest.branch.root_q256),
-                                     unit.grid.arity, target, member.name),
-            "rows": geometry.rows, "columns": geometry.columns,
-            "span": int(unit.manifest.span),
+            "grid": meta.grid.name, "body": meta.body.name,
+            "plane": manifest.scale_plane.kind.name,
+            "q256": _per_weight_q256(int(manifest.branch.root_q256),
+                                     meta.grid.arity, target, member.name),
+            "rows": geometry.rows, "columns": geometry.columns, "span": int(manifest.span),
         }
         if declared["family"] == TESSERA_NVFP4:
-            actual.update(window_bits=int(unit.manifest.window_bits),
-                          half=int(geometry.half_weights))
-        _require_role_facts(actual, _role_expected(declared, member, member_q256),
-                            target, member.name)
+            actual.update(window_bits=int(manifest.window_bits), half=int(geometry.half_weights))
+        _require_role_facts(actual, _role_expected(declared, member, member_q256), target, member.name)
+        unit_id = manifest.branch.unit_id
+        if "logical_expert" in declared:
+            _require_expert_identity(unit_id, declared["logical_expert"], member.name,
+                                     target, stack=declared.get("stack"))
+        if expected is not None and unit_id != expected[member.name]:
+            raise ValueError(f"{target}: {member.name} manifest unit_id {unit_id!r} must be "
+                             f"{expected[member.name]!r}")
         parsed.append((member.name, unit))
     return parsed
 
@@ -1280,49 +1314,6 @@ def _require_expert_identity(unit_id: str, logical: int, role: str, target: str,
             "than serving its weights in this expert's place")
 
 
-def _parse_compact_container(blob: bytes, declared: Mapping, target: str,
-                             device="cuda", expect_bytes: "int | None" = None,
-                             memo: "dict | None" = None) -> list:
-    """The compact reader's half of ``_parse_container``: same questions, no
-    expanded plane.
-
-    Same container framing and role list (``_declared_members``), same
-    per-member rung/geometry/body/grid comparison built through
-    ``_per_weight_q256`` / ``_role_expected`` / ``_require_role_facts``, and
-    the same refusals -- through ``unit_artifact.parse_unit_metadata``, so no
-    weight plane is expanded and no reference decode runs.  Returns
-    ``[(role, CompactWire)]`` in stacking order.  One home for both the dense
-    and the expert compact adapters, exactly as ``_parse_container`` is for
-    the materialising ones.
-    """
-    from ..unit_codec import parse_compact_wire
-
-    members = _declared_members(blob, declared, target, expect_bytes)
-    out = []
-    for member, member_q256 in zip(members, declared["role_q256"]):
-        wire = parse_compact_wire(member.blob, device=device, name=member.name,
-                                  memo=memo)
-        meta = wire.metadata
-        actual = {
-            "grid": meta.grid.name, "body": meta.body.name,
-            "plane": meta.manifest.scale_plane.kind.name,
-            "q256": _per_weight_q256(int(meta.manifest.branch.root_q256),
-                                     meta.grid.arity, target, member.name),
-            "rows": meta.rows, "columns": meta.columns,
-            "span": int(meta.span),
-        }
-        if declared["family"] == TESSERA_NVFP4:
-            actual.update(window_bits=int(meta.manifest.window_bits),
-                          half=int(meta.manifest.geometry.half_weights))
-        _require_role_facts(actual, _role_expected(declared, member, member_q256),
-                            target, member.name)
-        if "logical_expert" in declared:
-            _require_expert_identity(meta.manifest.branch.unit_id, declared["logical_expert"],
-                                     member.name, target, stack=declared.get("stack"))
-        out.append((member.name, wire))
-    return out
-
-
 def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
                                   device="cuda", *, lm_head: bool = False) -> list:
     """The compact twin of ``parse_tessera_blob_for_scheme``: a module's fused
@@ -1333,8 +1324,7 @@ def parse_compact_blob_for_scheme(blob: bytes, scheme: Mapping, target: str,
     function and the module stays torch-free at import.)
     """
     declared = validate_tessera_scheme(scheme, target, lm_head=lm_head)
-    return _parse_compact_container(blob, declared, target, device,
-                                    expect_bytes=declared["wire_bytes"])
+    return _parse_container(blob, declared, target, device, declared["wire_bytes"], compact=True)
 
 
 def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, target: str,
@@ -1354,8 +1344,7 @@ def parse_compact_tessera_expert_blob(blob: bytes, declared_role: Mapping, targe
             f"tessera target {target!r}: the expert blob is {len(blob)} bytes, longer than the "
             f"group's declared wire_stride={stride} -- the parameter row it was copied into "
             "ends before the blob does, so this is truncated data rather than a shorter read")
-    return _parse_compact_container(blob, declared_role, target, device,
-                                    expect_bytes=None, memo=memo)
+    return _parse_container(blob, declared_role, target, device, compact=True, memo=memo)
 
 
 def expert_role_declarations(declared_group: Mapping, *,

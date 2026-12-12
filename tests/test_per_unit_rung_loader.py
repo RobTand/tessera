@@ -91,7 +91,7 @@ def _encode_fp8(rows, cols, name, seed, q256, *, window_bits=14):
     written, unit, forests = export.encode_linear_planes(
         w.contiguous(), grid=alphabet.E4M3_GRID, q256=q256, name=name,
         window_bits=window_bits, verify=False, **({} if torch.cuda.is_available() else {"scale_refit": 0}))
-    blob = fused.pack_fused([(name, rows, written.blob)])
+    blob = fused.pack_fused([(name.removesuffix(".weight").rsplit(".", 1)[-1], rows, written.blob)])
     return blob, stock.materialize_stock(unit, forests, export.DEFAULT_CODE)
 
 
@@ -104,7 +104,7 @@ def _encode_bf16(rows, cols, name, seed, q256):
     written, _unit, _forests = export.encode_linear_planes(
         w.contiguous(), grid=alphabet.BF16_GRID, q256=q256, name=name,
         window_bits=8, verify=False, **({} if torch.cuda.is_available() else {"scale_refit": 0}))
-    blob = fused.pack_fused([(name, rows, written.blob)])
+    blob = fused.pack_fused([(name.removesuffix(".weight").rsplit(".", 1)[-1], rows, written.blob)])
     return blob, read_unit_artifact(written.blob)
 
 
@@ -119,10 +119,10 @@ def _mixed_stack(encode, q256_w13, q256_w2, *, family=TESSERA_FP8, grid="E4M3",
     per-unit reference tile each unit must decode to."""
     w13_blobs, w2_blobs, reference = [], [], []
     for e in range(EXPERTS):
-        gate, gate_ref = encode(inter, hidden, "gate_proj", 100 + e,
+        gate, gate_ref = encode(inter, hidden, f"m.{e}.gate_proj.weight", 100 + e,
                                 q256_w13[e][0])
-        up, up_ref = encode(inter, hidden, "up_proj", 200 + e, q256_w13[e][1])
-        down, down_ref = encode(hidden, inter, "down_proj", 300 + e, q256_w2[e][0])
+        up, up_ref = encode(inter, hidden, f"m.{e}.up_proj.weight", 200 + e, q256_w13[e][1])
+        down, down_ref = encode(hidden, inter, f"m.{e}.down_proj.weight", 300 + e, q256_w2[e][0])
         w13_blobs.append([gate, up])
         w2_blobs.append([down])
         reference.append({"gate": gate_ref, "up": up_ref, "down": down_ref})
@@ -476,3 +476,46 @@ def test_grouped_soa_accepts_the_mixed_flat_stack_and_refuses_broken_offsets():
         total_words=broken["total_words"], run_off=broken["run_off"],
         perm_all=broken["perm"], rows=64, cols=16, experts=EXPERTS,
         window_bits=14, family="value", word_layout="legacy")
+
+
+@pytest.mark.parametrize("parse", [S.parse_compact_blob_for_scheme, S.parse_tessera_blob_for_scheme])
+@pytest.mark.parametrize("change", ["layer", "roles", "slice"])
+def test_dense_members_follow_the_source_before_mapping(parse, change):
+    _, _, _, fused = _tessera()
+    source = "model.language_model.layers.2.mlp"
+    owner = source + ".gate_up_proj"
+    target = "language_model.model.layers.2.mlp.gate_up_proj"
+    parts = [("gate_proj", "gate_proj.weight"), ("up_proj", "up_proj.weight")]
+    if change == "slice":
+        parts[:1] = [("gate_proj.0", "gate_proj.weight[0:32]"), ("gate_proj.1", "gate_proj.weight[32:64]")]
+    members = []
+    for role, tensor in parts:
+        blob, _ = _encode_fp8(32, 64, source + "." + tensor, 33, 1024)
+        members.append((role, 32, fused.parse_fused(blob)[0].blob))
+
+    def read():
+        blob = fused.pack_fused(members)
+        scheme = dict(source_target=owner, family=TESSERA_FP8, grid="E4M3", body="WINDOW",
+                      plane="CHANNEL", q256=1024, rows=32 * len(members), columns=64,
+                      roles=[[r, n] for r, n, _ in members], wire_bytes=len(blob))
+        return parse(blob, scheme, target, device="cpu")
+
+    assert len(read()) == len(parts)
+    if change == "layer":
+        owner = owner.replace("layers.2", "layers.3")
+    elif change == "roles":
+        members.reverse()
+    else:
+        members[1] = ("gate_proj.1", 32, members[0][2])
+    with pytest.raises(ValueError, match="unit_id|role order"):
+        read()
+
+
+def test_reference_moe_rejects_swapped_equal_rate_experts():
+    w13, w2, scheme, _ = _mixed_stack(_encode_fp8, MIXED_W13, MIXED_W2)
+    declared = validate_tessera_moe_scheme(scheme, "m")
+    blobs = {"w13": w13, "w2": w2}
+    moe_route.prepare_tessera_moe_experts(blobs, declared, "m", device="cpu")
+    w2[0], w2[1] = w2[1], w2[0]
+    with pytest.raises(ValueError, match="unit_id"):
+        moe_route.prepare_tessera_moe_experts(blobs, declared, "m", device="cpu")

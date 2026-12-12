@@ -614,6 +614,8 @@ class TesseraConfig(QuantizationConfig):
                 self._declare_once()
                 return build_tied_method(self._tied_scheme, layer, model)
         scheme = target_scheme.get(lookup_prefix)
+        if scheme is not None:
+            scheme = dict(scheme, source_target=self._source_target_for(target_scheme, lookup_prefix))
         if scheme is not None and scheme.get("structure") == STRUCTURE_EMBEDDING:
             from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
             from .embedding import build_embedding_method
@@ -634,7 +636,6 @@ class TesseraConfig(QuantizationConfig):
                 # unquantized MoE method is the right answer and saying so is
                 # not a silent fallback.
                 return None
-            scheme = target_scheme.get(lookup_prefix)
             if scheme is not None and scheme.get("structure") == STRUCTURE_ROUTED_MOE:
                 self._declare_once()
                 from importlib import import_module
@@ -642,12 +643,10 @@ class TesseraConfig(QuantizationConfig):
                 from .moe_route import ResearchSelectedMoeConfig, build_tessera_moe_method
                 from .scheme import MOE_BUILDERS, TESSERA_FP8
 
-                routed_scheme = dict(
-                    scheme, source_target=self._source_target_for(target_scheme, lookup_prefix))
                 if (self._research_selected_moe is not None
-                        and ResearchSelectedMoeConfig.applies_to(routed_scheme)):
+                        and ResearchSelectedMoeConfig.applies_to(scheme)):
                     return build_tessera_moe_method(
-                        routed_scheme, prefix, self._mode, layer,
+                        scheme, prefix, self._mode, layer,
                         research_selected=self._research_selected_moe)
                 # FAMILY = BUILDER, the way FAMILY = ROUTE holds for a Linear.
                 # A family with no builder goes through the FP8 builder's front
@@ -655,9 +654,9 @@ class TesseraConfig(QuantizationConfig):
                 # expert_route``) rather than this branch keeping a second copy
                 # of that message.
                 module_name, builder_name = MOE_BUILDERS.get(
-                    routed_scheme.get("family"), MOE_BUILDERS[TESSERA_FP8])
+                    scheme.get("family"), MOE_BUILDERS[TESSERA_FP8])
                 builder = getattr(import_module(module_name), builder_name)
-                return builder(routed_scheme, prefix, self._mode, layer)
+                return builder(scheme, prefix, self._mode, layer)
             if scheme is not None:
                 raise ValueError(
                     f"tessera target {prefix!r}: this is a routed-MoE expert stack but its "
@@ -673,7 +672,6 @@ class TesseraConfig(QuantizationConfig):
                 "scheme, or name it in quantization_config.ignore to pass the experts "
                 "through at their source precision.")
         if isinstance(layer, LinearBase):
-            scheme = target_scheme.get(lookup_prefix)
             if scheme is not None:
                 self._require_a_cutter(prefix)
                 self._declare_once()
@@ -697,7 +695,6 @@ class TesseraConfig(QuantizationConfig):
         # ``ParallelLMHead``, so it cannot reach the route.
         head_class = _lm_head_class()
         if head_class is not None and isinstance(layer, head_class):
-            scheme = target_scheme.get(lookup_prefix)
             if scheme is not None:
                 from .head_route import build_tessera_head_method
 

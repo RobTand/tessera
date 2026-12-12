@@ -39,7 +39,7 @@ def bf16_wires():
             weight = torch.randn(rows, cols,
                                  generator=torch.Generator().manual_seed(600 + expert * 3 + len(parts)))
             written, _unit, _forests = encode_linear_planes(
-                weight, grid=BF16_GRID, q256=512, name=projection,
+                weight, grid=BF16_GRID, q256=512, name=f"m.{expert}.{projection}.weight",
                 window_bits=8, verify=False)
             parts[projection] = (pack_fused([(projection, rows, written.blob)]),
                                  read_unit_artifact(written.blob))

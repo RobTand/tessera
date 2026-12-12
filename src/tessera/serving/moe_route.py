@@ -201,10 +201,12 @@ class PreparedTesseraPackedBf16MoeExperts:
             self.__second.row_scale(expert_ids).unsqueeze(-1))
 
 
-def _parsed_experts(blobs, declared_group, target, device):
+def _parsed_experts(blobs, declared, group, target, device):
     """One parsing/role-validation seam for resident and research owners."""
     for expert, expert_blobs in enumerate(blobs):
-        role_declarations = expert_role_declarations(declared_group, expert=expert)
+        role_declarations = expert_role_declarations(
+            declared["groups"][group], expert=expert, logical=declared["expert_ids"][expert],
+            stack=declared["source_target"])
         if len(expert_blobs) != len(role_declarations):
             raise ValueError(
                 f"{target} expert {expert}: {len(expert_blobs)} container(s) for "
@@ -216,7 +218,7 @@ def _parsed_experts(blobs, declared_group, target, device):
         yield roles
 
 
-def _decode_group(blobs: Sequence[Sequence[bytes]], declared_group: Mapping, target: str,
+def _decode_group(blobs: Sequence[Sequence[bytes]], declared: Mapping, group: str, target: str,
                   device) -> "tuple[torch.Tensor, torch.Tensor]":
     """One group's E x P containers -> ``([E, rows, cols] uint8, [E, rows, 1] fp32)``.
 
@@ -234,9 +236,10 @@ def _decode_group(blobs: Sequence[Sequence[bytes]], declared_group: Mapping, tar
     """
     from tessera.decode import materialize_fp8
 
+    declared_group = declared["groups"][group]
     rows, columns = int(declared_group["rows"]), int(declared_group["columns"])
     weights, scales = [], []
-    for expert, roles in enumerate(_parsed_experts(blobs, declared_group, target, device)):
+    for expert, roles in enumerate(_parsed_experts(blobs, declared, group, target, device)):
         role_w, role_s = [], []
         for _name, parsed in roles:
             tile, scale = materialize_fp8(parsed.unit, parsed.forests, parsed.code)
@@ -312,8 +315,7 @@ def prepare_tessera_packed_moe_experts(blobs, declared, target, device=None, *, 
         plan = _packed_group_shard_plan(declared, group, target, tp_rank, tp_size)
         axis = PreparedTesseraFp8Module.axis(len(blobs[group]),
                                            heterogeneous=expert_rungs_mixed(declaration))
-        for expert, roles in enumerate(_parsed_experts(blobs[group], declaration,
-                                                       f"{target} {group}", device)):
+        for expert, roles in enumerate(_parsed_experts(blobs[group], declared, group, target, device)):
             axis.put(expert, prepare_tessera_fp8_module(shard_parsed_roles(roles, plan),
                                                         device=device))
         prepared[group] = axis.finish()
@@ -348,8 +350,7 @@ def prepare_tessera_packed_bf16_moe_experts(blobs, declared, target, device=None
         plan = _packed_group_shard_plan(declared, group, target, tp_rank, tp_size)
         axis = PreparedTesseraBf16Module.axis(len(blobs[group]),
                                             heterogeneous=expert_rungs_mixed(declaration))
-        for expert, roles in enumerate(_parsed_experts(blobs[group], declaration,
-                                                       f"{target} {group}", device)):
+        for expert, roles in enumerate(_parsed_experts(blobs[group], declared, group, target, device)):
             axis.put(expert, prepare_tessera_bf16_module(shard_parsed_roles(roles, plan),
                                                          device=device))
         prepared[group] = axis.finish()
@@ -594,8 +595,8 @@ def prepare_tessera_moe_experts(blobs: Mapping[str, Sequence[Sequence[bytes]]],
     """
     device = torch.device("cuda" if device is None else device)
     _require_expert_groups(blobs, declared, target)
-    w13, w13_scale = _decode_group(blobs["w13"], declared["groups"]["w13"], f"{target} w13", device)
-    w2, w2_scale = _decode_group(blobs["w2"], declared["groups"]["w2"], f"{target} w2", device)
+    w13, w13_scale = _decode_group(blobs["w13"], declared, "w13", target, device)
+    w2, w2_scale = _decode_group(blobs["w2"], declared, "w2", target, device)
     return PreparedTesseraMoeExperts(
         w13_weight=w13.view(torch.float8_e4m3fn), w2_weight=w2.view(torch.float8_e4m3fn),
         w13_weight_scale=w13_scale, w2_weight_scale=w2_scale)

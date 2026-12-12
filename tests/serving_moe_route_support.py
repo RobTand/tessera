@@ -16,12 +16,12 @@ def _tessera():
             pytest.importorskip("tessera.alphabet"), pytest.importorskip("tessera.fused"))
 
 
-def _encode(rows, cols, name, seed):
+def _encode(rows, cols, name, seed, expert=0):
     export, stock, alphabet, fused = _tessera()
     generator = torch.Generator().manual_seed(seed)
     w = torch.randn(rows, cols, generator=generator) * 0.02
     exported, unit, forests = export.encode_linear_planes(
-        w.contiguous(), grid=alphabet.E4M3_GRID, q256=Q256, name=name, verify=False,
+        w.contiguous(), grid=alphabet.E4M3_GRID, q256=Q256, name=f"model.mlp.experts.{expert}.{name}.weight", verify=False,
         **({} if torch.cuda.is_available() else {"scale_refit": 0}))
     blob = fused.pack_fused([(name, rows, exported.blob)])
     return blob, stock.materialize_stock(unit, forests, export.DEFAULT_CODE)
@@ -31,14 +31,15 @@ def _stack(experts=EXPERTS, hidden=HIDDEN, inter=INTER):
     """E experts of (gate, up, down) wires, plus the stock reference tensors."""
     w13_blobs, w2_blobs, reference = [], [], []
     for e in range(experts):
-        gate, gate_ref = _encode(inter, hidden, "gate_proj", 100 + e)
-        up, up_ref = _encode(inter, hidden, "up_proj", 200 + e)
-        down, down_ref = _encode(hidden, inter, "down_proj", 300 + e)
+        gate, gate_ref = _encode(inter, hidden, "gate_proj", 100 + e, e)
+        up, up_ref = _encode(inter, hidden, "up_proj", 200 + e, e)
+        down, down_ref = _encode(hidden, inter, "down_proj", 300 + e, e)
         w13_blobs.append([gate, up])
         w2_blobs.append(down)
         reference.append({"gate": gate_ref, "up": up_ref, "down": down_ref})
     scheme = _stack_scheme(experts, hidden, inter, Q256, max(len(b) for pair in w13_blobs for b in pair),
                            max(len(b) for b in w2_blobs))
+    scheme["source_target"] = "model.mlp.experts"
     return w13_blobs, w2_blobs, scheme, reference
 
 
