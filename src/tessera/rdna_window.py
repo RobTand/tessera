@@ -101,19 +101,25 @@ def prepare_window(unit, *, table=None, tile_seeds=None):
     return Window(family, native)
 
 
+EXPERT_BYTES = 152  # The size of one routed descriptor. rdna_window.cu asserts sizeof(Expert) against it.
+
+
 def resident_bytes(family, rows, rates, window_bits, *, has_init=False, tile_seeds=False,
-                   shared_table=False, routed=False):
-    """Price one compact unit before allocation. Set shared_table for a second use of a resident table."""
+                   shared_table=False, routed=False, descriptors=0):
+    """Price one compact unit before allocation. Set shared_table for a second use of a resident table.
+
+    A routed stack also holds one descriptor for each expert. Give that count to one unit of the stack.
+    """
     if family not in ("TESSERA_BF16_K1", "TESSERA_E4M3_K1", "TESSERA_E2M1_K2"):
         raise ValueError(f"unsupported RDNA window family {family!r}")
-    rows, window_bits = index(rows), index(window_bits)
+    rows, window_bits, descriptors = index(rows), index(window_bits), index(descriptors)
     rates = tuple(map(index, rates))
     k = len(rates)
-    if not k or k % 16 or rows <= 0 or rows % 4 or window_bits not in range(10, 15):
-        raise ValueError("require K divisible by 16, N divisible by 4 and window_bits in 10..14")
+    if not k or k % 16 or rows <= 0 or rows % 4 or window_bits not in range(10, 15) or descriptors < 0:
+        raise ValueError("require K divisible by 16, N divisible by 4, window_bits in 10..14 and descriptors >= 0")
     bf16 = family == "TESSERA_BF16_K1"
     pairs = family == "TESSERA_E2M1_K2"
-    if any(r not in range(1, (window_bits if bf16 and not routed else 8) + 1) for r in rates):
+    if any(r not in range(1, (window_bits if bf16 and not (routed or descriptors) else 8) + 1) for r in rates):
         raise ValueError("rate outside family or window width")
     tile_rows = 1024 if pairs else 512
     tiles = (rows + tile_rows - 1) // tile_rows
@@ -121,7 +127,7 @@ def resident_bytes(family, rows, rates, window_bits, *, has_init=False, tile_see
     history = 4 * k * (tiles if tile_seeds else int(has_init))
     table = 0 if shared_table else (1 << window_bits) * (2 if bf16 else 1)
     scale = (k // 16) * (rows // 2) + 16 if pairs else 4 * rows
-    return body + history + (k // 16) * 33 * 4 + table + scale
+    return body + history + (k // 16) * 33 * 4 + table + scale + descriptors * EXPERT_BYTES
 
 
 def prepared_bytes(*windows):

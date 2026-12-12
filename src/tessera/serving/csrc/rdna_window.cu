@@ -26,6 +26,7 @@ struct Expert {
     Weight gate, up;
     int entries;
 };
+static_assert(sizeof(Expert) == 152, "rdna_window.EXPERT_BYTES prices one descriptor at this size");
 // A routed launch reads a prepared descriptor table and the route_pack tables on the device.
 // Its block count is a host bound. The kernel reads the live count at prefix[count].
 struct Work {
