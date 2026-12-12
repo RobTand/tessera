@@ -499,11 +499,11 @@ def test_routed_fp8_t2_serving(monkeypatch):
 @pytest.mark.parametrize("window", [True, False], ids=["window", "regdirect"])
 def test_registered_operator_uses_native_tables(monkeypatch, window):
     from types import SimpleNamespace
-    from tessera import regdirect_op, regdirect_routed, routed_class_dispatch as rcd, routed_window_op
+    from tessera import regdirect_op, regdirect_routed
 
     ids = torch.tensor([[2, 0], [2, 2], [1, 0]], dtype=torch.int32)
     rw = torch.tensor([[0.5, -0.0], [1.0, 2.0], [3.0, 4.0]])
-    ref = rcd._routing_tables(ids, rw, 4, ids.device, (2,))
+    ref = rf._routing_tables(ids, rw, 4, ids.device, (2,))
     calls = []
 
     def worklist(indices, weights, experts, widths):
@@ -514,8 +514,8 @@ def test_registered_operator_uses_native_tables(monkeypatch, window):
 
     lib = SimpleNamespace(WORKLIST_EXPERTS_MAX=4, route_worklist=worklist)
     kernel = SimpleNamespace(module=lib, work_shape=lambda *a: (2, 1), prepare_input=lambda *a: (a[0], None))
-    resources = rcd._make_dispatch_resources(ids.device, kernel)
-    key = rcd._retain_dispatch_resources(resources)
+    resources = rf._make_dispatch_resources(ids.device, kernel)
+    key = rf._retain_dispatch_resources(resources)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is ids))
     monkeypatch.setattr(rf, "load_for_device", lambda device, ext, name: lib)
 
@@ -531,14 +531,14 @@ def test_registered_operator_uses_native_tables(monkeypatch, window):
         assert routing.claims.tolist() == [0, 0]
         raise Captured
 
-    monkeypatch.setattr(rcd, "dispatch_class_projection", capture)
+    kernel.launch = capture
     x = torch.ones(3, 8)
     with pytest.raises(Captured):
         if window:
-            routed_window_op._routed_window_classes._init_fn(
+            torch.ops.tessera.routed_window_classes(
                 x, ids, rw, None, [], [], [], [], [x] * 3, [], [], [0], [4], [1], [1], [0],
-                torch.zeros(2), "value", False, key, False, 1.)
+                torch.zeros(1, 2, dtype=torch.int32), "value", False, key, False, 1.)
         else:
             planes = [x.unsqueeze(0)] * len(regdirect_routed.PAYLOAD_FIELDS)
-            regdirect_op.routed_regdirect_classes._init_fn(
+            regdirect_op.routed_regdirect_classes(
                 x, ids, rw, None, planes, planes, [], [], [0], [4], [0], key, False, 1.)

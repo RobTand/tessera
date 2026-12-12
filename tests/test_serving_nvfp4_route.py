@@ -446,9 +446,9 @@ def test_each_dense_role_launches_at_the_modelled_k_split(monkeypatch, two_term)
 
 @pytest.mark.parametrize("field", ["x", "gs"])
 def test_project_checks_borrowed_inputs_before_empty_return(field):
-    from tessera.errors import GrammarError
+    from tessera import routed_fused_e2m1 as fe
 
     x, gs = torch.empty(0, 128), torch.ones(())
-    with pytest.raises(GrammarError, match=field + ".*negative view"):
+    with pytest.raises(fe.GrammarError, match=field + ".*negative view"):
         route._project(x._neg_view() if field == "x" else x,
                        gs._neg_view() if field == "gs" else gs, *([[]] * 12))

@@ -16036,9 +16036,7 @@ ts_py_library(
         "//src/tessera:regdirect_op",
         "//src/tessera:regdirect_routed",
         "//src/tessera:resident_pricing",
-        "//src/tessera:routed_class_dispatch",
         "//src/tessera:routed_fused",
-        "//src/tessera:routed_window_op",
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/flags",
         "//src/tessera:serving/moe_route",
@@ -26416,7 +26414,6 @@ ts_py_library(
     deps = [
         "//src/tessera:__init__",
         "//src/tessera:alphabet",
-        "//src/tessera:errors",
         "//src/tessera:export",
         "//src/tessera:fused",
         "//src/tessera:metadata",
