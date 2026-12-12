@@ -843,3 +843,22 @@ def test_tcq_rejects_overflow_after_finite_ldl_feedback():
     with pytest.raises(GrammarError, match="TCQ"):
         encode_unit(_weights(rows=2, cols=64), build_forest(1), (1,) * 64, CODE,
                     ldl=factor, ldl_block=32, scale_refit=0, completion=0)
+
+
+def test_row_weight_and_scale_cancel_before_rounding(monkeypatch):
+    from tessera import encode
+
+    run = encode.viterbi_columns
+    observed = []
+
+    def capture(*args, **kwargs):
+        observed.append(kwargs["weights"])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(encode, "viterbi_columns", capture)
+    work = torch.full((2, 32), 6.)
+    work[0] *= 2.0**-80
+    encode_unit(work, build_forest(1), (1,) * 32, CODE, scale_headroom=1,
+                trellis_weighting="scale", scale_refit=0, completion=0,
+                row_weight=torch.tensor([1., 2.0**-160], dtype=torch.float64))
+    assert torch.equal(observed[0], torch.ones_like(work))

@@ -3492,21 +3492,15 @@ def _encode_unit_steps(
         fit_diagonals(rotated) if with_diagonals else None
     )
     work = apply_diagonals(rotated, fitted) if fitted else rotated
-    # The source objective's row weight in the working basis: a balanced row's
-    # error is ``sv_r`` times its source error, so ``w_r`` becomes ``w_r sv_r^2``.
-    # Without diagonals, ``row_weight`` stays exact un-divided float64 for
-    # CHANNEL's exact median; with diagonals, an exact power-of-two exponent
-    # shift avoids overflow in ``w * sv^2`` without rounding a single mantissa
-    # bit.  The trellis and the LUT refit read one peak-normalised fp32 copy in
-    # ``[fp32 tiny, 1]``.
+    # Keep the original masses for the CHANNEL median. A common binary
+    # shift leaves room for both the fp16 diagonal and the fp32 scale.
     row_weight32 = None
     if row_weight is not None:
+        mantissa, exponent = torch.frexp(row_weight)
+        rw = torch.ldexp(mantissa, exponent - exponent.max()).to(device)
         if fitted is not None:
-            shift = -math.frexp(float(row_weight.max()))[1]
-            row_weight = torch.ldexp(row_weight, torch.tensor(shift, dtype=torch.int32))
-            row_weight = row_weight * fitted.sv.to("cpu", torch.float64).pow(2)
-        rw = row_weight / row_weight.max()
-        row_weight32 = rw.to(torch.float32).clamp_min(torch.finfo(torch.float32).tiny).to(device)
+            rw = rw * fitted.sv.to(device, torch.float64).square()
+        row_weight32 = (rw / rw.max()).float().clamp_min(torch.finfo(torch.float32).tiny)
     # One refusal for every body and scale plane (tessera#2841).
     finite = work.isfinite().all()
     if not ((yield _FiniteCheck(finite)) if _batched else bool(finite)):
@@ -3990,15 +3984,15 @@ def _encode_unit_steps(
         # row scale; under a compact block plane every column in a block
         # shares the block's scale, so normalising the compact table is
         # bit-identical to normalising the expanded ``[rows, cols]`` matrix.
-        weights = ((scale / scale.amax(dim=0, keepdim=True)) ** 2
-                   if trellis_weighting == "scale" else None)
-        if row_weight is not None:
-            # The row factor on the same per-position grid, normalised again
-            # per column: columns share the Viterbi state across rows, so the
-            # factor moves the path, and the column constant moves no argmin.
-            weights = (row_weight32.view(rows, 1).expand_as(scale) if weights is None
-                       else weights * row_weight32.view(rows, 1))
-            weights = weights / weights.amax(dim=0, keepdim=True)
+        if row_weight is None:
+            weights = ((scale / scale.amax(dim=0, keepdim=True)) ** 2
+                       if trellis_weighting == "scale" else None)
+        elif trellis_weighting == "scale":
+            combined = rw[:, None] * scale.double().square()
+            weights = (combined / combined.amax(dim=0)).float()
+            weights.clamp_min_(torch.finfo(torch.float32).tiny)
+        else:
+            weights = row_weight32[:, None].expand_as(scale)
         # The pass writes ``planes`` on the final pass only; earlier passes
         # are immediately overwritten after the scale refit and need only
         # ``units`` (and ``ldlq_target`` under a reach floor).

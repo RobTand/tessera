@@ -36,8 +36,8 @@ def check_row_weight(row_weight: "torch.Tensor | None",
     Otherwise the return is the exact float64 tensor on the host, with no
     non-power-of-two rescaling so exact rank decisions (such as CHANNEL's
     weighted lower median via ``math.fsum``) see the input masses without
-    rounding.  Downstream products (``w * sv^2``, ``w * scale^2``, refits)
-    normalise in float64 before lowering to fp32.
+    rounding. The trellis forms the product with the squared scale in
+    float64. It divides by each column maximum before the fp32 cast.
     """
     if row_weight is None:
         return None
