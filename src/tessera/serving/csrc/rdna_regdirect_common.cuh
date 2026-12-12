@@ -1145,19 +1145,24 @@ inline at::Tensor aligned(const at::Tensor& t, uintptr_t bytes) {
 }
 
 // Refuse fragment planes whose extents differ from the seed geometry [E, tiles, P, groups, tail...] before a
-// kernel reads them by raw pointer: the tiles of `rows`, the index planes of each expert and the table bank
-// [1 or E, 1 or P, 2**window]. wire holds words, seeds, kperm, rate_offsets, expert_offsets and tables first.
+// kernel reads them by raw pointer: the tiles of `rows`, the index planes of each expert, the table bank
+// [1 or E, 1 or P, 2**window] and a 1-D words plane that holds each group at rate 1 or more. The exact word
+// span is a content rule of check_rdna_indices. wire holds words, seeds, kperm, rate_offsets, expert_offsets
+// and tables first.
 inline void require_fragment_extents(const std::vector<at::Tensor>& wire, size_t planes, at::IntArrayRef seed_tail,
-                                     int rows, int window) {
+                                     int rows, int window, int words_per_slot_rate) {
     TORCH_CHECK(wire.size() == planes && wire[1].dim() == int64_t(4 + seed_tail.size()) && wire[5].dim() == 3,
                 "invalid RDNA wire or tables");
     const auto& seeds = wire[1];
     const auto& tables = wire[5];
-    const int64_t e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3);
+    const int64_t e = seeds.size(0), tiles = seeds.size(1), proj = seeds.size(2), groups = seeds.size(3);
     TORCH_CHECK(rows > 0 && window >= 10 && window <= 14 && groups > 0 && e > 0, "invalid RDNA dimensions");
-    TORCH_CHECK(seeds.size(1) == (rows - 1) / 64 + 1 && seeds.sizes().slice(4) == seed_tail &&
+    TORCH_CHECK(tiles == (rows - 1) / 64 + 1 && seeds.sizes().slice(4) == seed_tail &&
                 wire[2].numel() == e * groups && wire[3].numel() == e * (groups + 1) && wire[4].numel() == e + 1,
                 "invalid RDNA fragment metadata shape");
+    const int64_t min_words = e * tiles * proj * groups * words_per_slot_rate;
+    TORCH_CHECK(wire[0].dim() == 1 && wire[0].numel() >= min_words, "RDNA words need a 1-D plane of at least ",
+                min_words, " entries, got ", wire[0].sizes());
     TORCH_CHECK((tables.size(0) == 1 || tables.size(0) == e) && tables.size(2) == (1 << window),
                 "invalid RDNA table shape");
     TORCH_CHECK(tables.size(1) == 1 || tables.size(1) == proj, "invalid RDNA table projection count");

@@ -686,6 +686,10 @@ def test_native_refuses_lazy_negative_views_on_rdna():
 
     with pytest.raises(RuntimeError, match="negative view"):
         rd.forward(wire, table, sw, x_u8._neg_view(), sa)
+    # One group at rate 1: words holds exactly the 32 entries of the smallest plane. One entry less is refused.
+    dumped = rd.dump(wire, table)
+    with pytest.raises(RuntimeError, match="words need"):
+        ext.run([wire.words[:-1], *wire.planes()[1:], table], (), (), dumped, 5, 10, 1, 0, float("inf"))
 
     for rows_n in (2, 0):
         xr, sar = x_u8[:rows_n], sa[:rows_n]

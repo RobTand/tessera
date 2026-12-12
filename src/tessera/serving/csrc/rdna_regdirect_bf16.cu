@@ -531,7 +531,7 @@ void run(const Tensors& wire, const Tensors& inputs, const Tensors& routing, at:
     const c10::DeviceGuard guard(out.device());
     require_planes(wire, out); require_planes(inputs, out); require_planes(routing, out);
     tessera::rdna::require_disjoint_output(out, {&wire, &inputs, &routing});
-    tessera::rdna::require_fragment_extents(wire, 6, {4, 16}, rows, window);
+    tessera::rdna::require_fragment_extents(wire, 6, {4, 16}, rows, window, 32);
     const auto seeds = aligned(wire[1], 16);
     const auto tables = aligned(wire[5], 16);
     int e = seeds.size(0), proj = seeds.size(2), groups = seeds.size(3);

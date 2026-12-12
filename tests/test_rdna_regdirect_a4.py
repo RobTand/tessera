@@ -717,23 +717,29 @@ def test_native_refuses_lazy_negative_views_on_rdna(rd):
             ext.reduce(routed, [shared._neg_view()], out, 1)
 
 
-@pytest.mark.parametrize("plane,dim,reason", [
+_BAD_WORDS = {"short": lambda words: words[:-1], "rank 2": lambda words: words.view(1, -1), "empty": lambda words: words[:0]}
+
+
+@pytest.mark.parametrize("plane,change,reason", [
+    (0, "short", "words need"), (0, "rank 2", "words need"), (0, "empty", "words need"),
     (1, 1, "fragment metadata"), (1, 4, "fragment metadata"), (2, 1, "fragment metadata"),
     (3, 1, "fragment metadata"), (4, 0, "fragment metadata"), (5, 0, "table shape"), (5, 2, "table shape"),
     (6, 4, "scale shape"), (7, 2, "scale shape"), (8, 1, "scale shape"),
 ])
-def test_native_run_refuses_plane_extents_on_rdna(rd, plane, dim, reason):
+def test_native_run_refuses_plane_extents_on_rdna(rd, plane, change, reason):
     """#3021: the kernel reads each plane by raw pointer, so the native entry refuses an extent the seeds do not give.
 
-    Each bad plane holds the valid plane two times along one axis, so a kernel that runs reads nothing outside it.
+    A bad plane holds the valid plane two times along one axis, or is a view of the valid words. Thus a kernel
+    that runs reads nothing outside it. The exception is empty words: their data pointer is null.
     """
     torch = live()
-    unit, _, _ = sample((4,), n=16, l=10)
+    unit, _, _ = sample((1,), n=16, l=10)  # one group at rate 1: words holds exactly the smallest extent
     planes = list(rd.repack_a4_unit(unit).to("cuda").planes())
     out = torch.empty((1, 1, 16, 16), device="cuda", dtype=torch.uint8)
     run = rd._extension(out).run
     run(planes, (), (), out, 16, 10, 1, float("inf"), 1., 0)
-    planes[plane] = torch.cat((planes[plane], planes[plane]), dim).contiguous()
+    bad = planes[plane]
+    planes[plane] = _BAD_WORDS[change](bad) if plane == 0 else torch.cat((bad, bad), change).contiguous()
     with pytest.raises(RuntimeError, match=reason):
         run(planes, (), (), out, 16, 10, 1, float("inf"), 1., 0)
 
