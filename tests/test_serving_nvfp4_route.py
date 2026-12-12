@@ -443,3 +443,12 @@ def test_each_dense_role_launches_at_the_modelled_k_split(monkeypatch, two_term)
                        rows, tile_words, [1, 1], words, words, init, words, words, words,
                        [torch.ones(1)] * len(rows), words, words)
         assert seen == want, (m, seen)
+
+@pytest.mark.parametrize("field", ["x", "gs"])
+def test_project_checks_borrowed_inputs_before_empty_return(field):
+    from tessera.errors import GrammarError
+
+    x, gs = torch.empty(0, 128), torch.ones(())
+    with pytest.raises(GrammarError, match=field + ".*negative view"):
+        route._project(x._neg_view() if field == "x" else x,
+                       gs._neg_view() if field == "gs" else gs, *([[]] * 12))

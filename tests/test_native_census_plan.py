@@ -43,8 +43,9 @@ def test_launch_pairs_come_from_shared_dispatch_registry(monkeypatch):
     owner = scheme.launch_pairs
     # The request's platform narrows the pairs: another platform's launches are not admissible.
     scope = {"structure": scheme.STRUCTURE_DENSE,
-             "regime": "decode", "mode": "resident", "platform": request()["requested_platform"]}
-    expected = owner(scheme.TESSERA_FP8, **scope)
+             "regime": "decode", "mode": "resident", "platform": request()["requested_platform"],
+             "activation_contract": None, "include_experimental": True}
+    expected = owner(scheme.TESSERA_FP8, **scope) - scheme.EAGER_ONLY_LAUNCHES
     assert expected != owner(scheme.TESSERA_FP8, **{**scope, "platform": "gfx1201"})
     calls = []
 
@@ -58,6 +59,31 @@ def test_launch_pairs_come_from_shared_dispatch_registry(monkeypatch):
     result = planner().build_census_plan([request()])
     assert (scheme.TESSERA_FP8, scope) in calls
     assert result["rows"][0]["admissible_launch_pairs"] == [list(p) for p in sorted(expected)]
+
+
+def test_plan_matches_live_launches_at_the_prefill_boundary():
+    pytest.importorskip("torch")
+    from tessera.serving import e4m3_prefill, fp8_gemv, moe_route
+
+    routed = request(route=scheme.TESSERA_BF16, grid="BF16", structure="routed_moe",
+                     shape=dict(request()["shape"], experts=4, topk=2))
+    [row] = planner().build_census_plan([routed])["rows"]
+    pairs = set(map(tuple, row["admissible_launch_pairs"]))
+    assert scheme.routed_class_launch_pair("value", uniform=False) in pairs
+    assert pairs == moe_route.census_expected(compiled=False, family=scheme.TESSERA_BF16,
+                                               platform="sm_121")["decode"]
+    for m in (1, e4m3_prefill.MIN_M - 1, e4m3_prefill.MIN_M):
+        regime = scheme.regime_of_m(m)
+        for compiled in (False, True):
+            activation = scheme.FP8_ACTIVATION_CONTRACT
+            scope = request(regime=regime, shape=dict(request()["shape"], M=m), activation_contract=activation,
+                            execution_mode="compiled" if compiled else "eager")
+            [row] = planner().build_census_plan([scope])["rows"]
+            live = fp8_gemv.census_expected(compiled=compiled, platform="sm_121",
+                                             activation_contract=activation, m=m)[regime]
+            assert set(map(tuple, row["admissible_launch_pairs"])) == live
+            assert (scheme.DECODE_ONCE_DENSE_SYMBOL in dict(live)) == (not compiled and m >= e4m3_prefill.MIN_M)
+            assert scheme.DENSE_WINDOW_FP8_T2 not in live
 
 
 def test_scope_ids_are_order_independent_but_bind_every_requested_axis():

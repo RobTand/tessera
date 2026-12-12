@@ -27,7 +27,7 @@ import os
 
 import pytest
 
-pytest.importorskip("torch")
+torch = pytest.importorskip("torch")
 
 from tessera.serving import flags, telemetry  # noqa: E402
 
@@ -60,6 +60,25 @@ def tracing(tmp_path):
         yield trace, path
     finally:
         telemetry.stop_route_trace()
+
+
+def test_eager_and_traced_route_writes(monkeypatch):
+    writes = []
+
+    class Layer(torch.nn.Module):
+        def __setattr__(self, name, value):
+            writes.append(name)
+            super().__setattr__(name, value)
+
+    layer = Layer()
+    writes.clear()
+    _emit(layer)
+    eager = telemetry.read_route(layer)
+    assert eager["state"] == "served" and not writes
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    _emit(layer)
+    assert writes == [telemetry.ATTR_PREFIX + field for field in telemetry.ROUTE_FIELDS]
+    assert telemetry.read_route(layer) == eager
 
 
 def test_tracing_is_off_by_default(tmp_path, monkeypatch):

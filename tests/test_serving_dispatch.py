@@ -1105,6 +1105,41 @@ class _Mapper:
 GLM = {"model.language_model.": "language_model.model.", "model.visual.": "visual."}
 
 
+@pytest.mark.parametrize("defect", ["rename", "shard", "digest", "missing"])
+def test_qwen4_requires_both_gdn_patches(monkeypatch, defect):
+    from tessera.serving import stock_interface
+    from tessera.serving.contract import construction_entry
+
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    target = "model.language_model.layers.0.linear_attn.in_proj_qkvz"
+    wire = target.removeprefix("model.language_model.") + ".wire_bytes"
+    mapper = _Mapper(GLM)
+    loader = types.SimpleNamespace(_map_name_with_shard=lambda name: (name, None))
+    model = types.SimpleNamespace(Qwen4ExpModel=types.SimpleNamespace(hf_to_vllm_mapper=loader))
+    gdn = object()
+    monkeypatch.setattr(stock_interface, "import_modules", lambda names: ((model, gdn), ""))
+    digest = "7638d3f7772e26f2b3e68e7b1d600cbe6bfcf473e39ba6b2989a594f0045826e"
+    monkeypatch.setattr(stock_interface, "source_digest", lambda module: digest if module is gdn else None)
+
+    def load():
+        config = _resolved(_config(targets=(target,)))
+        config.apply_vllm_mapper(mapper)
+        assert "language_model.model.layers.0.linear_attn.in_proj_qkvz" in config.target_scheme
+
+    load()
+    if defect == "rename":
+        mapper.drop.add(wire)
+    elif defect == "shard":
+        loader._map_name_with_shard = lambda name: (name, 0)
+    elif defect == "digest":
+        digest = "0" * 64
+    else:
+        monkeypatch.setattr(stock_interface, "import_modules", lambda names: (None, "missing GDN"))
+    image = construction_entry(["Qwen4MoeForConditionalGeneration"])["runtime"]["image"]
+    with pytest.raises(ValueError, match="Qwen4.*" + re.escape(image)):
+        load()
+
+
 def test_targets_and_ignores_move_into_the_module_namespace(monkeypatch):
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     declared = "model.language_model.layers.0.self_attn.qkv_proj"

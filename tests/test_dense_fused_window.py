@@ -859,6 +859,24 @@ def test_dense_module_launch_groups_mixed_rung_sibling_roles(two_term, monkeypat
     assert torch.all(out_uniform == 512.0)
 
 
+@pytest.mark.parametrize("model", [rf.dense_k_split_bandwidth, rf.dense_k_split_makespan])
+def test_dense_split_reuses_a_bounded_cache(model):
+    model.cache_clear()
+    assert model(1, 6144, 4096, 48) == model(1, 6144, 4096, 48) == 1
+    assert model.cache_info().hits == 1 and model.cache_info().maxsize is not None
+
+
+@pytest.mark.parametrize("field", ["x", "a_scale"])
+def test_dense_op_checks_borrowed_inputs_before_empty_return(field):
+    from tessera.serving import native_window
+
+    x, scale = torch.empty(0, 128), torch.empty(0)
+    with pytest.raises(GrammarError, match=field + ".*negative view"):
+        native_window._run_dense(x._neg_view() if field == "x" else x,
+                                 scale._neg_view() if field == "a_scale" else scale,
+                                 *([[]] * 10), 128, True, two_term=False)
+
+
 def test_the_k_split_model_is_the_makespan_model():
     """Pure arithmetic: the integer minimiser, smaller ``S`` on a tie, of
     ``ceil(S items0 / sms) sms (item ceil(nk / S) / nk + c) + [S > 1] 2 S M N 4``
