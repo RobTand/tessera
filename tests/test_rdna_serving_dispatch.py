@@ -2127,6 +2127,8 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
         # Index planes that change after a capture. The kernel bounds each slot, so a replay reads and
         # writes nothing outside the planes, and a word span that the planes do not hold zeroes the rows.
         post = [t.clone() for t in planes]
+        front = 16  # words before the plane, so a start that wraps to below the plane reads inside one buffer
+        post[0] = torch.cat((post[0].new_zeros(front), post[0]))[front:]
         guard = torch.full((4, 128), 3.25, device=device, dtype=torch.bfloat16)
         post_out = guard[1:3]
         native(post, flat, post_out)
@@ -2149,6 +2151,9 @@ def test_live_rdna_gather_matches_reference_in_eager_and_graph_replay(family, ro
         words = post[0].numel()
         assert _same_bits(replay(3, (0, -1), post[3][0, -1] - 1), zeros)  # a total rate below the word span
         assert _same_bits(replay(4, slice(None), torch.tensor([64, words + 64], device=device)), zeros)  # past words
+        # A start past the end: eo1 - eo0 wraps to the word span, and words + eo0 wraps to `front` words below the plane.
+        wrapped = torch.tensor([2**63 - front, words - front - 2**63], device=device)
+        assert _same_bits(replay(4, slice(None), wrapped), zeros)
         for group in (8, -1):  # an original K group outside [0, groups)
             replay(2, (0, 1), group)
         replay(3, (0, 1), post[3][0, 0] + 9)  # a rate above 8, then a negative rate

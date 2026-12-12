@@ -820,7 +820,8 @@ __device__ __forceinline__ bool gather_slot(
     const int64_t tiles = (int64_t(rows) + 63) >> 6;
     const int64_t total_rate = prefix[groups];
     const int64_t p0 = prefix[slot], r = prefix[slot + 1] - p0;
-    if (unsigned(orig) >= unsigned(groups) || eo0 < 0 || eo1 > words_numel || p0 < 0 || r < 1 || r > 8 ||
+    // 0 <= eo0 <= eo1 <= words_numel keeps eo1 - eo0 in range. Without eo0 <= eo1 it can wrap to the word span.
+    if (unsigned(orig) >= unsigned(groups) || eo0 < 0 || eo0 > eo1 || eo1 > words_numel || p0 < 0 || r < 1 || r > 8 ||
         p0 + r > total_rate || tiles * total_rate * words_per_slot_rate != eo1 - eo0) return false;
     if (align16 && ((reinterpret_cast<uintptr_t>(words) + size_t(eo0) * sizeof(int32_t)) & 15) != 0)
         return false;
