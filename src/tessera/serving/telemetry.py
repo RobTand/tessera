@@ -525,8 +525,9 @@ def emit_route(layer, *, kind: str, policy: str, symbol: str, tile_m: int = 0,
         if prepared is not None and _ROUTE_EVENTS is not None:
             from .storage import storage_identity
             values.update(owner_id=id(layer), storage_id=storage_identity(prepared.named_tensors()))
+        write = setattr if torch.compiler.is_compiling() else object.__setattr__
         for field in ROUTE_FIELDS:
-            setattr(layer, f"{ATTR_PREFIX}{field}", values[field])
+            write(layer, f"{ATTR_PREFIX}{field}", values[field])
         trace = _TRACE
         if trace is not None:
             trace.count(layer, values)
