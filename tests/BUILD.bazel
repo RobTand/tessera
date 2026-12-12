@@ -9309,6 +9309,7 @@ ts_py_library(
     ],
     data = [
         "//:docs/ci_gate.md",
+        "//tools:ci/gate_flaky.json",
         "//tools:ci/gate_quarantine.json",
     ],
     deps = [

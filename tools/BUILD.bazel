@@ -244,6 +244,7 @@ ts_py_library(
     ],
     data = [
         "ci/gate_budget.json",
+        "ci/gate_flaky.json",
     ],
     deps = [
         ":ci/gate_budget",

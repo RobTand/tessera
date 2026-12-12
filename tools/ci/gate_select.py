@@ -87,24 +87,26 @@ def fetch_quarantine_owner(issue: int) -> dict:
             return json.load(response)
     except urllib.error.HTTPError as error:
         if error.code in (404, 410):
-            raise ValueError(f'Quarantine owner #{issue} must be an open issue') from error
+            raise ValueError(f'Gate owner #{issue} must be an open issue') from error
         raise
 
 
 def check_quarantine_owners(entries: list[dict], *, fetch=fetch_quarantine_owner) -> None:
+    if any(not isinstance(row, dict) or type(row.get('issue')) is not int or row['issue'] < 1 for row in entries):
+        raise ValueError('Gate entries require a positive owner issue')
     for issue in sorted({row['issue'] for row in entries}):
         try:
             owner = fetch(issue)
         except urllib.error.HTTPError as error:
             if error.code in (404, 410):
-                raise ValueError(f'Quarantine owner #{issue} must be an open issue') from error
-            raise RuntimeError(f'Quarantine owner #{issue}: no verdict, GitHub HTTP {error.code}') from error
+                raise ValueError(f'Gate owner #{issue} must be an open issue') from error
+            raise RuntimeError(f'Gate owner #{issue}: no verdict, GitHub HTTP {error.code}') from error
         except (OSError, TimeoutError, json.JSONDecodeError) as error:
-            raise RuntimeError(f'Quarantine owner #{issue}: no verdict, GitHub unavailable: {error}') from error
+            raise RuntimeError(f'Gate owner #{issue}: no verdict, GitHub unavailable: {error}') from error
         if not isinstance(owner, dict) or owner.get('state') not in {'open', 'closed'}:
-            raise RuntimeError(f'Quarantine owner #{issue}: no verdict, invalid GitHub response')
+            raise RuntimeError(f'Gate owner #{issue}: no verdict, invalid GitHub response')
         if owner['state'] != 'open' or 'pull_request' in owner:
-            raise ValueError(f'Quarantine owner #{issue} must be an open issue')
+            raise ValueError(f'Gate owner #{issue} must be an open issue')
 
 
 def base_quarantine(root: Path, base: str) -> dict | None:
