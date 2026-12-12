@@ -6,7 +6,8 @@ and the FTZ scope.  So a launch checks only the activations and the ids.  A dens
 projection of one expert: one upload and one GEMV body serve dense and routed units.
 
 FTZ scope.  The GPU flushes FP32 subnormals to zero; ``metal_reference`` keeps them.  The upload
-refuses a ``row_scale`` in ``(0, 2^-126)`` and an E2M1 block scale ``fl32(e4m3 * global_scale)``
+refuses subnormal BF16 entries and FP32 row scales. E2M1 needs a positive normal FP32 global
+scale. The upload also refuses an E2M1 block scale ``fl32(e4m3 * global_scale)``
 in ``(0, 2^-125)``, so every E2M1 weight is normal or zero.  A BF16 or E4M3 weight ``value *
 row_scale`` below ``2^-126``, or a product ``w * x`` below it, still flushes.  So the exact-weight
 claims (``gather_rows`` in float32) hold for weights that are normal or zero, and the GEMV bound
@@ -198,7 +199,10 @@ def _scale_arrays(experts: "tuple[MetalPlanes, ...]", table_max: float) -> dict:
         raise GrammarError("E2M1 experts must share one block width and scale-plane size")
     s16r = np.stack([e4m3fn_to_float32(p.scale_lut) for p in experts])
     gsc = np.array([p.global_scale for p in experts], np.float32)
-    s16g = (s16r * gsc[:, None]).astype(np.float32)
+    with np.errstate(over="ignore", under="ignore"):
+        s16g = s16r * gsc[:, None]
+    if np.isinf(s16g).any():
+        raise GrammarError("E2M1 block scale outside FP32 range")
     # the smallest non-zero E2M1 value is 0.5, so a block scale of 2 * tiny keeps every weight normal
     _refuse_subnormal("E2M1 block scale fl32(e4m3 * global_scale)", s16g, 2 * FP32_TINY)
     return dict(splane=_upload("scale_plane", np.concatenate([p.scale_plane for p in experts]

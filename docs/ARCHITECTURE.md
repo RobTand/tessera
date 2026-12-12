@@ -14310,7 +14310,8 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
   `MetalArrays.require_item` refuses, by name, a GEMV `rb`, a NAX `tn` or a P1 `tn` whose items would read past `rows_p`. A P1 lane past the chunk's rows decodes nothing.
   A dense unit is a projection of one expert, so dense and routed units use one upload and one GEMV body.
   E4M3 table rows are widened to exact half bits through `metal_reference.e4m3fn_to_float32`, so the codes `0x7F` and `0xFF` stay NaN. The raw bytes are kept for the fp8 NAX operand. A projection that holds the same table keys as another holds the same `mx.array`.
-- The upload refuses values that the GPU would flush to zero (FTZ): a `row_scale` in `(0, 2^-126)` and an E2M1 block scale `fl32(e4m3 * global_scale)` in `(0, 2^-125)`.
+- The upload refuses nonzero BF16 table entries that widen to FP32 subnormals and `row_scale` values in `(0, 2^-126)`.
+  E2M1 requires a positive normal FP32 global scale. The composed block scale `fl32(e4m3 * global_scale)` must not overflow or fall in `(0, 2^-125)`.
   A float16 `gather_rows` of a unit whose `|weight|` bound passes 65504 is refused by name.
 - Dense dispatch (`dense_path`):
   - The GEMV serves `M <= 4`, `M <= 8` (two activation tiles) on a unit with `rows` and `cols` both at least `GEMV_WIDE` = 2048, and every `M` when `K % 32 != 0`.

@@ -725,3 +725,21 @@ def test_preparing_planes_imports_no_triton_vllm_or_mlx(monkeypatch):
     mp.prepare_metal_routed(blobs, bank)
     mp.prepare_metal_tied_vocab(vocab, bank)
     assert not [m for m in sys.modules if m.split(".")[0] in BLOCKED or m in LOADED_ONLY_BY_THE_KERNEL_LANES]
+
+
+@pytest.mark.parametrize("bits", [1, -32767])
+def test_bf16_subnormal_operand_with_normal_product(bits):
+    planes, bank = _prepared("TESSERA_BF16_K1")
+    table = bank.get(planes.table_key).copy()
+    table[0] = bits
+    bank._rows[planes.table_key] = table
+    with pytest.raises(GrammarError, match="BF16"):
+        mp.validate_metal_planes(dataclasses.replace(planes, row_scale=np.full(planes.rows, 256, np.float32)), bank)
+
+
+@pytest.mark.parametrize("scale", [2.**-130, 2.**-200, 2.**128])
+def test_e2m1_requires_a_normal_fp32_operand(scale):
+    planes, bank = _prepared("TESSERA_E2M1_K2")
+    with pytest.raises(GrammarError, match="global_scale"):
+        mp.validate_metal_planes(dataclasses.replace(planes, scale_lut=np.full(16, 0x60, np.uint8),
+                                                      global_scale=scale), bank)
