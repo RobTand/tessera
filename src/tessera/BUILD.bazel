@@ -1494,6 +1494,7 @@ ts_py_library(
         "rdna_window.py",
     ],
     data = [
+        "serving/csrc/rdna_regdirect_common.cuh",
         "serving/csrc/rdna_window.cu",
         "serving/csrc/rdna_window_prepare.cuh",
         "serving/csrc/rdna_window_reader.cuh",
@@ -1506,6 +1507,7 @@ ts_py_library(
         ":lazy_neg",
         ":native_window_moe",
         ":rdna_quant",
+        ":routed_class_dispatch",
         ":serving/__init__",
         ":serving/backend",
         ":serving/ext",

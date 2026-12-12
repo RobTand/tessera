@@ -297,7 +297,21 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
     Device<Code> x(a.x);
     Device<float> a_scale(a.scales), weight(rw);
     Device<uint8_t> a_groups(a.gs);
-    Device<int> slots(order);
+    // The kernels read the route_pack tables. The host plan above is the oracle.
+    constexpr int bins = 4, widths = tessera::rdna::route_widths;
+    std::vector<int> ids(rows);
+    for (int i = 0; i < rows; ++i) ids[i] = expert(i);
+    Device<int> flat(ids), slots(std::vector<int>(rows, -1)), offsets(std::vector<int>(bins, -1)),
+        prefixes(std::vector<int>(widths * bins, -1)), peak(std::vector<int>(1, -2));
+    Device<float> sorted_rw(rw);
+    Device<uint8_t> valid(std::vector<uint8_t>(1));
+    tessera::rdna::RoutePack route{};
+    route.ids = flat.p; route.weights = weight.p; route.offsets = offsets.p; route.sorted = slots.p;
+    route.rw = sorted_rw.p; route.prefixes = prefixes.p; route.valid = reinterpret_cast<bool*>(valid.p);
+    route.peak = peak.p; route.routes = rows; route.bins = bins; route.key_bits = 2;
+    hip(tessera::rdna::route_pack(route, nullptr));
+    check(offsets.read(bins) == bounds && slots.read(rows) == order && valid.read(1)[0] == 1,
+          "device route offsets and sorted slots vs host plan");
     std::vector<uint16_t> lo(rows * width, 0x7fc1), hi = lo;
     Device<uint16_t> out(lo);
     Projection p{x.p, family == 2 ? static_cast<const void*>(a_groups.p) : static_cast<const void*>(a_scale.p),
@@ -313,7 +327,7 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
         auto& up = e == 2 ? g : u;
         auto& upt = shared ? gate : up;
         int first = dense ? 0 : bounds[e], end = dense ? rows : bounds[e + 1];
-        experts[e] = {gate.weight(gate, a.global), up.weight(upt, a.global), first, end, 1 << gate.s.bits};
+        experts[e] = {gate.weight(gate, a.global), up.weight(upt, a.global), 1 << gate.s.bits};
         work.table_capacity = std::max(work.table_capacity, table_entries<family>(gate.s.bits, op != down,
                                                                                   op != down && !shared));
         prefix.push_back(prefix.back() + (end - first + mt * 16 - 1) / (mt * 16));
@@ -340,9 +354,14 @@ static void projections(const Unit& g, const Unit& u, int m, Op op, bool shared,
     work.blocks = prefix.back();
     work.dense = experts.front();
     Device<Expert> desc(experts);
-    Device<int> offsets(prefix);
-    work.experts = dense ? nullptr : desc.p;
-    work.prefix = dense ? nullptr : offsets.p;
+    if (!dense) {
+        int row = (__builtin_ctz(mt) + 1) * bins;  // Prefix row r holds the blocks of width 8 << r.
+        auto planned = prefixes.read(widths * bins);
+        check(std::equal(prefix.begin(), prefix.end(), planned.begin() + row), "device route M-block prefix vs host plan");
+        work.experts = desc.p;
+        work.offsets = offsets.p;
+        work.prefix = prefixes.p + row;
+    }
     split_work(work, p, op == down ? 1 : 2);
     Device<float> partials(std::vector<float>((work.slices > 1 || work.parts == 4) ? int64_t(work.slices) * rows * n * (op != down ? 2 : 1) : 0));
     p.partials = partials.p;
