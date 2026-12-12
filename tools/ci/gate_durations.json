@@ -277,7 +277,7 @@
       "tests/test_bench_routed_load_nvfp4.py": 207.435,
       "tests/test_bf16_route.py": 2.191999999999999,
       "tests/test_box_power_window.py": 0.07300000000000001,
-      "tests/test_cached_producer.py": 71.23000000000003,
+      "tests/test_cached_producer.py": 349.946,
       "tests/test_calculator.py": 0.28300000000000003,
       "tests/test_cell_evidence.py": 2.494999999999999,
       "tests/test_census_compilation_config.py": 0.063,
@@ -519,7 +519,7 @@
       "tests/test_export_plan_cache.py": 83.183,
       "tests/test_export_serving.py": 324.53700000000003,
       "tests/test_export_serving_activation.py": 285.723,
-      "tests/test_export_serving_glm_head.py": 200.5,
+      "tests/test_export_serving_glm_head.py": 366.928,
       "tests/test_forest_grid_roster.py": 3.776,
       "tests/test_fp8.py": 0.002,
       "tests/test_full_engine_artifact.py": 0.03900000000000001,
@@ -680,7 +680,7 @@
       "tests/test_window_body.py": 23.819000000000003,
       "tests/test_window_gemm_grouped.py": 0.0,
       "tests/test_window_lut_axis.py": 0.001,
-      "tests/test_window_rate_group.py": 0.04,
+      "tests/test_window_rate_group.py": 101.565,
       "tests/test_window_viterbi_best_form.py": 0.0,
       "tests/test_window_viterbi_fast.py": 0.004,
       "tests/test_wire.py": 11.325999999999997,
@@ -1840,6 +1840,273 @@
         "test_unanchored_shape_cannot_enter_timed_population[skipped_anchor]": 0.01,
         "test_unanchored_shape_cannot_enter_timed_population[tail]": 0.021,
         "test_unanchored_shape_cannot_enter_timed_population[timed_mismatch]": 0.04
+      },
+      "tests/test_cached_producer.py": {
+        "test_a_partition_stamp_is_proved_against_the_bundle_whole_source": 0.017,
+        "test_a_weighted_dense_row_slice_requires_bounds_and_matches_slice": 53.72,
+        "test_accepted_wire_checks_malformed_decoder_metadata": 0.089,
+        "test_accepted_wire_keeps_its_verified_manifest_private": 0.009,
+        "test_accepted_wire_keeps_its_verified_ratios_private[exact_bpp]": 0.041,
+        "test_accepted_wire_keeps_its_verified_ratios_private[global_scale]": 0.01,
+        "test_accepted_wire_refuses_caller_supplied_parse": 0.002,
+        "test_accepted_wire_refuses_reclassified_handle": 0.007,
+        "test_cache_manifest_rejects_duplicate_json_keys": 0.002,
+        "test_cache_record_h_identity_disagreeing_with_commitment_refuses": 4.225,
+        "test_cached_blob_round_trip_keeps_original_unit_name_and_bytes": 0.013,
+        "test_cached_dense_slice_identity_rejects_substitutions": 16.488,
+        "test_cached_packaging_never_calls_encoder": 0.005,
+        "test_cached_record_refuses_reach_disagreeing_with_profile": 0.007,
+        "test_cached_record_refuses_single_incomplete_terminal": 0.01,
+        "test_calibrated_cached_cli_accepts_exact_reference_collection_and_priced_binding": 2.648,
+        "test_calibrated_packed_cached_cli_preserves_originals[in_first_interleaved-committed]": 2.326,
+        "test_calibrated_packed_cached_cli_preserves_originals[in_first_interleaved-digested]": 2.964,
+        "test_calibrated_packed_cached_cli_preserves_originals[out_first_chunked-committed]": 1.606,
+        "test_calibrated_packed_cached_cli_preserves_originals[out_first_chunked-digested]": 60.374,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[changed_blob-sha256]": 2.694,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[changed_h-calibration]": 2.732,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[changed_provenance-calibration]": 2.626,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[changed_reference_payload-checksum]": 2.623,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[changed_settings-calibration]": 2.172,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[changed_source-source]": 2.78,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[missing_calibration-calibration]": 1.909,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[missing_dense-coverage]": 1.846,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[missing_expert-coverage]": 1.632,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[missing_h-Hessian key]": 2.644,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[physical_h-Hessian key]": 2.963,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[wrong_expert-projection]": 2.432,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[wrong_h_owner-calibration]": 2.849,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[wrong_h_shape-Hessian shape]": 3.103,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[wrong_recipe-recipe]": 2.343,
+        "test_calibrated_packed_cached_cli_refuses_mismatched_inputs[wrong_source_slice-projection]": 2.362,
+        "test_calibrated_packed_cli_requires_complete_cached_mode[expert_only]": 1.102,
+        "test_calibrated_packed_cli_requires_complete_cached_mode[uncached]": 0.988,
+        "test_committed_identity_equals_full_derivation_for_every_unit": 0.081,
+        "test_committed_intake_consumes_only_the_witness_payload[other]": 5.264,
+        "test_committed_intake_consumes_only_the_witness_payload[witness]": 4.017,
+        "test_committed_parallel_intake_is_byte_identical_to_digested_serial[False]": 4.82,
+        "test_committed_parallel_intake_is_byte_identical_to_digested_serial[True]": 42.039,
+        "test_complete_cached_export_preserves_dense_and_expert_originals[False-False-False]": 2.479,
+        "test_complete_cached_export_preserves_dense_and_expert_originals[False-False-True]": 2.174,
+        "test_complete_cached_export_preserves_dense_and_expert_originals[False-True-False]": 2.63,
+        "test_complete_cached_export_preserves_dense_and_expert_originals[False-True-True]": 2.122,
+        "test_complete_cached_export_preserves_dense_and_expert_originals[True-False-False]": 1.487,
+        "test_complete_cached_export_preserves_dense_and_expert_originals[True-False-True]": 1.288,
+        "test_complete_cached_export_preserves_dense_and_expert_originals[True-True-False]": 1.171,
+        "test_complete_cached_export_preserves_dense_and_expert_originals[True-True-True]": 2.059,
+        "test_dense_resume_uses_same_record_and_wire_validation": 0.007,
+        "test_digest_covers_header_and_payload": 0.005,
+        "test_each_input_identity_mismatch_refuses[calibration]": 0.003,
+        "test_each_input_identity_mismatch_refuses[encoder_fixture_id]": 0.003,
+        "test_each_input_identity_mismatch_refuses[encoder_source_sha256]": 0.003,
+        "test_each_input_identity_mismatch_refuses[projection]": 0.003,
+        "test_each_input_identity_mismatch_refuses[recipe]": 0.003,
+        "test_each_input_identity_mismatch_refuses[source]": 0.004,
+        "test_encoding_identity_is_shared_by_dense_and_projected_callers": 0.002,
+        "test_export_consumes_complete_bundle_without_encoder[False]": 2.928,
+        "test_export_consumes_complete_bundle_without_encoder[True]": 23.302,
+        "test_export_serving_cli_hout_diags_and_cached_units": 9.279,
+        "test_hessian_v1_seal_header_has_a_single_owner": 0.001,
+        "test_hessian_values_and_full_activation_settings_are_bound": 0.03,
+        "test_historical_namespace_refuses_serving_and_absolute_current_import": 2.234,
+        "test_manifest_refuses_ambiguous_coverage_before_loading_blobs[duplicate]": 0.004,
+        "test_manifest_refuses_ambiguous_coverage_before_loading_blobs[escape]": 0.004,
+        "test_manifest_refuses_ambiguous_coverage_before_loading_blobs[extra]": 0.004,
+        "test_manifest_refuses_ambiguous_coverage_before_loading_blobs[missing]": 0.004,
+        "test_manifest_sha256_has_a_single_owner": 0.001,
+        "test_missing_expert_hessian_refuses": 0.001,
+        "test_observed_wire_preserves_record_and_plane_checks": 0.009,
+        "test_observed_wire_rejects_substituted_inputs": 0.01,
+        "test_observed_wire_reuses_only_one_whole_wire_hash": 0.014,
+        "test_projection_packed_layout_is_explicit_and_serialized": 0.003,
+        "test_projection_refuses_partial_source_stack": 0.581,
+        "test_projection_uses_producer_role_order_and_group_geometry": 0.107,
+        "test_relabelled_wrong_rung_cannot_pass_receipt_comparison": 0.005,
+        "test_routed_intake_refuses_equal_shape_wire_substitution": 9.078,
+        "test_sealed_historical_identity_accepts_original_without_relabelling": 57.559,
+        "test_source_values_are_bound_not_only_shape": 0.004,
+        "test_tampered_reference_commitment_refuses[capture_and_rows]": 2.288,
+        "test_tampered_reference_commitment_refuses[capture_only]": 0.136,
+        "test_tampered_reference_commitment_refuses[none]": 2.44,
+        "test_the_intake_workers_take_each_table_digest": 1.691,
+        "test_whole_dense_wire_must_match_planned_layer": 0.007
+      },
+      "tests/test_export_serving_glm_head.py": {
+        "test_declared_plan_schema_survives_part_completion[1]": 0.005,
+        "test_declared_plan_schema_survives_part_completion[None]": 0.006,
+        "test_declared_plan_schema_survives_part_completion[tessera.serving_plan.v1]": 3.943,
+        "test_declared_plan_schema_survives_part_completion[tessera.serving_plan.v2]": 0.042,
+        "test_direct_head_export_rejects_duplicate_json_keys[config-tie_word_embeddings-ValueError]": 0.877,
+        "test_direct_head_export_rejects_duplicate_json_keys[index-lm_head.weight-ValueError]": 0.885,
+        "test_direct_head_export_rejects_duplicate_json_keys[plan-lm_head.weight-SystemExit]": 0.035,
+        "test_merge_rejects_duplicate_json_keys[config.json-tie_word_embeddings-True]": 0.506,
+        "test_merge_rejects_duplicate_json_keys[model.safetensors.index.json-weight_map-shadow1]": 0.656,
+        "test_merge_rejects_duplicate_json_keys[tessera_part_config.json-ignore-shadow0]": 0.617,
+        "test_merge_rejects_type_drift_between_parts[identity]": 4.813,
+        "test_merge_rejects_type_drift_between_parts[tp_agnostic]": 4.305,
+        "test_part_output_rejects_two_keys_for_one_runtime_parameter[across-parts]": 7.017,
+        "test_part_output_rejects_two_keys_for_one_runtime_parameter[within-part]": 2.181,
+        "test_part_refuses_rotated_head_wire[no-lanes-tp1-merge]": 0.209,
+        "test_part_refuses_rotated_head_wire[no-lanes-tp1-validate]": 4.583,
+        "test_part_refuses_rotated_head_wire[no-lanes-tp2-merge]": 0.161,
+        "test_part_refuses_rotated_head_wire[no-lanes-tp2-validate]": 4.035,
+        "test_part_refuses_rotated_head_wire[required-lane-merge]": 0.339,
+        "test_part_refuses_rotated_head_wire[required-lane-validate]": 3.478,
+        "test_part_refuses_unsealed_lane_manifest[merge]": 0.005,
+        "test_part_refuses_unsealed_lane_manifest[validate]": 0.005,
+        "test_part_rejects_consumed_plan_type_drift": 0.005,
+        "test_part_rejects_duplicate_source_index_keys": 0.54,
+        "test_part_rejects_invalid_json_carrier[format- ]": 0.667,
+        "test_part_rejects_invalid_json_carrier[format-None]": 0.664,
+        "test_part_rejects_invalid_json_carrier[format-]": 0.49,
+        "test_part_rejects_invalid_json_carrier[schema_minor--1]": 0.62,
+        "test_part_rejects_invalid_json_carrier[schema_minor-7.0]": 0.681,
+        "test_part_rejects_invalid_json_carrier[schema_minor-True]": 0.724,
+        "test_part_rejects_invalid_json_carrier[tp_agnostic-1]": 0.684,
+        "test_part_rejects_model_config_type_drift[signed-zero]": 2.325,
+        "test_part_rejects_model_config_type_drift[test_metadata-original1-changed1]": 24.449,
+        "test_part_rejects_model_config_type_drift[test_metadata-original2-changed2]": 23.624,
+        "test_part_rejects_model_config_type_drift[tie_word_embeddings-False-0]": 21.96,
+        "test_part_rejects_producer_receipt_type_drift": 0.592,
+        "test_part_rejects_published_plan_drift[PASSTHROUGH]": 0.4,
+        "test_part_rejects_published_plan_drift[choice1]": 0.495,
+        "test_partition_refuses_aliases_of_selected_head[source-scale]": 5.091,
+        "test_partition_refuses_aliases_of_selected_head[target-alias-and-scale]": 0.4,
+        "test_partition_refuses_aliases_of_selected_head[target-alias]": 0.33,
+        "test_partition_refuses_bias_as_head_weight": 0.46,
+        "test_partition_refuses_conflicting_dense_source_tensor": 3.115,
+        "test_partition_refuses_head_config_mismatch[columns]": 0.553,
+        "test_partition_refuses_head_config_mismatch[embedding_gather]": 0.522,
+        "test_partition_refuses_head_config_mismatch[grid]": 0.365,
+        "test_partition_refuses_head_config_mismatch[q256]": 0.448,
+        "test_partition_refuses_head_config_mismatch[role-name]": 0.509,
+        "test_partition_refuses_head_config_mismatch[roles]": 0.519,
+        "test_partition_refuses_head_config_mismatch[wire-bytes]": 0.735,
+        "test_partition_refuses_head_omitted_from_sealed_plan": 5.501,
+        "test_partition_refuses_head_rejected_by_export[geometry-lm_head.*128.*64]": 11.658,
+        "test_partition_refuses_head_rejected_by_export[platform-lm_head.*no qualified dense cell on sm_86.*q256=768]": 0.325,
+        "test_partition_refuses_head_rejected_by_export[tie-text-lm_head.*tie_word_embeddings]": 0.291,
+        "test_partition_refuses_head_rejected_by_export[tie-top-lm_head.*tie_word_embeddings]": 0.483,
+        "test_partition_refuses_t4_head_mismatch[manifest-bool]": 0.552,
+        "test_partition_refuses_t4_head_mismatch[manifest-rounded-scale]": 0.609,
+        "test_partition_refuses_t4_head_mismatch[manifest-scale]": 0.619,
+        "test_partition_refuses_t4_head_mismatch[stored-dtype]": 0.536,
+        "test_partition_refuses_t4_head_mismatch[stored-shape]": 0.698,
+        "test_partition_refuses_t4_head_mismatch[stored-zero]": 0.67,
+        "test_partition_refuses_t4_head_mismatch[structure]": 0.583,
+        "test_partition_refuses_wire_under_another_runtime_owner[body]": 0.632,
+        "test_partition_refuses_wire_under_another_runtime_owner[head]": 23.523,
+        "test_partition_refuses_wire_under_another_runtime_owner[roles-empty]": 0.705,
+        "test_partition_refuses_wire_under_another_runtime_owner[roles-missing]": 0.584,
+        "test_partition_refuses_wire_under_another_runtime_owner[roles-object]": 0.581,
+        "test_partition_zero_owns_the_head_wire[Glm5NextForConditionalGeneration]": 7.26,
+        "test_partition_zero_owns_the_head_wire[Qwen4MoeForConditionalGeneration]": 5.898,
+        "test_projection_requires_the_exact_selected_source_name": 0.825,
+        "test_qwen4_head_export_requires_compatible_lane[t16-fused-value-no-platform]": 1.334,
+        "test_qwen4_head_export_requires_compatible_lane[t16-fused-value]": 1.259,
+        "test_qwen4_head_export_requires_compatible_lane[t16-rdna-no-platform]": 1.881,
+        "test_qwen4_head_export_requires_compatible_lane[t16-rdna]": 1.667,
+        "test_qwen4_head_export_requires_compatible_lane[t16-regdirect]": 1.672,
+        "test_qwen4_head_export_requires_compatible_lane[t4-fused-e2m1]": 1.925,
+        "test_qwen4_head_part_requires_compatible_lane[merge-t16-fused-value]": 1.82,
+        "test_qwen4_head_part_requires_compatible_lane[merge-t16-rdna]": 1.191,
+        "test_qwen4_head_part_requires_compatible_lane[merge-t16-regdirect]": 1.108,
+        "test_qwen4_head_part_requires_compatible_lane[merge-t4-fused-e2m1]": 1.062,
+        "test_qwen4_head_part_requires_compatible_lane[validate-t16-fused-value]": 0.976,
+        "test_qwen4_head_part_requires_compatible_lane[validate-t16-rdna]": 1.215,
+        "test_qwen4_head_part_requires_compatible_lane[validate-t16-regdirect]": 0.981,
+        "test_qwen4_head_part_requires_compatible_lane[validate-t4-fused-e2m1]": 0.937,
+        "test_qwen4_head_part_requires_lane_on_qualified_platform[merge-tessera_rdna_regdirect_bf16_]": 0.247,
+        "test_qwen4_head_part_requires_lane_on_qualified_platform[merge-tessera_routed_fused_value]": 0.398,
+        "test_qwen4_head_part_requires_lane_on_qualified_platform[validate-tessera_rdna_regdirect_bf16_]": 4.503,
+        "test_qwen4_head_part_requires_lane_on_qualified_platform[validate-tessera_routed_fused_value]": 0.246,
+        "test_qwen4_head_refuses_fused_value_geometry[columns-export]": 4.011,
+        "test_qwen4_head_refuses_fused_value_geometry[columns-merge]": 0.362,
+        "test_qwen4_head_refuses_fused_value_geometry[columns-validate]": 0.329,
+        "test_qwen4_head_refuses_fused_value_geometry[rows-per-rank-export]": 7.326,
+        "test_qwen4_head_refuses_fused_value_geometry[rows-per-rank-merge]": 0.326,
+        "test_qwen4_head_refuses_fused_value_geometry[rows-per-rank-validate]": 0.302,
+        "test_qwen4_head_rejects_invalid_part_config[ignored-target]": 16.744,
+        "test_qwen4_head_rejects_invalid_part_config[missing-format]": 0.278,
+        "test_qwen4_head_rejects_invalid_part_config[missing-ignore]": 0.285,
+        "test_qwen4_head_rejects_invalid_part_config[non-string-entry]": 0.289,
+        "test_qwen4_head_rejects_invalid_part_config[string-ignore]": 0.175,
+        "test_qwen4_head_rejects_invalid_part_config[unsealed-research-config]": 0.574,
+        "test_qwen4_t4_head_refuses_invalid_static_ratio[export-overflow]": 24.262,
+        "test_qwen4_t4_head_refuses_invalid_static_ratio[export-underflow]": 1.398,
+        "test_qwen4_t4_head_refuses_invalid_static_ratio[merge-overflow]": 0.246,
+        "test_qwen4_t4_head_refuses_invalid_static_ratio[merge-underflow]": 0.258,
+        "test_qwen4_t4_head_refuses_invalid_static_ratio[part-export-overflow]": 1.698,
+        "test_qwen4_t4_head_refuses_invalid_static_ratio[part-export-underflow]": 1.873,
+        "test_qwen4_t4_head_refuses_invalid_static_ratio[validate-overflow]": 0.193,
+        "test_qwen4_t4_head_refuses_invalid_static_ratio[validate-underflow]": 0.241,
+        "test_qwen4_t4_head_refuses_nonadjacent_rates[merge]": 0.247,
+        "test_qwen4_t4_head_refuses_nonadjacent_rates[validate]": 0.215,
+        "test_qwen4_t4_head_requires_qualified_rung_without_platform": 7.853,
+        "test_qwen4_t8_tp2_refuses_release[compact]": 5.035,
+        "test_qwen4_t8_tp2_refuses_release[merge]": 0.312,
+        "test_qwen4_t8_tp2_refuses_release[validate]": 0.25,
+        "test_refuses_glm_draft_head_outside_selected_layers": 0.625,
+        "test_refuses_invalid_head_before_writing[architecture]": 0.413,
+        "test_refuses_invalid_head_before_writing[columns]": 0.438,
+        "test_refuses_invalid_head_before_writing[missing]": 0.634,
+        "test_refuses_invalid_head_before_writing[padded]": 2.111,
+        "test_refuses_invalid_head_before_writing[qwen4-padded]": 1.878,
+        "test_refuses_invalid_head_before_writing[qwen4-tie-missing]": 0.472,
+        "test_refuses_invalid_head_before_writing[qwen4-tie-top]": 0.698,
+        "test_refuses_invalid_head_before_writing[rank]": 0.749,
+        "test_refuses_invalid_head_before_writing[rows]": 0.572,
+        "test_refuses_invalid_head_before_writing[rung]": 2.093,
+        "test_refuses_invalid_head_before_writing[tie-missing]": 1.061,
+        "test_refuses_invalid_head_before_writing[tie-text]": 0.798,
+        "test_refuses_invalid_head_before_writing[tie-top]": 0.885,
+        "test_refuses_invalid_head_before_writing[unknown]": 0.3,
+        "test_refuses_source_scale_mapped_to_selected_t4_head": 0.699,
+        "test_refuses_t4_head_with_unaligned_rank_rows": 1.722,
+        "test_refuses_two_sources_for_the_same_head[indexed-language_model.lm_head.weight]": 0.686,
+        "test_refuses_two_sources_for_the_same_head[indexed-language_model.lm_head.wire_bytes]": 0.527,
+        "test_refuses_two_sources_for_the_same_head[indexed-lm_head.weight]": 0.556,
+        "test_refuses_two_sources_for_the_same_head[unindexed-language_model.lm_head.weight]": 0.434,
+        "test_refuses_two_sources_for_the_same_head[unindexed-language_model.lm_head.wire_bytes]": 0.735,
+        "test_refuses_two_sources_for_the_same_head[unindexed-lm_head.weight]": 0.83,
+        "test_require_stock_linears_refuses_output_head_targets[language_model.lm_head]": 0.001,
+        "test_require_stock_linears_refuses_output_head_targets[lm_head]": 0.001,
+        "test_selected_head_compressed_stock_twin_is_refused[Glm5NextForConditionalGeneration]": 3.932,
+        "test_selected_head_compressed_stock_twin_is_refused[Qwen4MoeForConditionalGeneration]": 4.717,
+        "test_selected_head_wire_matches_the_plan_and_reader[glm-t16]": 21.511,
+        "test_selected_head_wire_matches_the_plan_and_reader[glm-t4]": 6.568,
+        "test_selected_head_wire_matches_the_plan_and_reader[glm-t8]": 3.802,
+        "test_selected_head_wire_matches_the_plan_and_reader[qwen4-prefixed-t8]": 2.6,
+        "test_selected_head_wire_matches_the_plan_and_reader[qwen4-t8]": 4.914,
+        "test_selected_qwen4_head_requires_exact_image[matching]": 4.551,
+        "test_selected_qwen4_head_requires_exact_image[mismatched]": 1.329,
+        "test_selected_qwen4_head_requires_exact_image[omitted]": 2.661,
+        "test_selected_qwen4_head_requires_qualified_dense_cell[no-target]": 2.42,
+        "test_selected_qwen4_head_requires_qualified_dense_cell[qualified]": 2.041,
+        "test_selected_qwen4_head_requires_qualified_dense_cell[unqualified-with-override]": 1.361,
+        "test_selected_qwen4_head_requires_qualified_dense_cell[unqualified]": 1.352,
+        "test_selected_t4_head_cannot_override_activation_admission": 1.316,
+        "test_source_precision_head_allows_glm_body_stock_twin": 2.153,
+        "test_source_precision_head_with_body_and_experts[BF16]": 20.092,
+        "test_source_precision_head_with_body_and_experts[None]": 1.654,
+        "test_source_precision_head_with_body_and_experts[PASSTHROUGH]": 1.856,
+        "test_standalone_validates_qwen4_t4_head": 2.178,
+        "test_t16_head_exports_odd_width_and_reads_all_tp4_cuts": 3.28,
+        "test_tp1_part_refuses_unsupported_head_window": 1.192,
+        "test_validate_part_refuses_omitted_selected_head[omitted-wire]": 6.635,
+        "test_validate_part_refuses_omitted_selected_head[plan-alias]": 0.583
+      },
+      "tests/test_window_rate_group.py": {
+        "test_a_pass_checks_its_window_table_provenance": 0.005,
+        "test_a_window_span_runs_every_rate_at_once": 0.518,
+        "test_overflowing_window_encode_refuses_bytes[0-1-cpu]": 30.717,
+        "test_overflowing_window_encode_refuses_bytes[0-1-cuda]": 0.0,
+        "test_overflowing_window_encode_refuses_bytes[0-2-cpu]": 21.638,
+        "test_overflowing_window_encode_refuses_bytes[0-2-cuda]": 0.0,
+        "test_overflowing_window_encode_refuses_bytes[2-1-cpu]": 16.779,
+        "test_overflowing_window_encode_refuses_bytes[2-1-cuda]": 0.0,
+        "test_overflowing_window_encode_refuses_bytes[2-2-cpu]": 31.907,
+        "test_overflowing_window_encode_refuses_bytes[2-2-cuda]": 0.001,
+        "test_rate_streams_write_the_serial_bytes": 0.0
       }
     }
   },
@@ -2238,6 +2505,255 @@
             1
           ],
           "junit_sha256": "ddc931593e2b4f519e7efd9ab8bff7e73781b534c1a8f63b6a334cd4d55893f7"
+        }
+      ],
+      "tests/test_cached_producer.py": [
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "21cfb7a5-613b-44ce-98cc-2661d725dc31",
+          "shard": [
+            1,
+            2
+          ],
+          "junit_sha256": "6070c347bd8e84b315ee3afd4460135de5100c0423d0ed3af98bc0b516d67e11"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "21cfb7a5-613b-44ce-98cc-2661d725dc31",
+          "shard": [
+            2,
+            2
+          ],
+          "junit_sha256": "d8e8066e97c48f9446b03a5bbc30139d74f5a156e1f22027c86cfaea7bd5b802"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "ecfdb75d-ea21-416d-acb2-d36689d38c47",
+          "shard": [
+            1,
+            2
+          ],
+          "junit_sha256": "cb85f084b0e5f7500c309a69cc981f0668fb374c317a6bb8ad80e9a5f9a05915"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "ecfdb75d-ea21-416d-acb2-d36689d38c47",
+          "shard": [
+            2,
+            2
+          ],
+          "junit_sha256": "7c47ae48b5afdf1ba2cb0ac5c35999c315508999e1c9b61983eebf88b5cfdb01"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "ba7a41a2-1844-413e-b960-7bf09ef9e94e",
+          "shard": [
+            1,
+            2
+          ],
+          "junit_sha256": "b4fa6bec94f3c1d2a685ce13c4880e24033aeac6fcabb0112fe238e723862bea"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "ba7a41a2-1844-413e-b960-7bf09ef9e94e",
+          "shard": [
+            2,
+            2
+          ],
+          "junit_sha256": "fbf89f5a6a5b2ac0cd742f8f2950cd2f1a1d701f463b3b477d1efceddbaee9e3"
+        }
+      ],
+      "tests/test_export_serving_glm_head.py": [
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            1,
+            6
+          ],
+          "junit_sha256": "5803ae0a0242a8c2b20238cb6b59acbd0e7eb056a3ad55c37e21cf9d8a450f02"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            2,
+            6
+          ],
+          "junit_sha256": "94c1fb4041681b25130c56a5a2bd0b441d941da739651312def1da0ecf665e59"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            3,
+            6
+          ],
+          "junit_sha256": "10371a5f2105cf1d94c8356de2742feed27ce89c90e40672b2ba200680a2486f"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            4,
+            6
+          ],
+          "junit_sha256": "9ffad14827566f208401d2652fa1228cb0e63f83566b50495d2495befeb06db9"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            5,
+            6
+          ],
+          "junit_sha256": "f598d3aea1c2aa5e9f61afa164cf6dcbf6370806e55fb2943757fd37f8e88c10"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            6,
+            6
+          ],
+          "junit_sha256": "4d6c4bf082d75e28f59bd465dffc35824ddfa733bb02a2f5a5e3ce9d3eb75532"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            1,
+            6
+          ],
+          "junit_sha256": "5186d6cd6a2656b2934dcc00ec11d346635512aafbcf3edb6d72d73c20b173e3"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            2,
+            6
+          ],
+          "junit_sha256": "a2ba5bba83726a071e053334ccd4cdd16eb5ef6d822ffb557c4777d162f196c9"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            3,
+            6
+          ],
+          "junit_sha256": "1878e67a5ca25df9bed8007ca73ebb549e26eaf0a36b4233c351ff59acbc2744"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            4,
+            6
+          ],
+          "junit_sha256": "a678bcfd4843e4842b43743f387592a5573acb7e8f22ba1be0a29f4dbc05d13d"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            5,
+            6
+          ],
+          "junit_sha256": "f1ef3d40efa7c09af85dfd20f13b6a0bc7339d3d2b0c044d8ad3329381eccc4e"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            6,
+            6
+          ],
+          "junit_sha256": "1ffb08b539ae087bd111c60e8b16ca1a86ade299d69c57b97d6408391100da3c"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            1,
+            6
+          ],
+          "junit_sha256": "7eabf3e884fc7b435ac93135dcc5826138170973233c811dc91a34942a507e83"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            2,
+            6
+          ],
+          "junit_sha256": "c141423103da1319f146851cf9d7dd4a43c1549a9163009706e0e470f2e02ce9"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            3,
+            6
+          ],
+          "junit_sha256": "8b14bb04d4f425c1e5700041a70857589c27ae4da021094a5fa6b015f132665b"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            4,
+            6
+          ],
+          "junit_sha256": "651ee9b312f43527fb0fd2cd1026700020e257ef89a686650e16771e248473b6"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            5,
+            6
+          ],
+          "junit_sha256": "3371519ed8277ecde8bcb88a73429877cf064f1f68ab72a9714c464eb437ea6f"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            6,
+            6
+          ],
+          "junit_sha256": "a8a8fa54ba4f0e45d56a94cfdabe2539aee3e331f9cdd110f05fe482fa995132"
+        }
+      ],
+      "tests/test_window_rate_group.py": [
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0437af8a-7982-4b49-aeff-9fe98e74747e",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "b1305fe6b9c306e730e25d7ce6d579b7c54fcfffb186139fa66f0c588c00f94d"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "a192a1ee-a955-4ff0-a0ad-ab6bbd399f7b",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "24aef01a8f190006eb8033a3d1b0978251a148de0629c049cba28779f37d5430"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "08fe4c6a-b9f3-42e4-a989-96a5a44b14d2",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "a9908ae71a743d7f72c547a8778d0378f33a1f99e5f73241e8afcadc38054615"
         }
       ]
     }
