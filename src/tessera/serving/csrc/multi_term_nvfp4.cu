@@ -272,7 +272,7 @@ __global__ void quantize_row(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
     for (int i = lane; i < k; i += THREADS) {
         float v;
         if constexpr (SwiGLU) {
-            int64_t g_idx = int64_t(row) * (2 * k) + i;
+            int64_t g_idx = int64_t(row) * 2 * k + i;
             float g = __bfloat162float(x[g_idx]);
             float u = __bfloat162float(x[g_idx + k]);
             v = __bfloat162float(__float2bfloat16(__fmul_rn(__fdiv_rn(g, 1.f + expf(-g)), u)));
@@ -421,10 +421,27 @@ __global__ void quantize_vec8(const __nv_bfloat16 *x, uint8_t *q, uint8_t *sf,
     }
 }
 
+// The specialized row encoders keep their residuals in registers.
+template<bool SwiGLU>
+int checked_width(int64_t k, int device) {
+    if (k == 1024 || k == 1792 || k == 2048 || k == 4096) return int(k);
+    int max_shared = 0;
+    C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    cudaFuncAttributes attr;
+    C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, quantize_row<SwiGLU>));
+    const int64_t available = max_shared - int64_t(attr.sharedSizeBytes);
+    TORCH_CHECK(k <= available / int64_t(sizeof(float)),
+                "K exceeds the on-chip residual capacity on this device");
+    if (k * int64_t(sizeof(float)) > attr.maxDynamicSharedSizeBytes)
+        C10_CUDA_CHECK(cudaFuncSetAttribute(quantize_row<SwiGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            int(available)));
+    return int(k);
+}
+
 template<bool SwiGLU = false>
 void launch_quantize(const __nv_bfloat16 *input, uint8_t *q, uint8_t *sf, float *a,
                      const bool *is_padding, int32_t *active_m1, const int32_t *num_active,
-                     int rows, int row_div, int k, int terms, int device, cudaStream_t stream) {
+                     int rows, int row_div, int k, int terms, cudaStream_t stream) {
     const bool vec2 = SwiGLU || (uintptr_t(input) % alignof(__nv_bfloat162) == 0);
     const bool vec8_ok = !SwiGLU && (rows > 32) && (uintptr_t(input) % 16 == 0);
     auto run_pairs = [&]<int K, int Lanes>() {
@@ -460,15 +477,6 @@ void launch_quantize(const __nv_bfloat16 *input, uint8_t *q, uint8_t *sf, float 
         else if (vec8_ok) run_vec8.template operator()<4096>();
         else run_pairs.template operator()<4096, 256>();
     } else {
-        int max_shared = 0;
-        C10_CUDA_CHECK(cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
-        cudaFuncAttributes attr;
-        C10_CUDA_CHECK(cudaFuncGetAttributes(&attr, quantize_row<SwiGLU>));
-        TORCH_CHECK(int64_t(k) <= int64_t(max_shared - attr.sharedSizeBytes) / int64_t(sizeof(float)),
-                    "K exceeds the on-chip residual capacity on this device");
-        if (k * sizeof(float) > attr.maxDynamicSharedSizeBytes)
-            C10_CUDA_CHECK(cudaFuncSetAttribute(quantize_row<SwiGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                max_shared - attr.sharedSizeBytes));
         quantize_row<SwiGLU><<<rows, THREADS, k * sizeof(float), stream>>>(
             input, q, sf, a, is_padding, active_m1, num_active, rows, row_div, k, terms);
     }
@@ -481,14 +489,14 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> quantize(at::Tensor x, int64_t te
     TORCH_CHECK(x.dim() == 2 && x.numel() && x.size(1) % 64 == 0 && x.size(0) <= INT_MAX &&
                 terms >= 1 && terms <= 4, "invalid x shape or num_terms");
     c10::cuda::CUDAGuard guard(x.device());
-    const int rows = x.size(0), k = x.size(1);
+    const int rows = x.size(0), k = checked_width<false>(x.size(1), x.get_device());
     auto q = at::empty({terms, rows, k / 2}, x.options().dtype(at::kByte));
     auto sf = at::empty({terms, rows, k / 16}, q.options());
     auto a = at::empty({terms, rows}, x.options().dtype(at::kFloat));
     auto stream = c10::cuda::getCurrentCUDAStream();
     launch_quantize(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
                     q.data_ptr<uint8_t>(), sf.data_ptr<uint8_t>(), a.data_ptr<float>(),
-                    nullptr, nullptr, nullptr, rows, 1, k, terms, x.get_device(), stream);
+                    nullptr, nullptr, nullptr, rows, 1, k, terms, stream);
     return {q, sf, a};
 }
 
@@ -1707,6 +1715,8 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
                 w2_wg.sizes() == at::IntArrayRef({experts, k}), "w2 global scale mismatch");
 
     c10::cuda::CUDAGuard guard(x.device());
+    checked_width<false>(k, x.get_device());
+    TORCH_CHECK(2 * n <= INT_MAX, "w13 doubled N exceeds INT_MAX");
     auto stream = c10::cuda::getCurrentCUDAStream();
     for (auto *plane : {&w13_q, &w13_sf, &w2_q, &w2_sf})
         if (uintptr_t(plane->data_ptr()) % alignof(uint32_t)) *plane = plane->clone();
@@ -1740,6 +1750,8 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
     const int group_cap = use_grouped ? (GROUP_CHUNKS * chunk_cap) : chunk_cap;
     const int64_t active_cap = std::min<int64_t>(experts, total_routes);
     const int64_t max_groups = active_cap + (total_routes - active_cap) / group_cap;
+    if (use_grouped_bk256) checked_width<false>(n, x.get_device());
+    else checked_width<true>(n, x.get_device());
 
     // 1. Single-pass activation quantization of x [M, K] (and 32-bit active flag for masked M=1)
     auto qx = at::empty({terms, m, k / 2}, x.options().dtype(at::kByte));
@@ -1753,7 +1765,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
     }
     launch_quantize<false>(reinterpret_cast<const __nv_bfloat16*>(x.data_ptr()),
                            qx.data_ptr<uint8_t>(), sfx.data_ptr<uint8_t>(), ax.data_ptr<float>(),
-                           pad_ptr, active_m1_ptr, nullptr, int(m), 1, int(k), int(terms), x.get_device(), stream);
+                           pad_ptr, active_m1_ptr, nullptr, int(m), 1, int(k), int(terms), stream);
 
     // 2. Build expert-sorted group worklist when M > 1 (or non-fast-M1 path)
     at::Tensor group_expert, group_start, group_count, sorted_routes, inv_routes, num_groups_and_active;
@@ -1820,12 +1832,12 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
         launch_quantize<false>(reinterpret_cast<const __nv_bfloat16*>(w13_out.data_ptr()),
                                qi.data_ptr<uint8_t>(), sfi.data_ptr<uint8_t>(), ai.data_ptr<float>(),
                                nullptr, nullptr, na_ptr,
-                               total_routes, int(top_k), int(n), int(terms), x.get_device(), stream);
+                               total_routes, int(top_k), int(n), int(terms), stream);
     } else {
         launch_quantize<true>(reinterpret_cast<const __nv_bfloat16*>(w13_out.data_ptr()),
                               qi.data_ptr<uint8_t>(), sfi.data_ptr<uint8_t>(), ai.data_ptr<float>(),
                               fast_m1 ? pad_ptr : nullptr, nullptr, na_ptr,
-                              total_routes, int(top_k), int(n), int(terms), x.get_device(), stream);
+                              total_routes, int(top_k), int(n), int(terms), stream);
     }
 
     // 5. Single-stream GPU-routed w2 projection -> route_out [R, K] BF16
