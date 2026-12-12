@@ -12982,7 +12982,8 @@ The serving plugin connects the producer to actual vLLM operations:
 - The HTTP plugin observes the initialized server tokenizer through `engine_client.get_tokenizer()`.
 
 Enable the HTTP plugin with `VLLM_PLUGINS=tessera,tessera_endpoint_witness`.
-Set `TESSERA_ENDPOINT_WITNESS_ROOT` to the public receipt directory on every serving node.
+Set `TESSERA_ENDPOINT_WITNESS_ROOT` to the public receipt directory on every serving node before startup.
+The plugin registers the HTTP route only when this variable has a nonempty value.
 The inspected runtime is vLLM `0.30.1rc1.dev336+gaf5b4857e.d20260929`.
 The HTTP boundary uses its public endpoint-plugin interface.
 It adds no separate engine transport and starts no rank.

@@ -451,6 +451,8 @@ class EndpointWitnessPlugin:
     required_tasks = ("generate",)
 
     def attach_router(self, app):
+        if not os.environ.get("TESSERA_ENDPOINT_WITNESS_ROOT"):
+            return
         from fastapi import Request
         from fastapi.responses import JSONResponse
 
