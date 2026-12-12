@@ -3174,6 +3174,7 @@ def encode_units(
     refit_lut_exact: bool = False,
     refit_coupled_landing: bool | str = False,
     row_weight: "Sequence[torch.Tensor | None] | None" = None,
+    _verification_scales: list | None = None,
 ) -> "list[EncodedUnit]":
     """Encode ``len(weights)`` same-shape Linears through ONE trellis schedule.
 
@@ -3345,6 +3346,7 @@ def encode_units(
             row_weight=row_weight_[i],
             _ldl_checked=ldl_checked,
             _deferred_sse=deferred_sse,
+            _verification_scales=_verification_scales,
             _shared_tables=shared_tables,
             _batched=count > 1,
         )
@@ -3402,6 +3404,7 @@ def _encode_unit_steps(
     _ldl_checked: bool = False,
     _deferred_sse: "list[torch.Tensor] | None" = None,
     _shared_tables: "dict | None" = None,
+    _verification_scales: list | None = None,
     _batched: bool = False,
 ):
     """``encode_unit``'s body as a generator: every trellis pass is yielded.
@@ -4124,6 +4127,9 @@ def _encode_unit_steps(
         ).reshape(rows, cols)
     else:
         reconstructed = units * final_scale
+    if _verification_scales is not None:
+        # Keep the compact scale that priced the final codes, including releases.
+        _verification_scales.append((final_scale, final_scale_repeat))
     error = work - reconstructed
     if fitted is not None:
         error = undo_diagonals(error, fitted)
