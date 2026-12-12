@@ -32,7 +32,7 @@ def _routed_window_classes(
     parameters = dict(words=words, tables=tables, inits=inits, has_inits=has_inits, wscales=wscales,
         runs=runs, bdescs=bdescs, tile_words=tile_words, slot_words=slot_words, piece_major=piece_major)
     widths = routed_class_dispatch.declared_route_widths(kernel, tokens, issue_order, parameters)
-    routing = routed_class_dispatch._routing_tables(expert_ids, routing_weights, ends[-1], x.device, widths)
+    routing = routed_class_dispatch._routing_tables(expert_ids, routing_weights, ends[-1], x.device, widths, lambda: kernel.module)
     xq, a1 = kernel.prepare_input(x, None, tokens, family, x.device)
     act = torch.empty((routing.routes, inter), dtype=torch.bfloat16, device=x.device)
     args = dict(parameters=parameters, starts=starts, ends=ends, issue_order=issue_order,

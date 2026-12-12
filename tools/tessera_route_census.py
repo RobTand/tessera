@@ -849,7 +849,7 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                                  draft_declared, draft_structures, target_identities, phase_regimes,
                                  mode, policy_prefixes, contract_for, expected,
                                  symbol_base, shape_problem, phase_plan=None,
-                                 declared_contracts=None):
+                                 declared_contracts=None, platform=None):
     """Validate compact draft RPC observations without an engine or device.
 
     The output keeps original source ownership and actual draft module names
@@ -954,7 +954,8 @@ def validate_draft_route_records(observations_by_phase, *, source_to_module,
                            or shape_problem(record.get("shape"), phase_regimes[phase]))
                 if problem is not None:
                     problems.append(f"{tag}: {name}: {problem}")
-                wanted = expected(family, phase_regimes[phase], kind, want_contract)
+                wanted = _record_pairs(record, family, phase_regimes[phase], kind, want_contract,
+                                       mode, platform, False, expected)
                 symbol = (symbol_base(record.get("symbol", ""))
                           if kind == "moe" else record.get("symbol"))
                 if (symbol, record.get("decoder")) not in wanted:
@@ -1709,32 +1710,28 @@ def required_decoder_coverage(tessera_by_phase, required):
     return block, problems
 
 
-def expected_pairs(family, regime, kind, activation_contract=None, *, compiled, platform):
-    """The ``(symbol, decoder)`` pairs a module of ``family`` may report.
+def expected_pairs(family, regime, kind, activation_contract=None, *, compiled, platform, m=None, mode=None):
+    """Use the same launch selection as the offline plan."""
+    from tessera.serving.scheme import census_launch_pairs
 
-    Module level so the census's own tests can read it without driving a
-    serve.  Every set comes from the route that owns the dispatch -- never a
-    second spelling here.  A routed expert stack is not its family's dense
-    route, so ``kind == "moe"`` reads the expert route's set; the NVFP4 native
-    stack's fused pair is experimental, and ``launch_pairs``' default view
-    keeps the cell validator on the attested dispatch.
-    """
-    from tessera.serving import (
-        bf16_route, fp8_gemv, moe_route, nvfp4_moe_route, nvfp4_route)
-    from tessera.serving.scheme import TESSERA_BF16, TESSERA_FP8, TESSERA_NVFP4
-
-    from tessera.serving.scheme import launch_pairs
-
-    if kind == "moe":
-        pairs = (nvfp4_moe_route.census_expected(compiled=compiled, platform=platform)
-                 if family == TESSERA_NVFP4 else
-                 moe_route.census_expected(compiled=compiled, platform=platform, family=family))
-    else:
-        route = {TESSERA_FP8: fp8_gemv, TESSERA_BF16: bf16_route, TESSERA_NVFP4: nvfp4_route}[family]
-        pairs = route.census_expected(compiled=compiled, platform=platform)
-    return pairs[regime] & launch_pairs(
+    return census_launch_pairs(
         family, structure="routed_moe" if kind == "moe" else "dense", regime=regime,
-        activation_contract=activation_contract, platform=platform, include_experimental=True)
+        activation_contract=activation_contract, execution_mode="compiled" if compiled else "eager",
+        platform=platform, m=m, mode=mode)
+
+
+def _record_pairs(record, family, regime, kind, operator, mode, platform, compiled, expected, *, narrow=False):
+    """Replay supplied expectations or select launches for the observed token count."""
+    if expected is not None:
+        pairs = expected(family, regime, kind, operator)
+        if not narrow:
+            return pairs
+    try:
+        m = None if compiled else parse_eager_shape(record.get("shape"))[0]
+    except ValueError:
+        return set()
+    actual = expected_pairs(family, regime, kind, operator, compiled=compiled, platform=platform, m=m, mode=mode)
+    return actual if expected is None else pairs & actual
 
 
 def identity_topology_problems(identities, *, require_world_size=False, ordered=False,
@@ -1810,7 +1807,7 @@ def reply_count_problems(world_size, phases_by_rank, refusals_by_rank):
 def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank, declared,
                                  declared_rungs, phase_plan, mode, platform, runtime_image,
                                  execution_mode, compiled, compilation_config=None,
-                                 cells, contract_for, expected,
+                                 cells, contract_for, expected=None,
                                  symbol_for, symbol_base, families_by_route, policy_prefixes,
                                  allow_fallback_decoder=False, expect_modules=None,
                                  required_lanes=(), lane_decoders=None, manifest_lanes=(),
@@ -1833,7 +1830,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
     capture (``main``), because a replay writes no record.
     """
     from tessera.metadata import module_activation_contract
-    from tessera.serving.dispatch_spec import STRUCTURE_DENSE, launch_pairs
+    from tessera.serving.dispatch_spec import STRUCTURE_DENSE
     from tessera.serving.census import (
         STRUCTURE_BY_RECORD_KIND, join_rank_histograms, lane_engagement, phase_histogram, routed_group_problems)
     from tessera.serving.scheme import eager_regime_problem
@@ -1909,17 +1906,8 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                     problems.append(f"{tag}{phase}: {name} contract={r['contract']!r} != {operator!r}")
                 if r["policy"] != f"{family}:{mode}":
                     problems.append(f"{tag}{phase}: {name} policy={r['policy']!r} != declared {family}:{mode}")
-                # The (symbol, decoder) pair, not each half alone: the streamed FP8
-                # route reports the GEMV pair wherever the lane prepared and the
-                # kernel-decoded tile under the stock GEMM above the lane's max M
-                # (``fp8_gemv.census_expected`` owns the sets), and a half-wise
-                # comparison would read either half as a refusal on every module
-                # that legitimately took the other launch.
-                want = expected(family, phase_regimes[phase], kind, operator)
-                if not trace and scheme:
-                    want = want & launch_pairs(
-                        family, structure=structure, regime=phase_regimes[phase],
-                        mode=mode, platform=platform, activation_contract=operator, include_experimental=True)
+                want = _record_pairs(r, family, phase_regimes[phase], kind, operator, mode, platform,
+                                     trace, expected, narrow=not trace and bool(scheme))
                 # The expert route's symbol carries the backend the RUNTIME picked
                 # (``...modular_kernel:TRITON``), which no expectation of ours may
                 # pin; the entry point is what this compares and the histogram
@@ -2051,7 +2039,7 @@ def validate_census_observations(*, phases_by_rank, identities, refusals_by_rank
                 expected=expected, symbol_base=symbol_base,
                 shape_problem=eager_regime_problem,
                 phase_plan=dict(phase_plan, expected_m=draft_expected_m),
-                declared_contracts=draft_module_contracts))
+                declared_contracts=draft_module_contracts, platform=platform))
         problems.extend(draft_problems)
         draft_agreement, draft_agreement_problems = all_structure_agreement(
             draft_phase_records, cells=() if (invalid_topology or draft_invalid_credit) else cells,
@@ -2458,37 +2446,6 @@ def _run_census(args, checkpoint):
     # the routes.  The dense NVFP4 dispatch no longer calls this symbol; the
     # fused kernel does.
     symbol_for = {family: ROUTES[family]["gemm_symbol"] for family in TESSERA_FAMILIES}
-    # The streamed FP8 route serves two launches where the lane prepared: the
-    # window GEMV, which BOTH regimes may report (the one-row forward always
-    # takes it, and so does the two-row tile), and the kernel-decoded tile
-    # under ``_scaled_mm``, which only the batch regime can -- it is the
-    # branch ``decode_is_gemv`` refuses, and every M that refuses is above one
-    # row.  Where the lane did not prepare, the torch window decode, at any M.
-    # The streamed BF16 route is the same shape over ``torch.mm``.  The NVFP4
-    # dense route stamps its fused ``(a4_span2_gemm, native_span2_gemm)`` pair
-    # at every M, and the native NVFP4 expert stack its grouped pair.  The
-    # pairs each regime may report live where the dispatch lives (the routes'
-    # own ``census_expected``), not in a second spelling here.
-    # PER ``(platform, family)``: on a platform whose contract entry executes
-    # null for a family, nothing of that family loads, so the expectation is
-    # the empty set and any record is a disagreement (``census.platform_
-    # expectation``).  On sm_121 and on any platform the contract has not
-    # reached, these are the sets they always were.
-    #
-    # A ROUTED EXPERT STACK IS NOT ITS FAMILY'S DENSE ROUTE.  The stack serves
-    # under the same family (same wire, same activation contract) and a
-    # different dispatch, so the expectation is taken from the route that owns
-    # it -- ``moe_route.census_expected`` for FP8 and BF16, ``nvfp4_moe_route`` for the
-    # native NVFP4 stack -- which also says why the FP8 symbol is compared
-    # without the runtime's backend suffix and why no contract cell publishes
-    # the native pairs yet.  ``expected_pairs`` (module level, tested) holds
-    # this routing; the closure below only binds this serve's arguments.
-    def _expected(family, regime, kind, operator):
-        return expected_pairs(family, regime, kind, operator,
-                              compiled=torch_trace_active(
-                                  compiled=args.compiled,
-                                  compilation_config=args.compilation_config),
-                              platform=served_platform)
     missing = sorted(set(TESSERA_FAMILIES) - (set(contract_for) & set(decoder_for)))
     if missing:
         raise SystemExit(
@@ -2735,7 +2692,7 @@ def _run_census(args, checkpoint):
         compiled=args.compiled, compilation_config=args.compilation_config,
         graph_mode=args.graph_mode,
         cells=load_serving_contract()["lane_eligibility"]["cells"],
-        contract_for=contract_for, expected=_expected, symbol_for=symbol_for,
+        contract_for=contract_for, symbol_for=symbol_for,
         symbol_base=moe_route.census_symbol_base,
         families_by_route=PAYLOAD_FAMILY_BY_ROUTE, policy_prefixes=prefixes,
         allow_fallback_decoder=args.allow_fallback_decoder,

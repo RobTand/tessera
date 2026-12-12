@@ -883,10 +883,13 @@ def test_the_dense_launch_table_is_the_launch_apply_makes(monkeypatch):
                             include_experimental=True) == set(module.DENSE_LAUNCHES), route
         for regime in ("decode", "batch"):
             for mode in ("resident", "streamed"):
+                expected = set(module.DENSE_LAUNCHES)
+                if mode == "streamed":
+                    expected -= resident_only
+                elif regime == "decode" and module is fp8_route:
+                    expected.remove(module.DENSE_DECODE_ONCE_LAUNCH)
                 assert launch_pairs(route, structure=STRUCTURE_DENSE, regime=regime,
-                                    mode=mode, include_experimental=True) == set(
-                    module.DENSE_LAUNCHES) - (resident_only if mode == "streamed" else set()), (
-                    route, regime, mode)
+                                    mode=mode, include_experimental=True) == expected, (route, regime, mode)
 
     # ...and it BITES.  Put back a launch no ``apply`` makes -- the shape the
     # table was in before this commit -- and the check fails.  The DRIVER is

@@ -790,7 +790,7 @@ def test_dense_op_refuses_bad_module_launch_on_value_family(bad, monkeypatch):
 
     monkeypatch.setenv(rf.ENV_DENSE_MODULE, bad)
     called = []
-    monkeypatch.setattr(rf, "dense_forward", lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(rf, "_dense_forward", lambda *a, **kw: called.append(a))
     empty = torch.empty(0)
     with pytest.raises(GrammarError, match="TESSERA_DENSE_MODULE_LAUNCH"):
         native_window._run_dense(
@@ -811,7 +811,8 @@ def test_dense_module_launch_groups_mixed_rung_sibling_roles(two_term, monkeypat
     monkeypatch.setenv(rf.ENV_DENSE_MODULE, "1")
     calls = []
 
-    def fake_forward(roles, x, a_scale, out):
+    def fake_forward(roles, x, a_scale, out, **options):
+        assert options == dict(fixup=True, two_term=two_term)
         first = roles[0]
         for role in roles:
             if (role.cols, role.tile_words, role.slot_words) != (first.cols, first.tile_words, first.slot_words):
@@ -822,7 +823,7 @@ def test_dense_module_launch_groups_mixed_rung_sibling_roles(two_term, monkeypat
             out.narrow(1, off, role.rows).fill_(float(role.tile_words))
             off += role.rows
 
-    monkeypatch.setattr(rf, "dense_forward_roles_t2" if two_term else "dense_forward_roles", fake_forward)
+    monkeypatch.setattr(rf, "_dense_roles", fake_forward)
     if two_term:
         monkeypatch.setattr(
             rf, "quantize_e4m3_two_term_packed",
@@ -857,6 +858,24 @@ def test_dense_module_launch_groups_mixed_rung_sibling_roles(two_term, monkeypat
     )
     assert calls == [[(128, 512, 8), (64, 512, 8), (64, 512, 8)]]
     assert torch.all(out_uniform == 512.0)
+
+
+@pytest.mark.parametrize("model", [rf.dense_k_split_bandwidth, rf.dense_k_split_makespan])
+def test_dense_split_reuses_a_bounded_cache(model):
+    model.cache_clear()
+    assert model(1, 6144, 4096, 48) == model(1, 6144, 4096, 48) == 1
+    assert model.cache_info().hits == 1 and model.cache_info().maxsize is not None
+
+
+@pytest.mark.parametrize("field", ["x", "a_scale"])
+def test_dense_op_checks_borrowed_inputs_before_empty_return(field):
+    from tessera.serving import native_window
+
+    x, scale = torch.empty(0, 128), torch.empty(0)
+    with pytest.raises(GrammarError, match=field + ".*negative view"):
+        native_window._run_dense(x._neg_view() if field == "x" else x,
+                                 scale._neg_view() if field == "a_scale" else scale,
+                                 *([[]] * 10), 128, True, two_term=False)
 
 
 def test_the_k_split_model_is_the_makespan_model():

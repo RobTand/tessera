@@ -21,8 +21,9 @@ from .short_conv_profile import install_short_conv_profile_output
 from .scheme import MODES
 from .residency import layer_resident_tensors
 from ..kernel_a4 import a4_quantize_activation
-from ..routed_fused_e2m1 import (DenseE2M1Role, DenseE2M1RoleT2, dense_forward_quantized,
-                                 dense_forward_quantized_t2, dense_k_split, e2m1_tail, prepare_dense_roles)
+from ..kernel_buffers import require_resolved
+from ..routed_fused_e2m1 import (DenseE2M1Role, DenseE2M1RoleT2, _dense_forward_quantized,
+                                 _dense_forward_quantized_t2, dense_k_split, e2m1_tail, prepare_dense_roles)
 from .dispatch_spec import DENSE_WINDOW_NVFP4_T2
 from .scheme import (FUSED_WINDOW_DENSE_E2M1_SYMBOL, GROUP_SIZE, ROUTES, STRUCTURE_DENSE,
                      TESSERA_NVFP4, e2m1_shape_reason, launch_pairs,
@@ -93,17 +94,19 @@ def blocked_scales(plane: torch.Tensor) -> torch.Tensor:
 
 
 def _project(x, gs, rows, tile_words, slot_words, words, codes, init, has_init, plane, lut, scales, runs, desc):
+    require_resolved(x, "x")
+    require_resolved(gs, "gs")
     y = x.new_empty((x.shape[0], sum(rows)), dtype=torch.bfloat16)
     if not x.shape[0]:
         return y
     if gs is None:
         from .nvfp4_quant import quantize_nvfp4_multi_term_cuda
 
-        quantized = quantize_nvfp4_multi_term_cuda(x.resolve_neg().contiguous(), 2)
-        forward = dense_forward_quantized_t2
+        quantized = quantize_nvfp4_multi_term_cuda(x.contiguous(), 2)
+        forward = _dense_forward_quantized_t2
     else:
         quantized = a4_quantize_activation(x.contiguous(), gs)
-        forward = dense_forward_quantized
+        forward = _dense_forward_quantized
     first = 0
     for i, width in enumerate(rows):
         weights = dict(rows=width, cols=init[i].shape[1], words=words[i], codes=codes[i], init=init[i],

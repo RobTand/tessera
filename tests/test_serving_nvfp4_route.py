@@ -427,8 +427,8 @@ def test_each_dense_role_launches_at_the_modelled_k_split(monkeypatch, two_term)
     def forward(role, *quantized, k_split=1, out):
         seen.append((role.rows, k_split))
 
-    monkeypatch.setattr(route, "dense_forward_quantized_t2", forward)
-    monkeypatch.setattr(route, "dense_forward_quantized", forward)
+    monkeypatch.setattr(route, "_dense_forward_quantized_t2", forward)
+    monkeypatch.setattr(route, "_dense_forward_quantized", forward)
     monkeypatch.setattr(nvfp4_quant, "quantize_nvfp4_multi_term_cuda", lambda x, terms: ())
     monkeypatch.setattr(route, "a4_quantize_activation", lambda x, gs: ())
     cols, rows = 2048, [512, 2048]          # shared gate rows, then a role of 8 blocks
@@ -443,3 +443,12 @@ def test_each_dense_role_launches_at_the_modelled_k_split(monkeypatch, two_term)
                        rows, tile_words, [1, 1], words, words, init, words, words, words,
                        [torch.ones(1)] * len(rows), words, words)
         assert seen == want, (m, seen)
+
+@pytest.mark.parametrize("field", ["x", "gs"])
+def test_project_checks_borrowed_inputs_before_empty_return(field):
+    from tessera import routed_fused_e2m1 as fe
+
+    x, gs = torch.empty(0, 128), torch.ones(())
+    with pytest.raises(fe.GrammarError, match=field + ".*negative view"):
+        route._project(x._neg_view() if field == "x" else x,
+                       gs._neg_view() if field == "gs" else gs, *([[]] * 12))

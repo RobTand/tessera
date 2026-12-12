@@ -649,6 +649,7 @@ Uniform and mixed routed owners use the released mandatory native class path.
 That path keeps raw BF16 values and FP32 row scales separate through each dot.
 A plain BF16 stock checkpoint remains a derived control, not a Tessera compute path.
 The E4M3 decode-once helper uses the existing bundle family without an arithmetic selector.
+Only TCQ writes completion bits. The WINDOW encoder expands one zero across the read-only completion plane.
 
 The routed-pair oracle reads raw BF16 values and separate FP32 row scales.
 Its FP64 reference applies the scale after the dot and reads decoder names from telemetry.
@@ -679,6 +680,8 @@ Re-stamped 2026-10-07 for issue #1036.
 The repository owns the serving Dockerfile, image job and source patch files under `images/serving`.
 The Qwen4 image patch matches GDN constituent names at the parameter separator.
 An already fused QKVZ or BA parameter keeps its checkpoint name and carries no constituent shard ID.
+Before loading Qwen4 GDN wires, the plugin checks both name mappers and the reviewed attention source SHA-256.
+If either check fails, it names the serving image from the Qwen4 construction entry.
 The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.
@@ -2091,7 +2094,8 @@ It replaces the per-layer chain of fills, `scatter_add_`, CUB scans, the stable 
 One CTA counts each expert, scans the offsets and each width's prefix with one warp each, then places the routes chunk by chunk with `__match_any_sync` ranks.
 Each thread loads its route of the next chunk before it places the current one, so a chunk takes two barriers and no global load waits between them (tessera#2550).
 The torch body of `_routing_tables` is the bitwise reference: `tests/test_route_worklist.py` compares every plane, `rw_sorted` through its int32 view, in eager and in graph replay.
-CPU routes, HIP and bindings without the entry (register-direct, RDNA) take the torch body. `tessera::routed_window_classes` (the mixed-class custom op) also keeps it.
+The registered mixed WINDOW and register-direct operators use the worklist from their CUDA token reduction library.
+CPU routes and bindings without this library keep the torch path.
 The worklist serves up to `WORKLIST_EXPERTS_MAX` = 1228 experts: the shared memory a block takes without an opt-in, at 40 bytes per expert. A layer with more experts takes the torch body.
 The uniform forward does not read class tables or class-prefix starts, and it does not fork dispatch streams.
 The mandatory artifact metadata and inverse remap remain. The decoder and resident byte price do not change.
@@ -3764,8 +3768,10 @@ See [the CPU interface](design/native-census-planning.md#timing-evidence-require
 
 Re-stamped 2026-09-29 for the CPU census planning slice (Refs #689).
 `tools/plan_native_census.py` binds explicit rank-local scopes to the packaged
-contract and shared dispatch registry, with stable scope IDs. Its versioned
-plans are explicitly unexecuted and unqualified, not device receipts or cells.
+contract and shared dispatch registry, with stable scope IDs.
+The plan and live census select launches by activation contract, execution mode, residency, platform and M.
+They include experimental launches. Only eager resident E4M3 T1 batches with M ≥ 256 can use decode-once.
+Plans give no device qualification.
 No GPU execution, runtime admission, reader range, wire, or numerical behavior
 changes. See [the planning interface](design/native-census-planning.md).
 
@@ -8967,7 +8973,9 @@ The decoder reads the packed WINDOW words directly; no whole-weight stock
 tile or generic FP8/BF16 substitute exists on this route.
 
 Dense T1 intake prepares `DenseE2M1Role` objects. The forward quantizes the
-activation once, then calls `dense_forward_quantized` for each role.
+activation once, then calls `_dense_forward_quantized` for each role.
+The E2M1 and WINDOW plugin paths check borrowed activations and scales for lazy negation before the empty return.
+They allocate their own outputs and counters. Public dense entries also check caller buffers for overlap before any write.
 Dense preparation checks the column order within each rate run. Each role writes into its own output view, including empty batches.
 The roles retain separate LUTs and share one frozen four-byte activation global for quantization and all epilogue ratios.
 The shared `scheme.e2m1_shape_reason` rule checks whole and rank-local
@@ -12981,7 +12989,8 @@ The serving plugin connects the producer to actual vLLM operations:
 - The HTTP plugin observes the initialized server tokenizer through `engine_client.get_tokenizer()`.
 
 Enable the HTTP plugin with `VLLM_PLUGINS=tessera,tessera_endpoint_witness`.
-Set `TESSERA_ENDPOINT_WITNESS_ROOT` to the public receipt directory on every serving node.
+Set `TESSERA_ENDPOINT_WITNESS_ROOT` to the public receipt directory on every serving node before startup.
+The plugin registers the HTTP route only when this variable has a nonempty value.
 The inspected runtime is vLLM `0.30.1rc1.dev336+gaf5b4857e.d20260929`.
 The HTTP boundary uses its public endpoint-plugin interface.
 It adds no separate engine transport and starts no rank.

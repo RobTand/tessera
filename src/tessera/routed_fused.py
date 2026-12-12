@@ -1780,6 +1780,7 @@ def _partial_bytes(s, m, rows, two_term):
     return 2 * s * m * rows * (8 if two_term else 4) if s > 1 else 0
 
 
+@functools.lru_cache(maxsize=128)
 def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
                             blocks: "int | None" = None, two_term: bool = False, bm1: int = BM,
                             block_rows: int = BN, split_max: "int | None" = None,
@@ -1812,6 +1813,7 @@ def dense_k_split_bandwidth(m: int, rows: int, cols: int, sms: int, *, tile_word
     return best_s
 
 
+@functools.lru_cache(maxsize=128)
 def dense_k_split_makespan(m: int, rows: int, cols: int, sms: int, *, tile_words: "int | None" = None,
                            blocks: "int | None" = None, two_term: bool = False, bm1: int = BM) -> int:
     """How many ways to split K for one launch at ``m`` rows: the makespan
@@ -1878,6 +1880,10 @@ def dense_forward(role: FusedDenseWindowRole, x: torch.Tensor, a_scale: "torch.T
     """
     slot = counter if counter.numel() == 1 else counter[:1]
     _require_dense_buffers((role,), x, a_scale, out, slot)
+    _dense_forward(role, x, a_scale, out, slot, zeroed=zeroed)
+
+
+def _dense_forward(role, x, a_scale, out, slot, *, zeroed):
     m = int(x.shape[0])
     if m == 0:
         return
@@ -1925,16 +1931,19 @@ def dense_forward_roles(roles: "list[FusedDenseWindowRole]", x: torch.Tensor, a_
     counts are one int32 buffer zeroed in-stream here, and the workspace is
     the caching allocator's, so a captured forward replays.
     """
+    _require_dense_buffers(roles, x, a_scale, out, None)
     _dense_roles(roles, x, a_scale, out, fixup=fixup, two_term=False)
 
 
 def dense_forward_roles_t2(roles, x, a_scale, out, *, fixup=True, executed=None):
     """Run packed high and low codes through the same MMA tile for each role."""
+    _require_dense_buffers(roles, x, a_scale, out, None, executed)
     _dense_roles(roles, x, a_scale, out, fixup=fixup, two_term=True, executed=executed)
 
 
 def dense_forward_t2(role, x, a_scale, out, counter, *, zeroed=False, executed=None):
     """Run one role with external split reduction and a caller-owned work counter."""
+    _require_dense_buffers((role,), x, a_scale, out, counter, executed)
     _dense_roles([role], x, a_scale, out, fixup=False, two_term=True,
                  counter_slot=counter, zeroed=zeroed, executed=executed)
 
@@ -1948,7 +1957,6 @@ def _dense_roles(roles, x, a_scale, out, *, fixup, two_term, counter_slot=None, 
             raise ValueError("dense_forward_roles takes roles of one E4M3 library")
         if (role.cols, role.tile_words, role.slot_words) != (first.cols, first.tile_words, first.slot_words):
             raise ValueError("the roles of one launch share cols, tile_words and slot_words (one rung)")
-    _require_dense_buffers(roles, x, a_scale, out, counter_slot, executed)
     lib = load_for_device(x.device, _ext, first.library)
     if two_term:
         if x.ndim != 3 or x.shape[0] != 2 or x.shape[2] != first.cols:

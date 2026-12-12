@@ -70,7 +70,7 @@ from ..grammar import require_column_groups, vocab_parallel_rows
 
 from ..metadata import (
     BF16_ACTIVATION_CONTRACT, FP8_ACTIVATION_CONTRACT, FP8_T2, NVFP4_ACTIVATION_CONTRACT, NVFP4_T2,
-    FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
+    DECODE_ONCE_MIN_M, FUSED, GLM_FUSED, QWEN4_FUSED, TESSERA_FAMILIES, decide_lane_requirements, module_activation_contract, routed_native_library,
 )
 from ..rdna_regdirect_launch import RDNA_REGDIRECT_PLATFORMS
 from .dispatch_spec import (
@@ -148,6 +148,7 @@ __all__ = [
     "regime_of_m",
     "route_launches",
     "launch_pairs",
+    "census_launch_pairs",
     "qualification_launch_pairs",
     "routed_class_launch_pair",
     "HISTORICAL_QUALIFIED_LAUNCHES",
@@ -175,6 +176,23 @@ __all__ = [
     "stack_effective_rungs",
     "parse_tessera_expert_blob",
 ]
+
+
+def census_launch_pairs(route, *, activation_contract, execution_mode, m, regime, platform,
+                        structure=STRUCTURE_DENSE, mode=None, contract=None):
+    """Select current launches for a census. A regime alone covers all its token counts."""
+    from .contract import PAYLOAD_FAMILY_BY_ROUTE, platform_backs
+
+    if platform and not platform_backs(PAYLOAD_FAMILY_BY_ROUTE[route], platform, contract,
+                                       activation_contract=activation_contract):
+        return set()
+    pairs = launch_pairs(route, structure=structure, regime=regime, mode=mode, platform=platform,
+                         activation_contract=activation_contract, include_experimental=True)
+    if execution_mode == "compiled":
+        pairs -= EAGER_ONLY_LAUNCHES
+    if m is not None and m < DECODE_ONCE_MIN_M:
+        pairs = {pair for pair in pairs if pair[0] != DECODE_ONCE_DENSE_SYMBOL}
+    return pairs
 
 
 def is_tessera_scheme(scheme: Any) -> bool:

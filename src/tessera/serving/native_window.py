@@ -80,6 +80,7 @@ import torch
 
 from ..compact_prep import DENSE_WINDOW_RATE_MAX, prepare_window_compact
 from .. import routed_window_op  # noqa: F401 - Register tessera::routed_window_classes with Torch.
+from ..kernel_buffers import require_resolved
 from ..unit_codec import CompactWire
 from .backend import uses_fp16_e4m3_operands
 from .scheme import (DENSE_WINDOW_FP8_F16, DENSE_WINDOW_FP8_E4M3MMA_T2, DENSE_WINDOW_FP8_T2, FUSED_WINDOW_DENSE_T2_SYMBOL,
@@ -238,6 +239,8 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
                role_rows, tile_words, slot_words, cols, family_e4m3, *, two_term):
     from .. import routed_fused as rf
 
+    require_resolved(x, "x")
+    require_resolved(a_scale, "a_scale")
     module_launch = rf.dense_module_launch_enabled()
     family = "e4m3" if family_e4m3 else "value"
     m = int(x.shape[0])
@@ -261,7 +264,6 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
         # contiguous same-rung launches so mixed-rung modules (e.g. q/k/v)
         # still run under module launch without weakening dense_forward_roles
         # (tessera#2941).
-        forward = rf.dense_forward_roles_t2 if two_term else rf.dense_forward_roles
         offset = 0
         start = 0
         while start < len(roles):
@@ -271,7 +273,7 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
                 end += 1
             group = roles[start:end]
             rows = sum(r.rows for r in group)
-            forward(group, x, a_scale, out.narrow(1, offset, rows))
+            rf._dense_roles(group, x, a_scale, out.narrow(1, offset, rows), fixup=True, two_term=two_term)
             offset += rows
             start = end
         return out
@@ -280,9 +282,12 @@ def _run_dense(x, a_scale, words, tables, inits, has_inits, wscales, runs, bdesc
     # the eager forward's time.
     counter = torch.zeros(len(role_rows), dtype=torch.int32, device=x.device)
     offset = 0
-    forward = rf.dense_forward_t2 if two_term else rf.dense_forward
     for i, role in enumerate(roles):
-        forward(role, x, a_scale, out.narrow(1, offset, role.rows), counter[i:i + 1], zeroed=True)
+        view, slot = out.narrow(1, offset, role.rows), counter[i:i + 1]
+        if two_term:
+            rf._dense_roles([role], x, a_scale, view, fixup=False, two_term=True, counter_slot=slot, zeroed=True)
+        else:
+            rf._dense_forward(role, x, a_scale, view, slot, zeroed=True)
         offset += role.rows
     return out
 

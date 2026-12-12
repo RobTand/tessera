@@ -190,6 +190,24 @@ def test_gpu_resident_observations_bind_actual_device_bytes(tmp_path, monkeypatc
     with pytest.raises(ValueError, match="resident model bytes changed"):
         er.observe_worker(worker(model), "request")
 
+def test_witness_route_requires_a_root(monkeypatch):
+    routes = []
+    app = SimpleNamespace(add_api_route=lambda path, *a, **kw: routes.append(path))
+    api = types.ModuleType("fastapi")
+    api.Request = object
+    monkeypatch.setitem(sys.modules, "fastapi", api)
+    monkeypatch.setitem(sys.modules, "fastapi.responses", SimpleNamespace(JSONResponse=object))
+    plugin = er.EndpointWitnessPlugin()
+    monkeypatch.delenv("TESSERA_ENDPOINT_WITNESS_ROOT", raising=False)
+    plugin.attach_router(app)
+    monkeypatch.setenv("TESSERA_ENDPOINT_WITNESS_ROOT", "")
+    plugin.attach_router(app)
+    assert routes == []
+    monkeypatch.setenv("TESSERA_ENDPOINT_WITNESS_ROOT", "/witness")
+    plugin.attach_router(app)
+    assert routes == ["/tessera/endpoint-witness"]
+
+
 def test_public_plugin_joins_live_loader_state_and_server_tokenizer(tmp_path, monkeypatch):
     import asyncio
 
@@ -221,10 +239,10 @@ def test_public_plugin_joins_live_loader_state_and_server_tokenizer(tmp_path, mo
 
     app = fastapi.FastAPI()
     plugin = er.EndpointWitnessPlugin()
+    monkeypatch.setenv("TESSERA_ENDPOINT_WITNESS_ROOT", str(tmp_path / "public"))
     plugin.attach_router(app)
     app.state.engine_client = Engine()
     app.state.openai_serving_models = Models()
-    monkeypatch.setenv("TESSERA_ENDPOINT_WITNESS_ROOT", str(tmp_path / "public"))
 
     async def exercise():
         await plugin.init_state(app.state.engine_client, app.state, None)

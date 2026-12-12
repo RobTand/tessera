@@ -40,13 +40,17 @@ def _overlaps(out, tensor):
     return False
 
 
+def require_resolved(tensor, name):
+    if tensor is not None and tensor.is_neg():
+        raise GrammarError(f"{name} must not be a negative view")
+
+
 def require_kernel_buffers(inputs, **outputs):
     tensors = {name: t for name, t in inputs.items() if isinstance(t, torch.Tensor)}
     for name, out in outputs.items():
         if out is None:
             continue
-        if out.is_neg():
-            raise GrammarError(f"{name} must not be a negative view")
+        require_resolved(out, name)
         if out.numel():
             for field, tensor in tensors.items():
                 if tensor.device != out.device or not tensor.numel():
@@ -55,5 +59,4 @@ def require_kernel_buffers(inputs, **outputs):
                     raise GrammarError(f"{name} overlaps {field}")
         tensors[name] = out
     for name, tensor in tensors.items():
-        if tensor.is_neg():
-            raise GrammarError(f"{name} must not be a negative view")
+        require_resolved(tensor, name)
