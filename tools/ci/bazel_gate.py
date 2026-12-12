@@ -274,17 +274,28 @@ def population_query(architecture):
     return query
 
 
-def test_statuses(bep_path):
-    statuses = {}
-    if not bep_path.exists():
-        return statuses
-    for line in bep_path.read_text().splitlines():
+def test_events(bep_path):
+    """(per-label status, per-test budget warnings) from one invocation's build events.
+
+    Only the files that a testResult names are read: bazel-testlogs also holds outputs of older runs (#3019).
+    """
+    statuses, files = {}, set()
+    for line in bep_path.read_text().splitlines() if bep_path.exists() else ():
         event = json.loads(line)
         summary = event.get('id', {}).get('testSummary')
         if summary:
             statuses[canonical_label(summary['label'])] = event.get('testSummary', {}).get('overallStatus',
                                                                                            'NO_STATUS')
-    return statuses
+        for output in event.get('testResult', {}).get('testActionOutput', ()):
+            if output['name'] == 'test.outputs/budget_warnings.json':
+                if not output['uri'].startswith('file:///'):
+                    raise GateError('budget warnings are not in a local file: ' + output['uri'])
+                files.add((canonical_label(event['id']['testResult']['label']), output['uri']))
+    try:
+        return statuses, [{'label': label, **row} for label, uri in sorted(files) for row in json.loads(
+            Path(urllib.request.url2pathname(uri.removeprefix('file://'))).read_text())['warnings']]
+    except (OSError, ValueError, KeyError) as error:
+        raise GateError(f'cannot read the budget warnings: {error}') from error
 
 
 def canonical_label(label):
@@ -400,14 +411,14 @@ class Workspace:
             extra = (*extra, '--build_tests_only=false', '--test_tag_filters=-manual')
         bep = Path(tempfile.gettempdir(), f'{log_name}-bep.json')
         bep.unlink(missing_ok=True)
+        # Without path conversion, each testResult names its outputs by their file: URIs on this runner.
         self.last_test_exit = self.run(self.bazel, 'test', f'--config={config}', '--config=ci',
                  '--jobs=16', '--spawn_strategy=remote,local', '--keep_going',
                  f'--target_pattern_file={patterns}', f'--build_event_json_file={bep}',
-                 *diagnostic_logs(log_name), *extra,
+                 '--nobuild_event_json_file_path_conversion', *diagnostic_logs(log_name), *extra,
                  *[f'--build_metadata={key}={value}' for key, value in metadata.items()],
                  capture=False, check=False)
-        tests = sorted(set(targets).difference(build_targets)) if build_targets else targets
-        return test_statuses(bep), self.budget_warnings(tests)
+        return test_events(bep)
 
     def full_query(self):
         return self.run(self.bazel, 'query', '//...', '--output=xml', '--keep_going=false', '--lockfile_mode=error')
@@ -429,16 +440,6 @@ class Workspace:
                                                 target_dir)
         except (OSError, ValueError) as error:
             raise GateError(str(error)) from error
-
-    def budget_warnings(self, targets):
-        warnings = []
-        logs = ROOT / 'bazel-testlogs'
-        for label in targets:
-            package, _, name = label.removeprefix('//').partition(':')
-            for path in sorted(logs.glob(f'{package}/{name}/**/test.outputs/budget_warnings.json')):
-                for row in json.loads(path.read_text())['warnings']:
-                    warnings.append({'label': label, **row})
-        return warnings
 
     def build(self, targets, config, metadata, log_name):
         if not targets:

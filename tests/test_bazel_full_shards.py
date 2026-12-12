@@ -384,7 +384,6 @@ def test_runner_uses_pattern_files_and_retains_bazel_exit(tmp_path, monkeypatch,
 
     monkeypatch.setattr(gate.tempfile, 'gettempdir', lambda: str(tmp_path))
     monkeypatch.setattr(workspace, 'run', run)
-    monkeypatch.setattr(workspace, 'budget_warnings', lambda targets: [])
     plan = workspace.full_plan(['amd64'])
     assert set(plan['architectures']) == {'amd64'}
     part = workspace.full_shard_target('amd64', 0)
