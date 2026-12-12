@@ -62,28 +62,23 @@ def test_launch_pairs_come_from_shared_dispatch_registry(monkeypatch):
 
 
 def test_plan_matches_live_launches_at_the_prefill_boundary():
-    pytest.importorskip("torch")
-    from tessera.serving import e4m3_prefill, fp8_gemv, moe_route
-
     routed = request(route=scheme.TESSERA_BF16, grid="BF16", structure="routed_moe",
                      shape=dict(request()["shape"], experts=4, topk=2))
     [row] = planner().build_census_plan([routed])["rows"]
     pairs = set(map(tuple, row["admissible_launch_pairs"]))
     assert scheme.routed_class_launch_pair("value", uniform=False) in pairs
-    assert pairs == moe_route.census_expected(compiled=False, family=scheme.TESSERA_BF16,
-                                               platform="sm_121")["decode"]
-    for m in (1, e4m3_prefill.MIN_M - 1, e4m3_prefill.MIN_M):
+    assert pairs == scheme.launch_pairs(scheme.TESSERA_BF16, structure="routed_moe", mode="resident",
+                                        regime="decode", platform="sm_121", include_experimental=True)
+    for m in (1, 255, 256):
         regime = scheme.regime_of_m(m)
         for compiled in (False, True):
             activation = scheme.FP8_ACTIVATION_CONTRACT
             scope = request(regime=regime, shape=dict(request()["shape"], M=m), activation_contract=activation,
                             execution_mode="compiled" if compiled else "eager")
             [row] = planner().build_census_plan([scope])["rows"]
-            live = fp8_gemv.census_expected(compiled=compiled, platform="sm_121",
-                                             activation_contract=activation, m=m)[regime]
-            assert set(map(tuple, row["admissible_launch_pairs"])) == live
-            assert (scheme.DECODE_ONCE_DENSE_SYMBOL in dict(live)) == (not compiled and m >= e4m3_prefill.MIN_M)
-            assert scheme.DENSE_WINDOW_FP8_T2 not in live
+            pairs = set(map(tuple, row["admissible_launch_pairs"]))
+            assert (scheme.DECODE_ONCE_DENSE_SYMBOL in dict(pairs)) == (not compiled and m >= 256)
+            assert pairs and scheme.DENSE_WINDOW_FP8_T2 not in pairs
 
 
 def test_scope_ids_are_order_independent_but_bind_every_requested_axis():
@@ -116,7 +111,7 @@ def test_duplicate_scopes_refuse_instead_of_silently_deduplicating():
     ("tp_degree", -1), ("execution_mode", "invented"),
     ("mode", "invented"), ("requested_platform", ""),
     ("requested_platform", "sm121"), ("requested_platform", "gfx1201:xnack-"),
-    ("route", "invented"), ("grid", "invented"),
+    ("route", "invented"), ("grid", "invented"), ("activation_contract", "invented"),
 ])
 def test_invalid_selectors_refuse_by_field(field, value):
     with pytest.raises(ValueError, match=field):

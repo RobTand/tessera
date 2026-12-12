@@ -494,3 +494,51 @@ def test_routed_fp8_t2_serving(monkeypatch):
             changed = (apply().view(torch.int16) != want.view(torch.int16)).sum().item()
             assert changed > 0
             print(f"zero low term at {stage_rows} rows changed {changed} output elements")
+
+
+@pytest.mark.parametrize("window", [True, False], ids=["window", "regdirect"])
+def test_registered_operator_uses_native_tables(monkeypatch, window):
+    from types import SimpleNamespace
+    from tessera import regdirect_op, regdirect_routed, routed_class_dispatch as rcd, routed_window_op
+
+    ids = torch.tensor([[2, 0], [2, 2], [1, 0]], dtype=torch.int32)
+    rw = torch.tensor([[0.5, -0.0], [1.0, 2.0], [3.0, 4.0]])
+    ref = rcd._routing_tables(ids, rw, 4, ids.device, (2,))
+    calls = []
+
+    def worklist(indices, weights, experts, widths):
+        calls.append((experts, widths))
+        assert torch.equal(indices, ids) and torch.equal(weights, rw)
+        return (torch.tensor([0, 2, 3, 6, 6, 1, 5, 4, 0, 2, 3, 0, 1, 2, 4, 4, 0, 0], dtype=torch.int32),
+                torch.tensor([-0., 4., 3., .5, 1., 2.]))
+
+    lib = SimpleNamespace(WORKLIST_EXPERTS_MAX=4, route_worklist=worklist)
+    kernel = SimpleNamespace(module=lib, work_shape=lambda *a: (2, 1), prepare_input=lambda *a: (a[0], None))
+    resources = rcd._make_dispatch_resources(ids.device, kernel)
+    key = rcd._retain_dispatch_resources(resources)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is ids))
+    monkeypatch.setattr(rf, "load_for_device", lambda device, ext, name: lib)
+
+    class Captured(Exception):
+        pass
+
+    def capture(mode, x, scale, routing, **kwargs):
+        assert calls == [(4, [2])]
+        assert torch.equal(ref.offsets, routing.offsets)
+        assert torch.equal(ref.flat_sorted, routing.flat_sorted)
+        assert torch.equal(ref.rw_sorted.view(torch.int32), routing.rw_sorted.view(torch.int32))
+        assert torch.equal(ref.superblocks(2), routing.superblocks(2))
+        assert routing.claims.tolist() == [0, 0]
+        raise Captured
+
+    monkeypatch.setattr(rcd, "dispatch_class_projection", capture)
+    x = torch.ones(3, 8)
+    with pytest.raises(Captured):
+        if window:
+            routed_window_op._routed_window_classes._init_fn(
+                x, ids, rw, None, [], [], [], [], [x] * 3, [], [], [0], [4], [1], [1], [0],
+                torch.zeros(2), "value", False, key, False, 1.)
+        else:
+            planes = [x.unsqueeze(0)] * len(regdirect_routed.PAYLOAD_FIELDS)
+            regdirect_op.routed_regdirect_classes._init_fn(
+                x, ids, rw, None, planes, planes, [], [], [0], [4], [0], key, False, 1.)

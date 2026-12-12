@@ -81,52 +81,6 @@ def _assert_same(native, ref, widths):
     assert (native.tokens, native.top_k) == (ref.tokens, ref.top_k)
 
 
-@pytest.mark.parametrize("window", [True, False], ids=["window", "regdirect"])
-def test_registered_operator_uses_native_tables(monkeypatch, window):
-    from types import SimpleNamespace
-    from tessera import regdirect_op, regdirect_routed, routed_fused, routed_window_op
-
-    ids = torch.tensor([[2, 0], [2, 2], [1, 0]], dtype=torch.int32)
-    rw = torch.tensor([[0.5, -0.0], [1.0, 2.0], [3.0, 4.0]])
-    ref = rcd._routing_tables(ids, rw, 4, ids.device, (2,))
-    calls = []
-
-    def worklist(indices, weights, experts, widths):
-        calls.append((experts, widths))
-        assert torch.equal(indices, ids) and torch.equal(weights, rw)
-        return (torch.tensor([0, 2, 3, 6, 6, 1, 5, 4, 0, 2, 3, 0, 1, 2, 4, 4, 0, 0], dtype=torch.int32),
-                torch.tensor([-0., 4., 3., .5, 1., 2.]))
-
-    lib = SimpleNamespace(WORKLIST_EXPERTS_MAX=4, route_worklist=worklist)
-    kernel = SimpleNamespace(module=lib, work_shape=lambda *a: (2, 1), prepare_input=lambda *a: (a[0], None))
-    resources = rcd._make_dispatch_resources(ids.device, kernel)
-    key = rcd._retain_dispatch_resources(resources)
-    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is ids))
-    monkeypatch.setattr(routed_fused, "load_for_device", lambda device, ext, name: lib)
-    tables = []
-
-    class Captured(Exception):
-        pass
-
-    def capture(mode, x, scale, routing, **kwargs):
-        tables.append(routing)
-        raise Captured
-
-    monkeypatch.setattr(rcd, "dispatch_class_projection", capture)
-    x = torch.ones(3, 8)
-    with pytest.raises(Captured):
-        if window:
-            routed_window_op._routed_window_classes._init_fn(
-                x, ids, rw, None, [], [], [], [], [x] * 3, [], [], [0], [4], [1], [1], [0],
-                torch.zeros(2), "value", False, key, False, 1.)
-        else:
-            planes = [x.unsqueeze(0)] * len(regdirect_routed.PAYLOAD_FIELDS)
-            regdirect_op.routed_regdirect_classes._init_fn(
-                x, ids, rw, None, planes, planes, [], [], [0], [4], [0], key, False, 1.)
-    assert calls == [(4, [2])]
-    _assert_same(tables[0], ref, (2,))
-
-
 @cuda
 @pytest.mark.parametrize("tokens", [1, 4, 8, 16, 32, 64, 256, 2048])
 @pytest.mark.parametrize("top_k,experts", [(1, 1), (4, 32), (8, 128), (8, 512), (2, "max")])
