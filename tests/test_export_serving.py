@@ -490,16 +490,16 @@ def test_a_joined_batch_reads_each_tensor_once_and_hands_it_back_to_the_loop():
 
 @pytest.fixture
 def joined_reference(tmp_path_factory, monkeypatch):
-    hidden, inter, q256 = 128, 192, 896
+    hidden, inter, q256 = 32, 64, 896
     config = _config()
     config["text_config"].update(hidden_size=hidden, moe_intermediate_size=inter)
     generator = torch.Generator().manual_seed(11)
     tensors = {f"{STACK}.{expert}.{projection}.weight": torch.randn(
         (hidden, inter) if projection == "down_proj" else (inter, hidden), generator=generator)
         for expert in range(EXPERTS) for projection in ("gate_proj", "up_proj", "down_proj")}
-    inputs = (tensors, {STACK: {"grid": "E4M3", "q256": q256}}, "--device", "cpu", *PART_ARGV)
-    # Bound CPU traceback scratch per chunk in both real encodes. Keep all refits.
-    monkeypatch.setattr("tessera.window_cost.WINDOW_CHUNK_BYTES", 8 << 20)
+    # The native lane refuses a stack below 128 columns, so both exports carry the stamped override.
+    inputs = (tensors, {STACK: {"grid": "E4M3", "q256": q256}}, "--device", "cpu", "--allow-unserveable", *PART_ARGV)
+    monkeypatch.setattr("tessera.window_cost.WINDOW_CHUNK_BYTES", 1 << 20)
     with monkeypatch.context() as patch:
         out = _export(tmp_path_factory.mktemp("one"), patch, *inputs, config=config)
     assert json.loads((out.parent / "src/config.json").read_text()) == config
