@@ -70,7 +70,7 @@ When a same-repository PR or Mergify draft closes, `cancel-closed-gate.yml` canc
 
 **Final verdicts.** Required checks require the complete Bazel job to succeed, including its final keyed artifact scan. A post-merge selection error remains a `gate-error` while every full shard still executes. Unknown selection is not published as a measured detection miss. Any failed generated-input or parity check sets `gate-result.json`'s final `verdict` to `fail` and exits nonzero. Its existing `inputs` strings retain the check command, exit code and last 8192 diagnostic characters. Selected tests, failed-test labels, budget warnings and full population plans remain available.
 
-**Budgets.** Per-test budget overruns appear in `budget_warnings` and summaries without changing a verdict. Bazel records assertion failures and hard TIMEOUTs on the first attempt. The budget-growth check remains enforced.
+**Budgets.** Per-test budget overruns appear in `budget_warnings` and summaries without changing a verdict. The gate reads only the warning files that the build events of its own Bazel invocation name, because `bazel-testlogs` on a runner also holds the outputs of older runs. Bazel records assertion failures and hard TIMEOUTs on the first attempt. The budget-growth check remains enforced.
 
 **Secrets.** No child the gate starts on the runner, other than Bazel, gets `BUILDBUDDY_API_KEY`, `MERGIFY_TOKEN`, `GITHUB_TOKEN` or any `*_API_KEY` or `*_TOKEN`. `tools/ci/check_no_secret_leak.py` must pass before any artifact upload.
 
