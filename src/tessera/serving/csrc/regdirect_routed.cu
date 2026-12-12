@@ -61,6 +61,14 @@ __device__ __forceinline__ float scaled_fp8(float hi, float a, float w, float lo
     return __fmul_rn(y, route);
 }
 
+// -89 is the first BF16 gate for which expf(-g) overflows.
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
+    if (g <= -89.f && isfinite(g)) {
+        const double e = exp(double(g));
+        return __double2bfloat16((double(g) * u) * e / (1.0 + e));
+    }
+    return __float2bfloat16_rn(__fmul_rn(g / (1.f + expf(-g)), u));
+}
 
 constexpr int WARPS = 8;
 constexpr int THREADS = WARPS * 32;
@@ -363,8 +371,7 @@ __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt
                 float uf = bf16_bits_to_f32(bf16_bits_rn(uv));
                 if (!isnan(gf)) gf = fminf(gf, p.limit);
                 if (!isnan(uf)) uf = fmaxf(fminf(uf, p.limit), -p.limit);
-                const float act = __fmul_rn(gf / (1.0f + expf(-gf)), uf);
-                packed |= (uint32_t)bf16_bits_rn(act) << (16 * r);
+                packed |= uint32_t(__bfloat16_as_ushort(swiglu_bf16(gf, uf))) << (16 * r);
             } else {
                 float y = scaled(a0[2 * r + h], lo0, 2 * r + h, r ? s01 : s00);   // both groups are in a0
                 packed |= (uint32_t)bf16_bits_rn(y) << (16 * r);

@@ -551,6 +551,14 @@ __device__ __forceinline__ float scaled_fp8(float hi, float a, float w, float lo
     return __fmul_rn(y, route);
 }
 
+// -89 is the first BF16 gate for which expf(-g) overflows.
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
+    if (g <= -89.f && isfinite(g)) {
+        const double e = exp(double(g));
+        return __double2bfloat16((double(g) * u) * e / (1.0 + e));
+    }
+    return __float2bfloat16_rn(__fmul_rn(g / (1.f + expf(-g)), u));
+}
 
 __device__ __forceinline__ uint16_t swiglu_bits(float gate, float up, float limit) {
     float g = bf16_bits_to_f32(bf16_bits_rn(gate));
@@ -558,7 +566,7 @@ __device__ __forceinline__ uint16_t swiglu_bits(float gate, float up, float limi
     if (g > limit) g = limit;
     if (u > limit) u = limit;
     if (u < -limit) u = -limit;
-    return bf16_bits_rn(__fmul_rn(g / (1.0f + expf(-g)), u));
+    return __bfloat16_as_ushort(swiglu_bf16(g, u));
 }
 // The B tile is [k][n] 16-bit with n contiguous (16 chunks of 16 B per k row).
 // The swizzle keeps ldmatrix's eight k-rows of one logical chunk on eight bank
