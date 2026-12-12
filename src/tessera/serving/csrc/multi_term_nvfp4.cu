@@ -644,10 +644,10 @@ __global__ void build_group_worklist(const IdxT *topk_ids, const bool *is_paddin
     const int tid = threadIdx.x;
     for (int e = tid; e < experts; e += blockDim.x) counts[e] = 0;
     if (inv_routes) {
-        for (int r = tid; r < total_routes; r += blockDim.x) inv_routes[r] = -1;
+        for (int64_t r = tid; r < total_routes; r += blockDim.x) inv_routes[r] = -1;
     }
     __syncthreads();
-    for (int r = tid; r < total_routes; r += blockDim.x) {
+    for (int64_t r = tid; r < total_routes; r += blockDim.x) {
         if (is_padding && is_padding[r / top_k]) continue;
         int64_t e = int64_t(topk_ids[r]);
         CUDA_KERNEL_ASSERT(e >= 0 && e < experts && "topk_ids out of range");
@@ -661,7 +661,7 @@ __global__ void build_group_worklist(const IdxT *topk_ids, const bool *is_paddin
             group_base[e] = g_tot;
             int32_t cnt = counts[e];
             r_tot += cnt;
-            g_tot += (cnt + group_cap - 1) / group_cap;
+            g_tot += int((int64_t(cnt) + group_cap - 1) / group_cap);
         }
         num_groups_and_active[0] = g_tot;
         num_groups_and_active[1] = r_tot;
@@ -671,7 +671,7 @@ __global__ void build_group_worklist(const IdxT *topk_ids, const bool *is_paddin
         int32_t cnt = counts[e];
         int32_t rb = route_base[e];
         int32_t gb = group_base[e];
-        int32_t ng = (cnt + group_cap - 1) / group_cap;
+        int32_t ng = int((int64_t(cnt) + group_cap - 1) / group_cap);
         for (int g = 0; g < ng; ++g) {
             int32_t idx = gb + g;
             group_expert[idx] = e;
@@ -681,7 +681,7 @@ __global__ void build_group_worklist(const IdxT *topk_ids, const bool *is_paddin
         counts[e] = 0;
     }
     __syncthreads();
-    for (int r = tid; r < total_routes; r += blockDim.x) {
+    for (int64_t r = tid; r < total_routes; r += blockDim.x) {
         if (is_padding && is_padding[r / top_k]) continue;
         int32_t e = int32_t(topk_ids[r]);
         int32_t pos = atomicAdd(&counts[e], 1);
@@ -701,6 +701,10 @@ __device__ __forceinline__ void count_t2(unsigned long long *counter, bool hi, b
         atomicAdd(counter, __popc(high));
         atomicAdd(counter + 1, __popc(low));
     }
+}
+
+__device__ __forceinline__ int route_group() {
+    return blockIdx.z + gridDim.z * blockIdx.y;
 }
 
 template<int T, bool M1, bool Bulk, bool IsW13, bool Count = false>
@@ -727,10 +731,11 @@ __global__ void routed_proj(
         cnt = 1;
         gstart = int(blockIdx.z);
     } else {
-        if (int(blockIdx.z) >= num_groups_ptr[0]) return;
-        e = group_expert[blockIdx.z];
-        cnt = group_count[blockIdx.z];
-        gstart = group_start[blockIdx.z];
+        const int grp = route_group();
+        if (grp >= num_groups_ptr[0]) return;
+        e = group_expert[grp];
+        cnt = group_count[grp];
+        gstart = group_start[grp];
     }
     const int cols = min(8, n - col);
     const int64_t row_base = int64_t(e) * n + col;
@@ -888,7 +893,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped(
     constexpr int BK = 128;
     constexpr int K_STEPS = 2;
 
-    const int grp = blockIdx.z;
+    const int grp = route_group();
     if (grp >= num_groups_ptr[0]) return;
     const int cta_col = blockIdx.x * BN;
     if (cta_col >= n) return;
@@ -1165,7 +1170,7 @@ __global__ void __launch_bounds__(256, 2) routed_proj_grouped_bk256(
     constexpr int BK = 256;
     constexpr int K_STEPS = 4;
 
-    const int grp = blockIdx.z;
+    const int grp = route_group();
     if (grp >= num_groups_ptr[0]) return;
     const int half_n = n >> 1;
     const int cta_col = IsW13 ? (int(blockIdx.x) * HALF_BN) : (int(blockIdx.x) * BN);
@@ -1578,11 +1583,12 @@ void launch_routed_proj(
     const int32_t *gc_ptr, const int32_t *sr_ptr, const int32_t *ng_ptr,
     __nv_bfloat16 *out, int act_rows, int top_k, int n, int k, int experts,
     int64_t wg_expert_stride, int64_t wg_row_stride,
-    int grid_z, int terms, bool fast_m1, bool bulk, bool use_grouped, bool use_grouped_bk256,
+    int groups, int terms, bool fast_m1, bool bulk, bool use_grouped, bool use_grouped_bk256,
     unsigned long long *stage, cudaStream_t stream) {
+    const int grid_y = 1 + (groups - 1) / 65535;
+    const int grid_z = 1 + (groups - 1) / grid_y;
+    const dim3 grid(use_grouped ? n / 64 : (n + 7) / 8, grid_y, grid_z);
     if (use_grouped_bk256) {
-        const int n_tiles = IsW13 ? (((n / 2) + 31) / 32) : ((n + 63) / 64);
-        dim3 grid(n_tiles, 1, grid_z);
         if (terms == 1) {
             routed_proj_grouped_bk256<1, IsW13><<<grid, 256, 0, stream>>>(
                 q, sf, a, wq, ws, wg, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
@@ -1597,7 +1603,6 @@ void launch_routed_proj(
         return;
     }
     if (use_grouped) {
-        dim3 grid((n + 63) / 64, 1, grid_z);
         if (terms == 1) {
             routed_proj_grouped<1, IsW13><<<grid, 256, 0, stream>>>(
                 q, sf, a, wq, ws, wg, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
@@ -1611,7 +1616,6 @@ void launch_routed_proj(
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
     }
-    dim3 grid((n + 7) / 8, 1, grid_z);
     auto run = [&](auto kernel) {
         kernel<<<grid, 32, 0, stream>>>(
             q, sf, a, wq, ws, wg, m1_ids, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
@@ -1650,6 +1654,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
                 (topk_ids.scalar_type() == at::kInt || topk_ids.scalar_type() == at::kLong),
                 "topk_ids must be contiguous CUDA int32/int64 of shape [M, top_k]");
     const int64_t top_k = topk_ids.size(1);
+    TORCH_CHECK(top_k <= 65535, "top_k exceeds CUDA grid.z limit");
     TORCH_CHECK(m * top_k <= INT_MAX, "M * top_k exceeds INT_MAX");
     TORCH_CHECK(!topk_weights.is_neg() && topk_weights.device() == x.device() && topk_weights.is_contiguous() &&
                 topk_weights.sizes() == topk_ids.sizes() &&
@@ -1735,7 +1740,6 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
     const int group_cap = use_grouped ? (GROUP_CHUNKS * chunk_cap) : chunk_cap;
     const int64_t active_cap = std::min<int64_t>(experts, total_routes);
     const int64_t max_groups = active_cap + (total_routes - active_cap) / group_cap;
-    TORCH_CHECK(max_groups <= 65535 && top_k <= 65535, "routed MoE exceeds CUDA grid.z limit");
 
     // 1. Single-pass activation quantization of x [M, K] (and 32-bit active flag for masked M=1)
     auto qx = at::empty({terms, m, k / 2}, x.options().dtype(at::kByte));
@@ -1796,7 +1800,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
     // 3. Single-stream GPU-routed w13 projection -> expert-sorted w13_out:
     //    [R, N] BF16 when BK=256 fuses SwiGLU in registers; [R, 2*N] BF16 otherwise.
     auto w13_out = at::empty({total_routes, use_grouped_bk256 ? n : (2 * n)}, x.options().dtype(at::kBFloat16));
-    const int grid_z = fast_m1 ? int(top_k) : int(max_groups);
+    const int groups = fast_m1 ? int(top_k) : int(max_groups);
     const int32_t *m1_ids = fast_m1 ? topk_ids.data_ptr<int32_t>() : nullptr;
     launch_routed_proj<true>(
         qx.data_ptr<uint8_t>(), sfx.data_ptr<uint8_t>(), ax.data_ptr<float>(),
@@ -1804,7 +1808,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
         m1_ids, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
         reinterpret_cast<__nv_bfloat16*>(w13_out.data_ptr()),
         int(m), int(top_k), int(2 * n), int(k), int(experts),
-        w13_wg.stride(0), w13_wg.stride(1), grid_z, int(terms), fast_m1, b13,
+        w13_wg.stride(0), w13_wg.stride(1), groups, int(terms), fast_m1, b13,
         use_grouped, use_grouped_bk256, stage, stream);
 
     // 4. Batched quantization of active intermediate rows -> [T, R, N/2]
@@ -1833,7 +1837,7 @@ at::Tensor routed_moe(at::Tensor x, at::Tensor topk_ids, at::Tensor topk_weights
         m1_ids, ge_ptr, gs_ptr, gc_ptr, sr_ptr, ng_ptr,
         reinterpret_cast<__nv_bfloat16*>(route_out.data_ptr()),
         total_routes, int(top_k), int(k), int(n), int(experts),
-        w2_wg.stride(0), w2_wg.stride(1), grid_z, int(terms), fast_m1, b2,
+        w2_wg.stride(0), w2_wg.stride(1), groups, int(terms), fast_m1, b2,
         use_grouped, use_grouped_bk256, stage ? stage + 2 : nullptr, stream);
 
     // 6. Deterministic FP32 top-k weighted reduction + optional GPU attestation counter -> out [M, K] BF16
