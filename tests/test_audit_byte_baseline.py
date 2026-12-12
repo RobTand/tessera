@@ -1261,3 +1261,25 @@ def test_dense_fused_and_triton_written_and_resident_bytes(monkeypatch, case):
             activation_contract=contract, lane="triton",
         )
         assert triton_priced == triton_actual
+
+
+def test_window_completion_uses_one_zero_and_preserves_wire_bytes():
+    from dataclasses import replace
+    from tessera.alphabet import E4M3_GRID
+    from tessera.trellis import ConvCode
+    from tessera.unit_artifact import build_unit_artifact
+
+    grid, q256 = E4M3_GRID, 1024
+    recipe = wire_recipe(grid, q256)
+    assert recipe.body is BodyKind.WINDOW
+    weights = torch.randn(32, 64, generator=torch.Generator().manual_seed(2964))
+    unit = tessera.encode.encode_unit(
+        weights, grid, (4,) * 64, body=recipe.body, completion=0, scale_plane=recipe.scale_plane,
+        window_bits=recipe.window_bits, window_sigma=recipe.window_sigma, window_seed=recipe.window_seed,
+        channel_sigma=recipe.channel_sigma)
+    bits = unit.completion_bits
+    full = replace(unit, completion_bits=torch.zeros(weights.shape, dtype=torch.long))
+    args = ("lm_head", grid, q256, ConvCode())
+    assert build_unit_artifact(unit, *args)[2] == build_unit_artifact(full, *args)[2]
+    assert torch.equal(bits, full.completion_bits)
+    assert bits.stride() == (0, 0) and bits.untyped_storage().nbytes() == bits.element_size()

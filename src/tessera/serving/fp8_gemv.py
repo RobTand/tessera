@@ -99,7 +99,7 @@ from typing import List, Sequence
 import torch
 
 from .ext import WINDOW_GEMV_MODULE_NAME
-from .scheme import ROUTES, TESSERA_FP8, WINDOW_GEMV_SYMBOL, launch_pairs
+from .scheme import ROUTES, TESSERA_FP8, WINDOW_GEMV_SYMBOL, census_launch_pairs
 from .telemetry import DECODER_TORCH_WINDOW, DECODER_WINDOW_GEMV
 
 __all__ = [
@@ -425,21 +425,9 @@ def reference_bytes_for_test(parsed):
     return native[codes[states].long()], scale
 
 
-def census_expected(*, compiled: bool, platform=None):
-    """The ``(symbol, decoder)`` pairs an FP8 module may report, by regime.
-
-    The route registry owns these pairs. Dense dispatch uses its prepared
-    native bundle in both regimes, including compiled forwards; compilation
-    does not add the retired materialised GEMM/GEMV combination.  A compiled
-    forward cannot make an eager-only launch (``scheme.EAGER_ONLY_LAUNCHES``:
-    its owner refuses under compile), so ``compiled=True`` drops those.
-    """
-    from .scheme import EAGER_ONLY_LAUNCHES
-
-    drop = EAGER_ONLY_LAUNCHES if compiled else frozenset()
-    decode = launch_pairs(TESSERA_FP8, regime="decode", include_experimental=True) - drop
-    batch = launch_pairs(TESSERA_FP8, regime="batch", include_experimental=True) - drop
-    pairs = {"decode": decode, "batch": batch}
-    from .contract import platform_expectation
-
-    return platform_expectation("TESSERA_E4M3_K1", platform, pairs)
+def census_expected(*, compiled: bool, platform=None, activation_contract=None, m=None):
+    """Return FP8 dense launches by regime, optionally for a specific batch size."""
+    return {regime: census_launch_pairs(
+        TESSERA_FP8, regime=regime, platform=platform, activation_contract=activation_contract,
+        execution_mode="compiled" if compiled else "eager", m=1 if regime == "decode" else m)
+        for regime in ("decode", "batch")}

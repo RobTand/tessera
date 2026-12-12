@@ -553,8 +553,12 @@ def test_the_census_expectations_come_from_the_route():
     assert {route.DENSE_FUSED_T2_LAUNCH, route.DENSE_FUSED_MMA_E4M3_T2_LAUNCH} <= expected
     assert scheme.DENSE_WINDOW_FP8_F16 in expected
     go = fp8_gemv.census_expected(compiled=False)
-    assert go["decode"] == expected
+    assert go["decode"] == expected - {route.DENSE_DECODE_ONCE_LAUNCH}
     assert go["batch"] == expected
+    for m in (255, 256):
+        pairs = fp8_gemv.census_expected(compiled=False, m=m, activation_contract=route.ACTIVATION_CONTRACT)
+        assert (route.DENSE_DECODE_ONCE_LAUNCH in pairs["batch"]) == (m >= 256)
+        assert route.DENSE_FUSED_T2_LAUNCH not in pairs["batch"]
     gc = fp8_gemv.census_expected(compiled=True)
     assert gc["decode"] == expected - scheme.EAGER_ONLY_LAUNCHES
     assert gc["batch"] == expected - scheme.EAGER_ONLY_LAUNCHES

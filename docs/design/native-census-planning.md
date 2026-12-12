@@ -31,8 +31,8 @@ python tools/plan_native_census.py --requests requests.json --output plan.json
 
 N/K are requested **rank-local** dimensions; the planner does not derive TP
 geometry. Routed scopes also require `shape.experts` and `shape.topk`.
-The M-to-regime rule and admissible launch pairs come from the shared dispatch
-registry. No symbol roster or special list of rungs is copied into this tool.
+Use `activation_contract` to select one operator. Omit the field to list the family’s alternatives.
+The plan and live census use the same rule for experimental launches and the decode-once threshold.
 
 Each row ID binds the complete requested scope, the packaged contract's raw
 SHA-256, and the dispatch registry's canonical SHA-256. Request order does not

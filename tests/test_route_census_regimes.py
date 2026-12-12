@@ -590,7 +590,7 @@ def test_census_uses_each_owners_declared_activation_and_launch():
         phases[phase][0]["linear"] = _record(
             m, symbol=DENSE_WINDOW_FP8_T2[0], decoder=DENSE_WINDOW_FP8_T2[1], contract=t2)
 
-    def check():
+    def check(expected=lambda *_: {t1_pair, REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_T2}):
         return tool.validate_census_observations(
             phases_by_rank=phases,
             identities=[{"rank": 0, "world_size": 1, "platform_token": "sm_121",
@@ -600,7 +600,7 @@ def test_census_uses_each_owners_declared_activation_and_launch():
             module_schemes=schemes, phase_plan=tool.census_phase_plan(), mode="resident", platform="sm_121",
             runtime_image="example/qwen@sha256:" + "a" * 64, execution_mode="eager", compiled=False,
             cells=[], contract_for={"TESSERA_FP8": t1},
-            expected=lambda *_: {t1_pair, REGDIRECT_T2_PAIR, DENSE_WINDOW_FP8_T2},
+            expected=expected,
             symbol_for={}, symbol_base=moe_census_symbol_base, families_by_route=PAYLOAD_FAMILY_BY_ROUTE,
             policy_prefixes=("TESSERA_FP8:",))["problems"]
 
@@ -610,6 +610,22 @@ def test_census_uses_each_owners_declared_activation_and_launch():
     assert any("contract=" in p and "two.routed_experts" in p for p in check())
     record.update(contract=t2, symbol=t1_pair[0], decoder=t1_pair[1])
     assert any("(symbol, decoder)" in p and "two.routed_experts" in p for p in check())
+
+    record.update(symbol=REGDIRECT_T2_PAIR[0], decoder=REGDIRECT_T2_PAIR[1])
+    schemes["linear"]["activation_contract"] = t1
+    phases[_decode_phase()][0]["linear"] = _record(1)
+    batch = next(phase for phase, regime in CENSUS_PHASE_REGIMES.items() if regime == "batch")
+    once = ("tessera.serving.e4m3_prefill.prefill_apply", "native_window_decode_once_e4m3")
+    prefill = phases[batch][0]["linear"] = _record(256, symbol=once[0], decoder=once[1])
+
+    def available(*_):
+        return {t1_pair, REGDIRECT_T2_PAIR, once, ("tessera::window_gemm_dense", "native_window_gemm")}
+
+    for expected in (available, None):
+        prefill["shape"] = "M256:N64:K64"
+        assert check(expected) == []
+        prefill["shape"] = "M255:N64:K64"
+        assert any("linear (symbol, decoder)" in p for p in check(expected))
 
 
 def test_eager_census_returns_problems_for_embedding_gather():

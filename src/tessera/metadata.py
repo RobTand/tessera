@@ -565,6 +565,10 @@ TESSERA_FP8 = "TESSERA_FP8"
 
 TESSERA_BF16 = "TESSERA_BF16"
 
+#: First batch size that beat the fused lane on all four GLM-5.3 shapes.
+#: See docs/measurements/2026-10-04-e4m3-decode-once-prefill.md (PB 58e2764f9fd7).
+DECODE_ONCE_MIN_M = 256
+
 ROUTES: dict[str, dict] = {
     TESSERA_NVFP4: {
         "grids": ("E2M1x2",), "plane": "LUT",

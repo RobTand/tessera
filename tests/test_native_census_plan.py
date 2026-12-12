@@ -43,8 +43,9 @@ def test_launch_pairs_come_from_shared_dispatch_registry(monkeypatch):
     owner = scheme.launch_pairs
     # The request's platform narrows the pairs: another platform's launches are not admissible.
     scope = {"structure": scheme.STRUCTURE_DENSE,
-             "regime": "decode", "mode": "resident", "platform": request()["requested_platform"]}
-    expected = owner(scheme.TESSERA_FP8, **scope)
+             "regime": "decode", "mode": "resident", "platform": request()["requested_platform"],
+             "activation_contract": None, "include_experimental": True}
+    expected = owner(scheme.TESSERA_FP8, **scope) - scheme.EAGER_ONLY_LAUNCHES
     assert expected != owner(scheme.TESSERA_FP8, **{**scope, "platform": "gfx1201"})
     calls = []
 
@@ -58,6 +59,26 @@ def test_launch_pairs_come_from_shared_dispatch_registry(monkeypatch):
     result = planner().build_census_plan([request()])
     assert (scheme.TESSERA_FP8, scope) in calls
     assert result["rows"][0]["admissible_launch_pairs"] == [list(p) for p in sorted(expected)]
+
+
+def test_plan_matches_live_launches_at_the_prefill_boundary():
+    routed = request(route=scheme.TESSERA_BF16, grid="BF16", structure="routed_moe",
+                     shape=dict(request()["shape"], experts=4, topk=2))
+    [row] = planner().build_census_plan([routed])["rows"]
+    pairs = set(map(tuple, row["admissible_launch_pairs"]))
+    assert scheme.routed_class_launch_pair("value", uniform=False) in pairs
+    assert pairs == scheme.launch_pairs(scheme.TESSERA_BF16, structure="routed_moe", mode="resident",
+                                        regime="decode", platform="sm_121", include_experimental=True)
+    for m in (1, 255, 256):
+        regime = scheme.regime_of_m(m)
+        for compiled in (False, True):
+            activation = scheme.FP8_ACTIVATION_CONTRACT
+            scope = request(regime=regime, shape=dict(request()["shape"], M=m), activation_contract=activation,
+                            execution_mode="compiled" if compiled else "eager")
+            [row] = planner().build_census_plan([scope])["rows"]
+            pairs = set(map(tuple, row["admissible_launch_pairs"]))
+            assert (scheme.DECODE_ONCE_DENSE_SYMBOL in dict(pairs)) == (not compiled and m >= 256)
+            assert pairs and scheme.DENSE_WINDOW_FP8_T2 not in pairs
 
 
 def test_scope_ids_are_order_independent_but_bind_every_requested_axis():
@@ -90,7 +111,7 @@ def test_duplicate_scopes_refuse_instead_of_silently_deduplicating():
     ("tp_degree", -1), ("execution_mode", "invented"),
     ("mode", "invented"), ("requested_platform", ""),
     ("requested_platform", "sm121"), ("requested_platform", "gfx1201:xnack-"),
-    ("route", "invented"), ("grid", "invented"),
+    ("route", "invented"), ("grid", "invented"), ("activation_contract", "invented"),
 ])
 def test_invalid_selectors_refuse_by_field(field, value):
     with pytest.raises(ValueError, match=field):
@@ -158,5 +179,7 @@ def test_plan_respects_vendor_and_backing():
     pairs = {row["scope"]["requested_platform"]: row["admissible_launch_pairs"] for row in rows}
     assert all(row["qualification"] == "not_measured" for row in rows)
     assert pairs["sm_90"] and pairs["gfx1201"]
-    assert all("rdna" in decoder for _, decoder in pairs["gfx1201"])
+    rdna = scheme.launch_pairs(scheme.TESSERA_FP8, regime="decode", mode="resident", platform="gfx1201")
+    fallback = (scheme.WINDOW_GEMM_SYMBOL, "native_window_gemm")
+    assert set(map(tuple, pairs["gfx1201"])) == rdna | {fallback}
     assert pairs["gfx1151"] == []

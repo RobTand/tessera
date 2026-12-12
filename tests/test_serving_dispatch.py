@@ -1105,6 +1105,50 @@ class _Mapper:
 GLM = {"model.language_model.": "language_model.model.", "model.visual.": "visual."}
 
 
+@pytest.mark.parametrize("defect", ["rename", "drop", "shard", "digest", "missing", "partial"])
+def test_qwen4_requires_both_gdn_patches(monkeypatch, defect):
+    from tessera.serving import config as plugin
+    from vllm import config as runtime
+
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    target = FP8_TARGET if defect == "partial" else "model.language_model.layers.2.linear_attn.in_proj_qkvz"
+    hf = types.SimpleNamespace(architectures=["Qwen4MoeForConditionalGeneration"])
+    current = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_config=hf))
+    if defect != "rename":
+        monkeypatch.setattr(runtime, "get_current_vllm_config_or_none", lambda: current)
+    wire = target.removeprefix("model.language_model.") + ".wire_bytes"
+    mapper = _Mapper(GLM)
+    loader = types.SimpleNamespace(_map_name_with_shard=lambda name: (name, None))
+    model = types.SimpleNamespace(Qwen4ExpModel=types.SimpleNamespace(hf_to_vllm_mapper=loader))
+    gdn = object()
+    monkeypatch.setattr(plugin.stock_interface, "import_modules", lambda names: ((model, gdn), ""))
+    digest = "7638d3f7772e26f2b3e68e7b1d600cbe6bfcf473e39ba6b2989a594f0045826e"
+    monkeypatch.setattr(plugin.stock_interface, "source_digest", lambda module: digest if module is gdn else None)
+
+    def load():
+        config = _resolved(_config(targets=(target,)))
+        config.apply_vllm_mapper(mapper)
+        assert mapper.apply_list([target])[0] in config.target_scheme
+
+    load()
+    if defect == "rename":
+        mapper.drop.add(wire)
+    elif defect == "drop":
+        mapper.drop.add(target + ".wire_bytes")
+    elif defect == "shard":
+        loader._map_name_with_shard = lambda name: (name, 0)
+    elif defect in ("digest", "partial"):
+        digest = "0" * 64
+    else:
+        monkeypatch.setattr(plugin.stock_interface, "import_modules", lambda names: (None, "missing GDN"))
+    image = plugin.construction_entry(["Qwen4MoeForConditionalGeneration"])["runtime"]["image"]
+    with pytest.raises(ValueError, match="Qwen4.*" + re.escape(image)):
+        load()
+    if defect == "digest":
+        hf.architectures = ["Qwen3NextForCausalLM"]
+        load()
+
+
 def test_targets_and_ignores_move_into_the_module_namespace(monkeypatch):
     monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
     declared = "model.language_model.layers.0.self_attn.qkv_proj"

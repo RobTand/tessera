@@ -40,7 +40,9 @@ def routed_regdirect_classes(
     if input_weight:
         x = x * routing_weights.reshape(-1, 1).to(x.dtype)
     widths = routed_class_dispatch.declared_route_widths(kernel, tokens, issue_order, parameters)
-    routing = routed_class_dispatch._routing_tables(expert_ids, routing_weights, ends[-1], x.device, widths)
+    routing = routed_class_dispatch._routing_tables(
+        expert_ids, routing_weights, ends[-1], x.device, widths,
+        lambda: rf.load_for_device(x.device, rf._ext, TOKEN_SUM_LIBRARY))
     args = dict(parameters=parameters, starts=starts, ends=ends, issue_order=issue_order, counters=None,
                 resources=resources)
     xq, a1 = kernel.prepare_input(x, None, tokens, "e4m3", x.device)

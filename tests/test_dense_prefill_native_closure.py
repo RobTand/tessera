@@ -541,10 +541,12 @@ def forward(module):
 def test_census_is_exactly_the_pairs_emitted_by_dense_forward(route, census, compiled, mode):
     apply, records = forward(route)
     observed = {"decode": set(), "batch": set()}
-    for m, regime in [(1, "decode"), (3, "batch")]:
+    for m, regime in [(1, "decode"), (3, "batch"), (256, "batch")]:
         for pair in route.DENSE_LAUNCHES:
             if compiled and pair in EAGER_ONLY_LAUNCHES:
-                continue    # its owner refuses under compile (contract v56)
+                continue
+            if pair == fp8_route.DENSE_DECODE_ONCE_LAUNCH and m < 256:
+                continue
             layer = SimpleNamespace(
                 tessera_native=SimpleNamespace(
                     launch_pair=pair, decoded=None,
