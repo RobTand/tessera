@@ -140,7 +140,7 @@ def test_collector_applies_the_measured_timeout_to_the_exact_node(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def run_bazel_probe(root, private, path, *, expected=0, **extra):
+def run_bazel_probe(root, private, path, *, expected=0, slow=None, **extra):
     import python_runner
 
     private.mkdir()
@@ -148,7 +148,7 @@ def run_bazel_probe(root, private, path, *, expected=0, **extra):
            if not key.startswith(('GATE_', 'TS_', 'TEST_', 'PYTEST_', 'XML_OUTPUT_'))}
     env.update(TEST_TMPDIR=str(private), PYTHONPATH=str(ROOT / 'tools/ci'), **extra)
     result = subprocess.run([sys.executable, python_runner.__file__, path, 'torch',
-                             '--budget={"seconds":300,"slow":{}}'], cwd=root, env=env,
+                             '--budget=' + json.dumps({'seconds': 300, 'slow': slow or {}})], cwd=root, env=env,
                             capture_output=True, text=True, timeout=60)
     assert result.returncode == expected, result.stdout + result.stderr
     if expected == 0:
@@ -290,6 +290,19 @@ def test_plugins(pytestconfig):
     path = probe_project.relative_to(tmp_path).as_posix()
     nodes = run_bazel_probe(tmp_path, tmp_path / 'action', path, PYTEST_ADDOPTS='--strict-markers')
     assert nodes == {path + '::test_plugins': 'passed'}
+
+
+def test_bazel_runner_gives_each_slow_node_its_allowance_above_the_default_kill_line(tmp_path, probe_project):
+    probe_project.write_text(
+        'import pytest\n'
+        '@pytest.mark.parametrize("budget, kill", [(100, 300), (200, 300), (357, 535.5)])\n'
+        'def test_slow(request, budget, kill):\n'
+        '    assert request.node.get_closest_marker("timeout").args == (kill,)\n'
+        'def test_ordinary(request):\n'
+        '    assert request.node.get_closest_marker("timeout") is None\n')
+    path = probe_project.relative_to(tmp_path).as_posix()
+    slow = {f'{path}::test_slow[{budget}-{kill}]': budget for budget, kill in [(100, 300), (200, 300), (357, 535.5)]}
+    assert list(run_bazel_probe(tmp_path, tmp_path / 'action', path, slow=slow).values()) == ['passed'] * 4
 
 
 def test_bazel_runner_checks_surface_when_junit_and_exit_pass(tmp_path, probe_project):
