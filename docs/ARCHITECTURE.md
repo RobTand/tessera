@@ -680,6 +680,8 @@ Re-stamped 2026-10-07 for issue #1036.
 The repository owns the serving Dockerfile, image job and source patch files under `images/serving`.
 The Qwen4 image patch matches GDN constituent names at the parameter separator.
 An already fused QKVZ or BA parameter keeps its checkpoint name and carries no constituent shard ID.
+Before loading Qwen4 GDN wires, the plugin checks both name mappers and the reviewed attention source SHA-256.
+If either check fails, it names the serving image from the Qwen4 construction entry.
 The routed fused, routed register-direct, and window GEMV extensions use the C++ standard that the installed Torch build selects.
 An exporter holds an exclusive claim in each output directory until it finishes.
 An uncached whole export checks both the wire and stock-twin directories before it writes checkpoint data.

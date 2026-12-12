@@ -25168,9 +25168,6 @@ ts_py_test(
     name = "test_serving_dispatch",
     path = "tests/test_serving_dispatch.py",
     library = ":test_serving_dispatch_lib",
-    data = [
-        "//:files/docs/measurements/numerics",
-    ],
     lane = "torch",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25182,9 +25179,6 @@ ts_py_test(
     name = "test_serving_dispatch.bytes",
     path = "tests/test_serving_dispatch.py",
     library = ":test_serving_dispatch_lib",
-    data = [
-        "//:files/docs/measurements/numerics",
-    ],
     lane = "bytes",
     args = [
         "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
@@ -25206,14 +25200,12 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/backend",
         "//src/tessera:serving/config",
-        "//src/tessera:serving/contract",
         "//src/tessera:serving/lane",
         "//src/tessera:serving/moe_route",
         "//src/tessera:serving/mtp_draft_lifetime",
         "//src/tessera:serving/nvfp4_moe_route",
         "//src/tessera:serving/scheme",
         "//src/tessera:serving/sharding",
-        "//src/tessera:serving/stock_interface",
         "//src/tessera:slicing",
         ":serving_dispatch_support",
         ":window_nvfp4_serving_support",

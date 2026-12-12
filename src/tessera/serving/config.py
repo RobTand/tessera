@@ -71,6 +71,8 @@ from vllm.model_executor.layers.quantization.base_config import (
 from ..structure import STRUCTURE_TIED_VOCAB
 from ..vocab_geometry import VOCAB_OWNER
 from ..metadata import SUPPORTED_QUANT_METHODS, activation_quant_method
+from . import stock_interface
+from .contract import construction_entry
 from .compile_identity import declare_compile_identity, note_traced_dispatch
 from .lane import build_tessera_method, serve_mode
 from .scheme import (STRUCTURE_DENSE, STRUCTURE_EMBEDDING, STRUCTURE_ROUTED_MOE, TESSERA_MODE_ENV, is_tessera_scheme,
@@ -94,6 +96,45 @@ _MOE_SEED_NAMES = ("RoutedExperts", "FusedMoE", "SharedFusedMoE")
 
 def _compile_digest(value: Mapping) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _require_qwen4_gdn(mapper, targets):
+    """Check the config mapper and the stacked mapper that reads the actual wire."""
+    from vllm.config import get_current_vllm_config_or_none
+    from .glm53_graphs import QWEN4_ARCHITECTURES, _architectures
+
+    architectures = _architectures(get_current_vllm_config_or_none())
+    owners = [name for name in targets if name.endswith((".in_proj_qkvz", ".in_proj_ba"))]
+    if architectures and architectures.isdisjoint(QWEN4_ARCHITECTURES):
+        return
+    if not architectures and not owners:
+        return
+
+    image = construction_entry(["Qwen4MoeForConditionalGeneration"])["runtime"]["image"]
+    modules, error = stock_interface.import_modules((
+        "vllm.models.qwen4_exp.nvidia.model",
+        "vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn",
+    ))
+    try:
+        if modules is None:
+            raise ValueError(error)
+        model, attention = modules
+        loader = model.Qwen4ExpModel.hf_to_vllm_mapper
+        wires = {"layers.0.linear_attn.in_proj_qkvz.wire_bytes"}
+        for name in owners:
+            wire = name + ".wire_bytes"
+            wires.add(wire.removeprefix("model.language_model."))
+            mapped = mapper.apply_list([name])
+            if len(mapped) != 1 or mapper.apply_list([wire]) != [mapped[0] + ".wire_bytes"]:
+                raise ValueError(f"the vLLM mapper must keep {wire} on its fused owner")
+        for wire in sorted(wires):
+            if mapper.apply_list([wire]) != [wire] or loader._map_name_with_shard(wire) != (wire, None):
+                raise ValueError(f"the vLLM mapper must preserve {wire} without a shard")
+        digest = stock_interface.source_digest(attention)
+        if digest != "7638d3f7772e26f2b3e68e7b1d600cbe6bfcf473e39ba6b2989a594f0045826e":
+            raise ValueError(f"unreviewed qwen_gdn_linear_attn source digest {digest!r}")
+    except Exception as exc:
+        raise ValueError(f"Qwen4 GDN requires the patched serving image {image}. {exc}") from exc
 
 
 def _track_dispatch(method):
@@ -246,33 +287,9 @@ class TesseraConfig(QuantizationConfig):
     def apply_vllm_mapper(self, hf_to_vllm_mapper) -> None:
         """Translate the checkpoint's module names into the ones vLLM builds.
 
-        A quantization config is written in the CHECKPOINT's namespace; vLLM
-        dispatches on the namespace of the module tree it built, and for a model
-        whose class declares an ``hf_to_vllm_mapper`` the two differ.  vLLM hands
-        every quant config the mapper for exactly this reason -- ``model_loader/
-        utils.py:277-279`` calls ``quant_config.apply_vllm_mapper(
-        hf_to_vllm_mapper.get_unstacked_mapper())`` for a model class that is not
-        ``SupportsQuant``, and ``models/interfaces.py:1160`` does it for one that
-        is.  ``QuantizationConfig.apply_vllm_mapper`` is a no-op
-        (``base_config.py:229-241``), and inheriting it was this plugin's bug:
-        every declared target stayed in checkpoint space, so on any mapped
-        architecture NOTHING matched and every Linear was refused at load.
-
-        It never showed, because every Tessera artifact served so far is
-        Qwen3-0.6B, whose class declares no mapper and whose module path is its
-        checkpoint path.  On ``Glm5NextForConditionalGeneration`` the mapper is
-        ``{"model.language_model." -> "language_model.model.", "model.visual." ->
-        "visual.", "lm_head." -> "language_model.lm_head."}``, so not one target
-        would have matched.
-
-        The target-shape rules are compressed-tensors' own
-        (``compressed_tensors.py:122-153``): a dotted path is translated, a bare
-        module class name or a ``re:`` pattern is left alone.  Where this differs
-        from compressed-tensors is that it REFUSES instead of dropping: a
-        declared wire whose module the runtime maps away, or two checkpoint
-        modules colliding onto one vLLM module, is a checkpoint that cannot be
-        served correctly, and silence there is how a wire ends up loaded and
-        never executed.
+        vLLM supplies the rename rules for the checkpoint namespace.
+        The Qwen4 loader also uses stacked rules that can assign a shard to a fused wire.
+        Check both mappers before changing the body view. Refuse lost or colliding targets.
 
         The stock MTP proposer passes the same quant config object to its
         draft class after the body class has applied a different mapper. Each
@@ -281,6 +298,9 @@ class TesseraConfig(QuantizationConfig):
         the public body table; the guarded MTP lookup can select one draft
         view without rewriting the body lookup or source identities.
         """
+        if self._body_mapper is None:
+            _require_qwen4_gdn(hf_to_vllm_mapper, (*self._source_target_scheme, *self._source_ignore))
+
         def mapped(target: str) -> str:
             if "." not in target or target.startswith("re:"):
                 return target          # a module class name or a regex, not a path
