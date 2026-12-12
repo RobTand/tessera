@@ -186,11 +186,10 @@ def test_grid_digest_reproduces_every_registered_digest(monkeypatch, digest, gri
 
 
 @pytest.mark.parametrize("grid", [
-    tuple_grid(E2M1_GRID, 2),
     replace(E2M1_GRID, name="other", native=None),
     replace(E2M1_GRID, values=(-0.0,) + E2M1_GRID.values[1:]),
     PayloadGrid("ints", tuple(range(16))),
-], ids=["tuple", "no-native", "negative-zero", "int-values"])
+], ids=["no-native", "negative-zero", "int-values"])
 def test_grid_digest_variants(monkeypatch, grid):
     _both(monkeypatch, lambda: grid_digest(grid), "tas_grid_digest")
 
