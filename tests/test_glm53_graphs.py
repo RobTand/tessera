@@ -466,3 +466,14 @@ def test_the_capture_pin_sets_the_decode_request_grid_where_vllm_has_one():
     cfg.compilation_config.decode_cudagraph_capture_request_sizes = None
     cfg.compilation_config.max_decode_cudagraph_capture_requests = 4   # the serve's own bound
     assert gg.pin_unpadded_capture_sizes(cfg) == []
+
+
+def test_installed_capture_checks_each_configuration(monkeypatch):
+    cfg = _config(custom_ops=["all"], priority=EAGER_PRIORITY)
+    bounds, reasons = gg.branch_plan(cfg)
+    assert bounds and not reasons
+    monkeypatch.setattr(gg, "_STATE", NS(installed=True, bounds=bounds))
+    assert gg.install_branch_capture(cfg, breakable=lambda: False)
+    cfg.parallel_config.pipeline_parallel_size = 2
+    with pytest.raises(RuntimeError, match="pipeline_parallel_size 2"):
+        gg.install_branch_capture(cfg, breakable=lambda: False)

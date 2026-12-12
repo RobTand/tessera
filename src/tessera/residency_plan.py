@@ -193,14 +193,12 @@ def _storage_layout(raw, global_shape: tuple, field: str) -> Mapping:
                 _refuse("invalid_storage", field + ".native_library", f"{field}.native_library: {exc}")
     if kind == "routed_window":
         dtype = storage.get("table_dtype")
-        if not isinstance(dtype, str) or dtype not in DTYPE_BYTES:
+        allowed = ("bfloat16",) if storage["family"] == "TESSERA_BF16" else (
+            ("uint8",) if on_rdna else ("uint8", "float16"))
+        if not isinstance(dtype, str) or dtype not in allowed:
             _refuse("invalid_storage", field + ".table_dtype",
-                    f"{field}.table_dtype must name a supported data type")
+                    f"{field}.table_dtype must be one of {allowed} for {backend} {storage['family']}")
         if on_rdna:
-            expected_dtype = "bfloat16" if storage["family"] == "TESSERA_BF16" else "uint8"
-            if dtype != expected_dtype:
-                _refuse("invalid_storage", field + ".table_dtype",
-                        f"{field}.table_dtype must be {expected_dtype!r} for RDNA {storage['family']}")
             # For projection_group='gate_up', global_shape[-2] is the per-projection
             # row count (inter), not vLLM's stacked 2*inter; the accountant prices
             # both gate and up projections (P=2) from [E, inter, hidden].

@@ -1271,3 +1271,26 @@ def test_stack_activation_cannot_change_between_gemms():
     scheme["groups"]["w2"]["activation_contract"] = "fp8_per_token_dynamic"
     with pytest.raises(ValueError, match="activation_contract.*fp8_per_token_dynamic"):
         validate_tessera_scheme(scheme, TARGET)
+
+
+def test_mapped_dense_builder_keeps_the_checkpoint_owner(monkeypatch):
+    from tessera.serving import config as config_module
+
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    source = "model.language_model.layers.0.mlp.down_proj"
+    config = _resolved(_config(_fp8_scheme(), targets=(source,)))
+    config.apply_vllm_mapper(_Mapper(GLM))
+    monkeypatch.setattr(config_module, "build_tessera_method", lambda scheme, *_: scheme)
+    mapped = "language_model.model.layers.0.mlp.down_proj"
+    assert config.get_quant_method(_layer(), mapped)["source_target"] == source
+
+
+def test_head_alias_comes_from_the_body_weight_mapper(monkeypatch):
+    monkeypatch.setenv(TESSERA_MODE_ENV, "resident")
+    monkeypatch.setattr(lane, "build_tessera_method", lambda scheme, *_: types.SimpleNamespace(scheme=scheme))
+    target = "language_model.lm_head"
+    scheme = _fp8_scheme(rows=HEAD_ROWS, roles=[[HEAD, HEAD_ROWS]])
+    config = _resolved(_config(scheme, targets=(target,)))
+    config.apply_vllm_mapper(_Mapper({"lm_head.": "language_model.lm_head."}))
+    config.apply_vllm_mapper(_Mapper({}))
+    assert config.get_quant_method(_vocab_head(), target).scheme["bare_head_alias"]

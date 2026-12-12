@@ -614,3 +614,12 @@ print(json.dumps(report))
     proc = subprocess.run([sys.executable, "-I", "-S", "-c", code], text=True, capture_output=True)
     assert proc.returncode == 0, proc.stderr
     assert [r["peak_bytes"] for r in json.loads(proc.stdout)["ranks"]] == [per_rank] * 2
+
+
+@pytest.mark.parametrize("family,dtype", [("TESSERA_BF16", "uint8"), ("TESSERA_FP8", "bfloat16")])
+def test_cuda_routed_table_must_match_family(planner, family, dtype):
+    storage = dict(kind="routed_window", family=family, rates=[4] * 512,
+                   window_bits=14, tile_rows=512, table_dtype=dtype)
+    with pytest.raises(planner.ResidencyRefusal, match="table_dtype"):
+        planner.plan_residency(spec(w=([1, 512, 512], "bfloat16")),
+                               plan(allocation("w", storage=storage), capacities=(200000,)))

@@ -527,6 +527,7 @@ def test_tessera_config_get_quant_method_routes_discrete_vs_uma(monkeypatch):
              "ignore": ["language_model.model.embed_tokens", "language_model.lm_head"]},
         )
         active.quant_config = cfg
+        active.additional_config = {}
         vpe = VocabParallelEmbedding(96, 64, prefix="language_model.model.embed_tokens")
         vpe.org_vocab_size = 96
         vpe.num_embeddings = 96
@@ -545,9 +546,11 @@ def test_tessera_config_get_quant_method_routes_discrete_vs_uma(monkeypatch):
         assert method is not None and type(method).__name__ == "PinnedHostEmbeddingMethod"
         assert cfg.get_quant_method(head, "language_model.lm_head") is None
 
+        pinned_key = repr(active.additional_config)
         # On UMA GPU (DGX Spark / Strix Halo) -> returns None (stock VRAM-resident).
         monkeypatch.setattr(pe, "detect_host_topology", lambda *a, **kw: uma_topo)
         assert cfg.get_quant_method(vpe, "language_model.model.embed_tokens") is None
+        assert repr(active.additional_config) != pinned_key
     finally:
         sys.modules.pop("tessera.serving.config", None)
         lane.reset_for_tests()
