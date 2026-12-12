@@ -475,6 +475,16 @@ def _constructor(original: Any, *, head: bool) -> Any:
     return Constructor
 
 
+def _finalize_observation(draft, target, state):
+    finalize = draft.__dict__.pop("_tessera_endpoint_finalize", None)
+    if finalize is not None:
+        try:
+            finalize(draft, target, state.embedding, state.head)
+        except Exception as exc:
+            draft.__dict__.pop("_tessera_endpoint_load", None)
+            draft._tessera_endpoint_error = f"{type(exc).__name__}: {exc}"
+
+
 def _verify(draft: Any, state: _DraftLoad) -> None:
     inner = getattr(draft, "model", None)
     layers = getattr(inner, "layers", {})
@@ -499,7 +509,9 @@ def _wrap_load(original: Any, *, returns_draft: bool, draft_heads: bool, config_
         try:
             result = original(self, target_model, *args, **kwargs)
             if state is not None:
-                _verify(result if returns_draft else self.model, state)
+                draft = result if returns_draft else self.model
+                _verify(draft, state)
+                _finalize_observation(draft, target_model, state)
             return result
         finally:
             _LOAD.reset(token)
@@ -596,6 +608,7 @@ def _wrap_qwen4_load(original: Any, *, config_module: str, remap: Any) -> Any:
             _LOAD.reset(token)
         if state is not None:
             _verify_qwen4_sharing(draft, state)
+            _finalize_observation(draft, target_model, state)
         return draft
     return load
 

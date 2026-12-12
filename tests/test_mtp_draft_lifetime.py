@@ -33,6 +33,11 @@ runtime_modules = _runtime_modules  # pytest discovers the isolated runtime fixt
 NIGHTLY = {"interface": "nightly-20260929"}
 
 
+def _record_aliases(draft, target, embedding, head):
+    assert draft.model.embed_tokens is embedding and draft.lm_head is head
+    draft.observed_target = id(target)
+
+
 @pytest.fixture
 def draft_runtime(request, monkeypatch, runtime_modules):
     from tessera.serving import lane
@@ -162,6 +167,7 @@ def draft_runtime(request, monkeypatch, runtime_modules):
         del workspace
         if fail[0]:
             raise ValueError("fixture load failure")
+        draft._tessera_endpoint_finalize = _record_aliases
         draft.model.embed_tokens = target_model.model.embed_tokens
         draft.lm_head = target_model.lm_head
         draft.model.layers["4"].shared_head.head = target_model.lm_head
@@ -342,6 +348,7 @@ def test_production_hook_avoids_duplicate_peak_and_preserves_forward(draft_runti
     assert before["incremental_cpu_peak_bytes"] - after["incremental_cpu_peak_bytes"] == duplicate_bytes
     assert not [prefix for prefix, ref in r.allocations[allocation_start:]
                 if prefix.startswith("model")], "draft vocabulary storage was constructed before sharing"
+    assert draft.observed_target == id(r.target)
     assert draft.model.embed_tokens is r.target.model.embed_tokens
     assert draft.lm_head is draft.model.layers["4"].shared_head.head is r.target.lm_head
     for before, after in zip(r.before, r.target.parameters(), strict=True):
@@ -856,6 +863,7 @@ def qwen4_runtime(request, monkeypatch, runtime_modules):
         def load_draft_model(self, target_model, target_attn_layer_names):
             draft = qwen4.Qwen4ExpMTP()
             draft.load_weights(checkpoint + extra)
+            draft._tessera_endpoint_finalize = _record_aliases
             if not break_share[1]:                       # stock maybe_share_target_embed
                 del draft.model.embed_tokens
                 draft.model.embed_tokens = target_model.model.embed_tokens
@@ -898,6 +906,7 @@ def qwen4_runtime(request, monkeypatch, runtime_modules):
 def test_qwen4_draft_binds_the_target_head_and_embedding_and_allocates_neither(qwen4_runtime):
     r = qwen4_runtime
     draft = r.load()
+    assert draft.observed_target == id(r.target)
     assert draft.lm_head is r.target.lm_head
     assert draft.model.embed_tokens is r.target.model.embed_tokens
     assert [p for p in r.allocations if not p.startswith("target.")] == []

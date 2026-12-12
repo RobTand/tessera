@@ -89,7 +89,7 @@ def resident_bytes(model):
     return result
 
 
-def storage_observation(model, worker_allocations=None):
+def storage_observation(model, worker_allocations=None, *, exclude=()):
     from itertools import chain
     from .storage import resident_storage_bytes, storage_allocations, storage_identity
 
@@ -98,8 +98,10 @@ def storage_observation(model, worker_allocations=None):
         return chain(module.named_parameters(recurse=False), module.named_buffers(recurse=False),
                      resident(module) if callable(resident) else ())
 
-    aliases = dict(model.named_modules(remove_duplicate=False))
-    allocations = storage_allocations(tensor for module in model.modules() for tensor in planes(module))
+    aliases = {name: module for name, module in model.named_modules(remove_duplicate=False)
+               if module not in exclude}
+    allocations = storage_allocations(tensor for module in model.modules() if module not in exclude
+                                      for tensor in planes(module))
     if worker_allocations is not None:
         worker_allocations.update(allocations)
     result = {"unique_resident_bytes": sum(size for _, _, size in allocations)}
@@ -147,6 +149,31 @@ def storage_observation(model, worker_allocations=None):
                                       "dtypes": [str(t.dtype) for _, t in tables],
                                       "unique_resident_bytes": resident_storage_bytes(tables)}
     return result
+
+
+def finalize_shared_vocab(draft, target, embedding, head):
+    """Extend the draft record with only the verified aliases of observed target weights."""
+    original = draft._tessera_endpoint_load
+    observed = getattr(target, "_tessera_endpoint_load", None)
+    ew.require(observed is not None, "shared vocabulary has no target load observation")
+    source = {module: name for name, module in target.named_modules()}
+    destination = {module: name for name, module in draft.named_modules()}
+    expected = original["resident"].copy()
+    shared = set()
+    for owner in (embedding, head):
+        if owner is head and owner not in destination:  # Deferred GLM head
+            continue
+        ew.require(owner in source and owner in destination, "shared vocabulary owner changed")
+        shared.update(owner.modules())
+        for key, fact in observed["resident"].items():
+            kind, _, name = key.partition(":")
+            prefix = source[owner]
+            if name.startswith((prefix + ".", prefix + ":")):
+                expected[kind + ":" + destination[owner] + name[len(prefix):]] = fact
+    ew.require(storage_observation(draft, exclude=shared) == original["storage"],
+               "draft storage changed before vocabulary sharing")
+    ew.require(resident_bytes(draft) == expected, "draft or shared vocabulary bytes changed after load")
+    draft._tessera_endpoint_load = dict(original, resident=expected, storage=storage_observation(draft))
 
 
 class LoadCapture:
@@ -284,6 +311,7 @@ def install_loader_hooks(base_class, default_class):
             try:
                 ew.require(not capture.errors, "; ".join(capture.errors))
                 model._tessera_endpoint_load = capture.record(model)
+                model._tessera_endpoint_finalize = finalize_shared_vocab
             except Exception as exc:
                 model._tessera_endpoint_error = f"{type(exc).__name__}: {exc}"
             return model

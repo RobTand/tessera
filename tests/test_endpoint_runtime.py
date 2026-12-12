@@ -259,3 +259,41 @@ def test_in_place_reload_preserves_load_checks_and_invalidates_old_evidence(tmp_
     group(monkeypatch)
     with pytest.raises(ValueError, match="post-load runtime observation"):
         er.observe_worker(worker(model), "after-reload")
+
+
+@pytest.mark.parametrize("changed", [None, "draft", "target"])
+def test_draft_sharing_preserves_load_facts_and_only_adds_target_aliases(tmp_path, monkeypatch, changed):
+    torch = tensors()
+    group(monkeypatch)
+    target, draft = torch.nn.Module(), torch.nn.Module()
+    target.model = torch.nn.Module()
+    target.model.embed_tokens = torch.nn.Embedding(2, 2, _weight=torch.ones(2, 2))
+    target.lm_head = torch.nn.Embedding(2, 2, _weight=torch.zeros(2, 2))
+    draft.model = torch.nn.Module()
+    draft.model.fc = torch.nn.Parameter(torch.ones(1))
+    for model in (target, draft):
+        model._tessera_endpoint_load = er.LoadCapture(tmp_path).record(model)
+    original = draft._tessera_endpoint_load.copy()
+    draft.model.embed_tokens = target.model.embed_tokens
+    draft.lm_head = target.lm_head
+    if changed == "draft":
+        draft.model.fc.data.zero_()
+    if changed == "target":
+        target.lm_head.weight.data.fill_(2)
+    serving = SimpleNamespace(get_model=lambda: target, get_draft_model=lambda: draft)
+
+    def finalize():
+        er.finalize_shared_vocab(draft, target, draft.model.embed_tokens, draft.lm_head)
+
+    if changed:
+        with pytest.raises(ValueError, match="changed"):
+            finalize()
+        return
+    finalize()
+    observed = er.observe_worker(serving, "request")
+    assert observed["unique_resident_bytes"] == 36
+    record = observed["models"][1]
+    assert record == dict(original, storage=er.storage_observation(draft), resident=er.resident_bytes(draft))
+    draft.lm_head.weight.data.fill_(3)
+    with pytest.raises(ValueError, match="changed"):
+        er.observe_worker(serving, "request")
