@@ -78,16 +78,13 @@ class _Scope:
 
     def bind(self, target, value, references=None, *, delete=False):
         if isinstance(target, ast.Name):
-            names = (target,)
-        elif isinstance(target, (ast.Tuple, ast.List)) and all(isinstance(n, ast.Name) for n in target.elts):
-            names = target.elts
-        else:
-            names = (n for n in ast.walk(target) if isinstance(n, ast.Name))
-        for name in names:
             if references is not None:
-                references.append((name, self))
-            if delete or isinstance(name.ctx, ast.Store):
-                self.bindings[name.id].append(value)
+                references.append((target, self))
+            if delete or isinstance(target.ctx, ast.Store):
+                self.bindings[target.id].append(value)
+        elif isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
+            for child in _children(target):
+                self.bind(child, value, references, delete=delete)
 
     def bind_iteration(self, target, iterable):
         # Sequence elements are alternatives only when the loop iterates them.
@@ -176,6 +173,7 @@ class _Scanner:
 
     def _assign(self, target, value):
         self.scope.bind(target, value, self.references)
+        self.visit(target)
         if isinstance(target, ast.Name):
             if isinstance(value, ast.Name):
                 self.alias_targets[value.id].add(target.id)
@@ -195,6 +193,7 @@ class _Scanner:
 
     def visit_AugAssign(self, node):
         self.scope.bind(node.target, None, self.references)
+        self.visit(node.target)
         self.visit(node.value)
 
     def visit_NamedExpr(self, node):
@@ -244,6 +243,7 @@ class _Scanner:
     def visit_Delete(self, node):
         for target in node.targets:
             self.scope.bind(target, None, self.references, delete=True)
+            self.visit(target)
 
     def visit_match_case(self, node):
         for pattern in ast.walk(node.pattern):

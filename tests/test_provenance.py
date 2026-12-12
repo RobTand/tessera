@@ -39,7 +39,7 @@ def test_clean_closure_passes():
         InputNode(d("calib"), "calibration", parents=(d("bf16"),)),
         InputNode(d("probe"), "probe", parents=(d("calib"),)),
     ]
-    check_closure(nodes, Denylist({d("prohibited")}, "test"))
+    check_closure(iter(nodes), Denylist({d("prohibited")}, "test"))
 
 
 def test_direct_prohibited_input_is_rejected():
@@ -49,13 +49,7 @@ def test_direct_prohibited_input_is_rejected():
 
 
 def test_prohibited_ancestor_is_rejected_transitively():
-    """Relabelling or copying does not change identity.
-
-    A closed closure necessarily contains its own ancestors, so the direct
-    scan reports first; the ancestry walk is the second line of defence for
-    the case where a node cites a parent the scan has not reached. Either way
-    the derived, clean-looking leaf does not survive.
-    """
+    """The closed set includes every ancestor, even after a label change."""
     nodes = [
         InputNode(d("bad"), "checkpoint", label="prohibited"),
         InputNode(d("mid"), "activation_cache", parents=(d("bad"),)),

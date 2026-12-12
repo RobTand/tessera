@@ -28,19 +28,22 @@ downstream can mistake "exportable" for "servable".  Servable wires are
 decided at the serving boundary by ``tessera.serving.scheme``
 (``refuse_unserveable_wire`` over the packaged ``runtime_contract.json``),
 which the serving exporter applies before encoding; the runtime that decodes
-these bytes ships in this package as ``tessera.serving`` (contract v7).
+these bytes ships in this package as ``tessera.serving``.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 from typing import Sequence
 
 import torch
 
 from .alphabet import PayloadGrid, grid_digest
+from .checkpoint_identity import _file_stamp, output_part_stamp, sha256_file, source_part_identity
 from .container import SCHEMA_MINOR
 from .errors import GrammarError
 # The TP-agnosticism rule lives with the cutter (``tessera.slicing``); the
@@ -179,6 +182,65 @@ def encode_linear(weight: torch.Tensor, **kwargs) -> ExportedUnit:
     return encode_linear_planes(weight, **kwargs)[0]
 
 
+_CONFIG = "tessera_config.json"
+_INDEX = "model.safetensors.index.json"
+
+
+def _destination(directory, source=None):
+    out = Path(directory)
+    if source is not None and out.exists() and out.samefile(source):
+        raise ValueError(f"export destination aliases the source directory: {out}")
+    for name in (_CONFIG, _INDEX):
+        if os.path.lexists(out / name):
+            raise FileExistsError(f"{out} already holds {name}. Export into a fresh directory.")
+    return out
+
+
+def _check_plan(tensors, plan):
+    missing = sorted(set(plan) - tensors.keys())
+    if missing:
+        raise KeyError(f"plan names {len(missing)} tensor(s) not present: {missing[:5]}")
+    for name in plan:
+        key = name + BLOB_SUFFIX
+        if key in tensors and key not in plan:
+            raise ValueError(f"output key collision between {name!r} and passthrough tensor {key!r}")
+
+
+class ShardDigests:
+    """Bind the parallel hash pass and the safetensors mapping to one file identity."""
+
+    def __init__(self, cache=None):
+        self.cache = cache
+        self.stamps = {}
+
+    def sha256(self, path):
+        with path.open("rb") as handle:
+            self.stamps[path] = _file_stamp(os.fstat(handle.fileno()))
+            digest = (self.cache.sha256(path) if self.cache is not None
+                      else sha256_file(self.verified_path(handle)))
+            self.verified_path(handle)
+            return digest
+
+    def verified_path(self, handle):
+        path = Path(handle.name)
+        if _file_stamp(os.fstat(handle.fileno())) != self.stamps[path]:
+            raise ValueError(f"source shard changed during export: {path}")
+        return Path(f"/dev/fd/{handle.fileno()}")
+
+    @contextmanager
+    def open(self, path):
+        from safetensors import safe_open
+
+        with path.open("rb") as reader, safe_open(str(self.verified_path(reader)), framework="pt") as shard:
+            yield shard
+            self.verified_path(reader)
+
+    def require_unchanged(self):
+        for path in self.stamps:
+            with path.open("rb") as reader:
+                self.verified_path(reader)
+
+
 def export_checkpoint(
     tensors: "dict[str, torch.Tensor]",
     plan: "dict[str, int]",
@@ -223,14 +285,9 @@ def export_checkpoint(
     """
     from safetensors.torch import save_file
 
-    out = Path(out_dir)
+    out = _destination(out_dir)
+    _check_plan(tensors, plan)
     out.mkdir(parents=True, exist_ok=True)
-
-    missing = sorted(set(plan) - set(tensors))
-    if missing:
-        raise KeyError(
-            f"plan names {len(missing)} tensor(s) not present: {missing[:5]}"
-        )
     resolve = _resolve_recipe(
         grid, span, scale_plane, body, window_bits, window_seed, window_sigma,
         channel_sigma,
@@ -564,7 +621,9 @@ def _write_config(out: Path, grid, code, group, half, rotation, with_diagonals,
                 "Those are the exporter's receipt of what it did; a driver adds "
                 "keys of its own beside them.")
         config.update(extra_config)
-    (out / "tessera_config.json").write_text(json.dumps(config, indent=2))
+    data = json.dumps(config, indent=2)
+    with (out / _CONFIG).open("x") as handle:
+        handle.write(data)
 
 
 def export_checkpoint_streaming(
@@ -626,22 +685,9 @@ def export_checkpoint_streaming(
     taken before the first encode, against the index-verified inventory, and
     costs one pass over the part's own input.
 
-    **A completed output is immutable** (tessera#337).  This loop writes one
-    shard at a time over whatever is at that path, and replaces the index and
-    config only after the last one succeeds, so a *re-run into a directory an
-    earlier run completed* had a window in which the new shards sat under the
-    old index, the old ``tessera_config.json`` and the old ``source`` seal --
-    which still verified, because it describes the input.  The merge accepted
-    that mixture and republished it as the original checkpoint: measured, a
-    two-shard export whose retry failed on its second unit decoded to
-    ``[9.0, 1.03125]`` where the artifact its config priced is
-    ``[1.03125, 1.03125]``.  So an ``out`` that already holds a
-    ``tessera_config.json`` is refused here, by name, before a byte of it is
-    read or replaced: the previous complete artifact survives, and a retry
-    names a fresh destination.  A directory holding no config was never a
-    complete artifact -- an earlier run died before sealing it -- and is
-    written into, since the run either completes it or leaves it unsealed,
-    which the merge and the reader already refuse.
+    Both exporters refuse an existing index or config. A retry can replace
+    partial shards in a directory without either file. The streaming report
+    keeps the unit sizes and names. Its blobs are empty after publication.
 
     The shards this run does write are stamped in that config (``output``:
     ``tessera.checkpoint_identity.output_part_identity``, one sha256 per shard,
@@ -661,49 +707,26 @@ def export_checkpoint_streaming(
     """
     import shutil
 
-    from safetensors import safe_open
     from safetensors.torch import save_file
 
-    from .checkpoint_identity import (output_part_stamp, sha256_file,
-                                      source_part_identity)
-
     src = Path(source_dir)
-    out = Path(out_dir)
-
-    # A completed export output is immutable (tessera#337).  Cheapest refusal
-    # first: one stat, before the source is read and long before a shard is
-    # replaced, so the previous artifact is intact whatever this run does.
-    sealed = out / "tessera_config.json"
-    if sealed.exists():
-        raise FileExistsError(
-            f"{out} already holds a completed export ({sealed.name}): a "
-            f"completed output is immutable. This run would overwrite its "
-            f"shards one at a time and replace the index and config only at "
-            f"the end, so stopping part way would leave new bytes under the "
-            f"previous run's index, config and source seal -- a checkpoint "
-            f"that loads, verifies against its source, and is not the "
-            f"artifact its config prices (tessera#337). Export into a fresh "
-            f"directory, or remove this one first.")
-
-    # The source, as its headers reproduce it, and the sha256 of every shard
-    # this run is about to read: the receipt the merge proves each part by.
-    # Taken before the first encode, so a mistyped filter or an index that
-    # lies is refused before a shard is opened and before ``out`` exists.
-    source = source_part_identity(src, shard_filter)
+    out = _destination(out_dir, src)
+    digests = ShardDigests()
+    source = source_part_identity(src, shard_filter, digest_cache=digests)
+    _check_plan(source["tensors"], plan)
+    auxiliary = set(source["auxiliary_sha256"]) - {_CONFIG, _INDEX} if copy_aux else set()
+    if out.exists():
+        inputs = {_file_stamp((src / name).stat())[:2]
+                  for name in set(source["tensors"].values()) | source["auxiliary_sha256"].keys()}
+        for name in source["files"].keys() | auxiliary:
+            target = out / name
+            if target.is_symlink() or (target.exists() and _file_stamp(target.stat())[:2] in inputs):
+                raise ValueError(f"output file could overwrite a source file: {target}")
     shards: "dict[str, list[str]]" = {shard: [] for shard in source["files"]}
     for tensor_name, shard in sorted(source["tensors"].items()):
         if shard in shards:
             shards[shard].append(tensor_name)
 
-    # A plan naming a tensor no shard of the source holds is a plan that would
-    # silently fail to apply -- the same refusal ``export_checkpoint`` makes.
-    # Names that live in shards OTHER than this run's are the point of a
-    # filtered run and are left to the parts that own them.
-    missing = sorted(set(plan) - set(source["tensors"]))
-    if missing:
-        raise KeyError(
-            f"plan names {len(missing)} tensor(s) not present: {missing[:5]}"
-        )
     out.mkdir(parents=True, exist_ok=True)
     resolve = _resolve_recipe(
         grid, span, scale_plane, body, window_bits, window_seed, window_sigma,
@@ -719,7 +742,7 @@ def export_checkpoint_streaming(
 
     for position, (shard, names) in enumerate(sorted(shards.items()), start=1):
         payload: "dict[str, torch.Tensor]" = {}
-        with safe_open(str(src / shard), framework="pt") as handle:
+        with digests.open(src / shard) as handle:
             for name in names:
                 tensor = handle.get_tensor(name)
                 if name in plan:
@@ -737,23 +760,20 @@ def export_checkpoint_streaming(
                             weight=tensor.to(device))
                            if activation is not None else {}),
                     )
-                    units.append(unit)
+                    units.append(replace(unit, blob=b""))
                     key = name + BLOB_SUFFIX
                     payload[key] = torch.frombuffer(
                         bytearray(unit.blob), dtype=torch.uint8
                     )
+                    del unit
                 else:
                     payload[name] = tensor.contiguous()
                     passthrough_bytes += tensor.numel() * tensor.element_size()
-        for key in payload:
-            new_weight_map[key] = shard
-        save_file(payload, str(out / shard), metadata={"format": "pt"})
-        # Hashed here, one shard at a time and while the bytes just written
-        # are still warm, rather than in a second pass over the finished
-        # export: on the 151 GiB artifact this path exists for, a re-read of
-        # the whole output would be minutes of nothing but IO.
+                del tensor
+            new_weight_map.update(dict.fromkeys(payload, shard))
+            save_file(payload, str(out / shard), metadata={"format": "pt"})
+            del payload
         written[shard] = sha256_file(out / shard)
-        del payload
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         if progress is not None:
@@ -769,28 +789,22 @@ def export_checkpoint_streaming(
     # ``total_size`` is what the loader reads to size the download: the bytes
     # of the shard files as written (headers included), never the payload
     # accountant's sum, which undercounts by every safetensors header (#138).
-    (out / "model.safetensors.index.json").write_text(json.dumps(
+    for name in sorted(auxiliary):
+        shutil.copy2(src / name, out / name)
+        if sha256_file(out / name) != source["auxiliary_sha256"][name]:
+            raise ValueError(f"source changed during export: {src / name}")
+    digests.require_unchanged()
+    (out / _INDEX).write_text(json.dumps(
         {"metadata": {"total_size": sum((out / shard).stat().st_size for shard in shards)},
          "weight_map": new_weight_map}, indent=2))
     _write_config(out, grid, code, group, half, rotation, with_diagonals,
                   report, plan, extra_config, scale_refit, trellis_weighting, table,
-                  activation, source,
-                  # The digests taken as each shard was finished, not a fresh
-                  # pass: re-hashing here would seal whatever is on disk NOW
-                  # rather than what this run wrote, which is the substitution
-                  # the stamp exists to catch.
-                  output_part_stamp(written))
-    if copy_aux:
-        for pattern in ("*.json", "*.txt", "*.jinja", "*.model"):
-            for aux in src.glob(pattern):
-                if aux.name in {"model.safetensors.index.json"}:
-                    continue
-                shutil.copy2(aux, out / aux.name)
+                  activation, source, output_part_stamp(written))
     return report
 
 
 def read_checkpoint_config(out_dir: "str | Path") -> dict:
-    return json.loads((Path(out_dir) / "tessera_config.json").read_text())
+    return json.loads((Path(out_dir) / _CONFIG).read_text())
 
 
 def encode_settings_from_config(config: dict, q256: "int | None" = None) -> dict:
@@ -917,7 +931,7 @@ def _shard_holding(out: Path, key: str) -> Path:
     read back nothing this format actually exports at scale, so the index is
     consulted first and the single file is the fallback, not the rule.
     """
-    index_path = out / "model.safetensors.index.json"
+    index_path = out / _INDEX
     if index_path.exists():
         weight_map = json.loads(index_path.read_text())["weight_map"]
         if key not in weight_map:

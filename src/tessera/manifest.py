@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from fractions import Fraction
 
-from .canonical import DIGEST_BYTES, Reader, Writer, digest, fits_uint
+from .canonical import DIGEST_BYTES, Reader, Writer, digest, fits_sint, fits_uint
 from .errors import GrammarError, ManifestError
 from .exact import Fraction as _Fraction  # re-export guard
 from .exact import bits_to_bytes
@@ -340,34 +340,18 @@ def wire_fixture_id(identity: bytes | None) -> bytes | None:
     return None if identity == UNTAGGED_ENCODER_ID else identity
 
 
-#: The wire writes a global scale as an exact ``Fraction`` through
-#: ``canonical.Writer.ratio`` -- a varint numerator and a varint denominator --
-#: so both terms must fit the codec's unsigned domain.  This is NOT the same
-#: constraint as "exactly representable as a float": ``Fraction(3.7e-5)`` is
-#: float-exact and has a 68-bit denominator, so it passes that check and then
-#: fails inside the codec with a 21-digit integer and no mention of a scale
-#: (#33).  Refuse it here, where the field has a name.  The bound itself is
-#: the codec's to state -- ``canonical.fits_uint`` -- because a second copy of
-#: it here would be a second thing to forget to change.  A power of two is
-#: not exempt: ``2**-131`` is dyadic and float-exact and its denominator
-#: needs 132 bits, which is where a LUT plane on the BF16 grid lands.
 def _require_wire_ratio(field: str, value: Fraction) -> None:
-    if fits_uint(value.numerator) and fits_uint(value.denominator):
+    """Writer.ratio uses a signed numerator and an unsigned denominator."""
+    if not fits_sint(value.numerator):
+        part, bits = "signed numerator", value.numerator.bit_length() + 1
+    elif not fits_uint(value.denominator):
+        part, bits = "unsigned denominator", value.denominator.bit_length()
+    else:
         return
     raise ManifestError(
-        f"the {field} {float(value)!r} is not writable to the wire: it encodes "
-        f"as the exact ratio {value.numerator}/{value.denominator}, whose "
-        f"{'numerator' if not fits_uint(value.numerator) else 'denominator'} "
-        f"needs {max(value.numerator, value.denominator).bit_length()} bits and "
-        "the canonical codec's varints hold 64.  Two ways here.  A float that "
-        "is not a dyadic rational of modest denominator: snap it, or carry the "
-        "residue in the per-row or per-entry scale instead of the global.  Or "
-        "a power of two whose exponent the codec's varint cannot hold -- the "
-        "shipped planes snap the global to a power of two, and that helps only "
-        "while the exponent is inside the varint.  The plane places its global "
-        "relative to the weights, so a global this far out means the weights "
-        "sit far below what the plane normalises by; each plane's own encoder "
-        "states its range (encode._pack_scales_lut, scale_channel.channel_global)."
+        f"the {field} {float(value)!r} is not writable to the wire: its "
+        f"{part} needs {bits} bits. The limit is 64. A power of two outside "
+        "[2**-63, 2**62] has an exponent the codec's varint cannot hold."
     )
 
 
@@ -706,27 +690,12 @@ class TerminalRecord(TerminalExtent):
                 f"terminal {self.slot_id!r}: malformed payload digest"
             )
 
-    def _identity_bytes(self, branch: BranchIdentity, profile_id: bytes) -> bytes:
-        writer = Writer()
-        writer.text(SCHEMA_ID).digest32(profile_id)
+    def legacy_terminal_id(self, branch: BranchIdentity, profile_id: bytes) -> bytes:
+        """Reproduce a v1 assignment ID. It does not bind the scale plane."""
+        writer = Writer().text(SCHEMA_ID).digest32(profile_id)
         branch.encode(writer)
-        (
-            writer.text(self.slot_id)
-            .uint(self.clip_exponent_code)
-            .uint_seq(self.plane_elements)
-            .uint(self.exact_bytes)
-            .ratio(self.exact_bpp)
-            .digest32(self.payload_digest)
-        )
-        return writer.bytes
-
-    def terminal_id(self, branch: BranchIdentity, profile_id: bytes) -> bytes:
-        """Content-addressed terminal identity.
-
-        Bound to the branch and the encoder profile, so the same count array
-        under a different branch or profile is a different terminal.
-        """
-        return digest(_DOMAIN_TERMINAL, self._identity_bytes(branch, profile_id))
+        self.encode(writer)
+        return digest(_DOMAIN_TERMINAL, writer.bytes)
 
     def encode(self, writer: Writer) -> None:
         (
@@ -860,6 +829,8 @@ class Manifest:
         return 0 if legacy else 1
 
     def __post_init__(self) -> None:
+        if self.layout is PlaneLayout.LEGACY and self.scale_plane.kind is ScalePlaneKind.MX:
+            raise ManifestError("MX requires LADDER layout. LEGACY ends at schema minor 6.")
         if len(self.encoder_profile_id) != DIGEST_BYTES:
             raise ManifestError("malformed encoder_profile_id")
         if self.encoder_fixture_id is not None and (
@@ -1170,13 +1141,17 @@ class Manifest:
                 return descriptor
         return None
 
-    def terminal_ids(self) -> dict[str, bytes]:
-        return {
-            terminal.slot_id: terminal.terminal_id(
-                self.branch, self.encoder_profile_id
-            )
-            for terminal in self.terminals
-        }
+    def terminal_ids(self, *, version: int = 2) -> dict[str, bytes]:
+        """Bind the selected slot to all canonical fields, including the implied layout."""
+        if version == 1:
+            return {t.slot_id: t.legacy_terminal_id(self.branch, self.encoder_profile_id)
+                    for t in self.terminals}
+        if version != 2:
+            raise ManifestError(f"unknown terminal identity version {version}")
+        manifest = self.manifest_digest()
+        return {t.slot_id: digest(_DOMAIN_TERMINAL + "/v2", Writer().uint(self.schema_minor)
+                                  .digest32(manifest).text(t.slot_id).bytes)
+                for t in self.terminals}
 
     def encode(self, schema_minor: "int | None" = None) -> bytes:
         """Canonical bytes.  ``schema_minor`` defaults to the lowest that fits.
@@ -1186,6 +1161,8 @@ class Manifest:
         decode a span-2 body as span 1 and produce plausible garbage.
         """
         minor = self.schema_minor if schema_minor is None else schema_minor
+        if minor >= 7 and self.layout is PlaneLayout.LEGACY:
+            raise ManifestError(f"schema minor {minor} requires LADDER layout, got LEGACY")
         if minor < self.schema_minor:
             raise ManifestError(
                 f"schema minor {minor} cannot express a {self.body.name} body at "

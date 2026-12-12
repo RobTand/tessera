@@ -176,7 +176,7 @@ from tessera.e2m1_scales import static_global_ratio
 from tessera.slicing import tp_agnostic_at_minor  # noqa: E402
 from tessera.export import (  # noqa: E402
     DEFAULT_CODE, DEFAULT_LDLQ_BLOCK, DEFAULT_LDLQ_SIGMA,
-    ActivationSource, encode_linear_planes, encode_linears_planes, served_recipe)
+    ActivationSource, ShardDigests, encode_linear_planes, encode_linears_planes, served_recipe)
 from tessera.fused import pack_fused, parse_fused, shared_input_global_scale  # noqa: E402
 from tessera.serving.backend import validate_platform_token
 from tessera.serving.contract import (  # noqa: E402
@@ -199,7 +199,7 @@ from tessera.serving.scheme import (  # noqa: E402
     require_head_admission, require_head_source_shape, require_lane_compatibility, validate_tessera_moe_scheme)
 from tessera.stock import (  # noqa: E402
     FLOAT_QUANTIZED, MIXED_PRECISION, NVFP4_PACK_QUANTIZED, materialize_stock,
-    share_global, stock_bytes, vllm_fp4_predicate)
+    _po2, require_untransformed, share_global, stock_bytes, vllm_fp4_predicate)
 from tessera.unit_artifact import parse_unit_artifact  # noqa: E402
 from tessera.unit_codec import parse_unit_metadata, served_table_sha256  # noqa: E402
 from tessera.checkpoint_identity import read_serving_manifest, sha256_files, unique_json_pairs  # noqa: E402
@@ -2544,12 +2544,22 @@ def split_by_shared_schedule(prepared, shared=None):
     return list(groups.values())
 
 
+def _frame_expert(unit, exported):
+    """Price the table and layout from the same verified wire."""
+    metadata = parse_unit_metadata(exported.blob)
+    blob = pack_fused([(unit["projection"], exported.rows, exported.blob)])
+    payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
+    manifest = metadata.manifest
+    return (exported, blob, payload, float(manifest.scale_plane.global_scale),
+            manifest, served_table_sha256(metadata))
+
+
 def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
                         batch_observed) -> list:
     """One join key's fresh routed-expert encodes, the exporter's own finish.
 
     ``members`` is ``[(unit, source tensor)]`` of ONE join key; the return is
-    one ``(exported, blob, payload, own_global, manifest)`` per member, in
+    one ``(exported, blob, payload, own_global, manifest, table_sha256)`` per member, in
     member order.  The same per-unit calls the fresh branch makes --
     ``for_unit``, the encode with ``verify``, the manifest off the bytes, the
     container -- with the encode itself one ``encode_linears_planes`` call
@@ -2592,13 +2602,8 @@ def fresh_joined_encode(members, *, stack_plan, activation, device, no_verify,
             window_bits=unit_recipe.window_bits, window_seed=unit_recipe.window_seed,
             window_sigma=unit_recipe.window_sigma, channel_sigma=unit_recipe.channel_sigma,
             verify=not no_verify)
-        for (unit, weight, _mapping), (exported, unit_artifact_, _forests) in zip(subset, encoded):
-            del weight
-            unit_manifest = parse_unit_artifact(exported.blob, device=device).manifest
-            blob = pack_fused([(unit["projection"], exported.rows, exported.blob)])
-            payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
-            by_unit[unit["tensor"]] = (exported, blob, payload,
-                                       float(unit_artifact_.scale_global), unit_manifest)
+        for (unit, _, _), (exported, _, _) in zip(subset, encoded):
+            by_unit[unit["tensor"]] = _frame_expert(unit, exported)
     # Commit in the members' own order, whatever the schedule splits did.
     return [by_unit[unit["tensor"]] for unit, _weight, _mapping in prepared]
 
@@ -2636,12 +2641,9 @@ class JoinedExpertEncode:
     ``encode_linear_planes`` writes for it alone, so joining is a machine
     schedule and moves no byte.
 
-    A REAL census checkpoint names every expert projection as its own source
-    tensor, so ``expert_units[name]`` holds ONE unit and only grouping ACROSS
-    source names within the shard ever joins anything; the key is the unit's
-    ``(stack, rows, cols)``, and down/up orientations simply flush as
-    different keys.  ``take`` returns ``(exported, blob, payload, own_global,
-    manifest)`` for one unit, encoding the unit's whole batch when its first
+    Group projections across tensor names by stack, shape and rung.
+    ``take`` returns one result from ``fresh_joined_encode``, including its
+    table digest. It encodes the whole batch when its first
     member comes up.  Members later in the shard are read from ``handle``
     once and held in ``staged`` until the loop reaches their tensor, which it
     then takes from here instead of reading it again.
@@ -2860,6 +2862,27 @@ def _dense_hout_slice(part, total_rows: int, activation) -> "tuple[int, int] | N
     if part.row_offset == 0 and part.source_rows == total_rows:
         return None
     return (part.row_offset, part.source_rows)
+
+
+def _stock_size(parsed, unit, exported, family):
+    """Count the stock layout after the wire reader has checked scale words and extents."""
+    require_untransformed(unit, "materialize_stock")
+    manifest = parsed.manifest
+    rows, cols = exported.rows, exported.columns
+    if (rows, cols) != (manifest.geometry.rows, manifest.geometry.columns) or family_for(parsed.grid) != family:
+        raise GrammarError(f"{exported.name}: stock shape or family differs from the wire")
+    if manifest.scale_plane.kind != served_recipe(parsed.grid, exported.q256).scale_plane:
+        raise GrammarError(f"{exported.name}: stock scale plane differs from the served recipe")
+    count = rows * cols
+    if family == BF16:
+        return 2 * count
+    if family == FP8:
+        return count + 4 * rows
+    half = manifest.geometry.half_weights
+    if cols % 2 or cols % half:
+        raise GrammarError(f"{cols} columns do not pack to nibble pairs and per-{half} scales")
+    _po2(float(manifest.scale_plane.global_scale), "the unit's global scale")
+    return count // 2 + count // half + 4
 
 
 def encode_dense_role(weight, tensor, name, grid, q256, *, activation, device, verify,
@@ -4026,6 +4049,7 @@ def _main(resources):
             source_digest_cache = SourceDigestCache(args.source_digest_cache, source=args.src)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
+    fresh_shards = ShardDigests(source_digest_cache) if args.partition and not cached_export else None
     cached_manifest = cached_manifest_sha256 = None
     if cache_path is not None:
         from tessera.cached_unit import read_manifest_snapshot
@@ -4033,7 +4057,7 @@ def _main(resources):
     if args.partition:
         options = {key: value for key, value in vars(args).items()
                    if key not in {"src", "out", "partition", "partition_runtime_image",
-                                  "device", "stock_twin", "plan_json", "hessian", "input_scales",
+                                  "device", "stock_twin", "plan_json", "hessian", "hout_diags", "input_scales",
                                   "cached_expert_units", "cached_units", "priced_inputs", "priced_inputs_sha256",
                                   "encode_dense_only", "dense_cache",
                                   "research_selected_moe_json", "cached_producer_package",
@@ -4065,6 +4089,8 @@ def _main(resources):
         for key in ("hessian", "producer_authority"):
             path = getattr(args, key)
             options[key + "_sha256"] = sha256_file(path) if path else None
+        if args.hout_diags is not None:
+            options["hout_diag_sha256"] = activation.config_block()["hout_diag_sha256"]
         options["input_scales_sha256"] = input_scales_sha256
         if cache_path is not None:
             options[cache_scope + "_sha256"] = cached_manifest_sha256
@@ -4096,7 +4122,7 @@ def _main(resources):
         # counted.
         identity = export_identity(args.src, options, args.partition_runtime_image,
                                    exporter_code_root(), shards=read_shards,
-                                   digest_cache=source_digest_cache)
+                                   digest_cache=fresh_shards or source_digest_cache)
         if producer_receipt is not None:
             # The receipt rides INSIDE the identity: the merge's exact
             # comparison then refuses joins across producers, and joins
@@ -4265,6 +4291,8 @@ def _main(resources):
     def open_shard(shard):
         if verified is not None:
             return verified.open(shard)
+        if fresh_shards is not None:
+            return fresh_shards.open(args.src / shard)
         return safe_open(str(args.src / shard), framework="pt")
 
     started = time.time()
@@ -4475,13 +4503,13 @@ def _main(resources):
                         unit_grid, unit_q256 = stack_spec["grid"], expert_unit_q256(stack_spec, unit)
                         unit_recipe = served_recipe(unit_grid, unit_q256,
                                                       STRUCTURE_ROUTED_MOE)
-                        source_weight = table_sha256 = None
+                        source_weight = None
                         if intake is not None:
                             (exported, blob, cache_record, payload, own_global,
                              unit_manifest, table_sha256) = intake.take(shard, name, unit)
                         elif joined is not None:
                             (exported, blob, payload, own_global,
-                             unit_manifest) = joined.take(name, unit, tensor)
+                             unit_manifest, table_sha256) = joined.take(name, unit, tensor)
                         elif cached_units is None:
                             source_weight = packed_expert_weight(tensor, unit)
                             weight = source_weight.to(args.device, torch.float32).contiguous()
@@ -4498,15 +4526,9 @@ def _main(resources):
                                 channel_sigma=unit_recipe.channel_sigma,
                                 name=unit["tensor"], verify=not args.no_verify, **extra)
                             extra.clear()
-                            # The manifest the runtime's compact lane reads
-                            # (rates, window bits) comes off the bytes just
-                            # written, not off the encoder: the resident
-                            # pricing below is of the wire, as the lane is.
-                            unit_manifest = parse_unit_artifact(exported.blob, device=args.device).manifest
-                            blob = pack_fused([(unit["projection"], exported.rows, exported.blob)])
-                            own_global = float(unit_artifact_.scale_global)
-                            payload = torch.frombuffer(bytearray(blob), dtype=torch.uint8).clone()
-                            del weight
+                            (exported, blob, payload, own_global,
+                             unit_manifest, table_sha256) = _frame_expert(unit, exported)
+                            del weight, unit_artifact_, _forests
                         # ONE container per expert PROJECTION -- the granularity of
                         # the runtime's shard ids and of
                         # ``scheme.expert_role_declarations``.  A packed physical
@@ -4530,7 +4552,7 @@ def _main(resources):
                             "cols": int(unit_manifest.geometry.columns),
                             "rates": tuple(int(r) for r in unit_manifest.rates),
                             "window_bits": int(unit_manifest.window_bits),
-                            "table_sha256": table_sha256 or served_table_sha256(parse_unit_metadata(exported.blob))}
+                            "table_sha256": table_sha256}
                         if stack_spec["family"] != NVFP4:
                             if (layout["rows"], layout["cols"]) != (exported.rows, exported.columns):
                                 raise SystemExit(
@@ -4596,6 +4618,7 @@ def _main(resources):
             roles = []
             role_records = []
             native_a4_roles = []
+            raw_roles = []
             stock_tensors: dict[str, dict] = {}
             for part in partitions[module]:
                 member = part.tensor
@@ -4609,7 +4632,8 @@ def _main(resources):
                         weight, member, unit_name, member_grid, q256, activation=activation,
                         device=args.device, verify=not args.no_verify,
                         row_slice=rslice, parent_rows=source_rows)
-                    parsed = parse_unit_artifact(exported.blob, device=args.device)
+                    parsed = (parse_unit_metadata(exported.blob) if twin is None else
+                              parse_unit_artifact(exported.blob, device=args.device))
                     stock_code = DEFAULT_CODE
                 else:
                     from tessera.cached_unit import parse_accepted_unit
@@ -4643,13 +4667,20 @@ def _main(resources):
                                             dense_input_scales[module], f"{module} role {role!r}")
                     except GrammarError as exc:
                         raise SystemExit(str(exc)) from exc
-                roles.append((role, exported.rows, exported.blob, unit, forests))
+                roles.append((role, exported.rows, exported.blob))
                 if family == NVFP4:
                     native_a4_roles.append({"rows": exported.rows, "cols": exported.columns,
                                             "rates": unit.rates, "arity": parsed.grid.arity,
                                             "half": unit.half, "window_bits": unit.window_bits,
                                             "tile_rows": RDNA_TILE_ROWS if is_rdna_pricing_backend(_pricing_backend(args.target_platform)) else 512})
-                stock_tensors[unit_name] = materialize_stock(unit, forests, stock_code)
+                else:
+                    raw_roles.append({"rows": exported.rows, "cols": exported.columns,
+                                      "rates": unit.rates, "window_bits": unit.window_bits})
+                if twin is None:
+                    stock_size = _stock_size(parsed, unit, exported, family)
+                else:
+                    stock_tensors[unit_name] = materialize_stock(unit, forests, stock_code)
+                    stock_size = stock_bytes(stock_tensors[unit_name])
                 role_records.append({
                     "tensor": member, "role": role, "rows": exported.rows, "cols": exported.columns,
                     # Each role indexes rows within its own source tensor.
@@ -4658,7 +4689,7 @@ def _main(resources):
                     "grid": member_grid.name, "q256": q256, "family": family,
                     "wire_bytes": exported.exact_bytes, "blob_bytes": len(exported.blob),
                     "wire_bpp": float(exported.bpp), "own_global": float(unit.scale_global),
-                    "resident_bytes_stock": stock_bytes(stock_tensors[unit_name]),
+                    "resident_bytes_stock": stock_size,
                     **({"cached_blob_sha256": cache_record["blob_sha256"]}
                        if cache_record is not None else {}),
                 })
@@ -4667,7 +4698,7 @@ def _main(resources):
                     print(f"  [{done}/{total}] {unit_name}  {time.time() - started:.0f}s", flush=True)
             for member in members:
                 del weights_cache[member]
-            blob = pack_fused([(r, rows, b) for r, rows, b, _u, _f in roles])
+            blob = pack_fused(roles)
             rows_total = sum(r[1] for r in roles)
             cols = role_records[0]["cols"]
             # The module's rung is a scalar when its roles agree and the list of
@@ -4688,9 +4719,6 @@ def _main(resources):
             dense_library = None
             if family != NVFP4:
                 from tessera.window_geometry import TILE_ROWS
-                raw_roles = [{"rows": role_rows, "cols": cols, "rates": unit.rates,
-                              "window_bits": unit.window_bits}
-                             for _name, role_rows, _blob, unit, _forests in roles]
                 use_rdna_tile = (is_rdna_pricing_backend(pricing_backend)
                                  and (operator == FP8_T2 or rdna_roles_eligible(raw_roles)))
                 role_tile = RDNA_TILE_ROWS if use_rdna_tile else TILE_ROWS
@@ -4929,6 +4957,8 @@ def _main(resources):
             shutil.copy2(copied if source_snapshot is not None else aux, twin / aux.name)
     if source_snapshot is not None:
         source_snapshot.require_unchanged()
+    if fresh_shards is not None:
+        fresh_shards.require_unchanged()
     (args.out / config_name).write_text(json.dumps(config, indent=2))
 
     totals = summarize_modules(module_records, passthrough_bytes, size)

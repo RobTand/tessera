@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 from .canonical import DIGEST_BYTES, Writer, digest
 from .errors import IdentityError
-from .manifest import SCHEMA_ID, BranchIdentity
+from .manifest import SCHEMA_ID, BranchIdentity, Manifest
 
 __all__ = [
     "FamilyDescriptor",
@@ -104,6 +104,13 @@ class AssignmentRecord:
         for name in ("encoder_profile_id", "terminal_id", "payload_digest"):
             if len(getattr(self, name)) != DIGEST_BYTES:
                 raise IdentityError(f"malformed {name}")
+
+    @classmethod
+    def from_manifest(cls, manifest: Manifest, slot_id: str) -> "AssignmentRecord":
+        """Use the current terminal identity. Existing records keep their stored ID."""
+        terminal_id = manifest.terminal_ids()[slot_id]
+        terminal = next(t for t in manifest.terminals if t.slot_id == slot_id)
+        return cls(manifest.encoder_profile_id, terminal_id, manifest.branch, terminal.payload_digest)
 
     def record_digest(self) -> bytes:
         """Digest over this record, which is its hash domain."""

@@ -2003,3 +2003,11 @@ def test_an_interrupt_at_any_line_of_the_sealed_run_leaks_no_descriptor(monkeypa
     if memfd.startswith("ctypes"):
         monkeypatch.delattr(os, "memfd_create")
     _interrupt_everywhere(monkeypatch, lambda: run_pinned(b"#!/bin/sh\ntrue\n", RUST_SCANNER, (), b""))
+
+
+@pytest.mark.parametrize("statement", ["seen[K] = 1", "seen[K]: int = 1", "seen[K] += 1", "del seen[K]"])
+def test_file_read_in_target(tmp_path, statement):
+    target = tmp_path / "data.json"
+    target.write_text("{}")
+    source = _HERE + statement.replace("K", "(HERE / 'data.json').read_text()")
+    assert _scan(source, tmp_path)[0] == {target}
