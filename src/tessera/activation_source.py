@@ -12,7 +12,7 @@ from typing import Mapping, NamedTuple
 
 import torch
 
-from .diagonals import checked_ldl_for_encode
+from .diagonals import checked_ldl_for_encode, rotation_block_for, transport_metric
 from .errors import GrammarError
 from .row_weight import check_row_weight
 from .hessian_capture import CAPTURE_CONTEXT, HESSIAN_IDENTITY
@@ -262,8 +262,9 @@ def _check_refit_objective(obj: str) -> None:
             raise GrammarError(f"{obj!r} needs a finite exponent in h^ALPHA")
 
 
-def _check_metric(H: torch.Tensor, name: str, *, captured: bool = False) -> None:
-    """Check both triangles in the precision the encoder uses."""
+def _check_metric(H: torch.Tensor, name: str, *, captured: bool = False,
+                  symmetrize: bool = False) -> torch.Tensor:
+    """Check both triangles. Remove accepted skew before a transform can amplify it."""
     diag = H.diagonal()
     valid_diag = (diag.isfinite() & (diag >= 0)).all()
     if not bool(valid_diag & H.isfinite().all()):
@@ -280,6 +281,9 @@ def _check_metric(H: torch.Tensor, name: str, *, captured: bool = False) -> None
             tolerance.add_(max(128, H.shape[0]) * torch.finfo(torch.float64).eps * diag.max())
         if bool(((H - H.T).abs_() > tolerance).any()):
             raise GrammarError(f"{name} must be symmetric")
+        if symmetrize:
+            return H.mul(0.5).add_(H.T, alpha=0.5)
+    return H
 
 
 def _is_zero_ieee(value, word_dtype):
@@ -843,19 +847,19 @@ class ActivationSource:
             raise GrammarError(
                 f"{key}: H is {tuple(H.shape)} for {in_features} input features"
             )
-        _check_metric(H, f"{key}: Hessian", captured=True)
         rotation = RotationState(rotation)
-        fitted = None
+        rotate = rotation is not RotationState.NONE
+        H = _check_metric(H, f"{key}: Hessian", captured=True, symmetrize=rotate)
+        if rotate:
+            H = transport_metric(H, rotation, rotation_block_for(rotation, in_features))
+            H = _check_metric(H, f"{key}: transported Hessian", symmetrize=with_diagonals)
         if with_diagonals:
             from .diagonals import apply_rotation, fit_diagonals
 
             if weight is None:
                 raise GrammarError(
-                    f"{key}: with_diagonals needs the unit's weight -- the "
-                    "metric transport needs Du, and Du is the encoder's own "
-                    "fit of the rotated weight. Priced from the source-basis "
-                    "H instead, the encode would minimise a different "
-                    "quadratic than the one recorded (tessera#231)"
+                    f"{key}: with_diagonals needs the unit's weight to fit Du "
+                    "in the rotated basis for metric transport (tessera#231)"
                 )
             if weight.ndim != 2 or weight.shape[1] != in_features:
                 raise GrammarError(
@@ -863,13 +867,7 @@ class ActivationSource:
                     f"{in_features} input features"
                 )
             rotated, _ = apply_rotation(weight, rotation)
-            fitted = fit_diagonals(rotated)
-        if rotation is not RotationState.NONE or fitted is not None:
-            from .diagonals import rotation_block_for, transport_metric
-
-            H = transport_metric(
-                H, rotation, rotation_block_for(rotation, in_features), fitted
-            )
+            H = transport_metric(H, RotationState.NONE, diagonals=fit_diagonals(rotated))
             _check_metric(H, f"{key}: transported Hessian")
         ldl = hessian_diag = block = None
         if self.ldlq_sigma is not None:

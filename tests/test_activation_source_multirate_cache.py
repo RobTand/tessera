@@ -67,15 +67,34 @@ def test_invalid_off_diagonal_cannot_reach_ldl_or_refit(field, value, reason):
             column_importance_tensor(torch.ones(1, 2), ldl=torch.eye(2), ldl_block=1, refit_metric=H)
 
 
-@pytest.mark.parametrize("ridge", [0, 1])
-def test_rotation_allows_cancellation_on_quiet_channels(ridge):
+@pytest.mark.parametrize("ridge", [0, 1e-2])
+def test_rotation_removes_capture_skew_before_channels_cancel(ridge):
+    v = torch.tensor([1.5] * 4 + [-1.5] * 4)
+    H = torch.outer(v, v) + ridge * torch.eye(8)
+    H[0, 4] += 5e-6
+    H[4, 0] -= 5e-6
+    source = ActivationSource({"a": H}, PROVENANCE, ldlq_block=2, refit_objective="hessian")
+    expected = (H[0, 0] - 2.25) * torch.eye(8)
+    expected[4, 4] += 18  # v is the fourth non-constant Hadamard column.
+    assert torch.equal(source.for_unit("a", 8, rotation=RotationState.R_IN_ONLY)["refit_metric"], expected)
+    assert H[0, 4] != H[4, 0]
+
+
+@pytest.mark.parametrize("ridge, with_diagonals", [(0, False), (1, False), (0, True)])
+def test_rotation_allows_cancellation_on_quiet_channels(ridge, with_diagonals):
     v = torch.tensor([[2.0**45, 0, 0, 0, -2.0**45, 0, 0, 0],
                       [2.0**35, 0, 0, 0, 0, -2.0**35, 1, -1]])
     H = v.T @ v + ridge * torch.eye(8)
     source = ActivationSource({"a": H}, PROVENANCE, ldlq_block=2, refit_objective="hessian")
-    kw = source.for_unit("a", 8, rotation=RotationState.R_IN_ONLY)
+    # Inverse Hadamard of [4096, 1, ..., 1] amplifies the cancelled channel.
+    weight = torch.tensor([[4103.] + [4095.] * 7]) / 8**0.5
+    kw = source.for_unit("a", 8, rotation=RotationState.R_IN_ONLY,
+                         with_diagonals=with_diagonals, weight=weight)
     metric = kw["refit_metric"]
-    assert metric[4, 4] >= 2.0**89
+    if with_diagonals:
+        assert metric[0, 5] == metric[5, 0]
+    else:
+        assert metric[4, 4] >= 2.0**89
     _, diag = column_importance_tensor(
         torch.ones(1, 8), ldl=kw["ldl"], ldl_block=2, refit_metric=metric)
     assert torch.equal(diag, metric.diagonal().double())
