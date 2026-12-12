@@ -309,3 +309,16 @@ def test_a_routed_mass_that_overflows_float64_is_refused_by_field():
     p = torch.full((N, E), 1e307, dtype=torch.float64)     # each finite; their sum is not
     with pytest.raises(GrammarError, match="routing_weights: the routed mass"):
         _run(x, p)
+
+
+@pytest.mark.parametrize("changed", ["inputs", "routing_weights"])
+def test_equal_token_counts_do_not_prove_replay(changed):
+    def batches():
+        x, p = torch.ones(1, 1), torch.full((1, 2), 0.5)
+        if next(replay):
+            (x if changed == "inputs" else p)[0, 0] = 3
+        yield x, p
+
+    replay = iter((False, True))
+    with pytest.raises(GrammarError, match="not replayable"):
+        stream_layer(batches, width=1, experts=2, budget_bytes=36, sink=lambda *_: None)

@@ -229,3 +229,19 @@ def test_a_guard_restores_the_originals_when_its_body_raises():
     with disk_write_guard() as attempts:                # and the next one starts clean
         pass
     assert attempts == []
+
+
+@pytest.mark.parametrize("field", ["calibration", "heldout"])
+def test_arms_refuse_resampled_tokens(field):
+    layer = synthetic_layer("s", seed=0, **TINY)
+    source = getattr(layer, field)
+    calls = 0
+
+    def resampled():
+        nonlocal calls
+        calls += 1
+        for x, p in source():
+            yield (x if calls == 1 else x.flip(0)), p
+
+    with pytest.raises(GrammarError, match="not replayable"):
+        run_layer(dataclasses.replace(layer, **{field: resampled}), **RUN)

@@ -49,6 +49,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import hashlib
 import math
 
 import torch
@@ -74,6 +75,7 @@ class LayerReceipt:
     of ``x.T @ x`` and ``@`` are outside it."""
 
     tokens: int
+    calibration_sha256: str
     experts: int
     chunk: int                         #: experts accumulated per pass
     passes: int
@@ -144,11 +146,31 @@ def require_batch(x, r, width, experts):
         raise GrammarError("routing_weights: routing weights must be finite and non-negative")
 
 
-def _pass(batches, width, experts, lo, hi, shared, routed, mass, count, device, ledger):
+class _Replay:
+    """Bind each pass to the same ordered input and routing batches."""
+
+    def __init__(self, source, width, experts):
+        self.source, self.width, self.experts = source, width, experts
+        self.digest = None
+
+    def __call__(self):
+        digest = hashlib.sha256()
+        for x, r in self.source():
+            require_batch(x, r, self.width, self.experts)
+            for t in (x, r):
+                digest.update(f"{t.dtype} {tuple(t.shape)}\n".encode())
+                digest.update(t.detach().resolve_neg().cpu().contiguous().view(torch.uint8).numpy())
+            yield x, r
+        current = digest.hexdigest()
+        if self.digest is not None and current != self.digest:
+            raise GrammarError("batches are not replayable: inputs or routing_weights changed")
+        self.digest = current
+
+
+def _pass(batches, lo, hi, shared, routed, mass, count, device, ledger):
     """One walk of the cached inputs, accumulating experts ``[lo, hi)``."""
     tokens = 0
     for x, r in batches():
-        require_batch(x, r, width, experts)
         x64, r64 = x.to(device, torch.float64), r[:, lo:hi].to(device, torch.float64)
         batch_bytes = ACCUMULATOR_BYTES * (x64.numel() + r64.numel())
         ledger.hold(batch_bytes, batch=True)
@@ -214,6 +236,7 @@ def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor
                 f"budget_bytes {budget_bytes} cannot hold one expert at width {width}: "
                 f"the shared accumulator, one expert accumulator and the finalize "
                 f"temporaries need {fixed + square} bytes")
+    batches = _Replay(batches, width, experts)
     ledger = _Ledger()
     shared = torch.zeros(width, width, dtype=torch.float64, device=device)
     ledger.hold(square)
@@ -223,7 +246,7 @@ def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor
         hi = min(lo + chunk, experts)
         routed = torch.zeros(hi - lo, width, width, dtype=torch.float64, device=device)
         ledger.hold(square * (hi - lo))
-        seen = _pass(batches, width, experts, lo, hi, shared if lo == 0 else None,
+        seen = _pass(batches, lo, hi, shared if lo == 0 else None,
                      routed, mass, count, device, ledger)
         passes += 1
         if lo == 0:
@@ -231,10 +254,6 @@ def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor
             if tokens == 0:
                 raise GrammarError("inputs: no calibration tokens")
             shared_mean = shared.div_(tokens)
-        elif seen != tokens:
-            raise GrammarError(
-                f"batches is not replayable: pass {passes} saw {seen} tokens, pass 1 saw "
-                f"{tokens}; pass a callable that yields the cached inputs afresh")
         for e in range(lo, hi):
             ledger.hold(2 * square + OUTPUT_BYTES * width * width)
             H = _finalize(shared_mean, routed[e - lo], mass[e], eps)
@@ -252,7 +271,7 @@ def stream_layer(batches: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor
         ledger.release(square * (hi - lo))
     del shared, shared_mean
     return LayerReceipt(
-        tokens=tokens, experts=experts, chunk=chunk, passes=passes,
+        tokens=tokens, experts=experts, chunk=chunk, passes=passes, calibration_sha256=batches.digest,
         routed_mass=tuple(mass), routed_tokens=tuple(count),
         zero_mass_experts=tuple(e for e in range(experts) if mass[e] <= 0.0),
         peak_bytes=ledger.peak, peak_batch_bytes=ledger.batch_peak)
