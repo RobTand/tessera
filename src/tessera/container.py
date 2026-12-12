@@ -331,9 +331,7 @@ class ParsedArtifact:
 
     @property
     def terminal_id(self) -> bytes:
-        return self.terminal.terminal_id(
-            self.manifest.branch, self.manifest.encoder_profile_id
-        )
+        return self.manifest.terminal_ids()[self.terminal.slot_id]
 
 
 @dataclass(frozen=True)

@@ -812,3 +812,18 @@ def test_a_weighted_binade_lands_on_a_ratio_the_wire_can_write():
     landed = channel_global(deep, torch.tensor([100.0, 1.0, 1.0]))
     assert landed == 2.0 ** -63
     ScalePlane.channel(landed)                          # the manifest's own check
+
+
+def test_terminal_id_binds_channel_global():
+    from dataclasses import replace
+
+    blob = encode_linear(_weights(8, 256), grid=E4M3_GRID, q256=1024, name="w", scale_refit=0).blob
+    parsed = parse(blob)
+    ids = []
+    for global_scale in (1, 3):
+        manifest = replace(parsed.manifest, scale_plane=ScalePlane.channel(global_scale))
+        artifact = replace(parsed, manifest=manifest)
+        assert artifact.terminal_id == manifest.terminal_ids()[artifact.terminal.slot_id]
+        assert manifest.terminal_ids(version=1) == parsed.manifest.terminal_ids(version=1)
+        ids.append(artifact.terminal_id)
+    assert ids[0] != ids[1]

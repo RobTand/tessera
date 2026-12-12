@@ -690,27 +690,12 @@ class TerminalRecord(TerminalExtent):
                 f"terminal {self.slot_id!r}: malformed payload digest"
             )
 
-    def _identity_bytes(self, branch: BranchIdentity, profile_id: bytes) -> bytes:
-        writer = Writer()
-        writer.text(SCHEMA_ID).digest32(profile_id)
+    def legacy_terminal_id(self, branch: BranchIdentity, profile_id: bytes) -> bytes:
+        """Reproduce a v1 assignment ID. It does not bind the scale plane."""
+        writer = Writer().text(SCHEMA_ID).digest32(profile_id)
         branch.encode(writer)
-        (
-            writer.text(self.slot_id)
-            .uint(self.clip_exponent_code)
-            .uint_seq(self.plane_elements)
-            .uint(self.exact_bytes)
-            .ratio(self.exact_bpp)
-            .digest32(self.payload_digest)
-        )
-        return writer.bytes
-
-    def terminal_id(self, branch: BranchIdentity, profile_id: bytes) -> bytes:
-        """Content-addressed terminal identity.
-
-        Bound to the branch and the encoder profile, so the same count array
-        under a different branch or profile is a different terminal.
-        """
-        return digest(_DOMAIN_TERMINAL, self._identity_bytes(branch, profile_id))
+        self.encode(writer)
+        return digest(_DOMAIN_TERMINAL, writer.bytes)
 
     def encode(self, writer: Writer) -> None:
         (
@@ -1156,13 +1141,17 @@ class Manifest:
                 return descriptor
         return None
 
-    def terminal_ids(self) -> dict[str, bytes]:
-        return {
-            terminal.slot_id: terminal.terminal_id(
-                self.branch, self.encoder_profile_id
-            )
-            for terminal in self.terminals
-        }
+    def terminal_ids(self, *, version: int = 2) -> dict[str, bytes]:
+        """Bind the selected slot to all canonical fields, including the implied layout."""
+        if version == 1:
+            return {t.slot_id: t.legacy_terminal_id(self.branch, self.encoder_profile_id)
+                    for t in self.terminals}
+        if version != 2:
+            raise ManifestError(f"unknown terminal identity version {version}")
+        manifest = self.manifest_digest()
+        return {t.slot_id: digest(_DOMAIN_TERMINAL + "/v2", Writer().uint(self.schema_minor)
+                                  .digest32(manifest).text(t.slot_id).bytes)
+                for t in self.terminals}
 
     def encode(self, schema_minor: "int | None" = None) -> bytes:
         """Canonical bytes.  ``schema_minor`` defaults to the lowest that fits.
