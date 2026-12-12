@@ -52,7 +52,8 @@ def routed_regdirect_classes(
     routed_class_dispatch.dispatch_class_projection(2, aq, a2, routing, **args, a_row_mode=1,
                                                     mul_weight=not input_weight, limit=float("inf"), out=routed)
     out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=x.device)
-    rf._token_sum(rf._ext(TOKEN_SUM_LIBRARY), routed, shared, out, expert_ids.shape[1])
+    lib = rf.load_for_device(out.device, rf._ext, TOKEN_SUM_LIBRARY)
+    rf._token_sum(lib, routed, shared, out, expert_ids.shape[1])
     return out
 
 

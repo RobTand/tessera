@@ -340,7 +340,7 @@ def _materialised_path(a_q: torch.Tensor, a_scale: torch.Tensor, scale_b: torch.
     """Kernel-decode the tile and run the route's own ``_scaled_mm``."""
     from tessera import kernel_window_gemv as kg
 
-    ext = kg._ext()
+    ext = kg.load_for_device(a_q.device, kg._ext)
     parts = []
     for i in range(len(meta) // len(_ROLE_INTS)):
         (words, _i1, _i4, perm, _table, _scale, runs, codes, native), m = \
@@ -393,8 +393,8 @@ def holder_decode(holder: PreparedFp8Gemv):
     serving path (the serve never materialises)."""
     from tessera import kernel_window_gemv as kg
 
-    ext = kg._ext()
     tensors, meta, _rows, cols = holder.op_args()
+    ext = kg.load_for_device(tensors[0].device, kg._ext)
     byte_parts, scale_parts = [], []
     for i in range(len(meta) // len(_ROLE_INTS)):
         (words, _i1, _i4, perm, _table, scale, runs, codes, native), m = \

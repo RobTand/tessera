@@ -1,5 +1,4 @@
 """Quantize a CUDA activation and its FP32 residual in one launch."""
-import functools
 import os
 from pathlib import Path
 
@@ -10,25 +9,29 @@ from .load_built import load_built
 from .serving import backend
 
 
-@functools.cache
-def _ext():
+@backend.device_cache
+def _ext(*, device=None):
     from torch.utils.cpp_extension import load
 
     name = "tessera_two_term_fp8_quant"
-    retained = load_built(name, torch=torch, platform_token=backend.platform_token,
-                          probed_platform_token=backend.probed_platform_token,
+    target, probe = backend.device_probes(device)
+    retained = load_built(name, torch=torch, platform_token=target, probed_platform_token=probe,
                           retained_flags_match=backend.retained_flags_match)
     if retained is not None:
         return retained
     backend.ensure_toolchain_on_path(torch)
-    token = backend.platform_token(torch=torch)
+    token = target(torch=torch)
     backend.pin_build_arch(token, torch)
     root = Path(os.getenv("TORCH_EXTENSIONS_DIR") or Path.home() / "tmp/torch-ext-routed-fused")
     build = root / guarded_build_name(f"{name}_{token}")
     src = native_source_path(name)
     with jit_build_directory(build) as build:
-        return load(name=name, sources=[src], build_directory=build,
-                    extra_cuda_cflags=["-O3", "-lineinfo", *backend.offload_flags(token)])
+        lib = load(name=name, sources=[src], build_directory=build,
+                   extra_cuda_cflags=["-O3", "-lineinfo", *backend.offload_flags(token)])
+    probed = backend.platform_of_this_process(torch, device)
+    if token != probed:
+        raise backend.PlatformMismatchError(f"{name} targets {token}, device reports {probed}")
+    return lib
 
 
 def _input_error(x: torch.Tensor, pad_zero_row: bool, *, require_contiguous: bool = False) -> str | None:
@@ -60,7 +63,7 @@ def quantize_e4m3_two_term_packed(x: torch.Tensor, *, pad_zero_row: bool = False
     if reason := _input_error(x, pad_zero_row, require_contiguous=True):
         raise ValueError(reason)
     with torch.cuda.device(x.device):
-        return _ext().packed(x, pad_zero_row)
+        return backend.load_for_device(x.device, _ext).packed(x, pad_zero_row)
 
 
 def quantize_e4m3_two_term_cuda(x: torch.Tensor, *, pad_zero_row: bool = False):
