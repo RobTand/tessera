@@ -13,10 +13,15 @@ ALLOWLIST = 'tests/standalone_boundary_allowlist.txt'
 
 
 def allowlist_policy(root, base):
-    """Refuse an allowlist that grows against `base`."""
-    previous = subprocess.run(['git', 'show', f'{base}:{ALLOWLIST}'], cwd=root, capture_output=True, text=True)
-    if previous.returncode == 0:
-        if set((root / ALLOWLIST).read_text().splitlines()) - set(previous.stdout.splitlines()):
+    """Refuse an allowlist that grows against `base`. Only a file that `base` lacks is unchecked."""
+    def git(*args, check=True):
+        return subprocess.run(['git', *args], cwd=root, capture_output=True, text=True, check=check)
+    # Check the commit separately: an unavailable base is not a new file.
+    if git('cat-file', '-e', f'{base}^{{commit}}', check=False).returncode:
+        raise SystemExit('boundary allowlist base commit is unavailable: ' + base)
+    if git('ls-tree', base, '--', ALLOWLIST).stdout.strip():
+        previous = git('show', f'{base}:{ALLOWLIST}').stdout
+        if set((root / ALLOWLIST).read_text().splitlines()) - set(previous.splitlines()):
             raise SystemExit('shrink-only standalone boundary allowlist grew')
 
 
