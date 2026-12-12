@@ -788,3 +788,24 @@ def test_extension_follows_device_and_checks_the_build_target(monkeypatch, tmp_p
             loader()
     finally:
         loader.cache_clear()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cpu:0", "meta", False, True])
+def test_platform_probe_rejects_non_cuda_devices(monkeypatch, device):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 1))
+    for value in (device, torch.device(device)) if isinstance(device, str) else (device,):
+        with pytest.raises(ValueError, match="Expected a cuda device"):
+            backend_module.probed_platform_token(value)
+        assert backend_module.platform_of_this_process(torch, value) is None
+
+
+def test_loader_accepts_device_strings(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (8, (6, 9)[i]))
+    assert backend_module.load_for_device("cuda:1", backend_module.probed_platform_token) == "sm_89"
+    assert backend_module.load_for_device("cpu:1", lambda: "host") == "host"

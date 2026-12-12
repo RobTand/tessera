@@ -173,8 +173,10 @@ def _device_index(device, torch):
     if device is not None:
         if isinstance(device, str):
             device = torch.device(device)
-        if isinstance(device, int):
+        if type(device) is int:
             return device
+        if getattr(device, "type", None) != "cuda":
+            raise ValueError(f"Expected a cuda device, but got: {device}")
         if device.index is not None:
             return device.index
     cuda = torch.cuda
@@ -200,7 +202,11 @@ def device_cache(build):
 
 def load_for_device(device, load, *args):
     """Use the default loader for the current device and existing single-device build callbacks."""
-    index = device if isinstance(device, int) else getattr(device, "index", None)
+    if isinstance(device, str):
+        device = _torch().device(device)
+    index = device if type(device) is int else None
+    if getattr(device, "type", None) == "cuda":
+        index = device.index
     if index is None or index == _device_index(None, _torch()):
         return load(*args)
     return load(*args, device=index)
