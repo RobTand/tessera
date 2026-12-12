@@ -98,7 +98,7 @@ The crate sources are files of the root package, so each crate lists them. A mis
 Each `Cargo.lock` has its own `crate_universe` hub (`@crates_<name>`), which keeps the exact pins and features of each crate.
 `tessera-graph-rs` and `tessera-srcdeps-rs` lock the same Ruff revision, but one hub for the two would build `tessera-srcdeps-rs` with the `serde_json` features of `tessera-graph-rs` (`float_roundtrip`, `preserve_order`).
 No target reads a `Cargo.toml` or a `Cargo.lock`: the hubs do. Thus a change to one of them runs every test (`tools/bazel/gate_fallback.py`).
-`MODULE.bazel.lock` records the digest of each of these files. After a change to one of them or to `MODULE.bazel`, regenerate `MODULE.bazel.lock` with `bazel mod deps --lockfile_mode=update` in a Flux job.
+`MODULE.bazel.lock` records the digest of each of these files, and `.bazelrc` sets `--lockfile_mode=error` for every command. A command that needs a crate hub then refuses a lock that does not match them; a query that loads only the packages of this repository does not. After a change to one of them or to `MODULE.bazel`, regenerate `MODULE.bazel.lock` with `bazel mod deps --lockfile_mode=update` in a Flux job.
 
 `//tools/bazel:rust_bins` holds the four artifacts and a manifest of their runfiles paths and SHA-256 digests.
 A test with a `rust` list in `tools/bazel/test_inputs.bzl` gets them as data.
@@ -171,7 +171,7 @@ Most tests run on BuildBuddy's remote executors. An executor has a few CPUs of a
 
 - `--config=remote`: BuildBuddy cache, remote execution on the pinned Ubuntu 24.04 image, and build events.
 - `--config=remote-arm64`: the same, on BuildBuddy's linux/arm64 executors.
-- `--config=ci`: CI build metadata, a refusal of a stale `MODULE.bazel.lock`, and the per-test receipts that parity reads.
+- `--config=ci`: CI build metadata, and the per-test receipts that parity reads. Each command, with or without a configuration, refuses a stale `MODULE.bazel.lock`.
 
 The approved client supplies authentication. Never place credentials in a command line, test environment or uploaded event file.
 
