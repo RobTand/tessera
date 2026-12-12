@@ -328,3 +328,45 @@ def test_cuda_a_hit_on_another_stream_waits_for_the_pending_fill_of_its_slot():
         torch.cuda.synchronize()
         stale += int(not bool((seen == ord("A") + expert).all()))
     assert stale == 0
+
+
+def test_cuda_eviction_waits_for_the_fill_stream_and_every_hit_reader(monkeypatch):
+    cache = _rank_cache(_units(), 0, 1)
+    cache.policy = ExpertLru(1, NUM_EXPERTS)
+    storage = cache.slots
+
+    class Slots:
+        is_cuda, device = True, "cuda"
+        def __getitem__(self, slot):
+            return storage[slot]
+
+    class Stream:
+        def __init__(self):
+            self.seen = {}
+
+        def wait_event(self, event):
+            self.seen.update(event.snapshot)
+
+        def wait_stream(self, other):
+            self.seen.update(other.seen)
+
+    class Event:
+        def record(self, stream):
+            self.snapshot = stream.seen.copy()
+
+    cache.slots = Slots()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: current)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    for reader in range(3):
+        current = Stream()
+        assert cache.step([0]).tolist() == [0]
+        current.seen[reader] = "read"
+    current = Stream()
+    fill = cache.layout.fill
+
+    def overwrite(*args):
+        assert current.seen == {0: "read", 1: "read", 2: "read"}
+        return fill(*args)
+
+    monkeypatch.setattr(cache.layout, "fill", overwrite)
+    assert cache.step([1]).tolist() == [0]
