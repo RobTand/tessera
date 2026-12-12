@@ -24,6 +24,7 @@ import re
 import sys
 import types
 from pathlib import Path
+from pkgutil import resolve_name
 
 import pytest
 
@@ -761,13 +762,14 @@ def test_routed_jit_uses_the_torch_compiler_standard(monkeypatch, tmp_path):
     assert "arch=compute_121,code=sm_121" in flags
 
 
-@pytest.mark.parametrize("kind", ["window", "regdirect"])
+@pytest.mark.parametrize("kind", ["window", "regdirect", "two_term_fp8"])
 def test_extension_follows_device_and_checks_the_build_target(monkeypatch, tmp_path, kind):
     torch = pytest.importorskip("torch")
     from torch.utils import cpp_extension
     from tessera import kernel_window_gemv, regdirect_routed
 
-    loader = (kernel_window_gemv if kind == "window" else regdirect_routed)._ext
+    loader = {"window": kernel_window_gemv._ext, "regdirect": regdirect_routed._ext,
+              "two_term_fp8": resolve_name("tessera.two_term_fp8_cuda:_ext")}[kind]
     current = 1
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
@@ -788,3 +790,80 @@ def test_extension_follows_device_and_checks_the_build_target(monkeypatch, tmp_p
             loader()
     finally:
         loader.cache_clear()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cpu:0", "meta", False, True])
+def test_platform_probe_rejects_non_cuda_devices(monkeypatch, device):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 1))
+    for value in (device, torch.device(device)) if isinstance(device, str) else (device,):
+        with pytest.raises(ValueError, match="Expected a cuda device"):
+            backend_module.probed_platform_token(value)
+        assert backend_module.platform_of_this_process(torch, value) is None
+
+
+def test_loader_accepts_device_strings(monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i: (8, (6, 9)[i]))
+    assert backend_module.load_for_device("cuda:1", backend_module.probed_platform_token) == "sm_89"
+    assert backend_module.load_for_device("cpu:1", lambda: "host") == "host"
+
+
+def test_regdirect_inventory_holds_only_the_projection_planes():
+    torch = pytest.importorskip("torch")
+    from tessera.regdirect_routed import PAYLOAD_FIELDS
+
+    owner = resolve_name("tessera.regdirect_op:ResidentRegDirect")
+    planes = [torch.ones(1) for _ in PAYLOAD_FIELDS]
+    resident = types.SimpleNamespace(gate_up=planes, down=planes, resources=types.SimpleNamespace(empty=torch.empty(0)))
+    held = dict(owner.named_tensors(resident))
+    assert len(held) == 2 * len(planes) and all(t.numel() for t in held.values())
+
+
+@pytest.mark.parametrize("entry,extension", [
+    ("tessera.regdirect_op:routed_regdirect_classes", "tessera.routed_fused"),
+    ("tessera.serving.tied_vocab:_fused_gather", "tessera.routed_fused"),
+    ("tessera.serving.tied_vocab:_fused_gather_e2m1", "tessera.routed_fused_e2m1"),
+    ("tessera.serving.fp8_gemv:_materialised_path", "tessera.kernel_window_gemv"),
+    ("tessera.serving.fp8_gemv:holder_decode", "tessera.kernel_window_gemv"),
+])
+def test_native_call_uses_tensor_device(monkeypatch, entry, extension):
+    torch = pytest.importorskip("torch")
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from tessera.regdirect_routed import PAYLOAD_FIELDS
+
+    class Load(Exception):
+        pass
+
+    def load(*args, device=None):
+        raise Load(device)
+
+    op = resolve_name(entry)
+    monkeypatch.setattr(extension + "._ext", load)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    with FakeTensorMode(), pytest.raises(Load) as called:
+        x = torch.empty(1, 1, 1, device="cuda:1", dtype=torch.int32)
+        if entry.endswith("routed_regdirect_classes"):
+            kernel = types.SimpleNamespace(work_shape=lambda *a: (1, 1), prepare_input=lambda *a: (x, None))
+            dispatch = resolve_name("tessera.routed_class_dispatch")
+            resources = dispatch._make_dispatch_resources(x.device, kernel)
+            key = dispatch._retain_dispatch_resources(resources)
+            monkeypatch.setattr(dispatch, "_routing_tables", lambda *a: types.SimpleNamespace(routes=1))
+            monkeypatch.setattr(dispatch, "dispatch_class_projection", lambda *a, **kw: None)
+            planes = [x] * len(PAYLOAD_FIELDS)
+            op._init_fn(x, x.view(1, 1), x.view(1, 1), None, planes, planes, [], [], [0], [1], [0], key, False, 1.)
+        elif "tied_vocab" in entry:
+            monkeypatch.setattr("tessera.serving.tied_vocab.validate_fused_gather_metadata", lambda *a, **kw: 64)
+            if entry.endswith("e2m1"):
+                op._init_fn(*([x] * 10), 2, 1)
+            else:
+                op._init_fn(*([x] * 8), 2, 1, "value")
+        elif entry.endswith("holder_decode"):
+            op(types.SimpleNamespace(device=x.device, op_args=lambda: ([x], [], 1, 1)))
+        else:
+            op(x, x, x, [x], [], 1)
+    assert called.value.args == (1,)
