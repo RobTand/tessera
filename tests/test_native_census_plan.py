@@ -179,5 +179,7 @@ def test_plan_respects_vendor_and_backing():
     pairs = {row["scope"]["requested_platform"]: row["admissible_launch_pairs"] for row in rows}
     assert all(row["qualification"] == "not_measured" for row in rows)
     assert pairs["sm_90"] and pairs["gfx1201"]
-    assert all("rdna" in decoder for _, decoder in pairs["gfx1201"])
+    rdna = scheme.launch_pairs(scheme.TESSERA_FP8, regime="decode", mode="resident", platform="gfx1201")
+    fallback = (scheme.WINDOW_GEMM_SYMBOL, "native_window_gemm")
+    assert set(map(tuple, pairs["gfx1201"])) == rdna | {fallback}
     assert pairs["gfx1151"] == []

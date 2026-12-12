@@ -30,6 +30,8 @@ import dataclasses
 
 import torch
 
+from ..metadata import DECODE_ONCE_MIN_M as MIN_M
+
 __all__ = ["DecodedE4M3", "FLAG", "MIN_M", "SCALED_MM_MULTIPLE", "decode_e4m3", "enabled",
            "prefill_apply", "require_scaled_mm_shape"]
 
@@ -38,13 +40,6 @@ E4M3 = torch.float8_e4m3fn
 #: Default off. Explicit 1 enables resident modules with an eager forward.
 #: Decode once at load and serve M >= MIN_M from the resident copy.
 FLAG = "TESSERA_E4M3_DECODE_ONCE"
-
-#: The smallest M the decoded lane takes.  Measured, not chosen: 256 is the
-#: smallest M at which it beat the fused window lane on all four GLM-5.3
-#: projection shapes timed (kda_in, KDA o_proj, MLA q_b, MLA o_proj); at
-#: M = 64 it lost on two of them (0.95x, 0.61x).  Receipt:
-#: docs/measurements/2026-10-04-e4m3-decode-once-prefill.md (PB 58e2764f9fd7).
-MIN_M = 256
 
 
 def enabled() -> bool:

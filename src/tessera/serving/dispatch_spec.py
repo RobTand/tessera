@@ -539,7 +539,7 @@ ROUTE_LAUNCHES: dict[str, tuple[dict, ...]] = {
         # cell (``EXPERIMENTAL_LAUNCHES``).
         {"symbol": DECODE_ONCE_DENSE_SYMBOL, "decoder": _DECODER_NATIVE_WINDOW_DECODE_ONCE_E4M3,
          "activation_contract": FP8_ACTIVATION_CONTRACT,
-         "regimes": _ALL_REGIMES, "modes": ("resident",), "lane": None,
+         "regimes": ("batch",), "modes": ("resident",), "lane": None,
          "structures": (STRUCTURE_DENSE,), "when_lane_absent": False},
     ) + tuple(
         {"symbol": symbol, "decoder": decoder, "activation_contract": FP8_T2,

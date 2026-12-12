@@ -3768,8 +3768,10 @@ See [the CPU interface](design/native-census-planning.md#timing-evidence-require
 
 Re-stamped 2026-09-29 for the CPU census planning slice (Refs #689).
 `tools/plan_native_census.py` binds explicit rank-local scopes to the packaged
-contract and shared dispatch registry, with stable scope IDs. Its versioned
-plans are explicitly unexecuted and unqualified, not device receipts or cells.
+contract and shared dispatch registry, with stable scope IDs.
+The plan and live census select launches by activation contract, execution mode, residency, platform and M.
+They include experimental launches. Only eager resident E4M3 T1 batches with M ≥ 256 can use decode-once.
+Plans give no device qualification.
 No GPU execution, runtime admission, reader range, wire, or numerical behavior
 changes. See [the planning interface](design/native-census-planning.md).
 

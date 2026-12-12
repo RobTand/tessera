@@ -8,7 +8,7 @@ from typing import Any
 
 from ..arithmetic_models import validate_platform_token
 from . import scheme
-from .contract import (EXECUTION_MODES, PAYLOAD_FAMILY_BY_ROUTE, contract_path, platform_backs, reader_accepts,
+from .contract import (EXECUTION_MODES, contract_path, reader_accepts,
                        reader_rate_grid, validate_serving_contract)
 
 PLAN_SCHEMA = "tessera.native_census_plan.v1"
@@ -33,7 +33,7 @@ def _request_scope(request: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(request, Mapping):
         raise ValueError("request must be an object")
     missing = _REQUEST_FIELDS - request.keys()
-    extra = request.keys() - _REQUEST_FIELDS
+    extra = request.keys() - _REQUEST_FIELDS - {"activation_contract"}
     if missing or extra:
         raise ValueError(f"request fields: missing={sorted(missing)}, extra={sorted(extra)}")
     validate_platform_token(request["requested_platform"], where="requested_platform")
@@ -43,6 +43,8 @@ def _request_scope(request: Mapping[str, Any]) -> dict[str, Any]:
     route = request["route"]
     if route not in scheme.ROUTES:
         raise ValueError(f"route {route!r} is not in the dispatch registry")
+    if "activation_contract" in request and request["activation_contract"] not in scheme.ROUTES[route]["activation_contracts"]:
+        raise ValueError(f"activation_contract {request['activation_contract']!r} is not supported by {route}")
     if request["grid"] not in scheme.ROUTES[route]["grids"]:
         raise ValueError(f"grid {request['grid']!r} is not held by route {route!r}")
     structure = request["structure"]
@@ -101,6 +103,7 @@ def _build_validated_census_plan(requests: Iterable[Mapping[str, Any]], *,
     registry_sha = hashlib.sha256(_canonical({
         "routes": scheme.ROUTES, "launches": scheme.ROUTE_LAUNCHES,
         "experimental_pairs": sorted(scheme.EXPERIMENTAL_LAUNCHES),
+        "eager_only": sorted(scheme.EAGER_ONLY_LAUNCHES), "decode_once_min_m": scheme.DECODE_ONCE_MIN_M,
     })).hexdigest()
     rows, seen = [], set()
     for request in requests:
@@ -118,11 +121,10 @@ def _build_validated_census_plan(requests: Iterable[Mapping[str, Any]], *,
             reader = {"family": family, "low_q256": low, "high_q256": high,
                       "step_q256": step,
                       "accepts_q256": reader_accepts(scope["q256"], low, high, step)}
-        platform = scope["requested_platform"]
-        pairs = set()
-        if platform_backs(PAYLOAD_FAMILY_BY_ROUTE[scope["route"]], platform, contract):
-            pairs = scheme.launch_pairs(scope["route"], structure=scope["structure"], regime=scope["regime"],
-                                        mode=scope["mode"], platform=platform)
+        pairs = scheme.census_launch_pairs(
+            scope["route"], structure=scope["structure"], regime=scope["regime"], mode=scope["mode"],
+            activation_contract=scope.get("activation_contract"), execution_mode=scope["execution_mode"],
+            m=scope["shape"]["M"], platform=scope["requested_platform"], contract=contract)
         rows.append({"id": row_id, "scope": scope,
                      "published_dense_reader": reader,
                      "reader_scope": "dense_range_only_not_routed_admission",
