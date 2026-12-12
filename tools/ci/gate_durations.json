@@ -310,7 +310,7 @@
       "tests/test_export_explicit_plan.py": 1.6769999999999998,
       "tests/test_export_manifest_resident.py": 0.195,
       "tests/test_export_moe_write.py": 168.78300000000002,
-      "tests/test_export_routed_resident_pricing.py": 462.228,
+      "tests/test_export_routed_resident_pricing.py": 733.357,
       "tests/test_footprint.py": 0.007,
       "tests/test_fp4_arithmetic_attestation.py": 0.10600000000000002,
       "tests/test_fragment_wire.py": 0.42500000000000004,
@@ -436,7 +436,7 @@
       "tests/test_serving_native_extensions.py": 4.351999999999996,
       "tests/test_serving_native_window.py": 0.0,
       "tests/test_serving_nvfp4_moe_route.py": 3.550999999999999,
-      "tests/test_serving_parts.py": 17.934,
+      "tests/test_serving_parts.py": 240.457,
       "tests/test_serving_platform_gate.py": 0.11900000000000001,
       "tests/test_serving_residency_modes.py": 0.098,
       "tests/test_serving_sharding.py": 0.23100000000000004,
@@ -518,7 +518,7 @@
       "tests/test_export_moe_layouts.py": 0.2910000000000001,
       "tests/test_export_plan_cache.py": 83.183,
       "tests/test_export_serving.py": 324.53700000000003,
-      "tests/test_export_serving_activation.py": 186.0,
+      "tests/test_export_serving_activation.py": 285.723,
       "tests/test_export_serving_glm_head.py": 200.5,
       "tests/test_forest_grid_roster.py": 3.776,
       "tests/test_fp8.py": 0.002,
@@ -663,7 +663,7 @@
       "tests/test_suite_source.py": 1.9590000000000003,
       "tests/test_t4_fused_qualify.py": 7.799000000000001,
       "tests/test_t4_prepare_inputs_release_gate.py": 0.18,
-      "tests/test_t8_batch_probe.py": 11.682,
+      "tests/test_t8_batch_probe.py": 201.414,
       "tests/test_t8_routed_cells.py": 0.116,
       "tests/test_tcq_fused.py": 0.010000000000000002,
       "tests/test_tessera1175_power_bounds.py": 0.04500000000000001,
@@ -693,7 +693,8 @@
       "tests/test_forest_grid_roster_determinism.py": 0.004,
       "tests/test_graph_owner_lifecycle.py": 4.7989999999999995,
       "tests/test_f16_prefetch_probe.py": 0.04200000000000001,
-      "tests/test_piece_major_preparation.py": 0.05099999999999999
+      "tests/test_piece_major_preparation.py": 0.05099999999999999,
+      "tests/test_export_serving_phases.py": 175.901
     }
   },
   "source": [
@@ -1436,185 +1437,409 @@
         "test_a_manifest_priced_per_expert_table_is_repriced_from_its_wires[exported0]": 0.018,
         "test_a_manifest_priced_per_expert_table_is_repriced_from_its_wires[exported1]": 0.037,
         "test_a_merge_accepts_a_pre_2747_qwen4_part_and_refuses_disagreeing_parts": 0.002,
-        "test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables": 0.002,
-        "test_actual_native_owner_matches_exported_accounting[one-1-rungs0-TESSERA_BF16-e4m3-2]": 0.418,
-        "test_actual_native_owner_matches_exported_accounting[one-1-rungs0-TESSERA_FP8-e4m3-1]": 0.356,
-        "test_actual_native_owner_matches_exported_accounting[one-1-rungs0-TESSERA_FP8-f16-2]": 0.077,
-        "test_actual_native_owner_matches_exported_accounting[one-1-rungs1-TESSERA_BF16-e4m3-2]": 0.049,
+        "test_a_mixed_rate_stack_is_priced_with_the_fused_lane_tables": 0.003,
+        "test_actual_native_owner_matches_exported_accounting[one-1-rungs0-TESSERA_BF16-e4m3-2]": 0.497,
+        "test_actual_native_owner_matches_exported_accounting[one-1-rungs0-TESSERA_FP8-e4m3-1]": 0.563,
+        "test_actual_native_owner_matches_exported_accounting[one-1-rungs0-TESSERA_FP8-f16-2]": 0.384,
+        "test_actual_native_owner_matches_exported_accounting[one-1-rungs1-TESSERA_BF16-e4m3-2]": 0.903,
         "test_actual_native_owner_matches_exported_accounting[one-1-rungs1-TESSERA_FP8-e4m3-1]": 0.064,
-        "test_actual_native_owner_matches_exported_accounting[one-1-rungs1-TESSERA_FP8-f16-2]": 0.051,
-        "test_actual_native_owner_matches_exported_accounting[one-2-rungs0-TESSERA_BF16-e4m3-2]": 0.05,
-        "test_actual_native_owner_matches_exported_accounting[one-2-rungs0-TESSERA_FP8-e4m3-1]": 0.031,
-        "test_actual_native_owner_matches_exported_accounting[one-2-rungs0-TESSERA_FP8-f16-2]": 0.041,
+        "test_actual_native_owner_matches_exported_accounting[one-1-rungs1-TESSERA_FP8-f16-2]": 0.066,
+        "test_actual_native_owner_matches_exported_accounting[one-2-rungs0-TESSERA_BF16-e4m3-2]": 0.075,
+        "test_actual_native_owner_matches_exported_accounting[one-2-rungs0-TESSERA_FP8-e4m3-1]": 0.046,
+        "test_actual_native_owner_matches_exported_accounting[one-2-rungs0-TESSERA_FP8-f16-2]": 0.053,
         "test_actual_native_owner_matches_exported_accounting[one-2-rungs1-TESSERA_BF16-e4m3-2]": 0.037,
         "test_actual_native_owner_matches_exported_accounting[one-2-rungs1-TESSERA_FP8-e4m3-1]": 0.039,
         "test_actual_native_owner_matches_exported_accounting[one-2-rungs1-TESSERA_FP8-f16-2]": 0.041,
         "test_actual_native_owner_matches_exported_accounting[per_expert-1-rungs0-TESSERA_BF16-e4m3-2]": 0.075,
-        "test_actual_native_owner_matches_exported_accounting[per_expert-1-rungs0-TESSERA_FP8-e4m3-1]": 0.065,
+        "test_actual_native_owner_matches_exported_accounting[per_expert-1-rungs0-TESSERA_FP8-e4m3-1]": 0.135,
         "test_actual_native_owner_matches_exported_accounting[per_expert-1-rungs0-TESSERA_FP8-f16-2]": 0.077,
-        "test_actual_native_owner_matches_exported_accounting[per_expert-1-rungs1-TESSERA_BF16-e4m3-2]": 0.065,
+        "test_actual_native_owner_matches_exported_accounting[per_expert-1-rungs1-TESSERA_BF16-e4m3-2]": 0.093,
         "test_actual_native_owner_matches_exported_accounting[per_expert-1-rungs1-TESSERA_FP8-e4m3-1]": 0.06,
         "test_actual_native_owner_matches_exported_accounting[per_expert-1-rungs1-TESSERA_FP8-f16-2]": 0.095,
-        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs0-TESSERA_BF16-e4m3-2]": 0.041,
+        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs0-TESSERA_BF16-e4m3-2]": 0.045,
         "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs0-TESSERA_FP8-e4m3-1]": 0.066,
-        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs0-TESSERA_FP8-f16-2]": 0.04,
-        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs1-TESSERA_BF16-e4m3-2]": 0.032,
-        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs1-TESSERA_FP8-e4m3-1]": 0.035,
-        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs1-TESSERA_FP8-f16-2]": 0.059,
-        "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs0-TESSERA_BF16-e4m3-2]": 0.07,
-        "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs0-TESSERA_FP8-e4m3-1]": 0.059,
-        "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs0-TESSERA_FP8-f16-2]": 0.083,
-        "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs1-TESSERA_BF16-e4m3-2]": 0.067,
+        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs0-TESSERA_FP8-f16-2]": 0.049,
+        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs1-TESSERA_BF16-e4m3-2]": 0.039,
+        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs1-TESSERA_FP8-e4m3-1]": 0.039,
+        "test_actual_native_owner_matches_exported_accounting[per_expert-2-rungs1-TESSERA_FP8-f16-2]": 0.081,
+        "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs0-TESSERA_BF16-e4m3-2]": 0.073,
+        "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs0-TESSERA_FP8-e4m3-1]": 0.084,
+        "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs0-TESSERA_FP8-f16-2]": 0.091,
+        "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs1-TESSERA_BF16-e4m3-2]": 0.073,
         "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs1-TESSERA_FP8-e4m3-1]": 0.117,
         "test_actual_native_owner_matches_exported_accounting[per_projection-1-rungs1-TESSERA_FP8-f16-2]": 0.056,
-        "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs0-TESSERA_BF16-e4m3-2]": 0.043,
+        "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs0-TESSERA_BF16-e4m3-2]": 0.049,
         "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs0-TESSERA_FP8-e4m3-1]": 0.043,
         "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs0-TESSERA_FP8-f16-2]": 0.044,
-        "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs1-TESSERA_BF16-e4m3-2]": 0.028,
+        "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs1-TESSERA_BF16-e4m3-2]": 0.048,
         "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs1-TESSERA_FP8-e4m3-1]": 0.079,
-        "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs1-TESSERA_FP8-f16-2]": 0.029,
-        "test_an_rdna_manifest_is_priced_by_the_tables_its_owner_holds": 0.144,
-        "test_default_e4m3_mma_table_price_is_one_byte": 0.0,
-        "test_dense_pricing_follows_the_dense_loaders_rate_bound": 0.002,
-        "test_different_expert_class_schedules_retain_all_native_storage[1-TESSERA_BF16-e4m3-2]": 0.059,
-        "test_different_expert_class_schedules_retain_all_native_storage[1-TESSERA_FP8-e4m3-1]": 0.041,
-        "test_different_expert_class_schedules_retain_all_native_storage[1-TESSERA_FP8-f16-2]": 0.056,
-        "test_different_expert_class_schedules_retain_all_native_storage[2-TESSERA_BF16-e4m3-2]": 0.024,
+        "test_actual_native_owner_matches_exported_accounting[per_projection-2-rungs1-TESSERA_FP8-f16-2]": 0.039,
+        "test_an_rdna_manifest_is_priced_by_the_tables_its_owner_holds": 0.65,
+        "test_default_e4m3_mma_table_price_is_one_byte": 0.001,
+        "test_dense_pricing_follows_the_dense_loaders_rate_bound": 0.003,
+        "test_different_expert_class_schedules_retain_all_native_storage[1-TESSERA_BF16-e4m3-2]": 0.111,
+        "test_different_expert_class_schedules_retain_all_native_storage[1-TESSERA_FP8-e4m3-1]": 0.169,
+        "test_different_expert_class_schedules_retain_all_native_storage[1-TESSERA_FP8-f16-2]": 0.059,
+        "test_different_expert_class_schedules_retain_all_native_storage[2-TESSERA_BF16-e4m3-2]": 0.027,
         "test_different_expert_class_schedules_retain_all_native_storage[2-TESSERA_FP8-e4m3-1]": 0.036,
-        "test_different_expert_class_schedules_retain_all_native_storage[2-TESSERA_FP8-f16-2]": 0.023,
+        "test_different_expert_class_schedules_retain_all_native_storage[2-TESSERA_FP8-f16-2]": 0.035,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(1024, 1024)]": 0.551,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(128, 128)]": 0.129,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(128, 128)]": 0.172,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(128, 272, 608, 1024)]": 0.64,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(128, 640)]": 0.156,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(192, 192)]": 0.273,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(192, 640)]": 0.2,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(272, 272)]": 0.146,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(272, 640)]": 0.129,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(416, 416)]": 0.174,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(416, 416)]": 0.232,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(416, 640)]": 0.236,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(448, 448)]": 0.186,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(448, 448)]": 0.284,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(448, 640)]": 0.253,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(608, 608)]": 0.213,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(608, 640)]": 0.171,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(608, 640)]": 0.364,
         "test_e2m1_routed_owner_matches_exported_accounting[one-1-(640, 1024)]": 0.448,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(640, 896)]": 0.188,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(896, 896)]": 0.485,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(1024, 1024)]": 0.15,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(640, 896)]": 0.258,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-1-(896, 896)]": 0.509,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(1024, 1024)]": 0.315,
         "test_e2m1_routed_owner_matches_exported_accounting[one-2-(128, 128)]": 0.095,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(128, 272, 608, 1024)]": 0.156,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(128, 272, 608, 1024)]": 0.323,
         "test_e2m1_routed_owner_matches_exported_accounting[one-2-(128, 640)]": 0.195,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(192, 192)]": 0.045,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(192, 192)]": 0.059,
         "test_e2m1_routed_owner_matches_exported_accounting[one-2-(192, 640)]": 0.141,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(272, 272)]": 0.052,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(272, 640)]": 0.094,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(416, 416)]": 0.057,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(416, 640)]": 0.091,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(448, 448)]": 0.061,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(448, 640)]": 0.096,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(608, 608)]": 0.076,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(608, 640)]": 0.105,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(640, 1024)]": 0.114,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(640, 896)]": 0.152,
-        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(896, 896)]": 0.148,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(272, 272)]": 0.073,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(272, 640)]": 0.136,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(416, 416)]": 0.081,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(416, 640)]": 0.094,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(448, 448)]": 0.077,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(448, 640)]": 0.158,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(608, 608)]": 0.171,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(608, 640)]": 0.126,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(640, 1024)]": 0.153,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(640, 896)]": 0.269,
+        "test_e2m1_routed_owner_matches_exported_accounting[one-2-(896, 896)]": 0.191,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(1024, 1024)]": 0.57,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(128, 128)]": 0.045,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(128, 272, 608, 1024)]": 0.287,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(128, 640)]": 0.07,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(192, 192)]": 0.089,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(192, 640)]": 0.071,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(272, 272)]": 0.12,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(272, 640)]": 0.076,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(416, 416)]": 0.148,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(416, 640)]": 0.08,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(128, 128)]": 0.106,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(128, 272, 608, 1024)]": 0.32,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(128, 640)]": 0.106,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(192, 192)]": 0.129,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(192, 640)]": 0.126,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(272, 272)]": 0.164,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(272, 640)]": 0.203,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(416, 416)]": 0.174,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(416, 640)]": 0.218,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(448, 448)]": 0.159,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(448, 640)]": 0.082,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(448, 640)]": 0.227,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(608, 608)]": 0.179,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(608, 640)]": 0.09,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(608, 640)]": 0.234,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(640, 1024)]": 0.362,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(640, 896)]": 0.145,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(896, 896)]": 0.367,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(1024, 1024)]": 0.152,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(128, 128)]": 0.044,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(128, 272, 608, 1024)]": 0.155,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(128, 640)]": 0.081,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(192, 192)]": 0.043,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(192, 640)]": 0.077,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(272, 272)]": 0.058,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(640, 896)]": 0.472,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-1-(896, 896)]": 0.448,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(1024, 1024)]": 0.195,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(128, 128)]": 0.058,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(128, 272, 608, 1024)]": 0.184,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(128, 640)]": 0.195,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(192, 192)]": 0.108,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(192, 640)]": 0.109,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(272, 272)]": 0.116,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(272, 640)]": 0.084,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(416, 416)]": 0.106,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(416, 640)]": 0.1,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(448, 448)]": 0.104,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(448, 448)]": 0.141,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(448, 640)]": 0.166,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(608, 608)]": 0.109,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(608, 640)]": 0.205,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(640, 1024)]": 0.114,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(608, 608)]": 0.17,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(608, 640)]": 0.207,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(640, 1024)]": 0.187,
         "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(640, 896)]": 0.183,
-        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(896, 896)]": 0.11,
+        "test_e2m1_routed_owner_matches_exported_accounting[per_expert-2-(896, 896)]": 0.261,
         "test_fused_shape_predicate_reads_native_geometry_and_schedule": 0.002,
         "test_fused_shape_predicate_reads_the_manifest_alone": 0.002,
-        "test_fused_unit_pricing_is_the_lane_tables": 0.001,
-        "test_fused_unit_pricing_uses_selected_table_and_descriptor_geometry[e4m3-e4m3-1]": 0.001,
+        "test_fused_unit_pricing_is_the_lane_tables": 0.002,
+        "test_fused_unit_pricing_uses_selected_table_and_descriptor_geometry[e4m3-e4m3-1]": 0.002,
         "test_fused_unit_pricing_uses_selected_table_and_descriptor_geometry[e4m3-f16-2]": 0.001,
-        "test_fused_unit_pricing_uses_selected_table_and_descriptor_geometry[value-e4m3-2]": 0.001,
+        "test_fused_unit_pricing_uses_selected_table_and_descriptor_geometry[value-e4m3-2]": 0.002,
         "test_glm_per_rank_pricing_matches_the_measured_load_bench": 0.005,
         "test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum[exported0-reference]": 0.07,
         "test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum[exported0-runtime]": 0.068,
         "test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum[exported1-reference]": 0.14,
         "test_mtp_duplicate_is_its_own_line_item_and_the_total_is_the_sum[exported1-runtime]": 0.11,
-        "test_mtp_duplicate_remains_separate_and_total_is_the_sum": 0.001,
-        "test_native_unit_price_counts_retained_planes_only[TESSERA_BF16-128-rates0]": 0.009,
-        "test_native_unit_price_counts_retained_planes_only[TESSERA_FP8-1024-rates2]": 0.036,
-        "test_native_unit_price_counts_retained_planes_only[TESSERA_FP8-64-rates1]": 0.004,
+        "test_mtp_duplicate_remains_separate_and_total_is_the_sum": 0.014,
+        "test_native_unit_price_counts_retained_planes_only[TESSERA_BF16-128-rates0]": 0.01,
+        "test_native_unit_price_counts_retained_planes_only[TESSERA_FP8-1024-rates2]": 0.084,
+        "test_native_unit_price_counts_retained_planes_only[TESSERA_FP8-64-rates1]": 0.013,
         "test_routed_stack_bytes_are_the_native_owner_allocation[exported0-loader]": 0.083,
         "test_routed_stack_bytes_are_the_native_owner_allocation[exported0-reference]": 113.416,
-        "test_routed_stack_bytes_are_the_native_owner_allocation[exported0-runtime]": 0.044,
+        "test_routed_stack_bytes_are_the_native_owner_allocation[exported0-runtime]": 0.493,
         "test_routed_stack_bytes_are_the_native_owner_allocation[exported1-loader]": 0.15,
         "test_routed_stack_bytes_are_the_native_owner_allocation[exported1-reference]": 3.04,
         "test_routed_stack_bytes_are_the_native_owner_allocation[exported1-runtime]": 0.113,
         "test_the_mtp_draft_depth_is_read_under_either_architectures_name[text0-1]": 0.001,
         "test_the_mtp_draft_depth_is_read_under_either_architectures_name[text1-1]": 0.001,
         "test_the_mtp_draft_depth_is_read_under_either_architectures_name[text2-0]": 0.001,
-        "test_the_mtp_draft_depth_is_read_under_either_architectures_name[text3-0]": 0.0,
+        "test_the_mtp_draft_depth_is_read_under_either_architectures_name[text3-0]": 0.001,
         "test_the_repricer_moves_shared_candidate_prices[exported0]": 0.037,
         "test_the_repricer_moves_shared_candidate_prices[exported1]": 0.073,
         "test_the_repricer_reads_each_role_as_the_serving_reader_does[exported0]": 0.003,
         "test_the_repricer_reads_each_role_as_the_serving_reader_does[exported1]": 0.006,
-        "test_the_repricer_refuses_a_library_or_contract_it_cannot_price": 0.031,
-        "test_the_repricer_refuses_a_rank_roster_it_cannot_price": 0.055,
-        "test_the_repricer_refuses_a_wire_that_is_not_its_roles": 74.201,
+        "test_the_repricer_refuses_a_library_or_contract_it_cannot_price": 0.065,
+        "test_the_repricer_refuses_a_rank_roster_it_cannot_price": 0.115,
+        "test_the_repricer_refuses_a_wire_that_is_not_its_roles": 125.635,
         "test_the_repricer_refuses_mismatched_wire_scheme_and_role_group[exported0]": 26.16,
         "test_the_repricer_refuses_mismatched_wire_scheme_and_role_group[exported1]": 0.096,
-        "test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one[config0-False]": 0.0,
-        "test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one[config1-True]": 0.0,
+        "test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one[config0-False]": 0.001,
+        "test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one[config1-True]": 0.001,
         "test_the_vocabulary_duplicate_is_priced_only_where_the_draft_holds_one[config2-False]": 0.001,
         "test_unit_pricing_is_the_axis_allocation[19-rates2-TESSERA_BF16-reference]": 0.01,
-        "test_unit_pricing_is_the_axis_allocation[19-rates2-TESSERA_BF16-runtime]": 0.006,
+        "test_unit_pricing_is_the_axis_allocation[19-rates2-TESSERA_BF16-runtime]": 0.012,
         "test_unit_pricing_is_the_axis_allocation[19-rates2-TESSERA_FP8-reference]": 0.025,
-        "test_unit_pricing_is_the_axis_allocation[19-rates2-TESSERA_FP8-runtime]": 0.006,
+        "test_unit_pricing_is_the_axis_allocation[19-rates2-TESSERA_FP8-runtime]": 0.007,
         "test_unit_pricing_is_the_axis_allocation[512-rates1-TESSERA_BF16-reference]": 0.008,
-        "test_unit_pricing_is_the_axis_allocation[512-rates1-TESSERA_BF16-runtime]": 0.006,
+        "test_unit_pricing_is_the_axis_allocation[512-rates1-TESSERA_BF16-runtime]": 0.013,
         "test_unit_pricing_is_the_axis_allocation[512-rates1-TESSERA_FP8-reference]": 0.008,
         "test_unit_pricing_is_the_axis_allocation[512-rates1-TESSERA_FP8-runtime]": 0.008,
         "test_unit_pricing_is_the_axis_allocation[513-rates0-TESSERA_BF16-reference]": 0.013,
-        "test_unit_pricing_is_the_axis_allocation[513-rates0-TESSERA_BF16-runtime]": 0.009,
-        "test_unit_pricing_is_the_axis_allocation[513-rates0-TESSERA_FP8-reference]": 0.014,
+        "test_unit_pricing_is_the_axis_allocation[513-rates0-TESSERA_BF16-runtime]": 0.014,
+        "test_unit_pricing_is_the_axis_allocation[513-rates0-TESSERA_FP8-reference]": 0.017,
         "test_unit_pricing_is_the_axis_allocation[513-rates0-TESSERA_FP8-runtime]": 0.009,
         "test_unit_pricing_refuses_malformed_fields": 0.001,
         "test_unit_pricing_refuses_what_the_lane_cannot_read": 0.001,
-        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[distinct-BF16-1024-sm_121-value-2-128-128]": 8.767,
-        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[distinct-E2M1x2-896-sm_121-e2m1-1-256-256]": 19.002,
-        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[distinct-E4M3-1024-sm_121-e4m3mma-1-128-128]": 6.917,
+        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[distinct-BF16-1024-sm_121-value-2-128-128]": 27.456,
+        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[distinct-E2M1x2-896-sm_121-e2m1-1-256-256]": 79.847,
+        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[distinct-E4M3-1024-sm_121-e4m3mma-1-128-128]": 28.304,
         "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[distinct-E4M3-1024-sm_86-e4m3-2-128-128]": 8.551,
-        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[shared-BF16-1024-sm_121-value-2-128-128]": 28.914,
-        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[shared-E2M1x2-896-sm_121-e2m1-1-256-256]": 48.514,
-        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[shared-E4M3-1024-sm_121-e4m3mma-1-128-128]": 25.616,
-        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[shared-E4M3-1024-sm_86-e4m3-2-128-128]": 21.672,
-        "test_written_wires_match_the_rdna_owner_shared_and_distinct[distinct-BF16-1024-value-128-128]": 0.992,
-        "test_written_wires_match_the_rdna_owner_shared_and_distinct[distinct-E2M1x2-896-e2m1-256-256]": 1.418,
-        "test_written_wires_match_the_rdna_owner_shared_and_distinct[distinct-E4M3-1024-e4m3-128-128]": 0.942,
-        "test_written_wires_match_the_rdna_owner_shared_and_distinct[shared-BF16-1024-value-128-128]": 20.936,
-        "test_written_wires_match_the_rdna_owner_shared_and_distinct[shared-E2M1x2-896-e2m1-256-256]": 36.138,
-        "test_written_wires_match_the_rdna_owner_shared_and_distinct[shared-E4M3-1024-e4m3-128-128]": 1.399
+        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[shared-BF16-1024-sm_121-value-2-128-128]": 51.091,
+        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[shared-E2M1x2-896-sm_121-e2m1-1-256-256]": 77.304,
+        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[shared-E4M3-1024-sm_121-e4m3mma-1-128-128]": 34.04,
+        "test_written_wires_match_native_owner_across_all_libraries_shared_and_distinct[shared-E4M3-1024-sm_86-e4m3-2-128-128]": 58.49,
+        "test_written_wires_match_the_rdna_owner_shared_and_distinct[distinct-BF16-1024-value-128-128]": 2.449,
+        "test_written_wires_match_the_rdna_owner_shared_and_distinct[distinct-E2M1x2-896-e2m1-256-256]": 60.67,
+        "test_written_wires_match_the_rdna_owner_shared_and_distinct[distinct-E4M3-1024-e4m3-128-128]": 1.656,
+        "test_written_wires_match_the_rdna_owner_shared_and_distinct[shared-BF16-1024-value-128-128]": 21.69,
+        "test_written_wires_match_the_rdna_owner_shared_and_distinct[shared-E2M1x2-896-e2m1-256-256]": 65.519,
+        "test_written_wires_match_the_rdna_owner_shared_and_distinct[shared-E4M3-1024-e4m3-128-128]": 1.653
+      },
+      "tests/test_export_serving_activation.py": {
+        "test_activation_is_shared_and_recordable": 0.001,
+        "test_an_unknown_activation_operator_is_refused_not_admitted": 0.001,
+        "test_an_unquantized_activation_has_no_full_k_scale": 0.001,
+        "test_attestation_reads_only_the_platforms_an_export_is_priced_for": 0.369,
+        "test_dense_price_keeps_one_weight_multiplier_per_role": 0.001,
+        "test_dynamic_stack_needs_no_donor": 0.001,
+        "test_fit_tp_refuses_the_e2m1_rank_shape_the_loader_refuses": 0.002,
+        "test_fit_tp_refuses_the_routed_stack_the_loader_refuses[E2M1x2-e2m1_group16_ue4m3_dynamic_t2]": 0.047,
+        "test_fit_tp_refuses_the_routed_stack_the_loader_refuses[E4M3-e4m3_per_row_unfloored_t2]": 0.175,
+        "test_fused_key_includes_the_legal_activation": 0.003,
+        "test_mixed_export_reuses_every_dense_and_routed_wire": 112.765,
+        "test_rdna_calibrated_planner_admits_k16_feasible_importance_schedule": 0.039,
+        "test_rdna_e2m1_export_enforces_rank_shape_rule": 0.003,
+        "test_rdna_routed_e2m1x2_arity2_rung_schedule_admission": 0.007,
+        "test_rdna_routed_pricing_and_portable_export_admission": 0.423,
+        "test_routed_fp8_t2_export_admission": 0.15,
+        "test_routed_fp8_t2_pricing_backend[stack]": 0.005,
+        "test_routed_fp8_t2_pricing_backend[unit]": 0.006,
+        "test_routed_fp8_t2_stack_asks_the_full_k_rule_in_the_prismaquant_call_shape": 0.002,
+        "test_routed_pricing_refuses_a_library_or_contract_the_family_cannot_serve[cuda]": 0.002,
+        "test_routed_pricing_refuses_a_library_or_contract_the_family_cannot_serve[gfx1201]": 0.002,
+        "test_stock_size_matches_materialized_tensors[BF16-1024]": 15.406,
+        "test_stock_size_matches_materialized_tensors[E2M1x2-896]": 21.495,
+        "test_stock_size_matches_materialized_tensors[E4M3-1024]": 27.817,
+        "test_the_full_k_rule_has_one_home_below_serving": 0.001,
+        "test_unbacked_activation_export[override-dense-E2M1x2-896-e2m1_group16_ue4m3_dynamic_t2]": 26.844,
+        "test_unbacked_activation_export[override-dense-E4M3-1024-e4m3_per_row_unfloored_t2]": 14.823,
+        "test_unbacked_activation_export[override-routed-E2M1x2-896-e2m1_group16_ue4m3_dynamic_t2]": 35.006,
+        "test_unbacked_activation_export[override-routed-E4M3-1024-e4m3_per_row_unfloored_t2]": 58.198,
+        "test_unbacked_activation_export[strict-dense-E2M1x2-896-e2m1_group16_ue4m3_dynamic_t2]": 1.415,
+        "test_unbacked_activation_export[strict-dense-E4M3-1024-e4m3_per_row_unfloored_t2]": 2.08,
+        "test_unbacked_activation_export[strict-routed-E2M1x2-896-e2m1_group16_ue4m3_dynamic_t2]": 1.807,
+        "test_unbacked_activation_export[strict-routed-E4M3-1024-e4m3_per_row_unfloored_t2]": 1.213
+      },
+      "tests/test_export_serving_phases.py": {
+        "test_a_failed_stage_is_never_kept": 0.005,
+        "test_a_missing_shard_refuses_at_its_own_open": 0.003,
+        "test_a_shard_the_intake_cannot_open_yet_opens_at_its_own_take": 0.001,
+        "test_a_source_that_moves_after_its_hash_is_refused[in_place]": 0.004,
+        "test_a_source_that_moves_after_its_hash_is_refused[rename]": 0.004,
+        "test_cached_export_reads_the_source_shard_itself": 5.579,
+        "test_cached_intake_refuses_in_task_order_across_shards": 0.001,
+        "test_cached_stock_twin_requires_a_distinct_fresh_output[existing]": 8.5,
+        "test_cached_stock_twin_requires_a_distinct_fresh_output[same]": 1.688,
+        "test_dense_cache_binds_the_planned_index": 7.605,
+        "test_dense_cache_refuses_a_changed_binding[auxiliary]": 1.689,
+        "test_dense_cache_refuses_a_changed_binding[config]": 1.053,
+        "test_dense_cache_refuses_a_changed_binding[shard]": 1.203,
+        "test_dense_cache_refuses_a_changed_binding[swap]": 6.87,
+        "test_dense_cache_syncs_new_ancestors": 6.446,
+        "test_dense_cache_verifies_the_shard_it_opens": 1.491,
+        "test_dense_handoff_across_processes": 108.664,
+        "test_fixture_guard_rejects_checkpoint_tensors": 3.907,
+        "test_only_one_cached_packer_can_claim_the_output": 21.883,
+        "test_staging_ahead_stays_in_its_window": 0.003,
+        "test_the_next_shards_stage_while_one_is_in_use": 0.005
+      },
+      "tests/test_serving_parts.py": {
+        "test_a_non_json_identity_value_refuses_by_its_key": 0.001,
+        "test_a_part_naming_a_shard_the_source_lacks_refuses": 0.007,
+        "test_a_part_stamping_other_shards_than_it_read_refuses": 0.232,
+        "test_a_part_whose_shard_differs_from_the_source_refuses": 0.037,
+        "test_a_part_whose_source_fields_differ_refuses[auxiliary_sha256]": 0.007,
+        "test_a_part_whose_source_fields_differ_refuses[config_sha256]": 0.006,
+        "test_a_part_whose_source_fields_differ_refuses[tensors]": 0.007,
+        "test_a_part_with_a_whole_source_identity_from_before_495_refuses_by_name": 0.012,
+        "test_a_partition_identity_records_the_producer_authority_content_not_its_path": 4.025,
+        "test_a_partition_part_stamps_only_the_shards_it_reads": 4.281,
+        "test_by_path_loader_names_missing_distribution": 0.043,
+        "test_by_path_module_imports_serving_in_its_first_call[explicit_plan]": 0.019,
+        "test_by_path_module_imports_serving_in_its_first_call[merge]": 0.827,
+        "test_by_path_module_needs_a_version_only_to_import_serving": 0.016,
+        "test_by_path_reload_keeps_the_sibling_package": 0.017,
+        "test_by_path_version_read_leaves_process_state_alone": 0.013,
+        "test_checked_union_writes_one_complete_checkpoint_without_reencoding[2]": 0.876,
+        "test_checked_union_writes_one_complete_checkpoint_without_reencoding[None]": 0.631,
+        "test_complete_explicit_stack_plan_still_merges_partial_matrix": 0.697,
+        "test_dense_fused_lanes_match_native_window": 0.139,
+        "test_dense_fused_pricing_constants_match_owners": 0.001,
+        "test_dense_fused_pricing_exact_formula_and_triton_delta[TESSERA_BF16-value-2-rates4]": 0.002,
+        "test_dense_fused_pricing_exact_formula_and_triton_delta[TESSERA_BF16-value-2-rates5]": 0.002,
+        "test_dense_fused_pricing_exact_formula_and_triton_delta[TESSERA_BF16-value-2-rates6]": 0.002,
+        "test_dense_fused_pricing_exact_formula_and_triton_delta[TESSERA_FP8-e4m3-2-rates1]": 0.002,
+        "test_dense_fused_pricing_exact_formula_and_triton_delta[TESSERA_FP8-e4m3-2-rates3]": 0.002,
+        "test_dense_fused_pricing_exact_formula_and_triton_delta[TESSERA_FP8-e4m3mma-1-rates0]": 0.002,
+        "test_dense_fused_pricing_exact_formula_and_triton_delta[TESSERA_FP8-e4m3mma-1-rates2]": 0.002,
+        "test_dense_fused_pricing_fails_closed_on_missing_or_invalid_library_and_lane": 0.006,
+        "test_existing_output_refuses": 0.005,
+        "test_explicit_plan_cannot_lose_a_whole_stack_to_bf16": 6.517,
+        "test_explicit_plan_checks_declared_group_rungs": 0.231,
+        "test_explicit_plan_checks_each_emitted_role[grid-BF16]": 0.37,
+        "test_explicit_plan_checks_each_emitted_role[q256-896]": 0.349,
+        "test_explicit_plan_refuses_manifest_type_drift[keys0-False-manifest expert metadata differs]": 1.082,
+        "test_explicit_plan_refuses_manifest_type_drift[keys1-True-manifest expert count differs]": 1.074,
+        "test_explicit_plan_refuses_manifest_type_drift[keys2-1024.0-manifest baseline rung differs]": 1.066,
+        "test_explicit_plan_refuses_manifest_type_drift[keys3-False-source_slice must retain]": 1.091,
+        "test_explicit_plan_refuses_manifest_type_drift[keys4-1024.0-manifest unit rung differs]": 1.306,
+        "test_explicit_plan_requires_every_source_expert": 0.199,
+        "test_exporter_writes_only_owned_tensors_and_withholds_loadable_config": 31.98,
+        "test_identity_drift_refuses_before_output_exists[code_sha256]": 0.008,
+        "test_identity_drift_refuses_before_output_exists[options]": 0.006,
+        "test_identity_drift_refuses_before_output_exists[runtime_image]": 0.008,
+        "test_identity_drift_refuses_before_output_exists[source]": 0.006,
+        "test_invalid_partition_refuses[-1/2]": 0.001,
+        "test_invalid_partition_refuses[0/0]": 0.001,
+        "test_invalid_partition_refuses[0/1/2]": 0.0,
+        "test_invalid_partition_refuses[0]": 0.0,
+        "test_invalid_partition_refuses[2/2]": 0.001,
+        "test_merge_observed_batch_widths_cover_every_part": 0.629,
+        "test_merge_omits_the_histogram_when_any_part_lacks_it": 0.801,
+        "test_merge_refuses_an_observed_count_that_is_not_a_nonnegative_integer[boolean]": 0.574,
+        "test_merge_refuses_an_observed_count_that_is_not_a_nonnegative_integer[fractional]": 0.739,
+        "test_merge_refuses_an_observed_count_that_is_not_a_nonnegative_integer[negative]": 0.616,
+        "test_merge_refuses_an_observed_count_that_is_not_a_nonnegative_integer[string]": 0.496,
+        "test_merge_refuses_an_observed_histogram_that_is_not_widths_up_to_encode_batch[leading-zero-duplicates-a-width]": 0.578,
+        "test_merge_refuses_an_observed_histogram_that_is_not_widths_up_to_encode_batch[negative-width]": 1.084,
+        "test_merge_refuses_an_observed_histogram_that_is_not_widths_up_to_encode_batch[non-numeric-width]": 0.745,
+        "test_merge_refuses_an_observed_histogram_that_is_not_widths_up_to_encode_batch[not-an-object]": 0.465,
+        "test_merge_refuses_an_observed_histogram_that_is_not_widths_up_to_encode_batch[width-above-encode-batch]": 0.473,
+        "test_merge_refuses_an_observed_histogram_that_is_not_widths_up_to_encode_batch[zero-width]": 0.59,
+        "test_merge_refuses_legacy_parts_with_different_plan_schemas": 1.576,
+        "test_merged_shards_add_read_bits_without_changing_private_parts[256]": 0.606,
+        "test_merged_shards_add_read_bits_without_changing_private_parts[384]": 0.857,
+        "test_merged_shards_add_read_bits_without_changing_private_parts[416]": 0.859,
+        "test_missing_part_and_duplicate_part_refuse": 0.005,
+        "test_native_dense_nvfp4_pricing_refuses_non_14_window_bits[12]": 0.001,
+        "test_native_dense_nvfp4_pricing_refuses_non_14_window_bits[15]": 0.001,
+        "test_native_dense_pricing_accepts_l14_and_keeps_torch_window_reference[TESSERA_BF16-2-0]": 0.001,
+        "test_native_dense_pricing_accepts_l14_and_keeps_torch_window_reference[TESSERA_FP8-1-256]": 0.001,
+        "test_native_dense_pricing_refuses_non_14_window_bits[12-TESSERA_BF16]": 0.001,
+        "test_native_dense_pricing_refuses_non_14_window_bits[12-TESSERA_FP8]": 0.001,
+        "test_native_dense_pricing_refuses_non_14_window_bits[15-TESSERA_BF16]": 0.001,
+        "test_native_dense_pricing_refuses_non_14_window_bits[15-TESSERA_FP8]": 0.001,
+        "test_native_routed_fused_table_and_unit_pricing_accept_l14": 0.001,
+        "test_native_routed_fused_table_and_unit_pricing_refuse_non_14_window_bits[12]": 0.001,
+        "test_native_routed_fused_table_and_unit_pricing_refuse_non_14_window_bits[15]": 0.001,
+        "test_native_routed_unit_pricing_accepts_l14[TESSERA_BF16-8580]": 0.001,
+        "test_native_routed_unit_pricing_accepts_l14[TESSERA_FP8-8580]": 0.001,
+        "test_native_routed_unit_pricing_accepts_l14[TESSERA_NVFP4-2420]": 0.001,
+        "test_native_routed_unit_pricing_refuses_non_14_window_bits[12-TESSERA_BF16]": 0.001,
+        "test_native_routed_unit_pricing_refuses_non_14_window_bits[12-TESSERA_FP8]": 0.001,
+        "test_native_routed_unit_pricing_refuses_non_14_window_bits[12-TESSERA_NVFP4]": 0.001,
+        "test_native_routed_unit_pricing_refuses_non_14_window_bits[15-TESSERA_BF16]": 0.001,
+        "test_native_routed_unit_pricing_refuses_non_14_window_bits[15-TESSERA_FP8]": 0.001,
+        "test_native_routed_unit_pricing_refuses_non_14_window_bits[15-TESSERA_NVFP4]": 0.032,
+        "test_native_window_bits_matches_dense_kernel_roster": 0.001,
+        "test_output_corruption_refuses": 0.266,
+        "test_part_activation_agrees_with_its_plan_and_method[None]": 0.967,
+        "test_part_activation_agrees_with_its_plan_and_method[group]": 0.153,
+        "test_part_activation_agrees_with_its_plan_and_method[manifest]": 0.154,
+        "test_part_activation_agrees_with_its_plan_and_method[method]": 0.159,
+        "test_part_activation_agrees_with_its_plan_and_method[plan]": 0.296,
+        "test_part_refuses_changed_plan_metadata[digest-mismatch-merge]": 0.761,
+        "test_part_refuses_changed_plan_metadata[digest-mismatch-validate]": 0.919,
+        "test_part_refuses_changed_plan_metadata[non-string-schema-merge]": 0.973,
+        "test_part_refuses_changed_plan_metadata[non-string-schema-validate]": 1.019,
+        "test_part_refuses_changed_plan_metadata[sealed-schema-mismatch-merge]": 1.71,
+        "test_part_refuses_changed_plan_metadata[sealed-schema-mismatch-validate]": 0.969,
+        "test_part_refuses_changed_plan_metadata[unknown-schema-merge]": 1.205,
+        "test_part_refuses_changed_plan_metadata[unknown-schema-validate]": 1.044,
+        "test_part_refuses_invalid_plan_provenance[explicit-false-digest-merge]": 1.032,
+        "test_part_refuses_invalid_plan_provenance[explicit-false-digest-validate]": 1.049,
+        "test_part_refuses_invalid_plan_provenance[explicit-null-digest-merge]": 1.281,
+        "test_part_refuses_invalid_plan_provenance[explicit-null-digest-validate]": 1.123,
+        "test_part_refuses_invalid_plan_provenance[no-plan-digest-merge]": 1.473,
+        "test_part_refuses_invalid_plan_provenance[no-plan-digest-validate]": 1.484,
+        "test_part_refuses_invalid_plan_provenance[no-plan-schema-merge]": 1.442,
+        "test_part_refuses_invalid_plan_provenance[no-plan-schema-validate]": 1.378,
+        "test_partition_merge_refuses_different_native_library_prices[invalid_map-native_library disagrees with sealed export identity]": 0.007,
+        "test_partition_merge_refuses_different_native_library_prices[manifest-native_library disagrees with manifest]": 0.304,
+        "test_partition_merge_refuses_different_native_library_prices[missing_manifest_price-native_library disagrees with sealed export identity]": 0.287,
+        "test_partition_merge_refuses_different_native_library_prices[missing_scheme_price-native_library disagrees with sealed export identity]": 0.204,
+        "test_partition_merge_refuses_different_native_library_prices[missing_stack-native_library disagrees with sealed export identity]": 0.256,
+        "test_partition_merge_refuses_different_native_library_prices[scheme-native_library disagrees with manifest]": 0.301,
+        "test_partition_merge_refuses_different_native_library_prices[target_platform-target_platform disagrees with sealed export identity]": 0.166,
+        "test_partition_merge_refuses_different_native_library_prices[wrong_price-native_library disagrees with sealed export identity]": 0.288,
+        "test_partitioned_expert_wires_equal_one_process_export": 149.127,
+        "test_partitions_keep_whole_layers_and_balance_lfm_routed_stack_range": 0.001,
+        "test_rdna_dense_resident_pricing_per_platform": 0.006,
+        "test_rdna_triton_fallback_refuses_non_512_tile_rows": 0.002,
+        "test_research_execution_cannot_be_added_to_only_one_carrier[config]": 0.278,
+        "test_research_execution_cannot_be_added_to_only_one_carrier[identity]": 0.195,
+        "test_research_execution_cannot_be_added_to_only_one_carrier[manifest]": 0.305,
+        "test_resident_pricing_requires_a_supported_backend[dense-a4-t2]": 0.001,
+        "test_resident_pricing_requires_a_supported_backend[dense-a4]": 0.001,
+        "test_resident_pricing_requires_a_supported_backend[dense-fp8]": 0.002,
+        "test_resident_pricing_requires_a_supported_backend[fused-a4-t2]": 0.001,
+        "test_resident_pricing_requires_a_supported_backend[fused-a4]": 0.001,
+        "test_resident_pricing_requires_a_supported_backend[fused-fp8]": 0.001,
+        "test_resident_pricing_requires_a_supported_backend[routed-part]": 0.001,
+        "test_resident_pricing_requires_a_supported_backend[routed-table]": 0.001,
+        "test_resident_pricing_requires_a_supported_backend[routed-unit]": 0.001,
+        "test_routed_nvfp4_input_scales_are_expected_outputs": 0.92,
+        "test_routed_nvfp4_part_that_drops_one_input_scale_refuses": 0.335,
+        "test_routed_part_requires_roles": 0.662,
+        "test_serving_parts_loads_by_file_path": 0.674,
+        "test_source_replaced_after_export_refuses": 0.006,
+        "test_the_merge_accepts_parts_with_one_pass_over_the_source": 0.839,
+        "test_wrong_source_coverage_refuses": 0.286
+      },
+      "tests/test_t8_batch_probe.py": {
+        "TestBudgetGuard::test_extrapolations_name_both_stacks_distinctly": 0.002,
+        "TestBudgetGuard::test_incomplete_projection_keeps_complete_stack_unmeasured": 0.001,
+        "TestBudgetGuard::test_missing_shape_cost_never_claims_a_complete_stack": 0.001,
+        "TestBudgetGuard::test_truncated_prefix_is_weighted_by_full_shape_population": 0.001,
+        "TestBudgetGuard::test_whole_action_budget_stops_with_named_unmeasured": 0.003,
+        "TestPowerReceipt::test_no_joules_no_work_per_joule": 0.035,
+        "TestPowerReceipt::test_work_per_joule_derives_observed_joules": 0.001,
+        "TestSourceBinding::test_shards_for_reads_only_the_shards_the_units_live_on": 0.007,
+        "TestSourceBinding::test_shards_for_refuses_units_outside_the_index": 0.002,
+        "TestStagedRungScope::test_rung_spec_parses_grid_and_rung": 0.001,
+        "TestStagedRungScope::test_rungs_are_explicit_never_historical": 7.426,
+        "test_actual_cpu_batch_and_anchor_keep_reads_outside_both_timers": 193.556,
+        "test_exhausted_deadline_never_starts_correctness_packet": 0.265,
+        "test_probe_actual_plan_uses_the_exporter_worklist": 0.086,
+        "test_unanchored_shape_cannot_enter_timed_population[anchor_mismatch]": 0.009,
+        "test_unanchored_shape_cannot_enter_timed_population[effective_width_mismatch]": 0.01,
+        "test_unanchored_shape_cannot_enter_timed_population[profiles]": 0.017,
+        "test_unanchored_shape_cannot_enter_timed_population[shared_split]": 0.042,
+        "test_unanchored_shape_cannot_enter_timed_population[skipped_anchor]": 0.01,
+        "test_unanchored_shape_cannot_enter_timed_population[tail]": 0.021,
+        "test_unanchored_shape_cannot_enter_timed_population[timed_mismatch]": 0.04
       }
     }
   },
@@ -1627,28 +1852,395 @@
   },
   "bazel_source": {
     "torch": {
-      "tests/test_export_routed_resident_pricing.py": {
-        "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
-        "runs": [
-          {
-            "invocation": "8673023b-f175-46e8-bf7b-31de7e28120c",
-            "shard": [
-              1,
-              2
-            ],
-            "junit_sha256": "db17a4b564a3b1c159ed772cb47095c7755c32e9ddfbc56fa87b4ae02d548df7"
-          },
-          {
-            "invocation": "8673023b-f175-46e8-bf7b-31de7e28120c",
-            "shard": [
-              2,
-              2
-            ],
-            "junit_sha256": "09591a3ee355bcc91cc131eb7c3a5ac7c002c6b747830dd1ada2008c47b4cd48"
-          }
-        ]
-      }
+      "tests/test_export_routed_resident_pricing.py": [
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "8673023b-f175-46e8-bf7b-31de7e28120c",
+          "shard": [
+            1,
+            2
+          ],
+          "junit_sha256": "db17a4b564a3b1c159ed772cb47095c7755c32e9ddfbc56fa87b4ae02d548df7"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "8673023b-f175-46e8-bf7b-31de7e28120c",
+          "shard": [
+            2,
+            2
+          ],
+          "junit_sha256": "09591a3ee355bcc91cc131eb7c3a5ac7c002c6b747830dd1ada2008c47b4cd48"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "193cbb74-dfac-4736-8307-76f3f581c42f",
+          "shard": [
+            1,
+            8
+          ],
+          "junit_sha256": "fa3c4a3810e261caeef338149a306adfb7d5bb17b744ae19cd6f5f2f38567a53"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "193cbb74-dfac-4736-8307-76f3f581c42f",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "8f8fba50fb4e70c699e42a4c8e186b6dc35003db156967e84ba5520ee59daa6c"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "193cbb74-dfac-4736-8307-76f3f581c42f",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "90a23c3957027ef9d7b29630127b336d546bae7fda301ef3eeddd10f0b183a4c"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "193cbb74-dfac-4736-8307-76f3f581c42f",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "a4788e791e39cc2a63be76239f409147ea7a364bc7f30354cf4edd098bc7e25d"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "193cbb74-dfac-4736-8307-76f3f581c42f",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "e7e29f120ad92397f8749d0ee358bd816baa522a36dd5107cfbb6557f42149ba"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "193cbb74-dfac-4736-8307-76f3f581c42f",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "702e794fef2b8fa19dcbdae7b344f78e02038ad90f95eed9dc80adaff0fe363b"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "193cbb74-dfac-4736-8307-76f3f581c42f",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "7a554cd760064d07d00a0c941357dad8378cff51af6697ed5b63deeb471c4878"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "193cbb74-dfac-4736-8307-76f3f581c42f",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "c4583fed4223a4da2038489741e8de7dab0fcde2c7088b7f47d94ac2db981b4c"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+          "shard": [
+            1,
+            8
+          ],
+          "junit_sha256": "b734581296cffbdac8073d459faec87ed4d2b920e5cee65e6ee908a5e2154967"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+          "shard": [
+            2,
+            8
+          ],
+          "junit_sha256": "0e3b93916175c2251feaf509b796dd06eb70b89b203e68db5076aa6df40416ea"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+          "shard": [
+            3,
+            8
+          ],
+          "junit_sha256": "e5f695a3a202ffbd343547cd30ac712694fd8fd021c47c872ce5d38beb0c22f2"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+          "shard": [
+            4,
+            8
+          ],
+          "junit_sha256": "29d77fbb018ba7530058b3376630ed1ebbf0cff2b43ee85d7fd459caecbe5d67"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+          "shard": [
+            5,
+            8
+          ],
+          "junit_sha256": "e5bca2ed230d6d76b62c35e376db6e54300ed84a15db86125d20387626e0f173"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+          "shard": [
+            6,
+            8
+          ],
+          "junit_sha256": "2412f12bbc5f76806bc7c9a15ab533e76fefcd1a43a0e696fafbc39d59ac84f5"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+          "shard": [
+            7,
+            8
+          ],
+          "junit_sha256": "64335ebc15f7e7fd0a06e212979f6e10bf8ac041443a32013ed8bef0e49bbe72"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "534ac2cf-5219-48fd-831d-5ae848eef7f1",
+          "shard": [
+            8,
+            8
+          ],
+          "junit_sha256": "7052be3ff44ef955284231b51fe90225efa8e0c1b2cd49881e813be73a379bc8"
+        }
+      ],
+      "tests/test_export_serving_activation.py": [
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            1,
+            5
+          ],
+          "junit_sha256": "ba70da79cd4ba899e66f716441e922cc6cff347d19930ec8195e015fc437d0cb"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            2,
+            5
+          ],
+          "junit_sha256": "e22bda87477525a7f19ee431e6a64d31d66c29caf22d21ed0b81de80655b72df"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            3,
+            5
+          ],
+          "junit_sha256": "c6c7e1fabbcea348ba98c9df8d062c479c6506ba38c4310f79b0854e184c9632"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            4,
+            5
+          ],
+          "junit_sha256": "8940e5cbb673b931b6a7a7f7979fb9b6b3abfb5031ba3f291ba90ab8a685d0b5"
+        },
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            5,
+            5
+          ],
+          "junit_sha256": "a9aec465a306478985b80047a3d69858ab956333987e62b7585898944a54e199"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            1,
+            5
+          ],
+          "junit_sha256": "d8c8322e4e0750f9e06bbd4fb44f93b37f2fe86fb024df9f018dfd07cc62720f"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            2,
+            5
+          ],
+          "junit_sha256": "5d7cd13b603b4e7796f7864703cf9391a49702d457b0823424dbe5196a3134fa"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            3,
+            5
+          ],
+          "junit_sha256": "87281125e3dbdf66b1ff72e64644c6863d09a1c99e07148bd4c5487576a24fc9"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            4,
+            5
+          ],
+          "junit_sha256": "9a1b004309c7776799a608032b58aade12cc0653ad45d4cafd33c42c81825c1d"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            5,
+            5
+          ],
+          "junit_sha256": "379c97f178b524a72209e114c557ac6034031a76d1ad385b091ee28ca35113c1"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            1,
+            5
+          ],
+          "junit_sha256": "530d5fe6013f9a4c758c257094f12149984ac7ae8d46f4d07bc5edec1d57aeaa"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            2,
+            5
+          ],
+          "junit_sha256": "1418aca9bae09e7a02292251413d59890c44755ca53278fe55fab77dab6a0911"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            3,
+            5
+          ],
+          "junit_sha256": "bc1c61ce3abd2958df02c8908a6c98888ba437f0ff800e801c25b35655fa2282"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            4,
+            5
+          ],
+          "junit_sha256": "8fdf5e1302f30ae26e07f4479895666b4e6409ac74a4522eb2000ec25ec80e56"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            5,
+            5
+          ],
+          "junit_sha256": "400a206e22596794d8581d803e8a5e28fcaeecd29539a8f6f95675beab2ab2f0"
+        }
+      ],
+      "tests/test_export_serving_phases.py": [
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0437af8a-7982-4b49-aeff-9fe98e74747e",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "93ec7df536b24a5d1eea8e566326826b997d2dc2d8a447ae783f6f1298b42051"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "a192a1ee-a955-4ff0-a0ad-ab6bbd399f7b",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "efa20d401981b8baa4887aabc6f9555e554c821466c626f58a8e09823a61412c"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "08fe4c6a-b9f3-42e4-a989-96a5a44b14d2",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "257744a5ba51371e5529d4ba5e27460252bdbdd455e9f6a9385c19390d099053"
+        }
+      ],
+      "tests/test_serving_parts.py": [
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "76986331-8260-4c1d-a1b3-7e81d689e71c",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "263cfef6414f9b4bfdeefa1b13981233b81889184cb53b2351a02991bb55756e"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "9f100048-08a0-4264-9785-8c7a88b4b00d",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "787dbb379ee5a727faf3c962ac4b634ba4e8cdfba21f0f85954954aae709d338"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "6e23aa82-6d8d-4b47-8a0a-9ced189d5c2a",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "49a8d9f750ed4fc9825c81b2c22a799f75f0df3da86cecc79d18cbeb6b258b4a"
+        }
+      ],
+      "tests/test_t8_batch_probe.py": [
+        {
+          "commit": "d4bcdcafea89f01f58a0699ea6cc24d2aae1988c",
+          "invocation": "0437af8a-7982-4b49-aeff-9fe98e74747e",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "f99cb7f09e8e92a25bb3f03239e1c8ab78419604f768bdf2607b570652e27e9c"
+        },
+        {
+          "commit": "e33e6a0a3907091b568ae8dc9b74df1ad06829f8",
+          "invocation": "a192a1ee-a955-4ff0-a0ad-ab6bbd399f7b",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "951ecdfc89e330b08b7e78f672658d26045a1a5e2666c76347d9a75197096ea2"
+        },
+        {
+          "commit": "de5bb7708eb15bea86480b1bf9b49d024573caf2",
+          "invocation": "08fe4c6a-b9f3-42e4-a989-96a5a44b14d2",
+          "shard": [
+            1,
+            1
+          ],
+          "junit_sha256": "ddc931593e2b4f519e7efd9ab8bff7e73781b534c1a8f63b6a334cd4d55893f7"
+        }
+      ]
     }
   },
-  "bazel_estimator": "Bazel test.xml: the largest summed JUnit time of a file over its runs, every shard included; node_seconds holds the largest time of each node, for sharded runs"
+  "bazel_estimator": "Bazel test.xml: the largest summed JUnit time of a file over its runs, every shard included; node_seconds holds the largest time of each node"
 }
