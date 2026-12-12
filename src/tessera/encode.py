@@ -1842,9 +1842,12 @@ def _tcq_alphabet(grid, forests, rates, completion, device, *, mx):
             raise GrammarError(f"TCQ rate {rate} has no positive reach")
         if mx:
             values[rate] = points.unique()
-    if len(peaks) == 1:
-        emit = values[rates[0]].to(device) if mx else None
-        return emit, peaks[rates[0]]
+    if len(set(peaks.values())) == 1:
+        if not mx:
+            return None, peaks[rates[0]]
+        first = values[rates[0]]
+        if all(torch.equal(first, v) for v in values.values()):
+            return first.to(device, non_blocking=True), peaks[rates[0]]
     reach = torch.tensor([peaks[r] for r in rates], dtype=torch.float32, device=device)
     if not mx:
         return None, reach
@@ -1891,11 +1894,8 @@ def _pack_scales_mx(
     refused by the caller before this runs: an E8M0 word has no way to say
     "this block held a NaN", and neither has an E4M3 tile.
 
-    ``reach`` -- the largest magnitude the body can emit -- is
-    ``emit.abs().max()``: the window table's outermost entry under a WINDOW
-    body, the largest anchor under TCQ.  The plane is fit against what the
-    trellis reconstructs, never against the grid's nominal peak and never by
-    rounding a row scale into a block scale.
+    For mixed TCQ rates each column uses its own reachable alphabet.
+    The largest required column scale sets the block's upper candidate.
 
     Returns ``(base_byte [G] uint8, effective [G] fp32)``.
     """
@@ -1908,9 +1908,11 @@ def _pack_scales_mx(
         reach = float(emit.abs().max())
     if isinstance(reach, torch.Tensor):
         required = (weights.float().abs() / reach).reshape(-1, group).amax(dim=1)
+        nonzero = required > 0
     else:
-        required = groups.abs().amax(dim=1) / reach
-    nonzero = required > 0
+        amax = groups.abs().amax(dim=1)
+        required = amax.clamp_min(1e-30) / reach
+        nonzero = amax > 0
     e_hi = torch.ceil(torch.log2(required)).clamp(-127.0, 127.0)
     e_lo = (e_hi - 1.0).clamp(-127.0, 127.0)
     cost_hi = _rtn_sse(groups, _mx_po2_field(e_hi), emit)

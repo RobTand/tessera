@@ -352,7 +352,7 @@ def land_channel_scale(
 
 
 def initial_channel_scale(
-    work: torch.Tensor, sigma: float, reach: "float | None" = None,
+    work: torch.Tensor, sigma: float, reach: "float | torch.Tensor | None" = None,
     row_weight: "torch.Tensor | None" = None,
 ) -> "tuple[torch.Tensor, torch.Tensor, float]":
     """The initial plane: every row's RMS lands on ``sigma`` grid units, and
@@ -360,7 +360,8 @@ def initial_channel_scale(
     ``reach``.
 
     ``reach`` is the largest magnitude, in grid units, the body can emit: the
-    window table's extreme entry, or the largest anchor a TCQ forest reaches.
+    window table's extreme entry, or the largest reachable TCQ value for
+    each column's rate and completion depth.
     A row whose largest weight would land beyond it starts lower instead, at
     the sigma that puts that weight exactly on the reach, because nothing
     downstream recovers a clipped weight -- the trellis can only emit the
