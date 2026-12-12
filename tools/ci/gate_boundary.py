@@ -9,19 +9,21 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+ALLOWLIST = 'tests/standalone_boundary_allowlist.txt'
+
+
+def allowlist_policy(root, base):
+    """Refuse an allowlist that grows against `base`."""
+    previous = subprocess.run(['git', 'show', f'{base}:{ALLOWLIST}'], cwd=root, capture_output=True, text=True)
+    if previous.returncode == 0:
+        if set((root / ALLOWLIST).read_text().splitlines()) - set(previous.stdout.splitlines()):
+            raise SystemExit('shrink-only standalone boundary allowlist grew')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', required=True)
-    args = parser.parse_args()
-    allowlist = 'tests/standalone_boundary_allowlist.txt'
-    previous = subprocess.run(['git', 'show', f'{args.base}:{allowlist}'],
-                              capture_output=True, text=True)
-    if previous.returncode == 0:
-        current = (ROOT / allowlist).read_text()
-        if set(current.splitlines()) - set(previous.stdout.splitlines()):
-            raise SystemExit('shrink-only standalone boundary allowlist grew')
+    allowlist_policy(ROOT, parser.parse_args().base)
     sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'tests')]
     for name in ('alphabet', 'canonical', 'container', 'errors', 'exact', 'grammar',
                  'layout', 'manifest', 'planes', 'provenance', 'trellis'):
