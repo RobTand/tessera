@@ -176,7 +176,7 @@ def test_reference_refuses_oversized_zero_count_width_before_hashing(zero_count,
     pytest.param(torch.diag(torch.tensor([0.0, 1.0, 0.0, 3.0])),
                  [(4,)], [0.0, 1.0, 0.0, 3.0], id='nonzero-diagonal'),
     pytest.param(torch.zeros(4, 4), [(4,), (4, 4)], [1.0]*4, id='all-zero'),
-    pytest.param(torch.eye(4).flip(0), [(4,), (4, 4)], [float('nan')]*4, id='off-diagonal'),
+    pytest.param(torch.eye(4).flip(0), [(4,), (4, 4)], None, id='off-diagonal'),
 ])
 def test_diagonal_refit_checks_hessian_magnitude_once(H, expected_shapes, expected_weights):
     shapes = []
@@ -191,12 +191,16 @@ def test_diagonal_refit_checks_hessian_magnitude_once(H, expected_shapes, expect
     source = ActivationSource({'a': H}, provenance, ldlq_sigma=None,
                               refit_objective_trailing='h^0.5')
     with ObserveMagnitudeMask():
+        if expected_weights is None:
+            with pytest.raises(GrammarError, match='refit_metric.*finite non-negative'):
+                source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)
+            assert shapes == expected_shapes
+            return
         kwargs = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)
     assert shapes == expected_shapes
     expected = torch.tensor(expected_weights)
-    torch.testing.assert_close(kwargs['refit_metric'], expected, rtol=0, atol=0, equal_nan=True)
-    torch.testing.assert_close(kwargs['refit_metric_trailing'], expected.sqrt(),
-                               rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(kwargs['refit_metric'], expected, rtol=0, atol=0)
+    torch.testing.assert_close(kwargs['refit_metric_trailing'], expected.sqrt(), rtol=0, atol=0)
 
 
 def _run_denormal_probe(program, flush_denormal, *args):
@@ -218,18 +222,18 @@ if not torch.set_flush_denormal(flush_denormal) and flush_denormal:
 
 
 @pytest.mark.parametrize('flush_denormal', [False, True], ids=['preserve', 'flush'])
-def test_diagonal_refit_preserves_subnormal_hessian(flush_denormal):
+def test_diagonal_refit_refuses_nonfinite_subnormal_weights(flush_denormal):
     _run_denormal_probe("""
+import pytest
+from tessera.errors import GrammarError
 from tessera.export import ActivationSource
 from tessera.manifest import ScalePlaneKind
 
 H = torch.diag(torch.tensor([1, 0, 0, 0], dtype=torch.int32)).view(torch.float32)
 provenance = dict(text_sha256='a'*64, fit_ids_sha256='b'*64, fit_tokens=8)
 source = ActivationSource({'a': H}, provenance, ldlq_sigma=None)
-metric = source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)['refit_metric']
-first = float('nan') if flush_denormal else float('inf')
-expected = torch.tensor([first, float('nan'), float('nan'), float('nan')])
-torch.testing.assert_close(metric, expected, rtol=0, atol=0, equal_nan=True)
+with pytest.raises(GrammarError, match='refit_metric.*finite non-negative'):
+    source.for_unit('a.weight', 4, scale_plane=ScalePlaneKind.LUT)
 """, flush_denormal)
 
 

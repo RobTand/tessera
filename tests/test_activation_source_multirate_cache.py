@@ -15,13 +15,13 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from tessera import compensate
-from tessera.activation_source import ActivationSource
+from tessera.activation_source import ActivationSource, column_importance_tensor
 from tessera.errors import GrammarError
 from tessera.export import HESSIAN_IDENTITY
 from tessera.hessian_capture import ReferenceHessians
 from tessera.manifest import RotationState, ScalePlaneKind
 from reuse_authority_fixture import CANONICAL_CAPTURE
-from hessian_reference_support import build_reference
+from hessian_reference_support import PROVENANCE, build_reference
 
 PLANES = (ScalePlaneKind.LUT, ScalePlaneKind.CHANNEL, ScalePlaneKind.S6B)
 
@@ -44,6 +44,44 @@ def _source(handoff, **settings):
     settings.setdefault("ldlq_block", 2)
     return ActivationSource.from_capture(
         handoff, canonical_capture=CANONICAL_CAPTURE, **settings)
+
+
+@pytest.mark.parametrize("alpha", ["nan", "inf", "-inf"])
+def test_nonfinite_diagonal_power_is_invalid(alpha):
+    with pytest.raises(GrammarError, match="finite"):
+        ActivationSource({}, PROVENANCE, refit_objective=f"h^{alpha}")
+
+
+def test_zero_channel_refuses_negative_power_on_held_unit(tmp_path):
+    H = torch.diag(torch.tensor([0., 1., 2., 3.]))
+    source = _source(build_reference(tmp_path, H={"a": H})[0],
+                     refit_objective_trailing={"lut16": "h^-1", "channel": "hessian"})
+    with source.hessians:
+        source.for_unit("a", 4, scale_plane=ScalePlaneKind.CHANNEL)
+        with pytest.raises(GrammarError, match="refit_metric_trailing.*finite non-negative"):
+            source.for_unit("a", 4, scale_plane=ScalePlaneKind.LUT)
+
+
+@pytest.mark.parametrize("field", ["Hessian", "refit_metric"])
+@pytest.mark.parametrize("value, reason", [(1., "symmetric"), (float("nan"), "finite"), (1e100, "finite")])
+def test_invalid_off_diagonal_cannot_reach_ldl_or_refit(field, value, reason):
+    H = torch.eye(2, dtype=torch.float64)
+    H[0, 1] = value
+    with pytest.raises(GrammarError, match=f"{field}.*{reason}"):
+        if field == "Hessian":
+            source = ActivationSource({"a": H}, PROVENANCE, ldlq_block=1)
+            source.for_unit("a", 2, scale_plane=ScalePlaneKind.CHANNEL)
+        else:
+            column_importance_tensor(torch.ones(1, 2), ldl=torch.eye(2), ldl_block=1, refit_metric=H)
+
+
+def test_diagonal_transport_refuses_off_diagonal_overflow_without_ldl():
+    H = torch.eye(4)
+    H[0, 1] = H[1, 0] = torch.finfo(H.dtype).max
+    source = ActivationSource({"a": H}, PROVENANCE, ldlq_sigma=None)
+    with pytest.raises(GrammarError, match="transported Hessian.*finite"):
+        source.for_unit("a", 4, scale_plane=ScalePlaneKind.CHANNEL, with_diagonals=True,
+                        weight=torch.tensor([[1., 1., 0., 0.]]))
 
 
 def _reads(monkeypatch):
