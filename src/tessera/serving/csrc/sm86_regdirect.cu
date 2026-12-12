@@ -386,6 +386,28 @@ __device__ __forceinline__ void segment(const Params& p, Item item, bool residua
     }
 }
 
+// Preserve the ordinary FP32 order and signed zero. If an intermediate
+// overflows, restart from both dots and apply all scales before narrowing.
+__device__ __forceinline__ float scaled_fp8(float hi, float a, float w, float lo = 0.f,
+                                            float b = 0.f, float route = 1.f) {
+    float sum = __fmul_rn(hi, a);
+    if ((lo != 0.f && b != 0.f) || !isfinite(lo) || !isfinite(b))
+        sum = __fmaf_rn(lo, b, sum);
+    const float y = __fmul_rn(sum, w);
+    if (!isfinite(y) && isfinite(w) && isfinite(hi) && isfinite(a) && isfinite(lo) && isfinite(b))
+        return float((double(hi) * a + double(lo) * b) * w * route);
+    return __fmul_rn(y, route);
+}
+
+// -89 is the first BF16 gate for which expf(-g) overflows.
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
+    if (g <= -89.f && isfinite(g)) {
+        const double e = exp(double(g));
+        return __double2bfloat16((double(g) * u) * e / (1.0 + e));
+    }
+    return __float2bfloat16_rn(__fmul_rn(g / (1.f + expf(-g)), u));
+}
+
 DEVICE void store_down(const Params& p, int pos, int flat, int n, float y) {
     if (p.rw) y = __fmul_rn(y, p.rw[pos]);
     p.out[int64_t(flat) * p.rows + n] = __float2bfloat16_rn(y);
@@ -396,26 +418,16 @@ __device__ void output(const Params& p, Item item, bool residual, int pos, int n
     int flat = p.sorted ? p.sorted[pos] : pos;
     float as = p.a_scale ? p.a_scale[input_row(p, pos, flat)] : 1.f;
     const float* ws = p.scale + int64_t(item.expert) * Proj * p.rows + n;
-    gate = __fmul_rn(gate, as);
-    up = __fmul_rn(up, as);
-    if (residual) {
-        float ls = p.a_scale_lo[input_row(p, pos, flat)];
-        auto combine = [ls](float hi, float lo) {
-            // A finite zero contribution preserves the sign of the scaled high dot.
-            return (ls != 0.f && lo != 0.f) || !isfinite(ls) || !isfinite(lo) ? __fmaf_rn(lo, ls, hi) : hi;
-        };
-        gate = combine(gate, gate_lo);
-        up = combine(up, up_lo);
-    }
-    float y = __fmul_rn(gate, ws[0]);
+    const float ls = residual ? p.a_scale_lo[input_row(p, pos, flat)] : 0.f;
+    const float route = Proj == 1 && p.rw ? p.rw[pos] : 1.f;
+    float y = scaled_fp8(gate, as, ws[0], residual ? gate_lo : 0.f, ls, route);
     if constexpr (Proj == 2) {
         float g = __bfloat162float(__float2bfloat16_rn(y));
-        float u = __bfloat162float(__float2bfloat16_rn(__fmul_rn(up, ws[p.rows])));
+        float u = __bfloat162float(__float2bfloat16_rn(scaled_fp8(up, as, ws[p.rows], residual ? up_lo : 0.f, ls)));
         g = g > p.limit ? p.limit : g;
         u = u > p.limit ? p.limit : (u < -p.limit ? -p.limit : u);
-        y = __fmul_rn(g / (1.f + expf(-g)), u);
-        p.out[int64_t(pos) * p.rows + n] = __float2bfloat16_rn(y);
-    } else store_down(p, pos, flat, n, y);
+        p.out[int64_t(pos) * p.rows + n] = swiglu_bf16(g, u);
+    } else p.out[int64_t(flat) * p.rows + n] = __float2bfloat16_rn(y);
 }
 
 template<int Proj>
@@ -441,9 +453,8 @@ __device__ void reduce(const Params& p, Item item, bool residual, int nt) {
 
 template<int Proj, int RT, bool Half, bool Dump, bool Wide, bool Extended, bool CacheX, bool DenseSplit, bool Paired,
          bool DevicePlan = false>
-// One resident block is the weakest bound. Without it, ptxas spilled three device-plan specializations.
-// Host routes keep the bound with no block count.
-__global__ __launch_bounds__(threads, DevicePlan ? 1 : 0) void project(Params p, int per_item, int chunk, int extra) {
+// Give both planners the register budget of one resident block for the scaled epilogue.
+__global__ __launch_bounds__(threads, 1) void project(Params p, int per_item, int chunk, int extra) {
     extern __shared__ __align__(16) uint8_t smem[];
     if constexpr (DenseSplit) {
         // Dense input orders share one row index. Each split block owns one output tile.

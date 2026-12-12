@@ -48,6 +48,28 @@
 
 namespace {
 
+// Preserve the ordinary FP32 order and signed zero. If an intermediate
+// overflows, restart from both dots and apply all scales before narrowing.
+__device__ __forceinline__ float scaled_fp8(float hi, float a, float w, float lo = 0.f,
+                                            float b = 0.f, float route = 1.f) {
+    float sum = __fmul_rn(hi, a);
+    if ((lo != 0.f && b != 0.f) || !isfinite(lo) || !isfinite(b))
+        sum = __fmaf_rn(lo, b, sum);
+    const float y = __fmul_rn(sum, w);
+    if (!isfinite(y) && isfinite(w) && isfinite(hi) && isfinite(a) && isfinite(lo) && isfinite(b))
+        return float((double(hi) * a + double(lo) * b) * w * route);
+    return __fmul_rn(y, route);
+}
+
+// -89 is the first BF16 gate for which expf(-g) overflows.
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
+    if (g <= -89.f && isfinite(g)) {
+        const double e = exp(double(g));
+        return __double2bfloat16((double(g) * u) * e / (1.0 + e));
+    }
+    return __float2bfloat16_rn(__fmul_rn(g / (1.f + expf(-g)), u));
+}
+
 constexpr int WARPS = 8;
 constexpr int THREADS = WARPS * 32;
 constexpr int BLOCK_ROWS = 16;
@@ -336,13 +358,8 @@ __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt
         const float a_s = p.a_scale[arow];
         const float s_lo = TWO_TERM ? p.a_scale_lo[arow] : 0.f;
         auto scaled = [&](float hi, const float* lo, int c, float ws) {
-            float sum = __fmul_rn(hi, a_s);
-            if constexpr (TWO_TERM) {
-                // Keep the high term's signed zero when a finite residual contributes zero.
-                if ((s_lo != 0.f && lo[c] != 0.f) || !isfinite(s_lo) || !isfinite(lo[c]))
-                    sum = __fmaf_rn(lo[c], s_lo, sum);
-            }
-            return __fmul_rn(sum, ws);
+            const float route = MODE != 0 && p.mul_weight ? p.rw[pos] : 1.f;
+            return scaled_fp8(hi, a_s, ws, TWO_TERM ? lo[c] : 0.f, s_lo, route);
         };
         uint32_t packed = 0;
         #pragma unroll
@@ -354,11 +371,9 @@ __device__ __forceinline__ void epilogue(const Params& p, int e, int r0, int cnt
                 float uf = bf16_bits_to_f32(bf16_bits_rn(uv));
                 if (!isnan(gf)) gf = fminf(gf, p.limit);
                 if (!isnan(uf)) uf = fmaxf(fminf(uf, p.limit), -p.limit);
-                const float act = __fmul_rn(gf / (1.0f + expf(-gf)), uf);
-                packed |= (uint32_t)bf16_bits_rn(act) << (16 * r);
+                packed |= uint32_t(__bfloat16_as_ushort(swiglu_bf16(gf, uf))) << (16 * r);
             } else {
                 float y = scaled(a0[2 * r + h], lo0, 2 * r + h, r ? s01 : s00);   // both groups are in a0
-                if (p.mul_weight) y = __fmul_rn(y, p.rw[pos]);
                 packed |= (uint32_t)bf16_bits_rn(y) << (16 * r);
             }
         }

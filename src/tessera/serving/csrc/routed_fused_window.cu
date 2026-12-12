@@ -12,8 +12,7 @@
 // after row ``n``, looked up in the expert's table.  The row scale multiplies
 // the fp32 accumulator once per output, after the dot, on both families: the
 // BF16 (value) family ``acc * row_scale[n]``, the E4M3 family
-// ``(acc * a_scale[row]) * row_scale[n]``. The E4M3 operation order stays
-// unchanged. The E4M3 table
+// ``(acc * a_scale[row]) * row_scale[n]``. Only a scale overflow uses FP64. The E4M3 table
 // entry ``native[codes[state]]`` is composed on the host into an f16 table
 // (exact: e4m3 -> f16 is lossless) and the fp8 activation is converted to f16
 // on the way into shared memory (also exact), so the E4M3 stack runs on the
@@ -539,13 +538,35 @@ __device__ __forceinline__ uint16_t bf16_bits_rn(float f) {
 __device__ __forceinline__ float bf16_bits_to_f32(uint32_t bits) {
     return __uint_as_float(bits << 16);
 }
+// Preserve the ordinary FP32 order and signed zero. If an intermediate
+// overflows, restart from both dots and apply all scales before narrowing.
+__device__ __forceinline__ float scaled_fp8(float hi, float a, float w, float lo = 0.f,
+                                            float b = 0.f, float route = 1.f) {
+    float sum = __fmul_rn(hi, a);
+    if ((lo != 0.f && b != 0.f) || !isfinite(lo) || !isfinite(b))
+        sum = __fmaf_rn(lo, b, sum);
+    const float y = __fmul_rn(sum, w);
+    if (!isfinite(y) && isfinite(w) && isfinite(hi) && isfinite(a) && isfinite(lo) && isfinite(b))
+        return float((double(hi) * a + double(lo) * b) * w * route);
+    return __fmul_rn(y, route);
+}
+
+// -89 is the first BF16 gate for which expf(-g) overflows.
+__device__ __forceinline__ __nv_bfloat16 swiglu_bf16(float g, float u) {
+    if (g <= -89.f && isfinite(g)) {
+        const double e = exp(double(g));
+        return __double2bfloat16((double(g) * u) * e / (1.0 + e));
+    }
+    return __float2bfloat16_rn(__fmul_rn(g / (1.f + expf(-g)), u));
+}
+
 __device__ __forceinline__ uint16_t swiglu_bits(float gate, float up, float limit) {
     float g = bf16_bits_to_f32(bf16_bits_rn(gate));
     float u = bf16_bits_to_f32(bf16_bits_rn(up));
     if (g > limit) g = limit;
     if (u > limit) u = limit;
     if (u < -limit) u = -limit;
-    return bf16_bits_rn(__fmul_rn(g / (1.0f + expf(-g)), u));
+    return __bfloat16_as_ushort(swiglu_bf16(g, u));
 }
 // The B tile is [k][n] 16-bit with n contiguous (16 chunks of 16 B per k row).
 // The swizzle keeps ldmatrix's eight k-rows of one logical chunk on eight bank
@@ -891,14 +912,11 @@ struct Params {
 
 [[maybe_unused]] __device__ __forceinline__ uint16_t dense_t2_bits(float2 dot, float hi, float lo, float weight,
                                                                    unsigned long long* executed, bool first_column) {
-    float sum = __fmul_rn(dot.x, hi);
-    if ((dot.y != 0.f && lo != 0.f) || !isfinite(dot.y) || !isfinite(lo))
-        sum = __fmaf_rn(dot.y, lo, sum);
     if (first_column && executed) {
         atomicAdd(executed, 1ULL);
         atomicAdd(executed + 1, 1ULL);
     }
-    return bf16_bits_rn(__fmul_rn(sum, weight));
+    return bf16_bits_rn(scaled_fp8(dot.x, hi, weight, dot.y, lo));
 }
 
 [[maybe_unused]] __device__ __forceinline__ float2 reduce_term_pair(const Params& p, long m, int n) {
@@ -1899,8 +1917,8 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                 float g = accv(mi, sg, c, hr);
                                 float u = accv(mi, sg + NSEG / 2, c, hr);
                                 if constexpr (FP8) {
-                                    g = __fmul_rn(__fmul_rn(g, a_s), wsc[slot * BN + cb + c]);
-                                    u = __fmul_rn(__fmul_rn(u, a_s), wsc[slot * BN + cb + 16 + c]);
+                                    g = scaled_fp8(g, a_s, wsc[slot * BN + cb + c]);
+                                    u = scaled_fp8(u, a_s, wsc[slot * BN + cb + 16 + c]);
                                 } else {
                                     // the row scale on the fp32 accumulator, after the dot
                                     g = __fmul_rn(g, wsc[slot * BN + cb + c]);
@@ -1922,7 +1940,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                             #pragma unroll
                             for (int c = 0; c < SEGW; ++c) {
                                 float y = accv(mi, sg, c, hr);
-                                if constexpr (FP8) y = __fmul_rn(__fmul_rn(y, a_s), wsc[slot * BN + cb + c]);
+                                if constexpr (FP8) y = scaled_fp8(y, a_s, wsc[slot * BN + cb + c]);
                                 else y = __fmul_rn(y, wsc[slot * BN + cb + c]);
                                 w[c >> 1] |= (uint32_t)bf16_bits_rn(y) << (16 * (c & 1));
                             }
@@ -1942,9 +1960,9 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                             #pragma unroll
                             for (int c = 0; c < SEGW; ++c) {
                                 float y = accv(mi, sg, c, hr);
-                                if constexpr (FP8) y = __fmul_rn(__fmul_rn(y, a_s), wsc[slot * BN + cb + c]);
-                                else y = __fmul_rn(y, wsc[slot * BN + cb + c]);
-                                if (!DENSE && p.mul_weight) y = __fmul_rn(y, rw);
+                                const float wscale = wsc[slot * BN + cb + c];
+                                if constexpr (FP8) y = scaled_fp8(y, a_s, wscale, 0.f, 0.f, rw);
+                                else y = __fmul_rn(__fmul_rn(y, wscale), rw);
                                 w[c >> 1] |= (uint32_t)bf16_bits_rn(y) << (16 * (c & 1));
                             }
                             const long col = col0 + n0 + cb;
@@ -2015,7 +2033,7 @@ __global__ void __launch_bounds__(THREADS, 1) routed_fused_kernel(const Params p
                                         uint32_t w[SEGW / 2] = {};
                                         #pragma unroll
                                         for (int c = 0; c < SEGW; ++c) {
-                                            const float v = __fmul_rn(__fmul_rn(y[c], a_s), wsc[slot * BN + cb + c]);
+                                            const float v = scaled_fp8(y[c], a_s, wsc[slot * BN + cb + c]);
                                             w[c >> 1] |= (uint32_t)bf16_bits_rn(v) << (16 * (c & 1));
                                         }
                                         store_seg(out + (long)pos * p.out_stride + col0 + n0 + cb, w);
@@ -2526,7 +2544,7 @@ __global__ void dense_reduce_kernel(const float* __restrict__ partial, const flo
     if constexpr (FP8) {
         const float a_s = a_scale[m];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) y[i] = __fmul_rn(__fmul_rn(y[i], a_s), wscale[n + i]);
+        for (int i = 0; i < 4; ++i) y[i] = scaled_fp8(y[i], a_s, wscale[n + i]);
     } else {
         #pragma unroll
         for (int i = 0; i < 4; ++i) y[i] = __fmul_rn(y[i], wscale[n + i]);
@@ -2923,13 +2941,13 @@ __device__ __forceinline__ int input_row(int pos, int flat, const Params& p) {
     return p.a_row_mode == 1 ? pos : (p.a_row_mode == 0 ? flat / p.top_k : flat);
 }
 
-__device__ __forceinline__ double scaled_term(float dot, float weight, double inverse,
+__device__ __forceinline__ double scaled_term(double dot, float weight, double inverse,
                                               unsigned long long* executed, int term, bool witness) {
     if (witness && executed) atomicAdd(executed + term, 1ULL);
     return __dmul_rn(__dmul_rn(double(dot), double(weight)), inverse);
 }
 
-__device__ __forceinline__ uint16_t paired_bits(float hi, float lo, float weight, double inv0, double inv1,
+__device__ __forceinline__ uint16_t paired_bits(double hi, double lo, float weight, double inv0, double inv1,
                                                 double route, unsigned long long* executed, bool witness) {
     const double d0 = scaled_term(hi, weight, inv0, executed, 0, witness);
     const double d1 = scaled_term(lo, weight, inv1, executed, 1, witness);
@@ -3605,7 +3623,7 @@ __global__ void dense_reduce_t2(Params p) {
     auto out = static_cast<uint16_t*>(p.out);
     #pragma unroll
     for (int c = 0; c < 4; ++c) {
-        float2 acc = make_float2(0, 0);
+        double2 acc{};
         for (int s = 0; s < p.k_split; ++s) {
             float2 v = partial[((long)s * p.rows_x + m) * p.N + n + c];
             acc.x += v.x;
@@ -3768,8 +3786,8 @@ struct TermInputs {
 // at a runtime rate, and the window state is the last 14 bits of the column's
 // stream ending after the row (the E2M1 family: the tuple), preceded by the
 // previous tile's last word, the cut's start state, or zero.  The value is the
-// table entry times the row scale (E2M1: e2m1 x (ue4m3 x global)), rounded once
-// to BF16.  An ID outside [0, N) writes a zero row and reads no plane; a run
+// table entry times the row scale, rounded to BF16. If an E2M1 scale
+// overflows, apply the global factor last.  An ID outside [0, N) writes a zero row and reads no plane; a run
 // pair or column rank that would address outside the role writes zeros, so the
 // launch never traps.  The descriptor bytes are a block permutation by
 // construction (``block_desc``, ``chunk_desc``).  One launch, no host synchronisation, graph-capturable.
@@ -3854,17 +3872,21 @@ __device__ __forceinline__ bool gather_weight(const GatherParams& g, int n, int 
     const float mag = e ? __uint_as_float(((e + 126u) << 23) | (mant << 22)) : 0.5f * float(mant);
     const uint32_t sb = g.plane[int64_t(c.col >> 4) * (g.N >> 1) + (n >> 1)];
     const float value = (nib & 8u) ? -mag : mag;
-    const float scale = __fmul_rn(gather_e4m3(g.lut[(n & 1) ? sb & 15u : sb >> 4]), g.scale[0]);
+    const float group = gather_e4m3(g.lut[(n & 1) ? sb & 15u : sb >> 4]);
+    const float scale = __fmul_rn(group, g.scale[0]);
+    // The E2M1 times UE4M3 product is exact in FP32.
+    const float result = isinf(scale) ? __fmul_rn(__fmul_rn(value, group), g.scale[0])
+                                      : __fmul_rn(value, scale);
 #else
     if (!gather_map(g, j, c) || !gather_state(g, c, n, state)) return false;
     float value;
     if constexpr (FAMILY_MMA8) value = gather_e4m3(static_cast<const uint8_t*>(g.table)[state]);
     else if constexpr (FAMILY_FP8) value = __half2float(__ushort_as_half(static_cast<const uint16_t*>(g.table)[state]));
     else value = bf16_bits_to_f32(static_cast<const uint16_t*>(g.table)[state]);
-    const float scale = g.scale[n];
+    const float result = __fmul_rn(value, g.scale[n]);
 #endif
     col = c.col;
-    bits = bf16_bits_rn(__fmul_rn(value, scale));
+    bits = bf16_bits_rn(result);
     return true;
 }
 
