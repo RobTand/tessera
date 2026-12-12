@@ -127,6 +127,7 @@ Tier 1 `PinnedHostTier` pins only the spans a rank owns (`owned=`), or whole uni
 ## Standalone RDNA window projections
 
 `tessera.rdna_window` consumes compact channel and group-16 LUT window units on gfx1201.
+It requires legacy word order before it loads a native extension.
 The gfx1151 target is compile-only.
 On gfx1151, `tests/test_rdna_window.py` checks the public operations against the `gfx1151.wmma.ones_complement.v1` bound.
 The standalone driver `tests/csrc/test_rdna_window.hip` applies the same bound to its projections and to its E2M1 cancellation probe ([issue 2460](https://github.com/RobTand/tessera/issues/2460)).
