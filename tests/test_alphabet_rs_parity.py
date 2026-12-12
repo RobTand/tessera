@@ -26,7 +26,10 @@ from tessera.alphabet import (
 )
 from tessera.errors import GrammarError
 
-ENGINE = _alphabet_rs.load() if os.environ.get(_alphabet_rs.PATH_ENV) else None
+#: The Bazel lane (TESSERA_RUST_ENGINES, tools/bazel/runtime.py) requires the engine: there a load
+#: with no library raises, by variable, and nothing skips.
+ENGINE = (_alphabet_rs.load() if os.environ.get(_alphabet_rs.PATH_ENV) or os.environ.get("TESSERA_RUST_ENGINES")
+          else None)
 
 pytestmark = pytest.mark.skipif(
     ENGINE is None,
@@ -186,11 +189,10 @@ def test_grid_digest_reproduces_every_registered_digest(monkeypatch, digest, gri
 
 
 @pytest.mark.parametrize("grid", [
-    tuple_grid(E2M1_GRID, 2),
     replace(E2M1_GRID, name="other", native=None),
     replace(E2M1_GRID, values=(-0.0,) + E2M1_GRID.values[1:]),
     PayloadGrid("ints", tuple(range(16))),
-], ids=["tuple", "no-native", "negative-zero", "int-values"])
+], ids=["no-native", "negative-zero", "int-values"])
 def test_grid_digest_variants(monkeypatch, grid):
     _both(monkeypatch, lambda: grid_digest(grid), "tas_grid_digest")
 

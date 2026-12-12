@@ -255,8 +255,9 @@ def test_alphabet_never_imports_the_loader():
     assert "_alphabet_rs" not in imported and not any("_alphabet_rs" in (m or "") for m in modules)
 
 
+#: The Bazel lane (TESSERA_RUST_ENGINES, tools/bazel/runtime.py) requires the engine: there nothing skips.
 needs_engine = pytest.mark.skipif(
-    not os.environ.get(PATH_ENV),
+    not os.environ.get(PATH_ENV) and not os.environ.get("TESSERA_RUST_ENGINES"),
     reason="TESSERA_ALPHABET_RS names no cdylib: the real-library cases have nothing to load")
 
 

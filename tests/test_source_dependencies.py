@@ -1382,6 +1382,8 @@ def test_a_bare_iterdir_call_names_no_base(tmp_path):
         assert lines == expected_lines
 
 
+if os.environ.get("TESSERA_RUST_ENGINES") and not os.environ.get(RUST_SCANNER):
+    raise RuntimeError(f"the Bazel lane requires the Rust engines, and {RUST_SCANNER} names no tessera-srcdeps-rs binary")
 _needs_rust = pytest.mark.skipif(
     not os.environ.get(RUST_SCANNER), reason=f"{RUST_SCANNER} names no tessera-srcdeps-rs binary")
 

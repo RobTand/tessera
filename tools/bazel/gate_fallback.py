@@ -2,11 +2,12 @@
 from fnmatch import fnmatch
 
 # A change to any of these can move every target: test everything. Patterns
-# without '/' name root files. Other workflows are ordinary inputs.
+# without '/' name root files. Other workflows are ordinary inputs. No target
+# reads a crate's Cargo.toml or Cargo.lock: MODULE.bazel's crate hubs do.
 FALLBACK = [
     'MODULE.bazel', 'MODULE.bazel.lock', '.bazelrc', '.bazelversion', '.bazelignore', 'BUILD.bazel',
     'tools/bazel/*', '.github/workflows/gate.yml', 'tools/ci/bazel_gate.py', 'tools/ci/remote_gate.py',
-    'tools/ci/full_shard_plan.py', 'tests/conftest.py',
+    'tools/ci/full_shard_plan.py', 'tests/conftest.py', 'rust/crates/*/Cargo.toml', 'rust/crates/*/Cargo.lock',
 ]
 
 # Tables that only set attributes of the rules that load them: bazel-diff selects
