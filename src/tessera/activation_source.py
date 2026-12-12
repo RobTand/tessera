@@ -262,7 +262,7 @@ def _check_refit_objective(obj: str) -> None:
             raise GrammarError(f"{obj!r} needs a finite exponent in h^ALPHA")
 
 
-def _check_metric(H: torch.Tensor, name: str) -> None:
+def _check_metric(H: torch.Tensor, name: str, *, captured: bool = False) -> None:
     """Check both triangles in the precision the encoder uses."""
     diag = H.diagonal()
     valid_diag = (diag.isfinite() & (diag >= 0)).all()
@@ -271,10 +271,13 @@ def _check_metric(H: torch.Tensor, name: str) -> None:
             raise GrammarError(f"{name} diagonal must contain finite non-negative values")
         raise GrammarError(f"{name} must contain only finite values")
     if not torch.equal(H, H.T):
-        # Du H Du rounds two products per entry. Use the Gram bound
-        # sqrt(Hii Hjj) so a large unrelated channel cannot hide an error.
+        # FP32 Gram accumulation and diagonal scaling round each triangle
+        # separately. Bound their difference relative to sqrt(Hii Hjj).
         scale = diag.sqrt()
-        tolerance = torch.outer(scale * (2 * torch.finfo(H.dtype).eps), scale)
+        tolerance = torch.outer(scale * 1e-4, scale)
+        if not captured:
+            # R^T H R can leave FP64 roundoff even when a diagonal cancels.
+            tolerance.add_(max(128, H.shape[0]) * torch.finfo(torch.float64).eps * diag.max())
         if bool(((H - H.T).abs_() > tolerance).any()):
             raise GrammarError(f"{name} must be symmetric")
 
@@ -840,7 +843,7 @@ class ActivationSource:
             raise GrammarError(
                 f"{key}: H is {tuple(H.shape)} for {in_features} input features"
             )
-        _check_metric(H, f"{key}: Hessian")
+        _check_metric(H, f"{key}: Hessian", captured=True)
         rotation = RotationState(rotation)
         fitted = None
         if with_diagonals:

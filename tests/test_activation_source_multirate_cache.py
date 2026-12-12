@@ -1,12 +1,4 @@
-"""One disk-backed unit is read and factored once for all the planes it is priced at.
-
-A campaign calls ``ActivationSource.for_unit`` for one unit at every format it
-prices, back to back.  ``(H, ldl, ldl_block)`` depend on the unit, its width,
-the device and the rotation -- never on the plane, the grid or the rate -- so
-a reference owner's unit is read, authenticated and factored once and held in
-one slot.  Every test here counts the owner's reads, because a test that never
-reaches a held unit says nothing about one.
-"""
+"""Check metric validation and reuse of one verified unit across scale planes."""
 import sys
 from pathlib import Path
 
@@ -73,6 +65,32 @@ def test_invalid_off_diagonal_cannot_reach_ldl_or_refit(field, value, reason):
             source.for_unit("a", 2, scale_plane=ScalePlaneKind.CHANNEL)
         else:
             column_importance_tensor(torch.ones(1, 2), ldl=torch.eye(2), ldl_block=1, refit_metric=H)
+
+
+@pytest.mark.parametrize("ridge", [0, 1])
+def test_rotation_allows_cancellation_on_quiet_channels(ridge):
+    v = torch.tensor([[2.0**45, 0, 0, 0, -2.0**45, 0, 0, 0],
+                      [2.0**35, 0, 0, 0, 0, -2.0**35, 1, -1]])
+    H = v.T @ v + ridge * torch.eye(8)
+    source = ActivationSource({"a": H}, PROVENANCE, ldlq_block=2, refit_objective="hessian")
+    kw = source.for_unit("a", 8, rotation=RotationState.R_IN_ONLY)
+    metric = kw["refit_metric"]
+    assert metric[4, 4] >= 2.0**89
+    _, diag = column_importance_tensor(
+        torch.ones(1, 8), ldl=kw["ldl"], ldl_block=2, refit_metric=metric)
+    assert torch.equal(diag, metric.diagonal().double())
+
+
+def test_capture_roundoff_does_not_hide_asymmetry_between_quiet_channels():
+    H = torch.eye(4)
+    H[0, 0] = 2.0**90
+    H[1, 2] = 1e-5
+    source = ActivationSource({"a": H}, PROVENANCE, ldlq_sigma=None, refit_objective="hessian")
+    assert torch.equal(source.for_unit("a", 4)["refit_metric"], H)
+    H[1, 2] = 1e-3
+    with pytest.raises(GrammarError, match="Hessian must be symmetric"):
+        ActivationSource({"a": H}, PROVENANCE, ldlq_sigma=None).for_unit(
+            "a", 4, scale_plane=ScalePlaneKind.CHANNEL)
 
 
 def test_diagonal_transport_refuses_off_diagonal_overflow_without_ldl():
