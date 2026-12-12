@@ -539,21 +539,20 @@ def test_partitioned_expert_wires_equal_one_process_export(tmp_path, monkeypatch
     assert json.loads((merged / "config.json").read_text()) == json.loads((whole / "config.json").read_text())
 
 
-def _count_hashes(monkeypatch, source):
-    """Names of the ``source`` files ``checkpoint_identity`` digests, once per digest.
-
-    Part outputs carry the source shard filenames, so only files whose parent
-    is the source directory count.
-    """
+def _count_hashes(monkeypatch, source, shard_digests=None):
+    """Count source hashes before the exporter maps a shard to its descriptor."""
     hashed = []
-    original = parts.sha256_file
+    root = source.resolve()
 
-    def counting(path):
-        if Path(path).resolve().parent == Path(source).resolve():
+    def record(path):
+        if Path(path).resolve().parent == root:
             hashed.append(Path(path).name)
-        return original(path)
+        return path
 
-    monkeypatch.setattr(checkpoint_identity, "sha256_file", counting)
+    monkeypatch.setattr(checkpoint_identity, "sha256_file", lambda path: parts.sha256_file(record(path)))
+    if shard_digests is not None:
+        digest = shard_digests.sha256
+        monkeypatch.setattr(shard_digests, "sha256", lambda self, path: digest(self, record(path)))
     return hashed
 
 
@@ -574,7 +573,7 @@ def test_a_partition_part_stamps_only_the_shards_it_reads(tmp_path, monkeypatch)
     (source / "config.json").write_text(json.dumps({"architectures": ["Example"]}))
     paths = []
     for rank, reads in ((0, SHARD_A), (1, SHARD_B)):
-        hashed = _count_hashes(monkeypatch, source)
+        hashed = _count_hashes(monkeypatch, source, exporter.ShardDigests)
         out = tmp_path / f"export{rank}"
         monkeypatch.setattr("sys.argv", ["export", str(source), str(out), "--grid", "E4M3",
             "--q256", "1024", "--layers", "0", "--device", "cpu", "--partition", f"{rank}/2",
@@ -585,8 +584,7 @@ def test_a_partition_part_stamps_only_the_shards_it_reads(tmp_path, monkeypatch)
         assert stamp["schema"] == parts.SOURCE_PART_SCHEMA
         assert set(stamp["files"]) == {reads}
         assert stamp["tensors"] == parts.source_inventory(source)
-        other = SHARD_B if reads == SHARD_A else SHARD_A
-        assert reads in hashed and other not in hashed, hashed
+        assert [name for name in hashed if name in layout] == [reads], hashed
         monkeypatch.undo()
         paths.append(out)
     hashed = _count_hashes(monkeypatch, source)
