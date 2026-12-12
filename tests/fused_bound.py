@@ -49,6 +49,8 @@ Three more facts of the arithmetic, each read off the kernel it states:
   order (``top_k - 1`` rounded adds suffice for any order).
 """
 
+import math
+
 import torch
 
 U_ACC = 2.0 ** -23          # one fp32 ulp per accumulation step (a truncating adder)
@@ -165,9 +167,22 @@ def route_sum_bound(r_routes, e_routes, top_k_dim=1):
 
 
 def check_within(out, r, bound, what, *, scale=1.0):
-    """Assert ``|out - r| <= scale * bound`` per element; returns the worst ratio."""
+    """Check ``|out - r| <= scale * bound`` per element and return the worst ratio."""
+    assert not isinstance(scale, bool) and math.isfinite(scale) and scale > 0, (
+        f"{what}: scale must be finite and positive, got {scale!r}"
+    )
+    limit = scale * bound
+    values = {"out": out, "r": r, "bound": bound, "limit": limit}
+    counts = [(~torch.isfinite(x)).sum() for x in values.values()]
+    *nonfinite, negative = torch.stack([*counts, (bound < 0).sum()]).tolist()
+    for name, count in zip(values, nonfinite):
+        assert count == 0, f"{what}: {name} has {count} non-finite elements"
+    assert negative == 0, f"{what}: bound has {negative} negative elements"
+
     d = (out.double() - r).abs()
-    ratio = float((d / (scale * bound)).max())
-    n_bad = int((d > scale * bound).sum())
+    bad = ~(d <= limit)
+    n_bad = int(bad.sum())
+    # Avoid 0/0 and give a positive error over either signed zero a ratio of +inf.
+    ratio = float((d / torch.where(d == 0, 1.0, limit.abs())).max())
     assert n_bad == 0, f"{what}: {n_bad} element(s) outside the derived bound (worst ratio {ratio:.4f})"
     return ratio
