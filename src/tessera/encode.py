@@ -1183,17 +1183,20 @@ def viterbi_window(
     fan = 1 << rate                                  # predecessors per state
     low = size >> rate                               # low classes
     if impl != "reference":
-        from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, fused_available, has_native_cuda_kernel,
-                                     viterbi_window_fused)
+        from .window_viterbi import (_FUSED_UNAVAILABLE_REASON, _front_refusal, fused_available,
+                                     has_native_cuda_kernel, viterbi_window_fused)
 
+        refusal = _front_refusal()
+        if refusal and impl == "fused":
+            raise GrammarError(refusal)
         wanted = impl == "fused"
-        if impl == "auto":
+        if not refusal and impl == "auto":
             max_rate = _fused_max_rate()
             wanted = rate <= max_rate or (
                 os.environ.get("TESSERA_WINDOW_FUSED_MAX_RATE") is None
                 and targets.is_cuda and has_native_cuda_kernel(device, window_bits, rate, vectors)
             )
-        if targets.is_cuda and fused_available(device) and wanted:
+        if wanted and targets.is_cuda and fused_available(device):
             return viterbi_window_fused(targets, vectors, window_bits, rate,
                                         weights=weights, chunk=chunk,
                                         want_sse=want_sse, nonfinite=nonfinite)
