@@ -74,15 +74,16 @@ def _start_state(state: torch.Tensor | None, projections: int, cols: int, device
     return values
 
 
-def _lane_words(fields: torch.Tensor, rate: int) -> torch.Tensor:
-    """int64 fields ``[..., lanes, 32]`` in pair order ``(p, j, row)`` -> int32 words ``[..., R, lanes]``:
-    pair ``q = p * 8 + j`` holds rows ``2g`` then ``2g + 1`` at bit ``q * 2R`` of the MSB-first lane stream."""
-    shifts = torch.arange(rate - 1, -1, -1, device=fields.device)
-    bits = ((fields.unsqueeze(-1) >> shifts) & 1).flatten(-2)                 # [..., lane, 32R]
-    bits = bits.reshape(*bits.shape[:-1], rate, 32)
-    words = (bits << torch.arange(31, -1, -1, device=fields.device)).sum(-1)  # [..., lane, R]
-    words = torch.where(words >= 2**31, words - 2**32, words).to(torch.int32)
-    return words.movedim(-1, -2)
+def _pack_lanes(fields, rate, out):
+    """Pack 32 fields per lane into MSB-first words. Eight fields fill exactly rate bytes."""
+    device = fields.device
+    shifts = torch.arange(7, -1, -1, device=device) * rate
+    groups = fields.reshape(*fields.shape[:-1], 4, 8).to(torch.int64)
+    blocks = ((groups & ((1 << rate) - 1)) << shifts).sum(-1)
+    octets = (blocks.unsqueeze(-1) >> (8 * torch.arange(rate - 1, -1, -1, device=device))) & 255
+    octets = octets.reshape(*fields.shape[:-1], rate, 4).to(torch.int32)
+    shifts = torch.arange(24, -1, -8, device=device, dtype=torch.int32)
+    torch.sum(octets << shifts, dim=-1, dtype=torch.int32, out=out.transpose(-1, -2))
 
 
 def repack_codes(
@@ -113,47 +114,40 @@ def repack_codes(
     state = _start_state(start_state, projections, cols, device)
     originals = torch.tensor(permutation, dtype=torch.int64).reshape(-1, groups)
     n_tiles = (rows + _TILE_ROWS - 1) // _TILE_ROWS
-    rows_p = n_tiles * _TILE_ROWS
-    padded = torch.zeros((projections, rows_p, cols), dtype=torch.int64, device=device)
-    padded[:, :rows] = codes.to(torch.int64)
+    history_words = sum(history_lanes(r) * r for r in sorted_rates)
+    tile_words = 8 * 32 * sum(sorted_rates)
+    words = torch.empty(history_words + n_tiles * tile_words, dtype=torch.int32, device=device)
+    tiles = words[history_words:].view(n_tiles, tile_words)
+    units = torch.empty((n_tiles, len(sorted_rates), 8), dtype=torch.int64)
+    tile_starts = word_offset + history_words + torch.arange(n_tiles)[:, None, None] * tile_words
+    history_offsets = []
     lane = torch.arange(KSTEP, device=device)
-    history, tiles, history_offsets, unit_offsets = [], [], [], []
-    hcursor = 0
-    tcursor = 0
-    slot = 0
+    hcursor = tcursor = slot = 0
     for rate in sorted(set(sorted_rates)):
         n = sorted_rates.count(rate)
-        seg = originals[slot:slot + n].to(device)                              # [n, groups]
-        # fields[slot, p, row, column]: gate/up p = projection; down p = group of the pair
-        if projections == 2:
-            cols_idx = (seg[:, 0:1] * KSTEP + lane).reshape(-1)
-            f = padded[:, :, cols_idx].reshape(2, rows_p, n, KSTEP).permute(2, 0, 1, 3)
-            st = state[:, cols_idx].reshape(2, n, KSTEP).permute(1, 0, 2)
-        else:
-            cols_idx = (seg.unsqueeze(-1) * KSTEP + lane).reshape(-1)
-            f = padded[0][:, cols_idx].reshape(rows_p, n, 2, KSTEP).permute(1, 2, 0, 3)
-            st = state[0, cols_idx].reshape(n, 2, KSTEP)
-        # [slot, p, T, warp, g, row, t, j] -> [T, slot, warp, lane (g, t), field (p, j, row)]
-        f = f.reshape(n, 2, n_tiles, 8, 8, 2, 4, 8).permute(2, 0, 3, 4, 6, 1, 7, 5).reshape(n_tiles, n, 8, 32, 32)
-        tiles.append(_lane_words(f, rate).reshape(n_tiles, -1))
+        seg = originals[slot:slot + n].to(device)
+        cols_idx = (seg.unsqueeze(-1) * KSTEP + lane).reshape(-1)
+        st = state[:, cols_idx].reshape(projections, n, groups, KSTEP).transpose(0, 1).reshape(n, 2, KSTEP)
         lanes = history_lanes(rate)
         shifts = torch.arange(lanes // 2 - 1, -1, -1, device=device) * rate
         tail = (st.unsqueeze(2) >> shifts[:, None]) & ((1 << rate) - 1)
         tail = tail.reshape(n, 2, lanes // 4, 2, 4, 8).permute(0, 2, 4, 1, 5, 3).reshape(n, lanes, 32)
-        history.append(_lane_words(tail, rate).reshape(-1))
-        history_offsets.extend(hcursor + s * lanes * rate for s in range(n))
-        unit_offsets.append((tcursor, n, rate))
-        hcursor += n * lanes * rate
-        tcursor += n * 8 * 32 * rate
-        slot += n
-    history_words, tile_words = hcursor, tcursor
-    words = torch.cat([torch.cat(history), torch.cat(tiles, 1).reshape(-1)])
-    base = word_offset + history_words
-    units = torch.empty((n_tiles, len(sorted_rates), 8), dtype=torch.int64)
-    slot = 0
-    for start, n, rate in unit_offsets:
-        within = start + (torch.arange(n) * 8 * 32 * rate)[:, None] + torch.arange(8)[None, :] * 32 * rate
-        units[:, slot:slot + n] = base + torch.arange(n_tiles)[:, None, None] * tile_words + within
+        length = n * lanes * rate
+        _pack_lanes(tail, rate, words[hcursor:hcursor + length].view(n, rate, lanes))
+        history_offsets.extend(range(hcursor, hcursor + length, lanes * rate))
+        hcursor += length
+
+        length = n * 8 * rate * 32
+        units[:, slot:slot + n] = tile_starts + tcursor + torch.arange(n * 8).view(n, 8) * rate * 32
+        for tile, block in enumerate(codes.split(_TILE_ROWS, dim=1)):
+            f = block.index_select(2, cols_idx)
+            if f.size(1) < _TILE_ROWS:
+                f = torch.nn.functional.pad(f, (0, 0, 0, _TILE_ROWS - f.size(1)))
+            # The pair is gate/up for gate_up and two column groups for down.
+            f = f.reshape(projections, 8, 8, 2, n, groups, 4, 8)
+            fields = f.permute(4, 1, 2, 6, 0, 5, 7, 3).reshape(n, 8, 32, 32)
+            _pack_lanes(fields, rate, tiles[tile, tcursor:tcursor + length].view(n, 8, rate, 32))
+        tcursor += length
         slot += n
     return FragmentWire(
         words=words, perm=torch.tensor(permutation, dtype=torch.int16),
