@@ -139,15 +139,12 @@ def assert_denylist_populated(denylist: Denylist) -> None:
 
 
 def check_closure(nodes, denylist: Denylist) -> None:
-    """Walk the transitive input closure and reject any prohibited ancestor.
-
-    Every node must be reachable and every parent must be present: a dangling
-    parent means the closure is not closed, and an unverifiable closure fails
-    rather than passes.
-    """
-    index = {node.digest: node for node in nodes}
-    if len(index) != len(list(nodes)):
-        raise ProvenanceError("duplicate digest in the input closure")
+    """Check every parent link and every digest in the closed set."""
+    index = {}
+    for node in nodes:
+        if node.digest in index:
+            raise ProvenanceError("duplicate digest in the input closure")
+        index[node.digest] = node
 
     for node in index.values():
         for parent in node.parents:
@@ -163,23 +160,6 @@ def check_closure(nodes, denylist: Denylist) -> None:
                 f"prohibited source in closure: {node.kind} "
                 f"{node.label or node.digest[:12]} matches a denylisted identity"
             )
-
-    # Transitive reachability: a clean leaf with a prohibited ancestor is
-    # prohibited. Relabelling or copying does not change identity.
-    for node in index.values():
-        seen: set[str] = set()
-        stack = list(node.parents)
-        while stack:
-            current = stack.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            if current in denylist.digests:
-                raise ProvenanceError(
-                    f"prohibited ancestor of {node.kind} "
-                    f"{node.label or node.digest[:12]}: {current[:12]}"
-                )
-            stack.extend(index[current].parents)
 
 
 def content_digest(data: bytes) -> str:
