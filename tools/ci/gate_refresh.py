@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Refresh the gate's file and node times from Bazel test.xml receipts.
 
-The manifest names the tested commit and, for each test.xml, the BuildBuddy
+The manifest names, for each test.xml, the tested commit, the BuildBuddy
 invocation, the Bazel test label and the [index, total] shard that wrote it:
 
-    {"commit": "<40 hex>", "runs": [{"invocation": "<id>", "label": "//tests:test_a.bytes",
-                                     "shard": [1, 2], "junit": "<path to test.xml>"}]}
+    {"runs": [{"commit": "<40 hex>", "invocation": "<id>", "label": "//tests:test_a.bytes",
+               "shard": [1, 2], "junit": "<path to test.xml>"}]}
 
 A refreshed file's lane time is the largest summed JUnit time over its runs;
-its node times, kept for sharded runs, are the largest per node. Each refreshed
-file replaces its old entries. A run that is missing a shard, failed, timed out
-or crashed, holds another file's cases or a time that is not finite
-nonnegative seconds is refused: it is not a timing.
+its node times are the largest per node. Each refreshed file replaces its old
+entries. A run that is missing a shard, failed, timed out or crashed, holds
+another file's cases or a time that is not finite nonnegative seconds is
+refused: it is not a timing. So is an invocation whose runs name two commits.
 """
 from collections import defaultdict
 import argparse
@@ -27,7 +27,7 @@ from gate_junit import test_name
 DURATIONS = 'tools/ci/gate_durations.json'
 QUARANTINE = 'tools/ci/gate_quarantine.json'
 ESTIMATOR = ('Bazel test.xml: the largest summed JUnit time of a file over its runs, every shard included; '
-             'node_seconds holds the largest time of each node, for sharded runs')
+             'node_seconds holds the largest time of each node')
 
 
 def target(label):
@@ -78,16 +78,19 @@ def timings(junit, path):
 
 def refresh(durations, quarantine, manifest):
     """Return durations with every file of the manifest refreshed, and the files refreshed."""
-    if not re.fullmatch(r'[0-9a-f]{40}', manifest.get('commit', '')):
-        raise ValueError('the manifest needs the full tested commit')
     if not manifest.get('runs'):
         raise ValueError('the manifest names no run')
     shards = defaultdict(set)
     seconds = defaultdict(float)
     nodes = defaultdict(lambda: defaultdict(float))
     sources = defaultdict(list)
+    commits = {}
     for run in manifest['runs']:
         lane, path = target(run['label'])
+        if not re.fullmatch(r'[0-9a-f]{40}', run.get('commit', '')):
+            raise ValueError(f'{run["label"]}: the run needs its full tested commit')
+        if commits.setdefault(run['invocation'], run['commit']) != run['commit']:
+            raise ValueError(f'{run["label"]}: invocation {run["invocation"]} names two tested commits')
         shard = run['shard']
         if (not isinstance(shard, list) or len(shard) != 2 or any(type(value) is not int for value in shard)
                 or not 1 <= shard[0] <= shard[1]):
@@ -101,7 +104,7 @@ def refresh(durations, quarantine, manifest):
                 seconds[key] += elapsed
                 if name is not None:
                     nodes[key][name] += elapsed
-        sources[lane, path].append({'invocation': run['invocation'], 'shard': shard,
+        sources[lane, path].append({'commit': run['commit'], 'invocation': run['invocation'], 'shard': shard,
                                     'junit_sha256': hashlib.sha256(Path(run['junit']).read_bytes()).hexdigest()})
     for (invocation, lane, path), seen in shards.items():
         total = next(iter(seen))[1]
@@ -115,13 +118,11 @@ def refresh(durations, quarantine, manifest):
         measured.get(lane, {}).pop(path, None)
         own = defaultdict(float)
         for key in keys:
-            if next(iter(shards[key]))[1] > 1:
-                for name, value in nodes[key].items():
-                    own[name] = max(own[name], round(value, 3))
+            for name, value in nodes[key].items():
+                own[name] = max(own[name], round(value, 3))
         if own:
             measured.setdefault(lane, {})[path] = dict(sorted(own.items()))
-        durations.setdefault('bazel_source', {}).setdefault(lane, {})[path] = {
-            'commit': manifest['commit'], 'runs': sources[lane, path]}
+        durations.setdefault('bazel_source', {}).setdefault(lane, {})[path] = sources[lane, path]
     durations['bazel_estimator'] = ESTIMATOR
     return durations, refreshed
 

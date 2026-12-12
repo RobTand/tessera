@@ -13,7 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
-COMMIT = 'c' * 40
+COMMIT, LATER = 'c' * 40, 'd' * 40
 
 
 def junit(tmp_path, name, *cases, path='tests/test_a.py'):
@@ -38,33 +38,34 @@ def refresher():
 
 
 def test_refresh_reads_every_bazel_shard_into_lane_and_node_times(tmp_path):
-    """Two invocations of a two-shard torch target and one unsharded bytes target."""
+    """Two invocations of a two-shard torch target, each of its own commit, and one unsharded bytes target."""
     tables = {'lanes': {'torch': {'tests/test_a.py': 99.0, 'tests/test_keep.py': 5.0}, 'bytes': {}},
               'node_seconds': {'torch': {'tests/test_a.py': {'test_removed': 1.0}}}}
     runs = [
-        {'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 2],
+        {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 2],
          'junit': junit(tmp_path, 'one-1.xml', ('test_x[1]', 3.25, ''), ('test_hidden', 50, ''))},
-        {'invocation': 'one', 'label': '//tests:test_a', 'shard': [2, 2],
+        {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [2, 2],
          'junit': junit(tmp_path, 'one-2.xml', ('test_y', 1.5, '<skipped />'))},
-        {'invocation': 'two', 'label': '//tests:test_a', 'shard': [2, 2],
+        {'commit': LATER, 'invocation': 'two', 'label': '//tests:test_a', 'shard': [2, 2],
          'junit': junit(tmp_path, 'two-2.xml', ('test_y', 4, ''))},
-        {'invocation': 'two', 'label': '//tests:test_a', 'shard': [1, 2],
+        {'commit': LATER, 'invocation': 'two', 'label': '//tests:test_a', 'shard': [1, 2],
          'junit': junit(tmp_path, 'two-1.xml', ('test_x[1]', 1, ''))},
-        {'invocation': 'one', 'label': '//tests:test_b.bytes', 'shard': [1, 1],
+        {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_b.bytes', 'shard': [1, 1],
          'junit': junit(tmp_path, 'b.xml', ('test_z', 2, ''), path='tests/test_b.py')},
     ]
     quarantine = {'torch': ['tests/test_a.py::test_hidden'], 'bytes': []}
-    durations, refreshed = refresher().refresh(tables, quarantine, {'commit': COMMIT, 'runs': runs})
+    durations, refreshed = refresher().refresh(tables, quarantine, {'runs': runs})
     assert refreshed == [('bytes', 'tests/test_b.py'), ('torch', 'tests/test_a.py')]
     # Invocation one sums 3.25 + 1.5 and invocation two 1 + 4: the file keeps the larger sum.
     assert durations['lanes'] == {'torch': {'tests/test_a.py': 5.0, 'tests/test_keep.py': 5.0},
                                   'bytes': {'tests/test_b.py': 2.0}}
-    assert durations['node_seconds'] == {'torch': {'tests/test_a.py': {'test_x[1]': 3.25, 'test_y': 4.0}}}
+    # The one-shard file keeps its node times: a larger file time can give it more shards.
+    assert durations['node_seconds'] == {'torch': {'tests/test_a.py': {'test_x[1]': 3.25, 'test_y': 4.0}},
+                                         'bytes': {'tests/test_b.py': {'test_z': 2.0}}}
     source = durations['bazel_source']['torch']['tests/test_a.py']
-    assert source['commit'] == COMMIT
-    assert [(run['invocation'], run['shard']) for run in source['runs']] == [
-        ('one', [1, 2]), ('one', [2, 2]), ('two', [2, 2]), ('two', [1, 2])]
-    assert source['runs'][0]['junit_sha256'] == hashlib.sha256(Path(runs[0]['junit']).read_bytes()).hexdigest()
+    assert [(run['commit'], run['invocation'], run['shard']) for run in source] == [
+        (COMMIT, 'one', [1, 2]), (COMMIT, 'one', [2, 2]), (LATER, 'two', [2, 2]), (LATER, 'two', [1, 2])]
+    assert source[0]['junit_sha256'] == hashlib.sha256(Path(runs[0]['junit']).read_bytes()).hexdigest()
 
 
 @pytest.mark.parametrize(('change', 'message'), [
@@ -78,13 +79,20 @@ def test_refresh_reads_every_bazel_shard_into_lane_and_node_times(tmp_path):
 ])
 def test_refresh_refuses_a_partial_red_or_unnamed_run(tmp_path, change, message):
     change = dict(change)
-    run = {'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 1],
+    run = {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 1],
            'junit': junit(tmp_path, 'a.xml', change.pop('cases', ('test_x', 1, '')))}
-    commit = change.pop('commit', COMMIT)
     run.update(change)
     tables = {'lanes': {'torch': {}, 'bytes': {}}}
     with pytest.raises(ValueError, match=re.escape(message)):
-        refresher().refresh(tables, {'torch': [], 'bytes': []}, {'commit': commit, 'runs': [run]})
+        refresher().refresh(tables, {'torch': [], 'bytes': []}, {'runs': [run]})
+
+
+def test_refresh_refuses_two_tested_commits_for_one_invocation(tmp_path):
+    run = {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 2],
+           'junit': junit(tmp_path, 'a.xml', ('test_x', 1, ''))}
+    with pytest.raises(ValueError, match='invocation one names two tested commits'):
+        refresher().refresh({'lanes': {'torch': {}, 'bytes': {}}}, {'torch': [], 'bytes': []},
+                            {'runs': [run, {**run, 'commit': LATER, 'shard': [2, 2]}]})
 
 
 def test_refresh_writes_the_tables_it_reads(tmp_path, capsys):
@@ -93,8 +101,8 @@ def test_refresh_writes_the_tables_it_reads(tmp_path, capsys):
     (tables / 'gate_durations.json').write_text(json.dumps({'lanes': {'torch': {}, 'bytes': {}}}))
     (tables / 'gate_quarantine.json').write_text(json.dumps({'lanes': {'torch': [], 'bytes': []}}))
     manifest = tmp_path / 'manifest.json'
-    manifest.write_text(json.dumps({'commit': COMMIT, 'runs': [
-        {'invocation': 'one', 'label': '//tests:test_a.bytes', 'shard': [1, 1],
+    manifest.write_text(json.dumps({'runs': [
+        {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a.bytes', 'shard': [1, 1],
          'junit': junit(tmp_path, 'a.xml', ('test_x', 7, ''))}]}))
     refresher().main(['--manifest', str(manifest), '--root', str(tmp_path)])
     assert json.loads((tables / 'gate_durations.json').read_text())['lanes']['bytes'] == {'tests/test_a.py': 7.0}
@@ -132,28 +140,29 @@ COLLECTION_ERROR = ('<testsuite errors="1" failures="0"><testcase classname="" n
       for value in ('-1', 'nan', 'inf', 'soon')],
 ])
 def test_refresh_refuses_a_report_that_is_not_a_green_timing_of_its_file(tmp_path, report, message):
-    run = {'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 1], 'junit': written(tmp_path, report)}
+    run = {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 1],
+           'junit': written(tmp_path, report)}
     tables = {'lanes': {'torch': {'tests/test_a.py': 80.0}, 'bytes': {}}}
     with pytest.raises(ValueError, match=re.escape(message)):
-        refresher().refresh(tables, {'torch': [], 'bytes': []}, {'commit': COMMIT, 'runs': [run]})
+        refresher().refresh(tables, {'torch': [], 'bytes': []}, {'runs': [run]})
     assert tables['lanes']['torch'] == {'tests/test_a.py': 80.0}
 
 
 def test_refresh_counts_a_module_level_skip_as_file_time_only(tmp_path):
     report = written(tmp_path, '<testsuite skipped="1"><testcase classname="" name="tests/test_a.py" time="0.5">'
                                '<skipped type="pytest.skip" /></testcase></testsuite>')
-    run = {'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 2], 'junit': report}
+    run = {'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [1, 2], 'junit': report}
     other = {**run, 'shard': [2, 2], 'junit': junit(tmp_path, 'b.xml', ('test_x', 1, ''))}
     tables = {'lanes': {'torch': {}, 'bytes': {}}}
-    durations, _ = refresher().refresh(tables, {'torch': [], 'bytes': []}, {'commit': COMMIT, 'runs': [run, other]})
+    durations, _ = refresher().refresh(tables, {'torch': [], 'bytes': []}, {'runs': [run, other]})
     assert durations['lanes']['torch'] == {'tests/test_a.py': 1.5}
     assert durations['node_seconds'] == {'torch': {'tests/test_a.py': {'test_x': 1.0}}}
 
 
 @pytest.mark.parametrize(('manifest', 'message'), [
-    ({'commit': COMMIT, 'runs': []}, 'names no run'),
-    ({'commit': COMMIT, 'runs': [{'invocation': 'one', 'label': '//tests:test_a', 'shard': [True, 1]}]}, 'shard'),
-    ({'commit': COMMIT, 'runs': [{'invocation': 'one', 'label': '//tests:test_a', 'shard': [2, 1]}]}, 'shard'),
+    ({'runs': []}, 'names no run'),
+    ({'runs': [{'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [True, 1]}]}, 'shard'),
+    ({'runs': [{'commit': COMMIT, 'invocation': 'one', 'label': '//tests:test_a', 'shard': [2, 1]}]}, 'shard'),
 ])
 def test_refresh_refuses_a_manifest_without_whole_shards(manifest, message):
     with pytest.raises(ValueError, match=message):
@@ -161,10 +170,10 @@ def test_refresh_refuses_a_manifest_without_whole_shards(manifest, message):
 
 
 def test_refresh_writes_strict_json_in_a_fixed_order(tmp_path):
-    runs = [{'invocation': 'one', 'label': f'//tests:test_{name}', 'shard': [1, 1],
+    runs = [{'commit': COMMIT, 'invocation': 'one', 'label': f'//tests:test_{name}', 'shard': [1, 1],
              'junit': junit(tmp_path, f'{name}.xml', ('test_x', 1, ''), path=f'tests/test_{name}.py')}
             for name in ('zeta', 'alpha', 'mid')]
     durations, _ = refresher().refresh({'lanes': {'torch': {}, 'bytes': {}}}, {'torch': [], 'bytes': []},
-                                       {'commit': COMMIT, 'runs': runs})
+                                       {'runs': runs})
     assert list(durations['lanes']['torch']) == ['tests/test_alpha.py', 'tests/test_mid.py', 'tests/test_zeta.py']
 
