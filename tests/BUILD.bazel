@@ -3341,6 +3341,7 @@ ts_py_library(
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
+        "test_metal_bench.py",
         "test_metal_kernels.py",
         "test_metal_models.py",
         "test_metal_ngram.py",
@@ -11769,6 +11770,7 @@ ts_py_library(
         "test_merge_tessera_parts.py",
         "test_merged_linear_partitions.py",
         "test_metadata.py",
+        "test_metal_bench.py",
         "test_metal_kernels.py",
         "test_metal_models.py",
         "test_metal_ngram.py",
@@ -14098,6 +14100,47 @@ ts_py_library(
         "//src/tessera:serving/__init__",
         "//src/tessera:serving/contract",
         "//src/tessera:serving/scheme",
+    ],
+)
+
+ts_py_test(
+    name = "test_metal_bench",
+    path = "tests/test_metal_bench.py",
+    library = ":test_metal_bench_lib",
+    deps = [
+        "//src/tessera:metal_modules",
+    ],
+    lane = "torch",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_test(
+    name = "test_metal_bench.bytes",
+    path = "tests/test_metal_bench.py",
+    library = ":test_metal_bench_lib",
+    deps = [
+        "//src/tessera:metal_modules",
+    ],
+    lane = "bytes",
+    args = [
+        "--budget='{\"enforce\":true,\"seconds\":80,\"slow\":{}}'",
+    ],
+    timeout = "moderate",
+)
+
+ts_py_library(
+    name = "test_metal_bench_lib",
+    srcs = [
+        "test_metal_bench.py",
+    ],
+    deps = [
+        "//src/tessera:__init__",
+        "//src/tessera:metal_reference",
+        "//tools:__init__",
+        "//tools:metal_bench",
     ],
 )
 

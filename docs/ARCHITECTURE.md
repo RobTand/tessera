@@ -14335,6 +14335,8 @@ Three modules execute the planes on an Apple Silicon GPU through MLX. The import
 `tests/test_metal_kernels.py` holds each arm against `metal_reference` with its own bound (including routed `bfloat16`/`float32` activations, `tm = 32` NAX and the `K % 32 != 0` fallback). It also compiles, with `xcrun metal -std=metal4.1 -Wall -Wextra`, each structural variant that the dispatch emits, at the test units' rate ceilings and at every widened BF16 ceiling 9–14.
 It runs only where `mlx.core` imports and `mx.metal.is_available()` is true. On every other host it skips at module load, so a Linux pass is not evidence for it.
 `runtime_contract.json` still makes no claim about Metal. These kernels are not served-KL evidence.
+`tools/metal_bench.py` checks a representative call of each timed Tessera arm at its output dtype. It rejects nonfinite outputs and parity ratios before reduction.
+Stream controls read disjoint word ranges and count only the words read. The receipt records distinct bytes per cycle. This does not establish a DRAM cache miss.
 The M5 Pro receipts for parity, the audit and the AC benchmarks are in `docs/measurements/2026-12-06-metal-m5pro-kernels.md`. The dispatch crossovers, the routed T = 1 schedule and the launch-floor probes are in `docs/measurements/2026-12-07-metal-m5pro-perf.md`.
 Still open:
 - `#2648`: most of the earlier "launch floor" is `tools/metal_bench.py` waiting on one `mx.eval` per pass over 3 copies. One eval per rep removes that wait, but it doubles some large routed calls, so the bench method is not changed yet. The rest is MLX 0.32.5 committing a command buffer once the distinct inputs bound since the last commit pass about 50 M elements, at 9–10 µs per commit. Only `MLX_MAX_MB_PER_BUFFER` changes that.
