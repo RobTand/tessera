@@ -217,22 +217,22 @@ __device__ __forceinline__ int run_end(const int* prefix, int s, int last, int r
 }
 #endif
 
-// One wave owns one (token, original K group). Lane q < 4 reads K quartet q of the requested row's
+// One wave owns one (token, sorted K group). Lane q < 4 reads K quartet q of the requested row's
 // pair at the K-loop's O(1) read position and stores four BF16 values in original column order.
 // Each value is E2M1 times (UE4M3 scale times weight_global), the order scales_from_lut uses.
 template<int L>
 __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, GatherArgs g) {
 #if defined(TESSERA_RDNA_GFX11) || defined(TESSERA_RDNA_GFX12)
-    gather_rows(g, [&](int row, int orig, uint16_t* out, int lane) -> bool {
+    gather_rows(g, [&](int row, int slot, uint16_t* out, int lane) -> bool {
         tessera::rdna::GatherSlot s{};
-        if (!tessera::rdna::gather_validate_slot(p.kperm, p.rate_offsets, p.expert_offsets, p.words, g.words_numel,
-                                                 p.rows, p.groups, orig, 16, true, lane, s)) return false;
+        if (!tessera::rdna::gather_slot(p.kperm, p.rate_offsets, p.expert_offsets, p.words, g.words_numel,
+                                        p.rows, p.groups, slot, 16, true, s)) return false;
         if (lane >= 4) return true;
         const int pair = (row & 63) >> 1, odd = row & 1;
         const auto* first = reinterpret_cast<const uint32_t*>(p.words) + s.eo0
                             + (int64_t(row >> 6) * s.total_rate + s.p0) * 16;
         const ReadPosition pos = run_position<L>(s.rate, pair, lane);
-        const int64_t at = gather_tile_slot(row, p.groups, s.slot);
+        const int64_t at = gather_tile_slot(row, p.groups, slot);
         Quad words = load_words<false>(first + pos.word), before{};
         if (pos.use_seed) {
             Vec<uint16_t, 4> incoming;
@@ -248,7 +248,7 @@ __global__ __launch_bounds__(gather_threads) void gather_rows_kernel(Params p, G
         #pragma unroll
         for (int j = 0; j < 4; ++j)
             values[j] = round_bf16(__fmul_rn(e4m3fn_byte_to_f32(e2m1_to_e4m3fn_byte((codes >> (8 * j)) & 15)), scale));
-        __builtin_memcpy(__builtin_assume_aligned(out + 16 * orig + 4 * lane, 8), &values, 8);
+        __builtin_memcpy(__builtin_assume_aligned(out + 16 * s.orig + 4 * lane, 8), &values, 8);
         return true;
     });
 #endif
@@ -976,6 +976,7 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
     TORCH_CHECK(rows > 0 && rows % 2 == 0 && groups > 0 && groups <= INT32_MAX / 16 && window >= 10 && window <= 14 &&
                 wire[0].dim() == 1 && wire[0].scalar_type() == at::kInt && wire[0].numel() >= tiles * groups * 16 &&
                 wire[1].sizes() == at::IntArrayRef({1, tiles, 1, groups, 16}) && wire[1].scalar_type() == at::kShort &&
+                reinterpret_cast<uintptr_t>(wire[0].const_data_ptr()) % 16 == 0 &&
                 reinterpret_cast<uintptr_t>(wire[1].const_data_ptr()) % 8 == 0 &&
                 wire[2].sizes() == at::IntArrayRef({1, groups}) && wire[2].scalar_type() == at::kInt &&
                 wire[3].sizes() == at::IntArrayRef({1, groups + 1}) && wire[3].scalar_type() == at::kInt &&
@@ -984,12 +985,11 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
                 wire[6].sizes() == at::IntArrayRef({1, tiles, 1, groups, 32}) && wire[6].scalar_type() == at::kByte &&
                 wire[7].sizes() == at::IntArrayRef({1, 1, 16}) && wire[7].scalar_type() == at::kByte &&
                 wire[8].sizes() == at::IntArrayRef({1, 1}) && wire[8].scalar_type() == at::kFloat,
-                "W4A4 gather needs a one-expert, one-projection stack with 8-byte aligned seeds, one table and even rows");
+                "W4A4 gather needs a one-expert, one-projection stack with 16-byte aligned words, 8-byte aligned seeds, "
+                "one table and even rows");
     auto g = tessera::rdna::gather_args(ids, out, rows, groups, wire[0].numel(),
                                         {wire[0], wire[1], wire[2], wire[3], wire[4],
                                          wire[5], wire[6], wire[7], wire[8]});
-    const auto stream = c10::hip::getCurrentHIPStream();
-    tessera::rdna::gather_check_indices(wire[0], wire[2], wire[3], wire[4], tiles, groups, 16, true, stream);
     Params p{};
     p.words = wire[0].mutable_data_ptr<int32_t>(); p.seeds = wire[1].mutable_data_ptr<int16_t>();
     p.kperm = wire[2].mutable_data_ptr<int32_t>(); p.rate_offsets = wire[3].mutable_data_ptr<int32_t>();
@@ -997,7 +997,7 @@ void gather(const Tensors& wire, const at::Tensor& ids, at::Tensor out, int rows
     p.scale_plane = wire[6].mutable_data_ptr<uint8_t>(); p.scale_lut = wire[7].mutable_data_ptr<uint8_t>();
     p.weight_global = wire[8].mutable_data_ptr<float>();
     p.experts = p.table_experts = 1; p.rows = rows; p.groups = int(groups); p.window = window;
-    C10_HIP_CHECK(gather_launch(gather_kernel_for(window), p, g, stream));
+    C10_HIP_CHECK(gather_launch(gather_kernel_for(window), p, g, c10::hip::getCurrentHIPStream()));
 }
 
 void reduce(const at::Tensor& routed, const Tensors& shared, at::Tensor out, int top_k) {

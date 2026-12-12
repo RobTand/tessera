@@ -81,24 +81,6 @@ def validate_a4_gather_metadata(
     return tiles, groups
 
 
-def validate_gather_indices(words, kperm, rate_offsets, expert_offsets, tiles, groups, *, words_per_slot_rate):
-    """Validate CPU expert_offsets, rate_offsets, and kperm directly (inference_mode & pickle safe)."""
-    eo = expert_offsets.tolist()
-    if len(eo) != 2 or eo[0] < 0 or eo[0] > eo[1] or eo[1] > words.numel():
-        raise ValueError("RDNA gather expert_offsets must define a valid interval inside words")
-    ro = rate_offsets[0].tolist()
-    if ro[0] != 0:
-        raise ValueError("RDNA gather rate_offsets must start at zero")
-    rates = [hi - lo for lo, hi in zip(ro, ro[1:])]
-    if not rates or rates != sorted(rates) or not 1 <= rates[0] <= rates[-1] <= 8:
-        raise ValueError("RDNA gather rate_offsets must contain sorted rates in 1..8")
-    if eo[1] - eo[0] != tiles * ro[-1] * words_per_slot_rate:
-        raise ValueError("RDNA gather expert_offsets and rate_offsets disagree on word span")
-    kp = kperm[0].tolist()
-    if sorted(kp) != list(range(groups)):
-        raise ValueError("RDNA gather kperm must be a permutation of 0..groups-1")
-
-
 def validate_fused_gather_metadata(ids, rows, tile_words, words, init, has_init, runs, desc, planes, *, e2m1=False):
     """Validate CUDA fused-window gather metadata identically across eager, empty, and FakeTensor paths.
 

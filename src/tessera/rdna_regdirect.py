@@ -245,15 +245,13 @@ def gather(ids, wire, tables, w_scale):
     """Return BF16 rows ``ids`` of a dense one-projection stack, each E4M3FN value times its row scale."""
     import torch
     from .rdna_fragment_wire import decode_rdna_fragment
-    from .vocab_gather import gather_rows, validate_gather_indices, validate_window_gather_metadata
+    from .vocab_gather import gather_rows, validate_window_gather_metadata
 
     tiles, g = validate_window_gather_metadata(
         ids, *wire.planes(), tables, w_scale, wire.rows, wire.window_bits, table_dtype=torch.uint8,
     )
     w_scale = _resolve_neg(w_scale)
-    if wire.words.device.type == "cpu":
-        validate_gather_indices(wire.words, wire.kperm, wire.rate_offsets, wire.expert_offsets,
-                                tiles, g, words_per_slot_rate=32)
+    check_rdna_indices(wire, experts=1, tiles=tiles, projections=1, groups=g, words_per_slot_rate=32)
 
     def native(flat, out):
         _extension(flat).gather((*wire.planes(), tables), w_scale, flat, out, wire.rows, wire.window_bits)
