@@ -149,12 +149,10 @@ invocation, shard, `test.xml` digest and seconds of each largest time. With
 the 1.5 tolerance, the node timeout of each of these cases is at least three
 times its largest loaded time. The default stays at 80 seconds: its named consumers
 took at most 20.982 seconds in those runs.
-`tools/ci/gate_policy.py` admits that growth once. The pin names the SHA-256
-of the base table, the SHA-256 of the head table, and the last commit of the
-base that changed the table (`git rev-list -1 <base> -- tools/ci/gate_budget.json`).
-A table that differs from that head by one byte is under the growth rule.
-Each later commit of the table, a restore of the old table included, gives
-each later base another last commit, so the pin admits no second change.
+[The recalibration change](https://github.com/RobTand/tessera/pull/3033) landed
+that growth under a one-time exception in `tools/ci/gate_policy.py`.
+The change for [the removal issue](https://github.com/RobTand/tessera/issues/3036)
+deleted that exception. The growth rule has no exception in code.
 An unavailable base commit gives no verdict. These are hang limits, not a
 fine-grained cost ratchet. The tolerance is a runner constant. The default pytest timeout is 300 seconds;
 when a measured slow-node budget times 1.5 exceeds that cap, the collector
