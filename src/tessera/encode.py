@@ -197,7 +197,7 @@ class _TCQPlan:
                  "targets", "weights", "tuples", "wrows", "dvals", "subsets",
                  "prev", "subset_of", "roll", "column", "cost_a", "cost_b",
                  "taken", "cost", "end", "choice", "picked", "fold",
-                 "anchors", "bits", "graph")
+                 "anchors", "bits", "graph", "done")
 
     def __init__(self, *, device, rows, cols, dtype, weight_dtype, forest,
                  code, completion, span, owns_input):
@@ -252,6 +252,10 @@ class _TCQPlan:
         self.anchors = torch.empty(steps, cols, dtype=torch.long, device=device)
         self.bits = torch.empty(steps, cols, dtype=torch.long, device=device)
         self.graph = None
+        self.done = torch.cuda.Event() if owns_input else None
+
+    def drain(self):
+        self.done.synchronize()
 
     def bind(self, targets, weights):
         """Point the plan at this call's targets, copying only if it owns them.
@@ -389,14 +393,14 @@ class _TCQPlan:
         """
         from .window_viterbi import _CAPTURE_LOCK
 
-        with _CAPTURE_LOCK:
+        with torch.cuda.device(self.device), _CAPTURE_LOCK:
             warm = torch.cuda.Stream()
             warm.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(warm):
                 self.run()
             torch.cuda.current_stream().wait_stream(warm)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            with torch.cuda.graph(graph, stream=warm, capture_error_mode="thread_local"):
                 self.run()
         self.graph = graph
 
@@ -427,7 +431,7 @@ def _tcq_plan(key, *, device, rows, cols, dtype, weight_dtype, forest, code,
                         completion=completion, span=span, owns_input=True)
     plans[key] = plan
     while len(plans) > _TCQ_PLAN_CACHE:
-        plans.popitem(last=False)
+        plans.popitem(last=False)[1].drain()
     return plan
 
 
@@ -438,6 +442,8 @@ def tcq_plan_cache_clear() -> None:
     calling thread's maps only, which is the same scope they are built in.
     """
     plans, seen = _tcq_maps()
+    for plan in plans.values():
+        plan.drain()
     plans.clear()
     seen.clear()
 
@@ -569,19 +575,21 @@ def viterbi_columns(
     plan = _tcq_plan(key, device=device, rows=rows, cols=cols,
                      dtype=targets.dtype, weight_dtype=weight_dtype,
                      forest=forest, code=code, completion=completion, span=span)
-    plan.bind(targets, weights)
-    if plan.graph is None:
-        try:
-            plan.capture()
-        except Exception:                                   # pragma: no cover
-            # A capture that will not take is a performance loss, never a
-            # wrong answer: the eager loop below is the same ops on the same
-            # tensors.  The plan is dropped so the next call does not retry.
-            _tcq_maps()[0].pop(key, None)
-            plan.run()
-            return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
-    plan.replay()
-    return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
+    stream = torch.cuda.current_stream(device)
+    stream.wait_event(plan.done)
+    try:
+        plan.bind(targets, weights)
+        if plan.graph is None:
+            try:
+                plan.capture()
+            except Exception:                                   # pragma: no cover
+                # A failed capture leaves replay on the eager path.
+                _tcq_maps()[0].pop(key, None)
+        plan.replay()
+        return plan.anchors.clone(), plan.bits.clone(), plan.sse() if want_sse else None
+    finally:
+        # A later bind must wait for both clones and the final cost read.
+        plan.done.record(stream)
 
 
 def _build_window_points_cpu(
