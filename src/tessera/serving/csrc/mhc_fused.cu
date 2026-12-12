@@ -3,9 +3,8 @@
 // Replaces the stock split-k path of vLLM's mhc_fused_post_pre_tilelang
 // (mhc_post_tilelang_kernel -> deep_gemm sm120_tf32_hc_prenorm_gemm_impl ->
 // mhc_pre_big_fuse_with_norm_tilelang_kernel) for hc_mult 4, hidden 4096.
-// Every output is required to be bitwise equal to that sequence; each phase
-// below restates the stock arithmetic it reproduces, read from the stock
-// source and its SASS (docs/design/mhc-fusion-783.md):
+// Keep the stock arithmetic for finite sums of squares. Recompute an
+// overflowing sum at a smaller scale. See docs/design/mhc-fusion-783.md.
 //
 //  post  stock source: out = post[i]*x; out += comb[j][i]*res[j], j = 0..3.
 //        nvcc contracted it as out = comb[0][i]*res[0] (the FMUL);
@@ -321,6 +320,29 @@ __device__ void gemm_phase(const Params& p, GemmSmem& sm, int t0, int tm) {
   asm volatile("cp.async.wait_group 0;" ::: "memory");
 }
 
+// A warp recomputes only a row whose FP32 sum overflowed. For finite
+// inputs below 2^128 and K = 2^14, scaling by 2^-72 bounds the sum by 2^126.
+__device__ __forceinline__ float scaled_rms(const __nv_bfloat16* res, const float* pre, float eps) {
+  constexpr float scale = 0x1p-72f;
+  const int width = pre ? HIDDEN : K;
+  float sum = 0.f;
+  for (int i = threadIdx.x % 32; i < width; i += 32) {
+    float x = 0.f;
+    if (pre) {
+#pragma unroll
+      for (int j = 0; j < HC; ++j)
+        x += pre[j] * __bfloat162float(res[j * HIDDEN + i]);
+    } else {
+      x = __bfloat162float(res[i]);
+    }
+    x *= scale;
+    sum = __fmaf_rn(x, x, sum);
+  }
+#pragma unroll
+  for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+  return float(scale / sqrt(double(sum) / width + double(eps) * scale * scale));
+}
+
 // ---------------------------------------------------------------- pre: mixes
 // One warp per token: mhc_pre_big_fuse_with_norm's warp 0 (post mix, Sinkhorn
 // comb mix) and its threads 32..35 (pre mix), the same expressions.
@@ -329,7 +351,8 @@ __device__ void mixes_token(const Params& p, int tok, float* s_mix, float* s_pre
   float rms = 0.f;
   for (int i_split = 0; i_split < p.splits; ++i_split)
     rms = (rms + p.sqrsum[(int64_t)i_split * p.tokens + tok]);
-  rms = rsqrtf(((rms / 16384.f) + p.rms_eps));
+  rms = isinf(rms) ? scaled_rms(p.residual_out + int64_t(tok) * K, nullptr, p.rms_eps)
+                   : rsqrtf(rms / K + p.rms_eps);
   if (lane < NMIX) {
     float mixes = 0.f;
     for (int i_split = 0; i_split < p.splits; ++i_split)
@@ -428,7 +451,8 @@ __device__ void layer_input_token(const Params& p, int tok, const float* pre_mix
   sumsq = sumsq + red[q ^ 32];
 #pragma unroll
   for (int off = 16; off >= 1; off >>= 1) sumsq = sumsq + __shfl_xor_sync(0xffffffffu, sumsq, off);
-  const float rsqrt_norm = rsqrtf(((sumsq / 4096.f) + p.norm_eps));
+  const float rsqrt_norm = isinf(sumsq) ? scaled_rms(res, pre_mix, p.norm_eps)
+                                        : rsqrtf(sumsq / HIDDEN + p.norm_eps);
 #pragma unroll
   for (int c = 0; c < 4; ++c)
 #pragma unroll
